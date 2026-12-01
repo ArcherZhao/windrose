@@ -44,12 +44,18 @@ export function ComposerPopover({ anchor, aboveAnchor, children, className = "",
     position();
     element.showPopover?.();
     initialFocus?.current?.focus({ preventScroll: true });
+    const resizeObserver = new ResizeObserver(queuePosition);
+    resizeObserver.observe(trigger);
+    const toolbar = trigger.closest(".composer-toolbar");
+    if (toolbar) resizeObserver.observe(toolbar);
+    if (aboveAnchor?.current) resizeObserver.observe(aboveAnchor.current);
     queuePosition();
     window.addEventListener("resize", queuePosition);
     window.addEventListener("scroll", queuePosition, true);
     viewport?.addEventListener("resize", queuePosition);
     viewport?.addEventListener("scroll", queuePosition);
     return () => {
+      resizeObserver.disconnect();
       cancelViewportLayout(position);
       window.removeEventListener("resize", queuePosition);
       window.removeEventListener("scroll", queuePosition, true);

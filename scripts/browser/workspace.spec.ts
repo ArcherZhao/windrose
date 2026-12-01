@@ -364,14 +364,24 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   }
   await addRound(request, taskId, { instruction: "这次交付没有会话 ID" });
   await page.goto(`${origin}/?task=${taskId}`);
-  await input(page).fill("沿用刚才的上下文");
+  const instruction = input(page);
+  await instruction.fill("沿用刚才的上下文");
+  await instruction.press("Control+Enter");
+  await expect(instruction).toHaveValue("沿用刚才的上下文\n");
+  await page.keyboard.insertText("继续补充");
+  expect(await instruction.evaluate(element => {
+    element.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+    const allowed = element.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    element.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+    return allowed;
+  })).toBe(true);
   const received = page.waitForResponse(response => response.request().method() === "POST" &&
     response.url() === `${taskApi}/assignments/recent`);
-  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  await instruction.press("Enter");
   const response = await received;
   expect(response.status()).toBe(201);
   expect(response.request().postDataJSON()).toMatchObject({ resumeFromAssignmentId: recent, toolId });
-  await expect.poll(() => receivedPrompts.at(-1)).toBe("沿用刚才的上下文");
+  await expect.poll(() => receivedPrompts.at(-1)).toBe("沿用刚才的上下文\n继续补充");
   await expect(input(page)).toHaveValue("");
 
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
@@ -403,7 +413,8 @@ test("不同会话执行中等待目标交付，原会话执行中可继续排�
   await page.goto(`${origin}/?task=${taskId}`);
   await input(page).fill("继续当前会话");
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
-  await input(page).press("Control+Enter");
+  await input(page).press("Enter");
+  await expect(input(page)).toHaveValue("继续当前会话");
   expect(await taskAssignments(request, taskId)).toHaveLength(2);
 
   sessionDelivery.resolve();
@@ -655,7 +666,7 @@ test("任务页可停止执行并保留下一轮草稿", async ({ page, request 
   const enqueue = page.getByRole("button", { name: "排队下一轮", exact: true });
   await expect(enqueue).toHaveAttribute("data-state", "running");
   await expect(enqueue).toBeDisabled();
-  await input(page).press("Control+Enter");
+  await input(page).press("Enter");
   await sessionMode(page).selectOption("new");
   await expect(enqueue).toBeEnabled();
   await expect(enqueue).toHaveCSS("background-color", "rgb(237, 187, 140)");
@@ -1340,6 +1351,25 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
 });
 
 const touchLayoutTest = test.extend({ hasTouch: true });
+test("桌面侧栏在分隔线右侧调宽并放行组合键", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${origin}/?new`);
+  const handle = page.getByRole("separator", { name: "调整任务侧栏宽度" });
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  await expect(handle).toHaveAttribute("aria-valuenow", "264");
+  const sidebarBounds = (await sidebar.boundingBox())!;
+  const handleBounds = (await handle.boundingBox())!;
+  expect(handleBounds.x).toBe(sidebarBounds.x + sidebarBounds.width);
+
+  await handle.focus();
+  for (const key of ["Alt+ArrowLeft", "Control+ArrowLeft", "Meta+ArrowLeft", "Shift+ArrowLeft"]) {
+    await page.keyboard.press(key);
+    await expect(handle).toHaveAttribute("aria-valuenow", "264");
+  }
+  await page.keyboard.press("ArrowRight");
+  await expect(handle).toHaveAttribute("aria-valuenow", "280");
+});
+
 for (const width of [320, 390, 768, 1280]) {
   const layoutTest = width <= 390 ? touchLayoutTest : test;
   layoutTest(`在 ${width}px 打开派发浮层时保持输入、提交和阅读位置`, async ({ page, request }) => {
@@ -1357,6 +1387,7 @@ for (const width of [320, 390, 768, 1280]) {
       return route.fulfill({ json: {
         model: { currentValue: "default", choices: [{ value: "requested", label: "测试模型" }] },
         reasoning: { currentValue: "normal", choices: [{ value: "high", label: "高" }] },
+        extras: [{ id: "fast-mode", choices: [{ value: "on", label: "快速" }] }],
       } });
     });
     await page.route("**/api/projects/*/files?**", async route => {
@@ -1479,6 +1510,12 @@ for (const width of [320, 390, 768, 1280]) {
       await expect(instruction).toHaveValue("请检查 src/file-0.ts 的实现");
       await expect(candidates).toBeHidden();
 
+      await instruction.fill("引用 @");
+      await expect(candidates.getByRole("option", { name: "src/file-0.ts", exact: true })).toBeVisible();
+      await instruction.press("Enter");
+      await expect(instruction).toHaveValue("引用 src/file-0.ts");
+      await expect(candidates).toBeHidden();
+
       await instruction.fill("核对 @");
       await expect(candidates).toBeVisible();
       await expect(instruction).toBeFocused();
@@ -1486,20 +1523,50 @@ for (const width of [320, 390, 768, 1280]) {
       await expect(candidates).toBeHidden();
       await expect(instruction).toHaveValue("核对 @");
 
+      await page.setViewportSize({ width: 320, height: 800 });
       await model.click();
       await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("requested");
       await page.getByRole("combobox", { name: "推理强度", exact: true }).selectOption("high");
+      await page.getByRole("combobox", { name: "速度档", exact: true }).selectOption("on");
+      await expect(modelOpensAbove).toPass({ timeout: 2_000 });
       await page.keyboard.press("Escape");
+      await expect(modelPanel).toBeHidden();
+      for (const label of ["测试模型", "推理强度 高", "速度档 快速"]) {
+        const summary = model.getByText(label, { exact: label === "测试模型" });
+        await expect(summary).toBeVisible();
+        expect(await summary.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+      }
+      await page.setViewportSize({ width: 1280, height: 800 });
+      const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+      await sidebar.getByRole("link", { name: "工具", exact: true }).click();
+      await expect(page).toHaveURL(`${origin}/?tools`);
+      await sidebar.getByRole("link", { name: /^浮层布局测试/ }).click();
+      await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高 · 速度档 快速");
+      await page.setViewportSize({ width, height: 800 });
       await sessionMode(page).selectOption("new");
       const accepted = page.waitForResponse(response =>
         response.request().method() === "POST" && response.url().endsWith(`/api/tasks/${taskId}/assignments`));
       await send(page).click();
       const response = await accepted;
       expect(response.status()).toBe(201);
-      expect(response.request().postDataJSON()).toMatchObject({ modelId: "requested", reasoningEffort: "high" });
+      expect(response.request().postDataJSON()).toMatchObject({
+        modelId: "requested", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" },
+      });
 
       await page.goto(`${origin}/?new`);
-      await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+      const project = page.getByRole("combobox", { name: "项目", exact: true });
+      const tool = page.getByRole("combobox", { name: "执行工具", exact: true });
+      await project.selectOption(projectId);
+      for (const viewportWidth of [320, 1280, width]) {
+        await page.setViewportSize({ width: viewportWidth, height: 800 });
+        const projectBounds = (await project.boundingBox())!;
+        const toolBounds = (await tool.boundingBox())!;
+        const editorBounds = (await instruction.boundingBox())!;
+        expect(projectBounds.y).toBe(toolBounds.y);
+        expect(projectBounds.x + projectBounds.width).toBeLessThan(toolBounds.x);
+        expect(toolBounds.x + toolBounds.width).toBeLessThan(editorBounds.x + editorBounds.width);
+        expect(projectBounds.width + toolBounds.width).toBeLessThan(editorBounds.width / (viewportWidth >= 1280 ? 2 : 1));
+      }
       await model.click();
       await expect(modelPanel).toBeVisible();
       await modelOpensAbove();

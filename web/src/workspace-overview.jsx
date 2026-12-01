@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import Plus from "lucide-react/icons/plus";
 import {
   appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
   overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, searchHitAnchor, validateOverviewPage,
@@ -422,7 +423,9 @@ export function WorkspaceOverview({
   return <section ref={overview} className="workspace-overview" aria-label="工作机任务总览" hidden={!active}>
     <header className="overview-heading">
       <h1 ref={title} tabIndex={-1}>任务总览</h1>
-      <button type="button" className="overview-new-task" onClick={onNewTask}>＋ 新任务</button>
+      <button type="button" className="overview-new-task" onClick={onNewTask}>
+        <Plus size={16} aria-hidden="true" />新任务
+      </button>
     </header>
     <form className="overview-search" role="search" aria-label="任务搜索" onSubmit={submitSearch}>
       <label className="overview-search-field">

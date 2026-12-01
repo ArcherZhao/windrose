@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import Plus from "lucide-react/icons/plus";
 import { inputImageByteLimit, readInputImage } from "../../src/server/input-image.ts";
 import { ComposerImagePreview } from "./composer-image-preview.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
@@ -401,14 +402,21 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   function handleKeyDown(event) {
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (mention && moveSelection(event)) return;
-    if (event.key !== "Enter") return;
-    if (event.metaKey || event.ctrlKey) {
+    if (event.key !== "Enter" || event.altKey || event.shiftKey) return;
+    const input = event.currentTarget;
+    if (event.ctrlKey) {
+      if (event.metaKey) return;
       event.preventDefault();
-      if (!busy && !checkingImage && !readingText && !textPreview) event.currentTarget.form.requestSubmit();
-    } else if (mention && selected && !event.shiftKey) {
-      event.preventDefault();
-      pickEntry(selected);
+      replaceText(input, "\n", input.selectionStart, input.selectionEnd, true);
+      return;
     }
+    event.preventDefault();
+    if (event.repeat) return;
+    if (mention && !event.metaKey) {
+      if (selected) pickEntry(selected);
+      return;
+    }
+    input.form?.querySelector('button[type="submit"]')?.click();
   }
 
   function moveSelection(event) {
@@ -446,7 +454,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     <label className="composer-input"><span className="sr-only">指令</span>
       <textarea key={draftKey} ref={inputRef} data-draft-key={draftKey} name="instruction" rows="2" required
         maxLength={instructionLimit} defaultValue={drafts.current.get(draftKey)?.instruction ?? ""}
-        aria-autocomplete="list" aria-controls={mention && !mention.picker ? listId : undefined}
+        aria-autocomplete="list" aria-keyshortcuts="Control+Enter" aria-controls={mention && !mention.picker ? listId : undefined}
         aria-activedescendant={mention && !mention.picker && selected ? `${listId}-${selectedIndex}` : undefined}
         onChange={event => updateInstruction(event.currentTarget)} onKeyDown={handleKeyDown}
         onSelect={event => {
@@ -553,9 +561,9 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     {uploadingImage && <p className="composer-input-note" role="status">正在上传截图…</p>}
     <div className="composer-toolbar">
       <div className="composer-controls">
-        <button ref={addButton} type="button" className="quiet composer-icon-button composer-add" aria-label="添加输入" title="添加输入"
+        <button ref={addButton} type="button" className="quiet composer-icon-button" aria-label="添加输入" title="添加输入"
           aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-          onClick={() => setOverlay(menuOpen ? null : "menu")}>+</button>
+          onClick={() => setOverlay(menuOpen ? null : "menu")}><Plus size={18} aria-hidden="true" /></button>
         {menuOpen && <ComposerPopover anchor={addButton} id={menuId} kind="menu" label="添加输入"
           className="composer-add-menu" initialFocus={firstMenuAction} onClose={restoreFocus => {
           setOverlay(null);

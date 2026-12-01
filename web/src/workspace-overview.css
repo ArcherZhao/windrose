@@ -62,19 +62,21 @@
   background: #32294a;
   color: var(--accent);
 }
+.workstation-picker button:disabled { opacity: 1; }
+.workstation-picker button:disabled .workstation-option-name { opacity: .48; }
 .overview-machine-strip button[aria-expanded="true"]:not(:disabled) { background: var(--raised); }
 .workstation-status-dot {
   flex: none;
-  width: 8px;
-  height: 8px;
+  width: 11px;
+  height: 11px;
   border-radius: 50%;
 }
-.workstation-status-dot[data-state="online"] { background: var(--success); }
+.workstation-status-dot[data-state="online"] { background: #57e6a0; }
 .workstation-status-dot[data-state="offline"],
-.workstation-status-dot[data-state="access-lost"] { border: 1.5px dashed var(--warning); }
-.workstation-status-dot[data-state="busy"] { background: var(--warning); }
-.workstation-status-dot[data-state="loading"] { border: 1px solid var(--muted); }
-.workstation-status-dot[data-state="unknown"] { border: 1px dotted var(--muted); }
+.workstation-status-dot[data-state="access-lost"] { border: 2px dashed #ff8593; }
+.workstation-status-dot[data-state="busy"] { background: #ffd166; }
+.workstation-status-dot[data-state="loading"] { border: 2px solid #c0c9ff; }
+.workstation-status-dot[data-state="unknown"] { border: 2px dotted #b7bbca; }
 .overview-machine-unavailable { color: var(--warning); font-size: .86rem; }
 .overview-stale-snapshot {
   display: grid;

@@ -1,4 +1,16 @@
 import React, { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import ArrowUp from "lucide-react/icons/arrow-up";
+import ChevronDown from "lucide-react/icons/chevron-down";
+import ChevronLeft from "lucide-react/icons/chevron-left";
+import ChevronRight from "lucide-react/icons/chevron-right";
+import Clock from "lucide-react/icons/clock";
+import Ellipsis from "lucide-react/icons/ellipsis";
+import Eye from "lucide-react/icons/eye";
+import LoaderCircle from "lucide-react/icons/loader-circle";
+import PanelLeft from "lucide-react/icons/panel-left";
+import Plus from "lucide-react/icons/plus";
+import Search from "lucide-react/icons/search";
+import Type from "lucide-react/icons/type";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { createRoot } from "react-dom/client";
 import { ComposerInput, imageSize, instructionLimit, setDraft } from "./composer-input.jsx";
@@ -9,6 +21,7 @@ import { CopyHandoffMaterial, HandoffHistory, HandoffPreview, useResultSelection
 import { FrozenMaterialHistory, HandoffMaterials, SessionAnswerPreview, useHandoffMaterial } from "./handoff-materials.jsx";
 import { ProjectManager } from "./project-manager.jsx";
 import { projectMutationStore } from "./project-manager.js";
+import { SidebarResize } from "./sidebar-resize.jsx";
 import { TaskHistory } from "./task-history.jsx";
 import { ToolCenter, UsageSummary } from "./tool-center.jsx";
 import { WorkspaceOverview } from "./workspace-overview.jsx";
@@ -22,7 +35,6 @@ import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.
 import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryState, workstationScope, workspaceFromHistory } from "./workstation-scope.js";
 
 const WorkspaceContext = createContext(null);
-const commandKey = /Mac|iPhone|iPad|iPod/.test(navigator.platform) ? "⌘" : "Ctrl";
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 const liveStates = new Set(["starting", "running"]);
 const extraOptionLabels = { "fast-mode": "速度档", collaboration_mode: "协作模式" };
@@ -410,9 +422,10 @@ function StatusBadge({ state }) {
 }
 
 function ToolPicker({ tools, toolId, onChange, disabled, visibleLabel = false }) {
+  const selectedTool = tools.find(tool => tool.id === toolId);
   return (
     <label className="composer-control"><span className={visibleLabel ? undefined : "sr-only"}>执行工具</span>
-      <select required value={toolId} onChange={event => onChange(event.target.value)} disabled={disabled}>
+      <select required value={toolId} title={selectedTool?.name} onChange={event => onChange(event.target.value)} disabled={disabled}>
         <option value="" disabled>请选择工具</option>
         {tools.map(tool => (
           <option key={tool.id} value={tool.id} disabled={!tool.available}>
@@ -528,14 +541,32 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
   const extras = currentResult?.extras ?? [];
   const loading = requested && !currentResult;
   const needsModel = resuming && !modelId;
+  const chosenExtras = useMemo(() => Object.entries(extraValues).filter(([, value]) => value), [extraValues]);
+  const selectionLabels = useMemo(() => {
+    const saved = modelChoices.get(draftKey);
+    const previous = saved?.scope === scope ? saved : null;
+    const labels = previous?.modelId === modelId ? previous?.labels : undefined;
+    return {
+      model: optionLabel(model, modelId) ?? labels?.model,
+      reasoning: optionLabel(currentResult?.reasoning, reasoningEffort) ??
+        (previous?.reasoningEffort === reasoningEffort ? labels?.reasoning : undefined),
+      extras: Object.fromEntries(chosenExtras.map(([id, value]) => {
+        const option = currentResult?.extras?.find(item => item.id === id);
+        const name = extraOptionLabels[id] ?? option?.label ?? id;
+        const valueLabel = optionLabel(option, value);
+        const previousLabel = previous?.extraValues[id] === value ? labels?.extras[id] : undefined;
+        return [id, valueLabel ? `${name} ${valueLabel}` : previousLabel ?? `${name} ${value}`];
+      })),
+    };
+  }, [modelChoices, draftKey, scope, model, modelId, currentResult, reasoningEffort, chosenExtras]);
 
   useLayoutEffect(() => {
-    if (modelId || reasoningEffort || Object.values(extraValues).some(Boolean)) {
-      modelChoices.set(draftKey, { scope, modelId, reasoningEffort, extraValues });
+    if (modelId || reasoningEffort || chosenExtras.length) {
+      modelChoices.set(draftKey, { scope, modelId, reasoningEffort, extraValues, labels: selectionLabels });
     } else {
       modelChoices.delete(draftKey);
     }
-  }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues]);
+  }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues, chosenExtras, selectionLabels]);
 
   useEffect(() => {
     if (!requested) return;
@@ -562,10 +593,14 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
     setResult(null);
   }
 
-  const chosenExtras = Object.entries(extraValues).filter(([, value]) => value);
-  const selectedLabels = [optionLabel(model, modelId) ?? modelId, optionLabel(reasoning, reasoningEffort) ?? reasoningEffort,
-    ...chosenExtras.map(([id, value]) => optionLabel(extras.find(item => item.id === id), value) ?? value)].filter(Boolean);
-  const label = ["模型与推理", ...selectedLabels].join(" · ");
+  const modelLabel = (selectionLabels.model ?? modelId) || (resuming ? "沿用模型" : "默认模型");
+  const selectedSettings = [
+    ...(reasoningEffort ? [{
+      id: "reasoningEffort", label: `推理强度 ${selectionLabels.reasoning ?? reasoningEffort}`,
+    }] : []),
+    ...chosenExtras.map(([id]) => ({ id, label: selectionLabels.extras[id] })),
+  ];
+  const label = ["模型与推理", modelLabel, ...selectedSettings.map(item => item.label)].join(" · ");
   const defaultLabel = resuming ? "沿用会话设置" : "项目或工具默认";
   const defaultModelLabel = !resuming && !modelId && currentResult && !currentResult.error
     ? optionLabel(model, model?.currentValue) : undefined;
@@ -574,13 +609,18 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
     if (restoreFocus) trigger.current?.focus({ preventScroll: true });
   }
 
-  return <div className="model-picker">
+  return <div className="model-picker" data-configured={Boolean(modelId || selectedSettings.length) || undefined}>
     <button ref={trigger} type="button" className="model-picker-toggle" aria-expanded={open}
       aria-controls={open ? panelId : undefined} disabled={busy}
       aria-label={label} title={label}
       onClick={() => { setOverlay(open ? null : "model"); setRequested(true); }}>
-      <span>{selectedLabels[0] ?? "模型"}</span>
-      <span className="model-picker-arrow" aria-hidden="true" />
+      <span className="model-picker-summary">
+        <span>{modelLabel}</span>
+        {selectedSettings.map(item => <span className="model-picker-setting" key={item.id}>
+          <span aria-hidden="true">· </span>{item.label}
+        </span>)}
+      </span>
+      <ChevronDown className="model-picker-arrow" size={12} aria-hidden="true" />
     </button>
     {modelId && <input type="hidden" name="modelId" value={modelId} />}
     {reasoningEffort && <input type="hidden" name="reasoningEffort" value={reasoningEffort} />}
@@ -653,22 +693,6 @@ function useImageConnection(projectId, tool) {
   }
 
   return { imageCapability, refresh, checking: current?.controller?.signal.aborted === false };
-}
-
-const composerIconPaths = {
-  send: "M12 20V4M5 11l7-7 7 7",
-  queue: "M12 3a9 9 0 1 0 9 9 9 9 0 0 0-9-9Zm0 4v5l3 2",
-  submitting: "M21 12a9 9 0 1 1-9-9",
-  options: "M5 12h.01M12 12h.01M19 12h.01",
-  preview: "M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6S2 12 2 12Zm12.5 0a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z",
-  text: "M5 7h14M12 7v12M9 19h6",
-};
-
-function ComposerIcon({ name }) {
-  return <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor"
-    strokeWidth={name === "options" ? 3 : 2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-    <path d={composerIconPaths[name]} />
-  </svg>;
 }
 
 function DispatchForm({
@@ -828,7 +852,8 @@ function DispatchForm({
   const sendLabel = forkRequested ? forkFrom?.item.forkStatus === "created" ? "发送到分支" : "确认分叉并发送"
     : action === "续聊" ? "发送消息" : activeAssignment && action === "派发" ? "排队下一轮" : `提交${action}`;
   const sendState = submitting ? "submitting" : activeAssignment?.state ?? "ready";
-  const sendHint = submitting ? "正在提交" : [activeAssignment && statusNames[activeAssignment.state], sendLabel, `${commandKey} Enter`]
+  const SendIcon = submitting ? LoaderCircle : activeAssignment ? Clock : ArrowUp;
+  const sendHint = submitting ? "正在提交" : [activeAssignment && statusNames[activeAssignment.state], sendLabel, "Enter", "Ctrl+Enter 换行"]
     .filter(Boolean).join(" · ");
   const modelScope = JSON.stringify([
     projectId, toolId, action, entry?.assignmentId, selectedResult?.resultId, pickingSession ? sessionId : "",
@@ -1000,7 +1025,7 @@ function DispatchForm({
   const dispatchOptions = (draftControls || !importFiles?.length || diffOption) && <>
     <button ref={optionsTrigger} type="button" className="quiet composer-icon-button" aria-label="派发选项" title="派发选项"
       aria-expanded={optionsOpen} aria-controls={optionsOpen ? optionsId : undefined}
-      onClick={() => setOverlay(optionsOpen ? null : "options")}><ComposerIcon name="options" /></button>
+      onClick={() => setOverlay(optionsOpen ? null : "options")}><Ellipsis size={18} aria-hidden="true" /></button>
     {optionsOpen && <ComposerPopover anchor={optionsTrigger} id={optionsId} label="派发选项" kind="menu"
       className="composer-options-panel" onClose={restoreFocus => {
       setOverlay(null);
@@ -1137,15 +1162,18 @@ function DispatchForm({
       {draftError && <p className="composer-input-note" role="status">{draftError}</p>}
       {!task && <div className="dispatch-targets">
         {targetControl}
-        <label className="composer-control">项目
-          <select required value={project && !project.archived ? selectedProject : ""} onChange={event => chooseProject(event.target.value)}>
-            <option value="" disabled={!unassignedDraft}>{unassignedDraft ? "未选项目的草稿" : "请选择项目"}</option>
-            {activeProjects.map(project => <option key={project.id} value={project.id} disabled={project.directoryUnavailable}>
-              {project.name}{project.directoryUnavailable ? ` · ${project.needsDirectoryConfirmation ? "待确认目录" : "目录不可用"}` : ""}
-            </option>)}
-          </select>
-        </label>
-        {picker}
+        <div className="dispatch-target-fields">
+          <label className="composer-control"><span>项目</span>
+            <select required value={project && !project.archived ? selectedProject : ""}
+              title={project && !project.archived ? project.name : undefined} onChange={event => chooseProject(event.target.value)}>
+              <option value="" disabled={!unassignedDraft}>{unassignedDraft ? "未选项目的草稿" : "请选择项目"}</option>
+              {activeProjects.map(project => <option key={project.id} value={project.id} disabled={project.directoryUnavailable}>
+                {project.name}{project.directoryUnavailable ? ` · ${project.needsDirectoryConfirmation ? "待确认目录" : "目录不可用"}` : ""}
+              </option>)}
+            </select>
+          </label>
+          {picker}
+        </div>
       </div>}
       <ComposerInput api={api} drafts={drafts} draftKey={draftKey} hasDraftImageRoom={hasDraftImageRoom}
         activeOverlay={activeOverlay} setOverlay={setOverlay} overlayScope={overlayScope}
@@ -1160,14 +1188,14 @@ function DispatchForm({
           {recoveryNeedsImage && !busy && !imageBlocked && !hasImage &&
             <button type="button" className="quiet composer-icon-button" aria-label="改为纯文字派发" title="改为纯文字派发" onClick={() => {
               if (!drafts.current.get(draftKey)?.image) updateRecovery(draftKey, { requireImage: false });
-            }}><ComposerIcon name="text" /></button>}
+            }}><Type size={18} aria-hidden="true" /></button>}
           {selectedResult && <button className="quiet composer-icon-button" type="button" aria-label="查看交接内容" title="查看交接内容"
             disabled={busy || !projectAvailable || !toolAvailable || imageBlocked || missingSource || !!materialBlocked || (recoveryNeedsImage && !hasImage)}
-            onClick={showPreview}><ComposerIcon name="preview" /></button>}
+            onClick={showPreview}><Eye size={18} aria-hidden="true" /></button>}
           <button type="submit" className="send-button composer-icon-button" title={sendHint} aria-label={sendLabel}
-            aria-busy={submitting || undefined} aria-keyshortcuts="Meta+Enter Control+Enter" data-state={sendState}
+            aria-busy={submitting || undefined} aria-keyshortcuts="Enter Meta+Enter" data-state={sendState}
             disabled={submitting || busy || !usable || !projectAvailable || !toolAvailable || imageBlocked || (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked}>
-            <ComposerIcon name={submitting ? "submitting" : activeAssignment ? "queue" : "send"} />
+            <SendIcon size={18} aria-hidden="true" />
           </button>
         </div>} />
       {preview && <HandoffPreview snapshot={preview} onClose={() => setPreview(null)} />}
@@ -1210,7 +1238,7 @@ function Assignment({ item, label, source, resumeSource, forkSource, onSelect, c
       data-result-id={item.result?.resultId}>
       <h3><button type="button" className="assignment-toggle quiet" aria-expanded={expanded}
         aria-controls={`turn-${item.assignmentId}`} onClick={onExpand}>
-        <span className="assignment-chevron" aria-hidden="true">{expanded ? "▾" : "▸"}</span>
+        <ChevronRight className="assignment-chevron" size={12} aria-hidden="true" />
         <span>{label}</span>
         {showLive ? <DispatchStage store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           fallback={statusBadge} /> : statusBadge}
@@ -1451,7 +1479,7 @@ function TaskSidebar({ open, toolsPage, taskId, currentAssignment, projectNames,
         <button type="button" className="quiet task-history-trigger" onClick={onSearchOverview}>搜索任务</button>
         <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, onNewTask)}
           aria-current={!overviewActive && !taskId && !toolsPage ? "page" : undefined}>
-          <span aria-hidden="true">＋</span> 新任务
+          <Plus size={16} aria-hidden="true" />新任务
         </a>
         <a href={toolsLink} className={`tools-nav${toolsPage ? " is-current" : ""}`}
           aria-current={toolsPage ? "page" : undefined} onClick={event => onNavigate(event, null, true)}>工具</a>
@@ -1463,7 +1491,7 @@ function TaskSidebar({ open, toolsPage, taskId, currentAssignment, projectNames,
           aria-keyshortcuts="Meta+K Control+K" onClick={onOpenHistory}>任务历史</button>
         {!overviewTasks && <label className="task-search">
           <span className="sr-only">筛选最近任务</span>
-          <span className="search-mark" aria-hidden="true" />
+          <Search className="search-mark" size={14} aria-hidden="true" />
           <input type="search" value={filter}
             onChange={event => setFilter(event.target.value)} placeholder="筛选最近任务" />
         </label>}
@@ -2548,10 +2576,12 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         <header className="workspace-topbar">
           <div className="workspace-topbar-content">
             <div className="workspace-navigation">
-              <a href={overviewLink} className="quiet overview-back" onClick={event => followLink(event, onOpenOverview)}>‹ 总览</a>
+              <a href={overviewLink} className="quiet overview-back" onClick={event => followLink(event, onOpenOverview)}>
+                <ChevronLeft size={14} aria-hidden="true" />总览
+              </a>
               <button ref={sidebarToggle} type="button" className="sidebar-toggle quiet" aria-label="任务列表"
                 aria-expanded={sidebarOpen} aria-controls="task-sidebar" onClick={() => setSidebarOpen(open => !open)}>
-                <span className="sidebar-toggle-mark" aria-hidden="true" />任务
+                <PanelLeft size={14} aria-hidden="true" />任务
               </button>
             </div>
             <div className="workspace-heading">
@@ -3168,6 +3198,7 @@ function Workspace() {
   const newTaskEntry = showOverview ? overviewNewTaskEntry() : currentEntry;
   const newTaskHref = newTaskEntry?.workstation.newTaskLink ?? chooseWorkstationLink;
   return <div className="workspace-shell" ref={shell}>
+    <SidebarResize />
     {client ? <WorkspaceContext.Provider value={client}>
       <App key={client.workstation.storageKey("")} client={client} name={entry?.name ?? target.name} directory={directory}
       loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry} reopenTarget={reopenTarget}
@@ -3193,7 +3224,9 @@ function Workspace() {
         <a href={overviewLink} className="tools-nav" aria-current={showOverview ? "page" : undefined}
           onClick={event => followLink(event, openOverview)}>总览</a>
         <button type="button" className="quiet task-history-trigger" onClick={searchOverview}>搜索任务</button>
-        <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>＋ 新任务</a>
+        <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
+          <Plus size={16} aria-hidden="true" />新任务
+        </a>
       </div>
       <div className="sidebar-scroll">{overviewTasks}</div>
     </aside>}
@@ -3218,7 +3251,10 @@ function Workspace() {
         refreshKey={refreshKey} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
     </main>
     <main className="workspace target-picker-page" hidden={!showPicker}>
-      <header className="workspace-topbar"><a href={overviewLink} className="quiet" onClick={event => followLink(event, openOverview)}>‹ 总览</a>
+      <header className="workspace-topbar">
+        <a href={overviewLink} className="quiet" onClick={event => followLink(event, openOverview)}>
+          <ChevronLeft size={14} aria-hidden="true" />总览
+        </a>
         <h1 className="workspace-title">新任务</h1></header>
       <div className="workspace-scroll">
         <div className="conversation">
