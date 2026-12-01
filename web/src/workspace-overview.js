@@ -1,0 +1,205 @@
+export const overviewSections = [
+  ["attention", "待处理"],
+  ["active", "进行中"],
+  ["delivered", "最近交付"],
+];
+
+export const overviewStatusNames = {
+  needs_check: "待核对",
+  failed: "失败",
+  starting: "正在启动",
+  running: "执行中",
+  queued: "排队中",
+  succeeded: "已交付",
+  interrupted: "已中断",
+  cancelled: "已取消",
+};
+
+const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
+export function appendUniqueTasks(items, more) {
+  const byTask = new Map(items.map(item => [item.taskId, item]));
+  for (const item of more) {
+    if (!byTask.has(item.taskId)) byTask.set(item.taskId, item);
+  }
+  return [...byTask.values()];
+}
+
+export function mergeOverviewSnapshot(previous, fresh) {
+  const unchanged = typeof fresh.snapshotRevision === "string" && fresh.snapshotRevision === previous?.snapshotRevision;
+  const sections = Object.fromEntries(overviewSections.map(([key]) => {
+    const first = fresh.sections[key];
+    const existing = previous?.sections[key];
+    return [key, unchanged && existing?.firstCursor === first.nextCursor && existing.pageCount > 1
+      ? existing : { ...first, firstCursor: first.nextCursor, pageCount: 1 }];
+  }));
+  return { ...fresh, sections };
+}
+
+export async function readOverviewPages(fresh, previous, depths, readPage) {
+  const snapshot = mergeOverviewSnapshot(previous, fresh);
+  const errors = new Map();
+  for (const [key, depth] of depths) {
+    let page = snapshot.sections[key];
+    while (page.nextCursor && page.pageCount < depth) {
+      try {
+        const data = validateOverviewPage(await readPage(key, page.nextCursor), [key]);
+        if (snapshot.snapshotRevision && data.snapshotRevision !== snapshot.snapshotRevision) {
+          throw new Error("总览记录有更新，将重新加载此分组。");
+        }
+        const more = data.sections[key];
+        if (more.nextCursor === page.nextCursor) throw new Error("工作机返回了重复的总览分页游标。");
+        page = { ...page, items: appendUniqueTasks(page.items, more.items), nextCursor: more.nextCursor,
+          pageCount: page.pageCount + 1 };
+        snapshot.sections[key] = page;
+      } catch (error) {
+        if (error.status === 429 || overviewAccessLost(error) || error.name === "AbortError") throw error;
+        errors.set(key, error);
+        break;
+      }
+    }
+  }
+  return { snapshot, errors };
+}
+
+export function overviewRows(section, entries) {
+  const seen = new Set();
+  const rows = [];
+  const higher = overviewSections.slice(0, overviewSections.findIndex(([key]) => key === section));
+  for (const { workstation, snapshot } of entries) {
+    const excluded = new Set(higher.flatMap(([key]) => snapshot.sections[key].items.map(item => item.taskId)));
+    for (const item of snapshot.sections[section].items) {
+      const key = JSON.stringify([workstation.key, item.taskId]);
+      if (seen.has(key) || excluded.has(item.taskId)) continue;
+      seen.add(key);
+      rows.push({ key, workstation, item, queuedCount: snapshot.queuedCount });
+    }
+  }
+  const rank = state => Number(["failed", "queued"].includes(state));
+  return rows.sort((a, b) => rank(a.item.state) - rank(b.item.state)
+    || (a.item.state === "queued" && b.item.state === "queued"
+      ? compare(a.item.queuePosition ?? Infinity, b.item.queuePosition ?? Infinity) : 0)
+    || compare(b.item.updatedAt, a.item.updatedAt)
+    || compare(a.key, b.key));
+}
+
+export function mergedSearchPage(entries, pages) {
+  const rows = entries.flatMap(({ workstation, snapshot }) =>
+    (pages.get(workstation.key)?.items ?? []).map(item => ({
+      key: JSON.stringify([workstation.key, item.taskId]),
+      workstation, snapshot, item,
+    }))).sort((a, b) => compare(b.item.createdAt, a.item.createdAt)
+      || compare(b.item.taskId, a.item.taskId)
+      || compare(a.workstation.key, b.workstation.key));
+  const frontiers = new Map();
+  for (const { workstation } of entries) {
+    const page = pages.get(workstation.key);
+    if (page?.nextCursor && !page.error) frontiers.set(workstation.key, page.items.at(-1)?.taskId);
+  }
+  // A workstation's next page could insert newer rows below its last loaded task.
+  // Keep already fetched rows behind that frontier buffered until that page is read.
+  const boundary = rows.findIndex(({ workstation, item }) => frontiers.get(workstation.key) === item.taskId);
+  return boundary < 0 ? { rows, nextKey: null }
+    : { rows: rows.slice(0, boundary + 1), nextKey: rows[boundary].workstation.key };
+}
+
+export function searchHitAnchor(hit) {
+  if (!hit) return "";
+  if (hit.kind === "result" && hit.resultId) return `#result-${hit.resultId}`;
+  return hit.assignmentId ? `#assignment-${hit.assignmentId}` : "";
+}
+
+export function overviewAccessLost(error) {
+  return [401, 403].includes(error.status)
+    || ["TARGET_BINDING_CHANGED", "ECS_AUTH_REQUIRED"].includes(error.errorCode);
+}
+
+export function validateOverviewPage(data, sections) {
+  if (!data || typeof data.snapshotAt !== "string" || !Number.isSafeInteger(data.queuedCount)
+    || sections.some(key => !Array.isArray(data.sections?.[key]?.items)
+      || (data.sections[key].nextCursor !== null && typeof data.sections[key].nextCursor !== "string"))) {
+    throw new Error("工作机未返回有效的任务总览。");
+  }
+  return data;
+}
+
+// The public entrance shares one rate limiter across all workstations.
+export function createOverviewReadQueue({ spacing = 400, concurrency = 4 } = {}) {
+  let pending = [];
+  let lastStart = -Infinity;
+  let working = 0;
+  let timer;
+  let retryAt = -Infinity;
+
+  function pump() {
+    clearTimeout(timer);
+    while (pending.length && working < concurrency) {
+      const wait = Math.max(lastStart + spacing, retryAt) - Date.now();
+      if (wait > 0) {
+        timer = setTimeout(pump, wait);
+        return;
+      }
+      const job = pending.shift();
+      job.signal?.removeEventListener("abort", job.cancel);
+      if (job.signal?.aborted) {
+        job.reject(job.signal.reason);
+        continue;
+      }
+      working += 1;
+      lastStart = Date.now();
+      void Promise.resolve().then(job.run).then(job.resolve, error => {
+        if (error.status === 429) retryAt = Math.max(retryAt,
+          Number.isFinite(error.retryAfter) ? error.retryAfter : Date.now() + 4500);
+        job.reject(error);
+      }).finally(() => {
+        working -= 1;
+        pump();
+      });
+    }
+  }
+
+  return (run, signal) => new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const job = { run, signal, resolve, reject, cancel };
+    function cancel() {
+      pending = pending.filter(item => item !== job);
+      reject(signal.reason);
+      pump();
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
+    pending.push(job);
+    pump();
+  });
+}
+
+// An aborted browser wait may leave the workstation's single history reader occupied.
+// Finish the running request, and retain only the latest waiting request for each workstation.
+export function createHistoryRequestQueue() {
+  const workers = new Map();
+  return (key, run) => new Promise((resolve, reject) => {
+    const job = { run, resolve, reject };
+    const worker = workers.get(key);
+    if (worker) {
+      worker.next?.resolve(undefined);
+      worker.next = job;
+      return;
+    }
+    const current = { next: null };
+    workers.set(key, current);
+    async function pump(first) {
+      for (let pending = first; pending; pending = current.next) {
+        current.next = null;
+        try {
+          pending.resolve(await pending.run());
+        } catch (error) {
+          pending.reject(error);
+        }
+      }
+      workers.delete(key);
+    }
+    void pump(job);
+  });
+}

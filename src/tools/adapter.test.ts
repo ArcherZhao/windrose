@@ -1,0 +1,1073 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import { discoverToolDirectories, listToolSessions, readToolSettings, runTool, toolLaunchIdentity,
+  type ResumeFailureDiagnostic, type ToolActivity } from "./adapter.ts";
+import { readHermesSessions } from "./hermes-sessions.ts";
+import type { ToolTelemetry } from "./telemetry.ts";
+import { identifyProjectDirectory } from "./working-directory.ts";
+
+test("工具启动标识包含生效的工具配置目录", () => {
+  for (const [id, variable] of [["codex", "CODEX_HOME"], ["hermes", "HERMES_HOME"]]) {
+    const tool = { id, command: id, args: [] };
+    const first = { [variable]: "/profile/first" };
+    const second = { [variable]: "/profile/second" };
+    assert.notDeepEqual(toolLaunchIdentity(tool, first), toolLaunchIdentity(tool, second));
+    const explicit = { ...tool, env: { [variable]: "/profile/explicit" } };
+    assert.deepEqual(toolLaunchIdentity(explicit, first), toolLaunchIdentity(explicit, second));
+  }
+});
+
+function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_stall" | "timeout" | "startup_exit" |
+  "turn_exit" | "inherited_exit" | "missing_key" | "detached" | "helper" | "image" | "image_refused", pidFile?: string) {
+  const script = `
+    import { spawn } from "node:child_process";
+    import { writeFileSync } from "node:fs";
+    import readline from "node:readline";
+    const output = message => console.log(JSON.stringify({jsonrpc:"2.0",...message}));
+    const mode = ${JSON.stringify(scenario)};
+    if (process.env.TESSERA_PROXY_SECRET || process.env.WINDROSE_PROXY_SECRET) process.exit(10);
+    if (mode === "startup_exit") {
+      console.error("PRIVATE_TOKEN=sensitive_fixture");
+      process.exit(7);
+    }
+    for await (const line of readline.createInterface({input:process.stdin})) {
+      const request = JSON.parse(line);
+      const reply = result => output({id:request.id,result});
+      const update = (sessionUpdate, content) => output({
+        method:"session/update",params:{sessionId:"session",update:{sessionUpdate,content}}
+      });
+      if (request.method === "initialize") reply({protocolVersion:1,agentCapabilities:
+        mode.startsWith("image") ? {promptCapabilities:{image:true}} : {}});
+      if (request.method === "session/new") reply({sessionId:"session"});
+      if (request.method === "session/prompt") {
+        const [text, image, extra] = request.params.prompt;
+        if (text?.type !== "text" || text.text !== ${JSON.stringify(options.prompt)}) process.exit(9);
+        if (mode.startsWith("image")) {
+          if (extra || image?.type !== "image" || image.mimeType !== "image/png" || image.data !== "AP+A") process.exit(9);
+          if (mode === "image_refused") {
+            output({id:request.id,error:{code:-32603,message:"Route refused the image"}});
+            continue;
+          }
+        } else if (image) {
+          process.exit(9);
+        }
+        if (mode === "inherited_exit") {
+          spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: ["ignore", "inherit", "ignore"] }).unref();
+        }
+        if (mode === "turn_exit" || mode === "inherited_exit") process.exit(8);
+        if (mode === "missing_key") {
+          output({id:request.id,error:{code:-32603,message:"no API key for provider sensitive_fixture"}});
+          continue;
+        }
+        if (mode === "detached") {
+          const child = spawn(process.execPath, ["-e","setTimeout(()=>{},10000)"], { detached:true, stdio:"ignore" });
+          child.unref();
+          writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+        }
+        if (mode === "helper") {
+          const helper = spawn(process.execPath, ["-e", "process.stdin.resume()"],
+            { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+          helper.unref();
+        }
+        if (mode === "timeout") continue;
+        if (mode === "empty") {
+          reply({stopReason:"end_turn"});
+          continue;
+        }
+        if (mode === "permission" || mode === "permission_stall") {
+          output({id:"permission",method:"session/request_permission",params:{
+            sessionId:"session",toolCall:{toolCallId:"tool",title:"Write",kind:"edit"},
+            options:[{kind:"allow_once",name:"Allow",optionId:"allow"}]
+          }});
+          if (mode === "permission_stall") continue;
+          for await (const answer of readline.createInterface({input:process.stdin})) {
+            const response = JSON.parse(answer);
+            if (response.result?.outcome?.outcome !== "cancelled") process.exit(2);
+            break;
+          }
+        }
+        update("agent_message_chunk",{type:"text",text:"Hello"});
+        update("agent_thought_chunk",{type:"text",text:"Hidden"});
+        update("agent_message_chunk",{type:"text",text:" world"});
+        reply({stopReason:mode === "truncated" ? "max_tokens" : "end_turn"});
+      }
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+}
+
+const options = { cwd: process.cwd(), prompt: "Say hello\n\nKeep it short.", timeoutMs: 2_000 };
+
+function editFixtureTool(interrupt: boolean) {
+  const fixture = readFileSync(new URL("./testdata/codex-acp-2.9.0-edit.json", import.meta.url), "utf8");
+  const script = `
+    import { createInterface } from "node:readline";
+    const fixture = ${fixture.trim()};
+    const interrupt = ${interrupt};
+    const send = message => new Promise(resolve =>
+      process.stdout.write(JSON.stringify({jsonrpc:"2.0",...message}) + "\\n", resolve));
+    for await (const line of createInterface({input:process.stdin})) {
+      const {id, method} = JSON.parse(line);
+      const reply = result => send({id,result});
+      const update = update => send({method:"session/update",params:{sessionId:"session",update}});
+      if (method === "initialize") await reply({
+        protocolVersion:1, agentInfo:{name:fixture.agent,version:fixture.adapterVersion},
+      });
+      if (method === "session/new") await reply({sessionId:"session"});
+      if (method !== "session/prompt") continue;
+      await update({sessionUpdate:"tool_call_update",toolCallId:"unseen",kind:"move",status:"completed"});
+      for (const event of fixture.updates.slice(0, interrupt ? 3 : undefined)) {
+        await update(event);
+        if (event.sessionUpdate === "tool_call") {
+          await update({sessionUpdate:"tool_call_update",toolCallId:event.toolCallId,title:"UNSAFE_TITLE"});
+        }
+        if (event.status === "completed") {
+          await update({sessionUpdate:"tool_call_update",toolCallId:event.toolCallId,status:"in_progress"});
+        }
+      }
+      if (interrupt) {
+        await new Promise(resolve => setTimeout(resolve, 30));
+        process.exit(8);
+      }
+      await update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"FIXTURE_DONE"}});
+      await reply({stopReason:fixture.stopReason});
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+}
+
+test("用真实 Codex ACP 样本报告无正文期间的工具活动与部分状态更新", async () => {
+  const activity: ToolActivity[] = [];
+  const order: string[] = [];
+  const result = await runTool(editFixtureTool(false), {
+    ...options,
+    onActivity: event => { activity.push(event); order.push(event.status); },
+    onVisibleText: text => order.push(text),
+  });
+  assert.equal(result.text, "FIXTURE_DONE");
+  assert.equal(result.diffCandidates, undefined);
+  assert.deepEqual(order, ["in_progress", "completed", "in_progress", "completed", "in_progress", "completed", "FIXTURE_DONE"]);
+  assert.deepEqual(activity.map(({ kind, status, at }) => {
+    assert.ok(Number.isFinite(Date.parse(at)));
+    return { kind, status };
+  }), [
+    { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
+    { kind: "edit", status: "in_progress" }, { kind: "edit", status: "completed" },
+    { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
+  ]);
+  for (const event of activity) assert.deepEqual(Object.keys(event).sort(), ["at", "kind", "status"]);
+});
+
+test("Codex 同意采集后，完成编辑的差异片段随成功派发返回", async () => {
+  const result = await runTool(editFixtureTool(false), { ...options, collectDiffs: true });
+  assert.equal(result.diffCandidates?.truncated, false);
+  assert.deepEqual(result.diffCandidates?.candidates.map(({ path, text }) => ({ path, text })), [
+    { path: "fixture.txt", text: "修改前\nalpha\n\n\n修改后\nbeta\n" },
+  ]);
+});
+
+test("工具上报活动后中断仍需核对，记录执行阶段且不发布正文", async () => {
+  const activity: ToolActivity[] = [];
+  await assert.rejects(runTool(editFixtureTool(true), {
+    ...options, onActivity: event => activity.push(event), onVisibleText: () => assert.fail("工具未返回正文"),
+  }), { stage: "running", requiresCheck: true });
+  assert.deepEqual(activity.map(event => [event.kind, event.status]), [
+    ["read", "in_progress"], ["read", "completed"], ["edit", "in_progress"],
+  ]);
+});
+
+test("工具子进程不继承旧版和新版代理密钥", async () => {
+  const tool = { ...fakeTool("normal"), env: {
+    TESSERA_PROXY_SECRET: "old-private-proxy", WINDROSE_PROXY_SECRET: "new-private-proxy",
+  } };
+  assert.equal((await runTool(tool, options)).text, "Hello world");
+});
+
+test("截图派发传递文本和图片块，未声明能力时在发送前中止", async () => {
+  const image = { mimeType: "image/png" as const, data: Uint8Array.of(9, 0, 255, 128, 9).subarray(1, 4) };
+  assert.equal((await runTool(fakeTool("image"), { ...options, image })).text, "Hello world");
+  await assert.rejects(runTool(fakeTool("normal"), {
+    ...options, image, onReady: () => assert.fail("不应启动派发"),
+  }), error => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /未声明支持图片输入/);
+    assert.notEqual((error as { requiresCheck?: boolean }).requiresCheck, true);
+    return true;
+  });
+  await assert.rejects(runTool(fakeTool("image_refused"), { ...options, image }), error => {
+    assert.ok(error instanceof Error);
+    assert.equal((error as { requiresCheck?: boolean }).requiresCheck, true);
+    return true;
+  });
+});
+
+function resumableTool(scenario: "load" | "resume" | "rejected" | "active_writer" | "exit" | "different" | "hermes") {
+  const script = `
+    import { dirname } from "node:path";
+    import { createInterface } from "node:readline";
+    const scenario = ${JSON.stringify(scenario)};
+    const send = message => console.log(JSON.stringify({jsonrpc: "2.0", ...message}));
+    let sessionId;
+    const message = text => send({method: "session/update", params: {
+      sessionId, update: {sessionUpdate: "agent_message_chunk", content: {type: "text", text}},
+    }});
+    for await (const line of createInterface({input: process.stdin})) {
+      const {id, method, params} = JSON.parse(line);
+      const reply = result => send({id, result});
+      if (method === "initialize") reply({protocolVersion: 1,
+        agentInfo: scenario === "hermes" ? {name: "hermes-agent", version: "fixture"} : undefined,
+        agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: scenario === "load" ? {list: {}} : {list: {}, resume: {}},
+      }});
+      if (method === "session/list") {
+        reply(params.cursor === "next" || scenario === "hermes" ? {sessions: [
+          {sessionId: "prior", cwd: params.cwd ?? process.cwd(), title: "已有会话", updatedAt: "2026-11-23T00:00:00Z"},
+        ]} : {sessions: [{sessionId: "outside", cwd: dirname(process.cwd()), title: "其他项目"}], nextCursor: "next"});
+      }
+      if (method === "session/new") {
+        sessionId = "new";
+        reply({sessionId});
+      }
+      if (method === "session/load" || method === "session/resume") {
+        if ((scenario === "load") !== (method === "session/load")) process.exit(2);
+        if (scenario === "exit") process.exit(7);
+        if (scenario === "rejected") {
+          send({id, error: {code: -32603, message: "provider secret must not be in output", data: {secret: "private credential"}}});
+          continue;
+        }
+        if (scenario === "active_writer") {
+          send({id, error: {code: -32600, message: "Invalid request", data: {
+            reason: "thread_active_writer", details: "private active owner", threadId: "private thread",
+          }}});
+          continue;
+        }
+        sessionId = params.sessionId;
+        message("历史答复");
+        reply(scenario === "different" ? {sessionId: "unexpected"} : {});
+      }
+      if (method === "session/prompt") {
+        if (params.sessionId !== sessionId) process.exit(3);
+        message(sessionId === "new" ? "新会话" : "续聊结果");
+        reply({stopReason: "end_turn"});
+      }
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+}
+
+test("列出项目匹配会话、保留分页，并验证所选会话的目录", async () => {
+  const tool = resumableTool("resume");
+  const first = await listToolSessions(tool, options);
+  assert.deepEqual(first.sessions, []);
+  assert.ok(first.nextCursor);
+  assert.notEqual(first.nextCursor, "next");
+  const next = await listToolSessions(tool, { ...options, cursor: first.nextCursor });
+  assert.deepEqual(next.sessions, [{ sessionId: "prior", title: "已有会话", updatedAt: "2026-11-23T00:00:00Z" }]);
+  assert.ok(next.nextCursor);
+  const aliases = await listToolSessions(tool, { ...options, cursor: next.nextCursor });
+  assert.deepEqual(aliases.sessions, []);
+  assert.deepEqual(await runTool(tool, options), { text: "新会话", sessionId: "new" });
+  const preview: string[] = [];
+  assert.deepEqual(await runTool(tool, {
+    ...options, resume: { sessionId: "prior", requireListed: true }, onVisibleText: text => preview.push(text),
+  }),
+    { text: "续聊结果", sessionId: "prior" });
+  assert.deepEqual(preview, ["续聊结果"]);
+  for (const requireListed of [true, false]) {
+    await assert.rejects(runTool(tool, { ...options, resume: { sessionId: "outside", requireListed } }),
+      /会话不在当前项目/);
+  }
+});
+
+test("仅显式旧目录或仍同属原项目的已交付派发可恢复符号链接会话", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "windrose-linked-project-")));
+  try {
+    const cwd = join(root, "project");
+    const linked = join(root, "linked");
+    const ancestorLink = join(root, "ancestor-alias");
+    const other = join(root, "other");
+    mkdirSync(cwd);
+    mkdirSync(other);
+    mkdirSync(join(cwd, "child"));
+    mkdirSync(join(other, "child"));
+    symlinkSync(cwd, linked);
+    symlinkSync(cwd, ancestorLink);
+    const script = String.raw`
+      import { createInterface } from "node:readline";
+      const [, canonical, previous, other, aliasChild] = process.argv;
+      let sessionId;
+      for await (const line of createInterface({input:process.stdin})) {
+        const {id,method,params} = JSON.parse(line);
+        const send = data => console.log(JSON.stringify({jsonrpc:"2.0",...data}));
+        const reply = result => send({id,result});
+        if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
+        if (method === "session/list") reply({sessions:[
+          {sessionId:"prior",cwd:previous}, {sessionId:"outside",cwd:other}, {sessionId:"parent-alias",cwd:aliasChild},
+        ]
+          .filter(entry => params.cwd === undefined || entry.cwd === params.cwd)});
+        if (method === "session/resume" || method === "session/new") {
+          if (params.cwd !== canonical) process.exit(3);
+          sessionId = params.sessionId ?? "new";
+          reply({sessionId});
+        }
+        if (method === "session/prompt") {
+          send({method:"session/update",params:{sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:sessionId}}}});
+          reply({stopReason:"end_turn"});
+        }
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script,
+      cwd, linked, other, join(ancestorLink, "child")] };
+    const linkedOptions = { ...options, cwd: linked };
+    const movedOptions = { ...options, cwd, previousCwd: linked };
+    const external = { sessionId: "prior", requireListed: true };
+    const previouslyDelivered = { sessionId: "prior", requireListed: false, previouslyDelivered: true };
+    assert.deepEqual((await listToolSessions(tool, linkedOptions)).sessions, []);
+    await assert.rejects(runTool(tool, { ...linkedOptions, resume: external }), /会话不在当前项目/);
+    assert.deepEqual((await listToolSessions(tool, movedOptions)).sessions.map(item => item.sessionId), ["prior"]);
+    assert.equal((await runTool(tool, {
+      ...movedOptions, resume: external,
+    })).sessionId, "prior");
+    assert.equal((await runTool(tool, {
+      ...options, cwd, resume: previouslyDelivered,
+    })).sessionId, "prior");
+    await assert.rejects(runTool(tool, {
+      ...linkedOptions, resume: { sessionId: "outside", requireListed: true },
+    }), /会话不在当前项目/);
+    assert.equal((await runTool(tool, linkedOptions)).sessionId, "new");
+    unlinkSync(linked);
+    assert.deepEqual((await listToolSessions(tool, { ...options, cwd })).sessions, []);
+    assert.deepEqual((await listToolSessions(tool, movedOptions)).sessions.map(item => item.sessionId), ["prior"]);
+    assert.equal((await runTool(tool, {
+      ...movedOptions, resume: { sessionId: "prior", requireListed: true },
+    })).sessionId, "prior");
+
+    symlinkSync(other, linked);
+    unlinkSync(ancestorLink);
+    symlinkSync(other, ancestorLink);
+    const retargeted = { ...options, cwd: other };
+    assert.deepEqual((await listToolSessions(tool, retargeted)).sessions.map(item => item.sessionId), ["outside"]);
+    assert.deepEqual((await listToolSessions(tool, { ...options, cwd: join(other, "child") })).sessions, []);
+    await assert.rejects(runTool(tool, { ...retargeted, resume: external }), /会话不在当前项目/);
+    await assert.rejects(runTool(tool, { ...options, cwd: join(other, "child"),
+      resume: { sessionId: "parent-alias", requireListed: true } }), /会话不在当前项目/);
+    assert.deepEqual((await listToolSessions(tool, movedOptions)).sessions, []);
+    await assert.rejects(runTool(tool, { ...movedOptions, resume: external }), /会话不在当前项目/);
+    await assert.rejects(runTool(tool, { ...movedOptions, resume: previouslyDelivered }), /会话不在当前项目/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("仅有 load 能力时恢复会话，旧答复不计入本轮结果", async () => {
+  assert.deepEqual(await runTool(resumableTool("load"), {
+    ...options, resume: { sessionId: "prior", requireListed: false },
+  }), { text: "续聊结果", sessionId: "prior" });
+});
+
+test("迁移项目先定向查找当前和旧目录，旧目录不可查询时继续验证", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "windrose-resume-moved-")));
+  try {
+    const cwd = join(root, "project");
+    const alias = join(root, "linked-project");
+    const missing = join(root, "previous-project");
+    mkdirSync(cwd);
+    symlinkSync(cwd, alias);
+    const script = String.raw`
+      import { createInterface } from "node:readline";
+      const [, canonical, previous, missing, target] = process.argv;
+      const entry = sessionId => ({sessionId, cwd: sessionId === "canonical" ? canonical : sessionId === "linked" ? previous : missing});
+      for await (const line of createInterface({input:process.stdin})) {
+        const {id,method,params} = JSON.parse(line);
+        const send = data => console.log(JSON.stringify({jsonrpc:"2.0", ...data}));
+        const reply = result => send({id,result});
+        if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
+        if (method === "session/list") {
+          if (params.cwd === canonical) reply({sessions:[entry("canonical")]});
+          else if (params.cwd === previous) reply({sessions:[entry("linked")]});
+          else if (params.cwd === missing) send({id,error:{code:-32002,message:"Resource not found"}});
+          else {
+            const page = Number(params.cursor ?? 1);
+            const found = target === "moved" || page === 9;
+            reply(found ? {sessions:[entry(target)]} : {sessions:[],nextCursor:String(page+1)});
+          }
+        }
+        if (method === "session/resume") {
+          if (params.cwd !== canonical || params.sessionId !== target) process.exit(2);
+          reply({sessionId:target});
+        }
+        if (method === "session/prompt") {
+          send({method:"session/update",params:{sessionId:target,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:target}}}});
+          reply({stopReason:"end_turn"});
+        }
+      }
+    `;
+    for (const [sessionId, previousCwd] of [["canonical", alias], ["linked", alias], ["moved", missing]]) {
+      const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, cwd, alias, missing, sessionId] };
+      assert.deepEqual(await runTool(tool, {
+        ...options, cwd, previousCwd, resume: { sessionId, requireListed: true },
+      }), { sessionId, text: sessionId });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("恢复会话时限制全局分页和单次查询时间", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-resume-limit-"));
+  try {
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { dirname } from "node:path";
+      import { createInterface } from "node:readline";
+      const [, log, scenario] = process.argv;
+      for await (const line of createInterface({input:process.stdin})) {
+        const {id,method,params} = JSON.parse(line);
+        if (id === undefined) continue;
+        const reply = result => console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+        appendFileSync(log, method + "\n");
+        if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
+        if (method === "session/list") {
+          if (params.cwd) reply({sessions:[]});
+          else if (scenario === "paged") {
+            const page = Number(params.cursor ?? 0);
+            reply({sessions:[{sessionId:"missing",cwd:dirname(process.cwd())}],nextCursor:page === 200 ? undefined : String(page + 1)});
+          }
+        }
+      }
+    `;
+    for (const scenario of ["paged", "stalled"]) {
+      const log = join(root, scenario);
+      const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, scenario] };
+      const diagnostics: ResumeFailureDiagnostic[] = [];
+      await assert.rejects(runTool(tool, {
+        ...options, timeoutMs: 5000, resume: { sessionId: "missing", requireListed: true },
+        onResumeFailure: diagnostic => diagnostics.push(diagnostic),
+      }), /会话验证超出查找限制/);
+      assert.equal(diagnostics.length, 1);
+      assert.equal(diagnostics[0].method, "session/list");
+      assert.equal(diagnostics[0].kind, "lookup_limit");
+      assert.equal(diagnostics[0].lookupScope, "global");
+      assert.equal(diagnostics[0].globalLookupTimedOut, scenario === "stalled");
+      const requests = readFileSync(log, "utf8").trim().split("\n");
+      assert.ok(requests.length < 20);
+      assert.ok(requests.slice(1).every(method => method === "session/list"));
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("项目发现对每种原始路径只读取一次，并合并同目录别名", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "windrose-discovery-paths-")));
+  try {
+    const cwd = join(root, "project");
+    const alias = join(root, "alias");
+    const missing = join(root, "missing");
+    mkdirSync(cwd);
+    symlinkSync(cwd, alias);
+    const script = String.raw`
+      import { createInterface } from "node:readline";
+      const paths = process.argv.slice(1);
+      for await (const line of createInterface({input:process.stdin})) {
+        const {id,method,params} = JSON.parse(line);
+        const reply = result => console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+        if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{}}}});
+        if (method === "session/list") reply({
+          sessions:Array.from({length:90}, (_,i) => ({sessionId:(params.cursor ?? "first")+i,cwd:paths[i % paths.length]})),
+          nextCursor:params.cursor ? undefined : "next",
+        });
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, cwd, alias, missing] };
+    const native = realpathSync.native;
+    const calls = t.mock.method(realpathSync, "native", (...args: Parameters<typeof native>) => native(...args)).mock;
+    assert.deepEqual(await discoverToolDirectories(tool, options), {
+      supported: true, directories: [{ cwd }], truncated: false,
+    });
+    assert.deepEqual(calls.calls.map(call => call.arguments[0]).filter(path => [cwd, alias, missing].includes(String(path))),
+      [cwd, alias, missing]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("拒绝指向非法规范路径的合法项目别名", () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-invalid-canonical-"));
+  try {
+    const invalid = join(root, "invalid\nproject");
+    const alias = join(root, "alias");
+    mkdirSync(invalid);
+    symlinkSync(invalid, alias);
+    assert.equal(identifyProjectDirectory(alias), undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Hermes 仅对不同的存储路径调用目录匹配器", () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-hermes-distinct-"));
+  const database = join(root, "state.db");
+  try {
+    const db = new DatabaseSync(database);
+    try {
+      db.exec(`CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, cwd TEXT, source TEXT, created_source TEXT, title TEXT,
+        started_at REAL, last_activity_at REAL, hidden INTEGER, archived INTEGER,
+        message_count INTEGER, parent_session_id TEXT
+      );
+      WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM rows WHERE n < 1000)
+      INSERT INTO sessions SELECT n, '/project/' || (n % 10), 'local', 'acp', 'title', n, n, 0, 0, 1, NULL FROM rows;
+      INSERT INTO sessions VALUES
+        ('hidden', '/project/2', 'local', 'acp', 'hidden', 2000, 2000, 1, 0, 1, NULL),
+        ('archived', '/project/2', 'local', 'acp', 'archived', 2000, 2000, 0, 1, 1, NULL),
+        ('child', '/project/2', 'local', 'acp', 'child', 2000, 2000, 0, 0, 1, '12'),
+        ('outside', '/project/2', 'local', 'cli', 'outside', 2000, 2000, 0, 0, 1, NULL),
+        ('case', '/Project/2', 'local', 'acp', 'case', 2000, 2000, 0, 0, 1, NULL),
+        ('null-path', NULL, 'local', 'acp', 'null path', 2000, 2000, 0, 0, 1, NULL);`);
+    } finally {
+      db.close();
+    }
+    const checked: unknown[] = [];
+    const matchesDirectory = (cwd: unknown) => {
+      checked.push(cwd);
+      return typeof cwd === "string" && cwd.toLowerCase() === "/project/2";
+    };
+    const rows = readHermesSessions(database, 0, matchesDirectory);
+    assert.equal(rows.length, 51);
+    assert.deepEqual(rows.slice(0, 2).map(row => row.sessionId), ["case", "992"]);
+    assert.equal(checked.length, 11);
+    assert.equal(new Set(checked).size, 11);
+    const second = readHermesSessions(database, 50, matchesDirectory);
+    const indexedDb = new DatabaseSync(database);
+    try {
+      indexedDb.exec(`CREATE INDEX idx_sessions_source ON sessions (source);
+        CREATE INDEX "cwd ""fixture" ON sessions (cwd DESC, started_at);`);
+    } finally {
+      indexedDb.close();
+    }
+    checked.length = 0;
+    assert.deepEqual(readHermesSessions(database, 0, matchesDirectory), rows);
+    assert.equal(checked.length, 11);
+    assert.equal(new Set(checked).size, 11);
+    assert.deepEqual(readHermesSessions(database, 50, matchesDirectory), second);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("恢复出错或工具返回其他会话时停止，不新开会话", async () => {
+  const resume = { sessionId: "prior", requireListed: false };
+  const diagnostics: ResumeFailureDiagnostic[] = [];
+  const attached = { ...options, resume, onResumeFailure: (diagnostic: ResumeFailureDiagnostic) => diagnostics.push(diagnostic) };
+  await assert.rejects(runTool(resumableTool("rejected"), attached), error => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /恢复会话失败/);
+    assert.doesNotMatch(error.message, /provider secret/);
+    assert.notEqual((error as { requiresCheck?: boolean }).requiresCheck, true);
+    return true;
+  });
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].method, "session/resume");
+  assert.equal(diagnostics[0].lookupScope, "project");
+  assert.equal(diagnostics[0].kind, "request_rejected");
+  assert.equal(diagnostics[0].rpcCode, -32603);
+  assert.equal(diagnostics[0].exitCode, null);
+  assert.equal(diagnostics[0].signal, null);
+  assert.ok(diagnostics[0].elapsedMs >= diagnostics[0].methodElapsedMs!);
+  assert.doesNotMatch(JSON.stringify(diagnostics[0]), /provider secret|private credential|Say hello|prior/);
+  await runTool(resumableTool("load"), attached);
+  await assert.rejects(runTool(resumableTool("resume"), {
+    ...attached,
+    onReady() { throw new Error("恢复成功后终止探测"); },
+  }));
+  assert.equal(diagnostics.length, 1);
+  await assert.rejects(runTool(resumableTool("different"), { ...options, resume }), /工具恢复了不同的会话/);
+});
+
+test("恢复时 ACP 退出保留进程状态，诊断记录失败也不影响页面错误", async () => {
+  const diagnostics: ResumeFailureDiagnostic[] = [];
+  await assert.rejects(runTool(resumableTool("exit"), {
+    ...options, resume: { sessionId: "prior", requireListed: true },
+    onResumeFailure(diagnostic) {
+      diagnostics.push(diagnostic);
+      throw new Error("诊断写入失败");
+    },
+  }), /工具恢复会话失败（退出码 7）/);
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].method, "session/resume");
+  assert.equal(diagnostics[0].kind, "connection_closed");
+  assert.equal(diagnostics[0].exitCode, 7);
+  assert.equal(diagnostics[0].rpcCode, null);
+});
+
+test("恢复失败时只记录 active writer 的白名单类别，不记录原始详情", async () => {
+  const diagnostics: ResumeFailureDiagnostic[] = [];
+  await assert.rejects(runTool(resumableTool("active_writer"), {
+    ...options, resume: { sessionId: "prior", requireListed: true },
+    onResumeFailure: diagnostic => diagnostics.push(diagnostic),
+  }), /工具恢复会话失败（ACP 通信失败）/);
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].kind, "thread_active_writer");
+  assert.equal(diagnostics[0].method, "session/resume");
+  assert.equal(diagnostics[0].rpcCode, -32600);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private active owner|private thread|Invalid request/);
+});
+
+test("Hermes 补列同档案、同项目的 ACP 会话，过滤归档、隐藏及其他入口", async () => {
+  const profile = mkdtempSync(join(tmpdir(), "windrose-hermes-profile-"));
+  const database = join(profile, "state.db");
+  try {
+    const db = new DatabaseSync(database);
+    const previousCwd = join(profile, "moved-project");
+    const excludedCwd = join(profile, "excluded-project");
+    const linkedCwd = join(profile, "alias-project");
+    mkdirSync(excludedCwd);
+    symlinkSync(excludedCwd, linkedCwd);
+    const caseVariant = options.cwd.toUpperCase();
+    const stableCwd = existsSync(caseVariant) && realpathSync.native(caseVariant) === realpathSync.native(options.cwd)
+      ? caseVariant : options.cwd;
+    try {
+      db.exec(`CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, cwd TEXT, source TEXT, created_source TEXT, title TEXT,
+        started_at REAL, last_activity_at REAL, hidden INTEGER, archived INTEGER,
+        message_count INTEGER, parent_session_id TEXT
+      )`);
+      const add = db.prepare("INSERT INTO sessions VALUES (?, ?, 'local', ?, ?, 1, ?, ?, ?, 2, NULL)");
+      // Unrelated newer rows must not consume the project's pagination.
+      for (let index = 0; index < 51; index++) {
+        add.run(`other-${index}`, dirname(options.cwd), "acp", "其他项目", 100 + index, 0, 0);
+      }
+      for (let index = 0; index < 50; index++) {
+        add.run(`local-${index}`, index === 0 ? stableCwd : options.cwd, "acp", "本地会话", 10 + index, 0, 0);
+      }
+      add.run("retargeted", linkedCwd, "acp", "曾属于另一个项目的别名", 201, 0, 0);
+      add.run("moved-session", previousCwd, "acp", "旧路径会话", 99, 0, 0);
+      add.run("prior", options.cwd, "acp", "原生列表已返回", 99, 0, 0);
+      add.run("archived", options.cwd, "acp", "归档", 99, 0, 1);
+      add.run("hidden", options.cwd, "acp", "隐藏", 99, 1, 0);
+      add.run("unrelated", options.cwd, "cli", "其他入口", 99, 0, 0);
+      add.run("archived-project", excludedCwd, "acp", "归档项目", 200, 0, 1);
+      add.run("hidden-project", excludedCwd, "acp", "隐藏项目", 200, 1, 0);
+      add.run("other-entry", excludedCwd, "cli", "其他入口项目", 200, 0, 0);
+    } finally {
+      db.close();
+    }
+    const env = { HERMES_HOME: profile };
+    const tool = { ...resumableTool("hermes"), env };
+    const discovery = await discoverToolDirectories(tool, options);
+    assert.deepEqual(discovery, { supported: true,
+      directories: [{ cwd: realpathSync.native(options.cwd) }, { cwd: realpathSync.native(excludedCwd) },
+        { cwd: realpathSync.native(dirname(options.cwd)) }],
+      truncated: false });
+    const pointedAt = { ...options, cwd: realpathSync.native(excludedCwd) };
+    assert.ok(!(await listToolSessions(tool, pointedAt)).sessions.some(session => session.sessionId === "retargeted"));
+    await assert.rejects(runTool(tool, { ...pointedAt, resume: { sessionId: "retargeted", requireListed: true } }),
+      /会话不在当前项目/);
+    const first = await listToolSessions(tool, options);
+    assert.equal(first.sessions.length, 50);
+    assert.equal(first.sessions[0].title, "已有会话");
+    assert.ok(first.nextCursor);
+    const next = await listToolSessions(tool, { ...options, cursor: first.nextCursor });
+    assert.deepEqual(next.sessions.map(item => item.sessionId), ["local-0"]);
+    assert.ok(next.nextCursor);
+    assert.deepEqual(await listToolSessions(tool, { ...options, cursor: next.nextCursor }), {
+      sessions: [], nextCursor: undefined,
+    });
+    assert.deepEqual(await runTool(tool, {
+      ...options, resume: { sessionId: "local-0", requireListed: true },
+    }), { text: "续聊结果", sessionId: "local-0" });
+    for (const sessionId of ["other-0", "archived", "hidden", "unrelated"]) {
+      await assert.rejects(runTool(tool, { ...options, resume: { sessionId, requireListed: true } }),
+        /会话不在当前项目/);
+    }
+    const movedOptions = { ...options, previousCwd };
+    assert.ok((await listToolSessions(tool, movedOptions)).sessions.some(session => session.sessionId === "moved-session"));
+    assert.equal((await runTool(tool, {
+      ...movedOptions, resume: { sessionId: "moved-session", requireListed: true },
+    })).sessionId, "moved-session");
+    const foreignAgent = { ...resumableTool("resume"), env };
+    await assert.rejects(runTool(foreignAgent, {
+      ...options, resume: { sessionId: "local-0", requireListed: true },
+    }), /会话不在当前项目/);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+});
+
+function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" | "telemetry" | "legacy" | "private-settings", log?: string) {
+  const script = String.raw`
+    import { appendFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    const [, mode, log] = process.argv;
+    const isHermes = mode.startsWith("hermes");
+    let model = mode === "private-settings" ? "sk-secret-fixture" : "quick";
+    let reasoning = "low";
+    let fast = "off";
+    const choices = values => values.map(value => ({ value, name: value }));
+    const config = () => [
+      { id: "provider_model", name:"Model", category: "model", type: "select", currentValue: model,
+        options: [{ group: "provider", name: "Provider", options: choices(["quick", "think"]) }] },
+      { id: "thinking", name:"Thinking", category: "thought_level", type: "select", currentValue: reasoning,
+        options: choices(model === "quick" ? ["low"] : ["high", "max"]) },
+      ...(mode === "telemetry" ? [
+        { id:"fast-mode", name:"Fast", type:"select", currentValue:fast, options:choices(["off","on"]) },
+        { id:"mode", name:"权限", type:"select", currentValue:"normal", options:choices(["normal","full"]) },
+      ] : []),
+    ];
+    const setup = () => isHermes || mode === "legacy" ? { models: { currentModelId:"demo:" + model, availableModels:choices(["quick","think"])
+      .map(value => ({modelId:"demo:" + value.value,name:value.name})) } } : {configOptions:config()};
+    let sessionId = "fresh";
+    const send = message => console.log(JSON.stringify({jsonrpc:"2.0",...message}));
+    const message = text => send({method:"session/update",params:{
+      sessionId, update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text}},
+    }});
+    for await (const line of createInterface({input:process.stdin})) {
+      const {id,method,params} = JSON.parse(line);
+      const reply = result => send({id,result});
+      if (log) appendFileSync(log, method + " " + (params?.value ?? params?.prompt?.[0]?.text ?? "") + "\n");
+      if (method === "initialize") reply({
+        protocolVersion:1, agentInfo:isHermes ? {name:"hermes-agent",version:"0.22.3"}
+          : mode === "telemetry" ? {name:"@agentclientprotocol/codex-acp",version:"2.9.0"} : undefined,
+        agentCapabilities:{sessionCapabilities:{list:{},resume:{},close:{}}},
+      });
+      if (method === "session/new") reply({sessionId,...setup()});
+      if (method === "session/close") reply({});
+      if (method === "session/list") reply({sessions:[{sessionId:"selected",cwd:process.cwd()}]});
+      if (method === "session/resume") {
+        sessionId = params.sessionId;
+        model = "think";
+        reasoning = isHermes ? "none" : "high";
+        reply(setup());
+      }
+      if (method === "session/set_config_option") {
+        if (mode !== "refused") {
+          if (params.configId === "provider_model") {
+            model = params.value;
+            reasoning = model === "quick" ? "low" : "high";
+          } else if (params.configId === "fast-mode") fast = params.value;
+          else reasoning = params.value;
+        }
+        message("配置确认，不属于正文");
+        reply({configOptions:config()});
+      }
+      if (method === "session/set_model") {
+        if (mode !== "hermes-deferred") model = params.modelId.split(":")[1];
+        message("模型确认，不属于正文");
+        reply({});
+      }
+      if (method === "session/prompt") {
+        const input = params.prompt[0].text;
+        if (mode === "telemetry") {
+          const update = value => send({method:"session/update",params:{sessionId,update:value}});
+          update({sessionUpdate:"usage_update",used:800,size:4000});
+          update({sessionUpdate:"usage_update",used:125,size:4000,cost:{amount:0.02,currency:"USD"}});
+          update({sessionUpdate:"tool_call",toolCallId:"id1",title:"状态测试",status:"completed"});
+          message(fast);
+          reply({stopReason:"end_turn",usage:{inputTokens:100,outputTokens:25,totalTokens:125,
+            cachedReadTokens:80,thoughtTokens:3,private:"SECRET"}});
+          continue;
+        }
+        switch (input) {
+          case "/model":
+            message("Current model: " + model + "\nProvider: demo\n");
+            break;
+          case "/reasoning":
+            message("**Effort:** " + String.fromCharCode(96) + (reasoning === "none" ? "none (disabled)" : reasoning) + String.fromCharCode(96) +
+              " /reasoning <none|minimal|low|medium|high|xhigh|max|ultra|reset|show|hide>");
+            break;
+          case "/reasoning high":
+            reasoning = "high";
+            message("Reasoning effort set to " + String.fromCharCode(96) + reasoning + String.fromCharCode(96) + " (session only)");
+            break;
+          default: message(model + "/" + reasoning + " " + sessionId);
+        }
+        reply({stopReason:"end_turn"});
+      }
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script, mode, log ?? ""] };
+}
+
+test("读取分组模型和模型对应的推理强度，关闭空会话且不发送任务", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-settings-check-"));
+  try {
+    const log = join(directory, "calls");
+    const tool = settingsTool("native", log);
+    const catalog = await readToolSettings(tool, { ...options, modelId: "think" });
+    assert.deepEqual(catalog, {
+      model: { currentValue: "think", choices: [
+        { value: "quick", label: "quick · Provider" }, { value: "think", label: "think · Provider" },
+      ] },
+      reasoning: { currentValue: "high", choices: [{ value: "high", label: "high" }, { value: "max", label: "max" }] },
+      extras: [],
+    });
+    assert.deepEqual(readFileSync(log, "utf8").trimEnd().split("\n"), [
+      "initialize ", "session/new ", "session/set_config_option think", "session/close",
+    ]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("DeepSeek 模型探测隔离会话存储并保留原有启动参数", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-dsh-settings-"));
+  try {
+    const bin = join(directory, "lib", "bin.js");
+    const storage = join(directory, "sessions");
+    const log = join(directory, "launch");
+    mkdirSync(dirname(bin));
+    writeFileSync(join(directory, "package.json"), JSON.stringify({
+      name: "@deepseek-ai/dsh", type: "module", bin: { dsh: "lib/bin.js" },
+    }));
+    const script = String.raw`#!/usr/bin/env node
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+const args = process.argv.slice(2);
+const legacy = process.env.DSH_FIXTURE_STORAGE;
+const patchIndex = args.lastIndexOf("--patch");
+const patch = patchIndex > 1 ? args[patchIndex + 1] : undefined;
+const store = patch ? JSON.parse(readFileSync(patch, "utf8").match(/^    root: (.*)$/m)[1]) : legacy;
+for await (const line of createInterface({input:process.stdin})) {
+  const {id,method,params} = JSON.parse(line);
+  const reply = result => console.log(JSON.stringify({jsonrpc:"2.0",id,result}));
+  const session = join(store, "probe");
+  if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{},close:{}}}});
+  if (method === "session/new") {
+    writeFileSync(process.env.DSH_FIXTURE_LOG, JSON.stringify({args,store,patch,cwd:params.cwd}));
+    mkdirSync(store, {recursive:true});
+    writeFileSync(session, params.cwd);
+    reply({sessionId:"probe",configOptions:[{id:"model",category:"model",name:"Model",type:"select",
+      currentValue:"demo",options:[{value:"demo",name:"Demo"}]}]});
+  }
+  if (method === "session/list") reply({sessions:existsSync(session) ? [{sessionId:"probe",cwd:readFileSync(session,"utf8")}] : []});
+  if (method === "session/close") reply({});
+}
+`;
+    writeFileSync(bin, script, { mode: 0o755 });
+    const tool = {
+      command: bin,
+      args: ["acp", "--patch", "existing.yml", "--", "inner-option"],
+      env: { DSH_FIXTURE_STORAGE: storage, DSH_FIXTURE_LOG: log },
+    };
+    const settings = await readToolSettings(tool, { ...options, cwd: directory });
+    assert.equal(settings.model?.currentValue, "demo");
+    assert.deepEqual((await listToolSessions(tool, { ...options, cwd: directory })).sessions, []);
+    const call = JSON.parse(readFileSync(log, "utf8"));
+    assert.equal(call.cwd, directory);
+    assert.deepEqual(call.args, ["acp", "--patch", "existing.yml", "--patch", call.patch, "--", "inner-option"]);
+    assert.equal(existsSync(dirname(call.store)), false);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("额外会话选择只暴露允许项，实际应用后采集轮次用量和上下文", async () => {
+  const tool = settingsTool("telemetry");
+  const { extras } = await readToolSettings(tool, options);
+  assert.deepEqual(extras, [{
+    id: "fast-mode", label: "快速模式", currentValue: "off",
+    choices: [{ value: "off", label: "off" }, { value: "on", label: "on" }],
+  }]);
+  let telemetry: ToolTelemetry | undefined;
+  assert.deepEqual(await runTool(tool, {
+    ...options,
+    settings: { sessionOptions: { "fast-mode": "on" } },
+    onTelemetry: sample => { telemetry = sample; },
+  }), { text: "on", sessionId: "fresh" });
+  assert.ok(telemetry);
+  const { firstOutputMs, ...usage } = telemetry;
+  assert.ok(firstOutputMs !== undefined && firstOutputMs >= 0);
+  assert.deepEqual(usage, {
+    context: { used: 125, size: 4000 },
+    cost: { amount: 0.02, currency: "USD", scope: "session" },
+    toolCalls: 1, tokenScope: "turn",
+    tokens: { inputTokens: 100, outputTokens: 25, totalTokens: 125, cachedReadTokens: 80, thoughtTokens: 3 },
+    sessionSettings: { modelId: "quick", reasoningEffort: "low", source: "ACP" },
+  });
+  await assert.rejects(runTool(tool, {
+    ...options, settings: { sessionOptions: { mode: "full" } },
+  }), /所选会话选项在当前工具中不可用/);
+});
+
+test("按模型后强度的顺序配置新会话，省略选项时沿用恢复的设置", async () => {
+  const tool = settingsTool("native");
+  const settings = { modelId: "think", reasoningEffort: "max" };
+  assert.deepEqual(await runTool(tool, { ...options, settings }), { text: "think/max fresh", sessionId: "fresh" });
+  const resume = { sessionId: "selected", requireListed: true };
+  let telemetry: ToolTelemetry | undefined;
+  assert.deepEqual(await runTool(tool, { ...options, resume, onTelemetry: sample => { telemetry = sample; } }),
+    { text: "think/high selected", sessionId: "selected" });
+  assert.deepEqual(telemetry?.sessionSettings, { modelId: "think", reasoningEffort: "high", source: "ACP" });
+  assert.deepEqual(await runTool(tool, { ...options, resume, settings: { reasoningEffort: "max" } }),
+    { text: "think/max selected", sessionId: "selected" });
+});
+
+test("未知模型、不适用的强度或未确认的写入都不会投递任务正文", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-settings-rejected-"));
+  try {
+    const log = join(directory, "calls");
+    await assert.rejects(runTool(settingsTool("native", log), {
+      ...options, settings: { modelId: "unlisted" },
+    }), /所选模型在当前工具会话中不可用/);
+    await assert.rejects(runTool(settingsTool("native", log), {
+      ...options, settings: { modelId: "think", reasoningEffort: "low" },
+    }), /所选推理强度在当前会话模型中不可用/);
+    await assert.rejects(runTool(settingsTool("refused", log), {
+      ...options, settings: { modelId: "think" },
+    }), /工具未确认已应用选项/);
+    assert.doesNotMatch(readFileSync(log, "utf8"), /session\/prompt/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Hermes 同会话模型与推理控制不进入任务结果", async () => {
+  const tool = settingsTool("hermes");
+  const catalog = await readToolSettings(tool, options);
+  assert.equal(catalog.model?.currentValue, "demo:quick");
+  assert.equal(catalog.reasoning?.currentValue, "low");
+  assert.ok(catalog.reasoning?.choices.some(choice => choice.value === "high"));
+  let telemetry: ToolTelemetry | undefined;
+  assert.deepEqual(await runTool(tool, {
+    ...options, settings: { modelId: "demo:think", reasoningEffort: "high" },
+    onTelemetry: sample => { telemetry = sample; },
+  }), { text: "think/high fresh", sessionId: "fresh" });
+  assert.deepEqual(telemetry?.sessionSettings, { modelId: "demo:think", reasoningEffort: "high", source: "ACP" });
+  assert.deepEqual(await runTool(tool, {
+    ...options, resume: { sessionId: "selected", requireListed: true }, settings: { reasoningEffort: "high" },
+  }), { text: "think/high selected", sessionId: "selected" });
+  await assert.rejects(runTool(tool, {
+    ...options, settings: { reasoningEffort: "high --global" },
+  }), /所选推理强度在当前会话模型中不可用/);
+  await assert.rejects(runTool(settingsTool("hermes-deferred"), {
+    ...options, settings: { modelId: "demo:think" },
+  }), /Hermes 未确认已应用所选模型/);
+});
+
+test("旧版接口未确认的模型切换和疑似凭据的设置不会被记录", async () => {
+  let telemetry: ToolTelemetry | undefined;
+  const onTelemetry = (sample: ToolTelemetry) => { telemetry = sample; };
+  await runTool(settingsTool("legacy"), { ...options, onTelemetry });
+  assert.deepEqual(telemetry?.sessionSettings, { modelId: "demo:quick", source: "ACP" });
+  await runTool(settingsTool("legacy"), { ...options, onTelemetry, settings: { modelId: "demo:think" } });
+  assert.equal(telemetry?.sessionSettings, undefined);
+  await runTool(settingsTool("private-settings"), { ...options, onTelemetry });
+  assert.deepEqual(telemetry?.sessionSettings, { reasoningEffort: "low", source: "ACP" });
+});
+
+test("collects visible answer chunks and reports startup", async () => {
+  const lifecycle: (string | number)[] = [];
+  const result = await runTool(fakeTool("normal"), {
+    ...options,
+    onSpawn: pid => lifecycle.push(pid),
+    onReady: () => lifecycle.push("ready"),
+    onStage: stage => lifecycle.push(stage),
+    onVisibleText: text => lifecycle.push(text),
+  });
+  assert.equal(result.text, "Hello world");
+  assert.equal(typeof lifecycle[0], "number");
+  assert.deepEqual(lifecycle.slice(1), ["creating_session", "ready", "running", "Hello", " world", "finishing"]);
+});
+
+test("does not publish a truncated answer", async () => {
+  await assert.rejects(runTool(fakeTool("truncated"), options), /max_tokens/);
+});
+
+test("结束轮次后空正文记作收尾失败，不要求核对执行终态", async () => {
+  const stages: string[] = [];
+  await assert.rejects(runTool(fakeTool("empty"), { ...options, onStage: value => stages.push(value) }), {
+    message: "工具未返回可交付文字", stage: "finishing", requiresCheck: false,
+  });
+  assert.equal(stages.at(-1), "finishing");
+});
+
+test("denies native permission requests requiring a person", async () => {
+  await assert.rejects(runTool(fakeTool("permission"), options), /需要人工处理/);
+});
+
+test("不限时执行仍在请求人工处理时有界停止", { timeout: 5_000 }, async () => {
+  await assert.rejects(runTool(fakeTool("permission_stall"), {
+    ...options, unlimitedExecution: true, timeoutMs: 700,
+  }), { message: "工具需要人工处理", stage: "running", requiresCheck: true });
+});
+
+test("不限时执行在适配器退出且子进程仍持有输出管道时仍可结束", { timeout: 5_000 }, async () => {
+  let pid = 0;
+  await assert.rejects(runTool(fakeTool("inherited_exit"), {
+    ...options, unlimitedExecution: true, onSpawn: value => { pid = value; },
+  }), { message: "工具执行失败（退出码 8）", stage: "running", requiresCheck: true });
+  assert.ok(pid > 0);
+  assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+});
+
+test("times out and cleans up a stalled ACP process", async () => {
+  let pid = 0;
+  await assert.rejects(runTool(fakeTool("timeout"), {
+    ...options, timeoutMs: 300, onSpawn: value => { pid = value; },
+  }), /执行超时/);
+  assert.ok(pid > 0);
+  assert.throws(() => process.kill(-pid, 0), { code: "ESRCH" });
+});
+
+test("reports startup exit code without forwarding stderr", async () => {
+  await assert.rejects(runTool(fakeTool("startup_exit"), options), error => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /初始化.*退出码 7/);
+    assert.equal((error as { stage?: string }).stage, "starting");
+    assert.doesNotMatch(error.message, /sensitive_fixture/);
+    assert.notEqual((error as { requiresCheck?: boolean }).requiresCheck, true);
+    return true;
+  });
+});
+
+test("requires review after a prompt was sent and the tool exited before its protocol result", async () => {
+  await assert.rejects(runTool(fakeTool("turn_exit"), options), error => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /执行.*退出码 8/);
+    assert.equal((error as { requiresCheck?: boolean }).requiresCheck, true);
+    assert.equal((error as { stage?: string }).stage, "running");
+    return true;
+  });
+});
+
+test("reports a missing provider key without returning provider error details", async () => {
+  await assert.rejects(runTool(fakeTool("missing_key"), options), error => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /需要身份认证/);
+    assert.doesNotMatch(error.message, /sensitive_fixture/);
+    assert.equal((error as { requiresCheck?: boolean }).requiresCheck, true);
+    return true;
+  });
+});
+
+test("requires review when a still-attributable descendant detached from the tool group", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-check-"));
+  const pidFile = join(directory, "pid");
+  try {
+    await assert.rejects(runTool(fakeTool("detached", pidFile), options), error => {
+      assert.ok(error instanceof Error);
+      assert.equal((error as { requiresCheck?: boolean }).requiresCheck, true);
+      assert.equal((error as { stage?: string }).stage, "finishing");
+      assert.ok(error.message.includes(readFileSync(pidFile, "utf8")));
+      return true;
+    });
+  } finally {
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+      }
+    }
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("publishes the answer after a detached helper closes with the tool", async () => {
+  assert.deepEqual(await runTool(fakeTool("helper"), options), { text: "Hello world" });
+});

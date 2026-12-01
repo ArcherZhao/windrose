@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Windrose · 清理安装服务</title>
+  </head>
+  <body style="font:1rem system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem">
+    <main>
+      <h1>清理 Windrose 安装服务</h1>
+      <p>移除当前入口的后台服务和通知订阅。任务、草稿和待核对记录仍可查阅。</p>
+      <button type="button" id="retire" hidden>清理安装服务</button>
+      <p id="retire-result" role="status"></p>
+      <a href="/">返回工作台</a>
+    </main>
+    <script type="module" src="/pwa/retire.mjs"></script>
+  </body>
+</html>

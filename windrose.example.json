@@ -1,0 +1,40 @@
+{
+  "port": 4317,
+  "databasePath": "./var/windrose.sqlite",
+  "webRoot": "./dist",
+  "timeoutMs": 120000,
+  "remoteProjectManagement": false,
+  "projects": [
+    {
+      "id": "example",
+      "name": "示例项目",
+      "cwd": "."
+    }
+  ],
+  "tools": [
+    {
+      "id": "codex",
+      "name": "Codex",
+      "command": "./node_modules/.bin/codex-acp",
+      "args": []
+    },
+    {
+      "id": "hermes",
+      "name": "Hermes Agent",
+      "command": "hermes-acp",
+      "args": []
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek Harness",
+      "command": "dsh",
+      "args": ["--profile", "acp"]
+    },
+    {
+      "id": "antigravity",
+      "name": "Antigravity",
+      "command": "agy",
+      "args": ["acp"]
+    }
+  ]
+}

@@ -1,0 +1,224 @@
+import assert from "node:assert/strict";
+import { createECDH, randomBytes } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { createApp, type ServiceConfig } from "./main.ts";
+import { createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
+import type { PushEvent } from "./push-store.ts";
+import { Store } from "./store.ts";
+
+function device(label: string, provider = "https://fcm.googleapis.com/fcm/send/") {
+  const key = createECDH("prime256v1");
+  key.generateKeys();
+  return { endpoint: provider + randomBytes(18).toString("hex"), label, keys: {
+    p256dh: key.getPublicKey().toString("base64url"), auth: randomBytes(16).toString("base64url"),
+  } };
+}
+
+async function fixture(t: TestContext) {
+  const directory = await mkdtemp(join(tmpdir(), "windrose-push-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  return {
+    port: 0, timeoutMs: 2000, databasePath: join(directory, "workstation.sqlite"),
+    projects: [{ id: "p", name: "Project", cwd: directory }],
+    tools: [{ id: "t", name: "Tool", command: process.execPath, args: [] }],
+  } satisfies ServiceConfig;
+}
+
+async function launch(config: ServiceConfig, sendPush: PushTransport) {
+  const app = createApp(config, { execute: async () => ({ text: "私有任务结果" }), sendPush });
+  const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+  return {
+    origin,
+    close: () => app.close(),
+    read: (path: string, headers?: HeadersInit) => fetch(origin + path, { headers }),
+    post: (path: string, body: object, headers: Record<string, string> = {}) => fetch(origin + path, {
+      method: "POST", headers: { Origin: origin, "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    }),
+  };
+}
+
+async function until(check: () => boolean | Promise<boolean>) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (await check()) return;
+    await delay(20);
+  }
+  assert.fail("未观察到预期推送或服务器状态");
+}
+
+test("工作机推送订阅同源、可撤销、只返回公开信息且重启保留 VAPID", async t => {
+  const base = await fixture(t);
+  const config = { ...base, pushVapidSubject: "mailto:operator@example.test" };
+  const deliveries: Array<{ event: PushEvent; endpoint: string; subject: string }> = [];
+  const transport: PushTransport = async (delivery, event, _identity, subject) => {
+    deliveries.push({ event, endpoint: delivery.endpoint, subject });
+    return 201;
+  };
+  const service = await launch(config, transport);
+  try {
+    const status = await service.read("/api/push");
+    assert.equal(status.headers.get("cache-control"), "no-store");
+    assert.equal((await service.read("/api/push", { "Sec-Fetch-Site": "cross-site" })).status, 403);
+    const initial = await status.json();
+    assert.deepEqual(Object.keys(initial).sort(), ["publicKey", "subscriptions"]);
+    assert.equal(Buffer.from(initial.publicKey, "base64url").length, 65);
+
+    const laptop = device("本机设备");
+    const phone = device("远端手机", "https://web.push.apple.com/");
+    for (const endpoint of ["http://fcm.googleapis.com/fcm/send/token", "https://127.0.0.1/push",
+      "https://web.push.apple.com.example.net/message", "https://owner@web.push.apple.com/message",
+      "https://web.push.apple.com:8000/message", "https://fcm.googleapis.com/anything"]) {
+      assert.equal((await service.post("/api/push/subscriptions", { ...laptop, endpoint })).status, 400);
+    }
+    assert.equal((await service.post("/api/push/subscriptions", { ...laptop, keys: {
+      ...laptop.keys, p256dh: Buffer.concat([Buffer.from([4]), Buffer.alloc(64)]).toString("base64url"),
+    } })).status, 400);
+    assert.equal((await service.post("/api/push/subscriptions", laptop, { Origin: "https://example.test" })).status, 403);
+    const localId = (await (await service.post("/api/push/subscriptions", laptop)).json()).id;
+    const remoteId = (await (await service.post("/api/push/subscriptions", phone)).json()).id;
+    assert.equal((await (await service.post("/api/push/subscriptions", laptop)).json()).id, localId);
+    const listed = await (await service.read("/api/push")).json();
+    assert.deepEqual(new Set(listed.subscriptions.map(({ id }: { id: string }) => id)), new Set([localId, remoteId]));
+    assert.doesNotMatch(JSON.stringify(listed), /fcm|push\.apple\.com|p256dh|privateKey/);
+    assert.deepEqual(await (await service.post("/api/push/subscriptions/revoke", { id: localId })).json(), { revoked: true });
+
+    const task = await (await service.post("/api/tasks", { projectId: "p", toolId: "t", instruction: "私有任务目标" },
+      { "Idempotency-Key": "push-test-task" })).json();
+    await until(() => deliveries.length === 1);
+    const { event, endpoint, subject } = deliveries[0];
+    assert.deepEqual(event, { eventId: event.eventId, type: "succeeded", taskId: task.taskId, assignmentId: task.assignmentId });
+    assert.equal(endpoint, phone.endpoint);
+    assert.equal(subject, "mailto:operator@example.test");
+    assert.doesNotMatch(JSON.stringify(event), /私有|https?:/);
+
+    await service.close();
+    const restarted = await launch(base, transport);
+    try {
+      const stopped = await (await restarted.read("/api/push")).json();
+      assert.equal(stopped.publicKey, null);
+      assert.equal(stopped.subscriptions[0].id, remoteId);
+      assert.equal((await restarted.post("/api/push/subscriptions", laptop)).status, 503);
+      const localTask = await (await restarted.post("/api/tasks",
+        { projectId: "p", toolId: "t", instruction: "暂停推送期间仍可派发" }, { "Idempotency-Key": "paused-push-task" })).json();
+      await until(async () => {
+        const response = await restarted.read(`/api/tasks/${localTask.taskId}`);
+        assert.equal(response.status, 200);
+        return (await response.json()).assignments[0].state === "succeeded";
+      });
+      using observer = new DatabaseSync(base.databasePath, { readOnly: true });
+      assert.equal(observer.prepare("SELECT count(*) AS count FROM push_events").get()!.count, 0);
+      assert.equal((await restarted.post("/api/push/subscriptions/revoke", { id: remoteId })).status, 200);
+    } finally { await restarted.close(); }
+
+    const resumed = await launch(config, transport);
+    try {
+      const final = await (await resumed.read("/api/push")).json();
+      assert.deepEqual(final, initial);
+      assert.equal(deliveries.length, 1);
+    } finally { await resumed.close(); }
+  } finally { await service.close(); }
+});
+
+test("无效的 VAPID subject 只暂停本机推送，显式关闭仍优先", async t => {
+  const config = await fixture(t);
+  for (const options of [
+    { pushVapidSubject: "https://owner:password@example.test" },
+    { pushVapidSubject: "http://example.test" },
+    { pushVapidSubject: "mailto:invalid" },
+    { pushVapidSubject: "https://example.test/push-contact", pushNotifications: false },
+  ]) {
+    const service = await launch({ ...config, ...options }, async () => assert.fail("已暂停期间不应投递"));
+    try {
+      assert.equal((await service.read("/api/health")).status, 200);
+      assert.deepEqual(await (await service.read("/api/push")).json(), { publicKey: null, subscriptions: [] });
+    } finally { await service.close(); }
+  }
+});
+
+test("推送事件保存在状态事务，停机后续发且失效端点自动撤销", async t => {
+  const config = { ...await fixture(t), pushVapidSubject: "https://example.test/push-contact" };
+  const store = new Store(config.databasePath);
+  const inactive = device("已失效设备");
+  const active = device("有效设备");
+  try {
+    store.push.subscribe(inactive);
+    store.push.subscribe(active);
+    const image = store.uploadImage("p", "fixture.png", "image/png", Buffer.from("fixture"));
+    const task = store.createTask("p", "t", "终态前同时写通知事件", undefined, undefined, undefined, image.imageId);
+    store.claim();
+    store.setRunning(task.assignmentId);
+    // Fail the final part of the real Store transaction after the state-update trigger runs.
+    using observer = new DatabaseSync(config.databasePath);
+    observer.exec(`CREATE TRIGGER fail_finish BEFORE DELETE ON input_image_blobs BEGIN SELECT RAISE(ABORT, 'fixture abort'); END;`);
+    assert.throws(() => store.succeed(task.assignmentId, "reply"), /fixture abort/);
+    assert.deepEqual(store.push.nextDelivery(Date.now()), undefined);
+    observer.exec("DROP TRIGGER fail_finish");
+    // Simulate a running tool being interrupted by a previous service process stopping.
+  } finally { store.close(); }
+
+  const firstAttempt = [] as PushEvent[];
+  const first = await launch(config, async (_delivery, event, _identity, _subject, signal) => {
+    firstAttempt.push(event);
+    await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return 503;
+  });
+  try { await until(() => firstAttempt.length === 1); } finally { await first.close(); }
+  assert.equal(firstAttempt[0].type, "needs_check");
+
+  const sent: Array<{ endpoint: string; event: PushEvent }> = [];
+  const second = await launch(config, async (delivery, event) => {
+    sent.push({ endpoint: delivery.endpoint, event });
+    return delivery.endpoint === inactive.endpoint ? 410 : 201;
+  });
+  try {
+    await until(() => sent.length === 2);
+    for (const { event } of sent) assert.deepEqual(event, firstAttempt[0]);
+    await until(async () => (await (await second.read("/api/push")).json()).subscriptions.length === 1);
+    const { subscriptions } = await (await second.read("/api/push")).json();
+    assert.equal(subscriptions[0].label, active.label);
+  } finally { await second.close(); }
+});
+
+test("推送重试到期停止，设备换钥时之前事件不发给新订阅", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const store = new Store(":memory:");
+  const browser = device("订阅");
+  const original = store.push.subscribe(readPushSubscription(browser))!;
+  const { assignmentId } = store.createTask("p", "t", "失败事件");
+  store.claim();
+  store.fail(assignmentId, "error", false);
+  const sent: PushEvent[] = [];
+  const push = createPushService(store.push, "https://example.test", async (_item, event) => {
+    sent.push(event);
+    return 503;
+  });
+  try {
+    push.wake();
+    await until(() => sent.length === 1);
+    await until(() => store.push.nextDelivery(Date.now()) === undefined);
+    t.mock.timers.setTime(Date.now() + 30_000);
+    push.wake();
+    await until(() => sent.length === 2);
+    assert.deepEqual(sent[0], sent[1]);
+    assert.equal(sent[1].type, "failed");
+    // An existing endpoint with a replacement browser key becomes a new subscription.
+    const replacement = store.push.subscribe({ ...device("更换后的订阅"), endpoint: browser.endpoint })!;
+    assert.notEqual(replacement.id, original.id);
+    const expired = store.createTask("p", "t", "过期后应丢弃");
+    store.claim();
+    store.fail(expired.assignmentId, "error", false);
+    assert.equal(store.push.nextDelivery(Date.now())?.assignmentId, expired.assignmentId);
+    t.mock.timers.setTime(Date.now() + 2 * 60 * 60 * 1000);
+    push.wake();
+    await until(() => !store.push.hasEvents());
+    assert.equal(sent.length, 2);
+  } finally {
+    await push.close();
+    store.close();
+  }
+});

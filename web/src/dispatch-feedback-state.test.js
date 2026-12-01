@@ -1,0 +1,45 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { reconcileDispatchFeedback } from "./dispatch-feedback-state.js";
+
+const live = {
+  taskId: "current",
+  assignmentId: "first",
+  stage: "running",
+  revision: 0,
+  startedAt: "2026-11-27T01:00:00Z",
+  serverTime: "2026-11-27T01:00:01Z",
+  truncated: false,
+};
+
+test("工作阶段与正文修订号不变时，工具活动仍能刷新", () => {
+  const first = reconcileDispatchFeedback(null, "current", live);
+  const reading = { kind: "read", status: "in_progress", at: "2026-11-27T01:00:01Z" };
+  const second = reconcileDispatchFeedback(first, "current", { ...live, activity: reading });
+  assert.notEqual(second, first);
+  assert.deepEqual(second.activity, reading);
+  assert.equal(second.preview, "");
+  const completed = { ...reading, status: "completed", at: "2026-11-27T01:00:02Z" };
+  const third = reconcileDispatchFeedback(second, "current", { ...live, activity: completed });
+  assert.notEqual(third, second);
+  assert.deepEqual(third.activity, completed);
+  assert.equal(reconcileDispatchFeedback(third, "current", { ...live, activity: { ...completed } }), third);
+});
+
+test("重连恢复当前活动并保留正文，切换任务时清除旧活动与正文", () => {
+  const activity = { kind: "edit", status: "in_progress", at: "2026-11-27T01:00:01Z" };
+  const first = reconcileDispatchFeedback(null, "current", { ...live, preview: "旧正文", activity });
+  const restored = reconcileDispatchFeedback({ ...first, stale: true }, "current", { ...live, activity });
+  assert.equal(restored.stale, false);
+  assert.equal(restored.preview, "旧正文");
+  const switched = reconcileDispatchFeedback(restored, "other", { ...live, assignmentId: "second" });
+  assert.equal(switched.preview, "");
+  assert.equal(switched.activity, undefined);
+});
+
+test("停止请求在阶段和正文修订号不变时仍会刷新", () => {
+  const first = reconcileDispatchFeedback(null, "current", live);
+  const stopping = reconcileDispatchFeedback(first, "current", { ...live, stopRequested: true });
+  assert.equal(stopping.stopRequested, true);
+  assert.equal(reconcileDispatchFeedback(stopping, "current", { ...live, stopRequested: true }), stopping);
+});

@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { pendingCommandStore } from "./pending-commands.js";
+import { workstationScope } from "./workstation-scope.js";
+
+function browserStorage(entries = []) {
+  const values = new Map(entries);
+  return {
+    get length() { return values.size; },
+    key: index => [...values.keys()][index],
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  };
+}
+
+test("旧待核对派单保留原幂等键、输入和状态，确认后从两种键下清除", () => {
+  const command = { key: "original", path: "/api/tasks", input: { projectId: "tessera", objective: "待核对" } };
+  const oldKey = "tessera.pending.original";
+  const newKey = "windrose.pending.original";
+  const storage = browserStorage([[oldKey, JSON.stringify(command)]]);
+  const pending = pendingCommandStore(workstationScope("/"), storage);
+
+  assert.deepEqual(pending.list(), [command]);
+  const updated = { ...command, imageRecovery: "verify" };
+  pending.save(updated);
+  assert.deepEqual(JSON.parse(storage.getItem(newKey)), updated);
+  assert.deepEqual(pending.list(), [updated]);
+  pending.remove(command.key);
+  assert.equal(storage.getItem(oldKey), null);
+  assert.deepEqual(pending.list(), []);
+});
+
+test("同源实例与本机待核对命令各自保留，无法把原命令写入另一个实例", () => {
+  const storage = browserStorage();
+  const macScope = workstationScope("/w/mac/");
+  const pcScope = workstationScope("/w/pc/");
+  const mac = pendingCommandStore(macScope, storage);
+  const pc = pendingCommandStore(pcScope, storage);
+  const local = pendingCommandStore(workstationScope("/"), storage);
+  const command = { key: "same-key", path: "/api/tasks", input: { projectId: "same-project" } };
+  const macCommand = { ...command, instanceId: "mac" };
+  const pcCommand = { ...command, instanceId: "pc" };
+
+  local.save(command);
+  mac.save(macCommand);
+  pc.save(pcCommand);
+  assert.deepEqual(local.list(), [command]);
+  assert.deepEqual(mac.list(), [macCommand]);
+  assert.deepEqual(pc.list(), [pcCommand]);
+  assert.throws(() => pc.save(macCommand), /实例/);
+  assert.throws(() => pc.save(command), /实例/);
+  assert.throws(() => local.save(macCommand), /实例/);
+
+  mac.remove(command.key);
+  assert.deepEqual(mac.list(), []);
+  assert.deepEqual(pc.list(), [pcCommand]);
+  assert.deepEqual(local.list(), [command]);
+
+  storage.setItem(pcScope.storageKey("pending.copy"), JSON.stringify({ ...macCommand, key: "copy" }));
+  assert.deepEqual(pc.list(), [pcCommand]);
+});
+
+test("同名代理实例的不同目标绑定不会复用或清除对方的回执", () => {
+  const storage = browserStorage();
+  const options = { targetBinding: "a".repeat(64), shareOrigin: "https://original.example" };
+  const original = workstationScope("/w/mac/", options);
+  const next = workstationScope("/w/mac/", { targetBinding: "b".repeat(64), shareOrigin: "https://next.example" });
+  const oldCommands = pendingCommandStore(original, storage);
+  const newCommands = pendingCommandStore(next, storage);
+  const directCommands = pendingCommandStore(workstationScope("/w/mac/"), storage);
+  const command = { key: "same", path: "/api/tasks", instanceId: "mac", targetBinding: options.targetBinding };
+
+  oldCommands.save(command);
+  assert.deepEqual(oldCommands.list(), [command]);
+  assert.deepEqual(newCommands.list(), []);
+  assert.deepEqual(directCommands.list(), []);
+  assert.throws(() => newCommands.save(command), /实例/);
+  assert.throws(() => directCommands.save(command), /实例/);
+  storage.setItem(next.storageKey("pending.same"), JSON.stringify(command));
+  assert.deepEqual(newCommands.list(), []);
+  newCommands.remove("same");
+  assert.deepEqual(oldCommands.list(), [command]);
+});
+
+test("只响应当前实例的待核对键和本机入口的旧键", () => {
+  const storage = browserStorage();
+  const mac = pendingCommandStore(workstationScope("/w/mac/"), storage);
+  const pc = pendingCommandStore(workstationScope("/w/pc/"), storage);
+  const local = pendingCommandStore(workstationScope("/"), storage);
+  const affects = (store, key) => store.affectsStorageEvent({ key, storageArea: storage });
+
+  assert.equal(affects(mac, "windrose.instance.mac.pending.original"), true);
+  assert.equal(affects(pc, "windrose.instance.mac.pending.original"), false);
+  assert.equal(affects(local, "windrose.instance.mac.pending.original"), false);
+  assert.equal(affects(mac, "windrose.instance.mac.pending."), false);
+  assert.equal(affects(mac, "windrose.instance.mac.lastDispatch"), false);
+  assert.equal(affects(local, "windrose.pending.original"), true);
+  assert.equal(affects(local, "tessera.pending.original"), true);
+  assert.equal(affects(mac, "tessera.pending.original"), false);
+  assert.equal(affects(local, "tessera.lastDispatch"), false);
+});
+
+test("只响应自身 localStorage 区域的清空和修改", () => {
+  const storage = browserStorage();
+  const differentStorage = browserStorage();
+  const mac = pendingCommandStore(workstationScope("/w/mac/"), storage);
+  const local = pendingCommandStore(workstationScope("/"), storage);
+  const key = "windrose.instance.mac.pending.original";
+
+  assert.equal(mac.affectsStorageEvent({ key: null, storageArea: storage }), true);
+  assert.equal(local.affectsStorageEvent({ key: null, storageArea: storage }), true);
+  assert.equal(mac.affectsStorageEvent({ key: null, storageArea: differentStorage }), false);
+  assert.equal(mac.affectsStorageEvent({ key, storageArea: differentStorage }), false);
+  assert.equal(mac.affectsStorageEvent({ key, storageArea: null }), false);
+});
+
+test("localStorage 缺失或读取被拒绝时忽略存储事件", t => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete globalThis.localStorage;
+  });
+  const pending = pendingCommandStore(workstationScope("/"));
+  const event = { key: null, storageArea: null };
+
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: undefined });
+  assert.equal(pending.affectsStorageEvent(event), false);
+
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() { throw new Error("storage blocked"); },
+  });
+  assert.equal(pending.affectsStorageEvent(event), false);
+});
+
+test("手动交接材料仅留在当前页面内存，刷新后保留核对信息与材料缺失标记", () => {
+  const storage = browserStorage();
+  const scope = workstationScope("/");
+  const pending = pendingCommandStore(scope, storage);
+  const command = { key: "manual", path: "/api/tasks/task/assignments/material", input: {
+    sourceResultId: "result", sourceRange: { start: 0, end: 7 }, material: { text: "只保存在内存", includeTests: true },
+  } };
+  pending.save(command);
+  assert.deepEqual(pending.list(), [command]);
+  assert.doesNotMatch(storage.getItem("windrose.pending.manual"), /只保存在内存/);
+  const refreshed = pendingCommandStore(scope, storage);
+  assert.deepEqual(refreshed.list(), [{ ...command, materialTextMissing: true,
+    input: { ...command.input, material: { includeTests: true } } }]);
+  pending.remove(command.key);
+  assert.deepEqual(pending.list(), []);
+});
+
+test("显式保留文本草稿时，刷新后仍能按原键恢复手动材料请求", () => {
+  const storage = browserStorage();
+  const scope = workstationScope("/");
+  const command = { key: "manual", path: "/api/tasks/task/assignments/material",
+    input: { sourceResultId: "r", material: { text: "允许保留的片段" } } };
+  pendingCommandStore(scope, storage).save(command, { keepMaterialText: true });
+  assert.deepEqual(pendingCommandStore(scope, storage).list(), [command]);
+});

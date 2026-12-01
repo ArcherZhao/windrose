@@ -1,0 +1,503 @@
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
+  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, searchHitAnchor, validateOverviewPage,
+} from "./workspace-overview.js";
+import "./workspace-overview.css";
+
+const allSections = overviewSections.map(([key]) => key);
+const pageSize = 20;
+const hitNames = { objective: "任务目标", instruction: "派发指令", result: "交付结果", error: "派发错误" };
+const requestTimeout = 15000;
+
+function errorMessage(error) {
+  if (error.status === 401) return "认证失败，请重新登录或检查工作机配置。";
+  if (error.status === 429) return "工作机请求繁忙，请稍后重试。";
+  if (error.status === 404) return "当前工作机还不支持这项功能。";
+  if (error.name === "TimeoutError") return "等待工作机响应超时。";
+  if (error instanceof TypeError || [502, 503, 504].includes(error.status)) return "工作机暂不可达。";
+  return error.message || "工作机请求失败。";
+}
+
+function timeLabel(value) {
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) ? date.toLocaleString() : "";
+}
+
+function unreadable(error, previous) {
+  const accessLost = overviewAccessLost(error);
+  const snapshot = accessLost ? undefined : previous?.snapshot;
+  return { state: error.status === 429 ? "busy" : "offline", accessLost, message: errorMessage(error), snapshot };
+}
+
+function readable(record) {
+  return Boolean(record?.snapshot && record.state !== "offline");
+}
+
+function useSnapshots({ workstations, active, chooserActive, refreshKey, readQueue }) {
+  const [status, setStatus] = useState(new Map());
+  const [paging, setPaging] = useState({});
+  const [pageErrors, setPageErrors] = useState({});
+  const workers = useRef(new Map());
+  const observed = useRef(status);
+  const depths = useRef(new Map());
+  const latest = useRef(workstations);
+  latest.current = workstations;
+  const machineKeys = JSON.stringify(workstations.map(entry => entry.key));
+
+  function update(key, apply) {
+    observed.current = new Map(observed.current).set(key, apply(observed.current.get(key)));
+    setStatus(observed.current);
+  }
+
+  useEffect(() => {
+    if (!active && !chooserActive) return;
+    const controller = new AbortController();
+    const perMachine = new Map(latest.current.map(workstation => [
+      workstation.key, { timer: null, inFlight: false, wake: false, requests: new Set() },
+    ]));
+    workers.current = perMachine;
+    setPaging({});
+    setPageErrors({});
+    depths.current = new Map([...depths.current].filter(([key]) => perMachine.has(key)));
+    observed.current = new Map([...observed.current].filter(([key]) => perMachine.has(key)));
+    setStatus(observed.current);
+
+    function setErrors(key, name, errors, sections) {
+      setPageErrors(current => {
+        const next = { ...current };
+        for (const section of sections) {
+          const remaining = (current[section] ?? []).filter(item => item.key !== key);
+          const error = errors.get(section);
+          next[section] = error ? [...remaining, { key, name, error }] : remaining;
+        }
+        return next;
+      });
+    }
+
+    async function poll(key, worker) {
+      if (controller.signal.aborted || document.hidden || worker.inFlight) return;
+      const workstation = latest.current.find(item => item.key === key);
+      if (!workstation) return;
+      worker.inFlight = true;
+      worker.wake = false;
+      const requested = [...worker.requests];
+      const wanted = new Map(active ? depths.current.get(key) : undefined);
+      let delay = 12000;
+      const read = path => readQueue(() => {
+        if (document.hidden) throw new DOMException("页面已隐藏", "AbortError");
+        return workstation.request(path, {
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
+        });
+      }, controller.signal);
+      try {
+        const first = validateOverviewPage(await read("/api/overview"), allSections);
+        const { snapshot, errors } = await readOverviewPages(first, observed.current.get(key)?.snapshot, wanted,
+          (section, cursor) => read("/api/overview?" + new URLSearchParams({ section, cursor })));
+        if (controller.signal.aborted) return;
+        update(key, () => ({ state: "online", snapshot }));
+        if (active) {
+          setErrors(key, workstation.name, errors, wanted.keys());
+          if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
+        }
+      } catch (error) {
+        if (!controller.signal.aborted && error.name !== "AbortError") {
+          update(key, existing => unreadable(error, existing));
+          if (error.status === 429) {
+            delay = Math.max(4500, (error.retryAfter ?? 0) - Date.now());
+            setErrors(key, workstation.name, new Map(requested.map(section => [section, error])), requested);
+          }
+        }
+      } finally {
+        worker.inFlight = false;
+        if (!controller.signal.aborted) {
+          for (const section of requested) worker.requests.delete(section);
+          if (requested.length) setPaging(current => {
+            const next = { ...current };
+            for (const section of requested) next[section] -= 1;
+            return next;
+          });
+          if (!document.hidden) {
+            worker.timer = setTimeout(() => void poll(key, worker), worker.wake ? 0 : delay);
+          }
+        }
+      }
+    }
+
+    function wake(key, worker) {
+      clearTimeout(worker.timer);
+      if (document.hidden) return;
+      if (worker.inFlight) worker.wake = true;
+      else void poll(key, worker);
+    }
+
+    function wakeAll() {
+      for (const [key, worker] of perMachine) wake(key, worker);
+    }
+    for (const [key, worker] of perMachine) {
+      worker.wakeNow = () => wake(key, worker);
+    }
+    document.addEventListener("visibilitychange", wakeAll);
+    window.addEventListener("online", wakeAll);
+    wakeAll();
+    return () => {
+      controller.abort();
+      for (const worker of perMachine.values()) clearTimeout(worker.timer);
+      document.removeEventListener("visibilitychange", wakeAll);
+      window.removeEventListener("online", wakeAll);
+      workers.current = new Map();
+    };
+  }, [active, chooserActive, machineKeys, refreshKey, readQueue]);
+
+  function loadMore(section, scope) {
+    for (const { workstation } of scope) {
+      const key = workstation.key;
+      const worker = workers.current.get(key);
+      const page = observed.current.get(key)?.snapshot?.sections[section];
+      if (!worker || !page?.nextCursor || worker.requests.has(section)) continue;
+      const wanted = depths.current.get(key) ?? new Map();
+      wanted.set(section, page.pageCount + 1);
+      depths.current.set(key, wanted);
+      worker.requests.add(section);
+      setPaging(current => ({ ...current, [section]: (current[section] ?? 0) + 1 }));
+      worker.wakeNow();
+    }
+  }
+
+  return { status, paging, pageErrors, loadMore };
+}
+
+function TaskLink({ workstation, item, anchor, query, taskHref, open, children }) {
+  const href = taskHref?.(workstation.key, item.taskId, anchor);
+  function follow(event) {
+    if (href && (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
+    if (href) event.preventDefault();
+    open(event.currentTarget, workstation.key, item.taskId, anchor, query);
+  }
+  const props = { className: "overview-task-link", onClick: follow };
+  return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
+}
+
+function TaskCard({ workstation, item, queuedCount, open, taskHref }) {
+  const label = overviewStatusNames[item.state] ?? item.state;
+  const anchor = item.resultId ? `#result-${item.resultId}` : `#assignment-${item.assignmentId}`;
+  return <li className="overview-task">
+    <TaskLink {...{ workstation, item, anchor, open, taskHref }}>
+      <strong>{item.objective}</strong>
+      <span className="overview-task-state" data-state={item.state}>{label}</span>
+      <span className="muted overview-task-meta">
+        {[workstation.name, item.projectName ?? item.projectId, item.toolName ?? item.toolId].filter(Boolean).join(" · ")}
+        {item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
+        {item.state === "needs_check" && queuedCount > 0 && ` · 本机 ${queuedCount} 条排队派发等待核对`}
+        {item.updatedAt && <> · <time dateTime={item.updatedAt}>{timeLabel(item.updatedAt)}</time></>}
+      </span>
+    </TaskLink>
+    {item.blockerTaskId && item.blockerAssignmentId && item.blockerTaskId !== item.taskId &&
+      <div className="overview-blocker">
+        <TaskLink workstation={workstation} item={{ taskId: item.blockerTaskId }}
+          anchor={`#assignment-${item.blockerAssignmentId}`} {...{ open, taskHref }}>
+          查看阻塞该工作机的待核对派发
+        </TaskLink>
+      </div>}
+  </li>;
+}
+
+function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
+  const { hit } = item;
+  const state = item.latestCancelledAt ? "cancelled" : item.latestState;
+  const nameFor = (labels, id) => labels?.find(label => label.id === id)?.name ?? id;
+  return <li className="overview-task">
+    <TaskLink anchor={searchHitAnchor(hit)} {...{ workstation, item, query, open, taskHref }}>
+      <strong>{item.objective}</strong>
+      <span className="overview-task-state" data-state={state ?? undefined}>{overviewStatusNames[state] ?? state}</span>
+      <span className="muted overview-task-meta">
+        {[workstation.name, nameFor(snapshot.projects, item.projectId)].filter(Boolean).join(" · ")}
+        {hit && ` · ${nameFor(snapshot.tools, hit.toolId)} · 第 ${hit.turn} 轮${hitNames[hit.kind] ?? ""}`}
+      </span>
+      {hit && <span className="overview-task-excerpt">
+        {hit.leading && "…"}{hit.before}<mark>{hit.match}</mark>{hit.after}{hit.trailing && "…"}
+      </span>}
+    </TaskLink>
+  </li>;
+}
+
+function SearchResults({ active, entries, revokedKeys, loadingMachines, query, readQueue, historyQueue, open, taskHref }) {
+  const [pages, setPages] = useState(new Map());
+  const [limit, setLimit] = useState(pageSize);
+  const latestPages = useRef(pages);
+  const live = useRef(false);
+  const visible = useRef(active);
+  const available = useRef(new Set());
+  visible.current = active;
+  available.current = new Set(entries.map(({ workstation }) => workstation.key));
+  const availableKey = JSON.stringify(entries.map(({ workstation }) => workstation.key));
+  const revokedKey = JSON.stringify(revokedKeys);
+
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
+
+  useEffect(() => {
+    const next = new Map(latestPages.current);
+    let changed = false;
+    for (const key of revokedKeys) changed = next.delete(key) || changed;
+    if (changed) {
+      latestPages.current = next;
+      setPages(next);
+    }
+  }, [revokedKey]);
+
+  function update(key, value) {
+    latestPages.current = new Map(latestPages.current).set(key, value);
+    setPages(latestPages.current);
+  }
+
+  async function load(workstation, cursor) {
+    const previous = latestPages.current.get(workstation.key);
+    if (previous?.loading) return;
+    const current = { ...previous, items: previous?.items ?? [], loading: true, error: null };
+    update(workstation.key, current);
+    try {
+      const page = await historyQueue(workstation.key, () => readQueue(() => {
+        if (!live.current || !visible.current || !available.current.has(workstation.key)) return undefined;
+        return workstation.request("/api/task-history/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query, cursor }),
+          signal: AbortSignal.timeout(requestTimeout),
+        });
+      }));
+      if (!live.current || latestPages.current.get(workstation.key) !== current) return;
+      if (page === undefined) {
+        if (previous) update(workstation.key, { ...previous, loading: false });
+        else update(workstation.key, null);
+        return;
+      }
+      if (!Array.isArray(page.items) || (page.nextCursor !== null
+        && (typeof page.nextCursor !== "string" || page.nextCursor === cursor))) {
+        throw new Error("工作机未返回任务历史。");
+      }
+      update(workstation.key, {
+        items: appendUniqueTasks(current.items, page.items), nextCursor: page.nextCursor, loading: false,
+      });
+    } catch (error) {
+      if (live.current && latestPages.current.get(workstation.key) === current) {
+        const revoked = overviewAccessLost(error);
+        update(workstation.key, {
+          ...(revoked ? { items: [], nextCursor: null } : current), loading: false, error,
+          failedCursor: revoked ? undefined : cursor,
+        });
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!active) return;
+    for (const { workstation } of entries) {
+      if (!latestPages.current.get(workstation.key)) void load(workstation);
+    }
+  }, [active, availableKey, pages]);
+
+  const { rows, nextKey } = active ? mergedSearchPage(entries, pages) : { rows: [], nextKey: null };
+  const working = loadingMachines || entries.some(({ workstation }) => !pages.get(workstation.key) || pages.get(workstation.key)?.loading);
+  const failed = entries.filter(({ workstation }) => pages.get(workstation.key)?.error);
+
+  useEffect(() => {
+    if (!active || rows.length >= limit || nextKey == null) return;
+    const next = entries.find(({ workstation }) => workstation.key === nextKey);
+    if (next) void load(next.workstation, pages.get(nextKey).nextCursor);
+  }, [active, availableKey, pages, limit]);
+
+  if (!active) return null;
+  return <section className="overview-section" aria-label="搜索结果">
+    <h2>搜索结果</h2>
+    {rows.length > 0 && <ul className="overview-list">
+      {rows.slice(0, limit).map(({ key, ...row }) => <SearchCard key={key} {...row} {...{ query, open, taskHref }} />)}
+    </ul>}
+    {working && <p className="muted" role="status">正在搜索工作机…</p>}
+    {!working && !rows.length && <p className="muted" role="status">
+      {failed.length ? "已完成的检索暂无匹配任务。" : entries.length ? "当前范围内暂无匹配任务。" : "当前范围没有可检索的工作机。"}
+    </p>}
+    {failed.map(({ workstation }) => {
+      const failure = pages.get(workstation.key);
+      return <div className="overview-request-error" key={workstation.key}>
+        <p className="muted">{workstation.name} · {errorMessage(failure.error)}</p>
+        <button type="button" className="quiet" onClick={() => void load(workstation, failure.failedCursor)}>重试检索</button>
+      </div>;
+    })}
+    {(rows.length > limit || nextKey != null) &&
+      <button type="button" className="quiet overview-more" disabled={working && rows.length <= limit}
+        onClick={() => setLimit(current => current + pageSize)}>加载更多搜索结果</button>}
+  </section>;
+}
+
+export function WorkspaceOverview({
+  workstations, active, chooserActive, onOpenTask, onNewTask, searchFocus, directoryMessage, refreshKey,
+  selection, onSelectionChange, onReachabilityChange, onSnapshotsChange, taskHref,
+}) {
+  const [readQueue] = useState(() => createOverviewReadQueue());
+  const [historyQueue] = useState(() => createHistoryRequestQueue());
+  const [offline, setOffline] = useState(null);
+  const [searchRequest, setSearchRequest] = useState({ query: "", revision: 0 });
+  const { query, revision } = searchRequest;
+  const overview = useRef(null);
+  const input = useRef(null);
+  const title = useRef(null);
+  const focusReturned = useRef(null);
+  const latestReachability = useRef(new Map());
+  const latestSnapshots = useRef(new Map());
+  const lastSearchFocus = useRef(0);
+  const snapshotId = useId();
+  const { status, paging, pageErrors, loadMore } = useSnapshots({ workstations, active, chooserActive, refreshKey, readQueue });
+  const selected = workstations.some(machine => machine.key === selection) ? selection : null;
+  const scoped = workstations.filter(machine => selected == null || selected === machine.key);
+  const connected = active ? scoped.flatMap(workstation => {
+    const record = status.get(workstation.key);
+    return readable(record) ? [{ workstation, snapshot: record.snapshot }] : [];
+  }) : [];
+  const throttled = active && scoped.some(machine => status.get(machine.key)?.state === "busy");
+  const offlineMachine = active && workstations.find(machine =>
+    machine.key === offline && status.get(machine.key)?.state === "offline");
+  const offlineRecord = offlineMachine && status.get(offlineMachine.key);
+
+  useEffect(() => {
+    const next = new Map(workstations.map(machine => {
+      const current = status.get(machine.key);
+      const value = current?.accessLost ? "access-lost" : current?.state === "busy" && !current.snapshot
+        ? "busy-unverified" : current?.state ?? (active || chooserActive ? "loading" : "unknown");
+      return [machine.key, value];
+    }));
+    const previous = latestReachability.current;
+    if (next.size !== previous.size || [...next].some(([key, state]) => previous.get(key) !== state)) {
+      latestReachability.current = next;
+      onReachabilityChange?.(next);
+    }
+    const snapshots = new Map(workstations.flatMap(({ key }) => {
+      const current = status.get(key);
+      return readable(current) ? [[key, current.snapshot]] : [];
+    }));
+    const old = latestSnapshots.current;
+    if (snapshots.size !== old.size || [...snapshots].some(([key, snapshot]) => old.get(key) !== snapshot)) {
+      latestSnapshots.current = snapshots;
+      onSnapshotsChange?.(snapshots);
+    }
+  }, [workstations, status, active, chooserActive, onReachabilityChange, onSnapshotsChange]);
+
+  useLayoutEffect(() => {
+    if (!active) return;
+    if (searchFocus != null && lastSearchFocus.current !== searchFocus) {
+      lastSearchFocus.current = searchFocus;
+      focusReturned.current = null;
+      input.current?.focus({ preventScroll: true });
+      return;
+    }
+    const previous = focusReturned.current;
+    if (previous) {
+      focusReturned.current = null;
+      const link = previous.href && overview.current?.querySelector(`.overview-task-link[href="${CSS.escape(previous.href)}"]`);
+      (link || (query ? input.current : title.current))?.focus();
+    }
+  }, [active, searchFocus]);
+
+  function open(trigger, key, taskId, anchor, match) {
+    focusReturned.current = { href: trigger.getAttribute("href") };
+    onOpenTask(key, taskId, anchor, match);
+  }
+
+  function submitSearch(event) {
+    event.preventDefault();
+    const value = input.current.value.trim();
+    if ([...value].length > 128) {
+      input.current.setCustomValidity("关键词最多 128 个字符。");
+      input.current.reportValidity();
+      return;
+    }
+    setSearchRequest(current => ({ query: value, revision: current.revision + 1 }));
+  }
+
+  const staleItems = offlineRecord?.snapshot
+    ? appendUniqueTasks([], overviewSections.flatMap(([key]) => offlineRecord.snapshot.sections[key].items)).slice(0, 3)
+    : [];
+  return <section ref={overview} className="workspace-overview" aria-label="工作机任务总览" hidden={!active}>
+    <header className="overview-heading">
+      <h1 ref={title} tabIndex={-1}>任务总览</h1>
+      <button type="button" className="overview-new-task" onClick={onNewTask}>＋ 新任务</button>
+    </header>
+    <form className="overview-search" role="search" aria-label="任务搜索" onSubmit={submitSearch}>
+      <label className="overview-search-field">
+        <span className="sr-only">搜索任务、指令或结果</span>
+        <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果"
+          onChange={event => {
+            event.currentTarget.setCustomValidity("");
+            if (query && !event.currentTarget.value.trim()) setSearchRequest(current => ({ ...current, query: "" }));
+          }} />
+      </label>
+      <button type="submit">搜索</button>
+    </form>
+    <div className="overview-machine-strip workstation-button-strip" role="group" aria-label="工作机筛选">
+      <button type="button" aria-pressed={selected == null} onClick={() => { onSelectionChange(null); setOffline(null); }}>
+        全部工作机
+      </button>
+      {workstations.map(({ key, name }) => {
+        const machineState = status.get(key)?.state ?? "loading";
+        const label = { online: "在线", offline: "暂不可达", busy: "请求繁忙", loading: "正在读取" }[machineState];
+        const unavailable = machineState === "offline";
+        return <button type="button" key={key} aria-label={`${name} ${label}`}
+          aria-pressed={unavailable ? undefined : selected === key}
+          aria-expanded={unavailable ? offline === key : undefined}
+          aria-controls={unavailable && offline === key ? snapshotId : undefined}
+          onClick={() => {
+            if (unavailable) setOffline(offline === key ? null : key);
+            else { onSelectionChange(key); setOffline(null); }
+          }}>
+          <span className="workstation-status-dot" data-state={machineState} aria-hidden="true" />
+          {name}{(unavailable || machineState === "busy") && <span className="overview-machine-unavailable">{label}</span>}
+        </button>;
+      })}
+    </div>
+    {throttled && <p className="muted" role="status">部分工作机请求繁忙。已有任务显示的是最近一次同步的记录。</p>}
+    {offlineRecord && <section className="overview-stale-snapshot" id={snapshotId} aria-label={`${offlineMachine.name} 上次记录`}>
+      <h2>{offlineMachine.name} 上次记录</h2>
+      <p className="muted">{offlineRecord.message}</p>
+      {offlineRecord.snapshot ? <>
+        <p className="muted">上次成功同步 · <time dateTime={offlineRecord.snapshot.snapshotAt}>
+          {timeLabel(offlineRecord.snapshot.snapshotAt)}</time></p>
+        <p className="muted">当前任务状态未知。</p>
+        {staleItems.length > 0 && <ul>
+          {staleItems.map(item => <li key={item.taskId}>
+            {item.objective} · 上次状态：{overviewStatusNames[item.state] ?? item.state}
+          </li>)}
+        </ul>}
+      </> : <p className="muted">{offlineRecord.accessLost ? "恢复访问后重新读取任务。" : "尚未同步。"}</p>}
+    </section>}
+    {directoryMessage && <p className="muted" role="status">{directoryMessage}</p>}
+    {query ? <SearchResults key={JSON.stringify([selected, query, revision])}
+      revokedKeys={scoped.filter(machine => status.get(machine.key)?.accessLost).map(machine => machine.key)}
+      loadingMachines={scoped.some(machine => !status.has(machine.key))}
+      {...{ active, query, readQueue, historyQueue, open, taskHref }} entries={connected} /> : active && <>
+      {scoped.some(machine => !status.has(machine.key)) && <p className="muted" role="status">正在读取工作机任务…</p>}
+      {overviewSections.map(([key, label]) => {
+        const rows = overviewRows(key, connected);
+        if (!rows.length) return null;
+        return <section className="overview-section" key={key} aria-label={label}>
+          <h2>{label}</h2>
+          <ul className="overview-list">
+            {rows.map(({ key: rowKey, ...row }) =>
+              <TaskCard key={rowKey} {...row} {...{ open, taskHref }} />)}
+          </ul>
+          {(pageErrors[key] ?? []).filter(failed => scoped.some(machine => machine.key === failed.key))
+            .map(({ key: machine, name, error }) =>
+              <p className="muted" role="status" key={machine}>{name} · {errorMessage(error)}</p>)}
+          {connected.some(({ snapshot }) => snapshot.sections[key].nextCursor) &&
+            <button type="button" className="quiet overview-more" disabled={Boolean(paging[key])}
+              onClick={() => void loadMore(key, connected)}>{paging[key] ? "正在加载…" : `加载更多${label}`}</button>}
+        </section>;
+      })}
+      {connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length))
+        && <p className="muted" role="status">当前范围内暂无任务。</p>}
+      {scoped.length > 0 && !connected.length && scoped.every(machine => status.get(machine.key)?.state === "offline")
+        && <p className="muted" role="status">当前范围内的工作机暂不可达。</p>}
+    </>}
+  </section>;
+}

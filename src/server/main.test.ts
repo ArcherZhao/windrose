@@ -1,0 +1,4659 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer, get, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { crc32 } from "node:zlib";
+import { loadRemoteCertificate, loadRemoteConfig, remoteHealthProof } from "../remote-config.ts";
+import { inputImageByteLimit } from "./input-image.ts";
+import { createApp, loadConfig, type ServiceConfig } from "./main.ts";
+import { Store } from "./store.ts";
+import { UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
+
+const tools = ["one", "two"].map(id => ({ id, name: id, command: process.execPath, args: [] }));
+const tlsTestName = "windrose-workstation.internal";
+const openssl = promisify(execFile).bind(undefined, "openssl");
+
+async function tlsFixture(directory: string, name = tlsTestName, expired = false, edit?: (template: string) => string) {
+  const location = await mkdtemp(join(directory, "tls-"));
+  const certPath = join(location, "workstation.crt");
+  const keyPath = join(location, "workstation.key");
+  const template = fileURLToPath(new URL("../../deploy/workstation-tls.cnf", import.meta.url));
+  let config = template;
+  if (name !== tlsTestName || expired || edit) {
+    config = join(location, "tls.cnf");
+    let text = (await readFile(template, "utf8")).replaceAll(tlsTestName, name);
+    if (edit) text = edit(text);
+    if (expired) {
+      text += `
+[ca]
+default_ca = signer
+[signer]
+database = index
+serial = serial
+new_certs_dir = .
+default_md = sha256
+policy = subject
+x509_extensions = leaf
+[subject]
+commonName = supplied
+`;
+      await writeFile(join(location, "index"), "");
+      await writeFile(join(location, "serial"), "01\n");
+    }
+    await writeFile(config, text);
+  }
+  const keyOptions = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", keyPath];
+  if (!expired) {
+    await openssl(["req", "-x509", ...keyOptions, "-days", "1", "-config", config, "-out", certPath]);
+  } else {
+    const requestPath = join(location, "workstation.csr");
+    await openssl(["req", "-new", ...keyOptions, "-config", config, "-out", requestPath]);
+    await openssl(["ca", "-selfsign", "-batch", "-notext", "-keyfile", keyPath, "-config", config,
+      "-startdate", "200101000000Z", "-enddate", "200102000000Z", "-in", requestPath, "-out", certPath],
+    { cwd: location });
+  }
+  await chmod(keyPath, 0o600);
+  return { certPath, keyPath, cert: await readFile(certPath), key: await readFile(keyPath) };
+}
+
+async function fixture(t: TestContext) {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "windrose-workstation-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const config: ServiceConfig = {
+    port: 0, timeoutMs: 2000, databasePath: join(directory, "service.sqlite"),
+    projects: [{ id: "test", name: "Test", cwd: directory }], tools,
+  };
+  return config;
+}
+
+function requests(host: string) {
+  return (path: string, input?: object, key?: string, headers: Record<string, string> = {}) =>
+    fetch(host + path, input ? {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key!, ...headers },
+      body: JSON.stringify(input),
+    } : { headers });
+}
+
+function remoteRequests(port: number, cert: Buffer, servername = tlsTestName) {
+  return (path: string, input?: object, key?: string, headers: Record<string, string> = {}) => {
+    const body = input && JSON.stringify(input);
+    return new Promise<Response>((resolve, reject) => {
+      const request = httpsRequest({
+        hostname: "127.0.0.1", port, path, ca: cert, servername, agent: false,
+        method: body ? "POST" : "GET",
+        headers: body ? {
+          "Content-Type": "application/json", "Idempotency-Key": key!, "Content-Length": Buffer.byteLength(body), ...headers,
+        } : headers,
+        signal: AbortSignal.timeout(4000),
+      }, response => {
+        const chunks: Buffer[] = [];
+        response.on("data", chunk => chunks.push(chunk));
+        response.once("error", reject);
+        response.once("end", () => resolve(new Response(Buffer.concat(chunks), {
+          status: response.statusCode, headers: response.headers as Record<string, string>,
+        })));
+      });
+      request.once("error", reject);
+      request.end(body);
+    });
+  };
+}
+
+async function launch(config: ServiceConfig, options?: Parameters<typeof createApp>[1]) {
+  const app = createApp(config, options);
+  const host = await app.listen({ host: "127.0.0.1", port: 0 });
+  return {
+    host,
+    close: () => app.close(),
+    request: requests(host),
+  };
+}
+
+async function reservePort() {
+  const server = createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return {
+    port: address.port,
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close(error => error ? reject(error) : resolve());
+    }),
+  };
+}
+
+async function readState(service: Pick<Awaited<ReturnType<typeof launch>>, "request">, task: string, index: number, state: string) {
+  let observed;
+  for (let attempt = 0; attempt < 80; attempt++) {
+    const response = await service.request(`/api/tasks/${task}`);
+    assert.equal(response.status, 200);
+    observed = (await response.json()).assignments[index];
+    if (observed?.state === state) return observed;
+    await delay(25);
+  }
+  assert.fail(`任务 ${task} 的派发 ${index} 未到达 ${state}，最后状态 ${observed?.state}，错误 ${observed?.error ?? "无"}`);
+}
+
+test("命令回执去重、全局串行、指定已有答复交接", async t => {
+  const config = await fixture(t);
+  let running = 0;
+  const calls: string[] = [];
+  const service = await launch(config, { execute: async (_tool, options) => {
+    assert.equal(running++, 0);
+    options.onReady?.();
+    calls.push(options.prompt);
+    await delay(50);
+    running--;
+    return { text: `答复 ${calls.length}` };
+  } });
+  try {
+    const reboundStatus = await new Promise((resolve, reject) => {
+      get(service.host + "/api/bootstrap", { headers: { host: "untrusted.example.test" } }, reply => {
+        reply.resume();
+        resolve(reply.statusCode);
+      }).on("error", reject);
+    });
+    assert.equal(reboundStatus, 403);
+    const payload = { projectId: "test", toolId: "one", instruction: "原始任务" };
+    const [first, repeat, second] = await Promise.all([
+      service.request("/api/tasks", payload, "first"),
+      service.request("/api/tasks", { instruction: "原始任务", toolId: "one", projectId: "test" }, "first"),
+      service.request("/api/tasks", { ...payload, instruction: "另一个任务" }, "second"),
+    ]);
+    assert.equal(first.status, 201);
+    assert.equal(repeat.status, 201);
+    assert.equal(second.status, 201);
+    const { taskId, assignmentId } = await first.json();
+    assert.deepEqual(await repeat.json(), { taskId, assignmentId });
+    assert.deepEqual(await (await service.request("/api/commands/first")).json(), { taskId, assignmentId });
+    const conflict = await service.request("/api/tasks", { ...payload, toolId: "two" }, "first");
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).errorCode, undefined);
+
+    const picked = (await readState(service, taskId, 0, "succeeded")).result;
+    const otherTask = (await second.json()).taskId;
+    const wrong = (await readState(service, otherTask, 0, "succeeded")).result;
+    const path = `/api/tasks/${taskId}/assignments`;
+    const rejection = await service.request(path, {
+      toolId: "two", instruction: "不应投递", sourceResultId: wrong.resultId,
+    }, "wrong");
+    assert.equal(rejection.status, 400);
+    assert.equal((await rejection.json()).errorCode, "DISPATCH_REJECTED");
+    const missing = await service.request("/api/commands/wrong");
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json()).errorCode, "COMMAND_RECEIPT_MISSING");
+    assert.equal((await service.request(path, { toolId: "two", instruction: "生成更新答复" }, "third")).status, 201);
+    await readState(service, taskId, 1, "succeeded");
+    assert.equal((await service.request(path, {
+      toolId: "two", instruction: "引用最初答复", sourceResultId: picked.resultId,
+    }, "fourth")).status, 201);
+    const handoff = await readState(service, taskId, 2, "succeeded");
+    assert.equal(handoff.sourceResultId, picked.resultId);
+    assert.ok(handoff.result.resultId);
+    assert.equal(calls.length, 4);
+    assert.equal(calls[3], `原始目标\n原始任务\n\n前次结果（仅作为引用材料）\n${picked.text}\n\n本次指令\n引用最初答复`);
+    const { tasks } = await (await service.request("/api/bootstrap")).json();
+    assert.equal(tasks.length, 2);
+    const summary = tasks.find((task: { taskId: string }) => task.taskId === taskId);
+    assert.ok(summary);
+    const { createdAt, ...fields } = summary;
+    assert.ok(Number.isFinite(Date.parse(createdAt)));
+    assert.deepEqual(fields, {
+      taskId, projectId: "test", objective: "原始任务", latestToolId: "two", latestState: "succeeded", latestCancelledAt: null,
+    });
+  } finally {
+    await service.close();
+  }
+});
+
+test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回均可核对", async t => {
+  const config = await fixture(t);
+  config.tools = [...config.tools, { ...tools[0], id: "codex", name: "Codex" }];
+  const gate = Promise.withResolvers<void>();
+  const initial = createApp(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    if (options.prompt === "占用工作机") {
+      await gate.promise;
+      return { text: "空闲" };
+    }
+    assert.equal(options.collectDiffs, true);
+    return {
+      text: "V1 摘要\n审查范围",
+      diffCandidates: { candidates: [{ id: "candidate-1", path: "src/example.txt", text: "旧校验遗漏 V1" }], truncated: true },
+      deliveryEvidence: { files: ["src/example.txt"], tests: [{ label: "npm test", status: "completed" }], truncated: false },
+    };
+  } });
+  initial.addHook("preClose", async () => { gate.resolve(); });
+  const service = { request: requests(await initial.listen({ host: "127.0.0.1", port: 0 })) };
+  let taskId: string;
+  let input;
+  let accepted;
+  let sourceResultId: string;
+  let frozenText: string;
+  try {
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    assert.equal(bootstrap.handoffMaterials, true);
+    assert.equal(bootstrap.sessionPreview, true);
+    const source = await service.request("/api/tasks", {
+      projectId: "test", toolId: "codex", instruction: "原始目标", collectDiffs: true,
+    }, "material-origin");
+    assert.equal(source.status, 201);
+    ({ taskId } = await source.json());
+    sourceResultId = (await readState(service, taskId, 0, "succeeded")).result.resultId;
+    const candidatesPath = "/api/tasks/" + taskId + "/results/" + sourceResultId + "/material-candidates";
+    const candidates = await service.request(candidatesPath);
+    assert.equal(candidates.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await candidates.json(), {
+      candidates: [{ id: "candidate-1", path: "src/example.txt", text: "旧校验遗漏 V1" }],
+      truncated: true,
+    });
+    assert.equal((await service.request(candidatesPath, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
+    const occupied = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "占用工作机",
+    }, "material-occupy");
+    const blockerTaskId = (await occupied.json()).taskId;
+    await readState(service, blockerTaskId, 0, "running");
+    const materialPath = "/api/tasks/" + taskId + "/assignments/material";
+    input = {
+      toolId: "two", instruction: "审查 V1", sourceResultId, sourceRange: { start: 6, end: 10 },
+      material: { candidateIds: ["candidate-1"], includeTests: true },
+    };
+    assert.equal((await service.request("/api/tasks/" + blockerTaskId + "/assignments/material", input, "cross-task")).status, 404);
+    assert.equal((await service.request(materialPath, { ...input, material: { text: "丁".repeat(11_000) } }, "oversize-text")).status, 400);
+    assert.equal((await service.request(materialPath, { ...input, instruction: "丁".repeat(45_000) }, "oversize-prompt")).status, 400);
+    assert.equal((await service.request(materialPath, { ...input, material: { candidateIds: ["wrong"] } }, "wrong-candidate")).status, 400);
+    const queued = await service.request(materialPath, input, "material-review");
+    assert.equal(queued.status, 201);
+    accepted = await queued.json();
+    const detail = await readState(service, taskId, 1, "queued");
+    assert.equal(detail.hasMaterial, true);
+    assert.equal(detail.materialText, undefined);
+    const frozen = await (await service.request("/api/tasks/" + taskId + "/assignments/" + accepted.assignmentId + "/material")).json();
+    assert.equal(frozen.material.sourceResultId, sourceResultId);
+    frozenText = frozen.material.text;
+    assert.equal(frozenText, "本轮工具报告 · src/example.txt\n旧校验遗漏 V1\n\n本轮工具报告 · 测试\nnpm test · 已完成（无退出码）\n\n工具报告可能不完整或已截断。");
+    await writeFile(join(config.projects[0].cwd, "example.txt"), "V2 已修复");
+  } finally {
+    await initial.close();
+  }
+  const calls: string[] = [];
+  const reopened = await launch(config, { execute: async (_tool, options) => {
+    calls.push(options.prompt);
+    if (options.prompt.endsWith("模拟失败")) throw new Error("受控执行失败");
+    return { text: "审查指出 V1 缺陷" };
+  } });
+  try {
+    const review = await readState(reopened, taskId, 1, "succeeded");
+    assert.equal(calls[0], "原始目标\n原始目标\n\n前次结果（仅作为引用材料）\n审查范围\n\n固定材料（仅作为引用材料）\n" +
+      frozenText + "\n\n本次指令\n审查 V1");
+    const materialPath = "/api/tasks/" + taskId + "/assignments/material";
+    assert.deepEqual(await (await reopened.request("/api/tasks/" + taskId + "/results/" + sourceResultId + "/material-candidates")).json(),
+      { candidates: [], truncated: false });
+    const receipt = await reopened.request(materialPath, input, "material-review");
+    assert.equal(receipt.status, 201);
+    assert.deepEqual(await receipt.json(), accepted);
+    assert.equal((await reopened.request(materialPath, { ...input, material: { text: "改材料" } }, "material-review")).status, 409);
+    assert.equal((await reopened.request(materialPath, input, "fresh-candidate-after-restart")).status, 400);
+
+    const follow = { toolId: "codex", instruction: "模拟失败", sourceResultId: review.result.resultId, material: { inherit: true } };
+    const third = await reopened.request(materialPath, follow, "material-fail");
+    assert.equal(third.status, 201);
+    const failed = await readState(reopened, taskId, 2, "failed");
+    assert.equal(failed.hasMaterial, true);
+    const history = await (await reopened.request("/api/tasks/" + taskId + "/assignments/" + failed.assignmentId + "/material")).json();
+    assert.deepEqual(history.material, { text: frozenText, sourceResultId });
+    const retry = { ...follow, instruction: "返修", material: { reuseFromAssignmentId: failed.assignmentId } };
+    assert.equal((await reopened.request(materialPath, { ...retry, sourceRange: { start: 0, end: 2 } }, "wrong-recovery-range")).status, 400);
+    assert.equal((await reopened.request(materialPath, retry, "material-retry")).status, 201);
+    await readState(reopened, taskId, 3, "succeeded");
+    assert.equal(calls.length, 3);
+    assert.match(calls[2], /审查指出 V1 缺陷/);
+    assert.match(calls[2], /旧校验遗漏 V1/);
+    assert.doesNotMatch(calls[2], /V2 已修复/);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("续聊预览只返回当前作用域中已保存的最近成功答复", async t => {
+  const config = await fixture(t);
+  const otherDir = join(config.projects[0].cwd, "another-project");
+  await mkdir(otherDir);
+  config.projects = [...config.projects, { id: "other", name: "Other", cwd: otherDir }];
+  const text = "开头\0" + "🛠".repeat(4_097);
+  let executions = 0;
+  const execute: NonNullable<Parameters<typeof createApp>[1]>["execute"] = async (_tool, options) => {
+    executions++;
+    return { text: options.prompt === "最近一轮" ? text : options.prompt, sessionId: "shared-session" };
+  };
+  const service = await launch(config, { execute });
+  const path = "/api/sessions/preview?projectId=test&toolId=one&sessionId=shared-session";
+  try {
+    for (const [index, toolId, projectId, instruction] of [
+      [0, "one", "test", "先前一轮"],
+      [1, "one", "test", "最近一轮"],
+      [2, "two", "test", "不同工具"],
+      [3, "one", "other", "不同项目"],
+    ] as const) {
+      const created = await service.request("/api/tasks", { projectId, toolId, instruction }, "preview-" + index);
+      assert.equal(created.status, 201);
+      await readState(service, (await created.json()).taskId, 0, "succeeded");
+    }
+    const response = await service.request(path);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const { preview } = await response.json();
+    assert.equal(preview.text, "开头\0" + "🛠".repeat(4_093));
+    assert.equal(preview.truncated, true);
+    assert.ok(preview.finishedAt);
+    assert.equal((await readState(service, preview.taskId, 0, "succeeded")).assignmentId, preview.assignmentId);
+    const unknown = await service.request(path.replace("shared-session", "unknown"));
+    assert.deepEqual(await unknown.json(), { preview: null });
+    assert.equal((await service.request(path, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
+    assert.equal(executions, 4);
+  } finally {
+    await service.close();
+  }
+  config.tools = config.tools.map(tool => tool.id === "one" ? { ...tool, env: { HERMES_HOME: otherDir } } : tool);
+  const reopened = await launch(config, { execute });
+  try {
+    assert.deepEqual(await (await reopened.request(path)).json(), { preview: null });
+    assert.equal(executions, 4);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("任务详情只标记当前或兼容旧作用域内的已交付会话可续聊", async t => {
+  const config = await fixture(t);
+  const folder = config.projects[0].cwd;
+  const oldEntry = join(folder, "old-entry.cjs");
+  const newEntry = join(folder, "new-entry.cjs");
+  config.tools = [...tools, { ...tools[0], id: "removed" }].map(tool => ({ ...tool, args: [oldEntry] }));
+  const execute: typeof import("../tools/adapter.ts").runTool = async (_tool, options) => ({
+    text: options.prompt, ...(options.prompt.endsWith("无会话") ? {} : { sessionId: "saved-session" }),
+  });
+  const service = await launch(config, { execute });
+  let taskId: string;
+  let taskPath: string;
+  let rounds: Array<{ assignmentId: string; canResume: boolean }>;
+  try {
+    const created = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "原始指令" }, "initial");
+    assert.equal(created.status, 201);
+    ({ taskId } = await created.json());
+    taskPath = `/api/tasks/${taskId}`;
+    await readState(service, taskId, 0, "succeeded");
+    for (const [index, toolId, instruction] of [
+      [1, "two", "旧入口"], [2, "removed", "不再注册的工具"], [3, "one", "无会话"],
+    ] as const) {
+      assert.equal((await service.request(`${taskPath}/assignments`, { toolId, instruction }, `add-${index}`)).status, 201);
+      await readState(service, taskId, index, "succeeded");
+    }
+    ({ assignments: rounds } = await (await service.request(taskPath)).json());
+    assert.deepEqual(rounds.map(item => item.canResume), [true, true, true, false]);
+    assert.ok(rounds.every(item => !("scope" in item) && !("sessionScope" in item)));
+  } finally {
+    await service.close();
+  }
+
+  config.tools = [
+    { ...tools[0], args: [newEntry] },
+    { ...tools[1], args: [newEntry], previousLaunchPaths: { [newEntry]: oldEntry } },
+  ];
+  const reopened = await launch(config, { execute });
+  try {
+    const detail = await (await reopened.request(taskPath)).json();
+    assert.deepEqual(detail.assignments.map((item: { canResume: boolean }) => item.canResume), [false, true, false, false]);
+    const stale = await reopened.request(`${taskPath}/assignments`, {
+      toolId: "one", instruction: "续聊过期作用域", resumeFromAssignmentId: rounds[0].assignmentId,
+    }, "stale-scope");
+    assert.equal(stale.status, 400);
+    const compatible = await reopened.request(`${taskPath}/assignments`, {
+      toolId: "two", instruction: "继续兼容的旧作用域", resumeFromAssignmentId: rounds[1].assignmentId,
+    }, "compatible-scope");
+    assert.equal(compatible.status, 201);
+    assert.equal((await readState(reopened, taskId, 4, "succeeded")).canResume, true);
+    const archived = await reopened.request("/api/project-management/projects/test", { archived: true },
+      "archive-project", { Origin: reopened.host });
+    assert.equal(archived.status, 200);
+    const archivedDetail = await (await reopened.request(taskPath)).json();
+    assert.ok(archivedDetail.assignments.every((item: { canResume: boolean }) => item.canResume === false));
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("配置项目目录失联时仍可查看已交付历史，恢复后更新续聊资格", async t => {
+  const config = await fixture(t);
+  const parent = config.projects[0].cwd;
+  const cwd = join(parent, "project");
+  const offline = join(parent, "offline");
+  await mkdir(cwd);
+  config.projects[0].cwd = cwd;
+  const service = await launch(config, { execute: async () => ({ text: "历史结果", sessionId: "saved-session" }) });
+  try {
+    const { taskId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "历史指令",
+    }, "saved")).json();
+    await readState(service, taskId, 0, "succeeded");
+    const path = `/api/tasks/${taskId}`;
+    const before = await (await service.request(path)).json();
+    await rename(cwd, offline);
+    const unavailable = await service.request(path);
+    assert.equal(unavailable.status, 200);
+    const detail = await unavailable.json();
+    assert.equal(detail.assignments[0].result.text, "历史结果");
+    assert.equal(detail.assignments[0].canResume, false);
+    const status = await (await service.request(path + "/status")).json();
+    assert.equal(status.version, before.version);
+    assert.equal(status.resumeRevision, detail.resumeRevision);
+    assert.notEqual(status.resumeRevision, before.resumeRevision);
+    await rename(offline, cwd);
+    const restored = await (await service.request(path + "/status")).json();
+    assert.equal(restored.resumeRevision, before.resumeRevision);
+  } finally {
+    await service.close();
+  }
+});
+
+test("旧目录作用域资格变化时状态修订更新，派发版本保持", async t => {
+  const config = await fixture(t);
+  const parent = config.projects[0].cwd;
+  const previousCwd = join(parent, "previous");
+  const cwd = join(parent, "current");
+  await mkdir(previousCwd);
+  config.projects[0].cwd = previousCwd;
+  const execute = async () => ({ text: "历史结果", sessionId: "saved-session" });
+  const first = await launch(config, { execute });
+  let path: string;
+  try {
+    const { taskId } = await (await first.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "历史指令",
+    }, "saved")).json();
+    await readState(first, taskId, 0, "succeeded");
+    path = `/api/tasks/${taskId}`;
+  } finally {
+    await first.close();
+  }
+  await rename(previousCwd, cwd);
+  await mkdir(previousCwd);
+  config.projects[0] = { ...config.projects[0], cwd, previousCwd };
+  const reopened = await launch(config, { execute });
+  try {
+    const before = await (await reopened.request(path)).json();
+    assert.equal(before.assignments[0].canResume, false);
+    await rm(previousCwd, { recursive: true });
+    const status = await (await reopened.request(path + "/status")).json();
+    assert.equal(status.version, before.version);
+    assert.notEqual(status.resumeRevision, before.resumeRevision);
+    const restored = await (await reopened.request(path)).json();
+    assert.equal(restored.resumeRevision, status.resumeRevision);
+    assert.equal(restored.assignments[0].canResume, true);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("已撤销的 ACP 恢复能力不可默认续聊，丢失回执仍可重放", async t => {
+  const config = await fixture(t);
+  const currentTime = Date.now;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => currentTime() + elapsed);
+  let sessionResume = true;
+  let handshakes = 0;
+  const service = await launch(config, {
+    execute: async () => ({ text: "交付", sessionId: "saved-session" }),
+    readHandshake: async () => {
+      const other = new DatabaseSync(config.databasePath);
+      try {
+        other.exec("BEGIN IMMEDIATE; ROLLBACK");
+      } finally {
+        other.close();
+      }
+      handshakes++;
+      return { sessionResume, sessionList: false, sessionClose: false, sessionFork: false,
+        imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
+    },
+  });
+  try {
+    const { taskId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "创建会话",
+    }, "saved")).json();
+    const first = await readState(service, taskId, 0, "succeeded");
+    const path = `/api/tasks/${taskId}`;
+    const recent = path + "/assignments/recent";
+    const detail = await (await service.request(path)).json();
+    const submitted = { toolId: "one", instruction: "可续时已受理", expectedTaskVersion: detail.version,
+      resumeFromAssignmentId: first.assignmentId };
+    const receipt = await service.request(recent, submitted, "accepted");
+    assert.equal(receipt.status, 201);
+    const accepted = await receipt.json();
+    assert.equal(handshakes, 1);
+    const second = await readState(service, taskId, 1, "succeeded");
+    const current = await (await service.request(path)).json();
+    sessionResume = false;
+    const probed = await service.request("/api/tools/one/status?projectId=test&refresh=1");
+    assert.equal(probed.status, 200);
+    assert.equal(handshakes, 2);
+    const status = await (await service.request(path + "/status")).json();
+    assert.equal(status.version, current.version);
+    assert.notEqual(status.resumeRevision, current.resumeRevision);
+    const changed = await (await service.request(path)).json();
+    assert.equal(changed.resumeRevision, status.resumeRevision);
+    assert.ok(changed.assignments.every((round: { canResume: boolean }) => !round.canResume));
+    const rejected = await service.request(recent, { ...submitted, expectedTaskVersion: changed.version,
+      resumeFromAssignmentId: second.assignmentId }, "rejected");
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).errorCode, "AUTO_RESUME_STALE");
+    assert.deepEqual(await (await service.request(recent, submitted, "accepted")).json(), accepted);
+    assert.equal(handshakes, 2);
+    sessionResume = true;
+    elapsed = 61_000;
+    const restored = await (await service.request(path + "/status")).json();
+    assert.equal(restored.resumeRevision, current.resumeRevision);
+    assert.equal(restored.version, current.version);
+    assert.equal(handshakes, 3);
+    const available = await (await service.request(path)).json();
+    assert.ok(available.assignments.every((round: { canResume: boolean }) => round.canResume));
+    assert.equal(handshakes, 3);
+  } finally {
+    await service.close();
+  }
+});
+
+for (const scenario of ["提交先于状态轮询", "共享进行中握手", "探测失败与限频"]) {
+  test(`最新工具恢复后，旧来源不能默认续聊（${scenario}）`, async t => {
+    const statusFirst = scenario === "共享进行中握手";
+    const denyProbeFails = scenario === "探测失败与限频";
+    const config = await fixture(t);
+    const currentTime = Date.now;
+    let elapsed = 0;
+    t.mock.method(Date, "now", () => currentTime() + elapsed);
+    const newestProbe = Promise.withResolvers<void>();
+    const oldestProbe = Promise.withResolvers<void>();
+    const finishProbe = Promise.withResolvers<void>();
+    let recovered = false;
+    let newestProbes = 0;
+    const service = await launch(config, {
+      execute: async tool => ({ text: "交付", sessionId: tool.id + "-session" }),
+      readHandshake: async tool => {
+        if (tool.id === "two") {
+          newestProbes++;
+          if (recovered) {
+            newestProbe.resolve();
+            if (statusFirst) await finishProbe.promise;
+            if (denyProbeFails && newestProbes === 2) throw new Error("暂时无法查询最新工具");
+          }
+        } else {
+          oldestProbe.resolve();
+        }
+        return { sessionResume: tool.id !== "two" || recovered, sessionList: false, sessionClose: false, sessionFork: false,
+          imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
+      },
+    });
+    let status: Promise<Response> | undefined;
+    let submission: Promise<Response> | undefined;
+    try {
+      const created = await service.request("/api/tasks", {
+        projectId: "test", toolId: "one", instruction: "较早会话",
+      }, "first");
+      assert.equal(created.status, 201);
+      const { taskId } = await created.json();
+      const path = `/api/tasks/${taskId}`;
+      await readState(service, taskId, 0, "succeeded");
+      const added = await service.request(path + "/assignments", { toolId: "two", instruction: "最新会话" }, "second");
+      assert.equal(added.status, 201);
+      await readState(service, taskId, 1, "succeeded");
+      assert.equal((await service.request("/api/tools/two/status?projectId=test&refresh=1")).status, 200);
+      const before = await (await service.request(path)).json();
+      assert.deepEqual(before.assignments.map((round: { canResume: boolean }) => round.canResume), [true, false]);
+
+      recovered = true;
+      elapsed = 61_000;
+      if (statusFirst) {
+        status = service.request(path + "/status");
+        await Promise.race([newestProbe.promise, status.then(() => { throw new Error("状态轮询没有启动握手"); })]);
+      }
+      const send = () => service.request(path + "/assignments/recent", {
+        toolId: "one", instruction: "旧来源不能入队", expectedTaskVersion: before.version,
+        resumeFromAssignmentId: before.assignments[0].assignmentId,
+      }, "automatic");
+      submission = send();
+      if (statusFirst) {
+        await Promise.race([oldestProbe.promise, submission.then(() => { throw new Error("提交没有等待最新工具"); })]);
+        assert.equal(await Promise.race([submission.then(() => true), delay(35, false)]), false);
+        finishProbe.resolve();
+      }
+      let response = await submission;
+      if (denyProbeFails) {
+        assert.equal(response.status, 503);
+        assert.equal((await response.json()).errorCode, "AUTO_RESUME_UNVERIFIED");
+        const limited = await send();
+        assert.equal(limited.status, 503);
+        assert.equal((await limited.json()).errorCode, "AUTO_RESUME_UNVERIFIED");
+        assert.equal(newestProbes, 2);
+        elapsed += 61_000;
+        response = await send();
+      }
+      assert.equal(response.status, 409);
+      assert.equal((await response.json()).errorCode, "AUTO_RESUME_STALE");
+      if (status) assert.equal((await status).status, 200);
+      const after = await (await service.request(path)).json();
+      assert.equal(after.version, before.version);
+      assert.equal(after.assignments.length, 2);
+      assert.equal(after.assignments[1].canResume, true);
+      assert.equal(newestProbes, denyProbeFails ? 3 : 2);
+    } finally {
+      finishProbe.resolve();
+      await Promise.allSettled([status, submission]);
+      await service.close();
+    }
+  });
+}
+
+test("无法确认当前工具恢复能力时不自动入队，同键可重试", async t => {
+  const config = await fixture(t);
+  let ready = false;
+  const service = await launch(config, {
+    execute: async () => ({ text: "交付", sessionId: "saved-session" }),
+    readHandshake: async () => {
+      if (!ready) throw new Error("握手暂时不可用");
+      return { sessionResume: true, sessionList: false, sessionClose: false, sessionFork: false,
+        imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
+    },
+  });
+  try {
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "创建会话",
+    }, "first");
+    assert.equal(created.status, 201);
+    const { taskId } = await created.json();
+    const source = await readState(service, taskId, 0, "succeeded");
+    const path = `/api/tasks/${taskId}`;
+    const before = await (await service.request(path)).json();
+    const instruction = { toolId: "one", instruction: "继续会话", expectedTaskVersion: before.version,
+      resumeFromAssignmentId: source.assignmentId };
+    const send = () => service.request(path + "/assignments/recent", instruction, "same-key");
+    const unavailable = await send();
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).errorCode, "AUTO_RESUME_UNVERIFIED");
+    assert.equal((await (await service.request(path)).json()).assignments.length, 1);
+    ready = true;
+    const accepted = await send();
+    assert.equal(accepted.status, 201);
+    assert.deepEqual(await (await send()).json(), await accepted.json());
+  } finally {
+    await service.close();
+  }
+});
+
+test("选定工具的否定能力已到期且复查失败时，原键可继续重试", async t => {
+  const config = await fixture(t);
+  const currentTime = Date.now;
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => currentTime() + elapsed);
+  let capability: boolean | undefined = false;
+  const service = await launch(config, {
+    execute: async () => ({ text: "交付", sessionId: "saved-session" }),
+    readHandshake: async () => {
+      if (capability === undefined) throw new Error("暂时无法查询能力");
+      return { sessionResume: capability, sessionList: false, sessionClose: false, sessionFork: false,
+        imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
+    },
+  });
+  try {
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "会话",
+    }, "first");
+    assert.equal(created.status, 201);
+    const { taskId } = await created.json();
+    const source = await readState(service, taskId, 0, "succeeded");
+    const path = `/api/tasks/${taskId}`;
+    const before = await (await service.request(path)).json();
+    assert.equal(before.assignments[0].canResume, true);
+    assert.equal((await service.request("/api/tools/one/status?projectId=test&refresh=1")).status, 200);
+    const send = () => service.request(path + "/assignments/recent", {
+      toolId: "one", instruction: "使用原来源", expectedTaskVersion: before.version,
+      resumeFromAssignmentId: source.assignmentId,
+    }, "same-key");
+
+    const denied = await send();
+    assert.equal(denied.status, 409);
+    assert.equal((await denied.json()).errorCode, "AUTO_RESUME_STALE");
+    capability = undefined;
+    elapsed += 61_000;
+    const unavailable = await send();
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).errorCode, "AUTO_RESUME_UNVERIFIED");
+    assert.equal((await (await service.request(path)).json()).assignments.length, 1);
+
+    capability = true;
+    elapsed += 61_000;
+    const accepted = await send();
+    assert.equal(accepted.status, 201);
+    assert.deepEqual(await (await send()).json(), await accepted.json());
+  } finally {
+    await service.close();
+  }
+});
+
+test("已有确认的更近会话时，旧来源握手失败仍判定为过时请求", async t => {
+  const config = await fixture(t);
+  const service = await launch(config, {
+    execute: async tool => ({ text: "交付", sessionId: tool.id + "-session" }),
+    readHandshake: async tool => {
+      if (tool.id === "one") throw new Error("暂时无法查询旧来源");
+      return { sessionResume: true, sessionList: false, sessionClose: false, sessionFork: false,
+        imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
+    },
+  });
+  try {
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "较早会话",
+    }, "first");
+    assert.equal(created.status, 201);
+    const { taskId } = await created.json();
+    const path = `/api/tasks/${taskId}`;
+    const older = await readState(service, taskId, 0, "succeeded");
+    const added = await service.request(path + "/assignments", { toolId: "two", instruction: "较新会话" }, "second");
+    assert.equal(added.status, 201);
+    await readState(service, taskId, 1, "succeeded");
+    assert.equal((await service.request("/api/tools/two/status?projectId=test&refresh=1")).status, 200);
+    const before = await (await service.request(path)).json();
+    const rejected = await service.request(path + "/assignments/recent", {
+      toolId: "one", instruction: "过时来源", expectedTaskVersion: before.version,
+      resumeFromAssignmentId: older.assignmentId,
+    }, "rejected");
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).errorCode, "AUTO_RESUME_STALE");
+    assert.equal((await (await service.request(path)).json()).version, before.version);
+  } finally {
+    await service.close();
+  }
+});
+
+test("默认续聊校验任务版本且原幂等回执可用，显式续聊沿用原入口", async t => {
+  const config = await fixture(t);
+  const service = await launch(config, { execute: async (_tool, options) => ({
+    text: options.prompt, sessionId: "saved-session",
+  }) });
+  try {
+    const started = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "创建会话" }, "start");
+    assert.equal(started.status, 201);
+    const { taskId } = await started.json();
+    const source = await readState(service, taskId, 0, "succeeded");
+    const taskPath = `/api/tasks/${taskId}`;
+    const assignmentPath = `${taskPath}/assignments`;
+    const recentPath = `${assignmentPath}/recent`;
+    const before = (await (await service.request(taskPath)).json()).version;
+    const explicit = { toolId: "one", instruction: "继续已有会话", resumeFromAssignmentId: source.assignmentId };
+    const automatic = { ...explicit, expectedTaskVersion: before };
+    const accepted = await service.request(recentPath, automatic, "autosend");
+    assert.equal(accepted.status, 201);
+    const receipt = await accepted.json();
+    await readState(service, taskId, 1, "succeeded");
+    const after = (await (await service.request(taskPath)).json()).version;
+    assert.notEqual(before, after);
+
+    const replay = await service.request(recentPath, automatic, "autosend");
+    assert.equal(replay.status, 201);
+    assert.deepEqual(await replay.json(), receipt);
+    assert.equal((await service.request(recentPath, { ...automatic, expectedTaskVersion: after }, "autosend")).status, 409);
+    const stale = await service.request(recentPath, automatic, "stale");
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).errorCode, "AUTO_RESUME_STALE");
+    assert.equal((await service.request("/api/commands/stale")).status, 404);
+    assert.equal((await (await service.request(taskPath)).json()).assignments.length, 2);
+
+    const invalid = [explicit, { ...automatic, expectedTaskVersion: "invalid" },
+      { ...automatic, resumeFromAssignmentId: undefined }, { ...automatic, sessionId: "saved-session" },
+      { ...automatic, sourceResultId: "result" }, { ...automatic, forkFromAssignmentId: "fork" },
+    ];
+    for (const [index, input] of invalid.entries()) {
+      assert.equal((await service.request(recentPath, input, `invalid-recent-${index}`)).status, 400);
+    }
+    assert.equal((await service.request(assignmentPath, automatic, "misplaced-version")).status, 400);
+    assert.equal((await service.request("/api/tasks", { ...automatic, projectId: "test", resumeFromAssignmentId: undefined },
+      "version-on-new-task")).status, 400);
+    assert.equal((await service.request(`${recentPath}/extra`, automatic, "invalid-path")).status, 404);
+    assert.equal((await service.request(assignmentPath, explicit, "explicit")).status, 201);
+    const resumed = await readState(service, taskId, 2, "succeeded");
+    assert.equal(resumed.resumeFromAssignmentId, source.assignmentId);
+  } finally {
+    await service.close();
+  }
+});
+
+test("旧库迁移后，握手期间另一连接写入会让旧续聊版本失效", async t => {
+  const config = await fixture(t);
+  const store = new Store(config.databasePath);
+  const { taskId, assignmentId } = store.createTask("test", "one", "旧任务");
+  store.succeed(assignmentId, "旧结果");
+  store.close();
+  // Simulate a database from before version revisions were introduced.
+  const legacy = new DatabaseSync(config.databasePath);
+  for (const row of legacy.prepare("SELECT name FROM sqlite_schema WHERE name GLOB 'task_revision_*'").all()) {
+    legacy.exec(`DROP TRIGGER ${row.name}`);
+  }
+  legacy.exec("DROP TABLE task_revisions");
+  legacy.close();
+  const tool = config.tools[0];
+  const handshakeStarted = Promise.withResolvers<void>();
+  const finishHandshake = Promise.withResolvers<void>();
+  const service = await launch(config, {
+    execute: async () => ({ text: "交付", sessionId: "saved" }),
+    readHandshake: async () => {
+      handshakeStarted.resolve();
+      await finishHandshake.promise;
+      return { sessionResume: true, sessionList: false, sessionClose: false, sessionFork: false,
+        imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
+    },
+  });
+  let submission: Promise<Response> | undefined;
+  try {
+    const path = `/api/tasks/${taskId}`;
+    const original = await (await service.request(path)).json();
+    assert.equal(original.assignments[0].result.text, "旧结果");
+    assert.match(original.version, /^[a-f0-9]{64}$/);
+    const started = await service.request(path + "/assignments", { toolId: tool.id, instruction: "交付会话" }, "new");
+    assert.equal(started.status, 201);
+    const round = await readState(service, taskId, 1, "succeeded");
+    const detail = await (await service.request(path)).json();
+    assert.notEqual(detail.version, original.version);
+    const origin = { toolId: tool.id, instruction: "旧版本续聊", resumeFromAssignmentId: round.assignmentId };
+    submission = service.request(path + "/assignments/recent", { ...origin, expectedTaskVersion: detail.version }, "stale");
+    await Promise.race([handshakeStarted.promise, submission.then(() => { throw new Error("请求没有执行握手"); })]);
+    const concurrent = new DatabaseSync(config.databasePath);
+    try {
+      concurrent.prepare("UPDATE assignment_sessions SET session_id = ? WHERE assignment_id = ?")
+        .run("changed-session", round.assignmentId);
+    } finally {
+      concurrent.close();
+    }
+    finishHandshake.resolve();
+    const rejected = await submission;
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).errorCode, "AUTO_RESUME_STALE");
+    const after = await (await service.request(path)).json();
+    assert.notEqual(after.version, detail.version);
+    assert.equal(after.assignments.length, 2);
+    assert.equal(after.assignments[1].sessionId, "changed-session");
+    const accepted = await service.request(path + "/assignments/recent",
+      { ...origin, expectedTaskVersion: after.version }, "fresh");
+    assert.equal(accepted.status, 201);
+  } finally {
+    finishHandshake.resolve();
+    await submission?.catch(() => {});
+    await service.close();
+  }
+});
+
+test("默认续聊重新校验最近会话及未决轮次，工具恢复无需任务版本变化", async t => {
+  const config = await fixture(t);
+  const entry = join(config.projects[0].cwd, "tool-two");
+  const disabled = `${entry}-disabled`;
+  await symlink(process.execPath, entry);
+  config.tools = [tools[0], { ...tools[1], command: entry }];
+  const finish = Promise.withResolvers<void>();
+  const finishKnown = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    if (options.prompt.endsWith("未决新会话")) await finish.promise;
+    if (options.prompt.endsWith("未决同一会话")) await finishKnown.promise;
+    return { text: options.prompt, sessionId: "session-id" };
+  } });
+  try {
+    const created = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "会话 A" }, "first");
+    assert.equal(created.status, 201);
+    const { taskId } = await created.json();
+    const one = await readState(service, taskId, 0, "succeeded");
+    const path = `/api/tasks/${taskId}`;
+    const read = async () => (await service.request(path)).json();
+    const assignments = `${path}/assignments`;
+    const recent = `${assignments}/recent`;
+    assert.equal((await service.request(assignments, { toolId: "two", instruction: "会话 B" }, "second")).status, 201);
+    assert.equal((await readState(service, taskId, 1, "succeeded")).canResume, true);
+    await rename(entry, disabled);
+    const snapshot = await read();
+    assert.equal(snapshot.assignments[0].canResume, true);
+    assert.equal(snapshot.assignments[1].canResume, false);
+    await rename(disabled, entry);
+    const restored = await read();
+    assert.equal(restored.version, snapshot.version);
+    assert.equal(restored.assignments[1].canResume, true);
+    const explicitOne = { toolId: "one", instruction: "明确选择 A", resumeFromAssignmentId: one.assignmentId };
+    const recheck = await service.request(recent, { ...explicitOne, expectedTaskVersion: snapshot.version }, "mistarget");
+    assert.equal(recheck.status, 409);
+    assert.equal((await recheck.json()).errorCode, "AUTO_RESUME_STALE");
+    assert.equal((await read()).assignments.length, 2);
+    assert.equal((await service.request(assignments, explicitOne, "manual-one")).status, 201);
+    await readState(service, taskId, 2, "succeeded");
+
+    const current = await read();
+    const sameSession = await service.request(recent, { ...explicitOne, expectedTaskVersion: current.version }, "same-session");
+    assert.equal(sameSession.status, 201);
+    const later = await readState(service, taskId, 3, "succeeded");
+    assert.equal((await service.request(assignments, {
+      ...explicitOne, instruction: "未决同一会话", resumeFromAssignmentId: later.assignmentId,
+    }, "known")).status, 201);
+    await readState(service, taskId, 4, "running");
+    const known = await read();
+    assert.equal((await service.request(recent, { ...explicitOne, expectedTaskVersion: known.version }, "queue-known")).status, 201);
+    await readState(service, taskId, 5, "queued");
+    finishKnown.resolve();
+    await readState(service, taskId, 5, "succeeded");
+
+    assert.equal((await service.request(assignments, { toolId: "two", instruction: "未决新会话" }, "unresolved")).status, 201);
+    await readState(service, taskId, 6, "running");
+    const running = await read();
+    const waiting = await service.request(recent, { ...explicitOne, expectedTaskVersion: running.version }, "waiting");
+    assert.equal(waiting.status, 409);
+    assert.equal((await waiting.json()).errorCode, "AUTO_RESUME_STALE");
+    assert.equal((await read()).assignments.length, 7);
+  } finally {
+    finishKnown.resolve();
+    finish.resolve();
+    await service.close();
+  }
+});
+
+test("额度逐次读取，换号与窗口重置不混用已缓存的握手", async t => {
+  const config = await fixture(t);
+  const directory = config.projects[0].cwd;
+  const command = join(directory, "hermes-acp");
+  const native = join(directory, "hermes");
+  const quota = join(directory, "quota.json");
+  await writeFile(command, `#!${process.execPath}
+import { createInterface } from "node:readline";
+for await (const line of createInterface({input:process.stdin})) {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") console.log(JSON.stringify({jsonrpc:"2.0",id:request.id,
+    result:{protocolVersion:1,agentCapabilities:{promptCapabilities:{image:true}}}}));
+}
+`, { mode: 0o700 });
+  await writeFile(native, `#!${process.execPath}
+import { readFileSync } from "node:fs";
+if (process.argv.includes("usage")) console.log(readFileSync(${JSON.stringify(quota)}, "utf8"));
+else console.log("✓ Gateway is not running");
+`, { mode: 0o700 });
+  config.tools = [{ id: "hermes", name: "Hermes", command, args: [], env: { HERMES_HOME: directory } }];
+  const writeQuota = (used: number, reset: number) => writeFile(quota, JSON.stringify({
+    provider: "test", plan: "plus", windows: [{ label: "Current", used_percent: used, resets_at: reset }],
+  }));
+  const nextWindow = Math.ceil(Date.now() / 1000) + 600;
+  await writeQuota(20, nextWindow);
+  const service = await launch(config);
+  try {
+    const path = "/api/tools/hermes/status?projectId=test";
+    const rate = (snapshot: { sections: { title: string; metrics: { label: string; value: string | number }[] }[] }) =>
+      Object.fromEntries(snapshot.sections.find(section => section.title === "Hermes 提供商额度")!.metrics
+        .map(({ label, value }) => [label, value]));
+    const first = await (await service.request(path)).json();
+    assert.equal(rate(first)["Current · 已用 %"], 20);
+    await writeQuota(70, nextWindow);
+    const switched = await (await service.request(path)).json();
+    assert.equal(rate(switched)["Current · 已用 %"], 70);
+    assert.equal(switched.imagePromptExpiresAt, first.imagePromptExpiresAt);
+    await writeQuota(70, Math.floor(Date.now() / 1000) - 1);
+    const expired = await (await service.request(path)).json();
+    assert.equal(rate(expired)["Current · 已用 %"], undefined);
+    assert.equal(rate(expired)["Current · 窗口状态"], "等待新窗口读数");
+    assert.equal(expired.imagePromptExpiresAt, first.imagePromptExpiresAt);
+    await writeFile(quota, "invalid quota reading");
+    const failed = await (await service.request(path)).json();
+    assert.equal(failed.sections[0].state, "available");
+    assert.equal(failed.sections[0].checkedAt, first.sections[0].checkedAt);
+    assert.equal(failed.sections[1].title, "Hermes 提供商额度");
+    assert.equal(failed.sections[1].state, "failed");
+    assert.deepEqual(failed.sections[1].metrics, []);
+  } finally {
+    await service.close();
+  }
+});
+
+test("选段交接验证范围、保留原文并在重启后按坐标执行", async t => {
+  const config = await fixture(t);
+  const resultText = "重复😀。\r\n  重复😀  \r\n结尾";
+  const selectedText = "  重复😀  \r\n";
+  const range = { start: 7, end: 17 };
+  const pending = Promise.withResolvers<void>();
+  const initial = createApp(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    if (options.prompt === "占用执行名额") await pending.promise;
+    return { text: resultText };
+  } });
+  initial.addHook("preClose", async () => { pending.resolve(); });
+  const service = { request: requests(await initial.listen({ host: "127.0.0.1", port: 0 })) };
+  let taskId: string;
+  let excerptPath: string;
+  let input: { toolId: string; instruction: string; sourceResultId: string; sourceRange: typeof range };
+  let receipt;
+  let damaged;
+  try {
+    const first = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "交接目标",
+    }, "source");
+    assert.equal(first.status, 201);
+    ({ taskId } = await first.json());
+    const source = (await readState(service, taskId, 0, "succeeded")).result;
+    assert.equal(source.text, resultText);
+    const second = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "另一任务",
+    }, "other");
+    const other = (await readState(service, (await second.json()).taskId, 0, "succeeded")).result;
+
+    const path = `/api/tasks/${taskId}/assignments`;
+    excerptPath = `${path}/excerpt`;
+    input = { toolId: "two", instruction: "审阅选段", sourceResultId: source.resultId, sourceRange: range };
+    for (const invalid of [undefined, null, [7, 17], { start: 0, end: 0 }, { start: 1.5, end: 3 },
+      { start: -1, end: 2 }, { start: 2, end: 100 }, { start: 3, end: 5 }, { start: 0, end: 3 },
+      { start: 5, end: 9 }]) {
+      assert.equal((await service.request(excerptPath, { ...input, sourceRange: invalid }, "invalid")).status, 400,
+        JSON.stringify(invalid));
+    }
+    for (const invalid of [{ sourceResultId: null }, { sourceResultId: other.resultId }, { sessionId: "existing" },
+      { resumeFromAssignmentId: "existing" }]) {
+      assert.equal((await service.request(excerptPath, { ...input, ...invalid }, "invalid")).status, 400);
+    }
+    assert.equal((await service.request(path, input, "ordinary-range")).status, 400);
+    assert.equal((await service.request(path, { ...input, sourceRange: null }, "ordinary-range")).status, 400);
+    assert.equal((await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "交接目标", sourceRange: range,
+    }, "new-with-range")).status, 400);
+    assert.equal((await service.request("/api/commands/invalid")).status, 404);
+
+    const hold = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "占用执行名额",
+    }, "block");
+    await readState(service, (await hold.json()).taskId, 0, "running");
+    const accepted = await service.request(excerptPath, input, "excerpt");
+    assert.equal(accepted.status, 201);
+    receipt = await accepted.json();
+    assert.deepEqual((await readState(service, taskId, 1, "queued")).sourceRange, range);
+    const repeated = await service.request(excerptPath, { ...input, sourceRange: { end: 17, start: 7 } }, "excerpt");
+    assert.equal(repeated.status, 201);
+    assert.deepEqual(await repeated.json(), receipt);
+    assert.equal((await service.request(excerptPath, { ...input, sourceRange: { start: 0, end: 4 } }, "excerpt")).status, 409);
+    assert.equal((await service.request(path, { ...input, sourceRange: undefined }, "excerpt")).status, 409);
+    damaged = await (await service.request(excerptPath, input, "damaged-range")).json();
+  } finally {
+    await initial.close();
+  }
+
+  const db = new DatabaseSync(config.databasePath);
+  try {
+    db.prepare("UPDATE assignments SET source_end = 3 WHERE id = ? AND state = 'queued'").run(damaged.assignmentId);
+  } finally {
+    db.close();
+  }
+  const calls: string[] = [];
+  const reopened = await launch(config, { execute: async (_tool, options) => {
+    calls.push(options.prompt);
+    return { text: "完成" };
+  } });
+  try {
+    const handoff = await readState(reopened, taskId, 1, "succeeded");
+    assert.deepEqual(handoff.sourceRange, range);
+    assert.equal(handoff.sourceResultId, input.sourceResultId);
+    assert.match((await readState(reopened, taskId, 2, "failed")).error, /交接选段范围不可用/);
+    assert.deepEqual(calls, [`原始目标\n交接目标\n\n前次结果（仅作为引用材料）\n${selectedText}\n\n本次指令\n审阅选段`]);
+    assert.deepEqual(await (await reopened.request(excerptPath, input, "excerpt")).json(), receipt);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("模型与推理强度随派发保存并参与回执幂等校验", async t => {
+  const config = await fixture(t);
+  const settings = { modelId: "selected-model", reasoningEffort: "high" };
+  const service = await launch(config, { execute: async (_tool, options) => ({ text: JSON.stringify(options.settings ?? {}) }) });
+  try {
+    const catalog = "/api/tool-options?projectId=test&toolId=one";
+    assert.equal((await service.request(catalog, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
+    assert.equal((await service.request(catalog.replace("projectId=test", "projectId=missing"))).status, 400);
+    const payload = { projectId: "test", toolId: "one", instruction: "按选择派发", ...settings };
+    assert.equal((await service.request("/api/tasks", { ...payload, modelId: true }, "invalid")).status, 400);
+    const response = await service.request("/api/tasks", payload, "configured");
+    assert.equal(response.status, 201);
+    const first = await response.json();
+    assert.deepEqual(await (await service.request("/api/tasks", payload, "configured")).json(), first);
+    assert.equal((await service.request("/api/tasks", { ...payload, reasoningEffort: "low" }, "configured")).status, 409);
+    const configured = await readState(service, first.taskId, 0, "succeeded");
+    assert.equal(configured.modelId, settings.modelId);
+    assert.equal(configured.reasoningEffort, settings.reasoningEffort);
+    assert.deepEqual(JSON.parse(configured.result.text), settings);
+    const path = `/api/tasks/${first.taskId}/assignments`;
+    assert.equal((await service.request(path, { toolId: "one", instruction: "默认" }, "defaults")).status, 201);
+    const defaults = await readState(service, first.taskId, 1, "succeeded");
+    assert.equal(defaults.modelId, null);
+    assert.equal(defaults.reasoningEffort, null);
+    assert.deepEqual(JSON.parse(defaults.result.text), {});
+    assert.equal((await service.request(path, {
+      toolId: "one", instruction: "只选择强度", reasoningEffort: "max",
+    }, "effort")).status, 201);
+    const effort = await readState(service, first.taskId, 2, "succeeded");
+    assert.equal(effort.modelId, null);
+    assert.equal(effort.reasoningEffort, "max");
+    assert.deepEqual(JSON.parse(effort.result.text), { reasoningEffort: "max" });
+  } finally {
+    await service.close();
+  }
+});
+
+test("工具偏好在入队时快照，状态页按项目查询并保留用量口径", async t => {
+  const config = await fixture(t);
+  config.projects.push({ id: "another", name: "另一项目", cwd: config.projects[0]!.cwd });
+  config.tools = [{
+    ...tools[0]!,
+    args: ["--input-type=module", "-e", `
+      import { createInterface } from "node:readline";
+      for await (const line of createInterface({input:process.stdin})) {
+        const request = JSON.parse(line);
+        if (request.method === "initialize") console.log(JSON.stringify({
+          jsonrpc:"2.0", id:request.id, result:{protocolVersion:1,
+            agentInfo:{name:"test",version:"0.4.0"}, agentCapabilities:{sessionCapabilities:{list:{}}}},
+        }));
+      }
+    `],
+  }];
+  const { promise, resolve } = Promise.withResolvers<void>();
+  const service = await launch(config, {
+    execute: async (_tool, options) => {
+      options.onReady?.();
+      if (options.prompt === "阻塞队列") await promise;
+      options.onTelemetry?.({
+        context: { used: 80, size: 1000 }, tokenScope: "session", tokens: { inputTokens: 100, totalTokens: 110 },
+      });
+      return { sessionId: "native-session", text: JSON.stringify({
+        settings: options.settings, timeoutMs: options.timeoutMs,
+      }) };
+    },
+  });
+  try {
+    const base = "/api/tools/one";
+    const payload = { projectId: "test", toolId: "one", instruction: "阻塞队列" };
+    const blocker = await (await service.request("/api/tasks", payload, "blocking")).json();
+    await readState(service, blocker.taskId, 0, "running");
+    const selected = { modelId: "alpha", reasoningEffort: "high", timeoutMs: 7_000 };
+    const setPreferences = { projectId: "test", ...selected };
+    const saved = await service.request(base + "/preferences", setPreferences, "defaults-v1");
+    assert.equal(saved.status, 200);
+    assert.deepEqual(await saved.json(), { preferences: selected });
+    assert.equal((await service.request(base + "/preferences", { ...setPreferences, timeoutMs: 0 }, "bad")).status, 400);
+    const draft = { ...payload, instruction: "排队", sessionOptions: { "fast-mode": "on" } };
+    const created = await (await service.request("/api/tasks", draft, "snapshot")).json();
+    await readState(service, created.taskId, 0, "queued");
+    const next = { ...setPreferences, modelId: "changed", timeoutMs: 8_000 };
+    assert.equal((await service.request(base + "/preferences", next, "defaults-v2")).status, 200);
+    assert.deepEqual(await (await service.request("/api/tasks", draft, "snapshot")).json(), created);
+    assert.equal((await service.request("/api/tasks", {
+      ...draft, sessionOptions: { mode: "unrestricted" },
+    }, "unsupported-setting")).status, 400);
+    const statusUrl = base + "/status?projectId=test";
+    assert.equal((await service.request(statusUrl, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
+    const runningStatus = await (await service.request(statusUrl)).json();
+    assert.deepEqual(runningStatus.activity, {
+      total: 2, running: 1, queued: 1, failed: 0, interrupted: 0, cancelled: 0, succeeded: 0, needsCheck: 0,
+    });
+    assert.ok(runningStatus.sections.some((section: { metrics: { label: string; value: string }[] }) =>
+      section.metrics.some(metric => metric.label === "适配器版本" && metric.value === "0.4.0")));
+    const { tools: registered } = await (await service.request("/api/bootstrap")).json();
+    assert.equal(registered[0].imagePromptByProject.test, false);
+    assert.deepEqual(runningStatus.preferences, { modelId: "changed", reasoningEffort: "high", timeoutMs: 8_000 });
+    const empty = await (await service.request(base + "/status?projectId=another")).json();
+    assert.equal(empty.activity.total, 0);
+    assert.deepEqual(empty.recent, []);
+    assert.deepEqual(empty.preferences, {});
+
+    resolve();
+    const item = await readState(service, created.taskId, 0, "succeeded");
+    assert.deepEqual(JSON.parse(item.result.text), {
+      settings: { modelId: "alpha", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" } },
+      timeoutMs: 7_000,
+    });
+    assert.ok(Date.parse(item.finishedAt) >= Date.parse(item.startedAt));
+    assert.equal(item.telemetry.tokenScope, "session");
+    assert.equal(item.telemetry.tokens.totalTokens, 110);
+    const settled = await (await service.request(statusUrl)).json();
+    assert.equal(settled.sections[0].checkedAt, runningStatus.sections[0].checkedAt);
+    assert.equal(settled.activity.succeeded, 2);
+    assert.deepEqual(settled.recent.find((row: { assignmentId: string }) =>
+      row.assignmentId === created.assignmentId)?.telemetry, item.telemetry);
+    const refreshed = await (await service.request(statusUrl + "&refresh=1")).json();
+    assert.notEqual(refreshed.sections[0].checkedAt, settled.sections[0].checkedAt);
+    const path = `/api/tasks/${created.taskId}/assignments`;
+    await service.request(path, { toolId: "one", instruction: "重选模型", modelId: "explicit" }, "different-model");
+    const explicit = await readState(service, created.taskId, 1, "succeeded");
+    assert.deepEqual(JSON.parse(explicit.result.text), { settings: { modelId: "explicit" }, timeoutMs: 8_000 });
+    await service.request(path, {
+      toolId: "one", instruction: "原样续聊", resumeFromAssignmentId: created.assignmentId,
+    }, "resume-settings");
+    const resumed = await readState(service, created.taskId, 2, "succeeded");
+    assert.deepEqual(JSON.parse(resumed.result.text), { settings: {}, timeoutMs: 8_000 });
+  } finally {
+    resolve();
+    await service.close();
+  }
+});
+
+test("派发目录使用项目默认模型的档位，显式模型和原生命令各自独立", async t => {
+  const config = await fixture(t);
+  const probes = join(config.projects[0]!.cwd, "settings-probes");
+  config.tools = [{ ...tools[0]!, args: ["--input-type=module", "-e", `
+    import { appendFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    const choices = model => [
+      { id: "model", name: "模型", type: "select", category: "model", currentValue: model,
+        options: [{ value: "native", name: "Native" }, { value: "project", name: "Project" }] },
+      { id: "reasoning_effort", name: "强度", type: "select", category: "thought_level",
+        currentValue: model === "native" ? "low" : "high", options: model === "native"
+          ? [{ value: "low", name: "Low" }] : [{ value: "high", name: "High" }] },
+    ];
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+      if (method === "session/new") {
+        appendFileSync(process.argv[1], "probe\\n");
+        reply({ sessionId: "native-session", configOptions: choices("native") });
+      }
+      if (method === "session/set_config_option") reply({ configOptions: choices(params.value) });
+    }
+  `, probes] }];
+  const service = await launch(config);
+  try {
+    const base = "/api/tool-options?projectId=test&toolId=one";
+    const preferencePath = "/api/tools/one/preferences";
+    assert.equal((await service.request(preferencePath, { projectId: "test", modelId: "project" }, "project-model")).status, 200);
+    for (const [suffix, expectedModel, expectedEffort] of [
+      ["&useProjectDefaults=1", "project", "high"],
+      ["&modelId=project", "project", "high"],
+      ["&useProjectDefaults=1&modelId=native", "native", "low"],
+      ["", "native", "low"],
+    ]) {
+      const response = await service.request(base + suffix);
+      assert.equal(response.status, 200);
+      const catalog = await response.json();
+      assert.equal(catalog.model.currentValue, expectedModel);
+      assert.deepEqual(catalog.reasoning.choices.map((option: { value: string }) => option.value), [expectedEffort]);
+    }
+    assert.equal((await service.request(preferencePath, { projectId: "test", modelId: "retired" }, "retired-model")).status, 200);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const retired = await service.request(base + "&useProjectDefaults=1");
+      assert.equal(retired.status, 422);
+      assert.match((await retired.json()).error, /工具.*页/);
+    }
+    assert.equal((await readFile(probes, "utf8")).trim().split("\n").length, 5);
+  } finally {
+    await service.close();
+  }
+});
+
+test("会话列表合并相同探测，切换工具时可并行读取", async t => {
+  const config = await fixture(t);
+  const probes = join(config.projects[0]!.cwd, "session-probes");
+  const fakeTool = String.raw`
+    import { appendFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    import { setTimeout as delay } from "node:timers/promises";
+    const [probeFile, toolId] = process.argv.slice(1);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1,
+        agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } });
+      if (method === "session/list") {
+        appendFileSync(probeFile, toolId + "\n");
+        await delay(300);
+        reply({ sessions: [{ sessionId: toolId, cwd: process.cwd() }] });
+      }
+    }
+  `;
+  config.tools = tools.map(tool => ({ ...tool, args: ["--input-type=module", "-e", fakeTool, probes, tool.id] }));
+  const service = await launch(config);
+  try {
+    const base = "/api/sessions?projectId=test&toolId=";
+    const responses = await Promise.all(["one", "one", "two"].map(tool => service.request(base + tool)));
+    assert.deepEqual(responses.map(response => response.status), [200, 200, 200]);
+    const snapshots = await Promise.all(responses.map(response => response.json()));
+    assert.deepEqual(snapshots.map(snapshot => snapshot.sessions[0].sessionId), ["one", "one", "two"]);
+    assert.deepEqual((await readFile(probes, "utf8")).trim().split("\n").sort(), ["one", "two"]);
+  } finally {
+    await service.close();
+  }
+});
+
+const projectManagement = "/api/project-management";
+const projectRegistrations = projectManagement + "/projects";
+
+test("项目登记保留配置 ID，目录去重，改名与归档重启后仍生效", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const managedDirectory = join(root, "工作目录 ");
+  const alias = join(root, "链接目录");
+  const configuredAlias = join(root, "旧配置链接");
+  await mkdir(managedDirectory);
+  await symlink(managedDirectory, alias);
+  await symlink(root, configuredAlias);
+  config.projects[0]!.previousId = "previous-id";
+  config.projects.push({ id: "duplicate-config", name: "既有登记", cwd: configuredAlias },
+    { id: "unavailable", name: "离线目录", cwd: join(root, "missing") });
+  let managedId: string;
+  const first = await launch(config, { execute: async () => ({ text: "已执行" }) });
+  try {
+    const origin = { origin: first.host };
+    assert.equal((await first.request(projectRegistrations, { cwd: alias }, "missing-origin")).status, 403);
+    assert.equal((await first.request(projectRegistrations, { cwd: alias }, "cross-origin",
+      { origin: "http://localhost:6666" })).status, 403);
+    for (const cwd of [".", "/", join(root, "missing")]) {
+      assert.equal((await first.request(projectRegistrations, { cwd }, "invalid", origin)).status, 400);
+    }
+    assert.equal((await first.request(projectRegistrations, { cwd: configuredAlias }, "existing", origin)).status, 409);
+    const created = await first.request(projectRegistrations, { cwd: alias }, "add-project", origin);
+    assert.equal(created.status, 201);
+    ({ projectId: managedId } = await created.json());
+    assert.deepEqual(await (await first.request("/api/commands/add-project")).json(), { projectId: managedId });
+    assert.deepEqual(await (await first.request(projectRegistrations, { cwd: alias }, "add-project", origin)).json(),
+      { projectId: managedId });
+    assert.equal((await first.request(projectRegistrations, { cwd: managedDirectory }, "duplicate", origin)).status, 409);
+    assert.equal((await first.request(projectRegistrations + "/" + managedId, { name: "新名称" }, "rename", origin)).status, 200);
+    assert.equal((await first.request(projectRegistrations + "/test", { name: "配置项目改名" }, "rename-config", origin)).status, 200);
+    const archive = await first.request(projectRegistrations + "/" + managedId, { archived: true }, "archive", origin);
+    assert.equal(archive.status, 200);
+    assert.equal((await first.request(projectRegistrations, { cwd: alias }, "already-archived", origin)).status, 409);
+    const aliasDispatch = await first.request("/api/tasks", { projectId: "previous-id", toolId: "one", instruction: "旧项目 ID" }, "alias");
+    assert.equal(aliasDispatch.status, 201);
+    const { taskId } = await aliasDispatch.json();
+    await readState(first, taskId, 0, "succeeded");
+    assert.equal((await (await first.request("/api/tasks/" + taskId)).json()).projectId, "test");
+  } finally {
+    await first.close();
+  }
+
+  assert.throws(() => createApp({ ...config, projects: config.projects.concat({
+    id: "collision", name: "ID 冲突", cwd: root, previousId: managedId!,
+  }) }), /ID.*冲突/);
+  const startupDirectory = join(root, "status-probe-cwd");
+  const handshake = String.raw`
+    import { writeFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    writeFileSync(process.argv[1], process.cwd());
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id } = JSON.parse(line);
+      if (id !== undefined) console.log(JSON.stringify({ jsonrpc: "2.0", id,
+        result: { protocolVersion: 1, agentCapabilities: {} } }));
+    }
+  `;
+  const second = await launch({ ...config, projects: config.projects.slice(1),
+    tools: [{ ...tools[0]!, args: ["--input-type=module", "-e", handshake, startupDirectory] }] });
+  try {
+    const bootstrap = await (await second.request("/api/bootstrap")).json();
+    assert.equal(bootstrap.projectManagement, true);
+    assert.deepEqual(bootstrap.projects, [
+      { id: "duplicate-config", name: "既有登记" }, { id: "unavailable", name: "离线目录" },
+      { id: managedId!, name: "新名称", archived: true },
+    ]);
+    const catalog = await (await second.request(projectManagement)).json();
+    assert.deepEqual(catalog.projects, [
+      { id: "duplicate-config", name: "既有登记", cwd: root, source: "config" },
+      { id: "unavailable", name: "离线目录", cwd: join(root, "missing"), source: "config" },
+      { id: managedId!, name: "新名称", cwd: managedDirectory, archived: true, source: "managed" },
+    ]);
+    assert.equal((await second.request(projectRegistrations + "/" + managedId!, { archived: false }, "restore",
+      { origin: second.host })).status, 200);
+    const payload = { projectId: managedId!, toolId: "one", instruction: "目录不能重绑" };
+    await rename(managedDirectory, join(root, "原项目"));
+    await symlink(root, managedDirectory);
+    const rejected = await second.request("/api/tasks", payload, "retargeted");
+    assert.equal(rejected.status, 400);
+    assert.equal((await rejected.json()).errorCode, "DISPATCH_REJECTED");
+    for (const id of ["duplicate-config", "unavailable"]) {
+      assert.equal((await second.request(projectRegistrations + "/" + id, { archived: true }, "archive-" + id,
+        { origin: second.host })).status, 200);
+    }
+    assert.equal((await second.request("/api/tools/one/status")).status, 200);
+    assert.equal(await readFile(startupDirectory, "utf8"), process.cwd());
+  } finally {
+    await second.close();
+  }
+});
+
+test("归档检查跨任务未完成派发，保留历史和旧回执，阻止所有新派发入口", async t => {
+  const config = await fixture(t);
+  const service = await launch(config, { execute: async (_tool, options) => {
+    if (options.prompt.endsWith("待核对")) throw Object.assign(new Error("待核对"), { requiresCheck: true });
+    return { text: "可供交接的答复" };
+  } });
+  try {
+    const origin = { origin: service.host };
+    const changePath = projectRegistrations + "/test";
+    const body = { projectId: "test", toolId: "one", instruction: "待核对" };
+    const unknown = await (await service.request("/api/tasks", body, "uncertain")).json();
+    await readState(service, unknown.taskId, 0, "needs_check");
+    const queued = await (await service.request("/api/tasks", { ...body, instruction: "排队任务" }, "queued")).json();
+    const queuedDispatch = await readState(service, queued.taskId, 0, "queued");
+    for (const key of ["held-archive", "held-archive-again"]) {
+      const refused = await service.request(changePath, { archived: true }, key, origin);
+      assert.equal(refused.status, 409);
+      assert.equal((await refused.json()).errorCode, "PROJECT_BUSY");
+    }
+    assert.equal((await service.request("/api/assignments/" + unknown.assignmentId + "/resolve", {
+      confirmedStopped: true, note: "确认停止",
+    }, "resolve-project")).status, 200);
+    const result = (await readState(service, queued.taskId, 0, "succeeded")).result;
+    assert.equal((await service.request(changePath, { archived: true }, "held-archive", origin)).status, 200);
+    assert.equal((await service.request("/api/tasks/" + queued.taskId)).status, 200);
+    assert.deepEqual(await (await service.request("/api/tasks", { ...body, instruction: "排队任务" }, "queued")).json(),
+      { taskId: queued.taskId, assignmentId: queuedDispatch.assignmentId });
+    const assignments = "/api/tasks/" + queued.taskId + "/assignments";
+    const dispatch = { toolId: "one", instruction: "继续工作" };
+    const rejected = [
+      ["/api/tasks", body],
+      [assignments, dispatch],
+      [assignments, { ...dispatch, sessionId: "native-session" }],
+      [assignments, { ...dispatch, resumeFromAssignmentId: queuedDispatch.assignmentId }],
+      [assignments, { ...dispatch, sourceResultId: result.resultId }],
+      [assignments + "/excerpt", { ...dispatch, sourceResultId: result.resultId, sourceRange: { start: 0, end: 3 } }],
+      [assignments + "/material", { ...dispatch, sourceResultId: result.resultId, material: { text: "固定材料" } }],
+    ] as const;
+    for (const [index, [path, input]] of rejected.entries()) {
+      const response = await service.request(path, input, "archive-rejection-" + index);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "项目已归档，请恢复后再派发", errorCode: "DISPATCH_REJECTED" });
+    }
+    for (const path of ["/api/projects/test/files?q=a", "/api/sessions?projectId=test&toolId=one",
+      "/api/sessions/preview?projectId=test&toolId=one&sessionId=shared-session",
+      "/api/tool-options?projectId=test&toolId=one", "/api/tools/one/status?projectId=test"]) {
+      assert.equal((await service.request(path)).status, 400);
+    }
+    assert.equal((await service.request(changePath, { archived: false }, "restore", origin)).status, 200);
+    assert.equal((await service.request(assignments, dispatch, "archive-rejection-1")).status, 201);
+    await readState(service, queued.taskId, 1, "succeeded");
+  } finally {
+    await service.close();
+  }
+});
+
+test("项目发现只读近期 ACP 目录，规范化去重且明确截断和不支持", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  config.projects[0]!.cwd = join(root, "失效项目");
+  const first = join(root, "one");
+  const second = join(root, "two");
+  const alias = join(root, "linked");
+  await mkdir(first);
+  await mkdir(second);
+  await symlink(first, alias);
+  const source = String.raw`
+    import { createInterface } from "node:readline";
+    const [fixed, first, second, alias, mode] = process.argv.slice(1);
+    if (process.cwd() !== fixed) process.exit(67);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1,
+        agentCapabilities: mode === "list" ? { sessionCapabilities: { list: {} } } : {} });
+      else if (method === "session/list" && !Object.hasOwn(params, "cwd")) {
+        if (params.cursor === undefined) reply({ sessions: [
+          {sessionId:"first", cwd:first}, {sessionId:"alias", cwd:alias},
+          {sessionId:"relative", cwd:"."}, {sessionId:"missing", cwd:first + "/missing"},
+          {sessionId:"root", cwd:"/"}, {sessionId:"", cwd:second},
+        ], nextCursor: "second" });
+        else if (params.cursor === "second") reply({ sessions: [
+          {sessionId:"second", cwd:second, title:"不得回传的会话标题"},
+        ], nextCursor: "second" });
+        else process.exit(68);
+      } else process.exit(69);
+    }
+  `;
+  config.tools = tools.map((tool, index) => ({ ...tool, args: ["--input-type=module", "-e", source,
+    process.cwd(), first, second, alias, index === 0 ? "list" : "unsupported"] }));
+  const service = await launch(config);
+  try {
+    const origin = { origin: service.host };
+    const input = { toolId: "one" };
+    const [a, b] = await Promise.all([service.request(projectManagement + "/discover", input, "discovery-a", origin),
+      service.request(projectManagement + "/discover", input, "discovery-b", origin)]);
+    assert.equal(a.status, 200);
+    assert.equal(b.status, 200);
+    assert.deepEqual(await a.json(), { directories: [{ cwd: first }, { cwd: second }], truncated: true });
+    assert.deepEqual(await b.json(), { directories: [{ cwd: first }, { cwd: second }], truncated: true });
+    const unsupported = await service.request(projectManagement + "/discover", { toolId: "two" }, "unsupported", origin);
+    assert.equal(unsupported.status, 422);
+    assert.equal((await unsupported.json()).errorCode, "PROJECT_DISCOVERY_UNSUPPORTED");
+  } finally {
+    await service.close();
+  }
+});
+
+test("项目发现后续页超时仍保留已读取的目录", async t => {
+  const config = await fixture(t);
+  config.timeoutMs = 900;
+  const source = String.raw`
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {} } } });
+      if (method === "session/list" && !params.cursor) {
+        reply({ sessions: [{ sessionId: "first", cwd: process.argv[1] }], nextCursor: "delayed" });
+      }
+    }
+  `;
+  config.tools = [{ ...tools[0]!, args: ["--input-type=module", "-e", source, config.projects[0]!.cwd] }];
+  const service = await launch(config);
+  try {
+    const response = await service.request(projectManagement + "/discover", { toolId: "one" }, "later-page-nonresponse",
+      { origin: service.host });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { directories: [{ cwd: config.projects[0]!.cwd }], truncated: true });
+  } finally {
+    await service.close();
+  }
+});
+
+test("发现可登记符号链接的规范目录，会话恢复只接受稳定目录和同目录大小写变体", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const directory = join(root, "MixedCase");
+  const alternate = join(root, "mixedcase");
+  const link = join(root, "link");
+  const reserved = join(root, "Previous");
+  const reservedAlias = join(root, "previous-link");
+  await mkdir(directory);
+  const sameDirectory = await realpath(alternate).then(() => true, () => false);
+  if (!sameDirectory) await mkdir(alternate);
+  await symlink(directory, link);
+  await mkdir(reserved);
+  await symlink(reserved, reservedAlias);
+  config.projects[0]!.previousCwd = reserved;
+  const fakeTool = String.raw`
+    import { createInterface } from "node:readline";
+    const [link, alternate, reserved, actual] = process.argv.slice(1);
+    const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+    const sessions = [
+      { sessionId: "linked", cwd: link },
+      { sessionId: "alternate", cwd: alternate },
+      { sessionId: "reserved", cwd: reserved },
+    ];
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } });
+      if (method === "session/list") reply({ sessions: sessions.filter(row => params.cwd === undefined || row.cwd === params.cwd) });
+      if (method === "session/resume") {
+        if (params.cwd !== actual || !["linked", "alternate"].includes(params.sessionId)) process.exit(23);
+        reply({ sessionId: params.sessionId });
+      }
+      if (method === "session/prompt") {
+        send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已继续 " + params.sessionId },
+        } } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = [{ ...tools[0]!, args: ["--input-type=module", "-e", fakeTool, link, alternate, reservedAlias, directory] }];
+  const service = await launch(config);
+  try {
+    const origin = { origin: service.host };
+    const discovered = await service.request(projectManagement + "/discover", { toolId: "one" }, "discover", origin);
+    assert.equal(discovered.status, 200);
+    assert.deepEqual(await discovered.json(), {
+      directories: [{ cwd: directory }, ...(!sameDirectory ? [{ cwd: alternate }] : [])], truncated: false,
+    });
+    const blocked = await service.request(projectRegistrations, { cwd: reservedAlias }, "reserved", origin);
+    assert.equal(blocked.status, 409);
+    assert.equal((await blocked.json()).errorCode, "PROJECT_DIRECTORY_RESERVED");
+    const created = await service.request(projectRegistrations, { cwd: directory }, "from-discovery", origin);
+    assert.equal(created.status, 201);
+    const { projectId } = await created.json();
+    const duplicate = await service.request(projectRegistrations, { cwd: alternate }, "alternate", origin);
+    assert.equal(duplicate.status, sameDirectory ? 409 : 201);
+    if (sameDirectory) assert.equal((await duplicate.json()).errorCode, "PROJECT_DIRECTORY_EXISTS");
+    const sessions = await service.request("/api/sessions?toolId=one&projectId=" + projectId);
+    assert.equal(sessions.status, 200);
+    const visibleSessions = sameDirectory ? ["alternate"] : [];
+    assert.deepEqual((await sessions.json()).sessions.map((session: { sessionId: string }) => session.sessionId), visibleSessions);
+    for (const sessionId of visibleSessions) {
+      const submitted = await service.request("/api/tasks", { projectId, toolId: "one", sessionId, instruction: "继续" }, sessionId);
+      assert.equal(submitted.status, 201);
+      assert.equal((await readState(service, (await submitted.json()).taskId, 0, "succeeded")).result.text, "已继续 " + sessionId);
+    }
+    const unproven = await service.request("/api/tasks", { projectId, toolId: "one", sessionId: "linked", instruction: "错误归属" }, "linked");
+    assert.equal(unproven.status, 201);
+    assert.match((await readState(service, (await unproven.json()).taskId, 0, "failed")).error, /会话不在当前项目/);
+  } finally {
+    await service.close();
+  }
+});
+
+test("跨来源同目录启动时拒绝冲突，归档与恢复保留各自项目 ID", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const directory = join(root, "new");
+  const alias = join(root, "configured-alias");
+  await mkdir(directory);
+  await symlink(directory, alias);
+  const original = await launch(config, { execute: async () => ({ text: "完成" }) });
+  let projectId: string;
+  let taskId: string;
+  try {
+    const creation = await original.request(projectRegistrations, { cwd: directory, name: "网页项目" }, "create", { origin: original.host });
+    assert.equal(creation.status, 201);
+    ({ projectId } = await creation.json());
+    const dispatched = await original.request("/api/tasks", { projectId, toolId: "one", instruction: "保留历史" }, "dispatch");
+    assert.equal(dispatched.status, 201);
+    ({ taskId } = await dispatched.json());
+    await readState(original, taskId, 0, "succeeded");
+  } finally {
+    await original.close();
+  }
+  const configured = { ...config, projects: [...config.projects, { id: "same-config", name: "配置项目", cwd: alias }] };
+  assert.throws(() => createApp(configured), new RegExp(`same-config.*${projectId!}.*指向同一目录`));
+  const archive = await launch(config);
+  try {
+    assert.equal((await archive.request(projectRegistrations + "/" + projectId!, { archived: true }, "archive-managed",
+      { origin: archive.host })).status, 200);
+  } finally {
+    await archive.close();
+  }
+
+  const restored = await launch(configured);
+  try {
+    const origin = { origin: restored.host };
+    const conflict = await restored.request(projectRegistrations + "/" + projectId!, { archived: false }, "restore-managed", origin);
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).errorCode, "PROJECT_DIRECTORY_CONFLICT");
+    const history = await restored.request("/api/tasks/" + taskId!);
+    assert.equal((await history.json()).projectId, projectId!);
+    assert.equal((await restored.request(projectRegistrations + "/same-config", { archived: true }, "archive-config", origin)).status, 200);
+    assert.equal((await restored.request(projectRegistrations + "/" + projectId!, { archived: false }, "restore-managed", origin)).status, 200);
+    const items = (await (await restored.request("/api/bootstrap")).json()).projects;
+    assert.deepEqual(items.slice(1), [
+      { id: "same-config", name: "配置项目", archived: true }, { id: projectId!, name: "网页项目" },
+    ]);
+  } finally {
+    await restored.close();
+  }
+});
+
+test("换向的网页登记保留历史但不阻断真实配置目录或该目录的新登记", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const original = join(root, "original");
+  const target = join(root, "target");
+  await mkdir(original);
+  await mkdir(target);
+  const execute = async () => ({ text: "完成" });
+  const first = await launch(config, { execute });
+  let projectId: string;
+  let taskId: string;
+  try {
+    const creation = await first.request(projectRegistrations, { cwd: original }, "create", { origin: first.host });
+    ({ projectId } = await creation.json());
+    const dispatch = await first.request("/api/tasks", { projectId, toolId: "one", instruction: "保留历史" }, "dispatch");
+    ({ taskId } = await dispatch.json());
+    await readState(first, taskId, 0, "succeeded");
+  } finally {
+    await first.close();
+  }
+  await rename(original, join(root, "old-original"));
+  await symlink(target, original);
+  const configured = { ...config, projects: [...config.projects, { id: "live-config", name: "配置目录", cwd: target,
+    previousCwd: original }] };
+  const second = await launch(configured, { execute });
+  try {
+    const failed = await second.request("/api/tasks", { projectId: projectId!, toolId: "one", instruction: "拒绝换向" }, "stale");
+    assert.equal(failed.status, 400);
+    assert.equal((await failed.json()).errorCode, "DISPATCH_REJECTED");
+    const healthy = await second.request("/api/tasks", { projectId: "live-config", toolId: "one", instruction: "允许配置" }, "healthy");
+    assert.equal(healthy.status, 201);
+    await readState(second, (await healthy.json()).taskId, 0, "succeeded");
+    assert.equal((await (await second.request("/api/tasks/" + taskId!)).json()).projectId, projectId!);
+  } finally {
+    await second.close();
+  }
+  const third = await launch(config);
+  try {
+    const origin = { origin: third.host };
+    const fresh = await third.request(projectRegistrations, { cwd: target }, "new-target", origin);
+    assert.equal(fresh.status, 201);
+    assert.notEqual((await fresh.json()).projectId, projectId!);
+    const listed = await (await third.request(projectManagement)).json();
+    assert.equal(listed.projects.find((project: { id: string }) => project.id === projectId!).cwd, original);
+    assert.equal((await third.request(projectRegistrations + "/" + projectId!, { archived: true }, "archive-stale", origin)).status, 200);
+    const cannotRestore = await third.request(projectRegistrations + "/" + projectId!, { archived: false }, "restore-stale", origin);
+    assert.equal(cannotRestore.status, 409);
+    assert.equal((await cannotRestore.json()).errorCode, "PROJECT_DIRECTORY_UNAVAILABLE");
+    assert.equal((await (await third.request("/api/bootstrap")).json()).projects.find((item: { id: string }) => item.id === projectId!).archived, true);
+  } finally {
+    await third.close();
+  }
+});
+
+test("旧网页项目先确认目录，同路径替换阻止旧派发并可归档后使用新 ID", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const cwd = join(root, "checkout");
+  const formerCwd = join(root, "checkout-original");
+  const unblock = Promise.withResolvers<void>();
+  const execute = async (_tool: unknown, options: ToolOptions) => {
+    if (options.prompt === "暂时占用工作机") {
+      options.onReady?.();
+      await unblock.promise;
+    }
+    return { text: "目录交付", sessionId: "managed-session" };
+  };
+  await mkdir(cwd);
+  const first = await launch(config, { execute });
+  let projectId: string;
+  let delivery: { taskId: string; assignmentId: string };
+  try {
+    const created = await first.request(projectRegistrations, { cwd }, "register", { origin: first.host });
+    assert.equal(created.status, 201);
+    ({ projectId } = await created.json());
+    const dispatched = await first.request("/api/tasks", { projectId, toolId: "one", instruction: "原任务" }, "original");
+    assert.equal(dispatched.status, 201);
+    delivery = await dispatched.json();
+    await readState(first, delivery.taskId, 0, "succeeded");
+  } finally {
+    await first.close();
+  }
+
+  const db = new DatabaseSync(config.databasePath);
+  try {
+    db.exec(`
+      ALTER TABLE project_registrations RENAME TO new_project_registrations;
+      CREATE TABLE project_registrations (
+        id TEXT PRIMARY KEY, name TEXT, cwd TEXT UNIQUE,
+        archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+        CHECK (cwd IS NULL OR name IS NOT NULL)
+      );
+      INSERT INTO project_registrations (id, name, cwd, archived)
+        SELECT id, name, cwd, archived FROM new_project_registrations;
+      DROP TABLE new_project_registrations;
+    `);
+  } finally {
+    db.close();
+  }
+
+  const next = await launch(config, { execute });
+  try {
+    const origin = { origin: next.host };
+    const management = projectRegistrations + "/" + projectId;
+    const task = "/api/tasks/" + delivery.taskId;
+    const resume = { toolId: "one", instruction: "继续", resumeFromAssignmentId: delivery.assignmentId };
+    const original = (await (await next.request("/api/bootstrap")).json()).projects.find((item: { id: string }) => item.id === projectId);
+    assert.equal(original.directoryUnavailable, true);
+    assert.equal(original.needsDirectoryConfirmation, true);
+    assert.equal((await next.request(task + "/assignments", resume, "blocked-unverified")).status, 400);
+    assert.equal((await next.request("/api/sessions?projectId=" + projectId + "&toolId=one")).status, 400);
+    assert.equal((await (await next.request(task)).json()).projectId, projectId);
+
+    const readManaged = async () => (await (await next.request(projectManagement)).json()).projects
+      .find((item: { id: string }) => item.id === projectId);
+    const confirm = { confirmDirectory: (await readManaged()).directoryConfirmationToken };
+    assert.match(confirm.confirmDirectory, /^[0-9a-f]{64}$/);
+    assert.equal((await next.request(management, confirm, "untrusted-confirm")).status, 403);
+    await rename(cwd, formerCwd);
+    await mkdir(cwd);
+    const stale = await next.request(management, confirm, "confirm", origin);
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).errorCode, "PROJECT_DIRECTORY_CONFIRMATION_STALE");
+    await rename(cwd, join(root, "first-replacement"));
+    await rename(formerCwd, cwd);
+    assert.equal((await next.request(management, confirm, "confirm", origin)).status, 200);
+    assert.equal((await next.request(management, confirm, "confirm", origin)).status, 200);
+    assert.equal((await readManaged()).directoryConfirmationToken, undefined);
+    const accepted = await next.request(task + "/assignments", resume, "confirmed");
+    assert.equal(accepted.status, 201);
+    await readState(next, delivery.taskId, 1, "succeeded");
+
+    const blocker = await (await next.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "暂时占用工作机",
+    }, "occupy")).json();
+    await readState(next, blocker.taskId, 0, "running");
+    const queued = await next.request(task + "/assignments", resume, "accepted-before-replacement");
+    assert.equal(queued.status, 201);
+    await readState(next, delivery.taskId, 2, "queued");
+    await rename(cwd, formerCwd);
+    await mkdir(cwd);
+    unblock.resolve();
+    assert.match((await readState(next, delivery.taskId, 2, "failed")).error, /项目目录不可用/);
+    assert.equal((await readManaged()).directoryUnavailable, true);
+    const overview = async () => (await (await next.request("/api/overview")).json());
+    const missing = await overview();
+    const hasTask = (items: { taskId: string }[]) => items.some(item => item.taskId === delivery.taskId);
+    assert.equal(hasTask(missing.sections.attention.items), false);
+    assert.equal(hasTask(missing.sections.delivered.items), true);
+    const replacementCwd = join(root, "replacement");
+    await rename(cwd, replacementCwd);
+    await rename(formerCwd, cwd);
+    const restored = await overview();
+    assert.notEqual(restored.snapshotRevision, missing.snapshotRevision);
+    assert.equal(hasTask(restored.sections.attention.items), true);
+    assert.equal(hasTask(restored.sections.delivered.items), false);
+    await rename(cwd, formerCwd);
+    await rename(replacementCwd, cwd);
+    assert.equal((await overview()).snapshotRevision, missing.snapshotRevision);
+    assert.equal((await next.request(task + "/assignments", resume, "blocked-replaced")).status, 400);
+    assert.equal((await next.request(projectRegistrations, { cwd }, "register-replacement", origin)).status, 409);
+    assert.equal((await next.request(management, { archived: true }, "archive", origin)).status, 200);
+    const replacement = await next.request(projectRegistrations, { cwd }, "register-replacement", origin);
+    assert.equal(replacement.status, 201);
+    const newProjectId = (await replacement.json()).projectId;
+    assert.notEqual(newProjectId, projectId);
+    const newDispatch = await next.request("/api/tasks", {
+      projectId: newProjectId, toolId: "one", instruction: "新目录",
+    }, "replace-dispatch");
+    assert.equal(newDispatch.status, 201);
+    const newTaskId = (await newDispatch.json()).taskId;
+    await readState(next, newTaskId, 0, "succeeded");
+    assert.equal((await next.request("/api/tasks/" + newTaskId + "/assignments", resume, "cross-project")).status, 400);
+    assert.equal((await next.request(management, { archived: false }, "restore", origin)).status, 409);
+    assert.equal((await (await next.request(task)).json()).projectId, projectId);
+  } finally {
+    unblock.resolve();
+    await next.close();
+  }
+});
+
+test("后续成为 previousCwd 的有效网页目录拒绝运行、重启和恢复，归档保留原项目", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const directory = join(root, "managed");
+  const unrelated = join(root, "unrelated");
+  const previous = join(root, "previous");
+  await mkdir(directory);
+  await mkdir(unrelated);
+  await symlink(unrelated, previous);
+  config.projects[0]!.previousCwd = previous;
+  const first = await launch(config, { execute: async () => ({ text: "旧结果" }) });
+  let projectId: string;
+  let taskId: string;
+  try {
+    const created = await first.request(projectRegistrations, { cwd: directory }, "create", { origin: first.host });
+    ({ projectId } = await created.json());
+    const dispatch = await first.request("/api/tasks", { projectId, toolId: "one", instruction: "保留历史" }, "dispatch");
+    ({ taskId } = await dispatch.json());
+    await readState(first, taskId, 0, "succeeded");
+    await rm(previous);
+    await symlink(directory, previous);
+    const blocked = await first.request("/api/tasks", { projectId, toolId: "one", instruction: "归属冲突" }, "reserved-run");
+    assert.equal(blocked.status, 400);
+    assert.equal((await blocked.json()).errorCode, "DISPATCH_REJECTED");
+  } finally {
+    await first.close();
+  }
+  assert.throws(() => createApp(config), /网页登记项目.*保留给配置项目.*previousCwd/);
+  const separate = { ...config, projects: [{ ...config.projects[0]!, previousCwd: undefined }] };
+  const restored = await launch(separate);
+  try {
+    assert.equal((await restored.request(projectRegistrations + "/" + projectId!, { archived: true }, "archive",
+      { origin: restored.host })).status, 200);
+  } finally {
+    await restored.close();
+  }
+  const archived = await launch(config);
+  try {
+    const origin = { origin: archived.host };
+    const refused = await archived.request(projectRegistrations + "/" + projectId!, { archived: false }, "restore", origin);
+    assert.equal(refused.status, 409);
+    assert.equal((await refused.json()).errorCode, "PROJECT_DIRECTORY_RESERVED");
+    const history = await (await archived.request("/api/tasks/" + taskId!)).json();
+    assert.equal(history.projectId, projectId!);
+  } finally {
+    await archived.close();
+  }
+});
+
+test("工具失去列表能力后只续聊当前作用域内由 Windrose 新开的会话", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const current = join(root, "current");
+  const other = join(root, "other");
+  const alias = join(root, "previous");
+  const disableList = join(root, "disable-list");
+  await mkdir(current);
+  await mkdir(other);
+  await symlink(current, alias);
+  config.projects = [{ id: "test", name: "Test", cwd: current, previousCwd: alias }];
+  const fakeTool = String.raw`
+    import { existsSync, realpathSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    const [alias, disableList] = process.argv.slice(1);
+    let answer = "Windrose 新会话";
+    const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {
+        sessionCapabilities: { resume: {}, ...(existsSync(disableList) ? {} : { list: {} }) },
+      } });
+      if (method === "session/list") reply({ sessions: [
+        { sessionId: "external", cwd: alias }, { sessionId: "local", cwd: process.cwd() },
+      ] });
+      if (method === "session/new") reply({ sessionId: "local" });
+      if (method === "session/resume") {
+        answer = params.sessionId === "local" ? "继续 Windrose 会话" : realpathSync(alias);
+        reply({ sessionId: params.sessionId });
+      }
+      if (method === "session/prompt") {
+        send({ method: "session/update", params: {
+          sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } },
+        } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = [{ ...tools[0]!, args: ["--input-type=module", "-e", fakeTool, alias, disableList] }];
+  const service = await launch(config);
+  try {
+    const input = { projectId: "test", toolId: "one", instruction: "第一轮" };
+    const external = await (await service.request("/api/tasks", { ...input, sessionId: "external" }, "external-new")).json();
+    const local = await (await service.request("/api/tasks", input, "local-new")).json();
+    assert.equal((await readState(service, external.taskId, 0, "succeeded")).sessionId, "external");
+    assert.equal((await readState(service, local.taskId, 0, "succeeded")).sessionId, "local");
+    // Selecting the same ID from the tool list does not establish local provenance.
+    const picked = await (await service.request(`/api/tasks/${local.taskId}/assignments`, {
+      toolId: "one", instruction: "从列表选择", sessionId: "local",
+    }, "picked-local-id")).json();
+    await readState(service, local.taskId, 1, "succeeded");
+    await rm(alias);
+    await symlink(other, alias);
+    await writeFile(disableList, "");
+    for (const [kind, source] of [["external", external], ["picked", picked], ["local", local]]) {
+      const queued = await service.request(`/api/tasks/${source.taskId}/assignments`, {
+        toolId: "one", instruction: "继续", resumeFromAssignmentId: source.assignmentId,
+      }, `${kind}-resume`);
+      assert.equal(queued.status, 201);
+    }
+    const refused = await readState(service, external.taskId, 1, "failed");
+    assert.match(refused.error, /工具不支持验证所选会话/);
+    assert.match((await readState(service, local.taskId, 2, "failed")).error, /工具不支持验证所选会话/);
+    const continued = await readState(service, local.taskId, 3, "succeeded");
+    assert.equal(continued.result.text, "继续 Windrose 会话");
+  } finally {
+    await service.close();
+  }
+});
+
+test("选择项目会话建立任务，重启后可从已交付派发继续", async t => {
+  const config = await fixture(t);
+  const nativeSession = "existing-outside-windrose";
+  const nativeToken = "v1:hermes:50";
+  const fakeTool = String.raw`
+    import { dirname } from "node:path";
+    import { createInterface } from "node:readline";
+    const [nativeSession, nativeToken] = process.argv.slice(1);
+    let resumed = false;
+    const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {
+        sessionCapabilities: { list: {}, resume: {} },
+      } });
+      if (method === "session/list") reply(!params.cwd ? { sessions: [] } : params.cursor === nativeToken ?
+        { sessions: [{ sessionId: nativeSession, cwd: process.cwd(), title: "已有会话" }] } :
+        { sessions: [{ sessionId: "other", cwd: dirname(process.cwd()), title: "其他项目" }], nextCursor: nativeToken });
+      if (method === "session/resume") {
+        if (params.sessionId !== nativeSession) process.exit(8);
+        resumed = true;
+        reply({});
+      }
+      if (method === "session/new") reply({ sessionId: "fresh-session" });
+      if (method === "session/prompt") {
+        const prompt = params.prompt[0].text;
+        const answer = resumed ? "继续 " + prompt : "新开 " + prompt;
+        send({ method: "session/update", params: {
+          sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: answer } },
+        } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = config.tools.map(tool => ({
+    ...tool, args: ["--input-type=module", "-e", fakeTool, nativeSession, nativeToken],
+  }));
+  const sessions = "/api/sessions?projectId=test&toolId=one";
+  const payload = { projectId: "test", toolId: "one", instruction: "使用已存在的上下文", sessionId: nativeSession };
+  const firstService = await launch(config);
+  let first;
+  try {
+    const page = await firstService.request(sessions);
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get("cache-control"), "no-store");
+    const firstPage = await page.json();
+    assert.deepEqual(firstPage.sessions, []);
+    assert.equal(typeof firstPage.nextCursor, "string");
+    assert.notEqual(firstPage.nextCursor, nativeToken);
+    const next = await firstService.request(sessions + "&cursor=" + encodeURIComponent(firstPage.nextCursor));
+    const nativePage = await next.json();
+    assert.deepEqual(nativePage.sessions, [{ sessionId: nativeSession, title: "已有会话" }]);
+    assert.ok(nativePage.nextCursor);
+    const aliases = await firstService.request(sessions + "&cursor=" + encodeURIComponent(nativePage.nextCursor));
+    assert.deepEqual(await aliases.json(), { sessions: [] });
+    assert.equal((await firstService.request(sessions, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
+
+    const accepted = await firstService.request("/api/tasks", payload, "external");
+    assert.equal(accepted.status, 201);
+    first = await accepted.json();
+    const item = await readState(firstService, first.taskId, 0, "succeeded");
+    assert.equal(item.sessionId, nativeSession);
+    assert.equal(item.resumeFromAssignmentId, null);
+    assert.equal(item.resumed, true);
+    assert.equal(item.result.text, "继续 使用已存在的上下文");
+  } finally {
+    await firstService.close();
+  }
+
+  const service = await launch(config);
+  try {
+    assert.deepEqual(await (await service.request("/api/tasks", payload, "external")).json(), first);
+    assert.equal((await service.request("/api/tasks", { ...payload, sessionId: "other" }, "external")).status, 409);
+    const path = `/api/tasks/${first.taskId}/assignments`;
+    const shortcut = { toolId: "one", instruction: "下一轮", resumeFromAssignmentId: first.assignmentId };
+    assert.equal((await service.request(path, { ...shortcut, toolId: "two" }, "wrong-tool")).status, 400);
+    assert.equal((await service.request(path, { ...shortcut, sessionId: nativeSession }, "both")).status, 400);
+    const queuedShortcut = await service.request(path, shortcut, "shortcut");
+    assert.equal(queuedShortcut.status, 201);
+    const continued = await readState(service, first.taskId, 1, "succeeded");
+    assert.equal(continued.sessionId, nativeSession);
+    assert.equal(continued.resumeFromAssignmentId, first.assignmentId);
+    assert.equal(continued.resumed, true);
+    assert.equal(continued.result.text, "继续 下一轮");
+    assert.equal((await service.request(path, {
+      toolId: "one", instruction: "选择项目外会话", sessionId: "other",
+    }, "wrong-directory")).status, 201);
+    const failed = await readState(service, first.taskId, 2, "failed");
+    assert.equal(failed.sessionId, null);
+    assert.equal(failed.result, null);
+    assert.match(failed.error, /会话不在当前项目/);
+    assert.equal((await service.request(path, {
+      toolId: "two", instruction: "另开一轮", sourceResultId: continued.result.resultId,
+    }, "handoff")).status, 201);
+    const handoff = await readState(service, first.taskId, 3, "succeeded");
+    assert.equal(handoff.resumed, false);
+    assert.equal(handoff.sessionId, "fresh-session");
+    assert.equal(handoff.sourceResultId, continued.result.resultId);
+  } finally {
+    await service.close();
+  }
+});
+
+test("ACP 恢复失败时标准错误记录派发、查找取消和方法，省略私密字段", async t => {
+  const config = await fixture(t);
+  config.timeoutMs = 5000;
+  config.tools = [{ ...tools[0], args: ["--input-type=module", "-e", `
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", id, ...message }));
+      if (method === "initialize") send({ result: {
+        protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } },
+      } });
+      if (method === "session/list" && !params.cwd) send({ result: {
+        sessions: [{ sessionId: "private-session-id", cwd: process.cwd() }],
+      } });
+      if (method === "session/resume") send({ error: {
+        code: -32603, message: "private provider message", data: { token: "private credential" },
+      } });
+    }
+  `] }];
+  const stderr = t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  try {
+    const response = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", sessionId: "private-session-id", instruction: "private prompt",
+    }, "resume-failure");
+    assert.equal(response.status, 201);
+    const { taskId, assignmentId } = await response.json();
+    assert.equal((await readState(service, taskId, 0, "failed")).error, "工具恢复会话失败（ACP 通信失败）");
+    const entries = stderr.mock.calls.flatMap(call => call.arguments)
+      .filter(value => typeof value === "string" && value.includes('"event":"acp_resume_failed"'));
+    assert.equal(entries.length, 1);
+    assert.doesNotMatch(entries[0], /private-session-id|private provider message|private credential|private prompt/);
+    const { event, assignmentId: loggedId, method, lookupScope, directedLookupTimedOut, globalLookupTimedOut, kind, rpcCode } =
+      JSON.parse(entries[0]);
+    assert.deepEqual({ event, loggedId, method, lookupScope, directedLookupTimedOut, globalLookupTimedOut, kind, rpcCode }, {
+      event: "acp_resume_failed", loggedId: assignmentId, method: "session/resume", lookupScope: "global",
+      directedLookupTimedOut: true, globalLookupTimedOut: false, kind: "request_rejected", rpcCode: -32603,
+    });
+  } finally {
+    await service.close();
+  }
+});
+
+function forkFixture(config: ServiceConfig, behavior = "accept") {
+  const trace = join(dirname(config.databasePath), "fork-trace");
+  const release = join(dirname(config.databasePath), "fork-release");
+  const branchLock = join(dirname(config.databasePath), "fork-branch-lock");
+  const initializations = join(dirname(config.databasePath), "fork-initializations");
+  const alias = join(dirname(config.databasePath), "fork-project-alias");
+  const script = `
+    import { createInterface } from "node:readline";
+    import { appendFileSync, existsSync } from "node:fs";
+    import { DatabaseSync } from "node:sqlite";
+    import { setTimeout as delay } from "node:timers/promises";
+    const [trace, database, release, behavior, branchLock, initializations, alias] = process.argv.slice(1);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", id, result: value }));
+      if (method === "initialize") {
+        appendFileSync(initializations, "initialize\\n");
+        send({
+          protocolVersion: 1,
+          agentCapabilities: { sessionCapabilities: { list: {}, resume: {}, ...(behavior === "unsupported" ? {} : { fork: {} }) } },
+        });
+      }
+      if (method === "session/new") send({ sessionId: "parent" });
+      if (method === "session/list") {
+        const sessions = behavior === "alias" && existsSync(branchLock) ? ["branch", "branch-two"] : ["parent", "branch", "branch-two"];
+        send({ sessions: sessions.map(sessionId =>
+          ({ sessionId, cwd: behavior === "alias" && sessionId === "parent" ? alias : process.cwd() })) });
+      }
+      if (method === "session/resume") {
+        appendFileSync(trace, "resume " + params.sessionId + "\\n");
+        if (params.sessionId === "parent" || (params.sessionId === "branch" && existsSync(branchLock))) {
+          console.log(JSON.stringify({ jsonrpc: "2.0", id,
+            error: { code: -32600, message: "fixture", data: { reason: "thread_active_writer" } },
+          }));
+        } else send({ sessionId: params.sessionId });
+      }
+      if (method === "session/fork") {
+        const before = new DatabaseSync(database, { readOnly: true });
+        const started = before.prepare("SELECT count(*) AS n FROM session_forks WHERE branch_session_id IS NULL").get().n;
+        before.close();
+        appendFileSync(trace, "fork " + params.sessionId + " durable " + started + "\\n");
+        if (behavior === "drop") process.exit(9);
+        send({ sessionId: params.sessionId === "branch" ? "branch-two" : "branch" });
+      }
+      if (method === "session/prompt") {
+        const before = new DatabaseSync(database, { readOnly: true });
+        const branch = before.prepare("SELECT branch_session_id AS id FROM session_forks WHERE branch_session_id = ?")
+          .get(params.sessionId)?.id;
+        before.close();
+        appendFileSync(trace, "prompt " + params.sessionId + " durable " + branch + "\\n");
+        const text = params.prompt[0]?.text ?? "";
+        if (text.includes("等待释放")) {
+          for (let i = 0; i < 200 && !existsSync(release); i++) await delay(10);
+        }
+        if (!text.includes("缺答复")) console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId: params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "分支答复" } },
+        } }));
+        send({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = [{ ...tools[0], id: "codex",
+    args: ["--input-type=module", "-e", script, trace, config.databasePath, release, behavior, branchLock, initializations, alias] }, tools[1]];
+  return { trace, release, branchLock, initializations, alias };
+}
+
+async function failedForkSource(service: Awaited<ReturnType<typeof launch>>, key: string) {
+  const response = await service.request("/api/tasks", {
+    toolId: "codex", projectId: "test", instruction: "原始目标", sessionId: "parent",
+  }, key);
+  assert.equal(response.status, 201);
+  const { taskId, assignmentId } = await response.json();
+  return { taskId, assignmentId, failed: await readState(service, taskId, 0, "failed") };
+}
+
+test("分叉核对来源与幂等键，先持久化分支再执行，失败后继续原分支", async t => {
+  const config = await fixture(t);
+  const { trace, release } = forkFixture(config);
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  try {
+    const { taskId, assignmentId, failed } = await failedForkSource(service, "fork-parent");
+    assert.equal(failed.failureStage, "resuming_session");
+    assert.equal(failed.resumeConflict, true);
+    assert.equal(failed.canFork, true);
+    const path = `/api/tasks/${taskId}/assignments`;
+    const forkPath = path + "/fork";
+    const command = { toolId: "codex", instruction: "等待释放并模拟缺答复", forkFromAssignmentId: assignmentId };
+    assert.equal((await service.request(path, command, "wrong-route")).status, 400);
+    assert.equal((await service.request("/api/tasks", { ...command, projectId: "test" }, "new-route")).status, 400);
+    assert.equal((await service.request(forkPath, { ...command, sessionId: "parent" }, "two-sources")).status, 400);
+    assert.equal((await service.request(forkPath, { ...command, toolId: "two" }, "wrong-tool")).status, 400);
+    const other = await failedForkSource(service, "fork-other-task");
+    assert.equal((await service.request(forkPath, { ...command, forkFromAssignmentId: other.assignmentId }, "wrong-task")).status, 400);
+
+    const accepted = await service.request(forkPath, command, "accepted-fork");
+    assert.equal(accepted.status, 201);
+    const pending = await accepted.json();
+    await readState(service, taskId, 1, "running");
+    assert.deepEqual(await (await service.request(forkPath, command, "accepted-fork")).json(), pending);
+    const inFlight = await service.request(forkPath, command, "different-key-while-active");
+    assert.equal(inFlight.status, 409);
+    assert.equal((await inFlight.json()).errorCode, "FORK_REJECTED");
+    const keyConflict = await service.request(forkPath, { ...command, instruction: "另一个命令" }, "accepted-fork");
+    assert.equal(keyConflict.status, 409);
+    assert.equal((await keyConflict.json()).errorCode, undefined);
+    await writeFile(release, "");
+    const failedBranch = await readState(service, taskId, 1, "failed");
+    assert.equal(failedBranch.forkFromAssignmentId, assignmentId);
+    assert.equal(failedBranch.forkStatus, "created");
+    assert.equal(failedBranch.canFork, true);
+    assert.equal((await service.request(forkPath, {
+      ...command, instruction: "重试分支", forkFromAssignmentId: failedBranch.assignmentId,
+    }, "retry-branch")).status, 201);
+    const delivered = await readState(service, taskId, 2, "succeeded");
+    assert.equal(delivered.sessionId, "branch");
+    assert.equal(delivered.result.text, "分支答复");
+    assert.equal(delivered.forkFromAssignmentId, assignmentId);
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [
+      "resume parent", "resume parent", "fork parent durable 1", "prompt branch durable branch",
+      "resume branch", "prompt branch durable branch",
+    ]);
+  } finally {
+    await writeFile(release, "");
+    await service.close();
+  }
+});
+
+test("分叉回包丢失时重开服务仍要求先核对，旧失败来源和衍生卡片均不能重复创建", async t => {
+  const config = await fixture(t);
+  const { trace } = forkFixture(config, "drop");
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  let source;
+  let failed;
+  try {
+    source = await failedForkSource(service, "unknown-source");
+    const path = `/api/tasks/${source.taskId}/assignments/fork`;
+    assert.equal((await service.request(path, {
+      toolId: "codex", instruction: "建立分支", forkFromAssignmentId: source.assignmentId,
+    }, "unknown-fork")).status, 201);
+    failed = await readState(service, source.taskId, 1, "failed");
+    assert.match(failed.error, /分叉结果未确认/);
+    assert.equal(failed.forkStatus, "unknown");
+    assert.equal(failed.canFork, undefined);
+  } finally {
+    await service.close();
+  }
+
+  const reopened = await launch(config);
+  try {
+    const refreshed = await readState(reopened, source!.taskId, 0, "failed");
+    assert.equal(refreshed.forkStatus, "unknown");
+    assert.equal(refreshed.canFork, undefined);
+    const path = `/api/tasks/${source!.taskId}/assignments/fork`;
+    for (const forkFromAssignmentId of [source!.assignmentId, failed!.assignmentId]) {
+      const retry = await reopened.request(path, { toolId: "codex", instruction: "仍要分叉", forkFromAssignmentId },
+        "avoid-repeat-" + forkFromAssignmentId);
+      assert.equal(retry.status, 409);
+      const result = await retry.json();
+      assert.match(result.error, /分叉结果未确认/);
+      assert.equal(result.errorCode, "FORK_REJECTED");
+    }
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), ["resume parent", "fork parent durable 1"]);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("排队分叉与普通续聊的持久作用域隔离，旧工作机领取后不会恢复父会话", async t => {
+  const config = await fixture(t);
+  const { trace } = forkFixture(config);
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  let source;
+  let queued;
+  try {
+    source = await failedForkSource(service, "rollback-original");
+    using db = new DatabaseSync(config.databasePath);
+    db.prepare(`
+      INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, 'codex', '占位', 'needs_check')
+    `).run("rollback-blocker", source.taskId);
+    const accepted = await service.request(`/api/tasks/${source.taskId}/assignments/fork`, {
+      toolId: "codex", instruction: "待分叉发送", forkFromAssignmentId: source.assignmentId,
+    }, "rollback-queued");
+    assert.equal(accepted.status, 201);
+    queued = await accepted.json();
+    await readState(service, source.taskId, 2, "queued");
+  } finally {
+    await service.close();
+  }
+
+  {
+    using db = new DatabaseSync(config.databasePath);
+    db.prepare("UPDATE assignments SET state = 'interrupted' WHERE id = 'rollback-blocker'").run();
+    const readLegacySession = db.prepare(`
+      SELECT scope, requested_session_id AS requestedSessionId, resume_from_assignment_id AS resumeFromAssignmentId
+      FROM assignment_sessions WHERE assignment_id = ?
+    `);
+    const currentScope = readLegacySession.get(source!.assignmentId)?.scope;
+    assert.equal(typeof currentScope, "string");
+    const legacy = new Store(config.databasePath, false);
+    try {
+      assert.equal(legacy.claim()?.assignmentId, queued!.assignmentId);
+      const session = readLegacySession.get(queued!.assignmentId);
+      assert.equal(session?.requestedSessionId, "parent");
+      // The prior work station validates a stored scope before invoking its ACP adapter.
+      const previousScope = undefined;
+      const legacyWouldExecute = session && (session.scope === currentScope || session.scope === previousScope);
+      assert.equal(legacyWouldExecute, false, "旧工作机若接受该作用域，会向父会话发送普通续聊");
+      legacy.fail(queued!.assignmentId, "会话所属的项目目录或工具配置已变更", false);
+    } finally {
+      legacy.close();
+    }
+  }
+  assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), ["resume parent"]);
+
+  const restored = await launch(config);
+  try {
+    const refused = await readState(restored, source!.taskId, 2, "failed");
+    assert.equal(refused.canFork, true);
+    assert.equal((await restored.request(`/api/tasks/${source!.taskId}/assignments/fork`, {
+      toolId: "codex", instruction: "回到新版后复制历史", forkFromAssignmentId: queued!.assignmentId,
+    }, "rollback-retry")).status, 201);
+    assert.equal((await readState(restored, source!.taskId, 3, "succeeded")).sessionId, "branch");
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [
+      "resume parent", "fork parent durable 1", "prompt branch durable branch",
+    ]);
+  } finally {
+    await restored.close();
+  }
+});
+
+test("已交付分支的普通续聊遇锁时，从该分支再复制历史，原根重试仍沿用原分支", async t => {
+  const config = await fixture(t);
+  const { trace, branchLock } = forkFixture(config);
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  try {
+    const { taskId, assignmentId } = await failedForkSource(service, "nested-original");
+    const path = `/api/tasks/${taskId}/assignments`;
+    const fork = (source: string, key: string) => service.request(path + "/fork", {
+      toolId: "codex", instruction: "复制当前会话的历史", forkFromAssignmentId: source,
+    }, key);
+    assert.equal((await fork(assignmentId, "first-fork")).status, 201);
+    const branch = await readState(service, taskId, 1, "succeeded");
+    assert.equal(branch.sessionId, "branch");
+    await writeFile(branchLock, "");
+    assert.equal((await service.request(path, {
+      toolId: "codex", instruction: "普通续聊", resumeFromAssignmentId: branch.assignmentId,
+    }, "ordinary-resume")).status, 201);
+    const lockedBranch = await readState(service, taskId, 2, "failed");
+    assert.equal(lockedBranch.resumeConflict, true);
+    assert.equal(lockedBranch.canFork, true);
+    assert.equal(lockedBranch.forkStatus, undefined);
+    assert.equal((await fork(lockedBranch.assignmentId, "nested-fork")).status, 201);
+    const nextBranch = await readState(service, taskId, 3, "succeeded");
+    assert.equal(nextBranch.forkFromAssignmentId, lockedBranch.assignmentId);
+    assert.equal(nextBranch.sessionId, "branch-two");
+    await rm(branchLock);
+    assert.equal((await fork(assignmentId, "first-root-retry")).status, 201);
+    const reused = await readState(service, taskId, 4, "succeeded");
+    assert.equal(reused.forkFromAssignmentId, assignmentId);
+    assert.equal(reused.sessionId, "branch");
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [
+      "resume parent", "fork parent durable 1", "prompt branch durable branch", "resume branch",
+      "fork branch durable 1", "prompt branch-two durable branch-two", "resume branch", "prompt branch durable branch",
+    ]);
+  } finally {
+    await service.close();
+  }
+});
+
+test("跨站任务详情读取无权从冷缓存启动分叉 ACP 握手", async t => {
+  const config = await fixture(t);
+  const { initializations } = forkFixture(config);
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  try {
+    const accepted = await service.request("/api/tasks", {
+      toolId: "codex", projectId: "test", instruction: "建立分叉候选", sessionId: "parent",
+    }, "fork-cold-source");
+    assert.equal(accepted.status, 201);
+    const { taskId } = await accepted.json();
+    const path = `/api/tasks/${taskId}`;
+    let active = true;
+    for (let attempt = 0; attempt < 80 && active; attempt++) {
+      const status = await service.request(path + "/status");
+      assert.equal(status.status, 200);
+      active = (await status.json()).active;
+      if (active) await delay(25);
+    }
+    assert.equal(active, false);
+    assert.equal(await readFile(initializations, "utf8"), "initialize\n");
+    const crossed = await service.request(path, undefined, undefined, { "Sec-Fetch-Site": "cross-site" });
+    assert.equal(crossed.status, 403);
+    assert.equal(await readFile(initializations, "utf8"), "initialize\n");
+    const trusted = await service.request(path, undefined, undefined, { "Sec-Fetch-Site": "same-origin" });
+    assert.equal(trusted.status, 200);
+    assert.equal((await trusted.json()).assignments[0].canFork, true);
+    assert.equal(await readFile(initializations, "utf8"), "initialize\ninitialize\n");
+  } finally {
+    await service.close();
+  }
+});
+
+test("分叉规范根与所选失败来源分别保留，沿用已交付来源的项目别名验证", async t => {
+  const config = await fixture(t);
+  const { trace, alias, branchLock } = forkFixture(config, "alias");
+  await symlink(dirname(config.databasePath), alias, "dir");
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  try {
+    const created = await service.request("/api/tasks", {
+      toolId: "codex", projectId: "test", instruction: "先完成第一次派发",
+    }, "alias-original");
+    assert.equal(created.status, 201);
+    const { taskId, assignmentId: deliveredId } = await created.json();
+    assert.equal((await readState(service, taskId, 0, "succeeded")).sessionId, "parent");
+    const path = `/api/tasks/${taskId}/assignments`;
+    assert.equal((await service.request(path, {
+      toolId: "codex", instruction: "直接选择父会话", sessionId: "parent",
+    }, "alias-unproven")).status, 201);
+    const unproven = await readState(service, taskId, 1, "failed");
+    assert.match(unproven.error, /会话不在当前项目/);
+    assert.equal((await service.request(path, {
+      toolId: "codex", instruction: "从本任务的成功交付续聊", resumeFromAssignmentId: deliveredId,
+    }, "alias-proven")).status, 201);
+    const proven = await readState(service, taskId, 2, "failed");
+    assert.equal(proven.resumeConflict, true);
+
+    const fork = (sourceId: string, key: string) => service.request(path + "/fork", {
+      toolId: "codex", instruction: "从确认过的来源分叉", forkFromAssignmentId: sourceId,
+    }, key);
+    await writeFile(branchLock, "");
+    assert.equal((await fork(proven.assignmentId, "alias-fork")).status, 201);
+    const temporarilyFailed = await readState(service, taskId, 3, "failed");
+    assert.match(temporarilyFailed.error, /会话不在当前项目/);
+    assert.equal(temporarilyFailed.forkStatus, undefined);
+    assert.equal(temporarilyFailed.resumeFromAssignmentId, null, "旧手机不得把分叉派发当成普通父会话续聊");
+    assert.equal(temporarilyFailed.forkDeliveredFromAssignmentId, undefined);
+    await rm(branchLock);
+    assert.equal((await fork(temporarilyFailed.assignmentId, "alias-fork-retry")).status, 201);
+    const branch = await readState(service, taskId, 4, "succeeded");
+    assert.equal(branch.forkFromAssignmentId, unproven.assignmentId);
+    assert.equal(branch.sessionId, "branch");
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [
+      "prompt parent durable undefined", "resume parent", "fork parent durable 1", "prompt branch durable branch",
+    ]);
+  } finally {
+    await service.close();
+  }
+});
+
+test("未知分叉与未确认脱组进程同时出现时保留核对 PID", async t => {
+  const config = await fixture(t);
+  forkFixture(config);
+  const pidMessage = "发现工具的脱组子进程 PID 4321，请核对是否已停止";
+  const service = await launch(config, { execute: async (_tool, options) => {
+    if (!options.fork) throw Object.assign(new Error("恢复失败"), { stage: "resuming_session" });
+    options.fork.onRequest();
+    throw new UnconfirmedExitError(pidMessage);
+  } });
+  try {
+    const { taskId, assignmentId } = await failedForkSource(service, "fork-needs-check");
+    assert.equal((await service.request(`/api/tasks/${taskId}/assignments/fork`, {
+      toolId: "codex", instruction: "复制历史", forkFromAssignmentId: assignmentId,
+    }, "fork-needs-check-run")).status, 201);
+    const stalled = await readState(service, taskId, 1, "needs_check");
+    assert.match(stalled.error, /分叉结果未确认/);
+    assert.ok(stalled.error.includes(pidMessage));
+  } finally {
+    await service.close();
+  }
+});
+
+test("工具启动作用域变更后禁止使用原派发作为分叉来源", async t => {
+  const config = await fixture(t);
+  const { trace } = forkFixture(config);
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  let source;
+  try {
+    source = await failedForkSource(service, "old-scope");
+    assert.equal(source.failed.canFork, true);
+  } finally {
+    await service.close();
+  }
+  config.tools[0].args = [...config.tools[0].args, "changed-launch"];
+  const reopened = await launch(config);
+  try {
+    assert.equal((await readState(reopened, source!.taskId, 0, "failed")).canFork, undefined);
+    assert.equal((await reopened.request(`/api/tasks/${source!.taskId}/assignments/fork`, {
+      toolId: "codex", instruction: "尝试沿用旧配置的会话", forkFromAssignmentId: source!.assignmentId,
+    }, "changed-launch")).status, 400);
+    assert.equal((await readFile(trace, "utf8")).trim(), "resume parent");
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("握手未声明分叉时隐藏入口，直接请求也不会发起分叉或执行指令", async t => {
+  const config = await fixture(t);
+  const { trace } = forkFixture(config, "unsupported");
+  t.mock.method(console, "warn", () => {});
+  const service = await launch(config);
+  try {
+    const { taskId, assignmentId, failed } = await failedForkSource(service, "unsupported-source");
+    assert.equal(failed.resumeConflict, true);
+    assert.equal(failed.canFork, undefined);
+    const path = `/api/tasks/${taskId}/assignments/fork`;
+    assert.equal((await service.request(path, {
+      toolId: "codex", instruction: "尝试分叉", forkFromAssignmentId: assignmentId,
+    }, "unsupported-fork")).status, 201);
+    const failedFork = await readState(service, taskId, 1, "failed");
+    assert.match(failedFork.error, /未声明支持复制会话历史/);
+    assert.equal(failedFork.forkStatus, undefined);
+    assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), ["resume parent"]);
+  } finally {
+    await service.close();
+  }
+});
+
+test("旧库任务与幂等回执可读取，未记录会话的旧派发不能直接续聊", async t => {
+  const config = await fixture(t);
+  const execution = { execute: async () => ({ text: "交付" }) };
+  const payload = { projectId: "test", toolId: "one", instruction: "旧任务" };
+  const firstService = await launch(config, execution);
+  let first;
+  let followup;
+  try {
+    first = await (await firstService.request("/api/tasks", payload, "legacy")).json();
+    const prior = await readState(firstService, first.taskId, 0, "succeeded");
+    const path = `/api/tasks/${first.taskId}/assignments`;
+    followup = { toolId: "two", instruction: "旧交接", sourceResultId: prior.result.resultId };
+    assert.equal((await firstService.request(path, followup, "legacy-handoff")).status, 201);
+    await readState(firstService, first.taskId, 1, "succeeded");
+  } finally {
+    await firstService.close();
+  }
+  const db = new DatabaseSync(config.databasePath);
+  try {
+    db.exec(`DROP TABLE assignment_sessions;
+      ALTER TABLE assignments DROP COLUMN source_start;
+      ALTER TABLE assignments DROP COLUMN source_end;
+      ALTER TABLE assignment_options DROP COLUMN timeout_ms;
+      ALTER TABLE assignment_options DROP COLUMN session_options;
+      DROP TABLE assignment_metrics;
+      DROP TABLE tool_preferences;`);
+  } finally {
+    db.close();
+  }
+  const service = await launch(config, execution);
+  try {
+    assert.deepEqual(await (await service.request("/api/tasks", payload, "legacy")).json(), first);
+    const prior = await readState(service, first.taskId, 0, "succeeded");
+    assert.equal(prior.sessionId, null);
+    assert.equal(prior.resumed, false);
+    assert.equal(prior.finishedAt, null);
+    assert.equal(prior.telemetry, null);
+    assert.equal((await readState(service, first.taskId, 1, "succeeded")).sourceRange, null);
+    const path = `/api/tasks/${first.taskId}/assignments`;
+    const receipt = await (await service.request("/api/commands/legacy-handoff")).json();
+    assert.deepEqual(await (await service.request(path, followup, "legacy-handoff")).json(), receipt);
+    assert.equal((await service.request(path, {
+      toolId: "one", instruction: "续聊旧派发", resumeFromAssignmentId: first.assignmentId,
+    }, "no-session")).status, 400);
+  } finally {
+    await service.close();
+  }
+});
+
+test("所有工具执行不限时，停止当前派发并在核对前保留执行名额", { timeout: 12_000 }, async t => {
+  const config = await fixture(t);
+  config.timeoutMs = 900;
+  const fakeTool = String.raw`
+    import { createInterface } from "node:readline";
+    import { setTimeout as delay } from "node:timers/promises";
+    const mode = process.argv[1];
+    for await (const line of createInterface({ input: process.stdin })) {
+      const request = JSON.parse(line);
+      const send = payload => console.log(JSON.stringify({ jsonrpc: "2.0", ...payload }));
+      const reply = result => send({ id: request.id, result });
+      if (request.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+      if (request.method === "session/new" && mode !== "setup") reply({ sessionId: "session" });
+      if (request.method !== "session/prompt") continue;
+      if (mode === "hold" || mode === "shutdown") continue;
+      await delay(1200);
+      send({ method: "session/update", params: { sessionId: "session", update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "执行完成" },
+      } } });
+      reply({ stopReason: "end_turn" });
+    }
+  `;
+  config.tools = ["hold", "finish", "setup", "shutdown"].map(id => ({
+    id, name: id, command: process.execPath, args: ["--input-type=module", "-e", fakeTool, id],
+  }));
+  const service = await launch(config);
+  let closed = false;
+  try {
+    const start = async (toolId: string, key = toolId) => {
+      const response = await service.request("/api/tasks", { projectId: "test", toolId, instruction: "验证派发" }, key);
+      assert.equal(response.status, 201);
+      return response.json();
+    };
+    const current = await start("hold");
+    const active = await readState(service, current.taskId, 0, "running");
+    const next = await start("finish");
+    await readState(service, next.taskId, 0, "queued");
+    await delay(config.timeoutMs + 100);
+    assert.equal((await readState(service, current.taskId, 0, "running")).pid, active.pid);
+
+    const stop = (assignmentId: string, key: string) =>
+      service.request(`/api/assignments/${assignmentId}/stop`, {}, key);
+    assert.equal((await (await service.request("/api/bootstrap")).json()).assignmentStopping, true);
+    assert.equal((await stop("unknown", "unknown-stop")).status, 404);
+    assert.equal((await stop(next.assignmentId, "queued-stop")).status, 409);
+    const stopped = await stop(current.assignmentId, "current-stop");
+    assert.equal(stopped.status, 202);
+    assert.deepEqual(await stopped.json(), current);
+    const check = await readState(service, current.taskId, 0, "needs_check");
+    assert.match(check.error, /已手动停止执行/);
+    assert.equal(check.cancelledAt, null);
+    assert.throws(() => process.kill(-active.pid, 0), { code: "ESRCH" });
+    assert.equal((await stop(current.assignmentId, "current-stop")).status, 202);
+    await readState(service, next.taskId, 0, "queued");
+    const resolved = await service.request(`/api/assignments/${current.assignmentId}/resolve`, {
+      confirmedStopped: true, note: "已确认旧执行停止",
+    }, "resolve");
+    assert.equal(resolved.status, 200);
+    assert.equal((await readState(service, next.taskId, 0, "succeeded")).result.text, "执行完成");
+    assert.equal((await stop(current.assignmentId, "late-stop")).status, 409);
+
+    const starting = await start("setup");
+    await readState(service, starting.taskId, 0, "starting");
+    assert.equal((await stop(starting.assignmentId, "setup-stop")).status, 202);
+    const interrupted = await readState(service, starting.taskId, 0, "interrupted");
+    assert.equal(interrupted.error, "已手动停止执行");
+    assert.equal(interrupted.cancelledAt, null);
+    assert.equal(interrupted.result, null);
+
+    const startupTimeout = await start("setup", "setup-timeout");
+    const timeout = await readState(service, startupTimeout.taskId, 0, "failed");
+    assert.equal(timeout.error, "工具创建会话超时");
+    assert.equal(timeout.failureStage, "creating_session");
+
+    const shutdown = await start("shutdown");
+    const atShutdown = await readState(service, shutdown.taskId, 0, "running");
+    await service.close();
+    closed = true;
+    assert.throws(() => process.kill(-atShutdown.pid, 0), { code: "ESRCH" });
+    using database = new DatabaseSync(config.databasePath, { readOnly: true });
+    const persisted = database.prepare("SELECT state, error FROM assignments WHERE id = ?").get(shutdown.assignmentId);
+    assert.equal(persisted?.state, "needs_check");
+    assert.match(String(persisted?.error), /工作机关闭时已停止执行/);
+  } finally {
+    if (!closed) await service.close();
+  }
+});
+
+test("服务进程崩溃后保留执行名额，核对停止后继续队列", { timeout: 15_000 }, async t => {
+  const config = await fixture(t);
+  const callsPath = join(dirname(config.databasePath), "tool-calls");
+  const fakeTool = String.raw`
+    import { appendFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    const hold = process.argv[1] === "hold";
+    if (hold) setInterval(() => {}, 1000);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const request = JSON.parse(line);
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
+      if (request.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+      if (request.method === "session/new") reply({ sessionId: "test-session" });
+      if (request.method === "session/prompt") {
+        appendFileSync(process.argv[2], JSON.stringify({ pid: process.pid, mode: process.argv[1] }) + "\n");
+        console.log(JSON.stringify({
+          jsonrpc: "2.0", method: "session/update", params: {
+            sessionId: "test-session",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: hold ? "重启前预览" : "排队任务完成" } },
+          },
+        }));
+        if (hold) continue;
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = ["hold", "finish"].map(id => ({
+    id, name: id, command: process.execPath, args: ["--input-type=module", "-e", fakeTool, id, callsPath],
+  }));
+  config.timeoutMs = 12_000;
+  const serviceProgram = `
+    import { createApp } from ${JSON.stringify(new URL("./main.ts", import.meta.url).href)};
+    const app = createApp(JSON.parse(process.argv[1]));
+    console.log(await app.listen({ host: "127.0.0.1", port: 0 }));
+  `;
+  const children: ReturnType<typeof spawn>[] = [];
+  let holdStopped = false;
+  const calls = async () => {
+    const log = await readFile(callsPath, "utf8").catch(error => {
+      if (error.code === "ENOENT") return "";
+      throw error;
+    });
+    return log.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { pid: number; mode: string });
+  };
+  const start = async () => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", serviceProgram, JSON.stringify(config)], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    children.push(child);
+    const output = createInterface({ input: child.stdout });
+    const exited = once(child, "exit");
+    const [host] = await Promise.race([
+      once(output, "line", { signal: AbortSignal.timeout(3000) }),
+      exited.then(([code, signal]) => { throw new Error(`测试服务提前退出 (${code ?? signal})`); }),
+    ]);
+    assert.match(host, /^http:\/\/127\.0\.0\.1:\d+$/);
+    return { child, exited, request: requests(host) };
+  };
+
+  try {
+    const firstService = await start();
+    const payload = { projectId: "test", toolId: "hold", instruction: "等待核对" };
+    const first = await (await firstService.request("/api/tasks", payload, "first")).json();
+    const active = await readState(firstService, first.taskId, 0, "running");
+    assert.ok(active.pid > 0);
+    for (let attempt = 0; attempt < 80 && (await calls()).length === 0; attempt++) await delay(25);
+    assert.deepEqual(await calls(), [{ pid: active.pid, mode: "hold" }]);
+    const statusPath = `/api/tasks/${first.taskId}/status`;
+    let preview;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      preview = (await (await firstService.request(statusPath)).json()).live?.preview;
+      if (preview) break;
+      await delay(25);
+    }
+    assert.equal(preview, "重启前预览");
+    const next = await (await firstService.request("/api/tasks", {
+      ...payload, toolId: "finish", instruction: "排队",
+    }, "next")).json();
+    await readState(firstService, next.taskId, 0, "queued");
+
+    firstService.child.kill("SIGKILL");
+    assert.deepEqual(await firstService.exited, [null, "SIGKILL"]);
+    const service = await start();
+    await readState(service, first.taskId, 0, "needs_check");
+    assert.equal((await (await service.request(statusPath)).json()).live, null);
+    await readState(service, next.taskId, 0, "queued");
+    assert.deepEqual(await (await service.request("/api/tasks", payload, "first")).json(), first);
+    const path = `/api/assignments/${first.assignmentId}/resolve`;
+    assert.equal((await service.request(path, { note: "已核对" }, "missing")).status, 400);
+    const resolution = { confirmedStopped: true, note: "旧执行已停止" };
+    assert.equal((await service.request(path, resolution, "too-early")).status, 409);
+    assert.deepEqual(await calls(), [{ pid: active.pid, mode: "hold" }]);
+
+    process.kill(-active.pid, "SIGKILL");
+    for (let attempt = 0; attempt < 80; attempt++) {
+      try { process.kill(-active.pid, 0); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") break;
+        throw error;
+      }
+      await delay(25);
+    }
+    assert.equal((await service.request(path, resolution, "resolved")).status, 200);
+    holdStopped = true;
+    assert.equal((await readState(service, first.taskId, 0, "interrupted")).resolution, "旧执行已停止");
+    assert.equal((await readState(service, next.taskId, 0, "succeeded")).result.text, "排队任务完成");
+    assert.deepEqual((await calls()).map(call => call.mode), ["hold", "finish"]);
+  } finally {
+    for (const child of children) {
+      if (child.exitCode === null && child.signalCode === null) {
+        const exited = once(child, "exit");
+        child.kill("SIGKILL");
+        await exited;
+      }
+    }
+    if (!holdStopped) {
+      for (const call of await calls()) {
+        if (call.mode !== "hold") continue;
+        try { process.kill(-call.pid, "SIGKILL"); } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+        }
+      }
+    }
+  }
+});
+
+test("本机与远程共用队列，且远程代理鉴权独立于请求头", async t => {
+  const config = await fixture(t);
+  const tls = await tlsFixture(config.projects[0].cwd);
+  const remote = await reservePort();
+  config.remotePort = remote.port;
+  config.publicOrigin = "https://windrose.example.test";
+  config.webRoot = config.projects[0].cwd;
+  await writeFile(join(config.webRoot, "index.html"), "Windrose 测试");
+  const headers = { "x-windrose-proxy-secret": "sample-value" };
+  await remote.close();
+  const options = {
+    remoteTls: tls, proxySecret: headers["x-windrose-proxy-secret"], execute: async () => ({ text: "完成" }),
+  };
+  const app = createApp(config, options);
+  const local = await app.listen({ host: "127.0.0.1", port: 0 });
+  const requestLocal = requests(local);
+  const requestRemote = remoteRequests(remote.port, tls.cert);
+  try {
+    assert.equal((await requestLocal("/")).status, 200);
+    assert.deepEqual(await (await requestLocal("/api/health")).json(), { status: "ready" });
+    const localPush = await (await requestLocal("/api/push")).json();
+    assert.equal(typeof localPush.publicKey, "string");
+    assert.deepEqual(await (await requestRemote("/api/push", undefined, undefined, headers)).json(), localPush);
+    await assert.rejects(requests(`http://127.0.0.1:${remote.port}`)("/api/health", undefined, undefined, headers));
+    await assert.rejects(remoteRequests(remote.port, tls.cert, "wrong.example.test")("/api/health"), {
+      code: "ERR_TLS_CERT_ALTNAME_INVALID",
+    });
+    const other = await tlsFixture(config.projects[0].cwd);
+    await assert.rejects(remoteRequests(remote.port, other.cert)("/api/health"), {
+      code: "DEPTH_ZERO_SELF_SIGNED_CERT",
+    });
+    assert.equal((await requestRemote("/")).status, 401);
+    assert.equal((await requestRemote("/api/health")).status, 401);
+    const nonce = randomBytes(16).toString("hex");
+    const challenge = { "x-windrose-health-nonce": nonce };
+    const proof = await requestRemote("/api/health", undefined, undefined, challenge);
+    assert.equal(proof.status, 401);
+    assert.equal(proof.headers.get("cache-control"), "no-store");
+    assert.equal(proof.headers.get("x-windrose-health-proof"), remoteHealthProof(headers["x-windrose-proxy-secret"], nonce));
+    for (const response of [
+      await requestLocal("/api/health", undefined, undefined, challenge),
+      await requestRemote("/", undefined, undefined, challenge),
+      await requestRemote("/api/health", undefined, undefined, { "x-windrose-health-nonce": "invalid" }),
+    ]) assert.equal(response.headers.get("x-windrose-health-proof"), null);
+    assert.equal((await requestRemote("/api/bootstrap", undefined, undefined, {
+      "x-windrose-proxy-secret": "forged-value", "x-forwarded-host": new URL(local).host,
+      "x-forwarded-for": "127.0.0.1",
+    })).status, 401);
+    assert.deepEqual(await (await requestRemote("/api/health", undefined, undefined, headers)).json(), { status: "ready" });
+    const page = await requestRemote("/", undefined, undefined, headers);
+    assert.equal(page.status, 200);
+    assert.equal(await page.text(), "Windrose 测试");
+    const task = { projectId: "test", toolId: "one", instruction: "验证" };
+    assert.equal((await requestRemote("/api/tasks", task, "one", headers)).status, 403);
+    assert.equal((await requestRemote("/api/tasks", task, "one", { ...headers, origin: local })).status, 403);
+    assert.equal((await requestLocal("/api/tasks", task, "one", { ...headers, origin: config.publicOrigin })).status, 403);
+    const remoteReceipt = await requestRemote("/api/tasks", task, "one", { ...headers, origin: config.publicOrigin });
+    assert.equal(remoteReceipt.status, 201);
+    const receipt = await remoteReceipt.json();
+    const localReceipt = await requestLocal("/api/tasks", task, "one", { origin: local });
+    assert.equal(localReceipt.status, 201);
+    assert.deepEqual(await localReceipt.json(), receipt);
+    await readState({ request: requestLocal }, receipt.taskId, 0, "succeeded");
+  } finally {
+    await app.close();
+  }
+  await assert.rejects(requestRemote("/api/health"));
+  await assert.rejects(requestLocal("/api/health"));
+});
+
+test("真实远端 TLS 入口默认关闭项目管理，目标明确开启后只允许可信同源操作", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const managedDirectory = join(root, "远端项目");
+  await mkdir(managedDirectory);
+  const tls = await tlsFixture(root);
+  const proxySecret = "project-management-test-secret";
+  const publicOrigin = "https://windrose.example.test";
+  const authenticated = { "x-windrose-proxy-secret": proxySecret };
+  const trusted = { ...authenticated, origin: publicOrigin, "sec-fetch-site": "same-origin" };
+  let projectId: string | undefined;
+  for (const enabled of [false, true]) {
+    const reserved = await reservePort();
+    await reserved.close();
+    const service = await launch({
+      ...config, publicOrigin, remotePort: reserved.port, ...(enabled ? { remoteProjectManagement: true } : {}),
+    }, { remoteTls: tls, proxySecret });
+    const request = remoteRequests(reserved.port, tls.cert);
+    try {
+      const remoteBootstrap = await request("/api/bootstrap", undefined, undefined, authenticated);
+      const data = await remoteBootstrap.json();
+      assert.equal(data.projectManagement, enabled);
+      assert.equal(data.projects.some((entry: object) => Object.hasOwn(entry, "cwd")), false);
+      const forged = { ...trusted, "x-forwarded-for": "127.0.0.1", "x-forwarded-host": new URL(service.host).host };
+      assert.equal((await request(projectManagement)).status, 401);
+      assert.equal((await request(projectManagement, undefined, undefined,
+        { ...authenticated, "sec-fetch-site": "cross-site" })).status, 403);
+      assert.equal((await request(projectRegistrations, { cwd: managedDirectory }, "missing-origin", authenticated)).status, 403);
+      if (!enabled) {
+        const denied = await request(projectManagement, undefined, undefined, forged);
+        assert.equal(denied.status, 403);
+        assert.equal((await denied.json()).errorCode, "PROJECT_MANAGEMENT_DISABLED");
+        assert.equal((await request(projectRegistrations, { cwd: managedDirectory }, "disabled", forged)).status, 403);
+        assert.equal((await request(projectManagement + "/discover", { toolId: "one" }, "discover-disabled", forged)).status, 403);
+        const local = await service.request(projectRegistrations, { cwd: managedDirectory }, "local-add",
+          { origin: service.host });
+        assert.equal(local.status, 201);
+        ({ projectId } = await local.json());
+        const receipt = await request("/api/commands/local-add", undefined, undefined, authenticated);
+        assert.deepEqual(await receipt.json(), { projectId });
+      } else {
+        assert.equal((await request(projectRegistrations + "/" + projectId, { name: "远端已改名" }, "remote-rename", trusted)).status, 200);
+        const listing = await request(projectManagement, undefined, undefined, trusted);
+        assert.equal(listing.status, 200);
+        assert.equal(listing.headers.get("cache-control"), "no-store");
+        assert.deepEqual((await listing.json()).projects.at(-1),
+          { id: projectId, name: "远端已改名", cwd: managedDirectory, source: "managed" });
+      }
+    } finally {
+      await service.close();
+    }
+  }
+});
+
+async function gatewayFixture(t: TestContext, receive: (request: IncomingMessage, response: ServerResponse) => void | Promise<void>) {
+  const server = createServer((request, response) => {
+    void Promise.resolve().then(() => receive(request, response)).catch(error => response.destroy(error));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>(resolve => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+function gatewayJson(response: ServerResponse, status: number, body: object,
+  headers: Record<string, string> = {}) {
+  response.writeHead(status, { "content-type": "application/json", ...headers });
+  response.end(JSON.stringify(body));
+}
+
+async function relayWorkspace(t: TestContext, origin: string, config?: ServiceConfig) {
+  config ??= await fixture(t);
+  const directory = dirname(config.databasePath);
+  const webRoot = join(directory, "bundle");
+  const credentialsFile = join(webRoot, "ecs-credentials.json");
+  await mkdir(join(webRoot, "assets"), { recursive: true });
+  await writeFile(join(webRoot, "index.html"), '<!doctype html><html><head><script src="./assets/index.js"></script></head></html>');
+  await writeFile(join(webRoot, "assets", "index.js"), "// 本机可信静态资源");
+  await writeFile(credentialsFile, JSON.stringify({ email: "owner@example.test", password: "relay-private-password" }), { mode: 0o600 });
+  config.webRoot = webRoot;
+  config.remoteWorkstations = { origin, credentialsFile };
+  return { config, webRoot, credentialsFile };
+}
+
+async function readWorkspaceBinding(host: string, instanceId = "pc") {
+  const response = await fetch(`${host}/w/${instanceId}/`);
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  const value = /<meta name="windrose-target-binding" content="([a-f0-9]{64})">/.exec(html)?.[1];
+  assert.ok(value);
+  return { html, headers: { "X-Windrose-Target-Binding": value } };
+}
+
+test("本机通知代理只接受原目标绑定和本机来源，原样转发固定操作", async t => {
+  const received: { path?: string; method?: string; origin?: string; instance?: string | string[] }[] = [];
+  const gateway = await gatewayFixture(t, (request, response) => {
+    received.push({ path: request.url, method: request.method,
+      origin: request.headers.origin, instance: request.headers["x-windrose-instance"] });
+    gatewayJson(response, 200, { ok: true });
+  });
+  const { config, webRoot } = await relayWorkspace(t, gateway);
+  const service = await launch(config);
+  t.after(() => service.close());
+  const { headers } = await readWorkspaceBinding(service.host);
+  assert.equal((await service.request("/w/pc/api/push", undefined, undefined, { "X-Windrose-Target-Binding": "old" })).status, 409);
+  assert.equal((await service.request("/w/pc/api/push/subscriptions", {}, "push-1", { ...headers, Origin: gateway })).status, 403);
+  const read = await service.request("/w/pc/api/push", undefined, undefined, headers);
+  assert.equal(read.headers.get("cache-control"), "no-store");
+  assert.equal(read.status, 200);
+  const local = { ...headers, Origin: service.host };
+  assert.equal((await service.request("/w/pc/api/push/subscriptions", {}, "push-1", local)).status, 200);
+  assert.equal((await service.request("/w/pc/api/push/subscriptions/revoke", {}, "push-2", local)).status, 200);
+  assert.deepEqual(received, [
+    { path: "/w/pc/api/push", method: "GET", origin: undefined, instance: undefined },
+    { path: "/w/pc/api/push/subscriptions", method: "POST", origin: gateway, instance: "pc" },
+    { path: "/w/pc/api/push/subscriptions/revoke", method: "POST", origin: gateway, instance: "pc" },
+  ]);
+  await service.request("/api/push");
+  await symlink(config.databasePath, join(webRoot, "assets", "state.js"));
+  await symlink(config.databasePath + "-wal", join(webRoot, "assets", "wal.js"));
+  for (const path of ["/assets/state.js", "/assets/wal.js", "/w/pc/assets/state.js", "/w/pc/assets/wal.js"]) {
+    assert.equal((await service.request(path)).status, 404, path);
+  }
+  const share = await fetch(`${service.host}/pwa/share-target`, { method: "POST", body: new FormData() });
+  assert.equal(share.status, 405);
+  assert.equal(received.length, 3);
+});
+
+test("本机远端代理用原绑定和同源请求转发项目管理", async t => {
+  const forwarded: { path?: string; instance?: string | string[]; origin?: string; key?: string | string[] }[] = [];
+  const gateway = await gatewayFixture(t, (request, response) => {
+    forwarded.push({ path: request.url, instance: request.headers["x-windrose-instance"],
+      origin: request.headers.origin, key: request.headers["idempotency-key"] });
+    gatewayJson(response, 200, { ok: true });
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const service = await launch(config);
+  t.after(() => service.close());
+  const { headers } = await readWorkspaceBinding(service.host);
+  const prefix = "/w/pc" + projectManagement;
+  assert.equal((await service.request(prefix, undefined, undefined,
+    { "X-Windrose-Target-Binding": "other" })).status, 409);
+  assert.equal((await service.request(prefix + "/projects", { cwd: "/project" }, "wrong-origin",
+    { ...headers, origin: gateway })).status, 403);
+  assert.equal((await service.request(prefix, undefined, undefined, headers)).status, 200);
+  const local = { ...headers, origin: service.host };
+  assert.equal((await service.request(prefix + "/projects", { cwd: "/project" }, "remote-add", local)).status, 200);
+  assert.equal((await service.request(prefix + "/projects/test", { archived: true }, "remote-archive", local)).status, 200);
+  assert.equal((await service.request(prefix + "/discover", { toolId: "one" }, "remote-discover", local)).status, 200);
+  assert.deepEqual(forwarded, [
+    { path: prefix, instance: undefined, origin: undefined, key: undefined },
+    { path: prefix + "/projects", instance: "pc", origin: gateway, key: "remote-add" },
+    { path: prefix + "/projects/test", instance: "pc", origin: gateway, key: "remote-archive" },
+    { path: prefix + "/discover", instance: "pc", origin: gateway, key: "remote-discover" },
+  ]);
+});
+
+test("本机远端目录只返回必要字段，使用自己的 bundle 且静态路径不泄露凭据", async t => {
+  const captured: { path?: string; authorization?: string }[] = [];
+  const origin = await gatewayFixture(t, (request, response) => {
+    captured.push({ path: request.url, authorization: request.headers.authorization });
+    gatewayJson(response, 200, { instances: [
+      { id: "pc", name: "工作机", relayPort: 9999 }, { id: "spare", name: "备用工作机" },
+    ] }, { "set-cookie": "remote=1" });
+  });
+  const { config, webRoot, credentialsFile } = await relayWorkspace(t, origin);
+  await symlink(credentialsFile, join(webRoot, "alias.json"));
+  await link(credentialsFile, join(webRoot, "assets", "alias.json"));
+  const service = await launch(config);
+  t.after(() => service.close());
+  const { html, headers } = await readWorkspaceBinding(service.host);
+  const spare = (await readWorkspaceBinding(service.host, "spare")).headers;
+  assert.notEqual(headers["X-Windrose-Target-Binding"], spare["X-Windrose-Target-Binding"]);
+  const directory = await service.request("/api/remote-workstations");
+  assert.deepEqual(await directory.json(), { configured: true, shareOrigin: origin, instances: [
+    { id: "pc", name: "工作机", targetBinding: headers["X-Windrose-Target-Binding"] },
+    { id: "spare", name: "备用工作机", targetBinding: spare["X-Windrose-Target-Binding"] },
+  ] });
+  assert.equal(directory.headers.get("set-cookie"), null);
+  assert.equal(directory.headers.get("cache-control"), "no-store");
+  assert.deepEqual(captured, [{ path: "/api/instances", authorization: `Basic ${Buffer.from("owner@example.test:relay-private-password").toString("base64")}` }]);
+  assert.ok(html.includes(`<meta name="windrose-share-origin" content="${origin}">`));
+  assert.doesNotMatch(html, /relay-private-password/);
+  assert.equal(await (await service.request("/w/pc/assets/index.js")).text(), "// 本机可信静态资源");
+  for (const path of ["/ecs-credentials.json", "/alias.json", "/w/pc/assets/alias.json"]) {
+    const response = await service.request(path, undefined, undefined, { Range: "bytes=0-20" });
+    assert.equal(response.status, 404, path);
+    assert.doesNotMatch(await response.text(), /relay-private-password/);
+  }
+  assert.equal(captured.length, 1);
+  const replacement = join(dirname(webRoot), "rotating-credentials.json");
+  await writeFile(replacement, JSON.stringify({ email: "owner@example.test", password: "rotated-password" }), { mode: 0o600 });
+  await rename(replacement, credentialsFile);
+  assert.equal((await service.request("/w/pc/api/bootstrap", undefined, undefined, headers)).status, 200);
+  assert.deepEqual(captured[1], { path: "/w/pc/api/bootstrap", authorization: `Basic ${Buffer.from("owner@example.test:rotated-password").toString("base64")}` });
+  await chmod(credentialsFile, 0o644);
+  const invalidCredentials = await service.request("/api/remote-workstations");
+  assert.equal(invalidCredentials.status, 503);
+  assert.equal((await invalidCredentials.json()).errorCode, "ECS_CONNECTION_INVALID");
+  assert.deepEqual(await (await service.request("/api/health")).json(), { status: "ready" });
+  assert.equal(captured.length, 2);
+  const target = join(webRoot, "assets", "private-target.json");
+  await chmod(credentialsFile, 0o600);
+  await rename(credentialsFile, target);
+  await symlink(target, credentialsFile);
+  assert.equal((await service.request("/w/pc/api/bootstrap", undefined, undefined, headers)).status, 503);
+  assert.equal((await service.request("/w/pc/assets/private-target.json")).status, 404);
+  assert.equal(captured.length, 2);
+});
+
+test("远端配置相对主配置解析，配置无效时本机任务入口仍可用", async t => {
+  const config = await fixture(t);
+  const directory = dirname(config.databasePath);
+  const local = await launch(config, { execute: async () => ({ text: "本机结果" }) });
+  assert.deepEqual(await (await local.request("/api/remote-workstations")).json(), { configured: false, instances: [] });
+  await local.close();
+  const location = join(directory, "windrose.json");
+  await writeFile(location, JSON.stringify({ ...config, port: 4317, remoteWorkstations: {
+    origin: "https://entry.example.test/not-an-origin", credentialsFile: "./credentials.json",
+  } }));
+  const loaded = loadConfig(location);
+  assert.equal(loaded.remoteWorkstations?.credentialsFile, join(directory, "credentials.json"));
+  const invalid = await launch(loaded, { execute: async () => ({ text: "本机结果" }) });
+  t.after(() => invalid.close());
+  const remoteDirectory = await invalid.request("/api/remote-workstations");
+  assert.equal(remoteDirectory.status, 503);
+  assert.equal((await remoteDirectory.json()).errorCode, "ECS_CONNECTION_INVALID");
+  const localTask = await invalid.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "只用本机" }, "local");
+  assert.equal(localTask.status, 201);
+  assert.equal((await readState(invalid, (await localTask.json()).taskId, 0, "succeeded")).result.text, "本机结果");
+});
+
+test("本机远端代理拦截陈旧绑定、非本机监听器和任意路径，保留既有本机可用性", async t => {
+  const paths: string[] = [];
+  const oldOrigin = await gatewayFixture(t, (_request, response) => gatewayJson(response, 200, {}));
+  const origin = await gatewayFixture(t, (request, response) => {
+    paths.push(request.url!);
+    gatewayJson(response, 200, {});
+  });
+  const previous = await relayWorkspace(t, oldOrigin);
+  const originalApp = await launch(previous.config);
+  const stale = (await readWorkspaceBinding(originalApp.host)).headers;
+  await originalApp.close();
+  const current = await relayWorkspace(t, origin);
+  const tls = await tlsFixture(dirname(current.config.databasePath));
+  const remote = await reservePort();
+  await remote.close();
+  current.config.remotePort = remote.port;
+  current.config.publicOrigin = "https://windrose.example.test";
+  const service = await launch(current.config, { remoteTls: tls, proxySecret: "remote-fixture" });
+  t.after(() => service.close());
+  const active = (await readWorkspaceBinding(service.host)).headers;
+  const destination = "/w/pc/api/tasks";
+  const task = { projectId: "test", toolId: "one", instruction: "不能误派" };
+  const oldRequest = await service.request(destination, task, "stale", { ...stale, origin: service.host });
+  assert.equal(oldRequest.status, 409);
+  assert.equal((await oldRequest.json()).errorCode, "TARGET_BINDING_CHANGED");
+  assert.equal((await service.request("/w/pc/api/commands/old", undefined, undefined, stale)).status, 409);
+  assert.equal((await service.request(destination, task, "missing-origin", active)).status, 403);
+  assert.equal((await service.request(destination, task, "cross-site", { ...active, origin: service.host, "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await service.request("/w/pc/api/not-allowed", undefined, undefined, active)).status, 404);
+  const requestRemote = remoteRequests(remote.port, tls.cert);
+  const headers = { "x-windrose-proxy-secret": "remote-fixture", ...active, origin: current.config.publicOrigin };
+  assert.equal((await requestRemote(destination, task, "nested", headers)).status, 404);
+  assert.equal((await requestRemote("/api/remote-workstations", undefined, undefined, headers)).status, 404);
+  assert.equal((await requestRemote("/w/pc/", undefined, undefined, headers)).status, 404);
+  assert.deepEqual(paths, []);
+  assert.deepEqual(await (await service.request("/api/health")).json(), { status: "ready" });
+  assert.equal((await service.request("/w/pc/api/bootstrap", undefined, undefined, active)).status, 200);
+  assert.deepEqual(paths, ["/w/pc/api/bootstrap"]);
+});
+
+test("本机代理先限制截图并发，断线后可通过同一进程的原生入口上传", { timeout: 5_000 }, async t => {
+  const firstPath = "/w/pc/api/projects/test/input-images?name=partial.png";
+  let host: string;
+  let forwarded = 0;
+  const origin = await gatewayFixture(t, async (request, response) => {
+    const bytes: Buffer[] = [];
+    for await (const chunk of request) bytes.push(chunk);
+    forwarded++;
+    const result = await uploadScreenshot(host, Buffer.concat(bytes));
+    gatewayJson(response, result.status, await result.json());
+  });
+  const { config } = await relayWorkspace(t, origin);
+  const service = createApp(config);
+  const entered = Promise.withResolvers<void>();
+  const disconnected = Promise.withResolvers<void>();
+  service.addHook("preParsing", async (request, reply) => {
+    if (request.url === firstPath) {
+      reply.raw.once("close", disconnected.resolve);
+      entered.resolve();
+    }
+  });
+  host = await service.listen({ host: "127.0.0.1", port: 0 });
+  const { headers: binding } = await readWorkspaceBinding(host);
+  const headers = { ...binding, Origin: host, "Content-Type": "image/png", "Content-Length": screenshot.length };
+  const first = httpRequest(host + firstPath, { method: "POST", headers });
+  first.on("error", () => {});
+  first.write(screenshot.subarray(0, 8));
+  try {
+    await entered.promise;
+    const nextPath = "/w/pc/api/projects/test/input-images?name=next.png";
+    const rejected = await new Promise<number | undefined>((resolve, reject) => {
+      const next = httpRequest(host + nextPath, { method: "POST", headers, signal: AbortSignal.timeout(1000) }, response => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      next.on("error", reject);
+      next.flushHeaders();
+    });
+    assert.equal(rejected, 409);
+    assert.equal(forwarded, 0);
+    assert.equal((await uploadScreenshot(host)).status, 201);
+    first.destroy();
+    await disconnected.promise;
+    const released = await fetch(host + nextPath, { method: "POST", headers, body: screenshot });
+    assert.equal(released.status, 201);
+    assert.equal((await released.json()).byteLength, screenshot.length);
+    assert.equal(forwarded, 1);
+  } finally {
+    first.destroy();
+    await service.close();
+  }
+});
+
+test("远端工作台按原字节上传大截图，派单断线后按原目标和幂等键查回执", async t => {
+  const metadata = Buffer.alloc(600 * 1024, 0x61);
+  metadata.writeUInt32BE(metadata.length - 12, 0);
+  metadata.write("tEXtComment\0", 4, "ascii");
+  metadata.writeUInt32BE(crc32(metadata.subarray(4, -4)), metadata.length - 4);
+  const picture = Buffer.concat([screenshot.subarray(0, -12), metadata, screenshot.subarray(-12)]);
+  assert.ok(picture.length > 512 * 1024 && picture.length < inputImageByteLimit);
+  let runs = 0;
+  const target = await launch(await fixture(t), { execute: async (_tool, options) => {
+    if (options.prompt === "等待远端停止") {
+      options.onReady?.();
+      await delay(30_000, undefined, { signal: options.signal });
+    }
+    assert.ok(options.image);
+    assert.deepEqual(Buffer.from(options.image.data), picture);
+    if (runs === 1) assert.equal(options.resume?.sessionId, "relay-session");
+    runs++;
+    return { text: "远端结果", sessionId: "relay-session" };
+  } });
+  t.after(() => target.close());
+  let writes = 0;
+  const forwarded: string[] = [];
+  const origin = await gatewayFixture(t, async (request, response) => {
+    assert.ok(request.url?.startsWith("/w/pc/api/"));
+    assert.match(request.headers.authorization ?? "", /^Basic /);
+    assert.equal(request.headers["x-windrose-target-binding"], undefined);
+    assert.equal(request.headers.cookie, undefined);
+    const path = request.url!.slice("/w/pc".length);
+    forwarded.push(path);
+    const headers: Record<string, string> = {};
+    let payload: Buffer | undefined;
+    if (request.method === "POST") {
+      assert.equal(request.headers.origin, origin);
+      assert.equal(request.headers["x-windrose-instance"], "pc");
+      headers.origin = target.host;
+      headers["content-type"] = request.headers["content-type"]!;
+      if (request.headers["idempotency-key"]) headers["idempotency-key"] = String(request.headers["idempotency-key"]);
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      payload = Buffer.concat(chunks);
+      if (path.startsWith("/api/projects/test/input-images")) assert.deepEqual(payload, picture);
+    }
+    const result = await fetch(target.host + path, { method: request.method, headers, body: payload });
+    const output = Buffer.from(await result.arrayBuffer());
+    if (path === "/api/tasks" && request.method === "POST" && ++writes === 1) {
+      assert.equal(result.status, 201);
+      response.destroy();
+      return;
+    }
+    response.writeHead(result.status, { "content-type": result.headers.get("content-type")!, "set-cookie": "upstream=1" });
+    response.end(output);
+  });
+  const expected = await relayWorkspace(t, origin);
+  const local = await launch(expected.config);
+  t.after(() => local.close());
+  const { headers: binding } = await readWorkspaceBinding(local.host);
+  const headers = { ...binding, origin: local.host, cookie: "local=1" };
+  const uploadPath = "/w/pc/api/projects/test/input-images?name=%E6%88%AA%E5%9B%BE.png";
+  const upload = (data: Buffer) => fetch(local.host + uploadPath, { method: "POST", headers: { ...headers, "content-type": "image/png" }, body: data });
+  // The server rejects the declared length and closes before consuming the body.
+  const oversized = await new Promise<number | undefined>((resolve, reject) => {
+    const request = httpRequest(local.host + uploadPath, {
+      method: "POST", signal: AbortSignal.timeout(1000),
+      headers: { ...headers, "Content-Type": "image/png", "Content-Length": inputImageByteLimit + 1 },
+    }, response => {
+      response.once("error", reject);
+      response.once("end", () => resolve(response.statusCode));
+      response.resume();
+    });
+    request.once("error", reject);
+    request.end();
+  });
+  assert.equal(oversized, 413);
+  assert.deepEqual(forwarded, []);
+  const uploaded = await upload(picture);
+  assert.equal(uploaded.status, 201);
+  assert.equal(uploaded.headers.get("set-cookie"), null);
+  const { imageId, byteLength } = await uploaded.json();
+  assert.equal(byteLength, picture.length);
+  const payload = { projectId: "test", toolId: "one", instruction: "带图派发", imageId };
+  const path = "/w/pc/api/tasks";
+  const lost = await local.request(path, payload, "original-key", headers);
+  assert.equal(lost.status, 502);
+  assert.equal((await lost.json()).errorCode, "ECS_UNREACHABLE");
+  assert.equal(writes, 1);
+  const receiptResult = await local.request("/w/pc/api/commands/original-key", undefined, undefined, binding);
+  assert.equal(receiptResult.status, 200);
+  const receipt = await receiptResult.json();
+  const replay = await local.request(path, payload, "original-key", headers);
+  assert.equal(replay.status, 201);
+  assert.deepEqual(await replay.json(), receipt);
+  const completed = await readState(target, receipt.taskId, 0, "succeeded");
+  assert.equal(completed.result.text, "远端结果");
+  assert.equal(runs, 1);
+  const nextUpload = await upload(picture);
+  assert.equal(nextUpload.status, 201);
+  const next = await local.request(`/w/pc/api/tasks/${receipt.taskId}/assignments`, {
+    toolId: "one", instruction: "带图继续", resumeFromAssignmentId: receipt.assignmentId,
+    imageId: (await nextUpload.json()).imageId,
+  }, "resume-key", headers);
+  assert.equal(next.status, 201);
+  assert.equal((await readState(target, receipt.taskId, 1, "succeeded")).result.text, "远端结果");
+  assert.equal(runs, 2);
+  const background = await local.request(path, {
+    projectId: "test", toolId: "one", instruction: "等待远端停止",
+  }, "remote-background", headers);
+  assert.equal(background.status, 201);
+  const running = await background.json();
+  await readState(target, running.taskId, 0, "running");
+  const stopPath = `/api/assignments/${running.assignmentId}/stop`;
+  const stopped = await local.request("/w/pc" + stopPath, {}, "remote-stop", headers);
+  assert.equal(stopped.status, 202);
+  assert.deepEqual(await stopped.json(), running);
+  assert.ok(forwarded.includes(stopPath));
+  assert.equal((await readState(target, running.taskId, 0, "interrupted")).error, "已手动停止执行");
+  assert.deepEqual((await (await local.request("/api/bootstrap")).json()).tasks, []);
+});
+
+test("本机转发保留业务错误和限流提示，丢弃活动内容、认证挑战与重定向", async t => {
+  let escaped = 0;
+  const other = await gatewayFixture(t, (_request, response) => {
+    escaped++;
+    gatewayJson(response, 200, {});
+  });
+  const origin = await gatewayFixture(t, (request, response) => {
+    switch (new URL(request.url!, "http://pointer.invalid").searchParams.get("case")) {
+      case "redirect":
+        response.writeHead(307, { Location: `${other}/collect` }).end();
+        break;
+      case "auth":
+        response.writeHead(401, { "www-authenticate": "Basic realm=Windrose", "content-length": 4096 });
+        response.flushHeaders();
+        setImmediate(() => response.destroy());
+        break;
+      case "workstation-auth":
+        gatewayJson(response, 401, { error: "请求需要通过已认证的入口" });
+        break;
+      case "missing-instance":
+        response.writeHead(404, { "content-type": "text/plain" }).end("未找到 Windrose 实例");
+        break;
+      case "html":
+        response.writeHead(503, { "content-type": "text/html", "set-cookie": "remote=1" }).end("<script>escape()</script>");
+        break;
+      default:
+        gatewayJson(response, 429, { error: "请重试", errorCode: "WAIT" }, { "retry-after": "3" });
+    }
+  });
+  const { config } = await relayWorkspace(t, origin);
+  const local = await launch(config);
+  t.after(() => local.close());
+  const { headers } = await readWorkspaceBinding(local.host);
+  const request = (mode: string) => local.request(`/w/pc/api/bootstrap?case=${mode}`, undefined, undefined, headers);
+  const rejected = await request("redirect");
+  assert.equal(rejected.status, 502);
+  assert.equal(rejected.headers.get("location"), null);
+  assert.equal(escaped, 0);
+  const auth = await request("auth");
+  assert.equal(auth.status, 401);
+  assert.equal(auth.headers.get("www-authenticate"), null);
+  assert.equal((await auth.json()).errorCode, "ECS_AUTH_REQUIRED");
+  const workstationAuth = await request("workstation-auth");
+  assert.equal(workstationAuth.status, 401);
+  assert.equal(workstationAuth.headers.get("x-windrose-response-source"), "workstation");
+  assert.deepEqual(await workstationAuth.json(), { error: "请求需要通过已认证的入口" });
+  const missingInstance = await request("missing-instance");
+  assert.equal(missingInstance.status, 404);
+  assert.equal(missingInstance.headers.get("x-windrose-response-source"), null);
+  assert.equal((await missingInstance.json()).errorCode, "ECS_UPSTREAM_NON_JSON");
+  const inaccessible = await request("html");
+  assert.equal(inaccessible.status, 503);
+  assert.equal(inaccessible.headers.get("set-cookie"), null);
+  assert.doesNotMatch(await inaccessible.text(), /<script>/);
+  const limited = await request("limited");
+  assert.equal(limited.status, 429);
+  assert.equal(limited.headers.get("retry-after"), "3");
+  assert.deepEqual(await limited.json(), { error: "请重试", errorCode: "WAIT" });
+});
+
+test("连接向导的覆盖文件只接受私有文件、合法来源和代理密钥", async t => {
+  const config = await fixture(t);
+  const filename = join(config.projects[0].cwd, "remote.json");
+  assert.equal(loadRemoteConfig(filename, true), undefined);
+  assert.throws(() => loadRemoteConfig(filename), { code: "ENOENT" });
+  const remote = { publicOrigin: "https://windrose.example.test", remotePort: 4318, proxySecret: "a".repeat(64) };
+  await writeFile(filename, JSON.stringify({ ...remote, port: 1234 }), { mode: 0o600 });
+  assert.deepEqual(loadRemoteConfig(filename), remote);
+  await chmod(filename, 0o644);
+  assert.throws(() => loadRemoteConfig(filename), /只允许该用户读取/);
+  await chmod(filename, 0o600);
+  await writeFile(filename, JSON.stringify({ ...remote, publicOrigin: "http://windrose.example.test" }));
+  assert.throws(() => loadRemoteConfig(filename), /有效的 publicOrigin/);
+  await writeFile(filename, JSON.stringify({ ...remote, proxySecret: "short-value" }));
+  assert.throws(() => loadRemoteConfig(filename), /有效的 publicOrigin/);
+});
+
+test("TLS 证书必须明确允许服务端认证且只含固定名称", async t => {
+  const config = await fixture(t);
+  for (const edit of [
+    (text: string) => text.replace("extendedKeyUsage = serverAuth\n", ""),
+    (text: string) => text.replace(`DNS:${tlsTestName}`, `DNS:${tlsTestName},DNS:other.example.test`),
+  ]) {
+    const tls = await tlsFixture(config.projects[0].cwd, tlsTestName, false, edit);
+    assert.throws(() => loadRemoteCertificate(tls.certPath), /远程 TLS 文件必须包含一张有效/);
+  }
+});
+
+test("只有旧环境的代理密钥时，本机照常直接访问", async t => {
+  const config = await fixture(t);
+  const local = await launch(config, { proxySecret: "replace-with-shared-secret" });
+  try {
+    assert.deepEqual(await (await local.request("/api/health")).json(), { status: "ready" });
+  } finally {
+    await local.close();
+  }
+});
+
+async function startWorkstationProcess(config: ServiceConfig, remoteEnv: NodeJS.ProcessEnv = {}) {
+  const configPath = join(dirname(config.databasePath), "workstation.json");
+  await writeFile(configPath, JSON.stringify(config));
+  const env = { ...process.env, WINDROSE_CONFIG: configPath };
+  delete env.WINDROSE_REMOTE_CONFIG;
+  delete env.TESSERA_REMOTE_CONFIG;
+  delete env.WINDROSE_PROXY_SECRET;
+  delete env.WINDROSE_TLS_CERT;
+  delete env.WINDROSE_TLS_KEY;
+  Object.assign(env, remoteEnv);
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./main.ts", import.meta.url))], {
+    env, stdio: ["ignore", "pipe", "pipe"],
+  });
+  let diagnostic = "";
+  child.stderr.setEncoding("utf8").on("data", chunk => { diagnostic += chunk; });
+  const closed = once(child, "close");
+  return {
+    closed,
+    diagnostic: () => diagnostic,
+    started: once(createInterface({ input: child.stdout }), "line", { signal: AbortSignal.timeout(5000) }),
+    async close() {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await closed;
+    },
+  };
+}
+
+test("重命名前的配置和数据仍可读取，旧派单可核对及续聊", async t => {
+  const config = await fixture(t);
+  const previousCwd = join(config.projects[0]!.cwd, "tessera");
+  const cwd = join(config.projects[0]!.cwd, "windrose");
+  await mkdir(previousCwd);
+  const project = { id: "tessera", name: "Tessera", cwd: previousCwd };
+  config.projects = [project];
+  const fakeTool = String.raw`
+    import { createInterface } from "node:readline";
+    import { join } from "node:path";
+    let resumed;
+    const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {
+        sessionCapabilities: { resume: {} },
+      } });
+      if (method === "session/resume") {
+        if (params.sessionId !== "prior-session" || params.cwd !== process.cwd() ||
+            process.argv[1] !== join(process.cwd(), "entry")) process.exit(23);
+        resumed = params.sessionId;
+        reply({});
+      }
+      if (method === "session/prompt") {
+        if (params.sessionId !== resumed) process.exit(24);
+        send({ method: "session/update", params: { sessionId: resumed, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "新答复" },
+        } } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  const args = ["--input-type=module", "-e", fakeTool];
+  config.tools = [{ ...tools[0]!, args: [...args, join(previousCwd, "entry")] }];
+  const assignmentInput = { projectId: project.id, toolId: "one", instruction: "原派单" };
+  const old = await launch(config, { execute: async () => ({ text: "旧答复", sessionId: "prior-session" }) });
+  let accepted;
+  try {
+    const response = await old.request("/api/tasks", assignmentInput, "old-key");
+    assert.equal(response.status, 201);
+    accepted = await response.json();
+    await readState(old, accepted.taskId, 0, "succeeded");
+  } finally {
+    await old.close();
+  }
+
+  await rename(previousCwd, cwd);
+  config.projects = [{ ...project, cwd, previousCwd }];
+  config.tools = [{ ...tools[0]!, args: [...args, join(cwd, "entry")],
+    previousLaunchPaths: { [join(cwd, "entry")]: join(previousCwd, "entry") } }];
+  const moved = await launch(config);
+  try {
+    assert.deepEqual(await (await moved.request("/api/commands/old-key")).json(), accepted);
+    assert.deepEqual(await (await moved.request("/api/tasks", assignmentInput, "old-key")).json(), accepted);
+    const preview = await moved.request(`/api/sessions/preview?projectId=${project.id}&toolId=one&sessionId=prior-session`);
+    assert.equal(preview.status, 200);
+    assert.equal((await preview.json()).preview.text, "旧答复");
+    const resumed = await moved.request(`/api/tasks/${accepted.taskId}/assignments`, {
+      toolId: "one", instruction: "续聊", resumeFromAssignmentId: accepted.assignmentId,
+    }, "resume-old");
+    assert.equal(resumed.status, 201);
+    const firstFollowup = await readState(moved, accepted.taskId, 1, "succeeded");
+    assert.equal(firstFollowup.result.text, "新答复");
+    const continued = await moved.request(`/api/tasks/${accepted.taskId}/assignments`, {
+      toolId: "one", instruction: "接着上一轮", resumeFromAssignmentId: firstFollowup.assignmentId,
+    }, "resume-again");
+    assert.equal(continued.status, 201);
+    assert.equal((await readState(moved, accepted.taskId, 2, "succeeded")).result.text, "新答复");
+  } finally {
+    await moved.close();
+  }
+
+  config.projects = [{ id: "windrose", previousId: "tessera", name: "Windrose", cwd, previousCwd }];
+  const renamed = await launch(config, { execute: async () => ({ text: "新答复" }) });
+  try {
+    assert.deepEqual(await (await renamed.request("/api/commands/old-key")).json(), accepted);
+    assert.deepEqual(await (await renamed.request("/api/tasks", assignmentInput, "old-key")).json(), accepted);
+    const newRequest = await renamed.request("/api/tasks", assignmentInput, "unsubmitted-old-key");
+    assert.equal(newRequest.status, 201);
+    const { taskId } = await newRequest.json();
+    assert.equal((await (await renamed.request(`/api/tasks/${taskId}`)).json()).projectId, "windrose");
+  } finally {
+    await renamed.close();
+  }
+});
+
+test("工具安装目录和覆盖文件改名后，项目 cwd 不变时仍可续聊", async t => {
+  const config = await fixture(t);
+  const location = config.projects[0]!.cwd;
+  const oldCommand = join(location, "tessera/node_modules/runner");
+  const newCommand = join(location, "windrose/node_modules/runner");
+  const oldOverlay = join(location, "tessera/tessera-account.overlay.yml");
+  const newOverlay = join(location, "windrose/windrose-account.overlay.yml");
+  const projectCwd = join(location, "business");
+  await mkdir(projectCwd);
+  config.projects[0]!.cwd = projectCwd;
+  await mkdir(dirname(oldCommand), { recursive: true });
+  await symlink(process.execPath, oldCommand);
+  const oldTool = { ...tools[0]!, command: oldCommand, args: ["--profile", "acp", "--patch", oldOverlay] };
+  config.tools = [oldTool];
+  const old = await launch(config, { execute: async () => ({ text: "旧答复", sessionId: "prior-session" }) });
+  let accepted;
+  try {
+    const response = await old.request("/api/tasks", {
+      projectId: config.projects[0]!.id, toolId: oldTool.id, instruction: "原派单",
+    }, "before-rename");
+    assert.equal(response.status, 201);
+    accepted = await response.json();
+    await readState(old, accepted.taskId, 0, "succeeded");
+  } finally {
+    await old.close();
+  }
+  await rename(join(location, "tessera"), join(location, "windrose"));
+
+  const newTool = { ...oldTool, command: "./windrose/node_modules/runner", args: ["--profile", "acp", "--patch", newOverlay] };
+  const previousLaunchPaths = { [newCommand]: oldCommand, [newOverlay]: oldOverlay };
+  const filename = join(location, "windrose.local.json");
+  await writeFile(filename, JSON.stringify({ ...config, port: 4317,
+    tools: [{ ...newTool, previousLaunchPaths: { acp: oldOverlay } }],
+  }));
+  assert.throws(() => loadConfig(filename), /previousLaunchPaths/);
+  await writeFile(filename, JSON.stringify({ ...config, port: 4317, tools: [{ ...newTool, previousLaunchPaths }] }));
+  const current = loadConfig(filename);
+  for (const tool of [{ ...current.tools[0]!, args: ["--profile", "other", "--patch", newOverlay] }, current.tools[0]!]) {
+    const moved = await launch({ ...current, tools: [tool] }, { execute: async (launched, options) => {
+      assert.equal(launched.command, newCommand);
+      assert.deepEqual(launched.args, newTool.args);
+      assert.equal(options.cwd, projectCwd);
+      assert.equal(options.resume?.sessionId, "prior-session");
+      return { text: "新答复", sessionId: "prior-session" };
+    } });
+    try {
+      const response = await moved.request(`/api/tasks/${accepted.taskId}/assignments`, {
+        toolId: newTool.id, instruction: "继续", resumeFromAssignmentId: accepted.assignmentId,
+      }, `resume-${tool.args[1]}`);
+      if (tool.args[1] === "other") {
+        assert.equal(response.status, 400);
+      } else {
+        assert.equal(response.status, 201);
+        await readState(moved, accepted.taskId, 1, "succeeded");
+      }
+    } finally {
+      await moved.close();
+    }
+  }
+});
+
+test("旧默认配置保留数据库路径，适用于从未迁移配置的工作机", async t => {
+  const config = await fixture(t);
+  const directory = dirname(config.databasePath);
+  const local = await reservePort();
+  const localPort = local.port;
+  await local.close();
+  config.port = localPort;
+  config.databasePath = "./tessera.sqlite";
+  await writeFile(join(directory, "tessera.local.json"), JSON.stringify(config));
+  const env = { ...process.env };
+  for (const key of ["WINDROSE_CONFIG", "TESSERA_CONFIG", "WINDROSE_REMOTE_CONFIG", "TESSERA_REMOTE_CONFIG"]) delete env[key];
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./main.ts", import.meta.url))], {
+    cwd: directory, env, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const closed = once(child, "close");
+  try {
+    await once(createInterface({ input: child.stdout }), "line", { signal: AbortSignal.timeout(5_000) });
+    const response = await requests(`http://127.0.0.1:${localPort}`)("/api/health");
+    assert.equal(response.status, 200);
+    const db = new DatabaseSync(join(directory, "tessera.sqlite"), { readOnly: true });
+    try { assert.equal(Object.values(db.prepare("PRAGMA integrity_check").get()!)[0], "ok"); }
+    finally { db.close(); }
+  } finally {
+    child.kill();
+    await closed;
+  }
+});
+
+test("工作机支持向导 TLS 文件及显式 TLS 环境变量", async t => {
+  for (const source of ["向导文件", "旧环境指定文件", "手动环境变量"]) {
+    await t.test(source, async t => {
+      const config = await fixture(t);
+      const local = await reservePort();
+      const remote = await reservePort();
+      await local.close();
+      await remote.close();
+      config.port = local.port;
+      const tls = await tlsFixture(config.projects[0].cwd);
+      const profile = { publicOrigin: "https://windrose.example.test", remotePort: remote.port, proxySecret: "a".repeat(64) };
+      let env: NodeJS.ProcessEnv = {};
+      if (source !== "手动环境变量") {
+        const legacyOverride = source === "旧环境指定文件";
+        const state = join(config.projects[0].cwd, legacyOverride ? "custom-remote" : "var/remote");
+        const profilePath = join(state, "workstation.json");
+        await mkdir(state, { recursive: true });
+        await writeFile(profilePath, JSON.stringify(profile), { mode: 0o600 });
+        await writeFile(join(state, "workstation.crt"), tls.cert, { mode: 0o644 });
+        await writeFile(join(state, "workstation.key"), tls.key, { mode: 0o600 });
+        if (legacyOverride) env.TESSERA_REMOTE_CONFIG = profilePath;
+      } else {
+        config.publicOrigin = profile.publicOrigin;
+        config.remotePort = profile.remotePort;
+        env = { WINDROSE_PROXY_SECRET: profile.proxySecret, WINDROSE_TLS_CERT: tls.certPath, WINDROSE_TLS_KEY: tls.keyPath };
+      }
+      const service = await startWorkstationProcess(config, env);
+      try {
+        await service.started;
+        const localResponse = await requests(`http://127.0.0.1:${config.port}`)("/api/health");
+        assert.deepEqual(await localResponse.json(), { status: "ready" });
+        const remoteResponse = await remoteRequests(remote.port, tls.cert)("/api/health", undefined, undefined, {
+          "x-windrose-proxy-secret": profile.proxySecret,
+        });
+        assert.deepEqual(await remoteResponse.json(), { status: "ready" });
+      } finally {
+        await service.close();
+      }
+    });
+  }
+});
+
+test("CLI 的远程配置不可用时本机仍可启动和派单", async t => {
+  for (const scenario of ["覆盖文件损坏", "显式文件缺失", "手动来源无效", "手动密钥缺失", "证书缺失",
+    "仅设置一个 TLS 路径", "私钥权限过宽", "证书和私钥不匹配", "证书主机名错误", "证书过期", "远程端口已占用"]) {
+    await t.test(scenario, async t => {
+      const config = await fixture(t);
+      const tls = await tlsFixture(config.projects[0].cwd, scenario === "证书主机名错误" ? "wrong.example.test" : tlsTestName,
+        scenario === "证书过期");
+      const local = await reservePort();
+      const remote = await reservePort();
+      t.after(() => local.close().catch(() => {}));
+      t.after(() => remote.close().catch(() => {}));
+      config.port = local.port;
+      config.remotePort = remote.port;
+      config.publicOrigin = "https://windrose.example.test";
+      config.tools = [{ ...tools[0], args: ["-e", ""] }];
+      const remoteEnv: NodeJS.ProcessEnv = {
+        WINDROSE_PROXY_SECRET: "a".repeat(64), WINDROSE_TLS_CERT: tls.certPath, WINDROSE_TLS_KEY: tls.keyPath,
+      };
+      const state = join(dirname(config.databasePath), "var", "remote");
+      if (scenario === "覆盖文件损坏") {
+        await mkdir(state, { recursive: true });
+        await writeFile(join(state, "workstation.json"), "{ invalid", { mode: 0o600 });
+      } else if (scenario === "显式文件缺失") {
+        remoteEnv.WINDROSE_REMOTE_CONFIG = join(state, "missing.json");
+      } else if (scenario === "手动来源无效") {
+        config.publicOrigin = "invalid";
+      } else if (scenario === "手动密钥缺失") {
+        delete remoteEnv.WINDROSE_PROXY_SECRET;
+      } else if (scenario === "证书缺失") {
+        remoteEnv.WINDROSE_TLS_CERT = join(state, "missing.crt");
+      } else if (scenario === "仅设置一个 TLS 路径") {
+        delete remoteEnv.WINDROSE_TLS_KEY;
+      } else if (scenario === "私钥权限过宽") {
+        await chmod(tls.keyPath, 0o644);
+      } else if (scenario === "证书和私钥不匹配") {
+        remoteEnv.WINDROSE_TLS_KEY = (await tlsFixture(config.projects[0].cwd)).keyPath;
+      } else if (scenario === "证书过期") {
+        assert.throws(() => loadRemoteCertificate(tls.certPath), /远程 TLS 文件必须包含一张有效/);
+      }
+      await local.close();
+      if (scenario !== "远程端口已占用") await remote.close();
+      const service = await startWorkstationProcess(config, remoteEnv);
+      try {
+        const [line] = await Promise.race([
+          service.started,
+          service.closed.then(([code]) => { throw new Error(`工作机提前退出 (${code}) ${service.diagnostic()}`); }),
+        ]);
+        const origin = `http://127.0.0.1:${config.port}`;
+        assert.equal(line, "Windrose " + origin);
+        const request = requests(origin);
+        assert.deepEqual(await (await request("/api/health")).json(), { status: "ready" });
+        const receipt = await request("/api/tasks", {
+          projectId: "test", toolId: "one", instruction: "继续本机派单",
+        }, "local-after-remote-failure", { origin });
+        assert.equal(receipt.status, 201, await receipt.text());
+        if (scenario === "远程端口已占用") await remote.close();
+        await assert.rejects(remoteRequests(config.remotePort, tls.cert)("/api/health", undefined, undefined, {
+          "x-windrose-proxy-secret": "a".repeat(64),
+        }), { code: "ECONNREFUSED" });
+        await assert.rejects(requests(`http://127.0.0.1:${config.remotePort}`)("/api/health"));
+      } finally {
+        await service.close();
+      }
+      assert.match(service.diagnostic(), /远程入口已停用/);
+      if (scenario === "远程端口已占用") assert.match(service.diagnostic(), /远程端口已占用/);
+      assert.doesNotMatch(service.diagnostic(), /a{64}/);
+    });
+  }
+});
+
+test("同一数据库的第二个进程即使换端口也不能复原活动派发", async t => {
+  const config = await fixture(t);
+  let finish!: () => void;
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { text: "首个服务正常交付" };
+  } });
+  const first = await service.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction: "保持运行",
+  }, "running");
+  assert.equal(first.status, 201);
+  const { taskId } = await first.json();
+  const port = await reservePort();
+  await port.close();
+  const alias = join(dirname(config.databasePath), "alias.sqlite");
+  await symlink(config.databasePath, alias);
+  let second: Awaited<ReturnType<typeof startWorkstationProcess>> | undefined;
+  try {
+    await readState(service, taskId, 0, "running");
+    second = await startWorkstationProcess({ ...config, port: port.port, databasePath: alias });
+    const [code] = await Promise.race([
+      second.closed,
+      second.started.then(() => { throw new Error("第二个工作机错误启动"); }),
+    ]);
+    assert.equal(code, 1, second.diagnostic());
+    assert.match(second.diagnostic(), /同一数据库已有 Windrose 实例/);
+    await assert.rejects(requests(`http://127.0.0.1:${port.port}`)("/api/health"));
+    await readState(service, taskId, 0, "running");
+    finish();
+    await readState(service, taskId, 0, "succeeded");
+  } finally {
+    finish?.();
+    await second?.close();
+    await service.close();
+  }
+});
+
+test("结果写入遇到暂时锁库时仅重试持久化", async t => {
+  const config = await fixture(t);
+  const lock = new DatabaseSync(config.databasePath);
+  let calls = 0;
+  const service = await launch(config, { execute: async () => {
+    calls++;
+    lock.exec("BEGIN IMMEDIATE");
+    setTimeout(() => lock.exec("ROLLBACK"), 160);
+    return { text: "锁释放后交付" };
+  } });
+  try {
+    const receipt = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "锁库验证",
+    }, "locked")).json();
+    assert.equal((await readState(service, receipt.taskId, 0, "succeeded")).result.text, "锁释放后交付");
+    assert.equal(calls, 1);
+    assert.equal(lock.prepare("SELECT COUNT(*) AS count FROM results").get()?.count, 1);
+  } finally {
+    await service.close();
+    lock.close();
+  }
+});
+
+test("首页摘要和阻塞入口独立于历史列表，状态查询不返回正文", async t => {
+  const config = await fixture(t);
+  const service = await launch(config, { execute: async (_tool, options) => {
+    if (options.prompt === "占用名额") throw Object.assign(new Error("结果未知"), { requiresCheck: true });
+    return { text: "正文".repeat(1000) };
+  } });
+  const post = (instruction: string, key: string) => service.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction,
+  }, key).then(reply => reply.json());
+  try {
+    const first = await post("任务", "first");
+    const detail = await readState(service, first.taskId, 0, "succeeded");
+    assert.equal(detail.result.text.length, 2000);
+    const firstPath = "/api/tasks/" + first.taskId;
+    const before = await (await service.request(firstPath + "/status")).json();
+    const { version, resumeRevision } = await (await service.request(firstPath)).json();
+    assert.deepEqual(before, { version, resumeRevision, active: false, live: null });
+    const blocked = await post("占用名额", "blocked");
+    await readState(service, blocked.taskId, 0, "needs_check");
+    const blockedPath = "/api/tasks/" + blocked.taskId;
+    const waiting = await (await service.request(blockedPath + "/status")).json();
+    assert.equal(waiting.active, true);
+    const queued = [];
+    for (let index = 0; index < 50; index++) queued.push(await post("🙂".repeat(170), "pending-" + index));
+    const home = await (await service.request("/api/bootstrap")).json();
+    assert.deepEqual(home.tasks.map((task: { taskId: string }) => task.taskId), queued.reverse().map(task => task.taskId));
+    assert.ok(!home.tasks.some((task: { taskId: string }) => task.taskId === blocked.taskId));
+    assert.equal(home.tasks[0].objective, "🙂".repeat(160));
+    assert.equal(home.tasks[0].latestToolId, "one");
+    assert.equal(home.tasks[0].latestState, "queued");
+    assert.deepEqual(home.blockingAssignment, blocked);
+    assert.equal(home.queue.occupant.assignmentId, blocked.assignmentId);
+    assert.equal(home.queue.occupant.state, "needs_check");
+    assert.equal(home.queue.queuedCount, 50);
+    assert.equal(home.queue.head.length, 12);
+    assert.equal(home.queue.head[0].assignmentId, queued.at(-1).assignmentId);
+    assert.equal(home.queue.head[0].instruction, "🙂".repeat(120));
+    assert.equal((await service.request("/api/assignments/" + blocked.assignmentId + "/resolve", {
+      confirmedStopped: true, note: "检查完毕",
+    }, "resolved")).status, 200);
+    const resolved = await (await service.request(blockedPath + "/status")).json();
+    assert.notEqual(resolved.version, waiting.version);
+    assert.equal(resolved.active, false);
+  } finally {
+    await service.close();
+  }
+});
+
+test("多机总览按相关派发展示旧任务，保留真实队列位置和分组游标", async t => {
+  const config = await fixture(t);
+  const archived = join(config.projects[0]!.cwd, "archived");
+  await mkdir(archived);
+  config.projects.push({ id: "archived", name: "已归档项目", cwd: archived });
+  const store = new Store(config.databasePath);
+  store.setProjectArchived("archived", true);
+  store.close();
+  const db = new DatabaseSync(config.databasePath);
+  // Seed the database the way an older workstation would have stored it.
+  db.exec("DROP TRIGGER IF EXISTS overview_record_delivery; DROP TABLE IF EXISTS overview_latest_deliveries");
+  const date = (index: number) => new Date(Date.UTC(2026, 1, 1, 0, 0, index)).toISOString();
+  const createTask = db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)");
+  const createAssignment = db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state, started_at)
+    VALUES (?, ?, 'one', 'private-instruction', ?, ?)`);
+  const createResult = db.prepare("INSERT INTO results (id, assignment_id, text) VALUES (?, ?, 'private-result')");
+  const finish = db.prepare("INSERT INTO assignment_metrics (assignment_id, finished_at) VALUES (?, ?)");
+  const task = (id: string, project = "test", objective = id, createdAt = date(0)) =>
+    createTask.run(id, project, objective, createdAt);
+  const assignment = (id: string, state: string, taskId = id, startedAt: string | null = null) =>
+    createAssignment.run(id, taskId, state, startedAt);
+  const delivery = (id: string, taskId: string, second: number) => {
+    assignment(id, "succeeded", taskId, date(1));
+    createResult.run("result-" + id, id);
+    finish.run(id, date(second));
+  };
+  try {
+    task("blocker");
+    assignment("blocker-first", "needs_check", "blocker", date(1));
+    assignment("blocker-queued", "queued", "blocker");
+    task("old-delivery");
+    task("failed");
+    delivery("failed-past-delivery", "failed", 12);
+    assignment("failed-now", "failed", "failed", date(13));
+    finish.run("failed-now", date(14));
+    task("archived-failure", "archived");
+    assignment("archived-failure", "failed");
+    task("superseded-failure");
+    assignment("superseded-failure", "failed");
+    assignment("superseded-interrupted", "interrupted", "superseded-failure");
+    for (let index = 0; index < 58; index++) {
+      task("queued-" + index, "test", "🙂".repeat(165));
+      assignment("queued-" + index, "queued");
+      if (index === 0) assignment("queued-repeat", "queued", "queued-0");
+    }
+    for (let index = 0; index < 32; index++) {
+      task("delivered-" + index, "test", "交付", date(index + 2));
+      delivery("delivered-" + index, "delivered-" + index, index + 20);
+    }
+    delivery("old-delivery-round-one", "old-delivery", 51);
+    delivery("old-delivery-round-two", "old-delivery", 90);
+
+    // Test equal timestamps across a cursor and a result without old metrics.
+    task("no-metrics", "test", "旧交付", date(23));
+    assignment("no-metrics", "succeeded");
+    createResult.run("result-no-metrics", "no-metrics");
+  } finally {
+    db.close();
+  }
+  const service = await launch(config);
+  t.after(() => service.close());
+  const path = "/api/overview";
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  assert.ok(!bootstrap.tasks.some((entry: { taskId: string }) => entry.taskId === "blocker"));
+
+  const response = await service.request(path);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const overview = await response.json();
+  assert.equal(overview.queuedCount, 60);
+  assert.deepEqual(overview.projects, [{ id: "test", name: "Test" }, { id: "archived", name: "已归档项目" }]);
+  assert.deepEqual(overview.tools, [{ id: "one", name: "one" }, { id: "two", name: "two" }]);
+  assert.match(overview.snapshotAt, /^\d{4}-\d{2}-\d{2}T/);
+  const { attention, active, delivered } = overview.sections;
+  assert.deepEqual(attention.items.map(({ assignmentId, state }: { assignmentId: string; state: string }) => [assignmentId, state]),
+    [["blocker-first", "needs_check"], ["failed-now", "failed"]]);
+  assert.equal(attention.items[1].updatedAt, date(14));
+  assert.equal(attention.nextCursor, null);
+  const firstQueued = active.items[0];
+  assert.deepEqual(firstQueued, {
+    taskId: "queued-0", assignmentId: "queued-0", projectId: "test", projectName: "Test",
+    toolId: "one", toolName: "one", objective: "🙂".repeat(160), state: "queued", updatedAt: date(0),
+    queuePosition: 2, blockerTaskId: "blocker", blockerAssignmentId: "blocker-first",
+  });
+  assert.equal(active.items[1].queuePosition, 4);
+  assert.equal(delivered.items[0].assignmentId, "old-delivery-round-two");
+  assert.equal(delivered.items[0].resultId, "result-old-delivery-round-two");
+  assert.equal(delivered.items[0].updatedAt, date(90));
+  assert.ok(!JSON.stringify(overview).includes("private-"));
+  const readAll = async (section: string, first: { items: { taskId: string }[]; nextCursor: string | null }) => {
+    assert.ok(first.nextCursor);
+    const items = [...first.items];
+    let cursor = first.nextCursor;
+    while (cursor) {
+      const response = await service.request(`${path}?section=${section}&cursor=${encodeURIComponent(cursor)}`);
+      assert.equal(response.status, 200);
+      const page = await response.json();
+      assert.deepEqual(Object.keys(page.sections), [section]);
+      items.push(...page.sections[section].items);
+      assert.notEqual(page.sections[section].nextCursor, cursor);
+      cursor = page.sections[section].nextCursor;
+    }
+    return items.map(item => item.taskId);
+  };
+  assert.deepEqual(await readAll("active", active), Array.from({ length: 58 }, (_, index) => "queued-" + index));
+  assert.deepEqual(await readAll("delivered", delivered), [
+    "old-delivery", ...Array.from({ length: 28 }, (_, index) => "delivered-" + (31 - index)),
+    "no-metrics", "delivered-3", "delivered-2", "delivered-1", "delivered-0",
+  ]);
+  assert.equal((await service.request(`${path}?section=delivered&cursor=${active.nextCursor}`)).status, 400);
+  assert.equal((await service.request(path + "?cursor=bad")).status, 400);
+  assert.equal((await service.request(path, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
+
+  const readRevision = async () => (await (await service.request(path)).json()).snapshotRevision;
+  assert.equal(typeof overview.snapshotRevision, "string");
+  assert.equal(await readRevision(), overview.snapshotRevision);
+  const external = new DatabaseSync(config.databasePath);
+  try {
+    external.prepare("UPDATE tasks SET objective = ? WHERE id = ?").run("另一个连接写入", "old-delivery");
+  } finally {
+    external.close();
+  }
+  const externalRevision = await readRevision();
+  assert.notEqual(externalRevision, overview.snapshotRevision);
+  const cancellation = await service.request("/api/assignments/queued-57/cancel", {}, "overview-cancel");
+  assert.equal(cancellation.status, 200);
+  assert.notEqual(await readRevision(), externalRevision);
+});
+
+test("总览保留正在运行的派发，即使同一任务的后续指令正在排队", async t => {
+  const config = await fixture(t);
+  const finish = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    await finish.promise;
+    return { text: "答复" };
+  } });
+  try {
+    const { taskId, assignmentId } = await (await service.request("/api/tasks",
+      { projectId: "test", toolId: "one", instruction: "正在运行" }, "running")).json();
+    await readState(service, taskId, 0, "running");
+    const second = await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "two", instruction: "后续" }, "next");
+    assert.equal(second.status, 201);
+    const overview = await (await service.request("/api/overview?section=active")).json();
+    assert.equal(overview.queuedCount, 1);
+    assert.equal(overview.sections.active.items.length, 1);
+    assert.equal(overview.sections.active.items[0].assignmentId, assignmentId);
+    assert.equal(overview.sections.active.items[0].state, "running");
+
+    finish.resolve();
+    const first = await readState(service, taskId, 0, "succeeded");
+    const last = await readState(service, taskId, 1, "succeeded");
+    const delivered = (await (await service.request("/api/overview?section=delivered")).json()).sections.delivered;
+    assert.equal(delivered.items.length, 1);
+    assert.equal(delivered.items[0].assignmentId, last.assignmentId);
+    assert.equal(delivered.items[0].resultId, last.result.resultId);
+    assert.notEqual(delivered.items[0].resultId, first.result.resultId);
+  } finally {
+    finish.resolve();
+    await service.close();
+  }
+});
+
+test("本机中继按目标绑定转发总览分组及游标参数", async t => {
+  const received: (string | undefined)[] = [];
+  const gateway = await gatewayFixture(t, (request, response) => {
+    received.push(request.url);
+    gatewayJson(response, 200, { sections: {} });
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const service = await launch(config);
+  t.after(() => service.close());
+  const { headers } = await readWorkspaceBinding(service.host);
+  const path = "/w/pc/api/overview?section=active&cursor=sample_1";
+  assert.equal((await service.request(path, undefined, undefined, { "X-Windrose-Target-Binding": "old" })).status, 409);
+  assert.equal((await service.request(path, undefined, undefined, headers)).status, 200);
+  assert.deepEqual(received, [path]);
+});
+
+test("本机中继对默认续聊、分叉、材料与会话预览路由校验目标绑定和派发来源", async t => {
+  const received: { path: string; method: string; key?: string; body: string }[] = [];
+  const gateway = await gatewayFixture(t, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    received.push({ path: request.url!, method: request.method!, key: request.headers["idempotency-key"] as string | undefined,
+      body: Buffer.concat(chunks).toString("utf8") });
+    gatewayJson(response, request.method === "POST" ? 201 : 200, {});
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const local = await launch(config);
+  t.after(() => local.close());
+  const { headers } = await readWorkspaceBinding(local.host);
+  const readPaths = [
+    "/w/pc/api/tasks/task/assignments/assignment/material",
+    "/w/pc/api/tasks/task/results/result/material-candidates",
+    "/w/pc/api/sessions/preview?projectId=test&toolId=one&sessionId=native%3A1",
+  ];
+  for (const path of readPaths) {
+    assert.equal((await local.request(path, undefined, undefined, { "X-Windrose-Target-Binding": "old" })).status, 409);
+    const accepted = await local.request(path, undefined, undefined, headers);
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.headers.get("cache-control"), "no-store");
+  }
+  const path = "/w/pc/api/tasks/task/assignments/material";
+  const input = { toolId: "one", instruction: "复审", sourceResultId: "result", material: { text: "V1" } };
+  assert.equal((await local.request(path, input, "material-command", headers)).status, 403);
+  assert.equal((await local.request(path, input, "material-command", { ...headers, origin: local.host })).status, 201);
+  const forkPath = "/w/pc/api/tasks/task/assignments/fork";
+  const fork = { toolId: "codex", instruction: "复制历史", forkFromAssignmentId: "failed" };
+  assert.equal((await local.request(forkPath, fork, "fork-command", { ...headers, origin: local.host })).status, 201);
+  const recentPath = "/w/pc/api/tasks/task/assignments/recent";
+  const recent = { toolId: "one", instruction: "默认续聊", resumeFromAssignmentId: "previous", expectedTaskVersion: "a".repeat(64) };
+  assert.equal((await local.request(recentPath, recent, "recent-command", { ...headers, origin: local.host, "X-Windrose-Target-Binding": "old" })).status, 409);
+  assert.equal((await local.request(recentPath, recent, "recent-command", { ...headers, origin: local.host })).status, 201);
+  assert.deepEqual(received, [
+    ...readPaths.map(path => ({ path, method: "GET", key: undefined, body: "" })),
+    { path, method: "POST", key: "material-command", body: JSON.stringify(input) },
+    { path: forkPath, method: "POST", key: "fork-command", body: JSON.stringify(fork) },
+    { path: recentPath, method: "POST", key: "recent-command", body: JSON.stringify(recent) },
+  ]);
+});
+
+test("状态接口只展示当前派发的有界预览，同版本省略文字，终态清除预览", async t => {
+  const config = await fixture(t);
+  const firstRun = Promise.withResolvers<ToolOptions>();
+  const secondRun = Promise.withResolvers<ToolOptions>();
+  const finishFirst = Promise.withResolvers<void>();
+  const finishSecond = Promise.withResolvers<void>();
+  let calls = 0;
+  const fullResult = "完整结果".repeat(10_000);
+  const service = await launch(config, { execute: async (_tool, options) => {
+    if (++calls === 1) {
+      firstRun.resolve(options);
+      await finishFirst.promise;
+      return { text: fullResult };
+    }
+    secondRun.resolve(options);
+    await finishSecond.promise;
+    throw Object.assign(new Error("结果未知"), { requiresCheck: true });
+  } });
+  const post = (key: string) => service.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction: key,
+  }, key).then(reply => reply.json());
+  const status = (id: string, query = "") => service.request(`/api/tasks/${id}/status${query}`).then(reply => reply.json());
+  try {
+    const first = await post("first");
+    const options = await firstRun.promise;
+    const starting = (await status(first.taskId)).live;
+    assert.equal(starting.stage, "starting");
+    assert.equal(starting.assignmentId, first.assignmentId);
+    assert.ok(Date.parse(starting.serverTime) >= Date.parse(starting.startedAt));
+    options.onStage?.("resuming_session");
+    assert.equal((await status(first.taskId)).live.stage, "resuming_session");
+    options.onReady?.();
+    options.onStage?.("running");
+    const revision = await status(first.taskId);
+    const prefix = "x".repeat(24 * 1024 - 5);
+    options.onVisibleText?.(prefix + "\ud83d");
+    assert.equal((await status(first.taskId)).live.preview, prefix);
+    options.onVisibleText?.("\ude00");
+    options.onVisibleText?.("你".repeat(30_000));
+    const shown = await status(first.taskId);
+    assert.equal(shown.version, revision.version);
+    assert.equal(shown.live.preview, prefix + "😀");
+    assert.equal(shown.live.truncated, true);
+    const query = `?liveAssignmentId=${first.assignmentId}&liveRevision=${shown.live.revision}`;
+    options.onVisibleText?.("继续输出");
+    options.onStage?.("finishing");
+    const unchanged = await status(first.taskId, query);
+    assert.equal(unchanged.live.stage, "finishing");
+    assert.equal(unchanged.live.revision, shown.live.revision);
+    assert.equal(Object.hasOwn(unchanged.live, "preview"), false);
+    const next = await post("next");
+    assert.equal((await status(next.taskId)).live, null);
+    assert.deepEqual(await post("first"), first);
+    assert.equal(calls, 1);
+    finishFirst.resolve();
+    await secondRun.promise;
+    options.onVisibleText?.("迟到输出");
+    assert.equal((await status(next.taskId)).live.preview, "");
+    assert.equal((await status(first.taskId, query)).live, null);
+    assert.equal((await readState(service, first.taskId, 0, "succeeded")).result.text, fullResult);
+    finishSecond.resolve();
+    await readState(service, next.taskId, 0, "needs_check");
+    assert.equal((await status(next.taskId)).live, null);
+    assert.equal(calls, 2);
+  } finally {
+    finishFirst.resolve();
+    finishSecond.resolve();
+    await service.close();
+  }
+});
+
+test("启动恢复失败时关闭监听，锁释放后新实例才能受理", async t => {
+  const config = await fixture(t);
+  let fatalCalls = 0;
+  const app = createApp(config, { onFatal: () => { fatalCalls++; } });
+  const lock = new DatabaseSync(config.databasePath);
+  lock.exec("BEGIN IMMEDIATE");
+  const closed = once(app.server, "close", { signal: AbortSignal.timeout(5000) });
+  try {
+    const host = await app.listen({ host: "127.0.0.1", port: 0 });
+    assert.equal((await requests(host)("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "不能提前受理",
+    }, "before-recover")).status, 503);
+    await closed;
+    assert.equal(fatalCalls, 1);
+    assert.equal(app.server.listening, false);
+  } finally {
+    lock.exec("ROLLBACK");
+    lock.close();
+    await app.close();
+  }
+  const healthy = await launch(config, { execute: async () => ({ text: "已恢复" }) });
+  try {
+    const { tasks } = await (await healthy.request("/api/bootstrap")).json();
+    assert.deepEqual(tasks, []);
+    assert.equal((await healthy.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "现在受理",
+    }, "after-recover")).status, 201);
+  } finally {
+    await healthy.close();
+  }
+});
+
+test("不同数据库的第二个实例也不能占用同一本机端口", async t => {
+  const config = await fixture(t);
+  let finish!: () => void;
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    await new Promise<void>(resolve => { finish = resolve; });
+    return { text: "首个服务正常交付" };
+  } });
+  const second = createApp({ ...config, databasePath: join(dirname(config.databasePath), "other.sqlite") });
+  try {
+    const receipt = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "保持运行",
+    }, "running")).json();
+    await readState(service, receipt.taskId, 0, "running");
+    await assert.rejects(second.listen({ host: "127.0.0.1", port: Number(new URL(service.host).port) }), {
+      code: "EADDRINUSE",
+    });
+    await readState(service, receipt.taskId, 0, "running");
+    finish();
+    await readState(service, receipt.taskId, 0, "succeeded");
+  } finally {
+    finish?.();
+    await second.close();
+    await service.close();
+  }
+});
+
+test("项目文件补全限于当前目录，支持精确路径并排除链接与不可浏览目录", async t => {
+  const config = await fixture(t);
+  const base = config.projects[0]!.cwd;
+  const cwd = join(base, "project");
+  config.projects[0]!.cwd = cwd;
+  await Promise.all([
+    mkdir(join(cwd, "docs"), { recursive: true }),
+    mkdir(join(cwd, ".git"), { recursive: true }),
+    mkdir(join(base, "outside")),
+  ]);
+  await Promise.all([
+    writeFile(join(cwd, "docs", "操作 指南.md"), "项目资料"),
+    writeFile(join(base, "outside", "外部资料.md"), "目录之外"),
+    symlink(join(base, "outside"), join(cwd, "shortcut")),
+  ]);
+  for (let offset = 0; offset < 2_010; offset += 100) {
+    await Promise.all(Array.from({ length: Math.min(100, 2_010 - offset) }, (_, i) =>
+      writeFile(join(cwd, "docs", `entry-${offset + i}.txt`), "")));
+  }
+  const service = await launch(config);
+  try {
+    const list = (q: string) => service.request(`/api/projects/test/files?q=${encodeURIComponent(q)}`);
+    assert.deepEqual(await (await list("")).json(), { entries: [{ path: "docs", kind: "directory" }], truncated: false });
+    const partial = await (await list("docs/")).json();
+    assert.equal(partial.truncated, true);
+    assert.equal(partial.entries.length, 30);
+    assert.ok(partial.entries.every((entry: { path: string }) => entry.path.startsWith("docs/")));
+    assert.deepEqual(await (await list("docs/操作 指南.md")).json(), {
+      entries: [{ path: "docs/操作 指南.md", kind: "file" }], truncated: false,
+    });
+    for (const invalid of ["../outside/", "./../outside/", "shortcut/", "/etc/", ".git/", "docs\\"]) {
+      assert.equal((await list(invalid)).status, 400, invalid);
+    }
+    assert.equal((await service.request("/api/projects/test/files", undefined, undefined,
+      { "sec-fetch-site": "cross-site" })).status, 403);
+  } finally {
+    await service.close();
+  }
+});
+
+const screenshot = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVR4nGMUUHBgYGBgYgADKAUACHQAdh0rrDoAAAAASUVORK5CYII=", "base64");
+const jpeg = Buffer.from(
+  "/9j/wAALCAADAAIBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIh" +
+  "MUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4" +
+  "eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9sA" +
+  "QwACAgICAgIDAgIDBQMDAwUGBQUFBQYIBgYGBgYICggICAgICAoKCgoKCgoKDAwMDAwMDg4ODg4PDw8PDw8PDw8P/90ABAAB/9oACAEBAAA/AI6//9k=",
+  "base64",
+);
+const progressiveJpeg = Buffer.from(
+  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/" +
+  "wgALCAADAAIBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAf/aAAgBAQAAAAE//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBABAAAAAAAA" +
+  "AAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oACAEBAAAAEP8A/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/a" +
+  "AAgBAQABPxB//9k=",
+  "base64",
+);
+const screenshotPath = "/api/projects/test/input-images?name=screen.png";
+
+function uploadScreenshot(host: string, data = screenshot, headers: Record<string, string> = {}) {
+  return fetch(host + screenshotPath, { method: "POST", body: data, headers: { "Content-Type": "image/png", ...headers } });
+}
+
+test("拒绝缺失图像内容或结束标记的截图，保留渐进 JPEG 支持", async t => {
+  const service = await launch(await fixture(t));
+  try {
+    const overrun = Buffer.from(screenshot);
+    overrun.writeUInt32BE(screenshot.length, 33);
+    for (const data of [screenshot.subarray(0, 33), screenshot.subarray(0, -12), overrun,
+      Buffer.concat([screenshot.subarray(0, 33), screenshot.subarray(-12)])]) {
+      assert.equal((await uploadScreenshot(service.host, data)).status, 422);
+    }
+    const sos = jpeg.indexOf(Buffer.from([0xff, 0xda]));
+    const scanStart = sos + 2 + jpeg.readUInt16BE(sos + 2);
+    for (const data of [jpeg.subarray(0, 15), jpeg.subarray(0, -2),
+      Buffer.concat([jpeg.subarray(0, scanStart), jpeg.subarray(-2)])]) {
+      assert.equal((await uploadScreenshot(service.host, data, { "Content-Type": "image/jpeg" })).status, 422);
+    }
+    const progressive = await uploadScreenshot(service.host, progressiveJpeg, { "Content-Type": "image/jpeg" });
+    assert.equal(progressive.status, 201);
+    assert.equal((await progressive.json()).byteLength, progressiveJpeg.length);
+  } finally {
+    await service.close();
+  }
+});
+
+test("截图上传按来源、类型、体积和尺寸校验，失败后释放上传名额", async t => {
+  const service = await launch(await fixture(t));
+  let streaming: ReturnType<typeof httpRequest> | undefined;
+  try {
+    assert.equal((await uploadScreenshot(service.host, undefined, { Origin: "https://other.test" })).status, 403);
+    assert.equal((await uploadScreenshot(service.host, screenshot, { "Content-Type": "image/jpeg" })).status, 422);
+    assert.equal((await uploadScreenshot(service.host, screenshot, { "Content-Type": "image/gif" })).status, 415);
+    const tooLarge = await new Promise<number | undefined>((resolve, reject) => {
+      const request = httpRequest(service.host + screenshotPath, {
+        method: "POST", headers: { "Content-Type": "image/png", "Content-Length": inputImageByteLimit + 1 },
+      }, response => {
+        response.resume();
+        resolve(response.statusCode);
+      });
+      request.on("error", reject);
+      request.flushHeaders();
+    });
+    assert.equal(tooLarge, 413);
+    const pixelOverflow = Buffer.from(screenshot);
+    pixelOverflow.writeUInt32BE(12_000_001, 16);
+    assert.equal((await uploadScreenshot(service.host, pixelOverflow)).status, 422);
+    assert.equal((await fetch(service.host + "/api/tasks", {
+      method: "POST", headers: { "Content-Type": "image/png" }, body: screenshot,
+    })).status, 415);
+
+    streaming = httpRequest(service.host + screenshotPath, {
+      method: "POST", headers: { "Content-Type": "image/png", "Content-Length": screenshot.length },
+    });
+    streaming.on("error", () => {});
+    await new Promise<void>(resolve => streaming!.write(screenshot.subarray(0, 8), () => resolve()));
+    let rejected: Response | undefined;
+    for (let attempt = 0; attempt < 10 && rejected?.status !== 409; attempt++) {
+      rejected = await uploadScreenshot(service.host);
+      await rejected.text();
+    }
+    assert.equal(rejected?.status, 409);
+    const closed = new Promise<void>(resolve => streaming!.once("close", resolve));
+    streaming.destroy();
+    await closed;
+    let available: Response | undefined;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      available = await uploadScreenshot(service.host, jpeg, { "Content-Type": "image/jpeg" });
+      if (available.status !== 409) break;
+      await available.text();
+      await delay(5);
+    }
+    assert.equal(available?.status, 201);
+    assert.equal((await available!.json()).mimeType, "image/jpeg");
+  } finally {
+    streaming?.destroy();
+    await service.close();
+  }
+});
+
+test("暂存截图限额包含未关联字节，过期后可再次上传", async t => {
+  const config = await fixture(t);
+  const service = await launch(config);
+  try {
+    const metadata = Buffer.alloc(inputImageByteLimit - screenshot.length, 0x61);
+    metadata.writeUInt32BE(metadata.length - 12, 0);
+    metadata.write("tEXtComment\0", 4, "ascii");
+    metadata.writeUInt32BE(crc32(metadata.subarray(4, -4)), metadata.length - 4);
+    const fullSize = Buffer.concat([screenshot.subarray(0, -12), metadata, screenshot.subarray(-12)]);
+    let firstId: string | undefined;
+    const capacity = Math.floor(32 * 1024 * 1024 / inputImageByteLimit);
+    for (let index = 0; index < capacity; index++) {
+      const uploaded = await uploadScreenshot(service.host, fullSize);
+      assert.equal(uploaded.status, 201);
+      const { imageId } = await uploaded.json();
+      firstId ??= imageId;
+    }
+    const excessive = await uploadScreenshot(service.host, fullSize);
+    assert.equal(excessive.status, 409);
+    const db = new DatabaseSync(config.databasePath);
+    try {
+      db.prepare("UPDATE input_images SET expires_at = 0 WHERE id = ?").run(firstId!);
+      const replacement = await uploadScreenshot(service.host, fullSize);
+      assert.equal(replacement.status, 201);
+      assert.equal(db.prepare("SELECT 1 FROM input_image_blobs WHERE image_id = ?").get(firstId!), undefined);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await service.close();
+  }
+});
+
+test("截图只可绑定到所属项目一次，终态释放字节且仍可查回原回执", async t => {
+  const config = await fixture(t);
+  config.projects.push({ id: "other", name: "Other", cwd: config.projects[0]!.cwd });
+  const service = await launch(config, { execute: async (_tool, options) => {
+    assert.equal(options.image?.mimeType, "image/png");
+    assert.deepEqual(Buffer.from(options.image.data), screenshot);
+    return { text: "已读截图" };
+  } });
+  try {
+    const response = await uploadScreenshot(service.host);
+    assert.equal(response.status, 201);
+    const { imageId, ...summary } = await response.json();
+    assert.deepEqual(summary, { name: "screen.png", mimeType: "image/png", byteLength: screenshot.length });
+    const command = { projectId: "test", toolId: "one", instruction: "读截图", imageId };
+    const wrongProject = await service.request("/api/tasks", { ...command, projectId: "other" }, "wrong-project");
+    assert.equal(wrongProject.status, 422);
+    assert.equal((await wrongProject.json()).errorCode, "INPUT_IMAGE_UNAVAILABLE");
+    const submitted = await service.request("/api/tasks", command, "real-image");
+    assert.equal(submitted.status, 201);
+    const receipt = await submitted.json();
+    const assignment = await readState(service, receipt.taskId, 0, "succeeded");
+    assert.deepEqual(assignment.image, summary);
+    const db = new DatabaseSync(config.databasePath, { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT 1 FROM input_image_blobs WHERE image_id = ?").get(imageId), undefined);
+    } finally {
+      db.close();
+    }
+    assert.deepEqual(await (await service.request("/api/tasks", command, "real-image")).json(), receipt);
+    const reused = await service.request("/api/tasks", command, "reuse-image");
+    assert.equal(reused.status, 422);
+    assert.equal((await reused.json()).errorCode, "INPUT_IMAGE_UNAVAILABLE");
+    assert.equal((await service.request("/api/tasks", { ...command, imageId: "different" }, "real-image")).status, 409);
+    assert.equal((await (await service.request("/api/bootstrap")).json()).tasks.length, 1);
+  } finally {
+    await service.close();
+  }
+});
+
+test("重启保留排队与待核对截图，回收过期草稿，核对后释放字节", async t => {
+  const config = await fixture(t);
+  const launchBlocked = await launch(config, { execute: async () => {
+    throw Object.assign(new Error("投递状态未知"), { requiresCheck: true });
+  } });
+  let uncertain: { taskId: string; assignmentId: string } | undefined;
+  let queued: { taskId: string; assignmentId: string } | undefined;
+  let heldImageId: string | undefined;
+  let queuedImageId: string | undefined;
+  let expiredImageId: string | undefined;
+  try {
+    heldImageId = (await (await uploadScreenshot(launchBlocked.host)).json()).imageId;
+    const command = { projectId: "test", toolId: "one", instruction: "带图" };
+    uncertain = await (await launchBlocked.request("/api/tasks", { ...command, imageId: heldImageId }, "unknown")).json();
+    await readState(launchBlocked, uncertain!.taskId, 0, "needs_check");
+    queuedImageId = (await (await uploadScreenshot(launchBlocked.host)).json()).imageId;
+    expiredImageId = (await (await uploadScreenshot(launchBlocked.host)).json()).imageId;
+    const followup = await launchBlocked.request(`/api/tasks/${uncertain!.taskId}/assignments`, {
+      toolId: "two", instruction: "排队中的图", imageId: queuedImageId,
+    }, "queued");
+    assert.equal(followup.status, 201);
+    queued = await followup.json();
+    await readState(launchBlocked, queued!.taskId, 1, "queued");
+  } finally {
+    await launchBlocked.close();
+  }
+  const db = new DatabaseSync(config.databasePath);
+  db.prepare("UPDATE input_images SET expires_at = 0").run();
+  const bytes = (id: string) => db.prepare(`SELECT length(b.data) AS bytes FROM input_images i
+    LEFT JOIN input_image_blobs b ON b.image_id = i.id WHERE i.id = ?`).get(id)?.bytes;
+  const service = await launch(config, { execute: async (_tool, options) => {
+    assert.deepEqual(Buffer.from(options.image!.data), screenshot);
+    return { text: "重启后交付" };
+  } });
+  try {
+    await readState(service, uncertain!.taskId, 0, "needs_check");
+    assert.equal(bytes(heldImageId!), screenshot.length);
+    assert.equal(bytes(queuedImageId!), screenshot.length);
+    assert.equal(bytes(expiredImageId!), undefined);
+    const resolution = await service.request(`/api/assignments/${uncertain!.assignmentId}/resolve`, {
+      note: "已确认旧执行停止", confirmedStopped: true,
+    }, "resolve-image");
+    assert.equal(resolution.status, 200);
+    const delivered = await readState(service, queued!.taskId, 1, "succeeded");
+    assert.equal(delivered.image.byteLength, screenshot.length);
+    assert.equal(bytes(heldImageId!), null);
+    assert.equal(bytes(queuedImageId!), null);
+  } finally {
+    db.close();
+    await service.close();
+  }
+});
+
+test("工作机队列展示真实占用与 FIFO 队首，排队取消和回执、截图释放原子提交", async t => {
+  const config = await fixture(t);
+  config.projects.push({ ...config.projects[0], id: "other" });
+  const executions: string[] = [];
+  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (_tool, options) => {
+    const instruction = options.prompt.split("\n").at(-1)!;
+    executions.push(instruction);
+    options.onReady?.();
+    if (instruction === "占用名额") await held;
+    return { text: "完成" };
+  } });
+  let nextKey = 0;
+  const send = async (instruction: string, imageId?: string, projectId = "test") => {
+    const response = await service.request("/api/tasks", { projectId, toolId: "one", instruction, imageId }, "queue-" + nextKey++);
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const cancelPath = (id: string) => `/api/assignments/${id}/cancel`;
+  let receipt;
+  try {
+    const first = await send("占用名额");
+    await readState(service, first.taskId, 0, "running");
+    const { imageId } = await (await uploadScreenshot(service.host)).json();
+    const cancelled = await send("待取消", imageId);
+    const others = [];
+    for (let index = 0; index < 13; index++) {
+      others.push(await send(`等待 ${index}`, undefined, index % 2 === 0 ? "other" : "test"));
+    }
+    const queue = async () => (await (await service.request("/api/bootstrap")).json()).queue;
+    const before = await queue();
+    assert.equal(before.occupant.assignmentId, first.assignmentId);
+    assert.equal(before.occupant.state, "running");
+    assert.equal(before.queuedCount, 14);
+    assert.deepEqual(before.head.map(row => row.assignmentId),
+      [cancelled, ...others.slice(0, 11)].map(row => row.assignmentId));
+    assert.equal(before.head[1].projectId, "other");
+    assert.ok(Number.isFinite(Date.parse(before.snapshotAt)));
+
+    const path = cancelPath(cancelled.assignmentId);
+    assert.equal((await service.request(cancelPath(first.assignmentId), {}, "cancel-key")).status, 409);
+    assert.equal((await service.request("/api/commands/cancel-key")).status, 404);
+    using db = new DatabaseSync(config.databasePath);
+    db.exec(`CREATE TRIGGER fail_cancel_receipt BEFORE INSERT ON command_receipts
+      WHEN NEW.request_id = 'cancel-key' BEGIN SELECT RAISE(ABORT, 'cancel rollback test'); END`);
+    assert.equal((await service.request(path, {}, "cancel-key")).status, 500);
+    assert.equal((await service.request("/api/commands/cancel-key")).status, 404);
+    assert.equal(db.prepare("SELECT state FROM assignments WHERE id = ?").get(cancelled.assignmentId)?.state, "queued");
+    assert.ok(db.prepare("SELECT 1 FROM input_image_blobs WHERE image_id = ?").get(imageId));
+    db.exec("DROP TRIGGER fail_cancel_receipt");
+
+    const response = await service.request(path, {}, "cancel-key");
+    assert.equal(response.status, 200);
+    receipt = await response.json();
+    assert.equal(receipt.taskId, cancelled.taskId);
+    assert.equal(receipt.assignmentId, cancelled.assignmentId);
+    assert.ok(Number.isFinite(Date.parse(receipt.cancelledAt)));
+    assert.deepEqual(await (await service.request(path, {}, "cancel-key")).json(), receipt);
+    assert.deepEqual(await (await service.request(path, {}, "different-key")).json(), receipt);
+    assert.equal((await service.request(cancelPath(others[0].assignmentId), {}, "cancel-key")).status, 409);
+    assert.equal((await service.request(cancelPath("missing"), {}, "missing")).status, 404);
+    assert.equal((await service.request(path, { note: "unexpected" }, "invalid")).status, 400);
+    assert.deepEqual(await (await service.request("/api/commands/cancel-key")).json(), receipt);
+
+    const after = await queue();
+    assert.equal(after.queuedCount, 13);
+    assert.deepEqual(after.head.map(row => row.assignmentId), others.slice(0, 12).map(row => row.assignmentId));
+    const assignment = await readState(service, cancelled.taskId, 0, "interrupted");
+    assert.equal(assignment.cancelledAt, receipt.cancelledAt);
+    assert.equal(assignment.pid, null);
+    assert.equal(assignment.startedAt, null);
+    assert.equal(assignment.result, null);
+    assert.equal(assignment.image.name, "screen.png");
+    assert.equal(db.prepare("SELECT 1 FROM input_image_blobs WHERE image_id = ?").get(imageId), undefined);
+    const recent = (await (await service.request("/api/bootstrap")).json()).tasks;
+    assert.equal(recent.find(task => task.taskId === cancelled.taskId).latestCancelledAt, receipt.cancelledAt);
+
+    release();
+    await readState(service, others.at(-1).taskId, 0, "succeeded");
+    assert.deepEqual(executions, ["占用名额", ...others.map((_, index) => `等待 ${index}`)]);
+    const empty = await queue();
+    assert.equal(empty.occupant, null);
+    assert.equal(empty.queuedCount, 0);
+    assert.deepEqual(empty.head, []);
+  } finally {
+    release();
+    await service.close();
+  }
+  const reopened = await launch(config);
+  try {
+    assert.deepEqual(await (await reopened.request("/api/commands/cancel-key")).json(), receipt);
+    const persisted = await readState(reopened, receipt.taskId, 0, "interrupted");
+    assert.equal(persisted.cancelledAt, receipt.cancelledAt);
+  } finally {
+    await reopened.close();
+  }
+  const history = new Store(config.databasePath);
+  try {
+    const { activity, recent } = history.toolActivity("one");
+    assert.equal(activity?.total, 15);
+    assert.equal(activity?.cancelled, 1);
+    assert.equal(activity?.interrupted, 0);
+    assert.equal(recent.find(row => row.assignmentId === receipt.assignmentId)?.cancelledAt, receipt.cancelledAt);
+  } finally {
+    history.close();
+  }
+});
+
+test("交付证据随答复持久化，旧库可升级且状态轮询不带摘要", async t => {
+  const config = await fixture(t);
+  const initial = new Store(config.databasePath);
+  const prior = initial.createTask("test", "one", "旧答复");
+  initial.succeed(prior.assignmentId, "原记录");
+  initial.close();
+  const oldDb = new DatabaseSync(config.databasePath);
+  try {
+    oldDb.exec("ALTER TABLE assignment_metrics DROP COLUMN delivery_evidence");
+  } finally {
+    oldDb.close();
+  }
+  config.tools = [{
+    id: "one", name: "证据夹具", command: process.execPath, args: ["--input-type=module", "-e", String.raw`
+      import { createInterface } from "node:readline";
+      const send = message => console.log(JSON.stringify({jsonrpc:"2.0",...message}));
+      for await (const line of createInterface({input:process.stdin})) {
+        const { id, method } = JSON.parse(line);
+        const reply = result => send({id,result});
+        const update = update => send({method:"session/update",params:{sessionId:"fixture-session",update}});
+        if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{loadSession:true}});
+        if (method === "session/new") reply({sessionId:"fixture-session"});
+        if (method === "session/load") {
+          update({sessionUpdate:"tool_call",toolCallId:"prior",title:"历史记录",kind:"edit",status:"completed",
+            content:[{type:"diff",path:"historical.txt",newText:"旧内容"}]});
+          reply({});
+        }
+        if (method === "session/prompt") {
+          update({sessionUpdate:"tool_call",toolCallId:"edit",title:"写入",kind:"edit",status:"in_progress",
+            content:[{type:"diff",path:"summary.txt",newText:"PRIVATE_DIFF"}]});
+          update({sessionUpdate:"tool_call_update",toolCallId:"edit",status:"completed"});
+          update({sessionUpdate:"tool_call",toolCallId:"tests",title:"测试",kind:"execute",
+            rawInput:{command:"node --test",extra:"PRIVATE_COMMAND"}});
+          update({sessionUpdate:"tool_call_update",toolCallId:"tests",status:"completed",rawOutput:{exit_code:0,text:"PRIVATE_OUTPUT"}});
+          update({sessionUpdate:"agent_message_chunk",content:{type:"text",text:"本轮交付"}});
+          reply({stopReason:"end_turn"});
+        }
+      }
+    `],
+  }];
+  const service = await launch(config);
+  const expected = { files: ["summary.txt"], tests: [{ label: "node --test", status: "completed", exitCode: 0 }], truncated: false };
+  let created;
+  try {
+    assert.equal((await readState(service, prior.taskId, 0, "succeeded")).deliveryEvidence, null);
+    const request = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "写入并测试" }, "evidence");
+    assert.equal(request.status, 201);
+    created = await request.json();
+    const first = await readState(service, created.taskId, 0, "succeeded");
+    assert.deepEqual(first.deliveryEvidence, expected);
+    const resumed = await service.request(`/api/tasks/${created.taskId}/assignments`, {
+      toolId: "one", instruction: "重跑测试", resumeFromAssignmentId: created.assignmentId,
+    }, "evidence-resume");
+    assert.equal(resumed.status, 201);
+    assert.deepEqual((await readState(service, created.taskId, 1, "succeeded")).deliveryEvidence, expected);
+    assert.doesNotMatch(await (await service.request(`/api/tasks/${created.taskId}`)).text(), /PRIVATE_|historical\.txt/);
+    for (const path of ["/api/bootstrap", `/api/tasks/${created.taskId}/status`]) {
+      assert.doesNotMatch(await (await service.request(path)).text(), /deliveryEvidence|summary\.txt/);
+    }
+  } finally {
+    await service.close();
+  }
+  const restarted = await launch(config);
+  try {
+    assert.deepEqual((await readState(restarted, created.taskId, 1, "succeeded")).deliveryEvidence, expected);
+  } finally {
+    await restarted.close();
+  }
+});

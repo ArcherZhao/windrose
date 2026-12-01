@@ -1,0 +1,52 @@
+{
+  "agent": "@agentclientprotocol/codex-acp",
+  "adapterVersion": "2.9.0",
+  "stopReason": "end_turn",
+  "fixtureChanged": true,
+  "updates": [
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "fixture-call-1",
+      "kind": "read",
+      "status": "in_progress",
+      "title": "Fixture tool activity"
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "fixture-call-1",
+      "status": "completed"
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "fixture-call-2",
+      "kind": "edit",
+      "status": "in_progress",
+      "title": "Fixture tool activity",
+      "content": [
+        {
+          "type": "diff",
+          "path": "fixture.txt",
+          "oldText": "alpha\n",
+          "newText": "beta\n"
+        }
+      ]
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "fixture-call-2",
+      "status": "completed"
+    },
+    {
+      "sessionUpdate": "tool_call",
+      "toolCallId": "fixture-call-3",
+      "kind": "read",
+      "status": "in_progress",
+      "title": "Fixture tool activity"
+    },
+    {
+      "sessionUpdate": "tool_call_update",
+      "toolCallId": "fixture-call-3",
+      "status": "completed"
+    }
+  ]
+}

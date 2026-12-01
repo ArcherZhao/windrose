@@ -1,0 +1,272 @@
+import React, { useEffect, useId, useRef, useState } from "react";
+import { checkProjectMutation, projectDirectoryCandidates, saveProject } from "./project-manager.js";
+
+export function ProjectManager({ request, mutations, tools, workstationName, onClose, onSaved }) {
+  const dialog = useRef(null);
+  const directory = useRef(null);
+  const operation = useRef(null);
+  const titleId = useId();
+  const [view, setView] = useState(null);
+  const [reload, setReload] = useState(0);
+  const [readError, setReadError] = useState("");
+  const [projectError, setProjectError] = useState("");
+  const [feedback, setFeedback] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [checking, setChecking] = useState(null);
+  const [pending, setPending] = useState(mutations.list);
+  const [adding, setAdding] = useState(false);
+  const [cwd, setCwd] = useState("");
+  const [name, setName] = useState("");
+  const [editingId, setEditingId] = useState(null);
+  const [editName, setEditName] = useState("");
+  const [scans, setScans] = useState(() => new Map());
+  const [scanning, setScanning] = useState(null);
+  const busy = saving || checking !== null;
+  const availableTools = tools.filter(tool => tool.available);
+  const projects = view?.projects ?? [];
+  const refreshing = !readError && view?.revision !== reload;
+  const candidates = projectDirectoryCandidates(scans, projects);
+  const toolNames = new Map(tools.map(tool => [tool.id, tool.name]));
+
+  useEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    const controller = new AbortController();
+    operation.current = controller;
+    return () => {
+      controller.abort();
+      element.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setReadError("");
+    request("/api/project-management", {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+    }).then(data => {
+      if (!controller.signal.aborted) setView({ projects: data.projects, revision: reload });
+    }).catch(error => {
+      if (!controller.signal.aborted) setReadError(error.message);
+    });
+    return () => controller.abort();
+  }, [request, reload]);
+
+  useEffect(() => {
+    if (adding) directory.current?.focus();
+  }, [adding]);
+
+  useEffect(() => {
+    function syncPending(event) {
+      if (mutations.affects(event)) setPending(mutations.list());
+    }
+    window.addEventListener("storage", syncPending);
+    setPending(mutations.list());
+    return () => window.removeEventListener("storage", syncPending);
+  }, [mutations]);
+
+  async function scan(toolId) {
+    const { signal } = operation.current;
+    setScanning(toolId);
+    try {
+      const data = await request("/api/project-management/discover", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ toolId }),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+      });
+      if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, data));
+    } catch (error) {
+      if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, { error: error.message }));
+    } finally {
+      if (!signal.aborted) setScanning(null);
+    }
+  }
+
+  function refreshProjects() {
+    onSaved();
+    setReload(value => value + 1);
+  }
+
+  async function check(key) {
+    const { signal } = operation.current;
+    setChecking(key);
+    setFeedback("");
+    setProjectError("");
+    try {
+      await checkProjectMutation(request, mutations, key);
+      if (signal.aborted) return;
+      setFeedback("已确认先前请求已受理。项目列表显示当前状态。");
+    } catch (error) {
+      if (signal.aborted) return;
+      setProjectError(error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
+        ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message);
+    } finally {
+      if (!signal.aborted) {
+        setChecking(null);
+        setPending(mutations.list());
+        refreshProjects();
+      }
+    }
+  }
+
+  async function save(projectId, input, label, success, afterSave) {
+    const { signal } = operation.current;
+    setSaving(true);
+    setFeedback("");
+    setProjectError("");
+    try {
+      await saveProject(request, mutations, projectId, input, label);
+      if (signal.aborted) return;
+      refreshProjects();
+      setFeedback(success);
+      afterSave?.();
+    } catch (error) {
+      if (!signal.aborted) setProjectError(error.message);
+    } finally {
+      if (!signal.aborted) {
+        setSaving(false);
+        setPending(mutations.list());
+      }
+    }
+  }
+
+  function close() {
+    if (!busy) onClose();
+  }
+
+  function openAdd() {
+    setEditingId(null);
+    setProjectError("");
+    setAdding(true);
+  }
+
+  return <dialog ref={dialog} className="project-manager" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); close(); }}>
+    <header className="task-history-header">
+      <div>
+        <h2 id={titleId}>项目管理</h2>
+        <p className="muted">{workstationName}</p>
+      </div>
+      <button type="button" className="quiet" onClick={close} disabled={busy} autoFocus>关闭</button>
+    </header>
+    <div className="project-manager-content">
+      <div className="project-manager-actions">
+        <button type="button" onClick={openAdd} disabled={adding || busy}>添加项目</button>
+        <button type="button" className="quiet" onClick={() => setReload(value => value + 1)} disabled={busy || refreshing}>刷新项目</button>
+      </div>
+      {feedback && <p className="muted" role="status">{feedback}</p>}
+      {projectError && <p className="notice" role="alert">{projectError}</p>}
+      {pending.size > 0 && <section className="project-pending" aria-label="待核对的项目操作">
+        <h3>待核对的项目操作</h3>
+        {[...pending].map(([key, label]) => <div className="project-manager-actions" key={key}>
+          <span className="muted">{label}</span>
+          <button type="button" className="quiet" disabled={busy}
+            onClick={() => void check(key)}>{checking === key ? "正在核对…" : "核对回执"}</button>
+          <button type="button" className="quiet" disabled={busy} onClick={() => {
+            if (!window.confirm("结束核对只会移除本地记录，原请求仍可能生效。继续吗？")) return;
+            mutations.remove(key);
+            setPending(mutations.list());
+          }}>结束核对</button>
+        </div>)}
+      </section>}
+      {adding && <section className="project-editor" aria-label="添加项目">
+        <form onSubmit={event => {
+          event.preventDefault();
+          void save(null, { cwd, ...(name.trim() ? { name: name.trim() } : {}) }, "添加项目", "已添加项目。", () => {
+            setAdding(false);
+            setCwd("");
+            setName("");
+          });
+        }}>
+          <label>工作目录
+            <input ref={directory} value={cwd} onChange={event => setCwd(event.target.value)}
+              placeholder="工作机上的绝对路径" required disabled={busy} />
+          </label>
+          <label>项目名称
+            <input value={name} onChange={event => setName(event.target.value)}
+              placeholder="留空时使用目录名" maxLength={256} disabled={busy} />
+          </label>
+          <div className="project-manager-actions">
+            <button type="submit" disabled={busy || !cwd.trim()}>保存项目</button>
+            <button type="button" className="quiet" disabled={busy} onClick={() => {
+              setAdding(false);
+              setProjectError("");
+            }}>取消</button>
+          </div>
+        </form>
+        <div className="project-discovery">
+          <h3>工具最近使用的目录</h3>
+          {availableTools.length ? <div className="project-manager-actions">
+            {availableTools.map(tool => <button type="button" className="quiet" key={tool.id}
+              disabled={busy || Boolean(scanning)} onClick={() => void scan(tool.id)}>
+              {scanning === tool.id ? `正在扫描 ${tool.name}…` : `扫描 ${tool.name}`}
+            </button>)}
+          </div> : <p className="muted">此工作机暂无可扫描的工具入口。</p>}
+          <div aria-live="polite">
+            {[...scans].map(([id, result]) => <p className="muted" key={id}>
+              {toolNames.get(id) ?? id} · {result.error ?? (result.truncated
+                ? `已显示部分结果，共找到 ${result.directories.length} 个目录`
+                : result.directories.length ? `找到 ${result.directories.length} 个目录` : "未找到可用目录")}
+            </p>)}
+            {scans.size > 0 && candidates.length === 0 && [...scans.values()].some(scan => scan.directories?.length) &&
+              <p className="muted">找到的目录都已登记。</p>}
+          </div>
+          {candidates.length > 0 && <ul className="project-directories">
+            {candidates.map(([path, sources]) => <li key={path}>
+              <div><code>{path}</code><p className="muted">{sources.map(id => toolNames.get(id) ?? id).join("、")}</p></div>
+              <button type="button" className="quiet" disabled={busy} onClick={() => {
+                setCwd(path);
+                directory.current?.focus();
+              }}>使用目录</button>
+            </li>)}
+          </ul>}
+        </div>
+      </section>}
+      {readError ? <p className="notice" role="alert">{readError}</p>
+        : refreshing ? <p className="muted" role="status">正在读取项目…</p>
+          : projects.length === 0 ? <p className="muted">尚未登记项目。</p> : <ul className="project-list">
+            {projects.map(project => <li key={project.id}>
+              <div className="project-list-item">
+                <div>
+                  <p><strong>{project.name}</strong>{project.archived && <span className="muted"> · 已归档</span>}</p>
+                  <code>{project.cwd}</code>
+                  {project.directoryConfirmationToken && <p className="muted">再次派发前，请确认这里仍是原项目目录。</p>}
+                  {project.directoryUnavailable && !project.directoryConfirmationToken &&
+                    <p className="muted">原目录已移动、不可访问或被替换。</p>}
+                </div>
+                <div className="project-manager-actions">
+                  {project.directoryConfirmationToken && <button type="button" className="quiet" disabled={busy}
+                    onClick={() => {
+                      if (!window.confirm(`确认 ${project.cwd} 仍是「${project.name}」原来的项目目录？`)) return;
+                      void save(project.id, { confirmDirectory: project.directoryConfirmationToken },
+                        "确认项目目录", "已确认项目目录。");
+                    }}>确认原目录</button>}
+                  <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
+                    setAdding(false);
+                    setProjectError("");
+                    setEditingId(project.id);
+                    setEditName(project.name);
+                  }}>改名</button>
+                  <button type="button" className="quiet" disabled={busy || (project.archived &&
+                    Boolean(project.directoryUnavailable || project.directoryConfirmationToken))}
+                    onClick={() => void save(project.id, { archived: !project.archived },
+                      project.archived ? "恢复项目" : "归档项目", project.archived ? "已恢复项目。" : "已归档项目。")}>{project.archived ? "恢复" : "归档"}</button>
+                </div>
+              </div>
+              {editingId === project.id && <form className="project-rename" onSubmit={event => {
+                event.preventDefault();
+                void save(project.id, { name: editName.trim() }, "修改项目名称", "已更新项目名称。", () => setEditingId(null));
+              }}>
+                <label>新名称 <input value={editName} onChange={event => setEditName(event.target.value)}
+                  disabled={busy} maxLength={256} required /></label>
+                <button type="submit" disabled={busy || !editName.trim() || editName.trim() === project.name}>保存名称</button>
+                <button type="button" className="quiet" disabled={busy} onClick={() => {
+                  setEditingId(null);
+                  setProjectError("");
+                }}>取消</button>
+              </form>}
+            </li>)}
+          </ul>}
+    </div>
+  </dialog>;
+}

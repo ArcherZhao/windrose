@@ -1,0 +1,67 @@
+import type { PromptResponse, SessionUpdate } from "@agentclientprotocol/sdk";
+
+const tokenFields = [
+  "inputTokens", "outputTokens", "totalTokens", "thoughtTokens", "cachedReadTokens", "cachedWriteTokens",
+] as const;
+
+export type ToolTelemetry = {
+  context?: { used: number; size: number };
+  tokens?: Partial<Record<typeof tokenFields[number], number>>;
+  tokenScope?: "turn" | "session" | "unknown";
+  cost?: { amount: number; currency: string; scope: "session" };
+  toolCalls?: number;
+  firstOutputMs?: number;
+  sessionSettings?: { modelId?: string; reasoningEffort?: string; source: "ACP" };
+};
+
+function safeSettingId(value: unknown) {
+  if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(value) ||
+      /https?:|\b(?:sk-|gh[opsu]_|github_pat_|eyJ[A-Za-z0-9_-]{12})/i.test(value)) return;
+  return value;
+}
+
+export function observeSessionSettings(sample: ToolTelemetry, model: unknown, reasoning: unknown) {
+  const modelId = safeSettingId(model);
+  const reasoningEffort = safeSettingId(reasoning);
+  if (modelId || reasoningEffort) sample.sessionSettings = {
+    ...(modelId ? { modelId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}), source: "ACP",
+  };
+}
+
+function tokenCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function observeToolUpdate(sample: ToolTelemetry, update: SessionUpdate, startedAt: number) {
+  if (update.sessionUpdate === "usage_update") {
+    if (tokenCount(update.used) && tokenCount(update.size) && update.size > 0) {
+      sample.context = { used: update.used, size: update.size };
+    }
+    const cost = update.cost;
+    if (cost && typeof cost.amount === "number" && Number.isFinite(cost.amount) && cost.amount >= 0 &&
+        typeof cost.currency === "string" && /^(?:[A-Z]{3}|credits)$/.test(cost.currency)) {
+      sample.cost = { amount: cost.amount, currency: cost.currency, scope: "session" };
+    }
+  }
+  if (update.sessionUpdate === "tool_call") sample.toolCalls = (sample.toolCalls ?? 0) + 1;
+  if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text" &&
+      update.content.text && sample.firstOutputMs === undefined) {
+    sample.firstOutputMs = Math.round(performance.now() - startedAt);
+  }
+}
+
+export function observePromptUsage(sample: ToolTelemetry, response: PromptResponse, agentName?: string) {
+  const usage = (response as PromptResponse & { usage?: unknown }).usage;
+  if (!usage || typeof usage !== "object") return;
+  const fields = usage as Record<string, unknown>;
+  const tokens: NonNullable<ToolTelemetry["tokens"]> = {};
+  for (const field of tokenFields) {
+    const count = fields[field];
+    if (tokenCount(count)) tokens[field] = count;
+  }
+  if (!Object.keys(tokens).length) return;
+  sample.tokens = tokens;
+  if (agentName === "hermes-agent") sample.tokenScope = "session";
+  else if (agentName === "@agentclientprotocol/codex-acp" || agentName === "codex-acp") sample.tokenScope = "turn";
+  else sample.tokenScope = "unknown";
+}
