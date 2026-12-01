@@ -87,10 +87,12 @@ test.beforeEach(async ({}, testInfo) => {
     receivedPrompts.push(options.prompt);
     if (options.prompt === "等待手动停止") {
       options.onReady?.();
+      options.onVisibleText?.("首条派发的实时输出");
       await delay(30_000, undefined, { signal: options.signal });
     }
-    if (options.prompt === "等待会话交付") {
+    if (options.prompt === "等待会话交付" || options.prompt.endsWith("\n本次指令\n等待会话交付")) {
       options.onReady?.();
+      options.onVisibleText?.("另一会话的实时输出");
       await sessionDelivery.promise;
     }
     if (options.prompt.includes("固定材料复审失败")) throw new Error("模拟复审失败");
@@ -350,6 +352,55 @@ async function addRound(request: APIRequestContext, taskId: string,
   return assignmentId;
 }
 
+test("任务侧栏区分历史交付、执行中和未查看的派发结果", async ({ page, request }) => {
+  const objective = "验证任务状态提示";
+  const taskId = await createDeliveredTask(request, objective);
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  const taskLink = sidebar.getByRole("link", { name: new RegExp(`^${objective}`) });
+  const indicator = taskLink.locator(".task-status-dot");
+  const openOverview = () => sidebar.getByRole("link", { name: "总览", exact: true }).click();
+  const refresh = () => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+
+  await page.goto(`${origin}/?new`);
+  await expect(taskLink).toBeVisible();
+  await expect(indicator).toHaveCount(0);
+
+  await addRound(request, taskId, { instruction: "等待会话交付" }, "running");
+  await refresh();
+  await expect(taskLink).toHaveAccessibleName(/执行中/);
+  await expect(indicator).toHaveCSS("animation-name", "spin");
+  await expect(indicator).toHaveCSS("border-right-color", "rgba(0, 0, 0, 0)");
+  await openOverview();
+  await expect(indicator).toHaveClass("task-status-dot running");
+
+  sessionDelivery.resolve();
+  await expect.poll(async () => (await taskAssignments(request, taskId)).at(-1).state).toBe("succeeded");
+  await refresh();
+  await expect(indicator).toHaveClass("task-status-dot succeeded");
+  await page.reload();
+  await expect(indicator).toHaveClass("task-status-dot succeeded");
+  await indicator.click();
+  await expect(page).toHaveURL(new RegExp(`\\?task=${taskId}`));
+  await expect(taskLink).toHaveAccessibleName(/已交付/);
+  await expect(indicator).toHaveCount(0);
+
+  await addRound(request, taskId, { instruction: "固定材料复审失败" }, "failed");
+  await refresh();
+  await expect(indicator).toHaveClass("task-status-dot failed");
+  await openOverview();
+  await expect(indicator).toHaveClass("task-status-dot failed");
+  await page.locator(".workspace-overview .overview-task-link").filter({ hasText: objective }).click();
+  await expect(taskLink).toHaveAccessibleName(/失败/);
+  await expect(indicator).toHaveCount(0);
+  await page.reload();
+  await expect(taskLink).toHaveAccessibleName(/失败/);
+  await expect(indicator).toHaveCount(0);
+
+  await addRound(request, taskId, { instruction: "快速交付的新一轮" });
+  await refresh();
+  await expect(indicator).toHaveClass("task-status-dot succeeded");
+});
+
 test("已有任务默认续最近的可恢复会话，新任务默认新会话", async ({ page, request }) => {
   const taskId = await createDeliveredTask(request, "验证默认续聊 first-session");
   const taskApi = `${origin}/api/tasks/${taskId}`;
@@ -434,12 +485,76 @@ test("不同会话执行中等待目标交付，原会话执行中可继续排�
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(resume).toHaveAttribute("data-state", "running");
   await expect(resume).toBeEnabled();
+  await page.mouse.move(0, 0);
+  await expect(resume).toHaveCSS("background-color", "rgb(237, 187, 140)");
+  await resume.hover();
+  await expect(resume).toHaveCSS("background-color", "rgb(245, 205, 169)");
   await input(page).fill("在相同会话排队下一轮");
   const queued = page.waitForResponse(response => response.request().method() === "POST" &&
     response.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
   await resume.click();
   expect((await queued).status()).toBe(201);
   expect((await taskAssignments(request, taskId)).at(-1).state).toBe("queued");
+});
+
+test("当前任务和新建任务选择已有会话时显示该会话的运行状态", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "验证默认续聊 session-a");
+  await addRound(request, taskId, { instruction: "等待会话交付", sessionId: "session-b" }, "running");
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "session-a", title: "空闲会话" }, { sessionId: "session-b", title: "运行中会话" }],
+  } }));
+  const sessions = page.getByRole("combobox", { name: "已有会话", exact: true });
+  const resume = page.getByRole("button", { name: "发送消息", exact: true });
+  for (const route of [`?task=${taskId}`, "?new"]) {
+    await page.goto(`${origin}/${route}`);
+    await sessionMode(page).selectOption("existing");
+    await sessions.selectOption("session-b");
+    await expect(resume).toHaveAttribute("data-state", "running");
+    await expect(resume).toBeEnabled();
+    await sessions.selectOption("session-a");
+    await expect(resume).toHaveAttribute("data-state", "ready");
+  }
+});
+
+test("较早会话仍在执行时，任务显示执行中且可以续较新的交付", async ({ page, request }) => {
+  const objective = "验证默认续聊 first-session";
+  const taskId = await createDeliveredTask(request, objective);
+  await addRound(request, taskId, { instruction: "等待会话交付", sessionId: "first-session" }, "running");
+  const latest = await addRound(request, taskId, { instruction: "验证默认续聊 latest-session" });
+  await page.goto(`${origin}/?task=${taskId}`);
+
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  await expect(sidebar.getByRole("link", { name: new RegExp(`^${objective}`) })).toHaveAccessibleName(/执行中/);
+  await expect(page.locator(".workspace-meta")).toContainText("执行中");
+  const resume = page.getByRole("button", { name: "发送消息", exact: true });
+  await expect(resume).toHaveAttribute("data-state", "ready");
+  await input(page).fill("继续已交付的会话");
+  await expect(resume).toBeEnabled();
+  const posted = page.waitForRequest(request => request.method() === "POST" &&
+    request.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
+  await resume.click();
+  expect((await posted).postDataJSON()).toMatchObject({ resumeFromAssignmentId: latest });
+  await expect.poll(async () => (await taskAssignments(request, taskId)).at(-1).state).toBe("succeeded");
+});
+
+test("待核对队列翻页后，核对数量不变也会刷新当前页", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "待核对分页");
+  using db = new DatabaseSync(join(directory, "tasks.sqlite"));
+  const insert = db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state)
+    VALUES (?, ?, ?, ?, 'needs_check')`);
+  for (let index = 1; index <= 13; index++) insert.run(`check-${index}`, taskId, toolId, `第 ${index} 条核对`);
+
+  await page.goto(`${origin}/?new`);
+  await page.getByText("工作机队列 · 0 条等待 · 13 条待核对").click();
+  const queue = page.getByRole("list", { name: "工作机队列" });
+  await expect(queue.getByRole("listitem")).toHaveCount(12);
+  await page.getByRole("button", { name: "下一批待核对派发" }).click();
+  await expect(queue.getByRole("link", { name: /第 13 条核对/ })).toBeVisible();
+  db.exec("UPDATE assignments SET state = 'interrupted' WHERE id = 'check-13'");
+  insert.run("check-14", taskId, toolId, "第 14 条核对");
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(queue.getByRole("link", { name: /第 14 条核对/ })).toBeVisible();
+  await expect(queue.getByRole("link", { name: /第 13 条核对/ })).toHaveCount(0);
 });
 
 test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且不入队", async ({ page, request }) => {
@@ -528,6 +643,8 @@ test("只改变续聊资格修订号也会刷新当前任务", async ({ page, re
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
   await expect(input(page)).toHaveValue("保留正在编辑的草稿");
+  // Finish intercepted polls before the fixture closes the HTTP server.
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 for (const failure of [
@@ -652,7 +769,7 @@ test("切回最近会话后跟随新交付，移除交接恢复之前的会话�
   await expect(sessionMode(page)).toHaveValue("new");
 });
 
-test("任务页可停止执行并保留下一轮草稿", async ({ page, request }) => {
+test("任务页独立显示并停止并行派发，保留下一轮草稿", async ({ page, request }) => {
   const active = await request.post(`${origin}/api/tasks`, {
     headers: { "Idempotency-Key": randomUUID() },
     data: { projectId, toolId, instruction: "等待手动停止" },
@@ -663,23 +780,28 @@ test("任务页可停止执行并保留下一轮草稿", async ({ page, request 
   await page.goto(`${origin}/?task=${taskId}`);
   const assignment = page.locator(`#assignment-${assignmentId}`);
   await input(page).fill("保留下一轮草稿");
-  const enqueue = page.getByRole("button", { name: "排队下一轮", exact: true });
-  await expect(enqueue).toHaveAttribute("data-state", "running");
-  await expect(enqueue).toBeDisabled();
+  await expect(page.locator("#dispatch .send-button")).toBeDisabled();
   await input(page).press("Enter");
   await sessionMode(page).selectOption("new");
-  await expect(enqueue).toBeEnabled();
-  await expect(enqueue).toHaveCSS("background-color", "rgb(237, 187, 140)");
-  await enqueue.hover();
-  await expect(enqueue).toHaveCSS("background-color", "rgb(245, 205, 169)");
+  await expect(send(page)).toBeEnabled();
+  await expect(send(page)).toHaveAttribute("data-state", "ready");
+  const otherId = await addRound(request, taskId, { instruction: "等待会话交付" }, "running");
+  const other = page.locator(`#assignment-${otherId}`);
+  await expect(assignment.getByText("首条派发的实时输出", { exact: true })).toBeVisible();
+  await expect(other.getByText("另一会话的实时输出", { exact: true })).toBeVisible();
   await assignment.getByRole("button", { name: "停止执行", exact: true }).click();
 
+  const stoppedRound = assignment.getByRole("button", { name: /已中断/ });
+  await expect(stoppedRound).toHaveAttribute("aria-expanded", "false");
+  await stoppedRound.click();
   await expect(assignment.getByText("已手动停止执行", { exact: true })).toBeVisible();
   await expect(assignment.getByRole("button", { name: "停止执行", exact: true })).toHaveCount(0);
   await expect(assignment.getByText("未执行", { exact: true })).toHaveCount(0);
+  await expect(other.getByRole("button", { name: "停止执行", exact: true })).toBeVisible();
+  await expect(other.getByText("另一会话的实时输出", { exact: true })).toBeVisible();
   await expect(input(page)).toHaveValue("保留下一轮草稿");
   await expect(send(page)).toHaveAttribute("data-state", "ready");
-  expect((await (await request.get(`${origin}/api/tasks/${taskId}`)).json()).assignments).toHaveLength(1);
+  expect((await taskAssignments(request, taskId)).map(item => item.state)).toEqual(["interrupted", "running"]);
 });
 
 for (const width of [320, 390, 768, 1280]) {
@@ -1336,12 +1458,13 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
   await page.goto(`${origin}/?task=${taskId}`);
   await page.getByRole("button", { name: "继续此会话", exact: true }).click();
   await page.getByRole("button", { name: /^模型与推理/ }).click();
-  const reasoning = page.getByRole("combobox", { name: "推理强度", exact: true });
-  await expect(reasoning).toBeVisible();
-  await expect(reasoning).toBeDisabled();
-  await expect(reasoning.locator("option:checked")).toHaveText("沿用会话推理强度");
+  const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
+  const inheritedReasoning = reasoning.getByRole("radio", { name: "沿用会话推理强度" });
+  await expect(inheritedReasoning).toBeVisible();
+  await expect(inheritedReasoning).toBeDisabled();
+  await expect(inheritedReasoning).toBeChecked();
   await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("requested");
-  await expect(reasoning).toBeEnabled();
+  await expect(reasoning.getByRole("radio", { name: "高", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "关闭模型设置" }).click();
   await input(page).fill("保留这份指令");
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
@@ -1351,6 +1474,40 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
 });
 
 const touchLayoutTest = test.extend({ hasTouch: true });
+touchLayoutTest("窄屏取回缺少截图的草稿后仍可点击派发选项", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "恢复截图草稿布局");
+  const instruction = "固定材料复审失败";
+  const assignmentId = await addRound(request, taskId, { instruction }, "failed");
+  const db = new DatabaseSync(join(directory, "tasks.sqlite"));
+  try {
+    db.prepare(`INSERT INTO input_images (id, project_id, name, mime_type, byte_length, expires_at, assignment_id)
+      VALUES (?, ?, 'screen.png', 'image/png', 1, ?, ?)`).run(randomUUID(), projectId, Date.now() + 60_000, assignmentId);
+  } finally {
+    db.close();
+  }
+  await page.setViewportSize({ width: 280, height: 800 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.getByRole("button", { name: "取回派发草稿", exact: true }).click();
+  await expect(input(page)).toHaveValue(instruction);
+  const textOnly = page.getByRole("button", { name: "改为纯文字派发" });
+  await expect(textOnly).toBeVisible();
+  const options = page.getByRole("button", { name: "派发选项", exact: true });
+  const panel = page.getByRole("group", { name: "派发选项" });
+  for (const width of [280, 300, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const optionBox = (await options.boundingBox())!;
+    const textOnlyBox = (await textOnly.boundingBox())!;
+    expect(optionBox.x + optionBox.width <= textOnlyBox.x ||
+      optionBox.y + optionBox.height <= textOnlyBox.y).toBe(true);
+    await options.click();
+    await expect(panel).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+  }
+  await textOnly.click();
+  await expect(textOnly).toBeHidden();
+});
+
 test("桌面侧栏在分隔线右侧调宽并放行组合键", async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto(`${origin}/?new`);
@@ -1379,6 +1536,9 @@ for (const width of [320, 390, 768, 1280]) {
     const pendingFiles = Promise.withResolvers<void>();
     let firstModelRequest = true;
     await page.route("**/api/tool-options?**", async route => {
+      if (new URL(route.request().url()).searchParams.has("prefetch")) {
+        return route.fulfill({ status: 503, json: { error: "后台预取不可用" } });
+      }
       if (firstModelRequest) {
         firstModelRequest = false;
         await pendingModel.promise;
@@ -1387,7 +1547,9 @@ for (const width of [320, 390, 768, 1280]) {
       return route.fulfill({ json: {
         model: { currentValue: "default", choices: [{ value: "requested", label: "测试模型" }] },
         reasoning: { currentValue: "normal", choices: [{ value: "high", label: "高" }] },
-        extras: [{ id: "fast-mode", choices: [{ value: "on", label: "快速" }] }],
+        extras: [{ id: "fast-mode", currentValue: "off", choices: [
+          { value: "off", label: "普通" }, { value: "on", label: "快速" },
+        ] }],
       } });
     });
     await page.route("**/api/projects/*/files?**", async route => {
@@ -1420,7 +1582,7 @@ for (const width of [320, 390, 768, 1280]) {
     const baseline = await measure();
     expect(baseline.scroll).toBeGreaterThan(0);
     expect(baseline.instruction[3]).toBeLessThanOrEqual(54);
-    const toolbar = await page.locator(".composer-toolbar").evaluate(element => {
+    const measureToolbar = () => page.locator(".composer-toolbar").evaluate(element => {
       const bar = element.getBoundingClientRect();
       const controls = [...element.querySelectorAll("button, select")].map(control => control.getBoundingClientRect());
       return {
@@ -1430,6 +1592,7 @@ for (const width of [320, 390, 768, 1280]) {
         shortest: Math.min(...controls.map(control => control.height)),
       };
     });
+    const toolbar = await measureToolbar();
     expect(toolbar).toMatchObject({ rows: 1, fits: true });
     expect(toolbar.height).toBeLessThanOrEqual(53);
     expect(toolbar.shortest).toBeGreaterThanOrEqual(width <= 390 ? 44 : 34);
@@ -1526,22 +1689,29 @@ for (const width of [320, 390, 768, 1280]) {
       await page.setViewportSize({ width: 320, height: 800 });
       await model.click();
       await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("requested");
-      await page.getByRole("combobox", { name: "推理强度", exact: true }).selectOption("high");
-      await page.getByRole("combobox", { name: "速度档", exact: true }).selectOption("on");
+      await page.getByRole("group", { name: "推理强度", exact: true }).getByRole("radio", { name: "高", exact: true }).check();
       await expect(modelOpensAbove).toPass({ timeout: 2_000 });
-      await page.keyboard.press("Escape");
+      const enableFast = page.getByRole("button", { name: "开启快速模式", exact: true });
+      const disableFast = page.getByRole("button", { name: "关闭快速模式", exact: true });
+      await enableFast.click();
       await expect(modelPanel).toBeHidden();
-      for (const label of ["测试模型", "推理强度 高", "速度档 快速"]) {
-        const summary = model.getByText(label, { exact: label === "测试模型" });
-        await expect(summary).toBeVisible();
-        expect(await summary.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
-      }
+      await expect(disableFast).toBeVisible();
+      await disableFast.click();
+      await expect(disableFast).toBeHidden();
+      await model.click();
+      await enableFast.click();
+      const configuredToolbar = await measureToolbar();
+      expect(configuredToolbar).toMatchObject({ rows: 1, fits: true });
+      expect(configuredToolbar.height).toBeLessThanOrEqual(53);
+      expect(configuredToolbar.shortest).toBeGreaterThanOrEqual(44);
+      await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高");
       await page.setViewportSize({ width: 1280, height: 800 });
       const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
       await sidebar.getByRole("link", { name: "工具", exact: true }).click();
       await expect(page).toHaveURL(`${origin}/?tools`);
       await sidebar.getByRole("link", { name: /^浮层布局测试/ }).click();
-      await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高 · 速度档 快速");
+      await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高");
+      await expect(disableFast).toBeVisible();
       await page.setViewportSize({ width, height: 800 });
       await sessionMode(page).selectOption("new");
       const accepted = page.waitForResponse(response =>

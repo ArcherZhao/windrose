@@ -6,6 +6,14 @@ const snippetSize = 240;
 const leftContext = 56;
 const states = new Set(["queued", "starting", "running", "needs_check", "succeeded", "failed", "interrupted", "cancelled"]);
 
+export const activeAssignmentStates = "'queued', 'starting', 'running', 'needs_check'";
+export const taskStatusAssignment = `coalesce((
+  SELECT rowid FROM assignments WHERE task_id = t.id AND state IN (${activeAssignmentStates})
+  ORDER BY CASE state WHEN 'needs_check' THEN 1 WHEN 'queued' THEN 2 ELSE 0 END, rowid DESC LIMIT 1
+), (
+  SELECT rowid FROM assignments WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
+))`;
+
 type Cursor = { createdAt: string; taskId: string };
 type Kind = "objective" | "instruction" | "error" | "result";
 export type HistoryQuery = {
@@ -218,9 +226,7 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
         t.created_at AS createdAt, latest.tool_id AS latestToolId, latest.state AS latestState,
         latest.cancelled_at AS latestCancelledAt
       FROM tasks t
-      LEFT JOIN assignments latest ON latest.rowid = (
-        SELECT rowid FROM assignments WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
-      )
+      LEFT JOIN assignments latest ON latest.rowid = ${taskStatusAssignment}
       ${where}
       ORDER BY t.created_at DESC, t.id DESC LIMIT ${pageSize + 1}
     `).all(params) as (Omit<Summary, "objective"> & { objective: Uint8Array })[];

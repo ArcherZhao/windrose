@@ -1,12 +1,14 @@
 # 工作机服务 · MVP 开发规格
 
-一台工作机、一个服务进程、一个全局执行名额。每次派发启动一次工具执行，支持新开会话、原生续聊和引用已有结果交接。
+每台工作机运行一个服务进程。同一工具的同一会话一次执行一条派发，不同会话可并行，每台工作机最多同时执行 4 条派发。每次派发支持新开会话、原生续聊和引用已有结果交接。
 
 ## 命令、查询与文字交接
 
 | 接口 | 受理及响应 |
 |---|---|
-| GET /api/bootstrap | 返回已登记项目、归档状态、当前入口的项目管理能力、工具及可用性、最近任务 ID 和摘要。每条摘要的 latestToolId 与 latestState 对应最近一次派发。blockingAssignment 独立提供占用全局名额的待核对派发，包含 taskId 和 assignmentId。 |
+| GET /api/bootstrap | 返回项目、工具及可用性、最近任务摘要与工作机队列。`queue.occupants` 列出启动中和执行中的派发。`queue.needsCheckCount` 与 `queue.needsCheck` 返回待核对总数和首批记录。`queue.head` 列出等待队首，受待核对派发阻塞时返回阻塞来源。 |
+| GET /api/queue/needs-check | 使用上一批的 `nextCursor` 获取下一批待核对派发。 |
+| GET /api/queue/session | 按 `toolId`、`sessionId` 查询指定会话的占用状态。 |
 | GET /api/sessions | 需提供 projectId 和 toolId，可附 cursor。返回当前项目目录中该工具列出的会话，含 sessionId、可用的标题和更新时间，以及可选的 nextCursor。 |
 | GET /api/tool-options | 需提供 projectId 和 toolId，可附 modelId。返回当前工具的 `model` 和所选模型的 `reasoning`，每项含 `currentValue` 和 `choices`，无法提供时为 `null`。 |
 | GET /api/tools/{id}/status | 提供 projectId 可查看当前项目的派发状态、历史和项目默认配置。工具原生探测结果可复用 60 秒，附带采集时间。手动刷新传 refresh=1。指标附来源，区分读取成功、未提供入口、无数据与失败。 |
@@ -15,10 +17,10 @@
 | POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
 | POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。分叉来源限同任务、同工具和同一配置作用域的恢复失败派发。工作机使用该派发记录的原会话，支持时创建分支。已保存的分支可用于重试。受理返回 201。 |
 | GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与正文。 |
-| GET /api/tasks/{id}/status | 返回与详情对应的 version 和 active。浏览器运行中查询这个轻量视图，版本变化才重读详情，回到页面前台时重新查询。 |
+| GET /api/tasks/{id}/status | 返回与详情对应的 version、active 和该任务所有执行中派发的 `liveAssignments`。版本提示通过 `liveRevisions` 省略未变化的预览正文。浏览器在版本变化时重读详情。 |
 | GET /api/commands/{requestId} | 以当前登录身份查询已提交回执；查询不到时，客户端可用原请求标识和原内容重新提交。 |
 | POST /api/assignments/{id}/stop | 空 JSON 对象，为当前正在启动或执行的派发请求停止。返回 202、taskId、assignmentId。随后查询派发状态以确认停止结果。 |
-| POST /api/assignments/{id}/resolve | 本人对 needs_check 的派发提交核对说明及旧执行已停止的确认。仅在核对条件满足时记为 interrupted，保存说明并释放全局名额。 |
+| POST /api/assignments/{id}/resolve | 操作者提交核对说明并确认旧执行已停止。满足条件后，派发记为 interrupted，释放该会话。 |
 
 交接请求示例，工具名可替换：
 
@@ -65,20 +67,17 @@
 - **results** 保存结果 ID、唯一的派发 ID 和不可变文字正文。只有已发布结果可被引用。截断内容、工具日志和错误信息归入诊断。
 - **command_receipts** 以用户与请求标识为联合主键，保存摘要、HTTP 状态和响应。
 
-调度器在同一 BEGIN IMMEDIATE 事务内检查全局占用，按入队顺序领取一项并将 queued 改为 starting。以下为迁移中的关键索引，常量索引覆盖整个工作机。服务只在提交后启动已登记的进程。
+调度器在 `BEGIN IMMEDIATE` 事务内领取最早可执行的派发，并将 `queued` 改为 `starting`。同一工具 ID 和原生会话 ID 的派发跨任务串行。其他会话可越过被阻塞的队首。服务在事务提交后启动工具进程。
 
-```sql
-CREATE UNIQUE INDEX one_workstation_slot ON assignments ((1))
-WHERE state IN ('starting', 'running', 'needs_check');
-```
+续聊使用已保存的会话 ID 锁定目标。新开会话取得 ID 后，工作机先保存该 ID，再发送指令。首次分叉在拿到分支 ID 前锁定父会话，随后切换到分支。重启时，已知会话 ID 的待核对派发继续占用该会话。
 
 | 情形 | 状态和后续行为 |
 |---|---|
 | 工具启动并完成握手 | 创建或恢复会话，转 running，发送本次输入。 |
-| 得到完整文字且确认执行结束 | 在同一事务插入结果、保存可用会话 ID、转 succeeded 并释放名额。启动失败、拒绝、需要原生交互或超时，确认执行停止后转 failed，保存具体原因。 |
-| 手动停止派发 | 终止该派发所属工具进程。确认停止且无需核对时转 interrupted，否则转 needs_check，保持工作机名额等待核对。 |
-| 服务重启、连接异常、无法确定旧执行是否停止 | 活跃派发转 needs_check，保留名额。排队任务继续等待。查询展示最近状态、可核查的进程及外部结果。 |
-| 人工核对完成 | 操作者检查所属进程及其后续写操作、工作目录和相关外部结果。旧执行仍活跃或缺乏停止证据时维持 needs_check。确认停止后通过 resolve 记录证据及结论，队列才可继续；重试需另行派发。 |
+| 得到完整文字且确认执行结束 | 在同一事务插入结果、保存可用会话 ID、转 succeeded 并释放会话。启动失败、拒绝、需要原生交互或超时，确认执行停止后转 failed，保存具体原因。 |
+| 手动停止派发 | 终止指定派发的工具进程。确认停止且无需核对时转 interrupted，否则转 needs_check。 |
+| 服务重启、连接异常、无法确定旧执行是否停止 | 活跃派发转 needs_check。会话 ID 已知时，该会话的后续消息等待核对。待核对记录不计入同时执行上限。 |
+| 人工核对完成 | 操作者检查所属进程、工作目录和相关外部结果。确认停止后通过 resolve 记录结论并释放会话。重试需另行派发。 |
 
 启动恢复须在服务接收新派发前完成。临时数据库冲突只重试状态和结果的写入。若结果仍无法持久化，服务显式报告失败并退出，由重启后的恢复流程核对原派发。
 
@@ -94,7 +93,9 @@ WHERE state IN ('starting', 'running', 'needs_check');
 
 按连接、会话与当前 prompt 轮次归集 session/update。仅按到达顺序拼接 agent_message_chunk 中的 text 内容，保持原始换行；排除思考、工具调用和进度消息。session/prompt 的响应给出 stopReason。end_turn、非空可见正文且执行正常收尾，才发布结果。cancelled、refusal、限制截断、空正文和传输中断均保留原因；部分文字可用于诊断。使用已发布 ACP SDK 和工具入口，只有特定版本确有缺口时才为该工具验证 CLI 回退的成功、错误和输出边界。[ACP 轮次协议](https://agentclientprotocol.com/protocol/v1/prompt-turn)
 
-工具登记限单轮前台执行。派发管理本轮进程组及可确认归属的子进程，发现仍存活的脱组后代时要求人工核对。已经脱离并重挂的进程和工具委托给外部守护进程的活动超出此进程检查的覆盖范围。向工具交付指令后发生传输中断且缺少协议终态时，保留执行名额待人工核对。
+工具登记限单轮前台执行。派发管理本轮进程组及可确认归属的子进程，发现仍存活的脱组后代时要求人工核对。已经脱离并重挂的进程和工具委托给外部守护进程的活动超出此进程检查的覆盖范围。向工具交付指令后发生传输中断且缺少协议终态时，保留该会话待人工核对。
+
+回退到全工作机只执行一条派发的版本前，先处理所有 `starting`、`running` 和 `needs_check` 派发。旧版启动时会重建全局唯一索引，多条占用记录会导致索引创建失败。
 
 ## 固定材料版本回退
 
@@ -113,7 +114,7 @@ WHERE material_source_result_id IS NOT NULL
 
 1. 混入工具日志和思考的多段答复只产生预期正文；取消、截断及空答复均不会产生可交接结果。
 2. 同一任务有两份结果，交接较早一份仍收到其原文；其他任务的结果 ID 被拒绝。
-3. 两个不同任务同时排队，全工作机最多启动一个工具；needs_check 占用相同名额。收尾前后分别验证第二个工具的启动次数为零和一次。
+3. 同一会话的派发跨任务保持顺序。第一条运行或待核对时，确认同会话后续派发仍排队，另一会话可以启动。核对第一条后，确认同会话队首只启动一次。
 4. 回执提交后模拟断线；同键重试得到原派发，同键变更工具返回冲突。服务重启后，状态不明的命令不会重发。
 5. 新浏览器从首页找到原任务及结果。断开访问入口期间，工作机可继续执行已受理的任务。
 6. 一轮完成并退出工具进程后，直接续聊和从列表选择续聊均能读取原会话上下文。删除会话、目录不符或工具无法恢复时，派发报错且不会自动新开会话。历史消息重放不会混入本轮结果。

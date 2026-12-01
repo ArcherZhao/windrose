@@ -149,7 +149,7 @@ async function readState(service: Pick<Awaited<ReturnType<typeof launch>>, "requ
   assert.fail(`任务 ${task} 的派发 ${index} 未到达 ${state}，最后状态 ${observed?.state}，错误 ${observed?.error ?? "无"}`);
 }
 
-test("命令回执去重、全局串行、指定已有答复交接", async t => {
+test("命令回执去重、同会话串行、指定已有答复交接", async t => {
   const config = await fixture(t);
   let running = 0;
   const calls: string[] = [];
@@ -169,10 +169,10 @@ test("命令回执去重、全局串行、指定已有答复交接", async t => 
       }).on("error", reject);
     });
     assert.equal(reboundStatus, 403);
-    const payload = { projectId: "test", toolId: "one", instruction: "原始任务" };
+    const payload = { projectId: "test", toolId: "one", instruction: "原始任务", sessionId: "shared" };
     const [first, repeat, second] = await Promise.all([
       service.request("/api/tasks", payload, "first"),
-      service.request("/api/tasks", { instruction: "原始任务", toolId: "one", projectId: "test" }, "first"),
+      service.request("/api/tasks", { instruction: "原始任务", toolId: "one", sessionId: "shared", projectId: "test" }, "first"),
       service.request("/api/tasks", { ...payload, instruction: "另一个任务" }, "second"),
     ]);
     assert.equal(first.status, 201);
@@ -211,12 +211,142 @@ test("命令回执去重、全局串行、指定已有答复交接", async t => 
     assert.equal(tasks.length, 2);
     const summary = tasks.find((task: { taskId: string }) => task.taskId === taskId);
     assert.ok(summary);
-    const { createdAt, ...fields } = summary;
+    const { createdAt, latestFinishedAt, ...fields } = summary;
     assert.ok(Number.isFinite(Date.parse(createdAt)));
+    assert.equal(latestFinishedAt, handoff.finishedAt);
     assert.deepEqual(fields, {
-      taskId, projectId: "test", objective: "原始任务", latestToolId: "two", latestState: "succeeded", latestCancelledAt: null,
+      taskId, projectId: "test", objective: "原始任务", latestAssignmentId: handoff.assignmentId,
+      latestToolId: "two", latestState: "succeeded", latestCancelledAt: null,
     });
   } finally {
+    await service.close();
+  }
+});
+
+function holdQueuedHandoffs(config: ServiceConfig) {
+  using database = new DatabaseSync(config.databasePath);
+  database.exec(`
+    CREATE TRIGGER hold_handoffs BEFORE UPDATE OF state ON assignments
+    WHEN OLD.state = 'queued' AND NEW.state = 'starting' AND OLD.source_result_id IS NOT NULL
+    BEGIN SELECT RAISE(IGNORE); END
+  `);
+  return () => {
+    using database = new DatabaseSync(config.databasePath);
+    database.exec("DROP TRIGGER hold_handoffs");
+  };
+}
+
+test("同会话跨任务按序执行，独立会话并行并可分别停止", async t => {
+  const config = await fixture(t);
+  const finish = Promise.withResolvers<void>();
+  const executions: string[] = [];
+  const service = await launch(config, { execute: async (_tool, options) => {
+    const instruction = options.prompt.split("\n").at(-1)!;
+    executions.push(instruction);
+    options.onSession?.(options.resume?.sessionId ?? "new-session");
+    options.onReady?.();
+    options.onVisibleText?.(instruction);
+    if (instruction === "占用会话") await finish.promise;
+    if (instruction === "另一个会话") {
+      await new Promise<void>(resolve => options.signal!.addEventListener("abort", () => resolve(), { once: true }));
+      throw new DOMException("已停止", "AbortError");
+    }
+    return { text: instruction };
+  } });
+  const task = (instruction: string, sessionId?: string, toolId = "one") => service.request("/api/tasks", {
+    projectId: "test", toolId, instruction, sessionId,
+  }, encodeURIComponent(instruction)).then(response => response.json());
+  try {
+    const first = await task("占用会话", "shared");
+    await readState(service, first.taskId, 0, "running");
+    const second = await task("同会话第二条", "shared");
+    const third = await task("同会话第三条", "shared");
+    await readState(service, second.taskId, 0, "queued");
+    await readState(service, third.taskId, 0, "queued");
+
+    const independent = await service.request(`/api/tasks/${first.taskId}/assignments`, {
+      toolId: "one", sessionId: "independent", instruction: "另一个会话",
+    }, "independent");
+    assert.equal(independent.status, 201);
+    const other = await independent.json();
+    await readState(service, first.taskId, 1, "running");
+    const created = await task("新会话");
+    await readState(service, created.taskId, 0, "succeeded");
+    const differentTool = await task("另一工具的同名会话", "shared", "two");
+    await readState(service, differentTool.taskId, 0, "succeeded");
+
+    const { queue } = await (await service.request("/api/bootstrap")).json();
+    assert.deepEqual(queue.occupants.map((entry: { assignmentId: string }) => entry.assignmentId),
+      [first.assignmentId, other.assignmentId]);
+    assert.deepEqual(queue.head.map((entry: { assignmentId: string }) => entry.assignmentId),
+      [second.assignmentId, third.assignmentId]);
+    const statusPath = `/api/tasks/${first.taskId}/status`;
+    const status = await (await service.request(statusPath)).json();
+    const previews = status.liveAssignments as { assignmentId: string; preview?: string; revision: number }[];
+    assert.deepEqual(previews.map(item => [item.assignmentId, item.preview]), [
+      [first.assignmentId, "占用会话"], [other.assignmentId, "另一个会话"],
+    ]);
+    const revisions = Object.fromEntries(previews.map(item => [item.assignmentId, item.revision]));
+    const query = new URLSearchParams({ liveRevisions: JSON.stringify(revisions) });
+    const unchanged = await (await service.request(statusPath + "?" + query)).json();
+    assert.ok(unchanged.liveAssignments.every((item: object) => !Object.hasOwn(item, "preview")));
+
+    assert.equal((await service.request(`/api/assignments/${other.assignmentId}/stop`, {}, "stop-other")).status, 202);
+    await readState(service, first.taskId, 1, "interrupted");
+    await readState(service, first.taskId, 0, "running");
+    await readState(service, second.taskId, 0, "queued");
+    const afterStop = await (await service.request(statusPath)).json();
+    assert.deepEqual(afterStop.liveAssignments.map((item: { assignmentId: string }) => item.assignmentId),
+      [first.assignmentId]);
+
+    finish.resolve();
+    await readState(service, second.taskId, 0, "succeeded");
+    await readState(service, third.taskId, 0, "succeeded");
+    assert.deepEqual(executions, ["占用会话", "另一个会话", "新会话", "另一工具的同名会话", "同会话第二条", "同会话第三条"]);
+  } finally {
+    finish.resolve();
+    await service.close();
+  }
+});
+
+test("工作站最多执行四条派发，任何派发完成后补位，按完成时间显示最近交付", async t => {
+  const config = await fixture(t);
+  const gates = Array.from({ length: 5 }, () => Promise.withResolvers<void>());
+  const started: number[] = [];
+  const service = await launch(config, { execute: async (_tool, options) => {
+    const index = Number(options.prompt.split("\n").at(-1));
+    started.push(index);
+    options.onReady?.();
+    await gates[index]!.promise;
+    return { text: `交付 ${index}` };
+  } });
+  try {
+    const first = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "0",
+    }, "limit-origin")).json();
+    const path = `/api/tasks/${first.taskId}/assignments`;
+    for (let index = 1; index < gates.length; index++) {
+      const response = await service.request(path, { toolId: "one", instruction: String(index) }, `limit-${index}`);
+      assert.equal(response.status, 201);
+    }
+    await readState(service, first.taskId, 3, "running");
+    await readState(service, first.taskId, 4, "queued");
+    assert.deepEqual(started, [0, 1, 2, 3]);
+
+    gates[2]!.resolve();
+    await readState(service, first.taskId, 4, "running");
+    assert.deepEqual(started, [0, 1, 2, 3, 4]);
+    for (const index of [1, 3, 4]) gates[index]!.resolve();
+    const earlier = await readState(service, first.taskId, 4, "succeeded");
+    await delay(5);
+    gates[0]!.resolve();
+    const later = await readState(service, first.taskId, 0, "succeeded");
+    assert.ok(later.finishedAt > earlier.finishedAt);
+    const overview = await (await service.request("/api/overview?section=delivered")).json();
+    assert.equal(overview.sections.delivered.items[0].assignmentId, first.assignmentId);
+    assert.equal(overview.sections.delivered.items[0].updatedAt, later.finishedAt);
+  } finally {
+    for (const gate of gates) gate.resolve();
     await service.close();
   }
 });
@@ -224,13 +354,8 @@ test("命令回执去重、全局串行、指定已有答复交接", async t => 
 test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回均可核对", async t => {
   const config = await fixture(t);
   config.tools = [...config.tools, { ...tools[0], id: "codex", name: "Codex" }];
-  const gate = Promise.withResolvers<void>();
   const initial = createApp(config, { execute: async (_tool, options) => {
     options.onReady?.();
-    if (options.prompt === "占用工作机") {
-      await gate.promise;
-      return { text: "空闲" };
-    }
     assert.equal(options.collectDiffs, true);
     return {
       text: "V1 摘要\n审查范围",
@@ -238,8 +363,8 @@ test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回�
       deliveryEvidence: { files: ["src/example.txt"], tests: [{ label: "npm test", status: "completed" }], truncated: false },
     };
   } });
-  initial.addHook("preClose", async () => { gate.resolve(); });
   const service = { request: requests(await initial.listen({ host: "127.0.0.1", port: 0 })) };
+  const releaseHandoffs = holdQueuedHandoffs(config);
   let taskId: string;
   let input;
   let accepted;
@@ -263,17 +388,16 @@ test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回�
       truncated: true,
     });
     assert.equal((await service.request(candidatesPath, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
-    const occupied = await service.request("/api/tasks", {
-      projectId: "test", toolId: "one", instruction: "占用工作机",
-    }, "material-occupy");
-    const blockerTaskId = (await occupied.json()).taskId;
-    await readState(service, blockerTaskId, 0, "running");
+    const other = await service.request("/api/tasks", {
+      projectId: "test", toolId: "codex", instruction: "其他任务", collectDiffs: true,
+    }, "material-other");
+    const otherTaskId = (await other.json()).taskId;
     const materialPath = "/api/tasks/" + taskId + "/assignments/material";
     input = {
       toolId: "two", instruction: "审查 V1", sourceResultId, sourceRange: { start: 6, end: 10 },
       material: { candidateIds: ["candidate-1"], includeTests: true },
     };
-    assert.equal((await service.request("/api/tasks/" + blockerTaskId + "/assignments/material", input, "cross-task")).status, 404);
+    assert.equal((await service.request("/api/tasks/" + otherTaskId + "/assignments/material", input, "cross-task")).status, 404);
     assert.equal((await service.request(materialPath, { ...input, material: { text: "丁".repeat(11_000) } }, "oversize-text")).status, 400);
     assert.equal((await service.request(materialPath, { ...input, instruction: "丁".repeat(45_000) }, "oversize-prompt")).status, 400);
     assert.equal((await service.request(materialPath, { ...input, material: { candidateIds: ["wrong"] } }, "wrong-candidate")).status, 400);
@@ -290,6 +414,7 @@ test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回�
     await writeFile(join(config.projects[0].cwd, "example.txt"), "V2 已修复");
   } finally {
     await initial.close();
+    releaseHandoffs();
   }
   const calls: string[] = [];
   const reopened = await launch(config, { execute: async (_tool, options) => {
@@ -910,10 +1035,12 @@ test("默认续聊重新校验最近会话及未决轮次，工具恢复无需�
   config.tools = [tools[0], { ...tools[1], command: entry }];
   const finish = Promise.withResolvers<void>();
   const finishKnown = Promise.withResolvers<void>();
+  const finishSameAfterOther = Promise.withResolvers<void>();
   const service = await launch(config, { execute: async (_tool, options) => {
     options.onReady?.();
     if (options.prompt.endsWith("未决新会话")) await finish.promise;
     if (options.prompt.endsWith("未决同一会话")) await finishKnown.promise;
+    if (options.prompt.endsWith("其他会话之后的同一会话")) await finishSameAfterOther.promise;
     return { text: options.prompt, sessionId: "session-id" };
   } });
   try {
@@ -959,13 +1086,54 @@ test("默认续聊重新校验最近会话及未决轮次，工具恢复无需�
 
     assert.equal((await service.request(assignments, { toolId: "two", instruction: "未决新会话" }, "unresolved")).status, 201);
     await readState(service, taskId, 6, "running");
+    assert.equal((await service.request(assignments, {
+      ...explicitOne, instruction: "其他会话之后的同一会话",
+    }, "same-after-other")).status, 201);
+    await readState(service, taskId, 7, "running");
     const running = await read();
     const waiting = await service.request(recent, { ...explicitOne, expectedTaskVersion: running.version }, "waiting");
     assert.equal(waiting.status, 409);
     assert.equal((await waiting.json()).errorCode, "AUTO_RESUME_STALE");
-    assert.equal((await read()).assignments.length, 7);
+    assert.equal((await read()).assignments.length, 8);
   } finally {
+    finishSameAfterOther.resolve();
     finishKnown.resolve();
+    finish.resolve();
+    await service.close();
+  }
+});
+
+test("较早活跃派发不挡较新交付的续聊，任务摘要仍显示进行中", async t => {
+  const config = await fixture(t);
+  const finish = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (tool, options) => {
+    options.onReady?.();
+    if (tool.id === "one") await finish.promise;
+    return { text: options.prompt, sessionId: `${tool.id}-session` };
+  } });
+  try {
+    const { taskId, assignmentId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "先执行 A",
+    }, "older")).json();
+    await readState(service, taskId, 0, "running");
+    const path = `/api/tasks/${taskId}`;
+    assert.equal((await service.request(`${path}/assignments`, {
+      toolId: "two", instruction: "再执行 B",
+    }, "newer")).status, 201);
+    const delivered = await readState(service, taskId, 1, "succeeded");
+    const { tasks } = await (await service.request("/api/bootstrap")).json();
+    assert.equal(tasks[0].latestAssignmentId, assignmentId);
+    assert.equal(tasks[0].latestState, "running");
+    const history = await (await service.request("/api/task-history/search", {
+      query: "", status: "running",
+    }, "active-search")).json();
+    assert.deepEqual(history.items.map(item => [item.taskId, item.latestState]), [[taskId, "running"]]);
+    const { version } = await (await service.request(path)).json();
+    assert.equal((await service.request(`${path}/assignments/recent`, {
+      toolId: "two", instruction: "继续 B", resumeFromAssignmentId: delivered.assignmentId, expectedTaskVersion: version,
+    }, "resume-newer")).status, 201);
+    await readState(service, taskId, 2, "succeeded");
+  } finally {
     finish.resolve();
     await service.close();
   }
@@ -1030,14 +1198,9 @@ test("选段交接验证范围、保留原文并在重启后按坐标执行", as
   const resultText = "重复😀。\r\n  重复😀  \r\n结尾";
   const selectedText = "  重复😀  \r\n";
   const range = { start: 7, end: 17 };
-  const pending = Promise.withResolvers<void>();
-  const initial = createApp(config, { execute: async (_tool, options) => {
-    options.onReady?.();
-    if (options.prompt === "占用执行名额") await pending.promise;
-    return { text: resultText };
-  } });
-  initial.addHook("preClose", async () => { pending.resolve(); });
-  const service = { request: requests(await initial.listen({ host: "127.0.0.1", port: 0 })) };
+  const initial = await launch(config, { execute: async () => ({ text: resultText }) });
+  const service = initial;
+  const releaseHandoffs = holdQueuedHandoffs(config);
   let taskId: string;
   let excerptPath: string;
   let input: { toolId: string; instruction: string; sourceResultId: string; sourceRange: typeof range };
@@ -1076,10 +1239,6 @@ test("选段交接验证范围、保留原文并在重启后按坐标执行", as
     }, "new-with-range")).status, 400);
     assert.equal((await service.request("/api/commands/invalid")).status, 404);
 
-    const hold = await service.request("/api/tasks", {
-      projectId: "test", toolId: "one", instruction: "占用执行名额",
-    }, "block");
-    await readState(service, (await hold.json()).taskId, 0, "running");
     const accepted = await service.request(excerptPath, input, "excerpt");
     assert.equal(accepted.status, 201);
     receipt = await accepted.json();
@@ -1092,6 +1251,7 @@ test("选段交接验证范围、保留原文并在重启后按坐标执行", as
     damaged = await (await service.request(excerptPath, input, "damaged-range")).json();
   } finally {
     await initial.close();
+    releaseHandoffs();
   }
 
   const db = new DatabaseSync(config.databasePath);
@@ -1183,6 +1343,12 @@ test("工具偏好在入队时快照，状态页按项目查询并保留用量�
       }) };
     },
   });
+  using database = new DatabaseSync(config.databasePath);
+  database.exec(`
+    CREATE TRIGGER hold_snapshot BEFORE UPDATE OF state ON assignments
+    WHEN OLD.state = 'queued' AND NEW.state = 'starting' AND OLD.instruction = '排队'
+    BEGIN SELECT RAISE(IGNORE); END
+  `);
   try {
     const base = "/api/tools/one";
     const payload = { projectId: "test", toolId: "one", instruction: "阻塞队列" };
@@ -1219,6 +1385,7 @@ test("工具偏好在入队时快照，状态页按项目查询并保留用量�
     assert.deepEqual(empty.recent, []);
     assert.deepEqual(empty.preferences, {});
 
+    database.exec("DROP TRIGGER hold_snapshot");
     resolve();
     const item = await readState(service, created.taskId, 0, "succeeded");
     assert.deepEqual(JSON.parse(item.result.text), {
@@ -1441,7 +1608,7 @@ test("归档检查跨任务未完成派发，保留历史和旧回执，阻止�
   try {
     const origin = { origin: service.host };
     const changePath = projectRegistrations + "/test";
-    const body = { projectId: "test", toolId: "one", instruction: "待核对" };
+    const body = { projectId: "test", toolId: "one", instruction: "待核对", sessionId: "shared" };
     const unknown = await (await service.request("/api/tasks", body, "uncertain")).json();
     await readState(service, unknown.taskId, 0, "needs_check");
     const queued = await (await service.request("/api/tasks", { ...body, instruction: "排队任务" }, "queued")).json();
@@ -1825,7 +1992,7 @@ test("旧网页项目先确认目录，同路径替换阻止旧派发并可归�
     await readState(next, delivery.taskId, 1, "succeeded");
 
     const blocker = await (await next.request("/api/tasks", {
-      projectId: "test", toolId: "one", instruction: "暂时占用工作机",
+      projectId: "test", toolId: "one", instruction: "暂时占用工作机", sessionId: "managed-session",
     }, "occupy")).json();
     await readState(next, blocker.taskId, 0, "running");
     const queued = await next.request(task + "/assignments", resume, "accepted-before-replacement");
@@ -2225,6 +2392,7 @@ test("分叉核对来源与幂等键，先持久化分支再执行，失败后�
     assert.equal(failed.failureStage, "resuming_session");
     assert.equal(failed.resumeConflict, true);
     assert.equal(failed.canFork, true);
+    assert.equal(failed.forkTargetSessionId, "parent");
     const path = `/api/tasks/${taskId}/assignments`;
     const forkPath = path + "/fork";
     const command = { toolId: "codex", instruction: "等待释放并模拟缺答复", forkFromAssignmentId: assignmentId };
@@ -2251,6 +2419,7 @@ test("分叉核对来源与幂等键，先持久化分支再执行，失败后�
     assert.equal(failedBranch.forkFromAssignmentId, assignmentId);
     assert.equal(failedBranch.forkStatus, "created");
     assert.equal(failedBranch.canFork, true);
+    assert.equal(failedBranch.forkTargetSessionId, "branch");
     assert.equal((await service.request(forkPath, {
       ...command, instruction: "重试分支", forkFromAssignmentId: failedBranch.assignmentId,
     }, "retry-branch")).status, 201);
@@ -2320,7 +2489,8 @@ test("排队分叉与普通续聊的持久作用域隔离，旧工作机领取�
     source = await failedForkSource(service, "rollback-original");
     using db = new DatabaseSync(config.databasePath);
     db.prepare(`
-      INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, 'codex', '占位', 'needs_check')
+      INSERT INTO assignments (id, task_id, tool_id, instruction, state, execution_session_id)
+      VALUES (?, ?, 'codex', '占位', 'needs_check', 'parent')
     `).run("rollback-blocker", source.taskId);
     const accepted = await service.request(`/api/tasks/${source.taskId}/assignments/fork`, {
       toolId: "codex", instruction: "待分叉发送", forkFromAssignmentId: source.assignmentId,
@@ -2612,7 +2782,7 @@ test("旧库任务与幂等回执可读取，未记录会话的旧派发不能�
   }
 });
 
-test("所有工具执行不限时，停止当前派发并在核对前保留执行名额", { timeout: 12_000 }, async t => {
+test("所有工具执行不限时，停止当前派发并在核对前保留会话占用", { timeout: 12_000 }, async t => {
   const config = await fixture(t);
   config.timeoutMs = 900;
   const fakeTool = String.raw`
@@ -2623,10 +2793,13 @@ test("所有工具执行不限时，停止当前派发并在核对前保留执�
       const request = JSON.parse(line);
       const send = payload => console.log(JSON.stringify({ jsonrpc: "2.0", ...payload }));
       const reply = result => send({ id: request.id, result });
-      if (request.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+      if (request.method === "initialize") reply({ protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } });
       if (request.method === "session/new" && mode !== "setup") reply({ sessionId: "session" });
+      if (request.method === "session/list") reply({ sessions: [{ sessionId: "session", cwd: request.params.cwd }] });
+      if (request.method === "session/load") reply({});
       if (request.method !== "session/prompt") continue;
-      if (mode === "hold" || mode === "shutdown") continue;
+      if (request.params.prompt[0].text === "保持执行" || mode === "shutdown") continue;
       await delay(1200);
       send({ method: "session/update", params: { sessionId: "session", update: {
         sessionUpdate: "agent_message_chunk", content: { type: "text", text: "执行完成" },
@@ -2634,20 +2807,20 @@ test("所有工具执行不限时，停止当前派发并在核对前保留执�
       reply({ stopReason: "end_turn" });
     }
   `;
-  config.tools = ["hold", "finish", "setup", "shutdown"].map(id => ({
+  config.tools = ["run", "setup", "shutdown"].map(id => ({
     id, name: id, command: process.execPath, args: ["--input-type=module", "-e", fakeTool, id],
   }));
   const service = await launch(config);
   let closed = false;
   try {
-    const start = async (toolId: string, key = toolId) => {
-      const response = await service.request("/api/tasks", { projectId: "test", toolId, instruction: "验证派发" }, key);
+    const start = async (toolId: string, key = toolId, instruction = "验证派发", sessionId?: string) => {
+      const response = await service.request("/api/tasks", { projectId: "test", toolId, instruction, sessionId }, key);
       assert.equal(response.status, 201);
       return response.json();
     };
-    const current = await start("hold");
+    const current = await start("run", "hold", "保持执行");
     const active = await readState(service, current.taskId, 0, "running");
-    const next = await start("finish");
+    const next = await start("run", "finish", "验证派发", "session");
     await readState(service, next.taskId, 0, "queued");
     await delay(config.timeoutMs + 100);
     assert.equal((await readState(service, current.taskId, 0, "running")).pid, active.pid);
@@ -2700,24 +2873,30 @@ test("所有工具执行不限时，停止当前派发并在核对前保留执�
   }
 });
 
-test("服务进程崩溃后保留执行名额，核对停止后继续队列", { timeout: 15_000 }, async t => {
+test("服务进程崩溃只阻塞原会话，核对停止后继续队列", { timeout: 15_000 }, async t => {
   const config = await fixture(t);
   const callsPath = join(dirname(config.databasePath), "tool-calls");
   const fakeTool = String.raw`
     import { appendFileSync } from "node:fs";
     import { createInterface } from "node:readline";
-    const hold = process.argv[1] === "hold";
-    if (hold) setInterval(() => {}, 1000);
     for await (const line of createInterface({ input: process.stdin })) {
       const request = JSON.parse(line);
       const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id: request.id, result }));
-      if (request.method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+      if (request.method === "initialize") reply({ protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } });
       if (request.method === "session/new") reply({ sessionId: "test-session" });
+      if (request.method === "session/list") reply({
+        sessions: ["test-session", "independent-session"].map(sessionId => ({ sessionId, cwd: request.params.cwd })),
+      });
+      if (request.method === "session/load") reply({});
       if (request.method === "session/prompt") {
-        appendFileSync(process.argv[2], JSON.stringify({ pid: process.pid, mode: process.argv[1] }) + "\n");
+        const instruction = request.params.prompt[0].text;
+        const hold = instruction === "等待核对";
+        if (hold) setInterval(() => {}, 1000);
+        appendFileSync(process.argv[1], JSON.stringify({ pid: process.pid, instruction }) + "\n");
         console.log(JSON.stringify({
           jsonrpc: "2.0", method: "session/update", params: {
-            sessionId: "test-session",
+            sessionId: request.params.sessionId,
             update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: hold ? "重启前预览" : "排队任务完成" } },
           },
         }));
@@ -2726,9 +2905,9 @@ test("服务进程崩溃后保留执行名额，核对停止后继续队列", { 
       }
     }
   `;
-  config.tools = ["hold", "finish"].map(id => ({
-    id, name: id, command: process.execPath, args: ["--input-type=module", "-e", fakeTool, id, callsPath],
-  }));
+  config.tools = [{
+    id: "run", name: "run", command: process.execPath, args: ["--input-type=module", "-e", fakeTool, callsPath],
+  }];
   config.timeoutMs = 12_000;
   const serviceProgram = `
     import { createApp } from ${JSON.stringify(new URL("./main.ts", import.meta.url).href)};
@@ -2742,7 +2921,7 @@ test("服务进程崩溃后保留执行名额，核对停止后继续队列", { 
       if (error.code === "ENOENT") return "";
       throw error;
     });
-    return log.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { pid: number; mode: string });
+    return log.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { pid: number; instruction: string });
   };
   const start = async () => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", serviceProgram, JSON.stringify(config)], {
@@ -2761,22 +2940,22 @@ test("服务进程崩溃后保留执行名额，核对停止后继续队列", { 
 
   try {
     const firstService = await start();
-    const payload = { projectId: "test", toolId: "hold", instruction: "等待核对" };
+    const payload = { projectId: "test", toolId: "run", instruction: "等待核对" };
     const first = await (await firstService.request("/api/tasks", payload, "first")).json();
     const active = await readState(firstService, first.taskId, 0, "running");
     assert.ok(active.pid > 0);
     for (let attempt = 0; attempt < 80 && (await calls()).length === 0; attempt++) await delay(25);
-    assert.deepEqual(await calls(), [{ pid: active.pid, mode: "hold" }]);
+    assert.deepEqual(await calls(), [{ pid: active.pid, instruction: "等待核对" }]);
     const statusPath = `/api/tasks/${first.taskId}/status`;
     let preview;
     for (let attempt = 0; attempt < 80; attempt++) {
-      preview = (await (await firstService.request(statusPath)).json()).live?.preview;
+      preview = (await (await firstService.request(statusPath)).json()).liveAssignments[0]?.preview;
       if (preview) break;
       await delay(25);
     }
     assert.equal(preview, "重启前预览");
     const next = await (await firstService.request("/api/tasks", {
-      ...payload, toolId: "finish", instruction: "排队",
+      ...payload, sessionId: "test-session", instruction: "排队",
     }, "next")).json();
     await readState(firstService, next.taskId, 0, "queued");
 
@@ -2784,14 +2963,22 @@ test("服务进程崩溃后保留执行名额，核对停止后继续队列", { 
     assert.deepEqual(await firstService.exited, [null, "SIGKILL"]);
     const service = await start();
     await readState(service, first.taskId, 0, "needs_check");
-    assert.equal((await (await service.request(statusPath)).json()).live, null);
+    assert.deepEqual((await (await service.request(statusPath)).json()).liveAssignments, []);
     await readState(service, next.taskId, 0, "queued");
+    const { queue } = await (await service.request("/api/bootstrap")).json();
+    assert.equal(queue.head[0].blockerAssignmentId, first.assignmentId);
+    assert.equal(queue.head[0].blockerTaskId, first.taskId);
     assert.deepEqual(await (await service.request("/api/tasks", payload, "first")).json(), first);
     const path = `/api/assignments/${first.assignmentId}/resolve`;
     assert.equal((await service.request(path, { note: "已核对" }, "missing")).status, 400);
     const resolution = { confirmedStopped: true, note: "旧执行已停止" };
     assert.equal((await service.request(path, resolution, "too-early")).status, 409);
-    assert.deepEqual(await calls(), [{ pid: active.pid, mode: "hold" }]);
+    const independent = await (await service.request("/api/tasks", {
+      ...payload, sessionId: "independent-session", instruction: "并行",
+    }, "independent")).json();
+    await readState(service, independent.taskId, 0, "succeeded");
+    await readState(service, next.taskId, 0, "queued");
+    assert.deepEqual((await calls()).map(call => call.instruction), ["等待核对", "并行"]);
 
     process.kill(-active.pid, "SIGKILL");
     for (let attempt = 0; attempt < 80; attempt++) {
@@ -2805,7 +2992,7 @@ test("服务进程崩溃后保留执行名额，核对停止后继续队列", { 
     holdStopped = true;
     assert.equal((await readState(service, first.taskId, 0, "interrupted")).resolution, "旧执行已停止");
     assert.equal((await readState(service, next.taskId, 0, "succeeded")).result.text, "排队任务完成");
-    assert.deepEqual((await calls()).map(call => call.mode), ["hold", "finish"]);
+    assert.deepEqual((await calls()).map(call => call.instruction), ["等待核对", "并行", "排队"]);
   } finally {
     for (const child of children) {
       if (child.exitCode === null && child.signalCode === null) {
@@ -3824,7 +4011,7 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     return { text: "正文".repeat(1000) };
   } });
   const post = (instruction: string, key: string) => service.request("/api/tasks", {
-    projectId: "test", toolId: "one", instruction,
+    projectId: "test", toolId: "one", instruction, sessionId: "shared",
   }, key).then(reply => reply.json());
   try {
     const first = await post("任务", "first");
@@ -3833,7 +4020,7 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     const firstPath = "/api/tasks/" + first.taskId;
     const before = await (await service.request(firstPath + "/status")).json();
     const { version, resumeRevision } = await (await service.request(firstPath)).json();
-    assert.deepEqual(before, { version, resumeRevision, active: false, live: null });
+    assert.deepEqual(before, { version, resumeRevision, active: false, liveAssignments: [] });
     const blocked = await post("占用名额", "blocked");
     await readState(service, blocked.taskId, 0, "needs_check");
     const blockedPath = "/api/tasks/" + blocked.taskId;
@@ -3847,9 +4034,10 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     assert.equal(home.tasks[0].objective, "🙂".repeat(160));
     assert.equal(home.tasks[0].latestToolId, "one");
     assert.equal(home.tasks[0].latestState, "queued");
-    assert.deepEqual(home.blockingAssignment, blocked);
-    assert.equal(home.queue.occupant.assignmentId, blocked.assignmentId);
-    assert.equal(home.queue.occupant.state, "needs_check");
+    assert.equal(home.queue.needsCheckCount, 1);
+    assert.equal(home.queue.needsCheck.items[0].assignmentId, blocked.assignmentId);
+    assert.equal(home.queue.needsCheck.items[0].state, "needs_check");
+    assert.deepEqual(home.queue.occupants, []);
     assert.equal(home.queue.queuedCount, 50);
     assert.equal(home.queue.head.length, 12);
     assert.equal(home.queue.head[0].assignmentId, queued.at(-1).assignmentId);
@@ -3865,6 +4053,47 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
   }
 });
 
+test("待核对队列有界分页，并可查询首批之外的会话占用", async t => {
+  const config = await fixture(t);
+  const service = await launch(config);
+  try {
+    const count = 27;
+    using db = new DatabaseSync(config.databasePath);
+    db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES ('checks', 'test', '核对', ?)").run(new Date().toISOString());
+    const insert = db.prepare(`
+      INSERT INTO assignments (id, task_id, tool_id, instruction, state, execution_session_id)
+      VALUES (?, 'checks', 'one', '核对', 'needs_check', ?)
+    `);
+    for (let index = 0; index < count; index++) insert.run(`check-${index}`, `session-${index}`);
+    const { queue } = await (await service.request("/api/bootstrap")).json();
+    assert.equal(queue.needsCheckCount, count);
+    assert.equal(queue.needsCheck.items.length, 12);
+    assert.deepEqual(queue.occupants, []);
+    const checks = [...queue.needsCheck.items];
+    let cursor = queue.needsCheck.nextCursor;
+    while (cursor !== null) {
+      const page = await (await service.request(`/api/queue/needs-check?cursor=${cursor}`)).json();
+      assert.ok(page.items.length <= 12);
+      assert.notEqual(page.nextCursor, cursor);
+      checks.push(...page.items);
+      cursor = page.nextCursor;
+    }
+    assert.deepEqual(checks.map(item => item.assignmentId), Array.from({ length: count }, (_, index) => `check-${index}`));
+    assert.deepEqual(await (await service.request("/api/queue/session?toolId=one&sessionId=session-26")).json(),
+      { state: "needs_check" });
+    db.prepare("UPDATE assignments SET execution_session_id = NULL WHERE id = 'check-26'").run();
+    db.prepare("INSERT INTO assignment_sessions (assignment_id, scope, requested_session_id) VALUES (?, ?, ?)")
+      .run("check-26", "test-scope", "session-26");
+    assert.deepEqual(await (await service.request("/api/queue/session?toolId=one&sessionId=session-26")).json(),
+      { state: "needs_check" });
+    assert.deepEqual(await (await service.request("/api/queue/session?toolId=two&sessionId=session-26")).json(),
+      { state: null });
+    assert.equal((await service.request("/api/queue/needs-check?cursor=0")).status, 400);
+  } finally {
+    await service.close();
+  }
+});
+
 test("多机总览按相关派发展示旧任务，保留真实队列位置和分组游标", async t => {
   const config = await fixture(t);
   const archived = join(config.projects[0]!.cwd, "archived");
@@ -3874,18 +4103,26 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
   store.setProjectArchived("archived", true);
   store.close();
   const db = new DatabaseSync(config.databasePath);
-  // Seed the database the way an older workstation would have stored it.
-  db.exec("DROP TRIGGER IF EXISTS overview_record_delivery; DROP TABLE IF EXISTS overview_latest_deliveries");
+  // Simulate the old overview index, including a stale winner for an out-of-order delivery.
+  db.exec(`
+    DROP TRIGGER overview_record_delivery_by_completion;
+    CREATE TRIGGER overview_record_delivery AFTER UPDATE OF state ON assignments
+      WHEN NEW.state = 'succeeded' BEGIN SELECT 1; END;
+  `);
   const date = (index: number) => new Date(Date.UTC(2026, 1, 1, 0, 0, index)).toISOString();
   const createTask = db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)");
   const createAssignment = db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state, started_at)
     VALUES (?, ?, 'one', 'private-instruction', ?, ?)`);
+  const resume = db.prepare(`INSERT INTO assignment_sessions (assignment_id, scope, requested_session_id)
+    VALUES (?, 'legacy-scope', 'shared')`);
   const createResult = db.prepare("INSERT INTO results (id, assignment_id, text) VALUES (?, ?, 'private-result')");
   const finish = db.prepare("INSERT INTO assignment_metrics (assignment_id, finished_at) VALUES (?, ?)");
   const task = (id: string, project = "test", objective = id, createdAt = date(0)) =>
     createTask.run(id, project, objective, createdAt);
-  const assignment = (id: string, state: string, taskId = id, startedAt: string | null = null) =>
+  const assignment = (id: string, state: string, taskId = id, startedAt: string | null = null) => {
     createAssignment.run(id, taskId, state, startedAt);
+    if (state === "queued" || state === "needs_check") resume.run(id);
+  };
   const delivery = (id: string, taskId: string, second: number) => {
     assignment(id, "succeeded", taskId, date(1));
     createResult.run("result-" + id, id);
@@ -3914,8 +4151,14 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
       task("delivered-" + index, "test", "交付", date(index + 2));
       delivery("delivered-" + index, "delivered-" + index, index + 20);
     }
-    delivery("old-delivery-round-one", "old-delivery", 51);
-    delivery("old-delivery-round-two", "old-delivery", 90);
+    delivery("old-delivery-round-one", "old-delivery", 90);
+    delivery("old-delivery-round-two", "old-delivery", 51);
+    db.exec(`
+      INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
+      SELECT a.task_id, a.id, m.finished_at, a.rowid
+      FROM assignments a JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.id = 'old-delivery-round-two'
+    `);
 
     // Test equal timestamps across a cursor and a result without old metrics.
     task("no-metrics", "test", "旧交付", date(23));
@@ -3950,8 +4193,8 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
     queuePosition: 2, blockerTaskId: "blocker", blockerAssignmentId: "blocker-first",
   });
   assert.equal(active.items[1].queuePosition, 4);
-  assert.equal(delivered.items[0].assignmentId, "old-delivery-round-two");
-  assert.equal(delivered.items[0].resultId, "result-old-delivery-round-two");
+  assert.equal(delivered.items[0].assignmentId, "old-delivery-round-one");
+  assert.equal(delivered.items[0].resultId, "result-old-delivery-round-one");
   assert.equal(delivered.items[0].updatedAt, date(90));
   assert.ok(!JSON.stringify(overview).includes("private-"));
   const readAll = async (section: string, first: { items: { taskId: string }[]; nextCursor: string | null }) => {
@@ -4004,9 +4247,9 @@ test("总览保留正在运行的派发，即使同一任务的后续指令正�
   } });
   try {
     const { taskId, assignmentId } = await (await service.request("/api/tasks",
-      { projectId: "test", toolId: "one", instruction: "正在运行" }, "running")).json();
+      { projectId: "test", toolId: "one", instruction: "正在运行", sessionId: "shared" }, "running")).json();
     await readState(service, taskId, 0, "running");
-    const second = await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "two", instruction: "后续" }, "next");
+    const second = await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "后续", sessionId: "shared" }, "next");
     assert.equal(second.status, 201);
     const overview = await (await service.request("/api/overview?section=active")).json();
     assert.equal(overview.queuedCount, 1);
@@ -4038,10 +4281,13 @@ test("本机中继按目标绑定转发总览分组及游标参数", async t => 
   const service = await launch(config);
   t.after(() => service.close());
   const { headers } = await readWorkspaceBinding(service.host);
-  const path = "/w/pc/api/overview?section=active&cursor=sample_1";
-  assert.equal((await service.request(path, undefined, undefined, { "X-Windrose-Target-Binding": "old" })).status, 409);
-  assert.equal((await service.request(path, undefined, undefined, headers)).status, 200);
-  assert.deepEqual(received, [path]);
+  const paths = ["/w/pc/api/overview?section=active&cursor=sample_1",
+    "/w/pc/api/queue/needs-check?cursor=12", "/w/pc/api/queue/session?toolId=one&sessionId=native%3A1"];
+  for (const path of paths) {
+    assert.equal((await service.request(path, undefined, undefined, { "X-Windrose-Target-Binding": "old" })).status, 409);
+    assert.equal((await service.request(path, undefined, undefined, headers)).status, 200);
+  }
+  assert.deepEqual(received, paths);
 });
 
 test("本机中继对默认续聊、分叉、材料与会话预览路由校验目标绑定和派发来源", async t => {
@@ -4106,50 +4352,52 @@ test("状态接口只展示当前派发的有界预览，同版本省略文字�
     throw Object.assign(new Error("结果未知"), { requiresCheck: true });
   } });
   const post = (key: string) => service.request("/api/tasks", {
-    projectId: "test", toolId: "one", instruction: key,
+    projectId: "test", toolId: "one", instruction: key, sessionId: "shared",
   }, key).then(reply => reply.json());
   const status = (id: string, query = "") => service.request(`/api/tasks/${id}/status${query}`).then(reply => reply.json());
   try {
     const first = await post("first");
     const options = await firstRun.promise;
-    const starting = (await status(first.taskId)).live;
+    const starting = (await status(first.taskId)).liveAssignments[0];
     assert.equal(starting.stage, "starting");
     assert.equal(starting.assignmentId, first.assignmentId);
     assert.ok(Date.parse(starting.serverTime) >= Date.parse(starting.startedAt));
     options.onStage?.("resuming_session");
-    assert.equal((await status(first.taskId)).live.stage, "resuming_session");
+    assert.equal((await status(first.taskId)).liveAssignments[0].stage, "resuming_session");
     options.onReady?.();
     options.onStage?.("running");
     const revision = await status(first.taskId);
     const prefix = "x".repeat(24 * 1024 - 5);
     options.onVisibleText?.(prefix + "\ud83d");
-    assert.equal((await status(first.taskId)).live.preview, prefix);
+    assert.equal((await status(first.taskId)).liveAssignments[0].preview, prefix);
     options.onVisibleText?.("\ude00");
     options.onVisibleText?.("你".repeat(30_000));
     const shown = await status(first.taskId);
     assert.equal(shown.version, revision.version);
-    assert.equal(shown.live.preview, prefix + "😀");
-    assert.equal(shown.live.truncated, true);
-    const query = `?liveAssignmentId=${first.assignmentId}&liveRevision=${shown.live.revision}`;
+    const shownLive = shown.liveAssignments[0];
+    assert.equal(shownLive.preview, prefix + "😀");
+    assert.equal(shownLive.truncated, true);
+    const query = `?liveRevisions=${encodeURIComponent(JSON.stringify({ [first.assignmentId]: shownLive.revision }))}`;
     options.onVisibleText?.("继续输出");
     options.onStage?.("finishing");
     const unchanged = await status(first.taskId, query);
-    assert.equal(unchanged.live.stage, "finishing");
-    assert.equal(unchanged.live.revision, shown.live.revision);
-    assert.equal(Object.hasOwn(unchanged.live, "preview"), false);
+    const unchangedLive = unchanged.liveAssignments[0];
+    assert.equal(unchangedLive.stage, "finishing");
+    assert.equal(unchangedLive.revision, shownLive.revision);
+    assert.equal(Object.hasOwn(unchangedLive, "preview"), false);
     const next = await post("next");
-    assert.equal((await status(next.taskId)).live, null);
+    assert.deepEqual((await status(next.taskId)).liveAssignments, []);
     assert.deepEqual(await post("first"), first);
     assert.equal(calls, 1);
     finishFirst.resolve();
     await secondRun.promise;
     options.onVisibleText?.("迟到输出");
-    assert.equal((await status(next.taskId)).live.preview, "");
-    assert.equal((await status(first.taskId, query)).live, null);
+    assert.equal((await status(next.taskId)).liveAssignments[0].preview, "");
+    assert.deepEqual((await status(first.taskId, query)).liveAssignments, []);
     assert.equal((await readState(service, first.taskId, 0, "succeeded")).result.text, fullResult);
     finishSecond.resolve();
     await readState(service, next.taskId, 0, "needs_check");
-    assert.equal((await status(next.taskId)).live, null);
+    assert.deepEqual((await status(next.taskId)).liveAssignments, []);
     assert.equal(calls, 2);
   } finally {
     finishFirst.resolve();
@@ -4439,13 +4687,13 @@ test("重启保留排队与待核对截图，回收过期草稿，核对后释�
   let expiredImageId: string | undefined;
   try {
     heldImageId = (await (await uploadScreenshot(launchBlocked.host)).json()).imageId;
-    const command = { projectId: "test", toolId: "one", instruction: "带图" };
+    const command = { projectId: "test", toolId: "one", instruction: "带图", sessionId: "shared" };
     uncertain = await (await launchBlocked.request("/api/tasks", { ...command, imageId: heldImageId }, "unknown")).json();
     await readState(launchBlocked, uncertain!.taskId, 0, "needs_check");
     queuedImageId = (await (await uploadScreenshot(launchBlocked.host)).json()).imageId;
     expiredImageId = (await (await uploadScreenshot(launchBlocked.host)).json()).imageId;
     const followup = await launchBlocked.request(`/api/tasks/${uncertain!.taskId}/assignments`, {
-      toolId: "two", instruction: "排队中的图", imageId: queuedImageId,
+      toolId: "one", instruction: "排队中的图", sessionId: "shared", imageId: queuedImageId,
     }, "queued");
     assert.equal(followup.status, 201);
     queued = await followup.json();
@@ -4494,7 +4742,7 @@ test("工作机队列展示真实占用与 FIFO 队首，排队取消和回执�
   } });
   let nextKey = 0;
   const send = async (instruction: string, imageId?: string, projectId = "test") => {
-    const response = await service.request("/api/tasks", { projectId, toolId: "one", instruction, imageId }, "queue-" + nextKey++);
+    const response = await service.request("/api/tasks", { projectId, toolId: "one", instruction, imageId, sessionId: "shared" }, "queue-" + nextKey++);
     assert.equal(response.status, 201);
     return response.json();
   };
@@ -4511,8 +4759,8 @@ test("工作机队列展示真实占用与 FIFO 队首，排队取消和回执�
     }
     const queue = async () => (await (await service.request("/api/bootstrap")).json()).queue;
     const before = await queue();
-    assert.equal(before.occupant.assignmentId, first.assignmentId);
-    assert.equal(before.occupant.state, "running");
+    assert.equal(before.occupants[0].assignmentId, first.assignmentId);
+    assert.equal(before.occupants[0].state, "running");
     assert.equal(before.queuedCount, 14);
     assert.deepEqual(before.head.map(row => row.assignmentId),
       [cancelled, ...others.slice(0, 11)].map(row => row.assignmentId));
@@ -4561,7 +4809,7 @@ test("工作机队列展示真实占用与 FIFO 队首，排队取消和回执�
     await readState(service, others.at(-1).taskId, 0, "succeeded");
     assert.deepEqual(executions, ["占用名额", ...others.map((_, index) => `等待 ${index}`)]);
     const empty = await queue();
-    assert.equal(empty.occupant, null);
+    assert.deepEqual(empty.occupants, []);
     assert.equal(empty.queuedCount, 0);
     assert.deepEqual(empty.head, []);
   } finally {

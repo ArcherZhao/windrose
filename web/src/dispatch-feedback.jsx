@@ -1,5 +1,4 @@
 import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
-export { reconcileDispatchFeedback } from "./dispatch-feedback-state.js";
 
 const stageLabels = {
   starting: "启动工具",
@@ -10,7 +9,7 @@ const stageLabels = {
 };
 
 export function createDispatchFeedback() {
-  let snapshot = null;
+  let snapshot = new Map();
   const listeners = new Set();
 
   return {
@@ -25,6 +24,13 @@ export function createDispatchFeedback() {
       for (const listener of listeners) listener();
     },
   };
+}
+
+function useDispatchFeedback(store, taskId, assignmentId) {
+  return useSyncExternalStore(store.subscribe, () => {
+    const feedback = store.getSnapshot().get(assignmentId);
+    return feedback?.taskId === taskId ? feedback : null;
+  });
 }
 
 function Elapsed({ feedback }) {
@@ -42,8 +48,8 @@ function Elapsed({ feedback }) {
 }
 
 export function DispatchStage({ store, taskId, assignmentId, fallback }) {
-  const feedback = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  if (feedback?.taskId !== taskId || feedback.assignmentId !== assignmentId) return fallback;
+  const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  if (!feedback) return fallback;
   return <span className="dispatch-stage">
     <Elapsed feedback={feedback} />
     <span className="badge running" role="status">{stageLabels[feedback.stage] ?? "执行中"}</span>
@@ -51,9 +57,8 @@ export function DispatchStage({ store, taskId, assignmentId, fallback }) {
 }
 
 export function StopExecution({ store, taskId, assignmentId, disabled, submitting, onStop }) {
-  const feedback = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const stopping = submitting || (feedback?.taskId === taskId && feedback?.assignmentId === assignmentId
-    && feedback.stopRequested === true);
+  const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  const stopping = submitting || feedback?.stopRequested === true;
   return <button type="button" className="quiet" disabled={disabled || stopping} onClick={onStop}>
     {stopping ? "正在停止…" : "停止执行"}
   </button>;
@@ -86,8 +91,7 @@ function ToolActivity({ activity }) {
 }
 
 export function DispatchPreview({ store, taskId, assignmentId, workspaceScroll, stickToEnd }) {
-  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot);
-  const feedback = snapshot?.taskId === taskId && snapshot.assignmentId === assignmentId ? snapshot : null;
+  const feedback = useDispatchFeedback(store, taskId, assignmentId);
   const preview = feedback?.preview;
   const truncated = feedback?.truncated;
   const stale = feedback?.stale;

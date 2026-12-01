@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ArrowUp from "lucide-react/icons/arrow-up";
 import ChevronDown from "lucide-react/icons/chevron-down";
 import ChevronLeft from "lucide-react/icons/chevron-left";
@@ -6,26 +6,35 @@ import ChevronRight from "lucide-react/icons/chevron-right";
 import Clock from "lucide-react/icons/clock";
 import Ellipsis from "lucide-react/icons/ellipsis";
 import Eye from "lucide-react/icons/eye";
+import FolderOpen from "lucide-react/icons/folder-open";
+import History from "lucide-react/icons/history";
+import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import LoaderCircle from "lucide-react/icons/loader-circle";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import Type from "lucide-react/icons/type";
+import Wrench from "lucide-react/icons/wrench";
+import Zap from "lucide-react/icons/zap";
 import { ComposerPopover } from "./composer-popover.jsx";
-import { createRoot } from "react-dom/client";
+import { createPortal } from "react-dom";
 import { ComposerInput, imageSize, instructionLimit, setDraft } from "./composer-input.jsx";
 import { canAttachDraftImage } from "./composer-image.js";
+import { createModelCatalogs, liveComposerTelemetry, savedComposerTelemetry } from "./composer-model-settings.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
-import { createDispatchFeedback, DispatchFailureStage, DispatchPreview, DispatchStage, reconcileDispatchFeedback, StopExecution } from "./dispatch-feedback.jsx";
+import { createDispatchFeedback, DispatchFailureStage, DispatchPreview, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
+import { reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 import { CopyHandoffMaterial, HandoffHistory, HandoffPreview, useResultSelection } from "./handoff-preview.jsx";
 import { FrozenMaterialHistory, HandoffMaterials, SessionAnswerPreview, useHandoffMaterial } from "./handoff-materials.jsx";
 import { ProjectManager } from "./project-manager.jsx";
 import { projectMutationStore } from "./project-manager.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
 import { TaskHistory } from "./task-history.jsx";
+import { taskStatusStore } from "./task-status.js";
 import { ToolCenter, UsageSummary } from "./tool-center.jsx";
 import { WorkspaceOverview } from "./workspace-overview.jsx";
 import { formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
+import { validSessionContext } from "../../src/session-telemetry.ts";
 import "./style.css";
 import { pendingCommandStore } from "./pending-commands.js";
 import { createDraftJournal, keepTextDrafts, setKeepTextDrafts } from "./pwa-drafts.js";
@@ -33,8 +42,8 @@ import { PwaImport, PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-con
 import { pwaRuntime } from "./pwa-runtime.js";
 import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.js";
 import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryState, workstationScope, workspaceFromHistory } from "./workstation-scope.js";
+import { WorkspaceContext } from "./workspace-context.js";
 
-const WorkspaceContext = createContext(null);
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 const liveStates = new Set(["starting", "running"]);
 const extraOptionLabels = { "fast-mode": "速度档", collaboration_mode: "协作模式" };
@@ -144,18 +153,26 @@ function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask 
             const anchor = item.resultId ? `result-${item.resultId}` : `assignment-${item.assignmentId}`;
             return <a className="task-link" key={item.taskId} title={item.objective}
               href={taskHref(workstation.key, item.taskId, anchor)}
-              onClick={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor))}>
+              onClick={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, item))}>
               <span className="task-link-title">{item.objective}</span>
               {item.toolName && <small className="task-link-tool">{item.toolName}</small>}
-              <span className={`task-status-dot ${item.state}`} title={statusNames[item.state]}>
-                <span className="sr-only">{statusNames[item.state]}</span>
-              </span>
+              <TaskStatusIndicator store={workstation.taskStatuses} status={item} />
             </a>;
           })}
         </section>)}
       </section>;
     })}
   </nav>;
+}
+
+function TaskStatusIndicator({ store, status }) {
+  const snapshot = () => store.indicator(status);
+  const indicator = useSyncExternalStore(store.subscribe, snapshot);
+  const label = statusNames[status.state];
+  return <>
+    {indicator && <span className={`task-status-dot ${indicator}`} title={label} aria-hidden="true" />}
+    {label && <span className="sr-only">{label}</span>}
+  </>;
 }
 
 function canRestoreCommand(command) {
@@ -236,6 +253,7 @@ function sameDispatchSource(left, right) {
 }
 
 function createWorkspaceClient(workstation, allDrafts) {
+  const modelCatalogs = createModelCatalogs();
   const events = new EventTarget();
   const store = pendingCommandStore(workstation);
   const drafts = { current: new Map() };
@@ -330,10 +348,15 @@ function createWorkspaceClient(workstation, allDrafts) {
         response.headers.get("X-Windrose-Response-Source") === "workstation");
       if (workstation.targetBinding && error.errorCode === "TARGET_BINDING_CHANGED" && !targetBindingError) {
         targetBindingError = error;
+        modelCatalogs.clear();
         events.dispatchEvent(new Event("binding"));
       }
+      if (error.errorCode === "SESSION_SETTINGS_CHANGED") events.dispatchEvent(new Event("session-settings"));
       throw error;
     }
+    if (options?.method === "POST" && (
+      /^\/api\/tools\/[^/]+\/preferences$/.test(path) || path.startsWith("/api/project-management/projects")
+    )) modelCatalogs.clear();
     return data;
   }
 
@@ -386,7 +409,7 @@ function createWorkspaceClient(workstation, allDrafts) {
   }
 
   return {
-    workstation, api, pollWhileVisible,
+    workstation, api, pollWhileVisible, taskStatuses: taskStatusStore(workstation),
     pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery, getBindingError, isLoginError,
     subscribe, beginWrite, getWriting: () => writing, getWriteEpoch: () => writeEpoch,
     subscribeBinding: listener => subscribe("binding", listener),
@@ -409,6 +432,7 @@ function createWorkspaceClient(workstation, allDrafts) {
     dispatchSources: new Map(),
     projectMutations: projectMutationStore(workstation.storageKey("project-mutation.")),
     modelChoices: new Map(),
+    modelCatalogs,
     dispatchRecoveries: new Map(),
     draftCleared(key) {
       events.dispatchEvent(new CustomEvent("draft-cleared", { detail: key }));
@@ -511,54 +535,158 @@ function optionLabel(option, value) {
   return option?.choices.find(choice => choice.value === value)?.label;
 }
 
-function ConfigurationSelect({ label, option, value, defaultLabel, disabled, hint, onChange }) {
-  const hintId = useId();
+function optionAllows(option, value) {
+  return option?.choices.some(choice => choice.value === value) ?? false;
+}
+
+function ConfigurationSelect({ label, option, value, defaultLabel, disabled, onChange }) {
   return <label><span>{label}</span>
-    <select value={value} disabled={disabled} aria-describedby={hint ? hintId : undefined}
-      aria-label={label} onChange={event => onChange(event.target.value)}>
+    <select value={value} disabled={disabled} aria-label={label} onChange={event => onChange(event.target.value)}>
       <option value="">{defaultLabel}</option>
       {option.choices.map(choice => <option value={choice.value} key={choice.value}>{choice.label}</option>)}
     </select>
-    {hint && <small className="model-option-hint" id={hintId}>{hint}</small>}
   </label>;
 }
 
-function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open, setOverlay, initialSettings, inputRef }) {
-  const { api, modelChoices } = useContext(WorkspaceContext);
+function ReasoningOptions({ option, value, defaultLabel, disabled, needsModel, onChange }) {
+  const groupName = useId();
+  return <fieldset className="model-reasoning-options" disabled={disabled || needsModel}>
+    <legend>推理强度</legend>
+    <div className="model-reasoning-radios">
+      {[{ value: "", label: defaultLabel }, ...option.choices].map(choice => <label key={choice.value}>
+        <input type="radio" name={groupName} value={choice.value} checked={value === choice.value}
+          onChange={event => onChange(event.target.value)} />
+        <span>{choice.label}</span>
+      </label>)}
+    </div>
+    {needsModel && <small>选择模型后可调整推理强度。</small>}
+  </fieldset>;
+}
+
+const noTelemetrySubscription = () => () => {};
+
+function useComposerTelemetry({ feedbackStore, task, toolId, sessionId, pendingAssignmentId, projectId,
+  canReadSessionTelemetry, pollWhileVisible, subscribe }) {
+  const assignments = task?.assignments;
+  const saved = useMemo(() => savedComposerTelemetry(assignments ?? [], toolId, sessionId),
+    [assignments, toolId, sessionId]);
+  const liveAssignmentId = pendingAssignmentId || (sessionId && assignments?.findLast(item => item.toolId === toolId &&
+    item.targetSessionId === sessionId && liveStates.has(item.state))?.assignmentId);
+  const localLive = useSyncExternalStore(liveAssignmentId ? feedbackStore.subscribe : noTelemetrySubscription,
+    () => liveComposerTelemetry(feedbackStore, task?.taskId, liveAssignmentId));
+  const remoteQuery = canReadSessionTelemetry && sessionId
+    ? new URLSearchParams({ projectId, toolId, sessionId }).toString() : null;
+  const taskVersion = task?.version;
+  const [remote, setRemote] = useState(null);
+  const wake = useRef(null);
+  useEffect(() => {
+    if (!remoteQuery) return;
+    const stop = pollWhileVisible(async (read, signal) => {
+      try {
+        const snapshot = await read(`/api/sessions/telemetry?${remoteQuery}`);
+        if (!signal.aborted) setRemote({ ...snapshot, query: remoteQuery, taskVersion, checkedVersion: taskVersion });
+        return ["queued", "starting", "running"].includes(snapshot.state) ? 2000 : 12000;
+      } catch {
+        if (!signal.aborted) setRemote(previous => previous?.query === remoteQuery
+          ? { ...previous, checkedVersion: taskVersion, checkFailed: true }
+          : { query: remoteQuery, checkedVersion: taskVersion, checkFailed: true });
+      }
+      return 12000;
+    }, wake);
+    const unsubscribe = subscribe("session-settings", () => wake.current?.());
+    return () => { unsubscribe(); stop(); };
+  }, [pollWhileVisible, remoteQuery, taskVersion, subscribe]);
+  const sameSession = remote?.query === remoteQuery;
+  const remoteChecked = sameSession && remote.checkedVersion === taskVersion;
+  const remoteIsLatest = sameSession && remote.telemetry && (!saved?.finishedAt ||
+    (remote.finishedAt ? remote.finishedAt >= saved.finishedAt : remote.taskVersion === taskVersion));
+  const snapshot = remoteIsLatest ? remote : saved;
+  const prior = snapshot?.telemetry;
+  const remoteLive = sameSession && remote.live && (!saved?.finishedAt || remote.liveStartedAt > saved.finishedAt)
+    ? remote.live : null;
+  const liveSnapshot = localLive ?? remoteLive;
+  // A current sample without a model can carry context, but must not revive an older model label.
+  const unconfirmedModel = snapshot?.modelId === null && prior?.sessionSettings?.modelId;
+  const settings = liveSnapshot ? liveSnapshot.sessionSettings : unconfirmedModel ? undefined : prior?.sessionSettings;
+  const modelId = settings?.modelId;
+  const priorContextModelId = prior?.contextModelId === undefined ? prior?.sessionSettings?.modelId : prior.contextModelId;
+  const context = liveSnapshot
+    ? liveSnapshot.context ?? (!liveSnapshot.contextInvalidated && modelId && modelId === priorContextModelId ? prior?.context : undefined)
+    : prior?.context;
+  const contextModelId = liveSnapshot?.context ? modelId : priorContextModelId;
+  return { settings, usage: validSessionContext(context) ? { context, modelId: contextModelId } : null,
+    checkingSession: Boolean(remoteQuery && !remoteChecked && !liveSnapshot),
+    sessionBusy: Boolean(liveAssignmentId || (sameSession && remote.state)),
+    guardedModelId: remoteChecked && !remote.checkFailed ? remote.modelId : null,
+    refreshSession: () => wake.current?.() };
+}
+
+function ComposerContextProgress({ context }) {
+  const percentage = Math.round(context.used / context.size * 100);
+  const detail = `上下文占用 ${context.used.toLocaleString("zh-CN")} / ${context.size.toLocaleString("zh-CN")} token`;
+  return <span className="composer-context" title={`${detail} · ${percentage}%`}>
+    <span aria-hidden="true">上下文 {percentage}%</span>
+    <progress aria-label="上下文占用" aria-valuetext={`${percentage}%，${detail}`}
+      value={Math.min(context.used, context.size)} max={context.size} />
+  </span>;
+}
+
+function FastModeButton({ enabled, disabled, detail, onClick }) {
+  const label = enabled ? "关闭快速模式" : "开启快速模式";
+  return <button type="button" className="quiet composer-fast-mode" aria-label={label} aria-pressed={enabled}
+    title={detail ? `${label} · ${detail}` : label} disabled={disabled} onClick={onClick}>
+    <Zap size={16} aria-hidden="true" />
+  </button>;
+}
+
+function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open, setOverlay, initialSettings, inputRef,
+  feedbackStore, task, sessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, onValidation }) {
+  const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
   const choice = remembered?.scope === scope ? remembered : null;
   const trigger = useRef(null);
   const panelId = useId();
-  const [requested, setRequested] = useState(false);
   const [modelId, setModelId] = useState(choice?.modelId ?? initialSettings?.modelId ?? "");
   const [reasoningEffort, setReasoningEffort] = useState(choice?.reasoningEffort ?? initialSettings?.reasoningEffort ?? "");
   const [extraValues, setExtraValues] = useState(choice?.extraValues ?? initialSettings?.sessionOptions ?? {});
-  const [model, setModel] = useState(null);
-  const [result, setResult] = useState(null);
-  const [attempt, setAttempt] = useState(0);
-  const currentResult = result && result.modelId === modelId && result.attempt === attempt ? result : null;
-  const reasoning = currentResult?.reasoning;
-  const extras = currentResult?.extras ?? [];
-  const loading = requested && !currentResult;
-  const needsModel = resuming && !modelId;
+  const [retry, retryCatalog] = useState(0);
+  const { settings, usage, checkingSession, sessionBusy, guardedModelId, refreshSession } = useComposerTelemetry({ feedbackStore, task, toolId, sessionId,
+    pendingAssignmentId, projectId, canReadSessionTelemetry, pollWhileVisible, subscribe });
+  const catalogModelId = modelId || (resuming ? settings?.modelId : null);
+  const query = new URLSearchParams({ projectId, toolId });
+  if (!resuming) query.set("useProjectDefaults", "1");
+  const baseCatalogQuery = query.toString();
+  if (catalogModelId) query.set("modelId", catalogModelId);
+  const catalogQuery = query.toString();
+  const catalogGeneration = useSyncExternalStore(modelCatalogs.subscribe, modelCatalogs.getGeneration);
+  const entry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(catalogQuery));
+  const modelList = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.getModels(baseCatalogQuery));
+  const catalog = entry?.expiresAt > Date.now() ? entry.data : undefined;
+  const models = catalog?.model ?? modelList;
+  const reasoning = catalog?.reasoning;
+  const extras = catalog?.extras ?? [];
+  const loading = !catalog && !entry?.error;
+  const needsModel = resuming && !catalogModelId;
   const chosenExtras = useMemo(() => Object.entries(extraValues).filter(([, value]) => value), [extraValues]);
+  const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
+  const waitingToPrefetch = checkingSession && !modelId && !open;
   const selectionLabels = useMemo(() => {
     const saved = modelChoices.get(draftKey);
     const previous = saved?.scope === scope ? saved : null;
     const labels = previous?.modelId === modelId ? previous?.labels : undefined;
     return {
-      model: optionLabel(model, modelId) ?? labels?.model,
-      reasoning: optionLabel(currentResult?.reasoning, reasoningEffort) ??
+      model: optionLabel(models, modelId) ?? labels?.model,
+      reasoning: optionLabel(reasoning, reasoningEffort) ??
         (previous?.reasoningEffort === reasoningEffort ? labels?.reasoning : undefined),
       extras: Object.fromEntries(chosenExtras.map(([id, value]) => {
-        const option = currentResult?.extras?.find(item => item.id === id);
+        const option = extras.find(item => item.id === id);
         const name = extraOptionLabels[id] ?? option?.label ?? id;
         const valueLabel = optionLabel(option, value);
         const previousLabel = previous?.extraValues[id] === value ? labels?.extras[id] : undefined;
         return [id, valueLabel ? `${name} ${valueLabel}` : previousLabel ?? `${name} ${value}`];
       })),
     };
-  }, [modelChoices, draftKey, scope, model, modelId, currentResult, reasoningEffort, chosenExtras]);
+  }, [modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras]);
 
   useLayoutEffect(() => {
     if (modelId || reasoningEffort || chosenExtras.length) {
@@ -569,88 +697,173 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
   }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues, chosenExtras, selectionLabels]);
 
   useEffect(() => {
-    if (!requested) return;
-    const controller = new AbortController();
-    const query = new URLSearchParams({ projectId, toolId });
-    if (modelId) query.set("modelId", modelId);
-    else if (!resuming) query.set("useProjectDefaults", "1");
-    api(`/api/tool-options?${query}`, {
-      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
-    }).then(data => {
-      if (controller.signal.aborted) return;
-      setModel(data.model);
-      setResult({ modelId, attempt, reasoning: data.reasoning, extras: data.extras ?? [] });
-    }).catch(error => {
-      if (!controller.signal.aborted) setResult({ modelId, attempt, error: error.message });
-    });
-    return () => controller.abort();
-  }, [projectId, toolId, requested, modelId, attempt, resuming]);
+    if (busy || waitingToPrefetch) return;
+    let active = true;
+    let timer;
+    function refresh(background = !open && !explicitSettings) {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      const remaining = (modelCatalogs.get(catalogQuery)?.expiresAt ?? 0) - Date.now();
+      if (remaining > 0) {
+        timer = setTimeout(() => refresh(!open), remaining);
+        return;
+      }
+      modelCatalogs.load(api, baseCatalogQuery, catalogQuery, background).then(() => {
+        if (active) {
+          clearTimeout(timer);
+          const expiresAt = modelCatalogs.get(catalogQuery)?.expiresAt;
+          if (expiresAt) timer = setTimeout(() => refresh(!open), Math.max(0, expiresAt - Date.now()));
+        }
+      }).catch(error => {
+        if (active && background && error.status === 409) {
+          clearTimeout(timer);
+          timer = setTimeout(() => refresh(true), 5000);
+        }
+        if (active && open && catalogQuery !== baseCatalogQuery && !modelCatalogs.getModels(baseCatalogQuery)) {
+          void modelCatalogs.load(api, baseCatalogQuery, baseCatalogQuery, false).catch(() => {});
+        }
+      });
+    }
+    const onVisibility = () => refresh();
+    if (open || explicitSettings) refresh();
+    else timer = setTimeout(refresh, 150);
+    window.addEventListener("focus", onVisibility);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      window.removeEventListener("focus", onVisibility);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [api, modelCatalogs, baseCatalogQuery, catalogQuery, open, busy, explicitSettings, retry, waitingToPrefetch, catalogGeneration]);
 
   function chooseModel(value) {
     setModelId(value);
     setReasoningEffort("");
-    setExtraValues({});
-    setResult(null);
+    setExtraValues(previous => previous["fast-mode"] ? { "fast-mode": previous["fast-mode"] } : {});
   }
 
-  const modelLabel = (selectionLabels.model ?? modelId) || (resuming ? "沿用模型" : "默认模型");
-  const selectedSettings = [
-    ...(reasoningEffort ? [{
-      id: "reasoningEffort", label: `推理强度 ${selectionLabels.reasoning ?? reasoningEffort}`,
-    }] : []),
-    ...chosenExtras.map(([id]) => ({ id, label: selectionLabels.extras[id] })),
-  ];
-  const label = ["模型与推理", modelLabel, ...selectedSettings.map(item => item.label)].join(" · ");
   const defaultLabel = resuming ? "沿用会话设置" : "项目或工具默认";
-  const defaultModelLabel = !resuming && !modelId && currentResult && !currentResult.error
-    ? optionLabel(model, model?.currentValue) : undefined;
+  const changingSessionModel = resuming && modelId && modelId !== settings?.modelId;
+  const observedModel = resuming ? settings?.modelId : catalog?.model?.currentValue;
+  const observedReasoning = resuming && !changingSessionModel ? settings?.reasoningEffort
+    : catalog?.projectReasoningEffort || reasoning?.currentValue;
+  const speed = extras.find(item => item.id === "fast-mode");
+  const explicitSpeed = extraValues["fast-mode"];
+  const speedValue = explicitSpeed || (resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue);
+  const binarySpeed = speed?.choices.length === 2 && optionAllows(speed, "on") && optionAllows(speed, "off");
+  const canSwitchSpeed = Boolean(!needsModel && binarySpeed);
+  const fastEnabled = speedValue === "on" && (binarySpeed || !catalog);
+  const invalidModel = Boolean(modelId && catalog && !optionAllows(catalog.model, modelId));
+  const invalidReasoning = Boolean(reasoningEffort && catalog && !optionAllows(reasoning, reasoningEffort));
+  const invalidExtras = catalog ? chosenExtras.filter(([id, value]) =>
+    !optionAllows(extras.find(item => item.id === id), value)).map(([id]) => id) : [];
+  const invalidSettings = invalidModel || invalidReasoning || invalidExtras.length > 0;
+  const validatingInheritedSettings = resuming && !modelId && explicitSettings;
+  const unconfirmedInheritedModel = validatingInheritedSettings && !checkingSession &&
+    (!guardedModelId || guardedModelId !== settings?.modelId);
+  const validation = !explicitSettings ? "" : validatingInheritedSettings && sessionBusy
+    ? "请等当前会话派发结束，再发送自选档位。"
+    : unconfirmedInheritedModel ? "无法确认当前会话模型。请核对会话、选择模型或恢复沿用。"
+    : !catalog || (checkingSession && !modelId)
+    ? entry?.error ? "无法验证本轮设置。请重试或恢复默认设置。" : "正在验证本轮设置…"
+    : needsModel ? "无法确认会话模型。请选择模型或恢复沿用。"
+      : invalidSettings ? "所选设置在当前模型上不可用。请重新选择。" : "";
+  useLayoutEffect(() => {
+    onValidation({ scope, message: validation });
+  }, [onValidation, scope, validation]);
+  const missingValue = catalog ? "工具未上报" : loading ? "读取中" : "未识别";
+  const observedModelLabel = optionLabel(models, observedModel) || observedModel;
+  const observedReasoningLabel = optionLabel(reasoning, observedReasoning) || observedReasoning;
+  const modelLabel = modelId ? selectionLabels.model ?? modelId : observedModelLabel || (resuming ? "沿用模型" : "默认模型");
+  const reasoningLabel = reasoningEffort ? selectionLabels.reasoning ?? reasoningEffort : observedReasoningLabel || missingValue;
+  const visibleExtras = chosenExtras.filter(([id]) => id !== "fast-mode");
+  const customSpeedLabel = speed && !binarySpeed && speedValue ? optionLabel(speed, speedValue) ?? speedValue : null;
+  const visibleSettings = [{ id: "reasoningEffort", label: `推理强度 ${reasoningLabel}` },
+    ...(customSpeedLabel ? [{ id: "fast-mode", label: `速度 ${customSpeedLabel}` }] : []),
+    ...visibleExtras.map(([id]) => ({ id, label: selectionLabels.extras[id] }))];
+  const label = ["模型与推理", modelLabel, ...visibleSettings.map(item => item.label)].join(" · ");
+  const speedDetail = canSwitchSpeed
+    ? optionLabel(speed, speedValue) || (!speedValue ? "工具未上报" : undefined)
+    : (speedValue || speed || catalog) ? "未识别" : missingValue;
+  const context = usage && (!modelId || modelId === usage.modelId) ? usage.context : null;
+  const status = (fastEnabled || context || validation) && <>
+    {validation && <span role="status">{validation}</span>}
+    {context && <ComposerContextProgress context={context} />}
+    {fastEnabled && <FastModeButton enabled disabled={busy || !canSwitchSpeed} detail={speedDetail} onClick={() => changeFastMode(false)} />}
+  </>;
   function close(restoreFocus) {
     setOverlay(null);
     if (restoreFocus) trigger.current?.focus({ preventScroll: true });
   }
+  function changeFastMode(enabled) {
+    setExtraValues(previous => ({ ...previous, "fast-mode": enabled ? "on" : "off" }));
+    close(true);
+  }
+  function resetUnavailableSettings() {
+    if (!catalog || invalidModel || needsModel || unconfirmedInheritedModel) {
+      setModelId("");
+      setReasoningEffort("");
+      setExtraValues({});
+      return;
+    }
+    if (invalidReasoning) setReasoningEffort("");
+    setExtraValues(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !invalidExtras.includes(id))));
+  }
 
-  return <div className="model-picker" data-configured={Boolean(modelId || selectedSettings.length) || undefined}>
+  return <div className="model-picker">
     <button ref={trigger} type="button" className="model-picker-toggle" aria-expanded={open}
       aria-controls={open ? panelId : undefined} disabled={busy}
       aria-label={label} title={label}
-      onClick={() => { setOverlay(open ? null : "model"); setRequested(true); }}>
+      onClick={() => setOverlay(open ? null : "model")}>
       <span className="model-picker-summary">
         <span>{modelLabel}</span>
-        {selectedSettings.map(item => <span className="model-picker-setting" key={item.id}>
+        {visibleSettings.map(item => <span className="model-picker-setting" key={item.id}>
           <span aria-hidden="true">· </span>{item.label}
         </span>)}
       </span>
       <ChevronDown className="model-picker-arrow" size={12} aria-hidden="true" />
     </button>
+    {statusHost && status && createPortal(status, statusHost)}
     {modelId && <input type="hidden" name="modelId" value={modelId} />}
     {reasoningEffort && <input type="hidden" name="reasoningEffort" value={reasoningEffort} />}
+    {validatingInheritedSettings && guardedModelId &&
+      <input type="hidden" name="expectedSessionModelId" value={guardedModelId} />}
     {chosenExtras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
     {open && <ComposerPopover anchor={trigger} aboveAnchor={inputRef} id={panelId} label="模型与推理设置" kind="model"
       className="model-picker-panel" onClose={close}>
       <div className="model-panel-header">
         <strong>模型与推理</strong>
-        <button type="button" className="quiet composer-popover-close" aria-label="关闭模型设置"
-          onClick={() => close(true)}>关闭</button>
+        <div className="model-panel-actions">
+          {!fastEnabled && binarySpeed && <FastModeButton enabled={false} disabled={busy || !canSwitchSpeed} detail={speedDetail}
+            onClick={() => changeFastMode(true)} />}
+          <button type="button" className="quiet composer-popover-close" aria-label="关闭模型设置"
+            onClick={() => close(true)}>关闭</button>
+        </div>
       </div>
-      {(model || reasoning || extras.length > 0) && <div className="model-options-grid">
-        {model && <ConfigurationSelect label="模型" option={model} value={modelId} disabled={busy}
-          defaultLabel={resuming ? "沿用会话模型" : defaultModelLabel ? `${defaultLabel} · ${defaultModelLabel}` : defaultLabel}
+      {(models || reasoning || extras.length > 0) && <div className="model-options-grid">
+        {models && <ConfigurationSelect label="模型" option={models} value={modelId} disabled={busy}
+          defaultLabel={resuming ? "沿用会话模型" : !modelId && observedModelLabel ? `${defaultLabel} · ${observedModelLabel}` : defaultLabel}
           onChange={chooseModel} />}
-        {reasoning && <ConfigurationSelect label="推理强度" option={reasoning}
-          value={reasoningEffort} disabled={busy || needsModel} onChange={setReasoningEffort}
-          defaultLabel={needsModel ? "沿用会话推理强度" : resuming ? "由工具决定" : defaultLabel}
-          hint={needsModel && model ? "选择模型后可调整推理强度。" : undefined} />}
-        {extras.map(item => <ConfigurationSelect key={item.id} label={extraOptionLabels[item.id] ?? item.label} option={item}
-          value={extraValues[item.id] ?? ""} defaultLabel={resuming ? "保持当前设置" : "工具默认"} disabled={busy}
+        {reasoning && <ReasoningOptions option={reasoning} value={reasoningEffort} disabled={busy}
+          needsModel={needsModel} onChange={setReasoningEffort}
+          defaultLabel={resuming ? changingSessionModel ? "由工具决定" : "沿用会话推理强度" : defaultLabel} />}
+        {extras.filter(item => item.id !== "fast-mode" || !binarySpeed).map(item => <ConfigurationSelect key={item.id}
+          label={extraOptionLabels[item.id] ?? item.label} option={item}
+          value={extraValues[item.id] ?? ""} defaultLabel={resuming ? "保持当前设置" : "工具默认"} disabled={busy || needsModel}
           onChange={value => setExtraValues(previous => ({ ...previous, [item.id]: value }))} />)}
       </div>}
-      {loading ? <p className="muted" role="status">正在读取可用选项…</p> : currentResult?.error ? <div className="model-picker-error">
-        <p className="muted" role="alert">{currentResult.error}</p>
-        <button type="button" className="quiet" disabled={busy} onClick={() => setAttempt(value => value + 1)}>重试</button>
+      {unconfirmedInheritedModel && sessionId && canReadSessionTelemetry &&
+        <button type="button" className="quiet" disabled={busy} onClick={refreshSession}>重新核对会话</button>}
+      {(invalidSettings || (validation && (entry?.error || needsModel || unconfirmedInheritedModel))) && <button type="button" className="quiet" disabled={busy}
+        onClick={resetUnavailableSettings}>恢复可用设置</button>}
+      {loading ? <p className="muted" role="status">正在读取可用选项…</p> : entry?.error ? <div className="model-picker-error">
+        <p className="muted" role="alert">{entry.error.message || "读取工具选项失败"}</p>
+        <button type="button" className="quiet" disabled={busy} onClick={() => retryCatalog(value => value + 1)}>重试</button>
       </div> : <>
-        {!model && !reasoning && <p className="muted">模型与推理强度{defaultLabel}。</p>}
-        {model && !reasoning && <p className="muted">推理强度{defaultLabel}。</p>}
-        {!model && reasoning && <p className="muted">模型{defaultLabel}。</p>}
+        {!models && !reasoning && <p className="muted">模型与推理强度{defaultLabel}。</p>}
+        {models && !reasoning && <p className="muted">推理强度{defaultLabel}。</p>}
+        {!models && reasoning && <p className="muted">模型{defaultLabel}。</p>}
       </>}
     </ComposerPopover>}
   </div>;
@@ -701,9 +914,10 @@ function DispatchForm({
   forkSourceRefreshing, refreshForkSource,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
-  newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession,
+  newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
+  feedbackStore, canReadSessionTelemetry,
 }) {
-  const { api, dispatchChoices, draftJournal, hasDraftImageRoom, subscribe } = useContext(WorkspaceContext);
+  const { api, dispatchChoices, draftJournal, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
   const choiceKey = task?.taskId ?? null;
   const savedChoice = dispatchChoices.get(choiceKey);
   const availableTools = tools.filter(tool => tool.available);
@@ -726,6 +940,8 @@ function DispatchForm({
   const selectedProject = choice.project;
   const [modelRevision, refreshModel] = useState(0);
   const [overlay, setActiveOverlay] = useState(null);
+  const [modelStatusHost, setModelStatusHost] = useState(null);
+  const [modelValidation, setModelValidation] = useState(null);
   const [imageCheck, setImageCheck] = useState(null);
   const [textCheck, setTextCheck] = useState(null);
   const [preview, setPreview] = useState(null);
@@ -824,7 +1040,13 @@ function DispatchForm({
   const sessionId = recovered?.sessionId ?? choice.sessionId;
   const chooseSession = changes => recovered ? updateRecovery(draftKey, changes) : chooseDispatch(changes);
   const checkingImage = imageCheck === draftKey;
-  const toolId = forkFrom?.item.toolId ?? resumeFrom?.item.toolId ?? handoffToolId ?? recovered?.toolId ?? choice.tool;
+  const selectedToolId = forkFrom?.item.toolId ?? resumeFrom?.item.toolId ?? handoffToolId ?? recovered?.toolId ?? choice.tool;
+  const awaitingRecent = sessionMode === "recent" && waitingForRecent && !recentChanged &&
+    !dispatchSource && !selectedResult && !handoffRecovery && !sessionId
+    ? waitingForRecent : null;
+  const pendingRecent = awaitingRecent && liveStates.has(awaitingRecent.state) &&
+    (!selectedToolId || selectedToolId === awaitingRecent.toolId) ? awaitingRecent : null;
+  const toolId = selectedToolId || pendingRecent?.toolId;
   const tool = availableTools.find(tool => tool.id === toolId);
   const toolAvailable = Boolean(tool);
   const project = projects.find(project => project.id === projectId);
@@ -847,18 +1069,49 @@ function DispatchForm({
   const missingRecentSession = sessionMode === "recent" && !entry && !selectedResult && !forkRequested && !handoffRecovery;
   const action = forkRequested ? "分叉续聊" : selectedResult ? "交接" : entry || pickingSession ? "续聊"
     : handoffRecovery ? "新会话" : "派发";
-  const activeAssignment = task?.assignments.find(item => liveStates.has(item.state))
-    ?? task?.assignments.find(item => item.state === "queued");
+  const targetSessionId = forkRequested ? forkFrom?.item.forkTargetSessionId
+    : entry?.sessionId ?? (pickingSession ? sessionId : null);
+  const telemetrySessionId = !missingSource && (!forkRequested || forkFrom?.item.forkStatus === "created")
+    ? targetSessionId : null;
+  const [sessionOccupancy, setSessionOccupancy] = useState(null);
+  const wakeSessionOccupancy = useRef(null);
+  const previousQueueSnapshotAt = useRef(queueSnapshotAt);
+  const occupancyKey = toolId && targetSessionId && !missingSource ? JSON.stringify([toolId, targetSessionId]) : null;
+  useEffect(() => {
+    if (!occupancyKey) return;
+    const query = new URLSearchParams({ toolId, sessionId: targetSessionId });
+    return pollWhileVisible(async (read, signal) => {
+      try {
+        const { state } = await read(`/api/queue/session?${query}`);
+        if (!signal.aborted) setSessionOccupancy({ key: occupancyKey, state });
+      } catch {
+        if (!signal.aborted) setSessionOccupancy(null);
+      }
+    }, wakeSessionOccupancy);
+  }, [pollWhileVisible, occupancyKey, toolId, targetSessionId]);
+  useEffect(() => {
+    if (previousQueueSnapshotAt.current !== queueSnapshotAt) wakeSessionOccupancy.current?.();
+    previousQueueSnapshotAt.current = queueSnapshotAt;
+  }, [queueSnapshotAt]);
+  const queuedForSession = occupancyKey && task?.assignments.some(item =>
+    item.state === "queued" && item.toolId === toolId && item.targetSessionId === targetSessionId);
+  const occupied = (sessionOccupancy?.key === occupancyKey ? sessionOccupancy.state : null) ??
+    (queuedForSession ? "queued" : null);
   const sendLabel = forkRequested ? forkFrom?.item.forkStatus === "created" ? "发送到分支" : "确认分叉并发送"
-    : action === "续聊" ? "发送消息" : activeAssignment && action === "派发" ? "排队下一轮" : `提交${action}`;
-  const sendState = submitting ? "submitting" : activeAssignment?.state ?? "ready";
-  const SendIcon = submitting ? LoaderCircle : activeAssignment ? Clock : ArrowUp;
-  const sendHint = submitting ? "正在提交" : [activeAssignment && statusNames[activeAssignment.state], sendLabel, "Enter", "Ctrl+Enter 换行"]
+    : action === "续聊" ? "发送消息" : `提交${action}`;
+  const sendState = submitting ? "submitting" : occupied ?? "ready";
+  const SendIcon = submitting ? LoaderCircle : occupied ? Clock : ArrowUp;
+  const sendHint = submitting ? "正在提交" : [occupied && statusNames[occupied], sendLabel, "Enter", "Ctrl+Enter 换行"]
     .filter(Boolean).join(" · ");
+  const recentSessionId = awaitingRecent?.targetSessionId ?? (automaticResume ? entry?.sessionId : null);
+  const recentAnchor = (recentSessionId && task?.assignments.find(item =>
+    item.toolId === toolId && item.sessionId === recentSessionId && item.canResume !== false))
+    || awaitingRecent || (automaticResume ? entry : null);
   const modelScope = JSON.stringify([
-    projectId, toolId, action, entry?.assignmentId, selectedResult?.resultId, pickingSession ? sessionId : "",
-    forkRequested ? recovered?.key : "",
+    projectId, toolId, recentAnchor ? "最近会话" : action, recentAnchor?.assignmentId ?? targetSessionId,
+    selectedResult?.resultId, forkRequested ? recovered?.key : "",
   ]);
+  const modelBlocked = Boolean(modelValidation?.scope === modelScope && modelValidation.message);
   const overlayScope = JSON.stringify([modelScope, modelRevision, draftRestoreGenerations.current.get(draftKey)]);
   const activeOverlay = overlay?.scope === overlayScope ? overlay.kind : null;
   const setOverlay = kind => setActiveOverlay(kind ? { scope: overlayScope, kind } : null);
@@ -962,8 +1215,10 @@ function DispatchForm({
     {projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
       draftKey={draftKey} projectId={projectId} toolId={toolId}
       initialSettings={forkRequested ? recovered?.input : undefined}
-      resuming={action === "续聊" || forkRequested} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
-      inputRef={inputRef} />}
+      resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
+      inputRef={inputRef} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
+      pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
+      statusHost={modelStatusHost} onValidation={setModelValidation} />}
   </>;
 
   const draftControls = "indexedDB" in window && <>
@@ -1089,7 +1344,7 @@ function DispatchForm({
       const fields = { toolId, instruction: form.get("instruction") };
       const draft = drafts.current.get(draftKey);
       if (preview || busy || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
-        (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked ||
+        (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked || modelBlocked ||
         (draft?.image && imageCapability === false)) return;
       if (!fields.instruction?.trim()) {
         inputRef.current?.setCustomValidity("请输入派发指令。");
@@ -1117,8 +1372,10 @@ function DispatchForm({
       }
       const modelId = form.get("modelId");
       const reasoningEffort = form.get("reasoningEffort");
+      const expectedSessionModelId = form.get("expectedSessionModelId");
       if (modelId) fields.modelId = modelId;
       if (reasoningEffort) fields.reasoningEffort = reasoningEffort;
+      if (expectedSessionModelId) fields.expectedSessionModelId = expectedSessionModelId;
       const sessionOptions = Object.fromEntries([...form].filter(([name]) => name.startsWith("sessionOption:"))
         .map(([name, value]) => [name.slice("sessionOption:".length), value]));
       if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
@@ -1194,10 +1451,11 @@ function DispatchForm({
             onClick={showPreview}><Eye size={18} aria-hidden="true" /></button>}
           <button type="submit" className="send-button composer-icon-button" title={sendHint} aria-label={sendLabel}
             aria-busy={submitting || undefined} aria-keyshortcuts="Enter Meta+Enter" data-state={sendState}
-            disabled={submitting || busy || !usable || !projectAvailable || !toolAvailable || imageBlocked || (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked}>
+            disabled={submitting || busy || !usable || !projectAvailable || !toolAvailable || imageBlocked || (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked}>
             <SendIcon size={18} aria-hidden="true" />
           </button>
         </div>} />
+      <div className="composer-model-status" ref={setModelStatusHost} />
       {preview && <HandoffPreview snapshot={preview} onClose={() => setPreview(null)} />}
       {usable && entry && !toolAvailable && <p className="muted">此会话的工具入口不可用。</p>}
       {!task && activeProjects.length === 0 && onManageProjects && !project?.archived &&
@@ -1287,7 +1545,7 @@ function Assignment({ item, label, source, resumeSource, forkSource, onSelect, c
         {item.resolution && <p className="muted">核对备注 {item.resolution}</p>}
         {item.cancelledAt && <p className="muted assignment-options">未执行</p>}
         {item.state === "queued" && <div className="actions">
-          <span className="muted assignment-options">等待工作机执行名额。</span>
+          <span className="muted assignment-options">等待调度。</span>
           <CancelQueued assignmentId={item.assignmentId} taskId={taskId}
             onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
         </div>}
@@ -1328,7 +1586,7 @@ function Assignment({ item, label, source, resumeSource, forkSource, onSelect, c
               note: fields.get("note"),
             }, "人工核对");
           }}>
-            <p className="muted">本轮执行结果未知。核对完成前，这台工作机不会领取后续派发。</p>
+            <p className="muted">本轮执行结果未知。核对完成前，受影响的派发将继续等待。</p>
             {item.startedAt && <p className="muted">启动时间 <time dateTime={item.startedAt}>
               {new Date(item.startedAt).toLocaleString()}</time></p>}
             {item.pid && <p className="muted">工作机记录的进程 PID {item.pid}</p>}
@@ -1337,7 +1595,7 @@ function Assignment({ item, label, source, resumeSource, forkSource, onSelect, c
               已在工作机核对旧执行及其写操作均已停止
             </label>
             <label>核对备注<input name="note" required maxLength={4096} /></label>
-            <button disabled={busy}>记录核对并释放执行名额</button>
+            <button disabled={busy}>记录核对</button>
           </form>
         )}
       </div>
@@ -1390,9 +1648,33 @@ function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, onSe
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
   open, onToggle, overviewQueuedCount }) {
-  const { workstation: { taskLink } } = useContext(WorkspaceContext);
+  const { pollWhileVisible, workstation: { taskLink } } = useContext(WorkspaceContext);
+  const [cursor, setCursor] = useState(null);
+  const [page, setPage] = useState(null);
+  const wakeQueuePage = useRef(null);
+  const snapshotAt = queue?.snapshotAt;
+  const hasMoreChecks = queue?.needsCheck.nextCursor != null;
+  useEffect(() => {
+    if (!open || cursor === null || !hasMoreChecks) return;
+    return pollWhileVisible(async (read, signal) => {
+      try {
+        const result = await read(`/api/queue/needs-check?cursor=${cursor}`);
+        if (signal.aborted) return;
+        if (result.items.length) setPage({ ...result, cursor });
+        else setCursor(null);
+      } catch {
+        if (!signal.aborted) setPage({ cursor, error: true });
+      }
+    }, wakeQueuePage);
+  }, [pollWhileVisible, open, cursor, hasMoreChecks]);
+  useEffect(() => { wakeQueuePage.current?.(); }, [snapshotAt]);
   if (!queue) return null;
-  const { occupant, queuedCount, head, snapshotAt } = queue;
+  const { occupants, needsCheck, needsCheckCount, queuedCount, head } = queue;
+  const paging = hasMoreChecks && cursor !== null;
+  const currentPage = paging && page?.cursor === cursor ? page : null;
+  const loading = paging && !currentPage;
+  const visibleChecks = paging ? currentPage : needsCheck;
+  const checks = visibleChecks?.items ?? [];
   function row(item, position) {
     const anchor = `assignment-${item.assignmentId}`;
     const project = projectNames.get(item.projectId) ?? item.projectId;
@@ -1405,21 +1687,36 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
       </a>
       {position ? <div className="queue-row-controls">
         <span className="muted">等待 {position}</span>
+        {item.blockerTaskId && item.blockerAssignmentId && <a className="muted" aria-label="查看阻塞此派发的待核对记录"
+          href={taskLink(item.blockerTaskId, `assignment-${item.blockerAssignmentId}`)}
+          onClick={event => onNavigate(event, item.blockerTaskId, false, `assignment-${item.blockerAssignmentId}`)}>待核对</a>}
         <CancelQueued assignmentId={item.assignmentId} taskId={item.taskId}
           onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
       </div> : <div className="queue-row-controls"><StatusBadge state={item.state} /></div>}
     </li>;
   }
-  return <details className="workstation-queue" open={open} onToggle={event => onToggle(event.currentTarget.open)}>
-    <summary>工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待</summary>
+  return <details className="workstation-queue" open={open} onToggle={event => {
+    const expanded = event.currentTarget.open;
+    if (!expanded) setCursor(null);
+    onToggle(expanded);
+  }}>
+    <summary>工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待
+      {needsCheckCount > 0 && ` · ${needsCheckCount} 条待核对`}</summary>
     {["offline", "busy"].includes(connection.state) && <p className="muted">
       {connection.state === "busy" ? "工作机请求繁忙" : "工作机已断开"} · 更新于 <time dateTime={snapshotAt}>
       {new Date(snapshotAt).toLocaleTimeString()}</time></p>}
-    {occupant || head.length ? <ul aria-label="工作机队列">
-      {occupant && row(occupant)}
+    {open && (checks.length || occupants.length || head.length ? <ul aria-label="工作机队列">
+      {checks.map(item => row(item))}
+      {occupants.map(item => row(item))}
       {head.map((item, index) => row(item, index + 1))}
-    </ul> : <p className="muted">工作机空闲</p>}
-    {queuedCount > head.length && <p className="muted">显示前 {head.length} 条，共 {queuedCount} 条。</p>}
+    </ul> : !paging && <p className="muted">工作机空闲</p>)}
+    {open && paging && <button type="button" className="quiet"
+      onClick={() => { setCursor(null); setPage(null); }}>返回首批待核对派发</button>}
+    {open && visibleChecks?.nextCursor != null &&
+      <button type="button" className="quiet" onClick={() => setCursor(visibleChecks.nextCursor)}>下一批待核对派发</button>}
+    {open && loading && <p role="status">正在加载待核对派发…</p>}
+    {open && currentPage?.error && <p role="alert">加载待核对派发失败，刷新时会重试。</p>}
+    {open && queuedCount > head.length && <p className="muted">显示前 {head.length} 条，共 {queuedCount} 条。</p>}
   </details>;
 }
 
@@ -1443,22 +1740,16 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
   </details>;
 }
 
-function TaskSidebar({ open, toolsPage, taskId, currentAssignment, projectNames, toolNames, bootstrap, connection,
+function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   pending, overviewTasks, queueOpen, onQueueToggle, overviewQueuedCount }) {
-  const { workstation } = useContext(WorkspaceContext);
+  const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink } = workstation;
   const [filter, setFilter] = useState("");
   const search = filter.trim().toLocaleLowerCase();
-  const blocker = bootstrap?.blockingAssignment;
   const groups = new Map();
-  for (const summary of bootstrap?.tasks ?? []) {
-    if (summary.taskId === blocker?.taskId) continue;
-    const entry = summary.taskId === taskId && currentAssignment
-      ? { ...summary, latestToolId: currentAssignment.toolId, latestState: currentAssignment.state,
-        latestCancelledAt: currentAssignment.cancelledAt }
-      : summary;
+  for (const entry of bootstrap?.tasks ?? []) {
     const project = projectNames.get(entry.projectId) ?? entry.projectId;
     const tool = toolNames.get(entry.latestToolId) ?? entry.latestToolId ?? "";
     if (search && ![entry.objective, project, tool].some(value => value.toLocaleLowerCase().includes(search))) continue;
@@ -1475,20 +1766,28 @@ function TaskSidebar({ open, toolsPage, taskId, currentAssignment, projectNames,
       </div>
       <div className="sidebar-actions">
         <a href={overviewLink} className="tools-nav" aria-current={overviewActive ? "page" : undefined}
-          onClick={event => followLink(event, onOpenOverview)}>总览</a>
-        <button type="button" className="quiet task-history-trigger" onClick={onSearchOverview}>搜索任务</button>
+          onClick={event => followLink(event, onOpenOverview)}>
+          <LayoutDashboard size={16} aria-hidden="true" />总览
+        </a>
+        <button type="button" className="quiet task-history-trigger" onClick={onSearchOverview}>
+          <Search size={16} aria-hidden="true" />搜索任务
+        </button>
         <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, onNewTask)}
           aria-current={!overviewActive && !taskId && !toolsPage ? "page" : undefined}>
           <Plus size={16} aria-hidden="true" />新任务
         </a>
         <a href={toolsLink} className={`tools-nav${toolsPage ? " is-current" : ""}`}
-          aria-current={toolsPage ? "page" : undefined} onClick={event => onNavigate(event, null, true)}>工具</a>
+          aria-current={toolsPage ? "page" : undefined} onClick={event => onNavigate(event, null, true)}>
+          <Wrench size={16} aria-hidden="true" />工具
+        </a>
         {onManageProjects && <button type="button" className="tools-nav project-manager-trigger" aria-haspopup="dialog"
-          onClick={onManageProjects}>项目管理</button>}
+          onClick={onManageProjects}><FolderOpen size={16} aria-hidden="true" />项目管理</button>}
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         <button type="button" className="quiet task-history-trigger" aria-haspopup="dialog"
-          aria-keyshortcuts="Meta+K Control+K" onClick={onOpenHistory}>任务历史</button>
+          aria-keyshortcuts="Meta+K Control+K" onClick={onOpenHistory}>
+          <History size={16} aria-hidden="true" />任务历史
+        </button>
         {!overviewTasks && <label className="task-search">
           <span className="sr-only">筛选最近任务</span>
           <Search className="search-mark" size={14} aria-hidden="true" />
@@ -1503,28 +1802,24 @@ function TaskSidebar({ open, toolsPage, taskId, currentAssignment, projectNames,
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />
         {overviewTasks ?? <nav aria-label="最近任务">
-          {blocker && <a href={taskLink(blocker.taskId)} className="task-link blocking-task"
-            onClick={event => onNavigate(event, blocker.taskId)} aria-current={blocker.taskId === taskId ? "page" : undefined}>
-            <span className="task-link-title">查看待核对的派发</span>
-            <StatusBadge state="needs_check" />
-          </a>}
           {bootstrap && !groups.size && <p className="muted sidebar-empty">
-            {search ? "没有匹配的任务" : blocker ? "暂无其他任务" : "暂无任务"}
+            {search ? "没有匹配的任务" : "暂无任务"}
           </p>}
           {[...groups].map(([id, entries]) => <section className="task-group" key={id}>
             <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small></h2>
-            {entries.map(entry => <a href={taskLink(entry.taskId)} className="task-link" key={entry.taskId}
-              onClick={event => onNavigate(event, entry.taskId)}
-              aria-current={entry.taskId === taskId ? "page" : undefined} title={entry.objective}>
-              <span className="task-link-title">{entry.objective}</span>
-              {entry.latestToolId && <small className="task-link-tool">
-                {toolNames.get(entry.latestToolId) ?? entry.latestToolId}
-              </small>}
-              {entry.latestState && <span className={`task-status-dot ${entry.latestCancelledAt ? "cancelled" : entry.latestState}`}
-                title={statusNames[entry.latestCancelledAt ? "cancelled" : entry.latestState]}>
-                <span className="sr-only">{statusNames[entry.latestCancelledAt ? "cancelled" : entry.latestState]}</span>
-              </span>}
-            </a>)}
+            {entries.map(entry => {
+              const status = { taskId: entry.taskId, assignmentId: entry.latestAssignmentId,
+                state: entry.latestCancelledAt ? "cancelled" : entry.latestState, updatedAt: entry.latestFinishedAt };
+              return <a href={taskLink(entry.taskId)} className="task-link" key={entry.taskId}
+                onClick={event => onNavigate(event, entry.taskId, false, "", status)}
+                aria-current={entry.taskId === taskId ? "page" : undefined} title={entry.objective}>
+                <span className="task-link-title">{entry.objective}</span>
+                {entry.latestToolId && <small className="task-link-tool">
+                  {toolNames.get(entry.latestToolId) ?? entry.latestToolId}
+                </small>}
+                <TaskStatusIndicator store={taskStatuses} status={status} />
+              </a>;
+            })}
           </section>)}
         </nav>}
       </div>
@@ -1626,18 +1921,16 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       availableResumeTools.has(item.toolId);
   }
   const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
-  const latestSession = automatic && project && !project.archived && !project.directoryUnavailable
-    ? task.assignments.findLast(canResumeAutomatically) : undefined;
+  const latestSessionIndex = automatic && project && !project.archived && !project.directoryUnavailable
+    ? task.assignments.findLastIndex(canResumeAutomatically) : -1;
+  const latestSession = latestSessionIndex >= 0 ? task.assignments[latestSessionIndex] : undefined;
   const autoSession = latestSession && pinnedSource
     ? task.assignments.find(item => item.assignmentId === pinnedSource.assignmentId && canResumeAutomatically(item)) : latestSession;
   const recentChanged = pinnedSource && latestSession &&
     (autoSession?.toolId !== latestSession.toolId || autoSession?.sessionId !== latestSession.sessionId);
-  const unresolved = automatic && task?.assignments.findLast(item => activeStates.has(item.state));
-  const unresolvedSource = unresolved?.resumeFromAssignmentId && task.assignments.find(item =>
-    item.assignmentId === unresolved.resumeFromAssignmentId && canResumeAutomatically(item));
-  const waitingForRecent = unresolved && !(autoSession && unresolvedSource &&
-    unresolved.toolId === autoSession.toolId && unresolvedSource.toolId === autoSession.toolId &&
-    unresolvedSource.sessionId === autoSession.sessionId);
+  const waitingForRecent = automatic && task?.assignments.findLast((item, index) =>
+    index > latestSessionIndex && activeStates.has(item.state) && (!autoSession || item.sessionTargetUnconfirmed ||
+      item.toolId !== autoSession.toolId || item.targetSessionId !== autoSession.sessionId));
   const automaticResume = Boolean(autoSession && !recentChanged && !waitingForRecent &&
     typeof task.version === "string" && task.version);
   const dispatchSource = automatic ? automaticResume ? { assignmentId: autoSession.assignmentId } : null
@@ -1700,7 +1993,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       pendingFeedback.current = null;
       pendingAnchor.current = null;
       focusTaskComposer.current = false;
-      feedbackStore.publish(null);
+      feedbackStore.publish(new Map());
       setTaskId(id);
       showTransientSource(client.dispatchSources.get(id));
       setEvidenceAssignment(null);
@@ -1752,9 +2045,10 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     }
   }
 
-  function followTaskLink(event, id, showTools = false, anchor = "") {
+  function followTaskLink(event, id, showTools = false, anchor = "", status) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
+    client.taskStatuses.dismiss(status);
     if (showTools) focusNewTask.current = false;
     else if (!id) focusNewTaskAfterRoute();
     else if (sidebarOpen) closeSidebar(true);
@@ -1771,13 +2065,12 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       try {
         const data = await read("/api/bootstrap");
         if (signal.aborted) return;
+        client.taskStatuses.observe(data.queue?.snapshotAt);
         setBootstrap(data);
         setConnectionError(null);
         if (followOverviewQueue) setOverviewQueueReady(true);
         if (!visible && !followOverviewQueue) return;
-        const active = data.queue
-          ? data.queue.occupant || data.queue.queuedCount > 0
-          : data.blockingAssignment || data.tasks.some(item => activeStates.has(item.latestState));
+        const active = data.queue.occupants.length > 0 || (data.queue.queuedCount > 0 && !data.queue.needsCheckCount);
         return active ? 3500 : 12000;
       } catch (error) {
         if (signal.aborted) return;
@@ -1794,8 +2087,17 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     let version;
     let resumeRevision;
     let readDetailRevision;
+    let active = false;
     let feedback = feedbackStore.getSnapshot();
     const path = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const pollFast = ({ state }) => liveStates.has(state) || state === "queued";
+    function keepRunning(snapshot, assignments) {
+      const running = assignments.filter(item => liveStates.has(item.state));
+      return new Map(running.flatMap(({ assignmentId }) => {
+        const entry = snapshot.get(assignmentId);
+        return entry?.taskId === taskId ? [[assignmentId, entry]] : [];
+      }));
+    }
     function publishFeedback(snapshot) {
       const pending = pendingFeedback.current;
       if (pending?.data.taskId === taskId) pending.snapshot = snapshot;
@@ -1807,46 +2109,45 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         if (version === undefined || detailRevision !== readDetailRevision) {
           const data = await read(path);
           if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
-          const running = data.assignments.find(item => liveStates.has(item.state));
-          if (!running || feedback?.assignmentId !== running.assignmentId || feedback.taskId !== taskId) feedback = null;
+          const running = data.assignments.some(item => liveStates.has(item.state));
+          feedback = keepRunning(feedback, data.assignments);
           pendingFeedback.current = { data, snapshot: feedback };
           setTask({ data, forkRefreshRequest });
           version = data.version;
           resumeRevision = data.resumeRevision;
           readDetailRevision = detailRevision;
           setTaskError(null);
-          if (!running) return data.assignments.some(item => activeStates.has(item.state)) ? 2500 : 12000;
+          active = data.assignments.some(pollFast);
+          if (!running) return active ? 2500 : 12000;
         }
-        const query = feedback?.taskId === taskId ? "?" + new URLSearchParams({
-          liveAssignmentId: feedback.assignmentId, liveRevision: feedback.revision,
-        }) : "";
-        const status = await read(path + "/status" + query);
+        const revisions = Array.from(feedback.values(), ({ assignmentId, revision }) => [assignmentId, revision]);
+        const query = new URLSearchParams();
+        if (revisions.length) query.set("liveRevisions", JSON.stringify(Object.fromEntries(revisions)));
+        const suffix = revisions.length ? `?${query}` : "";
+        const status = await read(`${path}/status${suffix}`);
         if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
-        let active = status.active;
-        let next = reconcileDispatchFeedback(feedback, taskId, status.live);
+        let next = reconcileTaskDispatchFeedback(feedback, taskId, status.liveAssignments);
         if (status.version !== version || status.resumeRevision !== resumeRevision) {
           const data = await read(path);
           if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
-          if (next && !data.assignments.some(item => item.assignmentId === next.assignmentId && liveStates.has(item.state))) {
-            next = null;
-          }
+          next = keepRunning(next, data.assignments);
           // Publish the snapshot after the new persisted cards commit, so a terminal result
           // replaces the preview without briefly clearing the active card's body.
           pendingFeedback.current = { data, snapshot: next };
           setTask({ data, forkRefreshRequest });
           version = data.version;
           resumeRevision = data.resumeRevision;
-          active = data.assignments.some(item => activeStates.has(item.state));
+          active = data.assignments.some(pollFast);
         } else {
           publishFeedback(next);
         }
         feedback = next;
         setTaskError(null);
-        return next ? 1000 : active ? 2500 : 12000;
+        return next.size ? 1000 : active ? 2500 : 12000;
       } catch (error) {
         if (signal.aborted || currentTaskId.current !== taskId) return;
-        if (feedback?.taskId === taskId && !feedback.stale) {
-          feedback = { ...feedback, stale: true };
+        if ([...feedback.values()].some(entry => !entry.stale)) {
+          feedback = new Map([...feedback].map(([id, entry]) => [id, entry.stale ? entry : { ...entry, stale: true }]));
           publishFeedback(feedback);
         }
         if (isLoginError(error)) setNeedsLogin(true);
@@ -2245,6 +2546,14 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       } else if (isLoginError(error)) {
         setNeedsLogin(true);
         report(workstation.targetBinding ? "请求已暂存。更新本机连接配置后可核对。" : "请求已暂存。重新登录后可核对。");
+      } else if (!checkingReceipt && error.fromApi && error.errorCode === "SESSION_SETTINGS_CHANGED") {
+        if (fresh && command.draft && drafts.current.get(command.draft.key)?.revision === command.draft.revision) {
+          removePending(command.key);
+          if (originStillOpen(origin)) setMessage(error.message);
+        } else {
+          updatePendingRecovery(command, "rejected");
+          report(`${error.message}。工作机未受理，可取回原派发草稿。`);
+        }
       } else if (recent && !checkingReceipt && error.status === 503 && error.errorCode === "AUTO_RESUME_UNVERIFIED") {
         report("暂时无法确认会话恢复能力。原请求仍待核对，可稍后重试。");
       } else if (recent && !checkingReceipt && [400, 404, 409, 422].includes(error.status)) {
@@ -2386,7 +2695,6 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? () => setProjectManagerOpen(true) : undefined;
-  const blocker = bootstrap?.blockingAssignment;
   const disableForms = connectionBlocked || Boolean(connectionError) || busy || pending.some(item => !canRestoreCommand(item));
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
@@ -2397,7 +2705,10 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const projectDispatchUnavailable = projects.some(project => project.id === projectId &&
     (project.archived || project.directoryUnavailable));
   const taskTitle = task?.objective ?? currentSummary?.objective;
-  const currentAssignment = task?.assignments.at(-1);
+  const currentAssignment = task && (task.assignments.findLast(item => liveStates.has(item.state))
+    ?? task.assignments.findLast(item => item.state === "needs_check")
+    ?? task.assignments.findLast(item => item.state === "queued")
+    ?? task.assignments.at(-1));
   const cancelledAt = currentAssignment ? currentAssignment.cancelledAt : currentSummary?.latestCancelledAt;
   const taskStatus = cancelledAt ? "cancelled" : currentAssignment?.state ?? currentSummary?.latestState;
   const currentPickerStatus = connectionBlocked || connectionError?.status === 403 ? "access-lost"
@@ -2507,8 +2818,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     requestAnimationFrame(() => evidenceTrigger.current?.focus({ preventScroll: true }));
   }
 
-  const awaitingCheck = Boolean(task?.assignments.some(item => item.state === "needs_check"));
-  const showComposer = visible && !toolsPage && bootstrap && (!taskId || task) && !awaitingCheck &&
+  const showComposer = visible && !toolsPage && bootstrap && (!taskId || task) &&
     (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source);
   useLayoutEffect(() => {
     if (!showComposer || !focusTaskComposer.current || !composerInput.current) return;
@@ -2520,6 +2830,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       aria-label={dispatchSource?.forkFromAssignmentId ? "分叉续聊" : selectedResult ? "交接结果"
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
       <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
+        feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
         selectedResult={selectedResult} sourceRange={dispatchSource?.range}
         useWholeResult={() => chooseSource({ resultId: selectedResult.resultId })}
         resumeFrom={resumeFrom} forkFrom={forkFrom} clearSource={() => chooseSource(null)}
@@ -2543,6 +2854,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         consumeRecoveryProject={value => setRecoveryProject(current => current === value ? null : current)}
         dispatchSource={dispatchSource} importFiles={importFiles} setImportFiles={setImportFiles} targetLabel={targetLabel}
         canHandoffMaterials={bootstrap?.handoffMaterials === true} canPreviewSession={bootstrap?.sessionPreview === true}
+        queueSnapshotAt={bootstrap?.queue.snapshotAt}
         onManageProjects={manageProjects} newTaskSeed={newTaskSeed} onConsumeNewTaskSeed={onConsumeNewTaskSeed}
         onDraftSourceChange={pinDraftSource}
         targetControl={<WorkstationPicker entries={selectableWorkstations.map(entry => entry.key === workstation.storageKey("")
@@ -2555,7 +2867,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   return (
     <>
       <PwaTitlebar target={targetLabel} connection={connection.label} />
-      <TaskSidebar open={sidebarOpen} toolsPage={toolsPage} taskId={taskId} currentAssignment={currentAssignment}
+      <TaskSidebar open={sidebarOpen} toolsPage={toolsPage} taskId={taskId}
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={overviewActive && overviewAccessLost ? null : bootstrap} connection={connection}
         onNavigate={followTaskLink} onOpenHistory={() => setHistoryOpen(true)}
@@ -2642,10 +2954,6 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
               copyWhenDisabled={Boolean(bindingError)} onSend={send}
               onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery}
               onCopyInstruction={copyText} />
-            {blocker && blocker.taskId !== taskId && <div className="notice" role="status">
-              <a href={taskLink(blocker.taskId)} onClick={event => followTaskLink(event, blocker.taskId)}>查看待核对的派发</a>
-              <p>核对前，后续派发将保持排队。</p>
-            </div>}
             {toolsPage ? bootstrap && <ToolCenter projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
               unlimitedExecution={assignmentStopping}
               submit={submit} busy={disableForms} reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />
@@ -2673,7 +2981,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
                 feedbackStore={feedbackStore} taskId={taskId}
                 workspaceScroll={workspaceScroll} stickToEnd={stickToEnd} onCancel={cancelAssignment}
                 onStop={assignmentStopping ? stopAssignment : undefined}
-                cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} dispatchUnavailable={projectDispatchUnavailable || awaitingCheck}
+                cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} dispatchUnavailable={projectDispatchUnavailable}
                 expanded={expanded} onExpand={() => {
                   stickToEnd.current = false;
                   setExpandedRounds(previous => new Map(previous).set(item.assignmentId, !expanded));
@@ -2739,7 +3047,7 @@ function launchUrl(value) {
   return url;
 }
 
-function Workspace() {
+export function Workspace() {
   const [initial] = useState(() => {
     const workstation = workstationScope(location.pathname, {
       targetBinding: document.querySelector('meta[name="windrose-target-binding"]')?.content,
@@ -3001,7 +3309,8 @@ function Workspace() {
     const add = entry => {
       const { workstation, name } = entry;
       const key = workstation.storageKey("");
-      entries.set(key, { ...entry, key, name: name ?? workstation.instanceId ?? "本机工作台", request: clientFor(workstation).api });
+      const { api, taskStatuses } = clientFor(workstation);
+      entries.set(key, { ...entry, key, name: name ?? workstation.instanceId ?? "本机工作台", request: api, taskStatuses });
     };
     if (localEntry) add(localEntry);
     const activeWorkstation = target?.client.workstation;
@@ -3020,6 +3329,7 @@ function Workspace() {
   }
 
   function onSnapshotsChange(next) {
+    for (const [key, snapshot] of next) clients.get(key)?.taskStatuses.observe(snapshot.snapshotAt);
     setSnapshots(previous => previous.size === next.size &&
       [...next].every(([key, snapshot]) => previous.get(key) === snapshot) ? previous : next);
   }
@@ -3039,9 +3349,10 @@ function Workspace() {
     return workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, "")) ?? overviewLink;
   }
 
-  function openOverviewTask(key, taskId, hash, query) {
+  function openOverviewTask(key, taskId, hash, query, item) {
     const entry = workstations.find(item => item.key === key);
     if (!entry) return;
+    entry.taskStatuses.dismiss(item);
     const anchor = hash?.replace(/^#/, "") || "";
     switchTo(entry, entry.workstation.taskLink(taskId, anchor), anchor && query ? { taskId, anchor, query } : null);
   }
@@ -3222,8 +3533,12 @@ function Workspace() {
         <span className="brand-mark" aria-hidden="true" />Windrose</a></div>
       <div className="sidebar-actions">
         <a href={overviewLink} className="tools-nav" aria-current={showOverview ? "page" : undefined}
-          onClick={event => followLink(event, openOverview)}>总览</a>
-        <button type="button" className="quiet task-history-trigger" onClick={searchOverview}>搜索任务</button>
+          onClick={event => followLink(event, openOverview)}>
+          <LayoutDashboard size={16} aria-hidden="true" />总览
+        </a>
+        <button type="button" className="quiet task-history-trigger" onClick={searchOverview}>
+          <Search size={16} aria-hidden="true" />搜索任务
+        </button>
         <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
           <Plus size={16} aria-hidden="true" />新任务
         </a>
@@ -3233,7 +3548,9 @@ function Workspace() {
     <main className="overview-frame" hidden={!showOverview}>
       <div className="overview-mobile-nav">
         <button type="button" className="sidebar-toggle quiet" aria-controls="task-sidebar"
-          aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(open => !open)}>工作台菜单</button>
+          aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(open => !open)}>
+          <PanelLeft size={14} aria-hidden="true" />工作台菜单
+        </button>
         {showOverview && pendingSource && <OverviewPendingShortcuts source={pendingSource} onOpen={switchTo}
           key={pendingSource.client.workstation.storageKey("")} />}
       </div>
@@ -3275,6 +3592,3 @@ function Workspace() {
       tabIndex={-1} onClick={() => setSidebarOpen(false)} />}
   </div>;
 }
-
-if (navigator.standalone === true) document.documentElement.classList.add("ios-standalone");
-createRoot(document.getElementById("root")).render(<Workspace />);

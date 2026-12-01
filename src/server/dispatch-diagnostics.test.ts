@@ -30,22 +30,25 @@ test("工具活动独立于正文更新，执行终态不明时可查回失败�
     const options = await started.promise;
     const path = `${host}/api/tasks/${taskId}`;
     const first = await (await fetch(`${path}/status`)).json();
-    assert.equal(first.live.stage, "running");
-    assert.equal(first.live.activity.status, "in_progress");
+    const firstLive = first.liveAssignments[0];
+    assert.equal(firstLive.stage, "running");
+    assert.equal(firstLive.activity.status, "in_progress");
 
     options.onActivity?.({ kind: "edit", status: "completed", at: "2026-11-27T00:00:02.000Z" });
-    const next = await (await fetch(`${path}/status?liveAssignmentId=${assignmentId}&liveRevision=${first.live.revision}`)).json();
+    const liveRevisions = JSON.stringify({ [assignmentId]: firstLive.revision });
+    const next = await (await fetch(`${path}/status?liveRevisions=${encodeURIComponent(liveRevisions)}`)).json();
+    const nextLive = next.liveAssignments[0];
     assert.equal(next.version, first.version);
-    assert.equal(next.live.revision, first.live.revision);
-    assert.equal(next.live.activity.status, "completed");
-    assert.equal(Object.hasOwn(next.live, "preview"), false);
+    assert.equal(nextLive.revision, firstLive.revision);
+    assert.equal(nextLive.activity.status, "completed");
+    assert.equal(Object.hasOwn(nextLive, "preview"), false);
 
     finish.resolve();
     for (let attempt = 0; attempt < 80; attempt++) {
       const { assignments } = await (await fetch(path)).json();
       if (assignments[0].state === "needs_check") {
         assert.equal(assignments[0].failureStage, "running");
-        assert.equal((await (await fetch(`${path}/status`)).json()).live, null);
+        assert.deepEqual((await (await fetch(`${path}/status`)).json()).liveAssignments, []);
         return;
       }
       await delay(20);

@@ -2,12 +2,12 @@ import { execFile } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { stat as fileStat } from "node:fs/promises";
-import { type IncomingMessage } from "node:http";
+import { readFile, stat as fileStat } from "node:fs/promises";
+import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { basename, dirname, resolve, isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { handoffMaterialByteLimit, isSourceRange } from "../handoff.ts";
 import { acquireProcessLock } from "../process-lock.ts";
@@ -19,7 +19,7 @@ import { activePreviousCwd, discoverToolDirectories, listToolSessions, readToolH
 import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
 import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
-import type { ToolTelemetry } from "../tools/telemetry.ts";
+import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import type { DiffCandidates } from "../tools/delivery-evidence.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
@@ -39,6 +39,7 @@ type Tool = ToolCommand & {
   previousLaunchPaths?: Record<string, string>;
 };
 const livePreviewLimit = 24 * 1024;
+const maxConcurrentExecutions = 4;
 const candidateTtlMs = 5 * 60_000;
 const candidateAssignmentsLimit = 16;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
@@ -52,6 +53,8 @@ type LiveDispatch = {
   truncated: boolean;
   preview: string;
   activity?: ToolActivity;
+  telemetry?: LiveToolTelemetry;
+  session?: { projectId: string; toolId: string; scope: string; id: string };
   stopController?: AbortController;
   stopRequested?: true;
   bytes: number;
@@ -108,6 +111,8 @@ type HandshakeSnapshot = {
 const toolStatusTtlMs = 60_000;
 type ToolSettingsSnapshot = Awaited<ReturnType<typeof readToolSettings>>;
 const toolSettingsTtlMs = 60_000;
+const toolSettingsMaxAgeMs = 5 * 60_000;
+const maxConcurrentSettingsProbes = 4;
 const toolSnapshotCacheLimit = 64;
 const imageUploadPath = "/api/projects/:id/input-images";
 const projectManagementPath = "/api/project-management";
@@ -172,6 +177,9 @@ function readHandoffMaterial(value: unknown): HandoffMaterialSelection {
 function readSettings(input: Record<string, unknown>): DispatchSettings {
   const settings: DispatchSettings = {};
   if (input.modelId != null) settings.modelId = text(input.modelId, "modelId", settingLimit);
+  if (input.expectedSessionModelId != null) {
+    settings.expectedSessionModelId = text(input.expectedSessionModelId, "expectedSessionModelId", settingLimit);
+  }
   if (input.reasoningEffort != null) {
     settings.reasoningEffort = text(input.reasoningEffort, "reasoningEffort", settingLimit);
   }
@@ -415,6 +423,15 @@ function imageUploadLimiter() {
 }
 
 export function createApp(config: ServiceConfig, options: {
+  dev?: {
+    databasePath: string;
+    indexPath: string;
+    transformIndex: (url: string, html: string) => Promise<string>;
+    createServer: (
+      handler: FastifyServerFactoryHandler,
+      isPrivateFile: (filename: string) => Promise<boolean>,
+    ) => Server;
+  };
   proxySecret?: string;
   remoteTls?: { certPath: string; keyPath: string };
   execute?: typeof runTool;
@@ -424,8 +441,30 @@ export function createApp(config: ServiceConfig, options: {
   onAvailable?: (remoteListening: boolean) => void;
   onRemoteDisabled?: () => void;
 } = {}) {
+  const dev = options.dev;
+  const databasePath = resolveDatabasePath(dev?.databasePath ?? config.databasePath);
+  const databaseFiles = new Set([databasePath, config.databasePath].filter(path => path !== ":memory:")
+    .flatMap(path => ["", "-wal", "-shm", "-journal"].map(suffix => path + suffix)));
+  async function isPrivateWebFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>) {
+    if (databaseFiles.has(resolve(filename)) ||
+        await isRemoteWorkstationCredentialFile(config.remoteWorkstations, filename, metadata)) return true;
+    try {
+      const candidate = metadata ?? await fileStat(filename);
+      for (const path of databaseFiles) {
+        const database = await fileStat(path).catch(() => null);
+        if (database?.dev === candidate.dev && database.ino === candidate.ino) return true;
+      }
+    } catch {
+      // Missing files are handled by the static route.
+    }
+    return false;
+  }
+
   const remote = remoteEndpoint(config, options.proxySecret);
-  const app = Fastify({ bodyLimit: 512 * 1024 });
+  const app = Fastify({
+    bodyLimit: 512 * 1024,
+    serverFactory: dev && (handler => dev.createServer(handler, isPrivateWebFile)),
+  });
   const remoteRequests = new WeakSet<IncomingMessage>();
   let remoteListener: ReturnType<typeof createHttpsServer> | undefined;
   if (remote) {
@@ -445,23 +484,6 @@ export function createApp(config: ServiceConfig, options: {
     }
   }
   const remoteStartup = remoteListener ? new AbortController() : undefined;
-  const databasePath = resolveDatabasePath(config.databasePath);
-  const databaseFiles = new Set(databasePath === ":memory:" ? [] :
-    ["", "-wal", "-shm", "-journal"].map(suffix => databasePath + suffix));
-  async function isPrivateWebFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>) {
-    if (databaseFiles.has(resolve(filename)) ||
-        await isRemoteWorkstationCredentialFile(config.remoteWorkstations, filename, metadata)) return true;
-    try {
-      const candidate = metadata ?? await fileStat(filename);
-      for (const path of databaseFiles) {
-        const database = await fileStat(path).catch(() => null);
-        if (database?.dev === candidate.dev && database.ino === candidate.ino) return true;
-      }
-    } catch {
-      // Missing files are handled by the static route.
-    }
-    return false;
-  }
   // Reserve the task database before running migrations or recovery, even when another port is used.
   const releaseDatabase = databasePath === ":memory:" ? undefined :
     acquireProcessLock(`${databasePath}.service-lock`, "同一数据库已有 Windrose 实例");
@@ -481,7 +503,7 @@ export function createApp(config: ServiceConfig, options: {
   const push = createPushService(store.push, vapidSubject, options.sendPush ?? sendBrowserPush);
   const execute = options.execute ?? runTool;
   const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();
-  const settingsSnapshots = new Map<string, { expiresAt: number; snapshot: ToolSettingsSnapshot }>();
+  const settingsSnapshots = new Map<string, { checkedAt: number; snapshot: ToolSettingsSnapshot }>();
   const sessionListProbes = new Map<string, ReturnType<typeof listToolSessions>>();
   const directoryProbes = new Map<string, ReturnType<typeof discoverToolDirectories>>();
   const discoveryCwd = process.cwd();
@@ -489,8 +511,9 @@ export function createApp(config: ServiceConfig, options: {
   let recovered = false;
   let wakeRequested = false;
   const reserveDirectImageUpload = imageUploadLimiter();
-  let live: LiveDispatch | undefined;
-  let worker: Promise<void> | undefined;
+  const live = new Map<string, LiveDispatch>();
+  const executions = new Set<Promise<void>>();
+  let scheduler: Promise<void> | undefined;
   let closingRemote: Promise<void> | undefined;
   const statusProbes = new Map<string, Promise<ToolStatusSnapshot>>();
   const handshakeSnapshots = new Map<string, { expiresAt: number; snapshot: HandshakeSnapshot }>();
@@ -583,141 +606,156 @@ export function createApp(config: ServiceConfig, options: {
   }
   remoteListener?.on("error", disableRemote);
 
-  async function drain() {
-    while (!closing) {
-      const assignment = await retryBusy(() => closing ? undefined : store.claim());
-      if (!assignment) return;
-      if (closing) return;
-      const { assignmentId } = assignment;
-      const stopController = new AbortController();
-      const current: LiveDispatch = {
-        taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
-        revision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", stopController,
-      };
-      live = current;
-      let accepting = true;
-      let result: Awaited<ReturnType<typeof runTool>>;
-      let scope: string;
-      let telemetry: ToolTelemetry | undefined;
-      let collectDiffs = false;
-      let unresolvedFork = false;
-      let resumeConflict = false;
-      try {
-        const task = store.task(assignment.taskId);
-        const project = projects.requireActive(task.projectId);
-        const tool = config.tools.find(tool => tool.id === assignment.toolId);
-        if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
-        const scopes = sessionScopes(project, tool);
-        scope = scopes.scope;
-        const session = store.assignmentSession(assignmentId);
-        const { timeoutMs, collectDiffs: requestedDiffs, ...settings } = store.assignmentSettings(assignmentId) ?? {};
-        collectDiffs = requestedDiffs === true && tool.id === "codex";
-        const forkRoot = session?.forkFromAssignmentId;
-        const requestedScope = forkRoot ? forkSessionScope(scope) : scope;
-        const requestedPreviousScope = forkRoot && scopes.previousScope
-          ? forkSessionScope(scopes.previousScope) : scopes.previousScope;
-        if (session && session.scope !== requestedScope && session.scope !== requestedPreviousScope) {
-          throw new Error("会话所属的项目目录或工具配置已变更");
-        }
-        if (forkRoot && tool.id !== "codex") throw new Error("此工具尚未开放复制会话历史");
-        const attempt = forkRoot ? store.forkAttempt(forkRoot) : undefined;
-        if (attempt && !attempt.branchSessionId) throw new Error(forkUnknownMessage);
-        const fork = forkRoot && !attempt ? {
-          onRequest: () => {
-            store.beginFork(forkRoot, assignmentId);
-            unresolvedFork = true;
-          },
-          onCreated: (branchSessionId: string) => {
-            store.recordFork(forkRoot, assignmentId, branchSessionId);
-            unresolvedFork = false;
-          },
-        } : undefined;
-        const requestedSessionId = attempt?.branchSessionId ?? session?.requestedSessionId;
-        const resume = session && requestedSessionId ? {
-          sessionId: requestedSessionId,
-          previouslyDelivered: Boolean(forkRoot ? session.forkDeliveredFromAssignmentId : session.resumeFromAssignmentId) &&
-            !attempt?.branchSessionId,
-          requireListed: Boolean(forkRoot) || !session.resumeFromAssignmentId ||
-            !store.hasLocallyStartedSession(task.taskId, tool.id, requestedSessionId,
-              session.resumeFromAssignmentId, scopes),
-        } : undefined;
-        const image = store.assignmentImage(assignmentId);
-        result = await execute(tool, {
-          cwd: project.cwd, previousCwd: project.previousCwd,
-          prompt: resume ? assignment.instruction : store.prompt(assignment, task.objective),
-          resume,
-          ...(fork ? { fork } : {}),
-          timeoutMs: timeoutMs ?? config.timeoutMs,
-          unlimitedExecution: true,
-          signal: stopController.signal,
-          settings,
-          ...(collectDiffs ? { collectDiffs: true } : {}),
-          ...(image ? { image } : {}),
-          onSpawn: pid => store.setPid(assignmentId, pid),
-          onReady: () => store.setRunning(assignmentId),
-          onStage: stage => { if (accepting && live === current) current.stage = stage; },
-          onVisibleText: chunk => { if (accepting && live === current) appendLiveText(current, chunk); },
-          onActivity: activity => { if (accepting && live === current) current.activity = activity; },
-          onTelemetry: sample => { telemetry = sample; },
-          onResumeFailure: diagnostic => {
-            resumeConflict = diagnostic.kind === "thread_active_writer" &&
-              (diagnostic.method === "session/resume" || diagnostic.method === "session/load");
-            console.warn(JSON.stringify({ event: "acp_resume_failed", at: new Date().toISOString(), assignmentId, ...diagnostic }));
-          },
-        });
-      } catch (error) {
-        accepting = false;
-        current.stopController = undefined;
-        const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
-        const unconfirmed = Boolean(failure?.mayStillBeRunning || failure?.requiresCheck);
-        const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
-        const stopped = stopController.signal.aborted &&
-          (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
-        let message = error instanceof Error ? error.message : "工具执行失败";
-        if (stopped) {
-          message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
-          if (unconfirmed) message += "，请核对本轮操作";
-        } else if (current.stopRequested && unconfirmed) {
-          message = `已请求停止执行，${message}`;
-        }
-        if (unresolvedFork) message = error instanceof UnconfirmedExitError
-          ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
-        await retryBusy(() => {
-          store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-            stopped ? "interrupted" : "failed", resumeConflict);
-          live = undefined;
-        });
-        push.wake();
-        continue;
+  async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
+    const { assignmentId } = assignment;
+    const stopController = new AbortController();
+    const current: LiveDispatch = {
+      taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
+      revision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", stopController,
+    };
+    live.set(assignmentId, current);
+    let accepting = true;
+    let result: Awaited<ReturnType<typeof runTool>>;
+    let scope: string;
+    let telemetry: ToolTelemetry | undefined;
+    let collectDiffs = false;
+    let unresolvedFork = false;
+    let resumeConflict = false;
+    try {
+      const task = store.task(assignment.taskId);
+      const project = projects.requireActive(task.projectId);
+      const tool = config.tools.find(tool => tool.id === assignment.toolId);
+      if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
+      const scopes = sessionScopes(project, tool);
+      scope = scopes.scope;
+      const session = store.assignmentSession(assignmentId);
+      const { timeoutMs, collectDiffs: requestedDiffs, ...settings } = store.assignmentSettings(assignmentId) ?? {};
+      collectDiffs = requestedDiffs === true && tool.id === "codex";
+      const forkRoot = session?.forkFromAssignmentId;
+      const requestedScope = forkRoot ? forkSessionScope(scope) : scope;
+      const requestedPreviousScope = forkRoot && scopes.previousScope
+        ? forkSessionScope(scopes.previousScope) : scopes.previousScope;
+      if (session && session.scope !== requestedScope && session.scope !== requestedPreviousScope) {
+        throw new Error("会话所属的项目目录或工具配置已变更");
       }
+      if (forkRoot && tool.id !== "codex") throw new Error("此工具尚未开放复制会话历史");
+      const attempt = forkRoot ? store.forkAttempt(forkRoot) : undefined;
+      if (attempt && !attempt.branchSessionId) throw new Error(forkUnknownMessage);
+      const fork = forkRoot && !attempt ? {
+        onRequest: () => {
+          store.beginFork(forkRoot, assignmentId);
+          unresolvedFork = true;
+        },
+        onCreated: (branchSessionId: string) => {
+          store.recordFork(forkRoot, assignmentId, branchSessionId);
+          unresolvedFork = false;
+          schedule();
+        },
+      } : undefined;
+      const requestedSessionId = attempt?.branchSessionId ?? session?.requestedSessionId;
+      const markLiveSession = (id: string) => { current.session = { projectId: project.id, toolId: tool.id, scope, id }; };
+      if (requestedSessionId && !fork) markLiveSession(requestedSessionId);
+      const resume = session && requestedSessionId ? {
+        sessionId: requestedSessionId,
+        previouslyDelivered: Boolean(forkRoot ? session.forkDeliveredFromAssignmentId : session.resumeFromAssignmentId) &&
+          !attempt?.branchSessionId,
+        requireListed: Boolean(forkRoot) || !session.resumeFromAssignmentId ||
+          !store.hasLocallyStartedSession(task.taskId, tool.id, requestedSessionId,
+            session.resumeFromAssignmentId, scopes),
+      } : undefined;
+      const image = store.assignmentImage(assignmentId);
+      result = await execute(tool, {
+        cwd: project.cwd, previousCwd: project.previousCwd,
+        prompt: resume ? assignment.instruction : store.prompt(assignment, task.objective),
+        resume,
+        ...(fork ? { fork } : {}),
+        timeoutMs: timeoutMs ?? config.timeoutMs,
+        unlimitedExecution: true,
+        signal: stopController.signal,
+        settings,
+        ...(collectDiffs ? { collectDiffs: true } : {}),
+        ...(image ? { image } : {}),
+        onSpawn: pid => store.setPid(assignmentId, pid),
+        onSession: sessionId => {
+          store.setExecutionSession(assignmentId, sessionId, scope);
+          markLiveSession(sessionId);
+        },
+        onReady: () => store.setRunning(assignmentId),
+        onStage: stage => { if (accepting) current.stage = stage; },
+        onVisibleText: chunk => { if (accepting) appendLiveText(current, chunk); },
+        onActivity: activity => { if (accepting) current.activity = activity; },
+        onLiveTelemetry: sample => { if (accepting) current.telemetry = sample; },
+        onTelemetry: sample => { telemetry = sample; },
+        onResumeFailure: diagnostic => {
+          resumeConflict = diagnostic.kind === "thread_active_writer" &&
+            (diagnostic.method === "session/resume" || diagnostic.method === "session/load");
+          console.warn(JSON.stringify({ event: "acp_resume_failed", at: new Date().toISOString(), assignmentId, ...diagnostic }));
+        },
+      });
+    } catch (error) {
       accepting = false;
       current.stopController = undefined;
-      const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
+      const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
+      const unconfirmed = Boolean(failure?.mayStillBeRunning || failure?.requiresCheck);
+      const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
+      const stopped = stopController.signal.aborted &&
+        (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
+      let message = error instanceof Error ? error.message : "工具执行失败";
+      if (stopped) {
+        message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
+        if (unconfirmed) message += "，请核对本轮操作";
+      } else if (current.stopRequested && unconfirmed) {
+        message = `已请求停止执行，${message}`;
+      }
+      if (unresolvedFork) message = error instanceof UnconfirmedExitError
+        ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
       await retryBusy(() => {
-        store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence);
-        if (collectDiffs && result.diffCandidates) {
-          if (handoffCandidates.size >= candidateAssignmentsLimit) {
-            const oldest = handoffCandidates.keys().next();
-            if (!oldest.done) discardHandoffCandidates(oldest.value);
-          }
-          const timer = setTimeout(() => discardHandoffCandidates(assignmentId), candidateTtlMs).unref();
-          handoffCandidates.set(assignmentId, { expiresAt: Date.now() + candidateTtlMs, value: result.diffCandidates, timer });
-        }
-        live = undefined;
+        store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
+          stopped ? "interrupted" : "failed", resumeConflict);
+        live.delete(assignmentId);
       });
       push.wake();
+      return;
+    }
+    accepting = false;
+    current.stopController = undefined;
+    const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
+    await retryBusy(() => {
+      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence);
+      if (collectDiffs && result.diffCandidates) {
+        if (handoffCandidates.size >= candidateAssignmentsLimit) {
+          const oldest = handoffCandidates.keys().next();
+          if (!oldest.done) discardHandoffCandidates(oldest.value);
+        }
+        const timer = setTimeout(() => discardHandoffCandidates(assignmentId), candidateTtlMs).unref();
+        handoffCandidates.set(assignmentId, { expiresAt: Date.now() + candidateTtlMs, value: result.diffCandidates, timer });
+      }
+      live.delete(assignmentId);
+    });
+    push.wake();
+  }
+
+  async function drain() {
+    while (!closing && executions.size < maxConcurrentExecutions) {
+      const assignment = await retryBusy(() => closing ? undefined : store.claim());
+      if (!assignment || closing) return;
+      const execution = executeAssignment(assignment).catch(stopAfterStorageFailure).finally(() => {
+        executions.delete(execution);
+        schedule();
+      });
+      executions.add(execution);
     }
   }
 
   function schedule() {
     if (closing) return;
     wakeRequested = true;
-    if (worker) return;
-    worker = Promise.resolve().then(() => {
+    if (scheduler) return;
+    scheduler = Promise.resolve().then(() => {
       wakeRequested = false;
       return drain();
     }).catch(stopAfterStorageFailure).finally(() => {
-      worker = undefined;
+      scheduler = undefined;
       if (wakeRequested) schedule();
     });
   }
@@ -917,12 +955,12 @@ export function createApp(config: ServiceConfig, options: {
   app.get("/api/bootstrap", async request => {
     const now = Date.now();
     const queue = store.queueSummary();
-    const { occupant } = queue;
     const entries = projects.list();
     return {
       projectManagement: canManageProjects(request),
       handoffMaterials: true,
       sessionPreview: true,
+      sessionTelemetry: true,
       assignmentStopping: true,
       projects: entries.map(project => {
         const { id, name, previousId, archived } = project;
@@ -946,9 +984,24 @@ export function createApp(config: ServiceConfig, options: {
       }),
       tasks: store.recentTasks(),
       queue,
-      blockingAssignment: occupant?.state === "needs_check"
-        ? { taskId: occupant.taskId, assignmentId: occupant.assignmentId } : null,
     };
+  });
+
+  app.get<{ Querystring: Record<string, unknown> }>("/api/queue/needs-check", { exposeHeadRoute: false }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    requireTrustedRead(request);
+    const cursor = request.query.cursor;
+    if (typeof cursor !== "string" || !/^[1-9]\d{0,15}$/.test(cursor) || !Number.isSafeInteger(Number(cursor))) {
+      throw new RequestError(400, "无效的待核对分页游标");
+    }
+    return store.queueNeedsCheck(Number(cursor));
+  });
+
+  app.get<{ Querystring: Record<string, unknown> }>("/api/queue/session", { exposeHeadRoute: false }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    requireTrustedRead(request);
+    const { toolId, sessionId } = request.query;
+    return { state: store.queueSessionState(text(toolId, "toolId", 128), text(sessionId, "sessionId", 1024)) ?? null };
   });
 
   app.get<{ Querystring: Record<string, unknown> }>("/api/overview", { exposeHeadRoute: false }, async (request, reply) => {
@@ -1121,7 +1174,7 @@ export function createApp(config: ServiceConfig, options: {
     return reply.code(receipt.status).send(receipt.body);
   });
 
-  app.get<{ Params: { id: string }; Querystring: { liveAssignmentId?: string; liveRevision?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string } }>(
     "/api/tasks/:id/status", async (request, reply) => {
       requireTrustedRead(request);
       reply.header("Cache-Control", "no-store");
@@ -1135,15 +1188,31 @@ export function createApp(config: ServiceConfig, options: {
         access = taskResumeAccess(state.projectId);
       }
       const status = { version: state.version, active: state.active, resumeRevision: access.resumeRevision };
-      if (live?.taskId !== request.params.id) return { ...status, live: null };
-      const { assignmentId, stage, startedAt, revision, truncated, preview, activity, stopRequested } = live;
-      const unchanged = request.query.liveAssignmentId === assignmentId && request.query.liveRevision === String(revision);
-      return { ...status, live: {
-        assignmentId, stage, startedAt, revision, truncated, serverTime: new Date().toISOString(),
-        ...(activity ? { activity } : {}),
-        ...(stopRequested ? { stopRequested } : {}),
-        ...(unchanged ? {} : { preview }),
-      } };
+      const { liveRevisions } = request.query;
+      let known: Record<string, unknown> = {};
+      if (typeof liveRevisions === "string") {
+        try {
+          const parsed = JSON.parse(liveRevisions);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) known = parsed;
+        } catch {
+          // Return previews in full when the client's revision hints are invalid.
+        }
+      }
+      const serverTime = new Date().toISOString();
+      const snapshots = [];
+      for (const current of live.values()) {
+        if (current.taskId !== id) continue;
+        const { assignmentId, stage, startedAt, revision, truncated, preview, activity, telemetry, stopRequested } = current;
+        const unchanged = known[assignmentId] === revision;
+        snapshots.push({
+          assignmentId, stage, startedAt, revision, truncated, serverTime,
+          ...(activity ? { activity } : {}),
+          ...(telemetry ? { telemetry } : {}),
+          ...(stopRequested ? { stopRequested } : {}),
+          ...(unchanged ? {} : { preview }),
+        });
+      }
+      return { ...status, liveAssignments: snapshots };
     },
   );
   app.post("/api/task-history/search", async (request, reply) => {
@@ -1212,6 +1281,24 @@ export function createApp(config: ServiceConfig, options: {
     return { preview: store.sessionPreview(project.id, tool.id, scope, text(sessionId, "sessionId", 1024), previousScope) };
   });
 
+  app.get<{ Querystring: Record<string, unknown> }>("/api/sessions/telemetry", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    requireTrustedRead(request);
+    const { projectId, toolId, sessionId } = request.query;
+    const project = projects.requireActive(text(projectId, "projectId", 128));
+    const tool = requireTool(text(toolId, "toolId", 128));
+    const { scope, previousScope } = sessionScopes(project, tool);
+    const id = text(sessionId, "sessionId", 1024);
+    const state = store.queueSessionState(tool.id, id, true) ?? null;
+    const active = state === "running" || state === "starting" ? [...live.values()].find(item => {
+      const target = item.session;
+      return target?.id === id && target.projectId === project.id && target.toolId === tool.id &&
+        (target.scope === scope || target.scope === previousScope);
+    }) : undefined;
+    return { ...store.sessionTelemetry(project.id, tool.id, scope, id, previousScope), state,
+      ...(active ? { live: active.telemetry ?? null, liveStartedAt: active.startedAt } : {}) };
+  });
+
   app.get<{ Querystring: Record<string, unknown> }>("/api/sessions", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
@@ -1238,30 +1325,41 @@ export function createApp(config: ServiceConfig, options: {
   app.get<{ Querystring: Record<string, unknown> }>("/api/tool-options", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
-    const { projectId, toolId, modelId, useProjectDefaults } = request.query;
+    const { projectId, toolId, modelId, useProjectDefaults, prefetch } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
     const tool = requireTool(text(toolId, "toolId", 128));
     const explicitModel = modelId == null ? undefined : text(modelId, "modelId", settingLimit);
-    const defaultModel = explicitModel === undefined && useProjectDefaults === "1"
-      ? store.toolPreferences(project.id, tool.id).modelId : undefined;
+    const defaults = useProjectDefaults === "1" ? store.toolPreferences(project.id, tool.id) : undefined;
+    const defaultModel = explicitModel === undefined ? defaults?.modelId : undefined;
     const model = explicitModel ?? defaultModel;
+    const projectReasoningEffort = model === defaults?.modelId ? defaults?.reasoningEffort : undefined;
+    const response = (snapshot: ToolSettingsSnapshot) => projectReasoningEffort === undefined
+      ? snapshot : { ...snapshot, projectReasoningEffort };
     const key = JSON.stringify([project.id, project.cwd, tool.id, model]);
     const cached = settingsSnapshots.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.snapshot;
-    if (cached) settingsSnapshots.delete(key);
+    const now = Date.now();
+    if (cached && now - cached.checkedAt < toolSettingsTtlMs) return response(cached.snapshot);
+    const stale = cached && now - cached.checkedAt < toolSettingsMaxAgeMs ? cached.snapshot : undefined;
     let probe = settingsProbes.get(key);
-    if (!probe) {
-      if (settingsProbes.size >= 4) throw new RequestError(409, "正在读取工具选项，请稍后重试");
+    // Start speculative work only when nothing else is probing. The remaining slots serve interactive requests.
+    const speculative = prefetch === "1" || Boolean(stale);
+    if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
       probe = readToolSettings(tool, {
         cwd: project.cwd, modelId: model, timeoutMs: Math.min(config.timeoutMs, 8000),
       }).then(snapshot => {
-        cacheToolSnapshot(settingsSnapshots, key, { expiresAt: Date.now() + toolSettingsTtlMs, snapshot });
+        cacheToolSnapshot(settingsSnapshots, key, { checkedAt: Date.now(), snapshot });
         return snapshot;
+      }, error => {
+        settingsSnapshots.delete(key);
+        throw error;
       }).finally(() => settingsProbes.delete(key));
       settingsProbes.set(key, probe);
+      if (stale) void probe.catch(() => {});
     }
+    if (stale) return response(stale);
+    if (!probe) throw new RequestError(409, "正在读取工具选项，请稍后重试");
     try {
-      return await probe;
+      return response(await probe);
     } catch (error) {
       const message = error instanceof Error ? error.message : "读取工具选项失败";
       throw new RequestError(422, defaultModel ? `${message}。可在「工具」页调整项目默认模型` : message);
@@ -1438,16 +1536,16 @@ export function createApp(config: ServiceConfig, options: {
     const { id } = request.params;
     const input = body(request);
     if (Object.keys(input).length) throw new RequestError(400, "停止执行请求需要空 JSON 对象");
-    const current = live;
+    const current = live.get(id);
     const receipt = write(request, `/api/assignments/${id}/stop`, input, () => {
-      if (current?.assignmentId !== id || !current.stopController) {
+      if (!current?.stopController) {
         if (!store.hasAssignment(id)) throw new RequestError(404, "找不到派发");
         throw new RequestError(409, "派发当前未执行，无法停止");
       }
       return { status: 202, body: { taskId: current.taskId, assignmentId: id } };
     });
     // Stop only after the receipt commits, and only signal this exact execution.
-    if (current?.assignmentId === id && current.stopController && !current.stopRequested) {
+    if (current?.stopController && !current.stopRequested) {
       current.stopRequested = true;
       current.stopController.abort();
     }
@@ -1490,7 +1588,7 @@ export function createApp(config: ServiceConfig, options: {
   });
   app.addHook("preClose", async () => {
     closing = true;
-    live?.stopController?.abort();
+    for (const current of live.values()) current.stopController?.abort();
     remoteStartup?.abort();
     closeRemote();
     await push.close();
@@ -1499,14 +1597,27 @@ export function createApp(config: ServiceConfig, options: {
   app.addHook("onClose", async () => {
     try {
       await closingRemote;
-      await worker;
+      await scheduler;
+      await Promise.all(executions);
+      await Promise.allSettled(settingsProbes.values());
     } finally {
       for (const assignmentId of handoffCandidates.keys()) discardHandoffCandidates(assignmentId);
       try { store.close(); } finally { releaseDatabase?.(); }
     }
   });
+  async function renderIndex(url: string) {
+    const filename = dev?.indexPath ?? resolve(config.webRoot!, "index.html");
+    if (await isPrivateWebFile(filename)) throw new RequestError(404, "未找到工作台静态页面");
+    const html = await readFile(filename, "utf8");
+    return dev ? dev.transformIndex(url, html) : html;
+  }
+  if (dev) {
+    for (const path of ["/", "/index.html"]) {
+      app.get(path, async (request, reply) => reply.type("text/html; charset=utf-8").send(await renderIndex(request.url)));
+    }
+  }
   // The ECS route can return to this same process through its native upload endpoint.
-  registerRemoteWorkstations(app, config.remoteWorkstations, config.webRoot, imageUploadLimiter(), isPrivateWebFile);
+  registerRemoteWorkstations(app, config.remoteWorkstations, config.webRoot, imageUploadLimiter(), renderIndex);
   registerPwa(app, config.webRoot, request => remoteRequests.has(request.raw));
   if (config.webRoot) {
     app.register(import("@fastify/static"), {

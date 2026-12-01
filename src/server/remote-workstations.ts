@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { resolve } from "node:path";
@@ -19,9 +19,11 @@ const bindingHeader = "x-windrose-target-binding";
 
 // The relay exposes the workspace's existing browser API, not an arbitrary upstream path.
 const workspaceRoutes = {
-  GET: ["/api/bootstrap", "/api/overview", "/api/projects/:id/files", "/api/tools/:id/status", "/api/tasks/:id/status",
+  GET: ["/api/bootstrap", "/api/overview", "/api/queue/needs-check", "/api/queue/session",
+    "/api/projects/:id/files", "/api/tools/:id/status", "/api/tasks/:id/status",
     "/api/tasks/:id", "/api/commands/:requestId", "/api/sessions", "/api/tool-options", "/api/push",
-    "/api/project-management", "/api/sessions/preview", "/api/tasks/:id/assignments/:assignmentId/material",
+    "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",
+    "/api/tasks/:id/assignments/:assignmentId/material",
     "/api/tasks/:id/results/:resultId/material-candidates"],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", "/api/tasks", "/api/tasks/:id/assignments",
     "/api/tasks/:id/assignments/recent",
@@ -218,7 +220,7 @@ function htmlAttribute(value: string) {
 
 export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteWorkstationConfig,
   webRoot: string | undefined, reserveImageUpload: (reply: FastifyReply) => void,
-  isPrivateWebFile: (filename: string) => Promise<boolean>) {
+  renderIndex: (url: string) => Promise<string>) {
   app.get(directoryPath, { exposeHeadRoute: false }, async (_request, reply) => {
     if (config === undefined) return { configured: false, instances: [] };
     const connection = requireConnection(config);
@@ -230,9 +232,7 @@ export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteW
       const connection = requireConnection(config);
       const { instanceId } = request.params;
       requireInstanceId(instanceId);
-      const filename = resolve(webRoot, "index.html");
-      if (await isPrivateWebFile(filename)) throw new RequestError(404, "未找到工作台静态页面");
-      const index = await readFile(filename, "utf8");
+      const index = await renderIndex(request.url);
       if (!/<\/head>/i.test(index)) throw new RequestError(500, "工作台静态页面缺少 head");
       const meta = `<meta name="windrose-target-binding" content="${binding(connection, instanceId)}">\n` +
         `<meta name="windrose-share-origin" content="${htmlAttribute(connection.origin)}">\n`;

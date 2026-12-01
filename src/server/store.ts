@@ -2,13 +2,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, handoffPromptByteLimit,
   handoffSourceText, isValidSourceRange, type SourceRange } from "../handoff.ts";
+import { latestSessionTelemetry } from "../session-telemetry.ts";
 import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolFailureStage } from "../tools/adapter.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidence.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
-import { searchHistory, type HistoryQuery } from "./task-history.ts";
+import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
 
 export class RequestError extends Error {
   readonly status: number;
@@ -85,6 +86,25 @@ const QUEUE_FIELDS = `a.id AS assignmentId, a.task_id AS taskId, t.project_id AS
   a.tool_id AS toolId, a.state, a.started_at AS startedAt, substr(a.instruction, 1, 120) AS instruction`;
 type QueueEntry = Pick<Assignment, "assignmentId" | "taskId" | "toolId" | "state" | "startedAt" | "instruction"> &
   { projectId: string };
+const queuePageSize = 12;
+const dispatchSessionJoins = `LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
+  LEFT JOIN session_forks f ON f.source_assignment_id = s.fork_from_assignment_id`;
+// Use the native session ID across projects and launch scope migrations. A fork targets its parent until a branch exists.
+const dispatchSessionId = "coalesce(a.execution_session_id, f.branch_session_id, s.requested_session_id)";
+const occupiedAssignmentStates = "'starting', 'running', 'needs_check'";
+const dispatchOccupants = `SELECT a.rowid AS ordinal, a.id, a.task_id, a.state, a.tool_id,
+  ${dispatchSessionId} AS session_id
+  FROM assignments a ${dispatchSessionJoins}
+  WHERE a.state IN (${occupiedAssignmentStates})`;
+const dispatchSessionConflict = `tool_id = a.tool_id AND session_id = ${dispatchSessionId}`;
+const indexedSessionOccupants = (tool: string, session: string) => `SELECT a.rowid AS ordinal, a.state
+  FROM assignments a WHERE a.state IN (${occupiedAssignmentStates})
+    AND a.tool_id = ${tool} AND a.execution_session_id = ${session}
+  UNION ALL
+  SELECT a.rowid, a.state
+  FROM assignments a ${dispatchSessionJoins}
+  WHERE a.state IN (${occupiedAssignmentStates}) AND a.tool_id = ${tool}
+    AND a.execution_session_id IS NULL AND ${dispatchSessionId} = ${session}`;
 const overviewSections = ["attention", "active", "delivered"] as const;
 type OverviewSection = typeof overviewSections[number];
 type OverviewCursor = { priority: number; time: string; order: number };
@@ -127,12 +147,16 @@ export function readOverviewQuery({ section, cursor }: Record<string, unknown>):
 
 const overviewCandidates: Record<Exclude<OverviewSection, "delivered">, string> = {
   attention: `
-    SELECT o.ordinal, 0 AS priority, NULL AS queuePosition FROM occupant o WHERE o.state = 'needs_check'
+    SELECT min(o.ordinal) AS ordinal, 0 AS priority, NULL AS queuePosition FROM occupant o
+    WHERE o.state = 'needs_check' GROUP BY o.task_id
     UNION ALL SELECT f.ordinal, 1, NULL FROM failures f
   `,
   active: `
-    SELECT o.ordinal, 0 AS priority, NULL AS queuePosition FROM occupant o
-    WHERE o.state <> 'needs_check' AND NOT EXISTS (SELECT 1 FROM failures f WHERE f.task_id = o.task_id)
+    SELECT min(o.ordinal) AS ordinal, 0 AS priority, NULL AS queuePosition FROM occupant o
+    WHERE o.state <> 'needs_check'
+      AND NOT EXISTS (SELECT 1 FROM occupant blocked WHERE blocked.task_id = o.task_id AND blocked.state = 'needs_check')
+      AND NOT EXISTS (SELECT 1 FROM failures f WHERE f.task_id = o.task_id)
+    GROUP BY o.task_id
     UNION ALL
     SELECT q.ordinal, 1, q.queuePosition FROM queued q
     WHERE q.ordinal = q.firstForTask
@@ -151,8 +175,6 @@ const createProjectRegistrations = `
     CHECK (cwd IS NULL OR name IS NOT NULL)
   );
 `;
-
-const activeAssignmentStates = "'queued', 'starting', 'running', 'needs_check'";
 
 function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, "sessionScope">,
   sessionScope: string | null, resumeAccess?: ResumeAccess) {
@@ -193,20 +215,20 @@ export class Store {
         state TEXT NOT NULL CHECK (state IN (
           'queued', 'starting', 'running', 'succeeded', 'failed', 'needs_check', 'interrupted'
         )),
-        error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT
+        error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT, execution_session_id TEXT
       );
       CREATE TABLE IF NOT EXISTS results (
         id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id),
         text TEXT NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS one_workstation_slot ON assignments ((1))
-        WHERE state IN ('starting', 'running', 'needs_check');
       CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
       CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
         WHERE state IN (${activeAssignmentStates});
       CREATE INDEX IF NOT EXISTS assignments_task_delivered_tool ON assignments(task_id, tool_id)
         WHERE state = 'succeeded';
       CREATE INDEX IF NOT EXISTS assignments_queue ON assignments(state) WHERE state = 'queued';
+      CREATE INDEX IF NOT EXISTS assignments_needs_check ON assignments(state) WHERE state = 'needs_check';
+      CREATE INDEX IF NOT EXISTS assignments_executing ON assignments(state) WHERE state IN ('starting', 'running');
       CREATE INDEX IF NOT EXISTS assignments_failures ON assignments(state) WHERE state = 'failed';
       CREATE INDEX IF NOT EXISTS assignments_tool ON assignments(tool_id);
       CREATE TABLE IF NOT EXISTS command_receipts (
@@ -315,6 +337,15 @@ export class Store {
         this.db.exec("ALTER TABLE assignment_options ADD COLUMN collect_diffs INTEGER NOT NULL DEFAULT 0");
       }
       const assignments = this.db.prepare("PRAGMA table_info(assignments)").all();
+      if (!assignments.some(column => column.name === "execution_session_id")) {
+        this.db.exec("ALTER TABLE assignments ADD COLUMN execution_session_id TEXT");
+      }
+      this.db.exec(`CREATE INDEX IF NOT EXISTS assignments_execution_session ON assignments(tool_id, execution_session_id)
+        WHERE state IN (${occupiedAssignmentStates});
+        CREATE INDEX IF NOT EXISTS assignments_failed_execution_session ON assignments(tool_id, execution_session_id)
+        WHERE state IN ('failed', 'interrupted') AND execution_session_id IS NOT NULL;
+        DROP INDEX IF EXISTS assignments_dispatch_occupants`);
+      this.db.exec("DROP INDEX IF EXISTS one_workstation_slot");
       if (!assignments.some(column => column.name === "cancelled_at")) {
         this.db.exec("ALTER TABLE assignments ADD COLUMN cancelled_at TEXT");
       }
@@ -340,26 +371,30 @@ export class Store {
           DROP TABLE old_project_registrations;
         `);
       }
-      if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'overview_latest_deliveries'").get()) {
+      if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'overview_record_delivery_by_completion'").get()) {
         // Results and metrics are written before the successful state, in the same transaction.
         this.db.exec(`
-          CREATE TABLE overview_latest_deliveries (
+          CREATE TABLE IF NOT EXISTS overview_latest_deliveries (
             task_id TEXT PRIMARY KEY REFERENCES tasks(id),
             assignment_id TEXT NOT NULL REFERENCES assignments(id),
             delivered_at TEXT NOT NULL,
             assignment_order INTEGER NOT NULL
           );
-          CREATE INDEX overview_delivery_order ON overview_latest_deliveries(delivered_at DESC, assignment_order DESC);
+          CREATE INDEX IF NOT EXISTS overview_delivery_order ON overview_latest_deliveries(delivered_at DESC, assignment_order DESC);
+          DROP TRIGGER IF EXISTS overview_record_delivery;
+          DELETE FROM overview_latest_deliveries;
           INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
           SELECT t.id, a.id, coalesce(m.finished_at, a.started_at, t.created_at), a.rowid
           FROM tasks t JOIN assignments a ON a.rowid = (
             SELECT latest.rowid FROM assignments latest JOIN results r ON r.assignment_id = latest.id
+            JOIN tasks owner ON owner.id = latest.task_id
+            LEFT JOIN assignment_metrics metrics ON metrics.assignment_id = latest.id
             WHERE latest.task_id = t.id AND latest.state = 'succeeded'
-            ORDER BY latest.rowid DESC LIMIT 1
+            ORDER BY coalesce(metrics.finished_at, latest.started_at, owner.created_at) DESC, latest.rowid DESC LIMIT 1
           )
           LEFT JOIN assignment_metrics m ON m.assignment_id = a.id;
 
-          CREATE TRIGGER overview_record_delivery AFTER UPDATE OF state ON assignments
+          CREATE TRIGGER overview_record_delivery_by_completion AFTER UPDATE OF state ON assignments
           WHEN NEW.state = 'succeeded' AND OLD.state <> 'succeeded'
           BEGIN
             INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
@@ -369,7 +404,8 @@ export class Store {
             WHERE t.id = NEW.task_id
             ON CONFLICT (task_id) DO UPDATE SET assignment_id = excluded.assignment_id,
               delivered_at = excluded.delivered_at, assignment_order = excluded.assignment_order
-            WHERE excluded.assignment_order > overview_latest_deliveries.assignment_order;
+            WHERE (excluded.delivered_at, excluded.assignment_order) >
+              (overview_latest_deliveries.delivered_at, overview_latest_deliveries.assignment_order);
           END;
         `);
       }
@@ -504,37 +540,74 @@ export class Store {
   recentTasks() {
     return this.db.prepare(`
       SELECT t.id AS taskId, t.project_id AS projectId, substr(t.objective, 1, 160) AS objective,
-        t.created_at AS createdAt, a.tool_id AS latestToolId, a.state AS latestState,
-        a.cancelled_at AS latestCancelledAt
+        t.created_at AS createdAt, a.id AS latestAssignmentId, a.tool_id AS latestToolId, a.state AS latestState,
+        a.cancelled_at AS latestCancelledAt, m.finished_at AS latestFinishedAt
       FROM tasks t
-      LEFT JOIN assignments a ON a.rowid = (
-        SELECT rowid FROM assignments WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
-      )
+      LEFT JOIN assignments a ON a.rowid = ${taskStatusAssignment}
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       ORDER BY t.rowid DESC LIMIT 50
-    `).all() as (Task & { latestToolId: string | null; latestState: string | null; latestCancelledAt: string | null })[];
+    `).all() as (Task & {
+      latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
+      latestCancelledAt: string | null; latestFinishedAt: string | null;
+    })[];
   }
 
   queueSummary() {
     this.db.exec("BEGIN");
     try {
-      const occupant = (this.db.prepare(`
-        SELECT ${QUEUE_FIELDS} FROM assignments a JOIN tasks t ON t.id = a.task_id
-        WHERE a.state IN ('starting','running','needs_check')
-      `).get() as QueueEntry | undefined) ?? null;
+      const occupants = this.db.prepare(`
+        SELECT ${QUEUE_FIELDS}
+        FROM assignments a JOIN tasks t ON t.id = a.task_id
+        WHERE a.state IN ('starting', 'running') ORDER BY a.rowid
+      `).all() as QueueEntry[];
+      const { count: needsCheckCount } = this.db.prepare(
+        "SELECT count(*) AS count FROM assignments WHERE state = 'needs_check'"
+      ).get() as { count: number };
+      const needsCheck = this.queueNeedsCheck();
       const { count: queuedCount } = this.db.prepare(
         "SELECT count(*) AS count FROM assignments WHERE state = 'queued'"
       ).get() as { count: number };
-      const head = this.db.prepare(`
-        SELECT ${QUEUE_FIELDS}
-        FROM (SELECT rowid AS queue_order, id, task_id, tool_id, state, started_at, instruction
-          FROM assignments WHERE state = 'queued' ORDER BY rowid LIMIT 12) a
-        JOIN tasks t ON t.id = a.task_id
-        ORDER BY a.queue_order
-      `).all() as QueueEntry[];
-      return { occupant, queuedCount, head, snapshotAt: new Date().toISOString() };
+      const rows = queuedCount ? this.db.prepare(`
+        WITH head AS MATERIALIZED (
+          SELECT a.rowid AS ordinal, a.tool_id, ${dispatchSessionId} AS session_id
+          FROM assignments a ${dispatchSessionJoins} WHERE a.state = 'queued' ORDER BY a.rowid LIMIT ?
+        )
+        SELECT ${QUEUE_FIELDS}, o.task_id AS blockerTaskId, o.id AS blockerAssignmentId
+        FROM head JOIN assignments a ON a.rowid = head.ordinal JOIN tasks t ON t.id = a.task_id
+        LEFT JOIN assignments o ON o.rowid = (
+          SELECT ordinal FROM (${indexedSessionOccupants("head.tool_id", "head.session_id")}) WHERE state = 'needs_check'
+          ORDER BY ordinal LIMIT 1
+        ) ORDER BY a.rowid
+      `).all(queuePageSize) as (QueueEntry & { blockerTaskId: string | null; blockerAssignmentId: string | null })[] : [];
+      const head = rows.map(({ blockerTaskId, blockerAssignmentId, ...entry }) => ({ ...entry,
+        ...(blockerTaskId && blockerAssignmentId && { blockerTaskId, blockerAssignmentId }),
+      }));
+      return { occupants, needsCheckCount, needsCheck, queuedCount, head, snapshotAt: new Date().toISOString() };
     } finally {
       this.db.exec("ROLLBACK");
     }
+  }
+
+  queueNeedsCheck(after = 0) {
+    const rows = this.db.prepare(`
+      SELECT ${QUEUE_FIELDS}, a.rowid AS ordinal
+      FROM assignments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.state = 'needs_check' AND a.rowid > ? ORDER BY a.rowid LIMIT ?
+    `).all(after, queuePageSize + 1) as (QueueEntry & { ordinal: number })[];
+    const items = rows.slice(0, queuePageSize).map(({ ordinal, ...entry }) => entry);
+    return { items, nextCursor: rows.length > queuePageSize ? rows[queuePageSize - 1]!.ordinal : null };
+  }
+
+  queueSessionState(toolId: string, sessionId: string, includeQueued = false) {
+    const row = this.db.prepare(`
+      SELECT state FROM (${indexedSessionOccupants("$tool", "$session")})
+      ORDER BY (state = 'needs_check') DESC, ordinal LIMIT 1
+    `).get({ $tool: toolId, $session: sessionId });
+    if (row) return row.state as "starting" | "running" | "needs_check";
+    if (includeQueued && this.db.prepare(`
+      SELECT 1 FROM assignments a ${dispatchSessionJoins}
+      WHERE a.state = 'queued' AND a.tool_id = ? AND ${dispatchSessionId} = ? LIMIT 1
+    `).get(toolId, sessionId)) return "queued" as const;
   }
 
   overview(query: OverviewQuery, recoverableProjectIds: string[]) {
@@ -561,10 +634,7 @@ export class Store {
 
   private overviewPage(section: OverviewSection, projects: string, cursor?: OverviewCursor): OverviewPage {
     const rows = section === "delivered" ? this.recentDeliveries(projects, cursor) : this.db.prepare(`
-      WITH occupant AS MATERIALIZED (
-        SELECT rowid AS ordinal, id, task_id, state FROM assignments
-        WHERE state IN ('starting', 'running', 'needs_check')
-      ), failures AS MATERIALIZED (
+      WITH occupant AS MATERIALIZED (${dispatchOccupants}), failures AS MATERIALIZED (
         SELECT a.rowid AS ordinal, a.task_id FROM assignments a JOIN tasks t ON t.id = a.task_id
         WHERE a.state = 'failed'
           AND t.project_id IN (SELECT value FROM json_each($projects))
@@ -586,7 +656,11 @@ export class Store {
         FROM candidates c JOIN assignments a ON a.rowid = c.ordinal JOIN tasks t ON t.id = a.task_id
         LEFT JOIN results r ON r.assignment_id = a.id
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-        LEFT JOIN occupant o ON c.queuePosition IS NOT NULL AND o.state = 'needs_check'
+        ${dispatchSessionJoins}
+        LEFT JOIN occupant o ON c.queuePosition IS NOT NULL AND o.ordinal = (
+          SELECT ordinal FROM occupant WHERE state = 'needs_check' AND ${dispatchSessionConflict}
+          ORDER BY ordinal LIMIT 1
+        )
       )
       SELECT * FROM ordered
       WHERE $priority IS NULL OR priority > $priority
@@ -716,7 +790,10 @@ export class Store {
           a.source_result_id AS sourceResultId, a.source_start AS sourceStart, a.source_end AS sourceEnd,
           r.text AS resultText,
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
+          CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
           s.fork_from_assignment_id AS forkFromAssignmentId,
+          a.state IN (${activeAssignmentStates}) AND s.fork_from_assignment_id IS NOT NULL
+            AND f.branch_session_id IS NULL AS sessionTargetUnconfirmed,
           s.requested_session_id IS NOT NULL AS resumed,
           o.model_id AS modelId, o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions,
           o.timeout_ms AS timeoutMs, m.finished_at AS finishedAt, m.telemetry, m.delivery_evidence AS deliveryEvidence,
@@ -724,14 +801,16 @@ export class Store {
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
           a.material_source_result_id IS NOT NULL AS hasMaterial
         FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-        LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
+        ${dispatchSessionJoins}
         LEFT JOIN assignment_options o ON o.assignment_id = a.id
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
         LEFT JOIN input_images i ON i.assignment_id = a.id
         WHERE a.task_id = ? ORDER BY a.rowid
       `).all(taskId) as (Assignment & {
         resultId: string | null; resultText: string | null; sessionId: string | null; sessionScope: string | null;
-        resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null; resumed: 0 | 1;
+        targetSessionId: string | null;
+        resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
+        resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null;
         timeoutMs: number | null; finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
@@ -740,7 +819,7 @@ export class Store {
       })[];
       return {
         ...task, version: this.taskVersion(taskId),
-        assignments: assignments.map(({ resultId, resultText, resumed, telemetry, sessionOptions, deliveryEvidence,
+        assignments: assignments.map(({ resultId, resultText, resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, ...item }) => {
           const recovery = forkAccess?.toolId === item.toolId && (item.state === "failed" || item.state === "interrupted")
@@ -751,6 +830,7 @@ export class Store {
           return {
             ...item,
             canResume: canResumeSession(item, sessionScope, resumeAccess),
+            ...(sessionTargetUnconfirmed ? { sessionTargetUnconfirmed: true } : {}),
             sourceRange: sourceStart !== null && sourceEnd !== null ? { start: sourceStart, end: sourceEnd } : null,
             resumed: Boolean(resumed),
             telemetry: telemetry === null ? null : JSON.parse(telemetry) as ToolTelemetry,
@@ -763,7 +843,10 @@ export class Store {
             ...(resumeConflict ? { resumeConflict: true } : {}),
             ...(forkFromAssignmentId ? { forkFromAssignmentId } : {}),
             ...(status ? { forkStatus: status } : {}),
-            ...(recovery && !recovery.active && status !== "unknown" ? { canFork: true } : {}),
+            ...(recovery && !recovery.active && status !== "unknown" ? {
+              canFork: true,
+              forkTargetSessionId: recovery.attempt?.branchSessionId ?? recovery.parentSessionId,
+            } : {}),
           };
         }),
       };
@@ -804,26 +887,27 @@ export class Store {
     `);
     const picked = source.get(taskId, assignmentId) as SessionAssignment | undefined;
     if (!picked || picked.toolId !== toolId || !canResumeSession(picked, picked.sessionScope, resumeAccess)) return false;
+    let latestOrdinal = 0;
     for (const row of this.db.prepare(`
-      SELECT ${sessionFields} FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
+      SELECT ${sessionFields}, a.rowid AS ordinal FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
       WHERE a.task_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL ORDER BY a.rowid DESC
     `).iterate(taskId)) {
-      const item = row as SessionAssignment;
+      const item = row as SessionAssignment & { ordinal: number };
       if (canResumeSession(item, item.sessionScope, resumeAccess)) {
         if (item.toolId !== toolId || item.sessionId !== picked.sessionId) return false;
+        latestOrdinal = item.ordinal;
         break;
       }
     }
     const unresolved = this.db.prepare(`
-      SELECT a.tool_id AS toolId, s.resume_from_assignment_id AS resumeFromAssignmentId
-      FROM assignments a LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
-      WHERE a.task_id = ? AND a.state IN (${activeAssignmentStates}) ORDER BY a.rowid DESC LIMIT 1
-    `).get(taskId);
-    if (!unresolved) return true;
-    if (unresolved.toolId !== toolId || typeof unresolved.resumeFromAssignmentId !== "string") return false;
-    const previous = source.get(taskId, unresolved.resumeFromAssignmentId) as SessionAssignment | undefined;
-    return Boolean(previous && previous.toolId === toolId && previous.sessionId === picked.sessionId &&
-      canResumeSession(previous, previous.sessionScope, resumeAccess));
+      SELECT 1
+      FROM assignments a ${dispatchSessionJoins}
+      WHERE a.task_id = ? AND a.rowid > ? AND a.state IN (${activeAssignmentStates})
+        AND (a.tool_id <> ? OR ${dispatchSessionId} IS NOT ?
+          OR (s.fork_from_assignment_id IS NOT NULL AND f.branch_session_id IS NULL))
+      LIMIT 1
+    `).get(taskId, latestOrdinal, toolId, picked.sessionId);
+    return !unresolved;
   }
 
   material(taskId: string, assignmentId: string) {
@@ -856,6 +940,49 @@ export class Store {
     const { bytes, ...source } = row;
     const characters = Array.from(Buffer.from(bytes).toString("utf8"));
     return { ...source, text: characters.slice(0, limit).join(""), truncated: characters.length > limit };
+  }
+
+  sessionTelemetry(projectId: string, toolId: string, scope: string, sessionId: string, previousScope?: string) {
+    const rows = this.db.prepare(`
+      WITH executions AS (
+        SELECT a.id, a.rowid AS ordinal, a.started_at, 0 AS manuallyResolved
+        FROM assignment_sessions s JOIN assignments a ON s.assignment_id = a.id
+        JOIN tasks t ON t.id = a.task_id
+        WHERE t.project_id = $project AND a.tool_id = $tool AND a.state = 'succeeded'
+          AND s.session_id = $session AND s.scope IN ($scope, $previous)
+        UNION ALL
+        SELECT a.id, a.rowid AS ordinal, a.started_at, a.resolution IS NOT NULL
+        FROM assignments a JOIN tasks t ON t.id = a.task_id
+        JOIN assignment_sessions s ON s.assignment_id = a.id
+        WHERE t.project_id = $project AND a.tool_id = $tool AND a.state IN ('failed', 'interrupted')
+          AND a.execution_session_id = $session
+          AND s.scope IN ($scope, $previous, $fork, $previousFork)
+      )
+      SELECT m.telemetry, (e.manuallyResolved AND m.finished_at IS NULL) AS unobserved,
+        COALESCE(m.finished_at, e.started_at) AS finishedAt
+      FROM executions e LEFT JOIN assignment_metrics m ON m.assignment_id = e.id
+      WHERE unobserved OR json_type(m.telemetry, '$.context') = 'object'
+        OR json_type(m.telemetry, '$.sessionSettings') = 'object' OR json_extract(m.telemetry, '$.contextInvalidated') = 1
+      ORDER BY finishedAt DESC, e.ordinal DESC
+    `).iterate({ $project: projectId, $tool: toolId, $session: sessionId, $scope: scope, $previous: previousScope ?? null,
+      $fork: forkSessionScope(scope), $previousFork: previousScope ? forkSessionScope(previousScope) : null });
+    let finishedAt: string | null = null;
+    let modelId: string | null = null;
+    let newest = true;
+    function* samples() {
+      for (const row of rows) {
+        const sample: ToolTelemetry = row.unobserved
+          ? { contextInvalidated: true } : JSON.parse(String(row.telemetry)) as ToolTelemetry;
+        if (newest) {
+          newest = false;
+          finishedAt = typeof row.finishedAt === "string" ? row.finishedAt : null;
+          modelId = sample.sessionSettings?.source === "ACP" ? sample.sessionSettings.modelId ?? null : null;
+        }
+        yield sample;
+      }
+    }
+    const telemetry = latestSessionTelemetry(samples());
+    return { telemetry, finishedAt, modelId };
   }
 
   private freezeMaterial(taskId: string, sourceResultId: string, sourceRange: SourceRange | undefined,
@@ -941,6 +1068,7 @@ export class Store {
     }
     let forkRootId: string | null = null;
     let forkDeliveredFromId: string | null = null;
+    let existingBranchId: string | null = null;
     if (resume?.forkFromAssignmentId) {
       const recovery = this.forkRecovery(taskId, toolId, resume.forkFromAssignmentId, resume);
       if (!recovery) throw new RequestError(400, "分叉来源必须是本任务同一工具恢复失败的会话或其已保存分支");
@@ -949,6 +1077,20 @@ export class Store {
       requestedSessionId = recovery.parentSessionId;
       forkRootId = recovery.rootId;
       forkDeliveredFromId = recovery.deliveredFromId;
+      existingBranchId = recovery.attempt?.branchSessionId ?? null;
+    }
+    if (settings?.expectedSessionModelId) {
+      const target = forkRootId ? existingBranchId : requestedSessionId;
+      if (!resume || !target || settings.modelId || (!settings.reasoningEffort && !settings.sessionOptions)) {
+        throw new RequestError(400, "只有沿用已有会话模型并指定档位时才可核对会话模型");
+      }
+      const state = this.queueSessionState(toolId, target, true);
+      const model = state ? undefined : this.sessionTelemetry(projectId, toolId, resume.scope, target, resume.previousScope)
+        .modelId;
+      if (model !== settings.expectedSessionModelId) {
+        throw new RequestError(409, state ? "当前会话仍有派发，请等它结束后核对设置。"
+          : "会话模型已变更或无法确认，请重新核对档位。", "SESSION_SETTINGS_CHANGED");
+      }
     }
     const assignmentId = randomUUID();
     this.db.prepare(`
@@ -1067,11 +1209,14 @@ export class Store {
   }
 
   recordFork(rootId: string, assignmentId: string, branchSessionId: string) {
-    const result = this.db.prepare(`
-      UPDATE session_forks SET branch_session_id = ?
-      WHERE source_assignment_id = ? AND attempted_assignment_id = ? AND branch_session_id IS NULL
-    `).run(branchSessionId, rootId, assignmentId);
-    if (!result.changes) throw new Error(forkUnknownMessage);
+    this.transaction(() => {
+      this.assignExecutionSession(assignmentId, branchSessionId);
+      const result = this.db.prepare(`
+        UPDATE session_forks SET branch_session_id = ?
+        WHERE source_assignment_id = ? AND attempted_assignment_id = ? AND branch_session_id IS NULL
+      `).run(branchSessionId, rootId, assignmentId);
+      if (!result.changes) throw new Error(forkUnknownMessage);
+    });
   }
 
   hasLocallyStartedSession(taskId: string, toolId: string, sessionId: string, sourceId: string,
@@ -1097,19 +1242,46 @@ export class Store {
   }
 
   claim() {
-    return this.transaction(() => {
-      if (this.db.prepare(
-        "SELECT 1 FROM assignments WHERE state IN ('starting','running','needs_check')"
-      ).get()) return;
-      return this.db.prepare(`
-        UPDATE assignments SET state = 'starting', started_at = ?
-        WHERE id = (SELECT id FROM assignments WHERE state = 'queued' ORDER BY rowid LIMIT 1)
-        RETURNING id AS assignmentId, task_id AS taskId, tool_id AS toolId, instruction,
-          source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
-          cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
-          material_text AS materialText, material_source_result_id AS materialSourceResultId
-      `).get(new Date().toISOString()) as Assignment | undefined;
+    // Pick the oldest eligible row and reserve its session in the same write transaction.
+    return this.transaction(() => this.db.prepare(`
+      WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
+        SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
+        FROM assignments a ${dispatchSessionJoins}
+        WHERE a.state = 'queued' AND NOT EXISTS (
+          SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchSessionId}
+        )
+        ORDER BY a.rowid LIMIT 1
+      )
+      UPDATE assignments SET state = 'starting', started_at = ?,
+        execution_session_id = (SELECT session_id FROM candidate)
+      WHERE rowid = (SELECT ordinal FROM candidate)
+      RETURNING id AS assignmentId, task_id AS taskId, tool_id AS toolId, instruction,
+        source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
+        cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
+        material_text AS materialText, material_source_result_id AS materialSourceResultId
+    `).get(new Date().toISOString()) as Assignment | undefined);
+  }
+
+  setExecutionSession(id: string, sessionId: string, scope: string) {
+    this.transaction(() => {
+      this.assignExecutionSession(id, sessionId);
+      this.db.prepare(`INSERT INTO assignment_sessions (assignment_id, scope) VALUES (?, ?)
+        ON CONFLICT (assignment_id) DO NOTHING`).run(id, scope);
     });
+  }
+
+  private assignExecutionSession(id: string, sessionId: string) {
+    const assignment = this.db.prepare(`
+      SELECT tool_id AS toolId, execution_session_id AS sessionId FROM assignments WHERE id = ? AND state = 'starting'
+    `).get(id);
+    if (!assignment) throw new Error("派发已不在启动状态");
+    if (assignment.sessionId === sessionId) return;
+    if (this.db.prepare(`
+      SELECT 1 FROM (${dispatchOccupants}) WHERE id <> ? AND tool_id = ? AND session_id = ?
+    `).get(id, assignment.toolId, sessionId)) {
+      throw new Error("该会话已有派发在执行或待核对");
+    }
+    this.db.prepare("UPDATE assignments SET execution_session_id = ? WHERE id = ?").run(sessionId, id);
   }
 
   setPid(id: string, pid: number) {

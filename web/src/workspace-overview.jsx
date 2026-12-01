@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import Plus from "lucide-react/icons/plus";
+import Search from "lucide-react/icons/search";
 import {
   appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
   overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, searchHitAnchor, validateOverviewPage,
@@ -173,7 +174,7 @@ function TaskLink({ workstation, item, anchor, query, taskHref, open, children }
   function follow(event) {
     if (href && (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
     if (href) event.preventDefault();
-    open(event.currentTarget, workstation.key, item.taskId, anchor, query);
+    open(event.currentTarget, workstation.key, item.taskId, anchor, query, item);
   }
   const props = { className: "overview-task-link", onClick: follow };
   return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
@@ -189,15 +190,14 @@ function TaskCard({ workstation, item, queuedCount, open, taskHref }) {
       <span className="muted overview-task-meta">
         {[workstation.name, item.projectName ?? item.projectId, item.toolName ?? item.toolId].filter(Boolean).join(" · ")}
         {item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
-        {item.state === "needs_check" && queuedCount > 0 && ` · 本机 ${queuedCount} 条排队派发等待核对`}
         {item.updatedAt && <> · <time dateTime={item.updatedAt}>{timeLabel(item.updatedAt)}</time></>}
       </span>
     </TaskLink>
-    {item.blockerTaskId && item.blockerAssignmentId && item.blockerTaskId !== item.taskId &&
+    {item.blockerTaskId && item.blockerAssignmentId &&
       <div className="overview-blocker">
         <TaskLink workstation={workstation} item={{ taskId: item.blockerTaskId }}
           anchor={`#assignment-${item.blockerAssignmentId}`} {...{ open, taskHref }}>
-          查看阻塞该工作机的待核对派发
+          查看阻塞此派发的待核对记录
         </TaskLink>
       </div>}
   </li>;
@@ -401,9 +401,9 @@ export function WorkspaceOverview({
     }
   }, [active, searchFocus]);
 
-  function open(trigger, key, taskId, anchor, match) {
+  function open(trigger, key, taskId, anchor, match, item) {
     focusReturned.current = { href: trigger.getAttribute("href") };
-    onOpenTask(key, taskId, anchor, match);
+    onOpenTask(key, taskId, anchor, match, item);
   }
 
   function submitSearch(event) {
@@ -436,7 +436,7 @@ export function WorkspaceOverview({
             if (query && !event.currentTarget.value.trim()) setSearchRequest(current => ({ ...current, query: "" }));
           }} />
       </label>
-      <button type="submit">搜索</button>
+      <button type="submit"><Search size={16} aria-hidden="true" />搜索</button>
     </form>
     <div className="overview-machine-strip workstation-button-strip" role="group" aria-label="工作机筛选">
       <button type="button" aria-pressed={selected == null} onClick={() => { onSelectionChange(null); setOffline(null); }}>

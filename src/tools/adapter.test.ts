@@ -889,7 +889,7 @@ test("额外会话选择只暴露允许项，实际应用后采集轮次用量�
     cost: { amount: 0.02, currency: "USD", scope: "session" },
     toolCalls: 1, tokenScope: "turn",
     tokens: { inputTokens: 100, outputTokens: 25, totalTokens: 125, cachedReadTokens: 80, thoughtTokens: 3 },
-    sessionSettings: { modelId: "quick", reasoningEffort: "low", source: "ACP" },
+    sessionSettings: { modelId: "quick", reasoningEffort: "low", fastMode: "on", source: "ACP" },
   });
   await assert.rejects(runTool(tool, {
     ...options, settings: { sessionOptions: { mode: "full" } },

@@ -198,7 +198,7 @@ export function usePwaBadge(workstation, bootstrap, connection) {
       !matchMedia("(display-mode: standalone), (display-mode: window-controls-overlay)").matches) return;
     const update = () => {
       if (document.hidden || !document.hasFocus()) return;
-      const blocked = Boolean(bootstrap.blockingAssignment || bootstrap.queue?.occupant?.state === "needs_check");
+      const blocked = bootstrap.queue.needsCheckCount > 0;
       const result = blocked ? navigator.setAppBadge?.() : navigator.clearAppBadge?.();
       result?.catch(() => {});
     };

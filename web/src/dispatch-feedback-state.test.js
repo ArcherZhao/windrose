@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { reconcileDispatchFeedback } from "./dispatch-feedback-state.js";
+import { reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -42,4 +42,20 @@ test("停止请求在阶段和正文修订号不变时仍会刷新", () => {
   const stopping = reconcileDispatchFeedback(first, "current", { ...live, stopRequested: true });
   assert.equal(stopping.stopRequested, true);
   assert.equal(reconcileDispatchFeedback(stopping, "current", { ...live, stopRequested: true }), stopping);
+});
+
+test("并行派发分别保留正文与停止状态，结束一条时保留另一条", () => {
+  const second = { ...live, assignmentId: "second" };
+  const running = reconcileTaskDispatchFeedback(new Map(), "current", [
+    { ...live, preview: "第一条预览" }, { ...second, preview: "第二条预览" },
+  ]);
+  const stopping = reconcileTaskDispatchFeedback(running, "current", [
+    { ...live, stopRequested: true }, second,
+  ]);
+  assert.equal(stopping.get("first").preview, "第一条预览");
+  assert.equal(stopping.get("first").stopRequested, true);
+  assert.equal(stopping.get("second"), running.get("second"));
+  const remaining = reconcileTaskDispatchFeedback(stopping, "current", [second]);
+  assert.equal(remaining.has("first"), false);
+  assert.equal(remaining.get("second").preview, "第二条预览");
 });

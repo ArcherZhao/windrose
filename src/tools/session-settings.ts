@@ -4,6 +4,7 @@ export interface DispatchSettings {
   modelId?: string;
   reasoningEffort?: string;
   sessionOptions?: Record<string, string>;
+  expectedSessionModelId?: string;
 }
 
 export const sessionOptionLabels = {

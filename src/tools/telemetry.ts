@@ -6,13 +6,16 @@ const tokenFields = [
 
 export type ToolTelemetry = {
   context?: { used: number; size: number };
+  contextInvalidated?: true;
   tokens?: Partial<Record<typeof tokenFields[number], number>>;
   tokenScope?: "turn" | "session" | "unknown";
   cost?: { amount: number; currency: string; scope: "session" };
   toolCalls?: number;
   firstOutputMs?: number;
-  sessionSettings?: { modelId?: string; reasoningEffort?: string; source: "ACP" };
+  sessionSettings?: { modelId?: string; reasoningEffort?: string; fastMode?: string; source: "ACP" };
 };
+
+export type LiveToolTelemetry = Pick<ToolTelemetry, "context" | "contextInvalidated" | "sessionSettings">;
 
 function safeSettingId(value: unknown) {
   if (typeof value !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/.test(value) ||
@@ -20,12 +23,18 @@ function safeSettingId(value: unknown) {
   return value;
 }
 
-export function observeSessionSettings(sample: ToolTelemetry, model: unknown, reasoning: unknown) {
+export function observeSessionSettings(sample: ToolTelemetry, model: unknown, reasoning: unknown, speed: unknown) {
   const modelId = safeSettingId(model);
   const reasoningEffort = safeSettingId(reasoning);
-  if (modelId || reasoningEffort) sample.sessionSettings = {
-    ...(modelId ? { modelId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}), source: "ACP",
+  const fastMode = safeSettingId(speed);
+  const previous = sample.sessionSettings;
+  if (previous?.modelId === modelId && previous?.reasoningEffort === reasoningEffort &&
+      previous?.fastMode === fastMode) return;
+  if (modelId || reasoningEffort || fastMode) sample.sessionSettings = {
+    ...(modelId ? { modelId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(fastMode ? { fastMode } : {}), source: "ACP",
   };
+  else delete sample.sessionSettings;
 }
 
 function tokenCount(value: unknown): value is number {
@@ -34,8 +43,10 @@ function tokenCount(value: unknown): value is number {
 
 export function observeToolUpdate(sample: ToolTelemetry, update: SessionUpdate, startedAt: number) {
   if (update.sessionUpdate === "usage_update") {
-    if (tokenCount(update.used) && tokenCount(update.size) && update.size > 0) {
+    if (tokenCount(update.used) && tokenCount(update.size) && update.size > 0 &&
+        (sample.context?.used !== update.used || sample.context?.size !== update.size)) {
       sample.context = { used: update.used, size: update.size };
+      delete sample.contextInvalidated;
     }
     const cost = update.cost;
     if (cost && typeof cost.amount === "number" && Number.isFinite(cost.amount) && cost.amount >= 0 &&

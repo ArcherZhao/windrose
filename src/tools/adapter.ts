@@ -11,7 +11,9 @@ import {
   optionFromSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
   type DispatchSettings, type Selector, type SessionSetup, type SettingsOption,
 } from "./session-settings.ts";
-import { observePromptUsage, observeSessionSettings, observeToolUpdate, type ToolTelemetry } from "./telemetry.ts";
+import {
+  observePromptUsage, observeSessionSettings, observeToolUpdate, type LiveToolTelemetry, type ToolTelemetry,
+} from "./telemetry.ts";
 import { createDeliveryEvidence, type DeliveryEvidence, type DiffCandidates } from "./delivery-evidence.ts";
 import { trackToolActivity, type ToolActivity } from "./tool-activity.ts";
 import { withProbeStorage } from "./tool-settings-probe.ts";
@@ -74,11 +76,13 @@ export interface ToolOptions extends SessionOptions {
   fork?: { onRequest(): void; onCreated(sessionId: string): void };
   settings?: DispatchSettings;
   collectDiffs?: boolean;
+  onSession?(sessionId: string): void;
   onReady?(): void;
   onStage?(stage: ToolStage): void;
   onVisibleText?(text: string): void;
   onActivity?(activity: ToolActivity): void;
   onTelemetry?(telemetry: ToolTelemetry): void;
+  onLiveTelemetry?(telemetry: LiveToolTelemetry): void;
   onResumeFailure?(diagnostic: ResumeFailureDiagnostic): void;
 }
 
@@ -694,12 +698,16 @@ async function setSessionOption(agent: Agent, setup: SessionSetup, selector: Sel
   return { ...setup, configOptions };
 }
 
-async function setSessionModel(agent: Agent, setup: SessionSetup, execution: Execution, modelId: string) {
+async function setSessionModel(agent: Agent, setup: SessionSetup, execution: Execution, modelId: string, beforeChange?: () => void) {
   const { model } = settingsCatalog(setup);
   if (!model?.choices.some(choice => choice.value === modelId)) throw new ToolFailure("所选模型在当前工具会话中不可用");
   const selector = sessionSelector(setup, "model");
-  if (selector) return setSessionOption(agent, setup, selector, modelId);
+  if (selector) {
+    if (selector.currentValue !== modelId) beforeChange?.();
+    return setSessionOption(agent, setup, selector, modelId);
+  }
   if (model.currentValue !== modelId && setup.models) {
+    beforeChange?.();
     await agent.request("session/set_model", { sessionId: setup.sessionId, modelId });
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
@@ -804,6 +812,19 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   const telemetry: ToolTelemetry = {};
   let imageSettingsApplied = false;
   return withAgent(tool, options, async (agent, capabilities, execution) => {
+    function observeSettings(current: SessionSetup, initial = false) {
+      const previousModel = telemetry.sessionSettings?.modelId;
+      const model = sessionSelector(current, "model")?.currentValue ??
+        (execution.unconfirmedLegacyModel ? undefined : current.models?.currentModelId);
+      const reasoning = sessionSelector(current, "thought_level")?.currentValue ?? execution.confirmedHermesReasoning;
+      const speed = current.configOptions?.find(option => option.id === "fast-mode" && option.type === "select");
+      observeSessionSettings(telemetry, model, reasoning, speed?.type === "select" ? speed.currentValue : undefined);
+      const observedModel = telemetry.sessionSettings?.modelId;
+      if ((!initial && observedModel !== previousModel) || (initial && options.resume && !observedModel)) {
+        delete telemetry.context;
+        telemetry.contextInvalidated = true;
+      }
+    }
     if (options.image && capabilities.promptCapabilities?.image !== true) {
       throw new ToolFailure("当前工具连接未声明支持图片输入，请移除截图或选择其他工具");
     }
@@ -822,15 +843,23 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.resumeProgress = undefined;
+    if (sessionIdIsValid(setup.sessionId)) options.onSession?.(setup.sessionId);
+    observeSettings(setup, true);
     if (options.settings?.modelId) {
       execution.phase = "设置模型";
-      setup = await setSessionModel(agent, setup, execution, options.settings.modelId);
+      setup = await setSessionModel(agent, setup, execution, options.settings.modelId, () => {
+        // A failed response does not guarantee the native session kept its previous model.
+        delete telemetry.sessionSettings;
+        telemetry.contextInvalidated = true;
+      });
+      observeSettings(setup);
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     if (options.settings?.reasoningEffort) {
       execution.phase = "设置推理强度";
       setup = await setSessionReasoning(agent, setup, execution, options.settings.reasoningEffort);
+      observeSettings(setup);
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
@@ -842,6 +871,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
       setup = await setSessionOption(agent, setup, selector, value);
+      observeSettings(setup);
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     }
@@ -860,10 +890,9 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     using session = agent.attachSession(setup);
     const evidence = createDeliveryEvidence(cwd, execution.agentName, options.collectDiffs);
     const latestActivity = options.onActivity ? trackToolActivity() : undefined;
-    const legacyModel = execution.unconfirmedLegacyModel ? undefined : setup.models?.currentModelId;
-    const model = sessionSelector(setup, "model")?.currentValue ?? legacyModel;
-    const reasoning = sessionSelector(setup, "thought_level")?.currentValue ?? execution.confirmedHermesReasoning;
-    observeSessionSettings(telemetry, model, reasoning);
+    if (telemetry.sessionSettings || telemetry.contextInvalidated) {
+      options.onLiveTelemetry?.({ sessionSettings: telemetry.sessionSettings, contextInvalidated: telemetry.contextInvalidated });
+    }
     options.onReady?.();
     options.onStage?.("running");
     execution.phase = "执行";
@@ -881,7 +910,14 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
           const message = await session.nextUpdate();
           if (message.kind === "stop") return output;
           const { update } = message;
+          const { context, contextInvalidated, sessionSettings } = telemetry;
           observeToolUpdate(telemetry, update, startedAt);
+          if (update.sessionUpdate === "config_option_update") observeSettings({ ...setup, configOptions: update.configOptions });
+          if (!execution.finishing && (context !== telemetry.context || contextInvalidated !== telemetry.contextInvalidated ||
+              sessionSettings !== telemetry.sessionSettings)) {
+            options.onLiveTelemetry?.({ context: telemetry.context, contextInvalidated: telemetry.contextInvalidated,
+              sessionSettings: telemetry.sessionSettings });
+          }
           evidence.observe(update);
           if (latestActivity && !execution.finishing) {
             const activity = latestActivity(update);
