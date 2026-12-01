@@ -9,7 +9,7 @@
 ]
 ```
 
-- **DeepSeek Harness** 使用官方 npm 包 `@deepseek-ai/dsh`。通过 `npx @deepseek-ai/dsh web` 在本机设置 DeepSeek 模型凭据，再确认 ACP profile 可以使用该模型。若指定 `DSH_HOME`，配置与执行时使用同一目录。[官方安装](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) · [模型配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md) · [ACP 入口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/acp/acp/README.md)
+- **DeepSeek Harness** 使用官方 npm 包 `@deepseek-ai/dsh`。通过 `pnpm dlx @deepseek-ai/dsh web` 在本机设置 DeepSeek 模型凭据，再确认 ACP profile 可以使用该模型。若指定 `DSH_HOME`，配置与执行时使用同一目录。[官方安装](https://github.com/deepseek-ai/deepseek-harness#run-from-npm) · [模型配置](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md) · [ACP 入口](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/acp/acp/README.md)
 - **Antigravity** 安装 Google 官方 CLI，在工作机运行 `agy acp --login` 完成登录，再以 `agy acp` 启动工具。[Antigravity ACP](https://antigravity.google/docs/ide/extensions/acp/)
 
 ### 使用已有 DeepSeek 账号登录
@@ -32,7 +32,7 @@ node scripts/smoke-extra-tools.ts deepseek
 node scripts/smoke-extra-tools.ts antigravity
 ```
 
-脚本创建独立的临时工作目录。只有 ACP 报告 `end_turn` 且可见文字与指定标记一致才通过。随后分别运行 `npm run smoke:workstation -- deepseek` 和 `npm run smoke:workstation -- antigravity`，验证该工具经 Windrose HTTP API 派发、入库和重开服务后查回结果。
+脚本创建独立的临时工作目录。只有 ACP 报告 `end_turn` 且可见文字与指定标记一致才通过。随后分别运行 `pnpm run smoke:workstation deepseek` 和 `pnpm run smoke:workstation antigravity`，验证该工具经 Windrose HTTP API 派发、入库和重开服务后查回结果。
 
 ## 本机验证记录
 

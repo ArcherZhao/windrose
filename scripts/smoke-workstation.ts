@@ -27,7 +27,7 @@ const { positionals, values } = parseArgs({ allowPositionals: true, options: {
 const [singleTool] = positionals;
 if (positionals.length > 1 || (singleTool && !availableTools.includes(singleTool)) ||
     ((values.model !== undefined || values.image) && !singleTool) || values.model === "" || (values.materials && singleTool)) {
-  console.error("用法：npm run smoke:workstation -- [--materials | <工具> [--model <模型 ID>] [--image]]");
+  console.error("用法：pnpm run smoke:workstation [--materials | <工具> [--model <模型 ID>] [--image]]");
   process.exit(2);
 }
 

@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import { owner, readPaths, requireManagedProfile, run, status } from "./remote-runtime.ts";
 
 const setupEntry = new URL("./remote-setup.ts", import.meta.url);
-const usage = `npm run remote -- status
-npm run remote -- run`;
+const usage = `pnpm run remote status
+pnpm run remote run`;
 
 async function main() {
   const [action, ...args] = process.argv.slice(2);
