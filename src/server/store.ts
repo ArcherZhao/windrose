@@ -138,6 +138,10 @@ const QUEUE_FIELDS = `a.id AS assignmentId, a.task_id AS taskId, t.project_id AS
   a.tool_id AS toolId, a.state, a.started_at AS startedAt, substr(a.instruction, 1, 120) AS instruction`;
 type QueueEntry = Pick<Assignment, "assignmentId" | "taskId" | "toolId" | "state" | "startedAt" | "instruction"> &
   { projectId: string };
+type ActiveSessionOccupant = { taskId: string; assignmentId: string; state: "starting" | "running" };
+type QueueOccupancy = {
+  blockerTaskId?: string; blockerAssignmentId?: string; activeSessionOccupant?: ActiveSessionOccupant;
+};
 const queuePageSize = 12;
 const dispatchSessionJoins = `LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
   LEFT JOIN session_forks f ON f.source_assignment_id = s.fork_from_assignment_id`;
@@ -148,26 +152,26 @@ const dispatchOccupants = `SELECT a.rowid AS ordinal, a.id, a.task_id, a.state, 
   ${dispatchSessionId} AS session_id
   FROM assignments a ${dispatchSessionJoins}
   WHERE a.state IN (${occupiedAssignmentStates})`;
-const dispatchSessionConflict = `tool_id = a.tool_id AND session_id = ${dispatchSessionId}`;
-const indexedSessionOccupants = (tool: string, session: string) => `SELECT a.rowid AS ordinal, a.state
+const indexedExecutionOccupants = (tool: string, session: string) => `SELECT a.rowid AS ordinal, a.state
   FROM assignments a WHERE a.state IN (${occupiedAssignmentStates})
-    AND a.tool_id = ${tool} AND a.execution_session_id = ${session}
+    AND a.tool_id = ${tool} AND a.execution_session_id = ${session}`;
+const legacyOccupantCondition = `a.state IN (${occupiedAssignmentStates}) AND a.execution_session_id IS NULL`;
+const indexedSessionOccupants = (tool: string, session: string) => `${indexedExecutionOccupants(tool, session)}
   UNION ALL
   SELECT a.rowid, a.state
   FROM assignments a ${dispatchSessionJoins}
-  WHERE a.state IN (${occupiedAssignmentStates}) AND a.tool_id = ${tool}
-    AND a.execution_session_id IS NULL AND ${dispatchSessionId} = ${session}`;
+  WHERE ${legacyOccupantCondition} AND a.tool_id = ${tool} AND ${dispatchSessionId} = ${session}`;
 const overviewSections = ["attention", "active", "delivered"] as const;
 type OverviewSection = typeof overviewSections[number];
 type OverviewCursor = { priority: number; time: string; order: number };
 type OverviewQuery = { section?: OverviewSection; cursor?: OverviewCursor };
 type OverviewItem = Pick<Assignment, "assignmentId" | "taskId" | "toolId" | "state"> &
-  Pick<Task, "projectId" | "objective"> & {
-    updatedAt: string; resultId?: string; queuePosition?: number; blockerTaskId?: string; blockerAssignmentId?: string;
+  Pick<Task, "projectId" | "objective"> & QueueOccupancy & {
+    updatedAt: string; resultId?: string; queuePosition?: number;
   };
 type OverviewPage = { items: OverviewItem[]; nextCursor: string | null };
-type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | "blockerTaskId" | "blockerAssignmentId"> & {
-  resultId: string | null; queuePosition: number | null; blockerTaskId: string | null; blockerAssignmentId: string | null;
+type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | keyof QueueOccupancy> & {
+  resultId: string | null; queuePosition: number | null;
   priority: number; sortTime: string; sortOrder: number;
 };
 const overviewPageSize = 30;
@@ -637,24 +641,51 @@ export class Store {
         "SELECT count(*) AS count FROM assignments WHERE state = 'queued'"
       ).get() as { count: number };
       const rows = queuedCount ? this.db.prepare(`
-        WITH head AS MATERIALIZED (
-          SELECT a.rowid AS ordinal, a.tool_id, ${dispatchSessionId} AS session_id
-          FROM assignments a ${dispatchSessionJoins} WHERE a.state = 'queued' ORDER BY a.rowid LIMIT ?
-        )
-        SELECT ${QUEUE_FIELDS}, o.task_id AS blockerTaskId, o.id AS blockerAssignmentId
-        FROM head JOIN assignments a ON a.rowid = head.ordinal JOIN tasks t ON t.id = a.task_id
-        LEFT JOIN assignments o ON o.rowid = (
-          SELECT ordinal FROM (${indexedSessionOccupants("head.tool_id", "head.session_id")}) WHERE state = 'needs_check'
-          ORDER BY ordinal LIMIT 1
-        ) ORDER BY a.rowid
-      `).all(queuePageSize) as (QueueEntry & { blockerTaskId: string | null; blockerAssignmentId: string | null })[] : [];
-      const head = rows.map(({ blockerTaskId, blockerAssignmentId, ...entry }) => ({ ...entry,
-        ...(blockerTaskId && blockerAssignmentId && { blockerTaskId, blockerAssignmentId }),
-      }));
+        SELECT ${QUEUE_FIELDS}
+        FROM assignments a JOIN tasks t ON t.id = a.task_id
+        WHERE a.state = 'queued' ORDER BY a.rowid LIMIT ?
+      `).all(queuePageSize) as QueueEntry[] : [];
+      const blockers = this.queuedOccupancy(rows.map(item => item.assignmentId));
+      const head = rows.map(item => ({ ...item, ...blockers.get(item.assignmentId) }));
       return { occupants, needsCheckCount, needsCheck, queuedCount, head, snapshotAt: new Date().toISOString() };
     } finally {
       this.db.exec("ROLLBACK");
     }
+  }
+
+  private queuedOccupancy(assignmentIds: string[]) {
+    const occupancy = new Map<string, QueueOccupancy>();
+    if (!assignmentIds.length) return occupancy;
+    // Resolve legacy session IDs once per page, with tools from this read transaction.
+    const rows = this.db.prepare(`
+      WITH queued AS MATERIALIZED (
+        SELECT a.id, a.tool_id, ${dispatchSessionId} AS session_id
+        FROM json_each(?) requested CROSS JOIN assignments a ON a.id = requested.value
+        ${dispatchSessionJoins}
+        WHERE ${dispatchSessionId} IS NOT NULL
+      ), legacy AS MATERIALIZED (
+        SELECT a.rowid AS ordinal, a.state, a.tool_id, ${dispatchSessionId} AS session_id
+        FROM (SELECT DISTINCT tool_id FROM queued) tools
+        CROSS JOIN assignments a ON a.tool_id = tools.tool_id
+        ${dispatchSessionJoins}
+        WHERE ${legacyOccupantCondition}
+      )
+      SELECT q.id AS queuedId, o.task_id AS taskId, o.id AS assignmentId, o.state
+      FROM queued q JOIN assignments o ON o.rowid = (
+        SELECT ordinal FROM (
+          ${indexedExecutionOccupants("q.tool_id", "q.session_id")}
+          UNION ALL SELECT ordinal, state FROM legacy WHERE tool_id = q.tool_id AND session_id = q.session_id
+        )
+        ORDER BY (state = 'needs_check') DESC, ordinal LIMIT 1
+      )
+    `).all(JSON.stringify(assignmentIds)) as (Omit<ActiveSessionOccupant, "state"> & {
+      queuedId: string; state: ActiveSessionOccupant["state"] | "needs_check";
+    })[];
+    for (const { queuedId, taskId, assignmentId, state } of rows) {
+      occupancy.set(queuedId, state === "needs_check" ? { blockerTaskId: taskId, blockerAssignmentId: assignmentId }
+        : { activeSessionOccupant: { taskId, assignmentId, state } });
+    }
+    return occupancy;
   }
 
   queueNeedsCheck(after = 0) {
@@ -703,7 +734,9 @@ export class Store {
 
   private overviewPage(section: OverviewSection, projects: string, cursor?: OverviewCursor): OverviewPage {
     const rows = section === "delivered" ? this.recentDeliveries(projects, cursor) : this.db.prepare(`
-      WITH occupant AS MATERIALIZED (${dispatchOccupants}), failures AS MATERIALIZED (
+      WITH occupant AS MATERIALIZED (
+        SELECT rowid AS ordinal, state, task_id FROM assignments WHERE state IN (${occupiedAssignmentStates})
+      ), failures AS MATERIALIZED (
         SELECT a.rowid AS ordinal, a.task_id FROM assignments a JOIN tasks t ON t.id = a.task_id
         WHERE a.state = 'failed'
           AND t.project_id IN (SELECT value FROM json_each($projects))
@@ -719,17 +752,11 @@ export class Store {
           substr(t.objective, 1, 160) AS objective, a.state,
           coalesce(m.finished_at, a.started_at, t.created_at) AS updatedAt, r.id AS resultId,
           c.priority, c.queuePosition,
-          o.task_id AS blockerTaskId, o.id AS blockerAssignmentId,
           CASE WHEN c.queuePosition IS NULL THEN coalesce(m.finished_at, a.started_at, t.created_at) ELSE '' END AS sortTime,
           CASE WHEN c.queuePosition IS NULL THEN -a.rowid ELSE a.rowid END AS sortOrder
         FROM candidates c JOIN assignments a ON a.rowid = c.ordinal JOIN tasks t ON t.id = a.task_id
         LEFT JOIN results r ON r.assignment_id = a.id
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-        ${dispatchSessionJoins}
-        LEFT JOIN occupant o ON c.queuePosition IS NOT NULL AND o.ordinal = (
-          SELECT ordinal FROM occupant WHERE state = 'needs_check' AND ${dispatchSessionConflict}
-          ORDER BY ordinal LIMIT 1
-        )
       )
       SELECT * FROM ordered
       WHERE $priority IS NULL OR priority > $priority
@@ -741,13 +768,15 @@ export class Store {
       $order: cursor?.order ?? null, $limit: overviewPageSize + 1,
     }) as OverviewRow[];
     const last = rows.length > overviewPageSize ? rows[overviewPageSize - 1] : undefined;
+    const page = rows.slice(0, overviewPageSize);
+    const blockers = this.queuedOccupancy(page.filter(row => row.queuePosition !== null).map(row => row.assignmentId));
     return {
-      items: rows.slice(0, overviewPageSize).map(row => {
-        const { priority, sortTime, sortOrder, resultId, queuePosition, blockerTaskId, blockerAssignmentId, ...item } = row;
+      items: page.map(row => {
+        const { priority, sortTime, sortOrder, resultId, queuePosition, ...item } = row;
         return { ...item,
           ...(resultId && { resultId }),
           ...(queuePosition !== null && { queuePosition }),
-          ...(blockerTaskId && blockerAssignmentId && { blockerTaskId, blockerAssignmentId }),
+          ...blockers.get(item.assignmentId),
         };
       }),
       nextCursor: last
@@ -761,7 +790,7 @@ export class Store {
     const rows = this.db.prepare(`
       SELECT d.task_id AS taskId, a.id AS assignmentId, t.project_id AS projectId, a.tool_id AS toolId,
         substr(t.objective, 1, 160) AS objective, a.state, d.delivered_at AS updatedAt, r.id AS resultId,
-        0 AS priority, NULL AS queuePosition, NULL AS blockerTaskId, NULL AS blockerAssignmentId,
+        0 AS priority, NULL AS queuePosition,
         d.delivered_at AS sortTime, -d.assignment_order AS sortOrder
       FROM overview_latest_deliveries d
       CROSS JOIN assignments a ON a.id = d.assignment_id

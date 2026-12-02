@@ -623,6 +623,52 @@ test("较早会话仍在执行时，任务显示执行中且可以续较新的�
   await expect.poll(async () => (await taskAssignments(request, taskId)).at(-1).state).toBe("succeeded");
 });
 
+test("总览和工作机队列能定位跨任务的会话占用派发", async ({ page, request }) => {
+  const source = await createDeliveredTask(request, "占用会话的任务");
+  const target = await createDeliveredTask(request, "等待同一会话的任务");
+  const active = await addRound(request, source, { instruction: "等待会话交付", sessionId: "shared-session" }, "running");
+  await addRound(request, target, { instruction: "等待另一任务释放会话", sessionId: "shared-session" }, "queued");
+  const href = `/?task=${source}#assignment-${active}`;
+
+  await page.goto(origin);
+  const overview = page.getByRole("region", { name: "工作机任务总览" });
+  const row = overview.getByRole("listitem").filter({ hasText: "等待同一会话的任务" });
+  await expect(row).toContainText("等待同一会话 · 占用派发执行中");
+  const blocker = row.getByRole("link", { name: "查看占用派发" });
+  await expect(blocker).toHaveAttribute("href", href);
+  await blocker.click();
+  await expect(page).toHaveURL(origin + href);
+  await expect(page.locator(`#assignment-${active}`)).toBeVisible();
+
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  const queued = page.getByRole("list", { name: "工作机队列" }).getByRole("listitem")
+    .filter({ hasText: "等待另一任务释放会话" });
+  await expect(queued).toContainText("等待同一会话 · 占用派发执行中");
+  await expect(queued.getByRole("link", { name: "查看占用派发" })).toHaveAttribute("href", href);
+});
+
+test("总览沿用旧工作机的待核对链接并打开折叠派发的核对表单", async ({ page, request }) => {
+  const source = await createDeliveredTask(request, "验证默认续聊 old-session");
+  const [old] = await taskAssignments(request, source);
+  for (let index = 0; index < 24; index++) await addRound(request, source, { instruction: `较新的派发 ${index + 1}` });
+  const target = await createDeliveredTask(request, "等待旧派发完成核对");
+  using db = new DatabaseSync(join(directory, "tasks.sqlite"));
+  db.prepare("DELETE FROM results WHERE assignment_id = ?").run(old.assignmentId);
+  db.prepare("UPDATE assignments SET state = 'needs_check', error = ?, execution_session_id = ? WHERE id = ?")
+    .run("原进程待核对", "old-session", old.assignmentId);
+  await addRound(request, target, { instruction: "旧版应保留待核对阻塞", sessionId: "old-session" }, "queued");
+
+  await page.goto(origin);
+  const overview = page.getByRole("region", { name: "工作机任务总览" });
+  const row = overview.getByRole("listitem").filter({ hasText: "等待旧派发完成核对" });
+  await expect(row).toContainText("等待同一会话 · 占用派发待核对");
+  await row.getByRole("link", { name: "查看阻塞此派发的待核对记录" }).click();
+  await expect(page).toHaveURL(`${origin}/?task=${source}#assignment-${old.assignmentId}`);
+  const original = page.locator(`#assignment-${old.assignmentId}`);
+  await expect(original.getByRole("checkbox", { name: "已在工作机核对旧执行及其写操作均已停止" })).toBeVisible();
+  await expect(original.getByRole("textbox", { name: "核对备注" })).toBeVisible();
+});
+
 test("待核对队列翻页后，核对数量不变也会刷新当前页", async ({ page, request }) => {
   const taskId = await createDeliveredTask(request, "待核对分页");
   using db = new DatabaseSync(join(directory, "tasks.sqlite"));
@@ -642,6 +688,55 @@ test("待核对队列翻页后，核对数量不变也会刷新当前页", async
   await expect(queue.getByRole("link", { name: /第 14 条核对/ })).toBeVisible();
   await expect(queue.getByRole("link", { name: /第 13 条核对/ })).toHaveCount(0);
 });
+
+for (const deniedRead of ["工作机信息", "任务状态"]) {
+  test(`${deniedRead}失去访问后清除侧栏队列和原任务快照`, async ({ page, request }) => {
+    const title = "工作机详情中的已交付任务";
+    const taskId = await createDeliveredTask(request, title);
+    using db = new DatabaseSync(join(directory, "tasks.sqlite"));
+    db.prepare("INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, ?, ?, 'needs_check')")
+      .run(randomUUID(), taskId, toolId, "权限变更前的核对记录");
+    let status = 200;
+    let statusDenied = false;
+    await page.route(url => url.pathname === "/api/bootstrap", route => status === 200 ? route.continue() :
+      route.fulfill({ status, json: { error: status === 403 ? "工作机访问已撤销" : "连接暂时中断" } }));
+    await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, route => statusDenied
+      ? route.fulfill({ status: 403, json: { error: "工作机访问已撤销" } }) : route.continue());
+    const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("online")));
+
+    await page.goto(`${origin}/?task=${taskId}`);
+    const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+    const recent = sidebar.getByRole("link", { name: new RegExp(title) });
+    await expect(recent).toBeVisible();
+    await sidebar.getByText(/工作机队列 · 0 条等待/).click();
+    const queue = sidebar.getByRole("list", { name: "工作机队列" });
+    await expect(queue).toContainText("权限变更前的核对记录");
+
+    status = 503;
+    await refresh();
+    await expect(sidebar.getByText(/上次同步.*当前任务状态未知/)).toBeVisible();
+    await expect(queue).toContainText("权限变更前的核对记录");
+    const deniedPath = deniedRead === "工作机信息" ? "/api/bootstrap" : `/api/tasks/${taskId}/status`;
+    const denied = page.waitForResponse(response => response.status() === 403 && new URL(response.url()).pathname === deniedPath);
+    if (deniedRead === "工作机信息") status = 403;
+    else statusDenied = true;
+    await refresh();
+    await denied;
+    await expect(queue).toHaveCount(0);
+    await expect(recent).toHaveCount(0);
+    await expect(page.getByRole("heading", { name: title, exact: true })).toHaveCount(0);
+
+    status = 503;
+    await refresh();
+    await expect(page.getByText("连接暂时中断", { exact: true })).toBeVisible();
+    await expect(recent).toHaveCount(0);
+    status = 200;
+    statusDenied = false;
+    await refresh();
+    await expect(recent).toBeVisible();
+    await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+  });
+}
 
 test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且不入队", async ({ page, request }) => {
   const taskId = await createDeliveredTask(request, "验证默认续聊 session-a");
@@ -1380,6 +1475,91 @@ test("历史检索失败后，工作机重连时自动补检", async ({ page, re
   await page.evaluate(() => dispatchEvent(new Event("online")));
   await expect(results.getByRole("link", { name: new RegExp(title) })).toBeVisible();
   expect(searches).toBe(2);
+});
+
+test("总览只重试选中的工作机并清除失去访问后的旧记录", async ({ page, request }) => {
+  const title = "用于检查失联快照的任务";
+  await createDeliveredTask(request, title);
+  let statusB = 503;
+  let held = false;
+  let rateLimitedAt = 0;
+  let nextReadB = 0;
+  const reads = { alpha: 0, beta: 0 };
+  const retryStarted = Promise.withResolvers<void>();
+  const releaseRetry = Promise.withResolvers<void>();
+  await page.route(url => url.pathname === "/", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace("<html ", '<html data-windrose-portal="workspace" ') });
+  });
+  await page.route("**/api/instances", route => route.fulfill({ json: { instances: [
+    { id: "alpha", name: "工作机 A" }, { id: "beta", name: "工作机 B" },
+  ] } }));
+  await page.route("**/w/*/api/**", async route => {
+    const url = new URL(route.request().url());
+    const [, , machine] = url.pathname.split("/") as [string, string, keyof typeof reads];
+    url.pathname = url.pathname.replace(/^\/w\/[^/]+/, "");
+    if (url.pathname === "/api/overview") {
+      reads[machine]++;
+      if (machine === "beta") {
+        if (held) {
+          retryStarted.resolve();
+          await releaseRetry.promise;
+        }
+        if (statusB !== 200) {
+          if (statusB === 429) rateLimitedAt = Date.now();
+          if (statusB === 503 && rateLimitedAt) nextReadB = Date.now();
+          await route.fulfill({
+            status: statusB, json: { error: "测试工作机连接状态" },
+            ...(statusB === 429 ? { headers: { "Retry-After": "1" } } : {}),
+          });
+          return;
+        }
+      }
+    }
+    await route.fulfill({ response: await route.fetch({ url: url.href }) });
+  });
+  try {
+    await page.goto(origin);
+    const overview = page.getByRole("region", { name: "工作机任务总览" });
+    const unavailable = overview.getByRole("button", { name: "工作机 B 暂不可达" });
+    await unavailable.click();
+    await expect(overview.getByText("尚未同步。", { exact: true })).toBeVisible();
+    const retry = overview.getByRole("button", { name: "重试连接" });
+    const before = { ...reads };
+    held = true;
+    statusB = 200;
+    await retry.click();
+    await retryStarted.promise;
+    await retry.dispatchEvent("click");
+    releaseRetry.resolve();
+    await expect(overview.getByRole("button", { name: "工作机 B 在线" })).toBeVisible();
+    expect(reads).toEqual({ alpha: before.alpha, beta: before.beta + 1 });
+
+    held = false;
+    statusB = 429;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(overview.getByRole("button", { name: "工作机 B 请求繁忙" })).toBeVisible();
+    const recent = overview.getByRole("region", { name: "最近交付" });
+    await expect(recent.getByRole("link", { name: new RegExp(`${title}.*上次状态：已交付.*工作机 B.*上次同步`) }))
+      .toBeVisible();
+
+    statusB = 503;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(unavailable).toBeVisible();
+    expect(nextReadB - rateLimitedAt).toBeGreaterThanOrEqual(1000);
+    if (await unavailable.getAttribute("aria-expanded") !== "true") await unavailable.click();
+    await expect(overview.getByText("当前任务状态未知。", { exact: true })).toBeVisible();
+    await expect(overview.getByText(`${title} · 上次状态：已交付`, { exact: true })).toBeVisible();
+    statusB = 403;
+    await retry.click();
+    await expect(overview.getByRole("button", { name: "工作机 B 访问受限" })).toBeVisible();
+    await expect(overview.getByText(`${title} · 上次状态：已交付`, { exact: true })).toHaveCount(0);
+    await expect(overview.getByRole("button", { name: "工作机 A 在线" })).toBeVisible();
+  } finally {
+    releaseRetry.resolve();
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "wait" });
+  }
 });
 
 test("旧派发正文按需加载并保留原结果深链", async ({ page, request }) => {

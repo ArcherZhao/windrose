@@ -79,6 +79,58 @@ test("执行检查点不刷新任务版本，重启后保留已知阶段和发�
   assert.match(assignment.executionCheckpoint!.processGroupStatus, /^(exists|missing|unknown)$/);
 });
 
+test("队列和总览按同工具同原生会话显示占用，保留待核对链接及降级", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const parentScope = { sessionId: "native-session", resumeFromAssignmentId: null, scope: "parent-scope" };
+  const otherScope = { ...parentScope, scope: "other-scope" };
+  const projects = ["alpha", "beta"];
+  const original = store.createTask("alpha", "codex", "占用派发", parentScope);
+  assert.equal(store.claim()?.assignmentId, original.assignmentId);
+  const queued = store.createTask("beta", "codex", "等待派发", otherScope);
+  const unrelated = [
+    store.createTask("beta", "hermes", "相同会话名、不同工具", otherScope),
+    store.createTask("beta", "codex", "相同工具、不同会话", { ...otherScope, sessionId: "other-session" }),
+    store.createTask("beta", "codex", "新会话"),
+  ];
+  function verify(expectedState?: "starting" | "running" | "needs_check", occupant = original) {
+    const bootstrap = store.queueSummary().head;
+    const overview = store.overview({ section: "active" }, projects).sections.active!.items;
+    for (const items of [bootstrap, overview]) {
+      const item = items.find(entry => entry.assignmentId === queued.assignmentId);
+      assert.ok(item);
+      if (expectedState === "needs_check") {
+        assert.equal(item.activeSessionOccupant, undefined);
+        assert.equal(item.blockerTaskId, occupant.taskId);
+        assert.equal(item.blockerAssignmentId, occupant.assignmentId);
+      } else {
+        assert.equal(item.blockerTaskId, undefined);
+        assert.equal(item.blockerAssignmentId, undefined);
+        assert.deepEqual(item.activeSessionOccupant, expectedState ? { ...occupant, state: expectedState } : undefined);
+      }
+      for (const task of unrelated) {
+        const match = items.find(entry => entry.assignmentId === task.assignmentId);
+        assert.ok(match);
+        assert.equal(match.activeSessionOccupant, undefined);
+        assert.equal(match.blockerAssignmentId, undefined);
+      }
+    }
+  }
+  verify("starting");
+  store.setRunning(original.assignmentId);
+  verify("running");
+  // A legacy record only has the requested session ID and still takes precedence.
+  const legacy = store.createTask("alpha", "codex", "旧的待核对派发", parentScope);
+  store.fail(legacy.assignmentId, "执行结果未知", true);
+  verify("needs_check", legacy);
+  store.resolve(legacy.assignmentId, "已核对");
+  verify("running");
+  store.recover();
+  verify("needs_check");
+  store.resolve(original.assignmentId, "已核对");
+  verify();
+});
+
 test("紧凑详情保留完整轮次和结果索引，按需读取深链正文和最新失败原因", t => {
   const store = new Store(":memory:");
   t.after(() => store.close());

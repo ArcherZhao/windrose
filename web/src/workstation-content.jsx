@@ -1322,7 +1322,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
               note: fields.get("note"),
             }, "人工核对");
           }}>
-            <p className="muted">本轮执行结果未知。核对完成前，受影响的派发将继续等待。</p>
+            <p className="muted">本轮执行结果未知。请在工作机核对旧执行。核对完成前，受影响的派发将继续等待。</p>
             {item.startedAt && <p className="muted">启动时间 <time dateTime={item.startedAt}>
               {new Date(item.startedAt).toLocaleString()}</time></p>}
             {item.pid && <p className="muted">工作机记录的进程 PID {item.pid}</p>}

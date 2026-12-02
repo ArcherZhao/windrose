@@ -4,7 +4,7 @@ import Search from "lucide-react/icons/search";
 import { dateRange } from "./task-history.jsx";
 import {
   appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
-  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, searchHitAnchor, validateOverviewPage,
+  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage,
 } from "./workspace-overview.js";
 import "./workspace-overview.css";
 
@@ -24,7 +24,10 @@ function isNarrowOverview() {
 }
 
 function errorMessage(error) {
+  if (error.errorCode === "TARGET_BINDING_CHANGED") return "目标工作机连接已变更，请检查工作机配置。";
+  if (error.errorCode === "ECS_AUTH_REQUIRED") return "远端认证失败，请检查本机 ECS 连接配置。";
   if (error.status === 401) return "认证失败，请重新登录或检查工作机配置。";
+  if (error.status === 403) return "当前入口无权访问此工作机。";
   if (error.status === 429) return "工作机请求繁忙，请稍后重试。";
   if (error.status === 404) return "当前工作机还不支持这项功能。";
   if (error.name === "TimeoutError") return "等待工作机响应超时。";
@@ -40,7 +43,8 @@ function timeLabel(value) {
 function unreadable(error, previous) {
   const accessLost = overviewAccessLost(error);
   const snapshot = accessLost ? undefined : previous?.snapshot;
-  return { state: error.status === 429 ? "busy" : "offline", accessLost, message: errorMessage(error), snapshot };
+  const needsLogin = error.status === 401 && !["TARGET_BINDING_CHANGED", "ECS_AUTH_REQUIRED"].includes(error.errorCode);
+  return { state: error.status === 429 ? "busy" : "offline", accessLost, needsLogin, message: errorMessage(error), snapshot };
 }
 
 function readable(record) {
@@ -178,7 +182,12 @@ function useSnapshots({ workstations, active, chooserActive, refreshKey, readQue
     }
   }
 
-  return { status, paging, pageErrors, loadMore };
+  function retryConnection(key) {
+    const worker = workers.current.get(key);
+    if (worker && !worker.inFlight) worker.wakeNow();
+  }
+
+  return { status, paging, pageErrors, loadMore, retryConnection };
 }
 
 function TaskLink({ workstation, item, anchor, query, approvalId, taskHref, open, children }) {
@@ -192,24 +201,29 @@ function TaskLink({ workstation, item, anchor, query, approvalId, taskHref, open
   return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
 }
 
-function TaskCard({ workstation, item, queuedCount, open, taskHref }) {
+function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref }) {
   const label = overviewStatusNames[item.state] ?? item.state;
   const anchor = item.resultId ? `#result-${item.resultId}` : `#assignment-${item.assignmentId}`;
+  const blocker = staleAt ? null : queuedSessionBlocker(item);
   return <li className="overview-task">
     <TaskLink {...{ workstation, item, anchor, open, taskHref }}>
       <strong>{item.objective}</strong>
-      <span className="overview-task-state" data-state={item.state}>{label}</span>
+      <span className="overview-task-state" data-state={staleAt ? undefined : item.state}>
+        {staleAt && "上次状态："}{label}
+      </span>
       <span className="muted overview-task-meta">
         {[workstation.name, item.projectName ?? item.projectId, item.toolName ?? item.toolId].filter(Boolean).join(" · ")}
-        {item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
+        {!staleAt && item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
         {item.updatedAt && <> · <time dateTime={item.updatedAt}>{timeLabel(item.updatedAt)}</time></>}
       </span>
+      {staleAt ? <span className="muted overview-task-meta">上次同步 · <time dateTime={staleAt}>{timeLabel(staleAt)}</time></span>
+        : item.state === "queued" ? <span className="muted overview-task-meta">{blocker?.reason ?? "等待调度"}</span>
+          : item.state === "needs_check" && <span className="muted overview-task-meta">请在工作机核对旧执行。</span>}
     </TaskLink>
-    {item.blockerTaskId && item.blockerAssignmentId &&
-      <div className="overview-blocker">
-        <TaskLink workstation={workstation} item={{ taskId: item.blockerTaskId }}
-          anchor={`#assignment-${item.blockerAssignmentId}`} {...{ open, taskHref }}>
-          查看阻塞此派发的待核对记录
+    {blocker &&
+      <div className="overview-blocker" data-state={blocker.state}>
+        <TaskLink workstation={workstation} item={blocker} anchor={`#${blocker.anchor}`} {...{ open, taskHref }}>
+          {blocker.action}
         </TaskLink>
       </div>}
   </li>;
@@ -383,7 +397,7 @@ export function WorkspaceOverview({
   const filtersId = useId();
   const appliedFiltersId = useId();
   const appliedFilters = !filtersOpen && searchRequest?.filterLabels.length ? searchRequest.filterLabels.join(" · ") : "";
-  const { status, paging, pageErrors, loadMore } = useSnapshots({ workstations, active, chooserActive, refreshKey, readQueue });
+  const { status, paging, pageErrors, loadMore, retryConnection } = useSnapshots({ workstations, active, chooserActive, refreshKey, readQueue });
   const selected = workstations.some(machine => machine.key === selection) ? selection : null;
   const scoped = workstations.filter(machine => selected == null || selected === machine.key);
   const connected = active ? scoped.flatMap(workstation => {
@@ -557,8 +571,10 @@ export function WorkspaceOverview({
         全部工作机
       </button>
       {workstations.map(({ key, name }) => {
-        const machineState = status.get(key)?.state ?? "loading";
-        const label = { online: "在线", offline: "暂不可达", busy: "请求繁忙", loading: "正在读取" }[machineState];
+        const record = status.get(key);
+        const machineState = record?.state ?? "loading";
+        const label = record?.needsLogin ? "需要重新登录" : record?.accessLost ? "访问受限"
+          : { online: "在线", offline: "暂不可达", busy: "请求繁忙", loading: "正在读取" }[machineState];
         const unavailable = machineState === "offline";
         return <button type="button" key={key} aria-label={`${name} ${label}`}
           aria-pressed={unavailable ? undefined : selected === key}
@@ -571,7 +587,7 @@ export function WorkspaceOverview({
               if (searchRequest?.machine) setSearchRequest(null);
             }
           }}>
-          <span className="workstation-status-dot" data-state={machineState} aria-hidden="true" />
+          <span className="workstation-status-dot" data-state={record?.accessLost ? "access-lost" : machineState} aria-hidden="true" />
           {name}{(unavailable || machineState === "busy") && <span className="overview-machine-unavailable">{label}</span>}
         </button>;
       })}
@@ -590,6 +606,9 @@ export function WorkspaceOverview({
           </li>)}
         </ul>}
       </> : <p className="muted">{offlineRecord.accessLost ? "恢复访问后重新读取任务。" : "尚未同步。"}</p>}
+      {offlineRecord.needsLogin ? <a className="quiet overview-more" href={location.pathname + location.search}>重新登录</a>
+        : !offlineRecord.accessLost && <button type="button" className="quiet overview-more"
+          onClick={() => retryConnection(offlineMachine.key)}>重试连接</button>}
     </section>}
     {directoryMessage && <p className="muted" role="status">{directoryMessage}</p>}
     {searchRequest ? <SearchResults key={JSON.stringify([filterScope, searchRequest.revision])}
@@ -604,6 +623,7 @@ export function WorkspaceOverview({
           key={JSON.stringify([workstation.key, item.assignmentId, item.requestId])}>
           <TaskLink {...{ workstation, item, open, taskHref }} anchor={`#assignment-${item.assignmentId}`} approvalId={item.requestId}>
             <strong>{item.objective ?? "等待工具审批"}</strong>
+            <span className="overview-task-state">查看审批</span>
             <span className="muted overview-task-meta">{workstation.name} · 截止 <time dateTime={item.expiresAt}>{timeLabel(item.expiresAt)}</time></span>
           </TaskLink>
         </li>)}</ul>
@@ -614,8 +634,11 @@ export function WorkspaceOverview({
         return <section className="overview-section" key={key} aria-label={label}>
           <h2>{label}</h2>
           <ul className="overview-list">
-            {rows.map(({ key: rowKey, ...row }) =>
-              <TaskCard key={rowKey} {...row} {...{ open, taskHref }} />)}
+            {rows.map(({ key: rowKey, ...row }) => {
+              const record = status.get(row.workstation.key);
+              const staleAt = record?.state === "busy" ? record.snapshot.snapshotAt : undefined;
+              return <TaskCard key={rowKey} {...row} {...{ open, taskHref, staleAt }} />;
+            })}
           </ul>
           {(pageErrors[key] ?? []).filter(failed => scoped.some(machine => machine.key === failed.key))
             .map(({ key: machine, name, error }) =>
@@ -628,7 +651,7 @@ export function WorkspaceOverview({
       {!approvals.length && connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length))
         && <p className="muted" role="status">当前范围内暂无任务。</p>}
       {scoped.length > 0 && !connected.length && scoped.every(machine => status.get(machine.key)?.state === "offline")
-        && <p className="muted" role="status">当前范围内的工作机暂不可达。</p>}
+        && <p className="muted" role="status">当前范围内暂无可访问的工作机。</p>}
     </>}
   </section>;
 }

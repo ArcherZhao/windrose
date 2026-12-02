@@ -134,9 +134,10 @@
 .overview-blocker .overview-task-link {
   display: block;
   width: fit-content;
-  color: var(--warning);
+  color: var(--accent);
   font-size: .86rem;
 }
+.overview-blocker[data-state="needs_check"] .overview-task-link { color: var(--warning); }
 .overview-more { justify-self: start; }
 .overview-request-error { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; }
 

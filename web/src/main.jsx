@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
@@ -22,6 +22,7 @@ import { cancelPath, CancelQueued, StatusBadge, stopPath } from "./task-controls
 import { TaskHistory } from "./task-history.jsx";
 import { canRecoverAssignment, liveStates, statusNames, taskStatusStore } from "./task-status.js";
 import { ToolCenter } from "./tool-center.jsx";
+import { overviewAccessLost as isWorkstationAccessLost, queuedSessionBlocker } from "./workspace-overview.js";
 import { WorkspaceOverview } from "./workspace-overview.jsx";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
 import "./registry.css";
@@ -510,8 +511,8 @@ function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, onSe
           {command.imageRecovery === "unavailable" && " · 截图待重新附加"}
           {command.imageRecovery === "rejected" && " · 工作机未受理"}
           {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}</span>
-        {isDispatchCommand(command) && !canRestoreCommand(command) &&
-          <p className="muted">受理状态未知。先核对回执，确认工作机是否已受理。</p>}
+        {!group.recoverable &&
+          <p className="muted">原请求受理状态未知。先核对回执，确认工作机是否已受理。</p>}
       </div>
       <div className="actions">
         {!canRestoreCommand(command) && <button className="quiet" disabled={disabled}
@@ -541,8 +542,8 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
   const [cursor, setCursor] = useState(null);
   const [page, setPage] = useState(null);
   const wakeQueuePage = useRef(null);
-  const snapshotAt = queue?.snapshotAt;
-  const hasMoreChecks = queue?.needsCheck.nextCursor != null;
+  const snapshotAt = queue.snapshotAt;
+  const hasMoreChecks = queue.needsCheck.nextCursor != null;
   useEffect(() => {
     if (!open || cursor === null || !hasMoreChecks) return;
     return pollWhileVisible(async (read, signal) => {
@@ -557,17 +558,18 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
     }, wakeQueuePage);
   }, [pollWhileVisible, open, cursor, hasMoreChecks]);
   useEffect(() => { wakeQueuePage.current?.(); }, [snapshotAt]);
-  if (!queue) return null;
   const { occupants, needsCheck, needsCheckCount, queuedCount, head } = queue;
   const paging = hasMoreChecks && cursor !== null;
   const currentPage = paging && page?.cursor === cursor ? page : null;
   const loading = paging && !currentPage;
   const visibleChecks = paging ? currentPage : needsCheck;
   const checks = visibleChecks?.items ?? [];
+  const stale = ["offline", "busy"].includes(connection.state);
   function row(item, position) {
     const anchor = `assignment-${item.assignmentId}`;
     const project = projectNames.get(item.projectId) ?? item.projectId;
     const tool = toolNames.get(item.toolId) ?? item.toolId;
+    const blocker = stale ? null : queuedSessionBlocker(item);
     return <li className="queue-row" key={item.assignmentId}>
       <a className="task-link queue-link" href={taskLink(item.taskId, anchor)}
         onClick={event => onNavigate(event, item.taskId, false, anchor)} title={item.instruction}>
@@ -575,13 +577,17 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
         <small className="queue-row-meta">{project} · {tool}</small>
       </a>
       {position ? <div className="queue-row-controls">
-        <span className="muted">等待 {position}</span>
-        {item.blockerTaskId && item.blockerAssignmentId && <a className="muted" aria-label="查看阻塞此派发的待核对记录"
-          href={taskLink(item.blockerTaskId, `assignment-${item.blockerAssignmentId}`)}
-          onClick={event => onNavigate(event, item.blockerTaskId, false, `assignment-${item.blockerAssignmentId}`)}>待核对</a>}
+        <span className="muted">{stale ? "上次排队" : blocker?.reason ?? "等待调度"} · 第 {position} 位</span>
         <CancelQueued assignmentId={item.assignmentId} taskId={item.taskId}
           onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
-      </div> : <div className="queue-row-controls"><StatusBadge state={item.state} /></div>}
+      </div> : <div className="queue-row-controls">
+        <StatusBadge state={item.state} />
+        {!stale && item.state === "needs_check" && <span className="muted">请在工作机核对旧执行。</span>}
+      </div>}
+      {blocker && <div className="queue-row-controls">
+        <a href={taskLink(blocker.taskId, blocker.anchor)}
+          onClick={event => onNavigate(event, blocker.taskId, false, blocker.anchor)}>{blocker.action}</a>
+      </div>}
     </li>;
   }
   return <details className="workstation-queue" open={open} onToggle={event => {
@@ -591,9 +597,9 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
   }}>
     <summary>工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待
       {needsCheckCount > 0 && ` · ${needsCheckCount} 条待核对`}</summary>
-    {["offline", "busy"].includes(connection.state) && <p className="muted">
-      {connection.state === "busy" ? "工作机请求繁忙" : "工作机已断开"} · 更新于 <time dateTime={snapshotAt}>
-      {new Date(snapshotAt).toLocaleTimeString()}</time></p>}
+    {stale && <p className="muted">
+      {connection.label} · 上次同步 <time dateTime={snapshotAt}>
+      {new Date(snapshotAt).toLocaleTimeString()}</time>。当前任务状态未知。</p>}
     {open && (checks.length || occupants.length || head.length ? <ul aria-label="工作机队列">
       {checks.map(item => row(item))}
       {occupants.map(item => row(item))}
@@ -680,10 +686,10 @@ function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstr
       </div>
       <div className="sidebar-scroll">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} />}
-        <WorkstationQueue queue={bootstrap?.queue} projectNames={projectNames} toolNames={toolNames}
+        {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
           open={queueOpen} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}
-          cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />
+          cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">
@@ -742,8 +748,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const [taskId, setTaskId] = useState(taskFromLocation);
   const [toolsPage, setToolsPage] = useState(toolsFromLocation);
   const currentTaskId = useRef(taskId);
-  const [bootstrap, setBootstrap] = useState(null);
-  const bootstrapReady = bootstrap !== null;
+  const [bootstrapSnapshot, setBootstrap] = useState(null);
   const [loadedTask, setTask] = useState(null);
   const [historyBodies, setHistoryBodies] = useState(() => new Map());
   const [historyRequests, setHistoryRequests] = useState(() => new Set());
@@ -775,6 +780,10 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const [needsLogin, setNeedsLogin] = useState(false);
   const bindingError = useSyncExternalStore(subscribeBinding, getBindingError);
   const connectionBlocked = needsLogin || Boolean(bindingError);
+  const accessLost = connectionBlocked || (overviewActive && overviewAccessLost) ||
+    Boolean(connectionError && isWorkstationAccessLost(connectionError));
+  const bootstrap = accessLost ? null : bootstrapSnapshot;
+  const bootstrapReady = bootstrap !== null;
   const [reload, setReload] = useState(0);
   const [queueReload, setQueueReload] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -794,7 +803,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const { resultId: selectionResultId, selectionFor } = useResultSelection(workspaceScroll, taskId);
   const scrolledTaskId = useRef(null);
   const pendingAnchor = useRef(null);
-  const task = loadedTask?.data.taskId === taskId ? loadedTask.data : null;
+  const task = !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
   const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
   const taskRecovery = dispatchRecoveries.get(taskDraftKey);
   const chosenSessionMode = taskRecovery?.sessionMode ?? client.dispatchChoices.get(taskId)?.sessionMode ?? "recent";
@@ -936,6 +945,21 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       onNavigateWorkstation(showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : ""));
     }
   }
+
+  const clearWorkstationReads = useCallback(() => {
+    setBootstrap(null);
+    setTask(null);
+    setHistoryBodies(current => current.size ? new Map() : current);
+    pendingFeedback.current = null;
+    feedbackStore.publish(new Map(), true);
+    setQueueOpen(false);
+    setHistoryOpen(false);
+    setProjectManagerOpen(false);
+  }, [feedbackStore]);
+
+  useEffect(() => {
+    if (accessLost) clearWorkstationReads();
+  }, [accessLost, clearWorkstationReads]);
 
   useEffect(() => {
     setOverviewQueueReady(false);
@@ -1119,8 +1143,11 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
           feedback = new Map([...feedback].map(([id, entry]) => [id, entry.stale ? entry : { ...entry, stale: true }]));
           publishFeedback(feedback);
         }
-        if (isLoginError(error)) setNeedsLogin(true);
-        else setTaskError({ taskId, message: error.message });
+        if (isWorkstationAccessLost(error)) {
+          clearWorkstationReads();
+          if (isLoginError(error)) setNeedsLogin(true);
+          else setConnectionError(error);
+        } else setTaskError({ taskId, message: error.message });
         return error.status === 404 && (!workstation.targetBinding || error.fromApi) ? undefined : 4500;
       }
     }, wakeTaskPoll);
@@ -1135,7 +1162,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       window.removeEventListener("online", streamTask);
       stopPolling();
     };
-  }, [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, feedbackStore, visible,
+  }, [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearWorkstationReads, feedbackStore, visible,
     bootstrap?.taskEvents, bootstrap?.taskDetailCompact]);
 
   useEffect(() => {
@@ -1746,7 +1773,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? () => setProjectManagerOpen(true) : undefined;
-  const disableForms = connectionBlocked || Boolean(connectionError) || busy || pending.some(item => !canRestoreCommand(item));
+  const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(item => !canRestoreCommand(item));
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
   const toolNames = useMemo(() => new Map(tools.map(tool => [tool.id, tool.name])), [tools]);
@@ -1762,7 +1789,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     ?? task.assignments.at(-1));
   const cancelledAt = currentAssignment ? currentAssignment.cancelledAt : currentSummary?.latestCancelledAt;
   const taskStatus = cancelledAt ? "cancelled" : currentAssignment?.state ?? currentSummary?.latestState;
-  const currentPickerStatus = connectionBlocked || connectionError?.status === 403 ? "access-lost"
+  const currentPickerStatus = accessLost ? "access-lost"
     : connectionError?.status === 429 ? bootstrap ? "busy" : "busy-unverified"
       : connectionError ? "offline" : bootstrap ? "online" : "loading";
   const connection = bindingError ? { state: "offline", label: "目标绑定已失效" }
@@ -2011,7 +2038,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       <PwaTitlebar target={targetLabel} connection={connection.label} />
       <TaskSidebar open={sidebarOpen} toolsPage={toolsPage} taskId={taskId}
         projectNames={projectNames} toolNames={toolNames}
-        bootstrap={overviewActive && overviewAccessLost ? null : bootstrap} connection={connection}
+        bootstrap={bootstrap} connection={connection}
         onNavigate={followTaskLink} onOpenHistory={() => setHistoryOpen(true)}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
@@ -2024,7 +2051,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         cancelDisabled={cancelDisabled || (overviewActive && !overviewQueueReady)}
         cancellationFeedback={(sidebarCancelMessage || sidebarPending.length > 0) && <div className="queue-cancellation-feedback">
           {sidebarCancelMessage && <div className="notice" role="alert">{sidebarCancelMessage}</div>}
-          <PendingCommands commands={sidebarPending} disabled={busy || connectionBlocked} onSend={send} />
+          <PendingCommands commands={sidebarPending} disabled={busy || accessLost} onSend={send} />
         </div>} />
       {sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="关闭任务列表"
         tabIndex={-1} onClick={() => closeSidebar(true)} />}
@@ -2058,7 +2085,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
             </div>}
             <div className="workspace-meta">
               {taskStatus && <StatusBadge state={taskStatus} />}
-              <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />
+              {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
           </div>
         </header>
@@ -2100,7 +2127,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
               {acceptance.message}{acceptance.taskId && taskId !== acceptance.taskId && <> <a href={taskLink(acceptance.taskId)}
                 onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a></>}
             </p>}
-            <PendingCommands commands={workspacePending} focusable disabled={busy || connectionBlocked}
+            <PendingCommands commands={workspacePending} focusable disabled={busy || accessLost}
               copyWhenDisabled={Boolean(bindingError)} onSend={send}
               onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery}
               onCopyInstruction={copyText} />
@@ -2124,7 +2151,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
               </MessageScroller.Item>)}
               </MessageScroller.Content>
               <MessageScroller.Button className="quiet conversation-latest">回到最新消息</MessageScroller.Button>
-            </section> : taskId ? !taskError && !connectionBlocked &&
+            </section> : taskId ? !taskError && !accessLost &&
               <p className="muted task-loading" role="status">正在读取任务…</p>
               : !bootstrap && !connectionBlocked && !connectionError &&
                 <p className="muted task-loading" role="status">正在读取项目和工具…</p>}
@@ -2156,10 +2183,10 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
           onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />
         {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
       </aside>}
-      {projectManagerOpen && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
+      {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
         onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}
-      <TaskHistory open={historyOpen} onClose={closeTaskHistory} request={api} localRelay={Boolean(workstation.targetBinding)}
+      <TaskHistory open={historyOpen && !accessLost} onClose={closeTaskHistory} request={api} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
     </>

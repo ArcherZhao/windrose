@@ -15,6 +15,24 @@ export const overviewStatusNames = {
   cancelled: "已取消",
 };
 
+export function queuedSessionBlocker(item) {
+  if (item.state !== "queued") return null;
+  const hasTarget = target => typeof target === "string" && target.length > 0;
+  const needsCheck = hasTarget(item.blockerTaskId) && hasTarget(item.blockerAssignmentId);
+  const occupant = needsCheck
+    ? { taskId: item.blockerTaskId, assignmentId: item.blockerAssignmentId, state: "needs_check" }
+    : item.activeSessionOccupant;
+  if (!hasTarget(occupant?.taskId) || !hasTarget(occupant.assignmentId) ||
+      (!needsCheck && occupant.state !== "starting" && occupant.state !== "running")) return null;
+  const { taskId, assignmentId, state } = occupant;
+  return {
+    taskId, assignmentId, state,
+    reason: `等待同一会话 · 占用派发${overviewStatusNames[state]}`,
+    action: needsCheck ? "查看阻塞此派发的待核对记录" : "查看占用派发",
+    anchor: `assignment-${assignmentId}`,
+  };
+}
+
 const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 
 export function appendUniqueTasks(items, more) {
