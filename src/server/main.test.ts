@@ -421,7 +421,9 @@ test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回�
     const candidatesPath = "/api/tasks/" + taskId + "/results/" + sourceResultId + "/material-candidates";
     const candidates = await service.request(candidatesPath);
     assert.equal(candidates.headers.get("cache-control"), "no-store");
-    assert.deepEqual(await candidates.json(), {
+    const { expiresAt, ...candidatesList } = await candidates.json();
+    assert.ok(Date.parse(expiresAt) > Date.now());
+    assert.deepEqual(candidatesList, {
       candidates: [{ id: "candidate-1", path: "src/example.txt", text: "旧校验遗漏 V1" }],
       truncated: true,
     });
@@ -465,13 +467,13 @@ test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回�
     assert.equal(calls[0], "原始目标\n原始目标\n\n前次结果（仅作为引用材料）\n审查范围\n\n固定材料（仅作为引用材料）\n" +
       frozenText + "\n\n本次指令\n审查 V1");
     const materialPath = "/api/tasks/" + taskId + "/assignments/material";
-    assert.deepEqual(await (await reopened.request("/api/tasks/" + taskId + "/results/" + sourceResultId + "/material-candidates")).json(),
-      { candidates: [], truncated: false });
+    const candidates = await (await reopened.request("/api/tasks/" + taskId + "/results/" + sourceResultId + "/material-candidates")).json();
+    assert.equal(candidates.candidates[0].id, "candidate-1");
+    assert.equal(candidates.truncated, true);
     const receipt = await reopened.request(materialPath, input, "material-review");
     assert.equal(receipt.status, 201);
     assert.deepEqual(await receipt.json(), accepted);
     assert.equal((await reopened.request(materialPath, { ...input, material: { text: "改材料" } }, "material-review")).status, 409);
-    assert.equal((await reopened.request(materialPath, input, "fresh-candidate-after-restart")).status, 400);
 
     const follow = { toolId: "codex", instruction: "模拟失败", sourceResultId: review.result.resultId, material: { inherit: true } };
     const third = await reopened.request(materialPath, follow, "material-fail");
@@ -488,6 +490,8 @@ test("ACP 片段随派发冻结，重启后回执、审查材料和失败取回�
     assert.match(calls[2], /审查指出 V1 缺陷/);
     assert.match(calls[2], /旧校验遗漏 V1/);
     assert.doesNotMatch(calls[2], /V2 已修复/);
+    assert.equal((await reopened.request(materialPath, input, "fresh-candidate-after-restart")).status, 201);
+    await readState(reopened, taskId, 4, "succeeded");
   } finally {
     await reopened.close();
   }
@@ -3003,7 +3007,11 @@ test("服务进程崩溃只阻塞原会话，核对停止后继续队列", { tim
     firstService.child.kill("SIGKILL");
     assert.deepEqual(await firstService.exited, [null, "SIGKILL"]);
     const service = await start();
-    await readState(service, first.taskId, 0, "needs_check");
+    const recovered = await readState(service, first.taskId, 0, "needs_check");
+    assert.equal(recovered.executionCheckpoint.stage, "running");
+    assert.equal(recovered.executionCheckpoint.promptAttempted, true);
+    assert.equal(recovered.executionCheckpoint.stopReason, null);
+    assert.equal(recovered.executionCheckpoint.pid, active.pid);
     assert.deepEqual((await (await service.request(statusPath)).json()).liveAssignments, []);
     await readState(service, next.taskId, 0, "queued");
     const { queue } = await (await service.request("/api/bootstrap")).json();
@@ -3121,6 +3129,89 @@ test("本机与远程共用队列，且远程代理鉴权独立于请求头", as
   }
   await assert.rejects(requestRemote("/api/health"));
   await assert.rejects(requestLocal("/api/health"));
+});
+
+test("单次审批仅由已授权的远程入口处理，同一轮中旧回执不会回应新请求", async t => {
+  const config = await fixture(t);
+  const tls = await tlsFixture(config.projects[0].cwd);
+  const remote = await reservePort();
+  const proxySecret = "approval-fixture-secret";
+  config.publicOrigin = "https://windrose.example.test";
+  config.remotePort = remote.port;
+  config.remoteToolApprovals = true;
+  config.tools = [{ ...tools[0], id: "codex" }];
+  const decisions: string[] = [];
+  await remote.close();
+  const service = await launch(config, { remoteTls: tls, proxySecret, execute: async (_tool, options) => {
+    options.onReady?.();
+    for (const command of ["pwd", "printf 'fixture'"]) {
+      decisions.push(await options.onApproval!({ command, cwd: options.cwd }, options.signal!));
+    }
+    return { text: "已从同一轮继续" };
+  } });
+  t.after(() => service.close());
+  const secured = remoteRequests(remote.port, tls.cert);
+  const authenticated = { "x-windrose-proxy-secret": proxySecret, origin: config.publicOrigin };
+  const remoteCall = (path: string, body?: object, key?: string) => secured(path, body, key, authenticated);
+  assert.equal((await (await remoteCall("/api/bootstrap")).json()).toolApprovals, true);
+  assert.equal((await (await service.request("/api/bootstrap")).json()).toolApprovals, undefined);
+
+  const start = await remoteCall("/api/tasks", { projectId: "test", toolId: "codex", instruction: "启动受控任务" }, "approval-start");
+  assert.equal(start.status, 201);
+  const { taskId, assignmentId } = await start.json();
+  const statusPath = `/api/tasks/${taskId}/status`;
+  const approvalPath = `/api/assignments/${assignmentId}/approvals/`;
+
+  async function pending(command: string) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      const snapshot = await (await remoteCall(statusPath)).json();
+      const approval = snapshot.liveAssignments[0]?.approval;
+      if (approval?.command === command) return approval;
+      await delay(20);
+    }
+    throw new Error(`未看到审批 ${command}`);
+  }
+
+  const first = await pending("pwd");
+  const localStatus = await (await service.request(statusPath)).json();
+  assert.equal(localStatus.liveAssignments[0].approval, undefined);
+  const overview = await (await remoteCall("/api/overview")).json();
+  assert.equal(overview.pendingApprovals.length, 1);
+  assert.equal(overview.pendingApprovals[0].requestId, first.requestId);
+  assert.equal(overview.pendingApprovals[0].command, undefined);
+  assert.equal((await service.request(approvalPath + first.requestId, { decision: "allow" }, "approval-local")).status, 403);
+  assert.equal((await secured(approvalPath + first.requestId, { decision: "allow" }, "approval-unauth")).status, 401);
+  const firstReply = await remoteCall(approvalPath + first.requestId, { decision: "allow" }, "approval-first");
+  assert.equal(firstReply.status, 202);
+  const second = await pending("printf 'fixture'");
+  const repeated = await remoteCall(approvalPath + first.requestId, { decision: "allow" }, "approval-first");
+  assert.equal(repeated.status, 202);
+  assert.deepEqual(await repeated.json(), await firstReply.json());
+  assert.equal((await remoteCall(approvalPath + first.requestId, { decision: "allow" }, "approval-repeated")).status, 409);
+  assert.equal((await remoteCall(approvalPath + second.requestId, { decision: "cancel" }, "approval-second")).status, 202);
+  await readState(service, taskId, 0, "succeeded");
+  assert.deepEqual(decisions, ["allow", "cancel"]);
+});
+
+test("任务紧凑读取保留旧锚点，超大原文可单独读取", async t => {
+  const config = await fixture(t);
+  const large = "结果📃".repeat(94_000);
+  const service = await launch(config, { execute: async () => ({ text: large }) });
+  t.after(() => service.close());
+  const created = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "一轮" }, "compact-start");
+  const { taskId, assignmentId } = await created.json();
+  const complete = await readState(service, taskId, 0, "succeeded");
+  const route = `/api/tasks/${taskId}`;
+  const detail = await (await service.request(`${route}?view=compact&anchorId=${complete.result.resultId}`)).json();
+  assert.equal(detail.view, "compact");
+  assert.equal(detail.assignments[0].result.resultId, complete.result.resultId);
+  assert.equal(detail.assignments[0].result.text, undefined);
+  assert.equal(detail.assignments[0].bodiesLoaded, false);
+  const raw = await (await service.request(`${route}?view=bodies&ids=${assignmentId}`)).json();
+  assert.equal(raw.version, detail.version);
+  assert.equal(raw.bodies[0].result.text, large);
+  assert.equal((await service.request(`${route}?view=bodies&ids=invalid`)).status, 400);
+  assert.equal((await service.request(`${route}?view=compact`, undefined, undefined, { "sec-fetch-site": "cross-site" })).status, 403);
 });
 
 test("真实远端 TLS 入口默认关闭项目管理，目标明确开启后只允许可信同源操作", async t => {

@@ -13,6 +13,11 @@ function reconcileTelemetry(previous, telemetry) {
   return telemetry;
 }
 
+function currentApproval(value) {
+  return value && typeof value.requestId === "string" && typeof value.command === "string" && typeof value.cwd === "string" &&
+    Number.isFinite(Date.parse(value.expiresAt)) ? value : undefined;
+}
+
 export function reconcileDispatchFeedback(previous, taskId, live) {
   if (!live) return null;
   const sameAssignment = previous?.taskId === taskId && previous.assignmentId === live.assignmentId;
@@ -27,14 +32,17 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     activity?.at === priorActivity?.at;
   const telemetry = reconcileTelemetry(sameAssignment ? previous.telemetry : undefined, live.telemetry);
   const sameParts = live.partsRevision === undefined || live.partsRevision === previous?.partsRevision;
+  const approval = currentApproval(live.approval);
   if (sameAssignment && sameActivity && telemetry === previous.telemetry && !previous.stale && previous.revision === live.revision &&
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&
     previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
+    previous.approval?.requestId === approval?.requestId &&
     sameParts && (live.parts === undefined || previous.parts !== undefined) &&
     clockDrift < 2000) return previous;
 
   return {
     ...live,
+    approval,
     ...(telemetry ? { telemetry } : {}),
     taskId,
     stale: false,

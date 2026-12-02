@@ -2,21 +2,22 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 export type PushKeys = { publicKey: string; privateKey: string };
-export type PushSubscription = { endpoint: string; keys: { p256dh: string; auth: string }; label: string };
-export type PushEvent = {
-  eventId: string;
-  type: "succeeded" | "failed" | "needs_check";
-  taskId: string;
-  assignmentId: string;
+export type PushSubscription = {
+  endpoint: string; keys: { p256dh: string; auth: string }; label: string; approvalNotifications?: boolean;
 };
-export type PushDelivery = PushEvent & {
+type PushTarget = { taskId: string; assignmentId: string };
+type TerminalPushEvent = PushTarget & { eventId: string; type: "succeeded" | "failed" | "needs_check" };
+export type ApprovalPushRequest = PushTarget & { requestId: string; expiresAt: number };
+export type ApprovalPushEvent = ApprovalPushRequest & { eventId: string; type: "approval" };
+export type PushEvent = TerminalPushEvent | ApprovalPushEvent;
+type DeliveryDevice = {
   subscriptionId: string;
   endpoint: string;
   p256dh: string;
   auth: string;
-  attempts: number;
-  expiresAt: number;
 };
+export type PushDelivery = PushEvent & DeliveryDevice & { attempts: number; expiresAt: number };
+type TerminalPushDelivery = TerminalPushEvent & DeliveryDevice & { attempts: number; expiresAt: number };
 
 const subscriptionLimit = 32;
 const eventTtlMs = 60 * 60 * 1000;
@@ -33,6 +34,9 @@ export class PushStore {
       CREATE TABLE IF NOT EXISTS push_subscriptions (
         id TEXT PRIMARY KEY, endpoint TEXT NOT NULL UNIQUE,
         p256dh TEXT NOT NULL, auth TEXT NOT NULL, label TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS push_approval_subscriptions (
+        subscription_id TEXT PRIMARY KEY REFERENCES push_subscriptions(id) ON DELETE CASCADE
       );
       CREATE TABLE IF NOT EXISTS push_events (
         id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL REFERENCES assignments(id), type TEXT NOT NULL,
@@ -79,27 +83,46 @@ export class PushStore {
 
   subscriptions() {
     return this.db.prepare(`
-      SELECT id, label, created_at AS createdAt FROM push_subscriptions ORDER BY created_at, id
-    `).all();
+      SELECT s.id, s.label, s.created_at AS createdAt, a.subscription_id IS NOT NULL AS approval
+      FROM push_subscriptions s LEFT JOIN push_approval_subscriptions a ON a.subscription_id = s.id
+      ORDER BY s.created_at, s.id
+    `).all().map(({ approval, ...subscription }) => ({ ...subscription, ...(approval ? { approvalNotifications: true } : {}) }));
   }
 
-  subscribe({ endpoint, keys, label }: PushSubscription): { id: string } | undefined {
+  approvalSubscriptionIds() {
+    return this.db.prepare("SELECT subscription_id AS id FROM push_approval_subscriptions ORDER BY subscription_id")
+      .all().map(({ id }) => String(id));
+  }
+
+  approvalSubscription(id: string): DeliveryDevice | undefined {
+    return this.db.prepare(`SELECT s.id AS subscriptionId, s.endpoint, s.p256dh, s.auth
+      FROM push_approval_subscriptions a JOIN push_subscriptions s ON s.id = a.subscription_id
+      WHERE a.subscription_id = ?`).get(id) as DeliveryDevice | undefined;
+  }
+
+  subscribe({ endpoint, keys, label, approvalNotifications }: PushSubscription): { id: string } | undefined {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const prior = this.db.prepare("SELECT id, p256dh, auth FROM push_subscriptions WHERE endpoint = ?")
         .get(endpoint) as { id: string; p256dh: string; auth: string } | undefined;
+      let row: { id: string } | undefined;
       if (prior?.p256dh === keys.p256dh && prior.auth === keys.auth) {
         this.db.prepare("UPDATE push_subscriptions SET label = ? WHERE id = ?").run(label, prior.id);
-        this.db.exec("COMMIT");
-        return { id: prior.id };
+        row = { id: prior.id };
+      } else {
+        // Rotate the subscription ID with the keys, so queued deliveries never follow a new device identity.
+        if (prior) this.revoke(prior.id);
+        row = this.db.prepare(`
+          INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, label, created_at)
+          SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM push_subscriptions) < ? RETURNING id
+        `).get(randomUUID(), endpoint, keys.p256dh, keys.auth, label, new Date().toISOString(), subscriptionLimit) as
+          { id: string } | undefined;
       }
-      // Deliveries encrypted with old browser keys must not be sent to the new identity.
-      if (prior) this.revoke(prior.id);
-      const row = this.db.prepare(`
-        INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, label, created_at)
-        SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM push_subscriptions) < ? RETURNING id
-      `).get(randomUUID(), endpoint, keys.p256dh, keys.auth, label, new Date().toISOString(), subscriptionLimit) as
-        { id: string } | undefined;
+      if (row && approvalNotifications) {
+        this.db.prepare("INSERT OR IGNORE INTO push_approval_subscriptions VALUES (?)").run(row.id);
+      } else if (row) {
+        this.db.prepare("DELETE FROM push_approval_subscriptions WHERE subscription_id = ?").run(row.id);
+      }
       this.db.exec("COMMIT");
       return row;
     } catch (error) {
@@ -123,7 +146,7 @@ export class PushStore {
       OR NOT EXISTS (SELECT 1 FROM push_deliveries WHERE event_id = push_events.id)`).run(now);
   }
 
-  nextDelivery(now: number): PushDelivery | undefined {
+  nextDelivery(now: number): TerminalPushDelivery | undefined {
     return this.db.prepare(`
       SELECT e.id AS eventId, e.type, e.assignment_id AS assignmentId, a.task_id AS taskId,
         d.attempts, e.expires_at AS expiresAt, s.id AS subscriptionId, s.endpoint, s.p256dh, s.auth
@@ -132,7 +155,7 @@ export class PushStore {
       JOIN assignments a ON a.id = e.assignment_id
       WHERE d.next_attempt_at <= ? AND e.expires_at > ?
       ORDER BY d.next_attempt_at, e.expires_at, d.event_id, d.subscription_id LIMIT 1
-    `).get(now, now) as PushDelivery | undefined;
+    `).get(now, now) as TerminalPushDelivery | undefined;
   }
 
   nextWakeTime(): number | null {

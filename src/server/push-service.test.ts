@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createECDH, randomBytes } from "node:crypto";
+import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -217,6 +217,92 @@ test("推送重试到期停止，设备换钥时之前事件不发给新订阅",
     push.wake();
     await until(() => !store.push.hasEvents());
     assert.equal(sent.length, 2);
+  } finally {
+    await push.close();
+    store.close();
+  }
+});
+
+test("审批通知按请求和已确认的设备能力投递，取消后终止在途请求", async () => {
+  const store = new Store(":memory:");
+  const legacy = device("旧版设备");
+  const supported = device("支持审批的设备");
+  const target = { taskId: randomUUID(), assignmentId: randomUUID() };
+  const requests = Array.from({ length: 2 }, () => ({ ...target, requestId: randomUUID(), expiresAt: Date.now() + 60_000 }));
+  const sent: { endpoint: string; event: PushEvent; signal: AbortSignal }[] = [];
+  const push = createPushService(store.push, "https://example.test", async (delivery, event, _identity, _subject, signal) => {
+    sent.push({ endpoint: delivery.endpoint, event, signal });
+    if (event.type === "approval" && event.requestId === requests[1].requestId) {
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
+    return 201;
+  }, true);
+  try {
+    push.subscribe(readPushSubscription(legacy));
+    const { id } = push.subscribe(readPushSubscription({ ...supported, approvalNotifications: true }));
+    assert.equal(push.status().approvalNotifications, true);
+    assert.equal(push.status().subscriptions.find(entry => entry.id === id)?.approvalNotifications, true);
+    for (const request of requests) {
+      push.queueApproval(request, () => true);
+      push.queueApproval(request, () => true);
+    }
+    await until(() => sent.length === 2);
+    for (let index = 0; index < requests.length; index++) {
+      const { endpoint, event } = sent[index];
+      assert.equal(endpoint, supported.endpoint);
+      assert.match(event.eventId, /^[a-f0-9]{32}$/);
+      assert.deepEqual(event, { ...requests[index], eventId: event.eventId, type: "approval" });
+    }
+    assert.notEqual(sent[0].event.eventId, sent[1].event.eventId);
+    push.cancelApproval(requests[1].requestId);
+    assert.equal(sent[1].signal.aborted, true);
+    assert.equal(store.push.hasEvents(), false);
+  } finally {
+    await push.close();
+    store.close();
+  }
+});
+
+test("审批通知重试时复核订阅、活跃状态和剩余时间", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const store = new Store(":memory:");
+  const browser = device("支持审批的设备");
+  const sent: PushEvent[] = [];
+  const push = createPushService(store.push, "https://example.test", async (_delivery, event) => {
+    sent.push(event);
+    return event.type === "approval" ? 503 : 201;
+  }, true);
+  try {
+    const original = push.subscribe(readPushSubscription({ ...browser, approvalNotifications: true }));
+    const target = { taskId: randomUUID(), assignmentId: randomUUID(), expiresAt: Date.now() + 5 * 60_000 };
+    const changedKeys = { ...target, requestId: randomUUID() };
+    push.queueApproval(changedKeys, () => true);
+    await until(() => sent.length === 1);
+    const replacementBrowser = { ...device("换钥"), endpoint: browser.endpoint, approvalNotifications: true };
+    const replacement = push.subscribe(readPushSubscription(replacementBrowser));
+    assert.notEqual(replacement.id, original.id);
+
+    let active = true;
+    const cancelled = { ...target, requestId: randomUUID() };
+    push.queueApproval(cancelled, () => active);
+    await until(() => sent.length === 2);
+    active = false;
+    const disabled = { ...target, requestId: randomUUID() };
+    push.queueApproval(disabled, () => true);
+    await until(() => sent.length === 3);
+    assert.equal(push.subscribe(readPushSubscription({ ...replacementBrowser, approvalNotifications: false })).id, replacement.id);
+    assert.equal(push.subscribe(readPushSubscription(replacementBrowser)).id, replacement.id);
+    const expired = { ...target, requestId: randomUUID(), expiresAt: Date.now() + 39_000 };
+    push.queueApproval(expired, () => true);
+    await until(() => sent.length === 4);
+    t.mock.timers.setTime(Date.now() + 40_000);
+
+    const { assignmentId } = store.createTask("p", "t", "验证终态通知仍可投递");
+    store.claim();
+    store.succeed(assignmentId, "完成");
+    push.wake();
+    await until(() => sent.some(event => event.type === "succeeded"));
+    assert.equal(sent.length, 5);
   } finally {
     await push.close();
     store.close();

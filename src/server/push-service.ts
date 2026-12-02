@@ -1,14 +1,18 @@
-import { ECDH } from "node:crypto";
+import { ECDH, randomBytes } from "node:crypto";
 import { lookup } from "node:dns";
 import { request } from "node:https";
 import { BlockList } from "node:net";
 import { generateRequestDetails, generateVAPIDKeys } from "web-push";
 import { RequestError } from "./store.ts";
-import type { PushDelivery, PushEvent, PushKeys, PushStore, PushSubscription } from "./push-store.ts";
+import type { ApprovalPushEvent, ApprovalPushRequest, PushDelivery, PushEvent, PushKeys, PushStore,
+  PushSubscription } from "./push-store.ts";
 
 const endpointLength = 4096;
 const labelLength = 80;
 const retryIntervals = [30_000, 120_000];
+const approvalPushLimit = 4;
+const approvalTransitMs = 10_000;
+const approvalCutoff = (expiresAt: number) => expiresAt - approvalTransitMs;
 const blockedV4 = new BlockList();
 for (const [network, prefix] of [
   ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16],
@@ -44,16 +48,19 @@ function keyBytes(value: unknown, length: number) {
 export function readPushSubscription(value: Record<string, unknown>): PushSubscription {
   const endpoint = allowedEndpoint(value.endpoint);
   const label = typeof value.label === "string" ? value.label.trim() : "";
+  const approvalNotifications = value.approvalNotifications;
   const keys = value.keys as { p256dh?: unknown; auth?: unknown } | null | undefined;
   const clientKey = keyBytes(keys?.p256dh, 65);
   const auth = keyBytes(keys?.auth, 16);
-  if (!endpoint || !label || label.length > labelLength || /[\x00-\x1f\x7f]/u.test(label) || clientKey?.[0] !== 4 || !auth) {
+  if (!endpoint || !label || label.length > labelLength || /[\x00-\x1f\x7f]/u.test(label) || clientKey?.[0] !== 4 || !auth ||
+      (approvalNotifications !== undefined && typeof approvalNotifications !== "boolean")) {
     throw new RequestError(400, "无效的推送订阅或设备名称");
   }
   try { ECDH.convertKey(clientKey, "prime256v1"); } catch {
     throw new RequestError(400, "无效的推送订阅公钥");
   }
-  return { endpoint: endpoint.href, keys: { p256dh: clientKey.toString("base64url"), auth: auth.toString("base64url") }, label };
+  return { endpoint: endpoint.href, keys: { p256dh: clientKey.toString("base64url"), auth: auth.toString("base64url") }, label,
+    ...(approvalNotifications === true ? { approvalNotifications: true } : {}) };
 }
 
 export type PushTransport = (
@@ -63,12 +70,15 @@ export type PushTransport = (
 export const sendBrowserPush: PushTransport = async (delivery, event, identity, subject, signal) => {
   const endpoint = allowedEndpoint(delivery.endpoint);
   if (!endpoint) return 410;
+  const deadline = event.type === "approval" ? approvalCutoff(delivery.expiresAt) : delivery.expiresAt;
+  const ttl = Math.max(0, Math.floor((deadline - Date.now()) / 1000));
+  if (event.type === "approval" && !ttl) return 204;
   const wns = endpoint.hostname.endsWith(".notify.windows.com");
   const { headers, body } = generateRequestDetails({ endpoint: endpoint.href, keys: {
     p256dh: delivery.p256dh, auth: delivery.auth,
   } }, JSON.stringify(event), {
     vapidDetails: { ...identity, subject },
-    TTL: Math.max(0, Math.floor((delivery.expiresAt - Date.now()) / 1000)),
+    TTL: ttl,
     topic: event.eventId,
   });
   if (wns) {
@@ -98,8 +108,17 @@ export const sendBrowserPush: PushTransport = async (delivery, event, identity, 
   });
 };
 
-export function createPushService(store: PushStore, subject: string | undefined, transport: PushTransport) {
+type ApprovalNotice = {
+  event: ApprovalPushEvent;
+  isLive: () => boolean;
+  controller: AbortController;
+  devices: Map<string, { nextAttemptAt: number; attempts: number }>;
+};
+
+export function createPushService(store: PushStore, subject: string | undefined, transport: PushTransport,
+  approvalNotifications = false) {
   const shutdown = new AbortController();
+  const approvals = new Map<string, ApprovalNotice>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
   let wakeRequested = false;
@@ -108,27 +127,89 @@ export function createPushService(store: PushStore, subject: string | undefined,
     return store.identity(generateVAPIDKeys);
   }
 
+  function removeApproval(requestId: string) {
+    const notice = approvals.get(requestId);
+    if (!notice) return false;
+    approvals.delete(requestId);
+    notice.controller.abort();
+    return true;
+  }
+
+  function pruneApprovals(now: number) {
+    for (const [requestId, notice] of approvals) {
+      if (approvalCutoff(notice.event.expiresAt) <= now || !notice.isLive()) removeApproval(requestId);
+    }
+  }
+
+  function discardDeviceApprovals(subscriptionId: string) {
+    for (const notice of approvals.values()) notice.devices.delete(subscriptionId);
+  }
+
+  function revokeDevice(subscriptionId: string) {
+    store.revoke(subscriptionId);
+    discardDeviceApprovals(subscriptionId);
+  }
+
+  function nextApprovalDelivery(now: number) {
+    pruneApprovals(now);
+    for (const notice of approvals.values()) {
+      for (const [id, attempt] of notice.devices) {
+        if (attempt.nextAttemptAt > now) continue;
+        const device = store.approvalSubscription(id);
+        if (device) return { notice, delivery: { ...notice.event, ...device, attempts: attempt.attempts } };
+        notice.devices.delete(id);
+      }
+    }
+  }
+
+  function nextApprovalWake(now: number) {
+    pruneApprovals(now);
+    let next = Infinity;
+    for (const notice of approvals.values()) {
+      next = Math.min(next, approvalCutoff(notice.event.expiresAt));
+      for (const attempt of notice.devices.values()) next = Math.min(next, attempt.nextAttemptAt);
+    }
+    return next;
+  }
+
+  async function send(delivery: PushDelivery, event: PushEvent, subject: string, signal: AbortSignal) {
+    try { return await transport(delivery, event, identity(), subject, signal); }
+    catch { return 503; }
+  }
+
   async function drain(subject: string) {
-    if (!store.hasEvents()) return null;
-    store.prune(Date.now());
+    const hasTerminal = store.hasEvents();
+    if (hasTerminal) store.prune(Date.now());
     for (let count = 0; count < 32 && !shutdown.signal.aborted; count++) {
-      const delivery = store.nextDelivery(Date.now());
+      // Give time-sensitive events a turn while continuing to drain terminal notifications.
+      const now = Date.now();
+      const terminal = hasTerminal ? store.nextDelivery(now) : undefined;
+      const approval = count % 2 === 0 || !terminal ? nextApprovalDelivery(now) : undefined;
+      if (approval) {
+        const { notice, delivery } = approval;
+        const signal = AbortSignal.any([shutdown.signal, notice.controller.signal]);
+        const status = await send(delivery, notice.event, subject, signal);
+        if (signal.aborted || !notice.devices.has(delivery.subscriptionId)) continue;
+        const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
+        if (status === 404 || status === 410) revokeDevice(delivery.subscriptionId);
+        if (retryAfter && Date.now() + retryAfter < approvalCutoff(notice.event.expiresAt)) {
+          notice.devices.set(delivery.subscriptionId, { attempts: delivery.attempts + 1, nextAttemptAt: Date.now() + retryAfter });
+        } else notice.devices.delete(delivery.subscriptionId);
+        continue;
+      }
+      const delivery = terminal;
       if (!delivery) break;
       const { eventId, type, taskId, assignmentId, subscriptionId } = delivery;
-      let status: number;
-      try {
-        status = await transport(delivery, { eventId, type, taskId, assignmentId }, identity(), subject, shutdown.signal);
-      } catch {
-        status = 503;
-      }
+      const status = await send(delivery, { eventId, type, taskId, assignmentId }, subject, shutdown.signal);
       if (shutdown.signal.aborted) return null;
       const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
-      if (status === 404 || status === 410) store.revoke(subscriptionId);
+      if (status === 404 || status === 410) revokeDevice(subscriptionId);
       else if (retryAfter) store.retry(eventId, subscriptionId, Date.now() + retryAfter);
       else store.finish(eventId, subscriptionId);
     }
-    store.prune(Date.now());
-    return store.nextWakeTime();
+    if (hasTerminal) store.prune(Date.now());
+    const next = Math.min(hasTerminal ? store.nextWakeTime() ?? Infinity : Infinity, nextApprovalWake(Date.now()));
+    return Number.isFinite(next) ? next : null;
   }
 
   function wake() {
@@ -139,7 +220,7 @@ export function createPushService(store: PushStore, subject: string | undefined,
       return;
     }
     wakeRequested = false;
-    running = drain(subject).catch(() => Date.now() + 5000).then(next => {
+    running = Promise.resolve().then(() => drain(subject)).catch(() => Date.now() + 5000).then(next => {
       running = undefined;
       if (shutdown.signal.aborted) return;
       if (wakeRequested) return wake();
@@ -152,22 +233,47 @@ export function createPushService(store: PushStore, subject: string | undefined,
   return {
     wake,
     status() {
-      return { publicKey: subject ? identity().publicKey : null, subscriptions: store.subscriptions() };
+      return { publicKey: subject ? identity().publicKey : null, subscriptions: store.subscriptions(),
+        ...(subject && approvalNotifications ? { approvalNotifications: true } : {}) };
     },
     subscribe(subscription: PushSubscription) {
       if (!subject) throw new RequestError(503, "工作机已暂停推送通知");
+      if (subscription.approvalNotifications && !approvalNotifications) throw new RequestError(409, "审批通知尚未启用");
       const row = store.subscribe(subscription);
       if (!row) throw new RequestError(409, "此工作机的设备订阅数量已达上限");
+      if (!subscription.approvalNotifications) discardDeviceApprovals(row.id);
       return row;
     },
     revoke(id: string) {
-      store.revoke(id);
+      revokeDevice(id);
       wake();
       return { revoked: true };
+    },
+    queueApproval(request: ApprovalPushRequest, isLive: () => boolean) {
+      if (!subject || !approvalNotifications || shutdown.signal.aborted) return;
+      const now = Date.now();
+      pruneApprovals(now);
+      if (approvals.has(request.requestId) || approvals.size >= approvalPushLimit ||
+          !Number.isSafeInteger(request.expiresAt) || approvalCutoff(request.expiresAt) <= now || !isLive()) return;
+      let ids: string[];
+      try { ids = store.approvalSubscriptionIds(); } catch { return; }
+      if (!ids.length) return;
+      const { requestId, taskId, assignmentId, expiresAt } = request;
+      approvals.set(requestId, {
+        event: { requestId, taskId, assignmentId, expiresAt, eventId: randomBytes(16).toString("hex"), type: "approval" },
+        isLive,
+        controller: new AbortController(),
+        devices: new Map(ids.map(id => [id, { attempts: 0, nextAttemptAt: now }])),
+      });
+      wake();
+    },
+    cancelApproval(requestId: string) {
+      if (removeApproval(requestId)) wake();
     },
     async close() {
       shutdown.abort();
       clearTimeout(timer);
+      approvals.clear();
       await running;
     },
   };

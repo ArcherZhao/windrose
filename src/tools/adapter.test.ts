@@ -115,6 +115,91 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
 
 const options = { cwd: process.cwd(), prompt: "Say hello\n\nKeep it short.", timeoutMs: 2_000 };
 
+function codexApprovalFixture(mode: "allow" | "unknown-range" | "stop" | "finish-on-stop") {
+  const script = `
+    import { createInterface } from "node:readline";
+    const mode = ${JSON.stringify(mode)};
+    const send = fields => console.log(JSON.stringify({ jsonrpc: "2.0", ...fields }));
+    let prompt;
+    let permissionCancelled = false;
+    let turnCancelled = false;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const request = JSON.parse(line);
+      if (request.method === "initialize") send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: {},
+        agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.9.0" } } });
+      if (request.method === "session/new") send({ id: request.id, result: { sessionId: "session" } });
+      if (request.method === "session/prompt") {
+        prompt = request.id;
+        send({ method: "session/request_permission", id: "permit", params: { sessionId: "session", toolCall: {
+          toolCallId: "one", kind: "execute", status: "pending", rawInput: { command: "pwd", cwd: process.cwd() },
+          ...(mode === "unknown-range" ? { unknownScope: "outside" } : {}),
+        }, options: [{ optionId: "allow_once", kind: "allow_once", name: "一次" }] } });
+      }
+      if (request.method === "session/cancel" && request.params.sessionId === "session") turnCancelled = true;
+      if (request.id === "permit") {
+        const outcome = request.result?.outcome;
+        const accepted = outcome?.outcome === "selected" && outcome.optionId === "allow_once";
+        if ((mode === "allow" && !accepted) || (mode !== "allow" && outcome?.outcome !== "cancelled")) process.exit(9);
+        permissionCancelled = !accepted;
+      }
+      if (mode === "stop" && permissionCancelled && turnCancelled) {
+        send({ id: prompt, result: { stopReason: "cancelled" } });
+      } else if ((mode === "finish-on-stop" && permissionCancelled && turnCancelled) ||
+          ((mode === "allow" || mode === "unknown-range") && request.id === "permit")) {
+        send({ method: "session/update", params: { sessionId: "session", update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "受控结果" },
+        } } });
+        send({ id: prompt, result: { stopReason: "end_turn" } });
+      }
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+}
+
+test("锁定 Codex ACP 原样校验许可请求，允许一次后同轮完成", async () => {
+  const terminal: string[] = [];
+  const allowed = await runTool(codexApprovalFixture("allow"), {
+    ...options, unlimitedExecution: true,
+    onApproval: async details => {
+      assert.deepEqual(details, { command: "pwd", cwd: options.cwd });
+      return "allow";
+    },
+    onPromptTerminal: reason => terminal.push(reason),
+  });
+  assert.equal(allowed.text, "受控结果");
+  assert.deepEqual(terminal, ["end_turn"]);
+  await assert.rejects(runTool(codexApprovalFixture("unknown-range"), {
+    ...options, unlimitedExecution: true,
+    onApproval: async () => { throw new Error("未知字段不应通过审批筛选"); },
+  }), /需要人工处理/);
+});
+
+test("协作停止取消活跃审批并等待同一 ACP 轮次终态", async () => {
+  const stop = new AbortController();
+  const terminal: string[] = [];
+  await assert.rejects(runTool(codexApprovalFixture("stop"), {
+    ...options, unlimitedExecution: true, gracefulStopSignal: stop.signal,
+    onApproval: (_details, signal) => new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve("cancel"), { once: true });
+      stop.abort();
+    }),
+    onPromptTerminal: reason => terminal.push(reason),
+  }), { message: "工具执行已中止", requiresCheck: false });
+  assert.deepEqual(terminal, ["cancelled"]);
+});
+
+test("协作停止和自然终态同时发生时保存已确认的答复", async () => {
+  const stop = new AbortController();
+  const completed = await runTool(codexApprovalFixture("finish-on-stop"), {
+    ...options, unlimitedExecution: true, gracefulStopSignal: stop.signal,
+    onApproval: (_details, signal) => new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve("cancel"), { once: true });
+      stop.abort();
+    }),
+  });
+  assert.equal(completed.text, "受控结果");
+});
+
 test("保留 ACP 助手消息 ID 和完整正文的 UTF-16 边界", async () => {
   const observed: Array<[string, string | null | undefined]> = [];
   const result = await runTool(fakeTool("messages"), {

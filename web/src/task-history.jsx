@@ -3,7 +3,7 @@ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "reac
 const hitLabels = { objective: "原始目标", instruction: "派发指令", error: "派发错误", result: "已交付结果" };
 const initialSearch = { query: "" };
 
-function dateRange(days) {
+export function dateRange(days) {
   if (!days) return { createdFrom: undefined, createdBefore: undefined };
   const today = new Date();
   const year = today.getFullYear();

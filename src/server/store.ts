@@ -64,6 +64,33 @@ export function forkSessionScope(scope: string) {
 }
 export const forkUnknownMessage = "分叉结果未确认。请核对工具会话列表后再选择会话续聊";
 type Result = { resultId: string; text: string; messageBoundaries?: MessageBoundary[] };
+type ResultProjection = Omit<Result, "text"> & { text?: string };
+type BodyRow = {
+  assignmentId: string; instruction: string; error: string | null; resultId: string | null;
+  resultText: string | null; resultMessageBoundaries: string | null; deliveryEvidence: string | null;
+};
+type ExecutionCheckpoint = {
+  stage?: ToolFailureStage; promptAttempted?: true; stopReason?: string;
+};
+
+function assignmentResult(resultId: string | null, text: string | null, boundaries: string | null): Result | null;
+function assignmentResult(resultId: string | null, text?: string | null, boundaries?: string | null): ResultProjection | null;
+function assignmentResult(resultId: string | null, text?: string | null, boundaries?: string | null): ResultProjection | null {
+  if (resultId === null) return null;
+  return text === undefined || text === null ? { resultId } : {
+    resultId, text, ...(boundaries ? { messageBoundaries: JSON.parse(boundaries) as MessageBoundary[] } : {}),
+  };
+}
+
+function observeProcessGroup(pid: number | null) {
+  if (pid === null || !Number.isInteger(pid) || pid <= 1) return "unknown";
+  try {
+    process.kill(-pid, 0);
+    return "exists";
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "missing" : "unknown";
+  }
+}
 
 function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
   if (!boundaries?.length || boundaries.length > 128) return false;
@@ -97,8 +124,16 @@ export type HandoffMaterialSelection = {
 type HandoffMaterial = { text: string; sourceResultId: string };
 
 const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_at AS createdAt";
-const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.error, a.pid,
+const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
   a.started_at AS startedAt, a.cancelled_at AS cancelledAt, a.resolution, r.id AS resultId`;
+const assignmentBodyColumns = "a.instruction, a.error, r.text AS resultText, b.boundaries AS resultMessageBoundaries";
+const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
+  LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
+export const taskBodiesLimit = 24;
+const taskBodyBudget = 256 * 1024;
+const materialCandidateLifetimeMs = 7 * 24 * 60 * 60_000;
+const materialCandidateGroupLimit = 128;
+const materialCandidateFragmentLimit = 16;
 const QUEUE_FIELDS = `a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
   a.tool_id AS toolId, a.state, a.started_at AS startedAt, substr(a.instruction, 1, 120) AS instruction`;
 type QueueEntry = Pick<Assignment, "assignmentId" | "taskId" | "toolId" | "state" | "startedAt" | "instruction"> &
@@ -241,6 +276,19 @@ export class Store {
       CREATE TABLE IF NOT EXISTS result_message_boundaries (
         result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
         boundaries TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS result_handoff_candidates (
+        result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
+        expires_at INTEGER NOT NULL,
+        payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS result_handoff_candidates_expiration ON result_handoff_candidates(expires_at);
+      CREATE TABLE IF NOT EXISTS assignment_execution_checkpoints (
+        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+        updated_at TEXT NOT NULL,
+        stage TEXT,
+        prompt_attempted INTEGER,
+        stop_reason TEXT
       );
       CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
       CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
@@ -802,14 +850,69 @@ export class Store {
     return row as Task;
   }
 
-  taskDetail(taskId: string, forkAccess?: SessionScopes & { toolId: string }, resumeAccess?: ResumeAccess) {
+  private readTaskBodies(taskId: string, ids: string[], explicit: boolean) {
+    const bodies = new Map<string, { assignmentId: string; instruction: string; error: string | null;
+      result: Result | null; deliveryEvidence: DeliveryEvidence | null }>();
+    if (!ids.length) return bodies;
+    const sizes = this.db.prepare(`SELECT a.id AS id,
+        octet_length(a.instruction) + coalesce(octet_length(a.error), 0) +
+        coalesce(octet_length(r.text), 0) + coalesce(octet_length(b.boundaries), 0) +
+        coalesce(octet_length(m.delivery_evidence), 0) AS bytes
+      FROM assignments a ${assignmentBodyJoins}
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.task_id = ? AND a.id IN (${ids.map(() => "?").join(",")})`)
+      .all(taskId, ...ids) as { id: string; bytes: number }[];
+    const sizesById = new Map(sizes.map(({ id, bytes }) => [id, bytes]));
+    const read = this.db.prepare(`SELECT a.id AS assignmentId, r.id AS resultId, ${assignmentBodyColumns},
+      m.delivery_evidence AS deliveryEvidence
+      FROM assignments a ${assignmentBodyJoins} LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.task_id = ? AND a.id = ?`);
+    let remaining = taskBodyBudget;
+    for (const id of ids) {
+      const bytes = sizesById.get(id);
+      if (bytes === undefined) continue;
+      // Large single turns stay accessible through an explicit body request.
+      const firstExplicit = explicit && !bodies.size;
+      if (bytes > remaining && !firstExplicit) {
+        if (explicit) break;
+        continue;
+      }
+      const { assignmentId, instruction, error, resultId, resultText, resultMessageBoundaries, deliveryEvidence } =
+        read.get(taskId, id) as BodyRow;
+      const body = { assignmentId, instruction, error, result: assignmentResult(resultId, resultText, resultMessageBoundaries),
+        deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence };
+      const encodedSize = bytes > remaining ? bytes : Buffer.byteLength(JSON.stringify(body)) + 1;
+      if (encodedSize > remaining && !firstExplicit) {
+        if (explicit) break;
+        continue;
+      }
+      bodies.set(id, body);
+      remaining -= encodedSize;
+      if (remaining <= 0) break;
+    }
+    return bodies;
+  }
+
+  taskBodies(taskId: string, ids: string[]) {
+    this.db.exec("BEGIN");
+    try {
+      const { version } = this.taskStatus(taskId);
+      const idsToRead = [...new Set(ids)].slice(0, taskBodiesLimit);
+      return { version, bodies: [...this.readTaskBodies(taskId, idsToRead, true).values()] };
+    } finally {
+      this.db.exec("ROLLBACK");
+    }
+  }
+
+  taskDetail(taskId: string, forkAccess?: SessionScopes & { toolId: string }, resumeAccess?: ResumeAccess,
+    compact?: { anchorId?: string }) {
     this.db.exec("BEGIN");
     try {
       const task = this.task(taskId);
       const assignments = this.db.prepare(`
-        SELECT ${ASSIGNMENT_STATE}, a.task_id AS taskId, a.tool_id AS toolId, a.instruction,
+        SELECT ${ASSIGNMENT_STATE}, a.task_id AS taskId, a.tool_id AS toolId,
+          ${compact ? "" : `${assignmentBodyColumns},`}
           a.source_result_id AS sourceResultId, a.source_start AS sourceStart, a.source_end AS sourceEnd,
-          r.text AS resultText, b.boundaries AS resultMessageBoundaries,
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
           CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
           CASE WHEN s.fork_from_assignment_id IS NOT NULL THEN coalesce(s.session_id,
@@ -821,20 +924,24 @@ export class Store {
             AND f.branch_session_id IS NULL AS sessionTargetUnconfirmed,
           s.requested_session_id IS NOT NULL AS resumed,
           o.model_id AS modelId, o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions,
-          o.timeout_ms AS timeoutMs, m.finished_at AS finishedAt, m.telemetry, m.delivery_evidence AS deliveryEvidence,
+          o.timeout_ms AS timeoutMs, m.finished_at AS finishedAt, m.telemetry,
+          ${compact ? "NULL" : "m.delivery_evidence"} AS deliveryEvidence,
           m.failure_stage AS failureStage, m.resume_conflict AS resumeConflict,
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
-          a.material_source_result_id IS NOT NULL AS hasMaterial
-        FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-        LEFT JOIN result_message_boundaries b ON b.result_id = r.id
+          a.material_source_result_id IS NOT NULL AS hasMaterial,
+          c.updated_at AS checkpointUpdatedAt, c.stage AS checkpointStage, c.prompt_attempted AS checkpointPromptAttempted,
+          c.stop_reason AS checkpointStopReason
+        FROM assignments a ${compact ? "LEFT JOIN results r ON r.assignment_id = a.id" : assignmentBodyJoins}
         ${dispatchSessionJoins}
         LEFT JOIN assignment_options o ON o.assignment_id = a.id
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
         LEFT JOIN input_images i ON i.assignment_id = a.id
+        LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id AND a.state = 'needs_check'
         WHERE a.task_id = ? ORDER BY a.rowid
-      `).all(taskId) as (Assignment & {
-        resultId: string | null; resultText: string | null; sessionId: string | null; sessionScope: string | null;
-        targetSessionId: string | null; conversationSessionId: string | null; resultMessageBoundaries: string | null;
+      `).all(taskId) as (Omit<Assignment, "instruction" | "error"> &
+        Partial<Omit<BodyRow, "assignmentId" | "resultId">> & {
+        resultId: string | null; sessionId: string | null; sessionScope: string | null;
+        targetSessionId: string | null; conversationSessionId: string | null;
         resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null;
@@ -842,34 +949,52 @@ export class Store {
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
         imageName: string | null; imageMimeType: ImageSummary["mimeType"] | null; imageByteLength: number | null;
         hasMaterial: 0 | 1;
+        checkpointUpdatedAt: string | null; checkpointStage: ToolFailureStage | null; checkpointPromptAttempted: 1 | null;
+        checkpointStopReason: string | null;
       })[];
+      const anchor = compact?.anchorId && assignments.find(({ assignmentId, resultId }) =>
+        assignmentId === compact.anchorId || resultId === compact.anchorId);
+      const bodyIds = compact ? assignments.slice(-taskBodiesLimit).reverse().map(({ assignmentId }) => assignmentId) : [];
+      if (anchor) {
+        const index = bodyIds.indexOf(anchor.assignmentId);
+        if (index >= 0) bodyIds.splice(index, 1);
+        bodyIds.unshift(anchor.assignmentId);
+        if (bodyIds.length > taskBodiesLimit) bodyIds.pop();
+      }
+      const bodies = compact ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
       return {
-        ...task, version: this.taskVersion(taskId),
+        ...task, version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial,
-          failureStage, resumeConflict, forkFromAssignmentId, sessionScope, ...item }) => {
+          failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
+          checkpointPromptAttempted, checkpointStopReason, ...item }, index) => {
           const recovery = forkAccess?.toolId === item.toolId && (item.state === "failed" || item.state === "interrupted")
             ? this.forkRecovery(taskId, item.toolId, item.assignmentId, forkAccess) : undefined;
           const status = recovery?.attempt
             ? recovery.attempt.branchSessionId ? "created" as const : !recovery.active ? "unknown" as const : undefined
             : undefined;
+          const body = bodies?.get(item.assignmentId);
           return {
             ...item,
+            ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
+            ...(body ? { instruction: body.instruction, error: body.error } : {}),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
             canResume: canResumeSession(item, sessionScope, resumeAccess),
             ...(sessionTargetUnconfirmed ? { sessionTargetUnconfirmed: true } : {}),
             sourceRange: sourceStart !== null && sourceEnd !== null ? { start: sourceStart, end: sourceEnd } : null,
             resumed: Boolean(resumed),
             telemetry: telemetry === null ? null : JSON.parse(telemetry) as ToolTelemetry,
-            deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
+            deliveryEvidence: body ? body.deliveryEvidence : deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
             sessionOptions: sessionOptions === null ? null : JSON.parse(sessionOptions) as Record<string, string>,
-            result: resultId === null ? null : { resultId, text: resultText,
-              ...(resultMessageBoundaries ? { messageBoundaries: JSON.parse(resultMessageBoundaries) as MessageBoundary[] } : {}),
-            } as Result,
+            result: body ? body.result : assignmentResult(resultId, resultText, resultMessageBoundaries),
             image: imageName === null ? null : { name: imageName, mimeType: imageMimeType, byteLength: imageByteLength },
             ...(hasMaterial ? { hasMaterial: true } : {}),
             ...(failureStage ? { failureStage } : {}),
+            ...(checkpointUpdatedAt ? { executionCheckpoint: {
+              updatedAt: checkpointUpdatedAt, stage: checkpointStage, promptAttempted: checkpointPromptAttempted ? true : null,
+              stopReason: checkpointStopReason, pid: item.pid, processGroupStatus: observeProcessGroup(item.pid),
+            } } : {}),
             ...(resumeConflict ? { resumeConflict: true } : {}),
             ...(forkFromAssignmentId ? { forkFromAssignmentId } : {}),
             ...(status ? { forkStatus: status } : {}),
@@ -955,6 +1080,40 @@ export class Store {
     `).get(taskId, resultId) as { assignmentId: string; deliveryEvidence: string | null } | undefined;
   }
 
+  materialCandidates(taskId: string, resultId: string) {
+    const row = this.db.prepare(`SELECT c.payload, c.expires_at AS expiresAt
+      FROM result_handoff_candidates c JOIN results r ON r.id = c.result_id
+      JOIN assignments a ON a.id = r.assignment_id
+      WHERE a.task_id = ? AND a.state = 'succeeded' AND c.result_id = ? AND c.expires_at > ?
+    `).get(taskId, resultId, Date.now()) as { payload: string; expiresAt: number } | undefined;
+    if (!row) return undefined;
+    return { ...JSON.parse(row.payload) as DiffCandidates, expiresAt: new Date(row.expiresAt).toISOString() };
+  }
+
+  pruneMaterialCandidates(now = Date.now()) {
+    this.db.prepare("DELETE FROM result_handoff_candidates WHERE expires_at <= ?").run(now);
+  }
+
+  private saveMaterialCandidates(resultId: string, diff: DiffCandidates) {
+    const candidates: DiffCandidates["candidates"] = [];
+    let bytes = 0;
+    for (const candidate of diff.candidates) {
+      const size = Buffer.byteLength(candidate.path) + Buffer.byteLength(candidate.text);
+      if (candidates.length === materialCandidateFragmentLimit || bytes + size > handoffMaterialByteLimit) break;
+      candidates.push(candidate);
+      bytes += size;
+    }
+    const truncated = diff.truncated || candidates.length !== diff.candidates.length;
+    if (!candidates.length && !truncated) return;
+    const now = Date.now();
+    this.pruneMaterialCandidates(now);
+    this.db.prepare("INSERT INTO result_handoff_candidates VALUES (?, ?, ?)")
+      .run(resultId, now + materialCandidateLifetimeMs, JSON.stringify({ candidates, truncated }));
+    this.db.prepare(`DELETE FROM result_handoff_candidates WHERE rowid IN (
+      SELECT rowid FROM result_handoff_candidates ORDER BY expires_at DESC, rowid DESC LIMIT -1 OFFSET ?
+    )`).run(materialCandidateGroupLimit);
+  }
+
   sessionPreview(projectId: string, toolId: string, scope: string, sessionId: string, previousScope?: string) {
     const limit = 4096;
     const row = this.db.prepare(`
@@ -1016,7 +1175,7 @@ export class Store {
   }
 
   private freezeMaterial(taskId: string, sourceResultId: string, sourceRange: SourceRange | undefined,
-    selection: HandoffMaterialSelection, candidates?: DiffCandidates): HandoffMaterial {
+    selection: HandoffMaterialSelection): HandoffMaterial {
     const source = this.sourceAssignment(taskId, sourceResultId);
     if (!source) throw new RequestError(400, "来源结果必须是本任务已发布的成功答复");
     if (selection.inherit || selection.reuseFromAssignmentId) {
@@ -1034,6 +1193,7 @@ export class Store {
       }
       return saved;
     }
+    const candidates = selection.candidateIds?.length ? this.materialCandidates(taskId, sourceResultId) : undefined;
     const selected = (selection.candidateIds ?? []).map(id => {
       const candidate = candidates?.candidates.find(item => item.id === id);
       if (!candidate) throw new RequestError(400, "工具差异片段已失效，请重新选择或手动补充");
@@ -1058,7 +1218,7 @@ export class Store {
 
   enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
     resume?: ResumeTarget, settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string,
-    sourceRange?: SourceRange, options?: { collectDiffs?: boolean; material?: HandoffMaterialSelection; candidates?: DiffCandidates }) {
+    sourceRange?: SourceRange, options?: { collectDiffs?: boolean; material?: HandoffMaterialSelection }) {
     const { projectId, objective } = this.task(taskId);
     let material: HandoffMaterial | undefined;
     if (sourceRange && (!sourceResultId || resume)) {
@@ -1070,12 +1230,15 @@ export class Store {
         SELECT ${sourceRange || options?.material ? "r.text" : "1"} FROM results r JOIN assignments a ON a.id = r.assignment_id
         WHERE r.id = ? AND a.task_id = ? AND a.state = 'succeeded'
       `).get(sourceResultId, taskId);
-      if (!row) throw new RequestError(400, "来源结果必须是本任务已发布的成功答复");
+      if (!row) {
+        if (options?.material?.candidateIds?.length) throw new RequestError(404, "找不到可引用的来源结果");
+        throw new RequestError(400, "来源结果必须是本任务已发布的成功答复");
+      }
       if (sourceRange && !isValidSourceRange(String(row.text), sourceRange)) {
         throw new RequestError(400, "选段范围无效，请重新选择来源文字");
       }
       if (options?.material) {
-        material = this.freezeMaterial(taskId, sourceResultId, sourceRange, options.material, options.candidates);
+        material = this.freezeMaterial(taskId, sourceResultId, sourceRange, options.material);
         if (Buffer.byteLength(material.text) > handoffMaterialByteLimit) {
           throw new RequestError(400, "固定材料超出 32 KiB，请缩小选择范围");
         }
@@ -1322,6 +1485,19 @@ export class Store {
     this.db.prepare("UPDATE assignments SET state = 'running' WHERE id = ? AND state = 'starting'").run(id);
   }
 
+  recordExecutionCheckpoint(id: string, checkpoint: ExecutionCheckpoint) {
+    const { stage, promptAttempted, stopReason } = checkpoint;
+    this.db.prepare(`INSERT INTO assignment_execution_checkpoints
+      (assignment_id, updated_at, stage, prompt_attempted, stop_reason)
+      SELECT id, ?, ?, ?, ? FROM assignments WHERE id = ? AND state IN ('starting', 'running')
+      ON CONFLICT(assignment_id) DO UPDATE SET
+        updated_at = excluded.updated_at,
+        stage = coalesce(excluded.stage, stage),
+        prompt_attempted = coalesce(excluded.prompt_attempted, prompt_attempted),
+        stop_reason = coalesce(excluded.stop_reason, stop_reason)
+    `).run(new Date().toISOString(), stage ?? null, promptAttempted ? 1 : null, stopReason ?? null, id);
+  }
+
   prompt(assignment: Assignment, objective: string) {
     const hasRange = assignment.sourceStart !== null || assignment.sourceEnd !== null;
     const { materialText, materialSourceResultId } = assignment;
@@ -1358,12 +1534,18 @@ export class Store {
   }
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
-    deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[]) {
+    deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates) {
     this.transaction(() => {
       const resultId = randomUUID();
       this.db.prepare("INSERT INTO results VALUES (?, ?, ?)").run(resultId, id, text);
       if (messageBoundaries && validMessageBoundaries(text, messageBoundaries)) {
         this.db.prepare("INSERT INTO result_message_boundaries VALUES (?, ?)").run(resultId, JSON.stringify(messageBoundaries));
+      }
+      if (diffCandidates && this.db.prepare(`SELECT 1 FROM assignments a
+        JOIN assignment_options o ON o.assignment_id = a.id
+        WHERE a.id = ? AND a.tool_id = 'codex' AND o.collect_diffs = 1
+      `).get(id)) {
+        this.saveMaterialCandidates(resultId, diffCandidates);
       }
       if (session) {
         this.db.prepare(`
@@ -1376,6 +1558,7 @@ export class Store {
       }
       this.finishMetrics(id, new Date().toISOString(), telemetry, deliveryEvidence);
       this.db.prepare("UPDATE assignments SET state = 'succeeded' WHERE id = ?").run(id);
+      this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
       this.releaseImage(id);
     });
   }
@@ -1386,7 +1569,10 @@ export class Store {
       this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict);
       this.db.prepare("UPDATE assignments SET state = ?, error = ? WHERE id = ?")
         .run(unconfirmed ? "needs_check" : completedState, error, id);
-      if (!unconfirmed) this.releaseImage(id);
+      if (!unconfirmed) {
+        this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
+        this.releaseImage(id);
+      }
     });
   }
 
@@ -1397,6 +1583,7 @@ export class Store {
         WHERE state IN ('starting','running')
       `).run();
       this.discardExpiredImages(Date.now());
+      this.pruneMaterialCandidates();
     });
   }
 
@@ -1426,17 +1613,12 @@ export class Store {
     if (!row) throw new RequestError(404, "找不到派发");
     if (row.state !== "needs_check") throw new RequestError(409, "仅可处理待核对派发");
     if (typeof row.pid === "number") {
-      try {
-        process.kill(-row.pid, 0);
-        throw new RequestError(409, "派发的进程组仍存在，请在工作机确认停止");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") {
-          if (error instanceof RequestError) throw error;
-          throw new RequestError(409, "无法确认派发的进程组已停止");
-        }
-      }
+      const status = observeProcessGroup(row.pid);
+      if (status === "exists") throw new RequestError(409, "派发的进程组仍存在，请在工作机确认停止");
+      if (status === "unknown") throw new RequestError(409, "无法确认派发的进程组已停止");
     }
     this.db.prepare("UPDATE assignments SET state = 'interrupted', resolution = ? WHERE id = ?").run(note, id);
+    this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
     this.releaseImage(id);
     return { taskId: row.taskId, assignmentId: id };
   }

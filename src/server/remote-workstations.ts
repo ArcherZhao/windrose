@@ -193,6 +193,10 @@ type WorkspaceRequest = FastifyRequest<{ Params: Record<string, string> }>;
 
 async function forward(connection: Connection, route: string, request: WorkspaceRequest, reply: FastifyReply,
   streamingShutdown?: AbortSignal) {
+  if (route === "/api/push/subscriptions" &&
+      (request.body as { approvalNotifications?: unknown } | null)?.approvalNotifications === true) {
+    throw new RequestError(403, "请通过经过授权的远程入口开启审批通知");
+  }
   const { instanceId } = request.params;
   const path = `/w/${instanceId}${route.replace(/:(\w+)/g, (_match, key) => encodeURIComponent(request.params[key]))}`;
   const url = new URL(path, connection.origin);

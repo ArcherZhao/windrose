@@ -19,6 +19,7 @@ import { trackToolActivity, type ToolActivity } from "./tool-activity.ts";
 import { withProbeStorage } from "./tool-settings-probe.ts";
 import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "./working-directory.ts";
 import { decodeSessionCursor, encodeSessionCursor, nativeSessionCursorLimit } from "./session-list-cursor.ts";
+import { isSupportedCodex, readCommandApproval, type ApprovalDecision, type ToolApproval } from "./approval.ts";
 
 export interface ToolCommand {
   command: string;
@@ -71,6 +72,7 @@ export interface ToolOptions extends SessionOptions {
   prompt: string;
   unlimitedExecution?: boolean;
   signal?: AbortSignal;
+  gracefulStopSignal?: AbortSignal;
   image?: { mimeType: "image/png" | "image/jpeg"; data: Uint8Array };
   resume?: { sessionId: string; requireListed: boolean; previouslyDelivered?: boolean };
   fork?: { onRequest(): void; onCreated(sessionId: string): void };
@@ -78,6 +80,9 @@ export interface ToolOptions extends SessionOptions {
   collectDiffs?: boolean;
   onSession?(sessionId: string): void;
   onReady?(): void;
+  onPromptAttempt?(): void;
+  onPromptTerminal?(stopReason: string): void;
+  onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
   onStage?(stage: ToolStage): void;
   onVisibleText?(text: string, messageId?: string | null): void;
   onActivity?(activity: ToolActivity): void;
@@ -96,8 +101,9 @@ type Execution = {
   promptAttempted: boolean;
   turnEnded: boolean;
   resumeProgress?: ResumeProgress;
-  beginPrompt(): void;
-  endPrompt(): void;
+  beginPrompt(sessionId: string): void;
+  endPrompt(stopReason: string): void;
+  cancelSent?: true;
   agentName?: string;
   agentVersion?: string;
   authMethods?: number;
@@ -222,11 +228,12 @@ async function stopGroup(pid: number | undefined): Promise<void> {
   throw new UnconfirmedExitError("无法确认工具进程组已经停止");
 }
 
-async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions, "unlimitedExecution" | "signal" | "onResumeFailure">, operation: (
+async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
+  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptTerminal" | "onApproval">, operation: (
   agent: Agent, capabilities: AgentCapabilities, execution: Execution,
 ) => Promise<T>): Promise<T> {
-  const { signal, unlimitedExecution } = options;
-  if (signal?.aborted) throw new ToolAbortError("工具执行已中止");
+  const { signal, gracefulStopSignal, unlimitedExecution } = options;
+  if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
   const environment = { ...process.env, ...tool.env };
   delete environment.WINDROSE_PROXY_SECRET;
   delete environment.TESSERA_PROXY_SECRET;
@@ -246,16 +253,23 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
 
   let connection: ReturnType<ReturnType<typeof client>["connect"]> | undefined;
   let timer: NodeJS.Timeout | undefined;
+  let promptSessionId: string | undefined;
+  let waitingApproval = false;
+  const approvalLifetime = new AbortController();
   const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
   const execution: Execution = {
     phase: "初始化", finishing: false, needsInteraction: false, promptAttempted: false, turnEnded: false,
-    beginPrompt() {
-      if (signal?.aborted) throw new ToolAbortError("工具执行已中止");
+    beginPrompt(sessionId) {
+      if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
+      options.onPromptAttempt?.();
       this.promptAttempted = true;
+      promptSessionId = sessionId;
       if (unlimitedExecution) clearTimeout(timer);
     },
-    endPrompt() {
+    endPrompt(stopReason) {
       this.turnEnded = true;
+      approvalLifetime.abort();
+      options.onPromptTerminal?.(stopReason);
       if (unlimitedExecution && !this.finishing) {
         this.phase = "收尾";
         armDeadline();
@@ -274,6 +288,20 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   using abortListener = signal
     ? addAbortListener(signal, () => rejectStopped(new ToolAbortError("工具执行已中止")))
     : undefined;
+  using stopListener = gracefulStopSignal ? addAbortListener(gracefulStopSignal, () => {
+    approvalLifetime.abort();
+    if (execution.turnEnded || execution.finishing) return;
+    if (!connection || !promptSessionId || !isSupportedCodex(execution.agentName, execution.agentVersion)) {
+      rejectStopped(new ToolAbortError("工具执行已中止"));
+      return;
+    }
+    execution.cancelSent = true;
+    clearTimeout(timer);
+    timer = setTimeout(() => rejectStopped(new ToolAbortError("工具取消等待超时")), 5_000);
+    void connection.agent.notify(methods.agent.session.cancel, { sessionId: promptSessionId }).catch(() => {
+      rejectStopped(new ToolAbortError("无法通知工具取消"));
+    });
+  }) : undefined;
 
   function armDeadline() {
     clearTimeout(timer);
@@ -288,10 +316,31 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     execution.needsInteraction = true;
   }
 
+  const cancelledApproval = { outcome: { outcome: "cancelled" } } as const;
   const app = client({ name: "windrose" })
-    .onRequest(methods.client.session.requestPermission, () => {
-      requireInteraction();
-      return { outcome: { outcome: "cancelled" } };
+    .onRequest(methods.client.session.requestPermission, (raw: unknown) => raw, async context => {
+      if (approvalLifetime.signal.aborted || signal?.aborted || waitingApproval || context.signal.aborted) {
+        return cancelledApproval;
+      }
+      const approval = options.onApproval && promptSessionId &&
+        isSupportedCodex(execution.agentName, execution.agentVersion)
+        ? readCommandApproval(context.params, promptSessionId) : undefined;
+      if (!approval || !options.onApproval) {
+        requireInteraction();
+        return cancelledApproval;
+      }
+      waitingApproval = true;
+      if (unlimitedExecution && !execution.needsInteraction) clearTimeout(timer);
+      try {
+        const pending = AbortSignal.any([context.signal, approvalLifetime.signal]);
+        const decision = await options.onApproval(approval, pending);
+        if (pending.aborted || signal?.aborted) return cancelledApproval;
+        if (decision === "allow") return { outcome: { outcome: "selected", optionId: "allow_once" } };
+        if (unlimitedExecution) armDeadline();
+        return cancelledApproval;
+      } finally {
+        waitingApproval = false;
+      }
     })
     .onRequest(methods.client.elicitation.create, () => {
       requireInteraction();
@@ -362,6 +411,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     throw new ToolFailure(`工具${execution.phase}失败（${authentication ? "需要身份认证" : reason}）`, requiresCheck, stage);
   } finally {
     execution.finishing = true;
+    approvalLifetime.abort();
     clearTimeout(timer);
     let escaped: number[] = [];
     let inspectionFailed = false;
@@ -900,14 +950,14 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     options.onReady?.();
     options.onStage?.("running");
     execution.phase = "执行";
-    execution.beginPrompt();
+    execution.beginPrompt(session.sessionId);
     const startedAt = performance.now();
     const boundaries: MessageBoundary[] = [];
     const seenIds = new Set<string>();
     let reliableBoundaries = true;
     const [result, text] = await Promise.all([
       session.prompt(prompt).then(result => {
-        execution.endPrompt();
+        execution.endPrompt(result.stopReason);
         observePromptUsage(telemetry, result, execution.agentName);
         return result;
       }),
@@ -956,6 +1006,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       execution.phase = "收尾";
       options.onStage?.("finishing");
     }
+    if (execution.cancelSent && result.stopReason === "cancelled") throw new ToolAbortError("工具执行已中止");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     if (result.stopReason !== "end_turn") throw new ToolFailure(`工具未正常交付（${result.stopReason}）`);
     if (!text.trim()) throw new ToolFailure("工具未返回可交付文字");

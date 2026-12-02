@@ -21,7 +21,7 @@ import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../too
 import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
-import type { DiffCandidates } from "../tools/delivery-evidence.ts";
+import type { ApprovalDecision } from "../tools/approval.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
@@ -30,11 +30,12 @@ import { createPushService, readPushSubscription, sendBrowserPush, type PushTran
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath, localWorkstationImagePath,
   readRemoteWorkstationConfig, registerRemoteWorkstations, type RemoteWorkstationConfig } from "./remote-workstations.ts";
-import { forkSessionScope, forkUnknownMessage, readOverviewQuery, RequestError, Store,
+import { forkSessionScope, forkUnknownMessage, readOverviewQuery, RequestError, Store, taskBodiesLimit,
   type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
+import { createDispatchApproval } from "./dispatch-approvals.ts";
 
 type Tool = ToolCommand & {
   id: string;
@@ -44,10 +45,10 @@ type Tool = ToolCommand & {
 const livePreviewLimit = 24 * 1024;
 const livePartLimit = 128;
 const maxConcurrentExecutions = 4;
-const candidateTtlMs = 5 * 60_000;
-const candidateAssignmentsLimit = 16;
+const candidateSweepMs = 60 * 60_000;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
   "configuring_session", "running", "finishing"];
+const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
 
@@ -64,7 +65,9 @@ type LiveDispatch = {
   telemetry?: LiveToolTelemetry;
   session?: { projectId: string; toolId: string; scope: string; id: string };
   stopController?: AbortController;
+  gracefulStopController?: AbortController;
   stopRequested?: true;
+  approval?: ReturnType<typeof createDispatchApproval> & { projectId: string; toolId: string; objective: string };
   bytes: number;
   pendingSurrogate: string;
   pendingMessageId?: string;
@@ -141,7 +144,8 @@ function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivit
 
 type LiveProjection = "legacy" | "parts";
 
-function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown) {
+function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
+  includeApproval = false) {
   const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
     stopRequested, activitiesTruncated } = current;
   const legacy = projection === "legacy";
@@ -153,6 +157,7 @@ function liveSnapshot(current: LiveDispatch, serverTime: string, projection: Liv
     ...(activitiesTruncated ? { activitiesTruncated } : {}),
     ...(telemetry ? { telemetry } : {}),
     ...(stopRequested ? { stopRequested } : {}),
+    ...(includeApproval && current.approval?.active() ? { approval: current.approval.notice } : {}),
     ...(unchanged ? {} : legacy ? { preview } : { parts: parts.slice() }),
   };
 }
@@ -171,6 +176,9 @@ export type ServiceConfig = {
   taskEvents?: boolean;
   pushNotifications?: boolean;
   pushVapidSubject?: string;
+  remoteToolApprovals?: boolean;
+  approvalPushNotifications?: boolean;
+  codexGracefulStop?: boolean;
 };
 
 type ToolStatusSnapshot = { checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number };
@@ -358,6 +366,9 @@ export function loadConfig(filename: string): ServiceConfig {
   }
   if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
     throw new Error("taskEvents 必须是布尔值");
+  }
+  for (const option of ["remoteToolApprovals", "approvalPushNotifications", "codexGracefulStop"] as const) {
+    if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
   }
   const database = text(raw.databasePath, "databasePath");
   const projects = raw.projects.map(project => ({
@@ -572,7 +583,9 @@ export function createApp(config: ServiceConfig, options: {
     throw error;
   }
   const store = openedStore;
-  const push = createPushService(store.push, vapidSubject, options.sendPush ?? sendBrowserPush);
+  const approvalEnabled = Boolean(remoteListener && config.remoteToolApprovals === true);
+  const push = createPushService(store.push, vapidSubject, options.sendPush ?? sendBrowserPush,
+    approvalEnabled && config.approvalPushNotifications === true);
   const execute = options.execute ?? runTool;
   const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();
   const settingsSnapshots = new Map<string, { checkedAt: number; snapshot: ToolSettingsSnapshot }>();
@@ -594,7 +607,7 @@ export function createApp(config: ServiceConfig, options: {
   const handshakeSnapshots = new Map<string, { expiresAt: number; snapshot: HandshakeSnapshot }>();
   const resumeCapabilities = new Map<string, { supported: boolean; expiresAt: number; retryAt: number }>();
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
-  const handoffCandidates = new Map<string, { expiresAt: number; value: DiffCandidates; timer: NodeJS.Timeout }>();
+  let candidateSweep: NodeJS.Timeout | undefined;
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
 
@@ -638,23 +651,6 @@ export function createApp(config: ServiceConfig, options: {
     return probe;
   }
 
-  function discardHandoffCandidates(assignmentId: string) {
-    const candidates = handoffCandidates.get(assignmentId);
-    if (candidates) clearTimeout(candidates.timer);
-    handoffCandidates.delete(assignmentId);
-  }
-
-  function readHandoffCandidates(taskId: string, resultId: string) {
-    const source = store.sourceAssignment(taskId, resultId);
-    if (!source) throw new RequestError(404, "找不到可引用的来源结果");
-    const candidates = handoffCandidates.get(source.assignmentId);
-    if (candidates && candidates.expiresAt <= Date.now()) {
-      discardHandoffCandidates(source.assignmentId);
-      return undefined;
-    }
-    return candidates?.value;
-  }
-
   function stopAfterFatalError(message: string, error: unknown) {
     if (closing) return;
     closing = true;
@@ -677,18 +673,21 @@ export function createApp(config: ServiceConfig, options: {
     const reason = (error as NodeJS.ErrnoException)?.code === "EADDRINUSE" ? "远程端口已占用" : "远程端口无法监听";
     warnRemoteDisabled(reason);
     closeRemote();
+    for (const current of live.values()) current.approval?.settle("cancel");
     if (recovered) options.onRemoteDisabled?.();
   }
   remoteListener?.on("error", disableRemote);
 
   function taskLiveSnapshots(taskId: string, serverTime: string, projection: LiveProjection,
-    known: Record<string, unknown> = {}) {
+    known: Record<string, unknown> = {}, includeApproval = false) {
     return Array.from(live.values())
       .filter(current => current.taskId === taskId)
-      .map(current => liveSnapshot(current, serverTime, projection, known[current.assignmentId]));
+      .map(current => liveSnapshot(current, serverTime, projection, known[current.assignmentId], includeApproval));
   }
 
-  function taskEventSnapshot(taskId: string, terminal?: LiveDispatch) {
+  const approvalEventKey = (taskId: string) => `approvals:${taskId}`;
+
+  function taskEventSnapshot(taskId: string, terminal?: LiveDispatch, includeApproval = false) {
     const state = store.taskStatus(taskId);
     const now = Date.now();
     let access = eventResumeRevisions.get(state.projectId);
@@ -700,17 +699,21 @@ export function createApp(config: ServiceConfig, options: {
     return {
       type: "snapshot", version: state.version, active: state.active,
       resumeRevision: access.revision,
-      liveAssignments: taskLiveSnapshots(taskId, serverTime, "parts"),
+      liveAssignments: taskLiveSnapshots(taskId, serverTime, "parts", undefined, includeApproval),
       ...(terminal ? { terminalAssignments: [liveSnapshot(terminal, serverTime, "parts")] } : {}),
     };
   }
 
   function notifyTaskEvent(taskId: string, terminal?: LiveDispatch) {
-    if (closing || !taskEvents?.hasSubscribers(taskId)) return;
+    const protectedKey = approvalEventKey(taskId);
+    if (closing || !taskEvents || (!taskEvents.hasSubscribers(taskId) && !taskEvents.hasSubscribers(protectedKey))) return;
     function publish() {
-      if (!taskEvents?.hasSubscribers(taskId)) return;
       try {
-        taskEvents.publish(taskId, taskEventSnapshot(taskId, terminal), { terminal: terminal !== undefined });
+        const end = { terminal: terminal !== undefined };
+        if (taskEvents?.hasSubscribers(taskId)) taskEvents.publish(taskId, taskEventSnapshot(taskId, terminal), end);
+        if (taskEvents?.hasSubscribers(protectedKey)) {
+          taskEvents.publish(protectedKey, taskEventSnapshot(taskId, terminal, true), end);
+        }
       } catch (error) {
         app.log.warn({ err: error, taskId }, "无法读取任务实时快照");
       }
@@ -746,11 +749,22 @@ export function createApp(config: ServiceConfig, options: {
     let collectDiffs = false;
     let unresolvedFork = false;
     let resumeConflict = false;
+    function recordCheckpoint(checkpoint: Parameters<Store["recordExecutionCheckpoint"]>[1]) {
+      if (!accepting) return;
+      try {
+        store.recordExecutionCheckpoint(assignmentId, checkpoint);
+      } catch (error) {
+        app.log.warn({ err: error, assignmentId }, "无法记录派发诊断");
+      }
+    }
     try {
       const task = store.task(assignment.taskId);
       const project = projects.requireActive(task.projectId);
       const tool = config.tools.find(tool => tool.id === assignment.toolId);
       if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
+      if (tool.id === "codex" && config.codexGracefulStop === true && execute === runTool) {
+        current.gracefulStopController = new AbortController();
+      }
       const scopes = sessionScopes(project, tool);
       scope = scopes.scope;
       const session = store.assignmentSession(assignmentId);
@@ -797,18 +811,48 @@ export function createApp(config: ServiceConfig, options: {
         timeoutMs: timeoutMs ?? config.timeoutMs,
         unlimitedExecution: true,
         signal: stopController.signal,
+        gracefulStopSignal: current.gracefulStopController?.signal,
         settings,
         ...(collectDiffs ? { collectDiffs: true } : {}),
         ...(image ? { image } : {}),
-        onSpawn: pid => store.setPid(assignmentId, pid),
+        onSpawn: pid => {
+          store.setPid(assignmentId, pid);
+          recordCheckpoint({ stage: "starting" });
+        },
         onSession: sessionId => {
           store.setExecutionSession(assignmentId, sessionId, scope);
           markLiveSession(sessionId);
           notify();
         },
         onReady: () => { store.setRunning(assignmentId); notify(); },
+        onPromptAttempt: () => store.recordExecutionCheckpoint(assignmentId, { stage: "running", promptAttempted: true }),
+        onPromptTerminal: stopReason => {
+          current.approval?.settle("cancel");
+          recordCheckpoint({ stage: "finishing", stopReason });
+        },
+        onApproval: approvalEnabled && tool.id === "codex" ? (details, signal) => {
+          if (!accepting || closing || closingRemote || current.stopRequested || signal.aborted || current.approval) {
+            return Promise.resolve("cancel");
+          }
+          const approval = createDispatchApproval(details, signal, () => {
+            current.approval = undefined;
+            push.cancelApproval(approval.notice.requestId);
+            reportChange();
+          });
+          current.approval = { ...approval, projectId: project.id, toolId: tool.id, objective: task.objective.slice(0, 240).toWellFormed() };
+          reportChange();
+          push.queueApproval({ requestId: approval.notice.requestId, assignmentId, taskId: assignment.taskId,
+            expiresAt: approval.expiresAt }, approval.active);
+          return approval.promise;
+        } : undefined,
         onStage: stage => {
-          if (accepting && current.stage !== stage) { current.stage = stage; reportChange(); }
+          if (accepting && current.stage !== stage) {
+            current.stage = stage;
+            if (stage === "creating_session" || stage === "resuming_session") {
+              recordCheckpoint({ stage });
+            }
+            reportChange();
+          }
         },
         onVisibleText: (chunk, messageId) => {
           if (!accepting) return;
@@ -832,11 +876,12 @@ export function createApp(config: ServiceConfig, options: {
       });
     } catch (error) {
       accepting = false;
+      current.approval?.settle("cancel");
       current.stopController = undefined;
       const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
       const unconfirmed = Boolean(failure?.mayStillBeRunning || failure?.requiresCheck);
       const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
-      const stopped = stopController.signal.aborted &&
+      const stopped = (current.stopRequested || stopController.signal.aborted) &&
         (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
       let message = error instanceof Error ? error.message : "工具执行失败";
       if (stopped) {
@@ -857,18 +902,12 @@ export function createApp(config: ServiceConfig, options: {
       return;
     }
     accepting = false;
+    current.approval?.settle("cancel");
     current.stopController = undefined;
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     await retryBusy(() => {
-      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries);
-      if (collectDiffs && result.diffCandidates) {
-        if (handoffCandidates.size >= candidateAssignmentsLimit) {
-          const oldest = handoffCandidates.keys().next();
-          if (!oldest.done) discardHandoffCandidates(oldest.value);
-        }
-        const timer = setTimeout(() => discardHandoffCandidates(assignmentId), candidateTtlMs).unref();
-        handoffCandidates.set(assignmentId, { expiresAt: Date.now() + candidateTtlMs, value: result.diffCandidates, timer });
-      }
+      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
+        collectDiffs ? result.diffCandidates : undefined);
       live.delete(assignmentId);
     });
     notifyTaskEvent(assignment.taskId, current);
@@ -995,6 +1034,9 @@ export function createApp(config: ServiceConfig, options: {
   function canManageProjects(request: FastifyRequest) {
     return !remoteRequests.has(request.raw) || config.remoteProjectManagement === true;
   }
+  function canApprove(request: FastifyRequest) {
+    return approvalEnabled && !closingRemote && remoteRequests.has(request.raw);
+  }
   function write(request: FastifyRequest, target: string, input: object, action: () => {
     status: number; body: Record<string, unknown>;
   }) {
@@ -1086,8 +1128,15 @@ export function createApp(config: ServiceConfig, options: {
     return { status: "ready" };
   });
 
-  app.get("/api/push", { exposeHeadRoute: false }, async () => push.status());
-  app.post("/api/push/subscriptions", async request => push.subscribe(readPushSubscription(body(request))));
+  app.get("/api/push", { exposeHeadRoute: false }, async request => {
+    const { approvalNotifications, ...status } = push.status();
+    return { ...status, ...(approvalNotifications && canApprove(request) ? { approvalNotifications } : {}) };
+  });
+  app.post("/api/push/subscriptions", async request => {
+    const subscription = readPushSubscription(body(request));
+    if (subscription.approvalNotifications && !canApprove(request)) throw new RequestError(403, "此入口未启用审批通知");
+    return push.subscribe(subscription);
+  });
   app.post("/api/push/subscriptions/revoke", async request => {
     const id = text(body(request).id, "设备订阅 ID", 36);
     return push.revoke(id);
@@ -1103,6 +1152,8 @@ export function createApp(config: ServiceConfig, options: {
       sessionPreview: true,
       sessionTelemetry: true,
       assignmentStopping: true,
+      taskDetailCompact: true,
+      ...(canApprove(request) ? { toolApprovals: true } : {}),
       ...(taskEvents ? { taskEvents: true } : {}),
       projects: entries.map(project => {
         const { id, name, previousId, archived } = project;
@@ -1165,7 +1216,16 @@ export function createApp(config: ServiceConfig, options: {
         toolName: toolNames.get(item.toolId) ?? item.toolId,
       })) },
     ]));
-    return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools };
+    const pendingApprovals = canApprove(request) && !query.section ? Array.from(live.values()).flatMap(current => {
+      const approval = current.approval;
+      if (!approval?.active()) return [];
+      const { requestId, requestedAt, expiresAt } = approval.notice;
+      const { projectId, toolId, objective } = approval;
+      return [{ taskId: current.taskId, assignmentId: current.assignmentId, requestId, projectId, toolId, objective,
+        requestedAt, expiresAt, projectName: projectNames.get(projectId) ?? projectId, toolName: toolNames.get(toolId) ?? toolId }];
+    }) : undefined;
+    return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools,
+      ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });
 
   app.get(projectManagementPath, async () => ({
@@ -1342,14 +1402,16 @@ export function createApp(config: ServiceConfig, options: {
           // Send the full projection when the client's revision hints are invalid.
         }
       }
-      return { ...status, liveAssignments: taskLiveSnapshots(id, new Date().toISOString(), projection, known) };
+      return { ...status, liveAssignments: taskLiveSnapshots(id, new Date().toISOString(), projection, known, canApprove(request)) };
     },
   );
   if (taskEvents) {
     app.get<{ Params: { id: string } }>("/api/tasks/:id/events", { exposeHeadRoute: false }, async (request, reply) => {
       requireTrustedRead(request);
       const { id } = request.params;
-      taskEvents.subscribe(id, reply, () => taskEventSnapshot(id));
+      const includeApproval = canApprove(request);
+      taskEvents.subscribe(includeApproval ? approvalEventKey(id) : id, reply,
+        () => taskEventSnapshot(id, undefined, includeApproval));
       return reply;
     });
   }
@@ -1369,17 +1431,38 @@ export function createApp(config: ServiceConfig, options: {
     reply.header("Retry-After", "1");
     throw new RequestError(429, "正在处理另一条历史检索，请稍后重试");
   });
-  app.get<{ Params: { id: string } }>("/api/tasks/:id", async request => {
+  app.get<{ Params: { id: string }; Querystring: Record<string, unknown> }>("/api/tasks/:id", async request => {
     const { id } = request.params;
+    const { view, ids, anchorId } = request.query;
+    if (view === "bodies") {
+      requireTrustedRead(request);
+      if (typeof ids !== "string" || ids.length > taskBodiesLimit * 37) {
+        throw new RequestError(400, "无效的派发正文选择");
+      }
+      const assignmentIds = ids.split(",");
+      if (assignmentIds.length > taskBodiesLimit || assignmentIds.some(assignmentId => !uuidPattern.test(assignmentId))) {
+        throw new RequestError(400, "无效的派发正文选择");
+      }
+      return store.taskBodies(id, assignmentIds);
+    }
+    let compact: { anchorId?: string } | undefined;
+    if (view === "compact") {
+      requireTrustedRead(request);
+      if (anchorId !== undefined && (typeof anchorId !== "string" || !uuidPattern.test(anchorId))) {
+        throw new RequestError(400, "无效的任务锚点");
+      }
+      compact = typeof anchorId === "string" ? { anchorId } : {};
+    } else if (view !== undefined) throw new RequestError(400, "无效的任务读取方式");
     const projectId = store.task(id).projectId;
     const access = taskResumeAccess(projectId);
     const tool = config.tools.find(item => item.id === "codex");
-    const detail = { ...store.taskDetail(id, access.forkAccess, toolId => access.scopes.get(toolId)), resumeRevision: access.resumeRevision };
+    const detail = { ...store.taskDetail(id, access.forkAccess, toolId => access.scopes.get(toolId), compact),
+      resumeRevision: access.resumeRevision };
     if (!tool || !access.project || !detail.assignments.some(item => item.canFork)) return detail;
     requireTrustedRead(request);
     const capabilities = await toolHandshake(tool, access.project.cwd, projectId);
     const updated = taskResumeAccess(projectId);
-    const current = store.taskDetail(id, updated.forkAccess, toolId => updated.scopes.get(toolId));
+    const current = store.taskDetail(id, updated.forkAccess, toolId => updated.scopes.get(toolId), compact);
     return {
       ...current, resumeRevision: updated.resumeRevision, assignments: current.assignments.map(item => item.canFork &&
         (!capabilities?.sessionList || !capabilities.sessionResume ||
@@ -1400,7 +1483,9 @@ export function createApp(config: ServiceConfig, options: {
     "/api/tasks/:id/results/:resultId/material-candidates", async (request, reply) => {
       reply.header("Cache-Control", "no-store");
       requireTrustedRead(request);
-      return readHandoffCandidates(request.params.id, request.params.resultId) ?? { candidates: [], truncated: false };
+      const { id, resultId } = request.params;
+      if (!store.sourceAssignment(id, resultId)) throw new RequestError(404, "找不到可引用的来源结果");
+      return store.materialCandidates(id, resultId) ?? { candidates: [], truncated: false };
     },
   );
   app.get<{ Params: { requestId: string } }>("/api/commands/:requestId", async request => {
@@ -1647,7 +1732,6 @@ export function createApp(config: ServiceConfig, options: {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
           collectDiffs, material,
-          candidates: material?.candidateIds && sourceResultId ? readHandoffCandidates(id, sourceResultId) : undefined,
         }),
       };
     });
@@ -1685,10 +1769,32 @@ export function createApp(config: ServiceConfig, options: {
     // Stop only after the receipt commits, and only signal this exact execution.
     if (current?.stopController && !current.stopRequested) {
       current.stopRequested = true;
+      current.approval?.settle("cancel");
       current.revision++;
       notifyTaskEvent(current.taskId);
-      current.stopController.abort();
+      (current.gracefulStopController ?? current.stopController).abort();
     }
+    return reply.code(receipt.status).send(receipt.body);
+  });
+
+  app.post<{ Params: { id: string; requestId: string } }>("/api/assignments/:id/approvals/:requestId", async (request, reply) => {
+    if (!canApprove(request)) throw new RequestError(403, "此入口未启用工具审批");
+    requireTrustedRead(request);
+    const { id, requestId } = request.params;
+    const input = body(request);
+    const decision: unknown = input.decision;
+    if (!uuidPattern.test(id) || !uuidPattern.test(requestId) || Object.keys(input).length !== 1 ||
+        (decision !== "allow" && decision !== "cancel")) throw new RequestError(400, "无效的审批决定");
+    let settle: ((decision: ApprovalDecision) => void) | undefined;
+    const receipt = write(request, `/api/assignments/${id}/approvals/${requestId}`, { decision }, () => {
+      const current = live.get(id);
+      if (!current || current.stopRequested || current.approval?.notice.requestId !== requestId || !current.approval.active()) {
+        throw new RequestError(409, "审批已结束或已处理", "TOOL_APPROVAL_INACTIVE");
+      }
+      settle = current.approval.settle;
+      return { status: 202, body: { taskId: current.taskId, assignmentId: id, requestId } };
+    });
+    settle?.(decision);
     return reply.code(receipt.status).send(receipt.body);
   });
 
@@ -1718,6 +1824,11 @@ export function createApp(config: ServiceConfig, options: {
       await retryBusy(() => { if (!closing) store.recover(); });
       if (!closing) {
         recovered = true;
+        candidateSweep = setInterval(() => {
+          void retryBusy(() => { if (!closing) store.pruneMaterialCandidates(); }).catch(error => {
+            app.log.warn({ err: error }, "无法清理到期差异片段");
+          });
+        }, candidateSweepMs).unref();
         push.wake();
         schedule();
         options.onAvailable?.(!!remoteListener && !closingRemote);
@@ -1728,10 +1839,14 @@ export function createApp(config: ServiceConfig, options: {
   });
   app.addHook("preClose", async () => {
     closing = true;
+    clearInterval(candidateSweep);
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
-    for (const current of live.values()) current.stopController?.abort();
+    for (const current of live.values()) {
+      current.approval?.settle("cancel");
+      current.stopController?.abort();
+    }
     remoteStartup?.abort();
     closeRemote();
     await push.close();
@@ -1744,7 +1859,6 @@ export function createApp(config: ServiceConfig, options: {
       await Promise.all(executions);
       await Promise.allSettled(settingsProbes.values());
     } finally {
-      for (const assignmentId of handoffCandidates.keys()) discardHandoffCandidates(assignmentId);
       try { store.close(); } finally { releaseDatabase?.(); }
     }
   });

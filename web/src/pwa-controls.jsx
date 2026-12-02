@@ -78,7 +78,7 @@ export function PwaNotifications({ workstation, api }) {
     });
   }
 
-  async function enable() {
+  async function enable(approvalPreference) {
     if (!capable || !info?.publicKey || busy) return;
     setBusy(true);
     setStatus("");
@@ -90,9 +90,17 @@ export function PwaNotifications({ workstation, api }) {
       if (workstation.targetBinding) await runtime.revokeStaleNotifications(workstation.homePath, targetKey);
       const current = await refresh();
       if (!current.publicKey) throw new Error("工作机已暂停推送，仍可撤销已有设备。");
+      const approvalAvailable = current.approvalNotifications === true && Boolean(workstation.instanceId) && !workstation.targetBinding;
+      if (approvalPreference === true && !approvalAvailable) throw new Error("此工作机尚未启用审批通知。");
+      const savedDevice = current.subscriptions.find(subscription => subscription.id === readDevice()?.id);
+      const approvalNotifications = approvalAvailable && (approvalPreference ?? (savedDevice?.approvalNotifications === true));
       const key = keyBytes(current.publicKey);
       const registration = await runtime.notificationRegistration(targetKey);
+      if (approvalNotifications && !await runtime.notificationApprovalSupport?.(registration)) {
+        throw new Error("请更新并重开工作台，再开启审批通知。");
+      }
       let subscription = await registration.pushManager.getSubscription();
+      if (approvalPreference === false && !subscription) throw new Error("此设备的浏览器订阅已失效，请撤销该设备。");
       if (subscription) {
         const previousKey = new Uint8Array(subscription.options.applicationServerKey ?? []);
         if (previousKey.length !== key.length || previousKey.some((value, index) => value !== key[index])) {
@@ -110,7 +118,8 @@ export function PwaNotifications({ workstation, api }) {
         const saved = await api("/api/push/subscriptions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ...subscription.toJSON(), label: label.trim() || "当前设备" }),
+          body: JSON.stringify({ ...subscription.toJSON(), label: label.trim() || savedDevice?.label || "当前设备",
+            ...(current.approvalNotifications === true ? { approvalNotifications } : {}) }),
         });
         if (typeof saved?.id !== "string") throw new Error("工作机未返回通知订阅标识。");
         saveDevice({ id: saved.id });
@@ -119,7 +128,8 @@ export function PwaNotifications({ workstation, api }) {
         throw error;
       }
       setSubscribed(true);
-      setStatus("已开启此工作机的系统通知。");
+      setStatus(approvalNotifications ? "已开启此设备的审批通知。" : approvalPreference === false
+        ? "已关闭此设备的审批通知。" : "已开启此工作机的系统通知。");
       await refresh();
     } catch (error) {
       setStatus(error.message);
@@ -172,12 +182,18 @@ export function PwaNotifications({ workstation, api }) {
     }
   }
 
+  const currentDevice = info?.subscriptions.find(subscription => subscription.id === readDevice()?.id);
+  const approvalEnabled = currentDevice?.approvalNotifications === true;
   return <details className="pwa-control pwa-notifications" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>工作机通知</summary>
     <div className="pwa-notification-panel">
     {capable ? <>
       <label>设备名称 <input value={label} maxLength={80} onChange={event => setLabel(event.target.value)} /></label>
-      <button type="button" onClick={enable} disabled={busy || !info?.publicKey}>在此设备开启</button>
+      <button type="button" onClick={() => void enable()} disabled={busy || !info?.publicKey}>在此设备开启</button>
+      {info?.approvalNotifications === true && workstation.instanceId && !workstation.targetBinding &&
+        <button type="button" onClick={() => void enable(!approvalEnabled)} disabled={busy}>
+          {approvalEnabled ? "关闭此设备的审批通知" : "开启此设备的审批通知"}
+        </button>}
       {(subscribed || readDevice()?.id) && <button type="button" onClick={() => void disable()} disabled={busy}>关闭此设备</button>}
     </> : <p>此浏览器环境未提供系统推送。仍可在已打开的工作台查看状态。</p>}
     {info?.publicKey === null && <p>工作机已暂停推送，仍可撤销已有设备。</p>}

@@ -22,3 +22,14 @@ test("重复保存同一修订不复制草稿，旧回执不能抹掉新输入",
   assert.equal(replaceDraftRevision(updated, "submitted", null, ""), updated);
   assert.deepEqual(replaceDraftRevision(updated, "new", null, ""), []);
 });
+
+test("派发设置可以独立成稿，旧回执只能清除原修订", () => {
+  const settings = { sessionMode: "existing" };
+  const configured = replaceDraftRevision([], null, "settings", "", settings);
+  assert.deepEqual(configured.map(({ revision, text, schemaVersion, dispatch }) => ({ revision, text, schemaVersion, dispatch })), [
+    { revision: "settings", text: "", schemaVersion: 2, dispatch: settings },
+  ]);
+  const updated = replaceDraftRevision(configured, "settings", "new", "", { ...settings, sessionId: "thread" });
+  assert.equal(replaceDraftRevision(updated, "settings", null, ""), updated);
+  assert.deepEqual(replaceDraftRevision(updated, "new", null, ""), []);
+});

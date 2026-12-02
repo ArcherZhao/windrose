@@ -38,15 +38,19 @@ export function launchUrl(value, origin = location.origin) {
     const task = raw.get("task");
     const token = raw.get("pwa-import");
     const notice = raw.get("pwa-notice");
+    const approval = raw.get("approval");
+    const anchor = /^#(result|assignment)-(.+)$/.exec(url.hash);
     if (task && !uuidPattern.test(task) || token && !uuidPattern.test(token)) return null;
+    if (approval !== null && (!uuidPattern.test(approval) || !task || anchor?.[1] !== "assignment" ||
+        !uuidPattern.test(anchor[2]) || raw.getAll("approval").length !== 1 || raw.getAll("task").length !== 1)) return null;
     if (task) params.set("task", task);
+    if (approval !== null) params.set("approval", approval);
     if (token) params.set("pwa-import", token);
     if (noticeValues.has(notice)) params.set("pwa-notice", notice);
     for (const flag of launchFlags) if (raw.has(flag)) params.set(flag, "");
     if (raw.get("new") === "choose") params.set("new", "choose");
-    const anchor = /^#(?:result|assignment)-(.+)$/.exec(url.hash)?.[1];
     url.search = params.toString();
-    if (!task || !anchor || !uuidPattern.test(anchor)) url.hash = "";
+    if (!task || !anchor || !uuidPattern.test(anchor[2])) url.hash = "";
     return url;
   } catch {
     return null;

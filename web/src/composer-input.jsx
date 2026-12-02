@@ -175,7 +175,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   function editDraft(changes) {
     const previous = drafts.current.get(draftKey);
     const next = setDraft(drafts.current, draftKey, changes);
-    const hasDraft = Boolean(next.instruction || next.image);
+    const hasDraft = Boolean(next.instruction || next.image || next.dispatch);
     if (Boolean(previous) !== hasDraft) onDraftPresenceChange(hasDraft);
     return previous;
   }
@@ -306,6 +306,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       return false;
     }
     editDraft({ image: nextImage });
+    onTextDraftChange(drafts.current.get(draftKey));
     setError("");
     refreshDraft(value => value + 1);
     return true;
@@ -469,6 +470,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
           <AttachmentAction type="button" aria-label="移除截图" title="移除截图" disabled={busy} onClick={() => {
             cancelCandidate();
             editDraft({ image: undefined });
+            onTextDraftChange(drafts.current.get(draftKey));
             setError("");
             refreshDraft(value => value + 1);
           }}><X aria-hidden="true" /></AttachmentAction>

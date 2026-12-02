@@ -66,7 +66,8 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
   height: var(--workspace-height, 100dvh);
-  overflow: hidden;
+  /* Keep anchor scrolling inside the task viewport. */
+  overflow: clip;
 }
 .workspace-shell > main[hidden] { display: none; }
 .sidebar {
@@ -449,8 +450,8 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .dispatch-messages:target { box-shadow: inset 2px 0 var(--accent); }
 .message-trace { margin-inline-start: 4px; padding-inline-start: 8px; border-inline-start: 2px solid var(--line); font-size: .83rem; }
 .message-trace[data-status="error"] { color: var(--danger); }
-.message-usage-positioner { z-index: 8; }
-.message-usage-panel {
+.usage-popover-positioner { z-index: 8; }
+.usage-popover-panel {
   width: max-content;
   max-width: min(22rem, var(--available-width));
   padding: 10px 12px;
@@ -672,26 +673,28 @@ select, .resolve input:not([type="checkbox"]) {
   line-height: 1.25;
 }
 .composer-model-status:empty { display: none; }
+.composer-context-slot:empty { display: none; }
 .composer-context {
-  display: grid;
-  flex: 0 0 auto;
-  justify-items: center;
-  gap: 3px;
-  margin-inline-start: auto;
-  min-width: 0;
-  color: var(--muted);
+  width: 24px;
+  min-height: var(--composer-control-height);
+  padding: 0;
+  border-color: transparent;
+}
+.composer-context-ring {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: conic-gradient(var(--accent) var(--context-used), color-mix(in srgb, var(--muted) 45%, var(--panel)) 0);
+  mask-image: radial-gradient(farthest-side, transparent calc(100% - 1.75px), #000 calc(100% - 1.25px));
+}
+.composer-context-panel {
+  font-size: .86rem;
   font-variant-numeric: tabular-nums;
 }
-.composer-context > span {
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.composer-context progress {
-  width: 100%;
-  min-width: 30px;
-  height: 4px;
-  accent-color: var(--accent);
+.composer-context-panel > p:first-child {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
 }
 .composer-fast-mode {
   flex: none;
@@ -701,7 +704,13 @@ select, .resolve input:not([type="checkbox"]) {
 .composer-fast-mode[aria-pressed="true"] { color: var(--accent); }
 .composer-model-status > .composer-fast-mode:only-child { margin-inline-start: auto; }
 @media (pointer: coarse) {
-  .quiet.composer-fast-mode { width: 44px; min-height: 44px; }
+  .quiet:is(.composer-context, .composer-fast-mode) { width: 44px; min-height: 44px; }
+}
+@media (forced-colors: active) {
+  .composer-context-ring {
+    forced-color-adjust: none;
+    background: conic-gradient(Highlight var(--context-used), GrayText 0);
+  }
 }
 .model-picker-panel {
   display: grid;

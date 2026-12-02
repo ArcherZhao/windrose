@@ -25,7 +25,7 @@ import { WorkspaceOverview } from "./workspace-overview.jsx";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
 import "./registry.css";
 import { pendingCommandStore } from "./pending-commands.js";
-import { createDraftJournal, keepTextDrafts } from "./pwa-drafts.js";
+import { createDraftJournal, keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
 import { PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-controls.jsx";
 import { pwaRuntime } from "./pwa-runtime.js";
 import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.js";
@@ -33,6 +33,25 @@ import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryS
 import { WorkspaceContext } from "./workspace-context.js";
 
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function approvalFromLocation() {
+  const approval = new URLSearchParams(location.search).get("approval");
+  return approval && uuid.test(approval) ? approval : null;
+}
+
+function taskDetailPath(id, compact, anchor) {
+  const path = `/api/tasks/${encodeURIComponent(id)}`;
+  if (!compact) return path;
+  const query = new URLSearchParams({ view: "compact" });
+  const target = /^(?:assignment|result)-(.+)$/.exec(anchor ?? "")?.[1];
+  if (target && uuid.test(target)) query.set("anchorId", target);
+  return `${path}?${query}`;
+}
+
+function taskBodyPath(id, assignmentId) {
+  return `/api/tasks/${encodeURIComponent(id)}?${new URLSearchParams({ view: "bodies", ids: assignmentId })}`;
+}
 
 function taskFromLocation() {
   const query = new URLSearchParams(location.search);
@@ -234,6 +253,7 @@ function createWorkspaceClient(workstation, allDrafts) {
   const store = pendingCommandStore(workstation);
   const drafts = { current: new Map() };
   const draftJournal = createDraftJournal(workstation);
+  const dispatchDraftJournal = createDraftJournal(workstation, { structured: true });
   const { affectsStorageEvent } = store;
   let submittedRecent = null;
   let writing = false;
@@ -400,7 +420,7 @@ function createWorkspaceClient(workstation, allDrafts) {
       targetBindingError = null;
       events.dispatchEvent(new Event("binding"));
     },
-    drafts, draftJournal,
+    drafts, draftJournal, dispatchDraftJournal,
     hasDraftImageRoom: key => canAttachDraftImage(allDrafts(), drafts.current, key),
     draftRestoreGenerations: { current: new Map() },
     imageDraftIds: new WeakMap(),
@@ -700,7 +720,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const { Assignment, DispatchForm, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery,
-    drafts, draftJournal, draftRestoreGenerations, imageDraftIds, beginWrite, getWriting, subscribeWriting, subscribe,
+    drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds, beginWrite, getWriting, subscribeWriting, subscribe,
     getUploadingImage, setUploadingImage, subscribeUpload } = client;
   const { homePath, taskLink, toolsLink, newTaskLink } = workstation;
   const mounted = useRef(false);
@@ -717,7 +737,10 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const [toolsPage, setToolsPage] = useState(toolsFromLocation);
   const currentTaskId = useRef(taskId);
   const [bootstrap, setBootstrap] = useState(null);
+  const bootstrapReady = bootstrap !== null;
   const [loadedTask, setTask] = useState(null);
+  const [historyBodies, setHistoryBodies] = useState(() => new Map());
+  const [historyRequests, setHistoryRequests] = useState(() => new Set());
   const [forkRefreshRequest, setForkRefreshRequest] = useState(null);
   const [feedbackStore] = useState(createDispatchFeedback);
   const pendingFeedback = useRef(null);
@@ -725,6 +748,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   const [transientSource, showTransientSource] = useState(() => client.dispatchSources.get(taskId));
   const [, refreshDispatchSource] = useState(0);
   const [selectedAnchor, setSelectedAnchor] = useState(activeAnchor);
+  const [selectedApproval, setSelectedApproval] = useState(approvalFromLocation);
   const [evidenceAssignment, setEvidenceAssignment] = useState(null);
   const [evidenceMessage, setEvidenceMessage] = useState("");
   const evidenceTrigger = useRef(null);
@@ -884,6 +908,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     const sameTask = currentTaskId.current === id;
     selectTask(id, showTools);
     setSelectedAnchor(anchor);
+    setSelectedApproval(null);
     if (sameTask) {
       pendingAnchor.current = anchor ? { taskId: id, anchor } : null;
       if (id && anchor) {
@@ -931,7 +956,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   }, [reload, queueReload, connectionBlocked, visible, overviewActive, overviewAccessLost, followOverviewQueue]);
 
   useEffect(() => {
-    if (!taskId || connectionBlocked || !visible) return;
+    if (!taskId || !bootstrapReady || connectionBlocked || !visible) return;
     let version;
     let resumeRevision;
     let readDetailRevision;
@@ -945,6 +970,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     let streaming = false;
     let disposed = false;
     const path = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const readDetail = read => read(taskDetailPath(taskId, bootstrap?.taskDetailCompact === true, activeAnchor()));
     const pollFast = ({ state }) => liveStates.has(state) || state === "queued";
     function keepRunning(snapshot, assignments) {
       const running = assignments.filter(item => liveStates.has(item.state));
@@ -1039,7 +1065,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       try {
         const detailRevision = taskDetailRevision.current;
         if (version === undefined || detailRevision !== readDetailRevision) {
-          const data = await read(path);
+          const data = await readDetail(read);
           if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
           const running = data.assignments.some(item => liveStates.has(item.state));
           feedback = keepRunning(feedback, data.assignments);
@@ -1066,7 +1092,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
         let next = streaming ? feedback : reconcileTaskDispatchFeedback(feedback, taskId, status.liveAssignments);
         if (status.version !== version || status.resumeRevision !== resumeRevision) {
-          const data = await read(path);
+          const data = await readDetail(read);
           if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
           next = keepRunning(streaming ? feedback : next, data.assignments);
           // Publish the snapshot after the new persisted cards commit, so a terminal result
@@ -1103,7 +1129,57 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       window.removeEventListener("online", streamTask);
       stopPolling();
     };
-  }, [taskId, reload, forkRefreshRequest, connectionBlocked, feedbackStore, visible, bootstrap?.taskEvents]);
+  }, [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, feedbackStore, visible,
+    bootstrap?.taskEvents, bootstrap?.taskDetailCompact]);
+
+  useEffect(() => {
+    setHistoryBodies(new Map());
+    setHistoryRequests(new Set());
+  }, [taskId]);
+
+  const bodyTargets = useMemo(() => {
+    if (task?.view !== "compact") return [];
+    return task.assignments.filter(item => item.bodiesLoaded === false && (
+      liveStates.has(item.state) || historyRequests.has(item.assignmentId) || selectedAnchor === `assignment-${item.assignmentId}` ||
+      item.result && (selectedAnchor === `result-${item.result.resultId}` || dispatchSource?.resultId === item.result.resultId)
+    )).map(item => ({ id: item.assignmentId, state: item.state, resultId: item.result?.resultId }));
+  }, [task, selectedAnchor, dispatchSource?.resultId, historyRequests]);
+  const pendingBodyIds = useMemo(() => new Set(bodyTargets.map(target => target.id)), [bodyTargets]);
+
+  function validHistoryBody(item, entry) {
+    return Boolean(item && entry?.taskId === taskId && entry.state === item.state && entry.resultId === item.result?.resultId);
+  }
+
+  useEffect(() => {
+    if (connectionBlocked || !visible || !bodyTargets.length) return;
+    const missing = bodyTargets.filter(target => {
+      const cached = historyBodies.get(target.id);
+      return cached?.taskId !== taskId || cached.state !== target.state || cached.resultId !== target.resultId;
+    });
+    if (!missing.length) return;
+    const controller = new AbortController();
+    void Promise.all(missing.slice(0, 4).map(async target => {
+      let content;
+      try {
+        const response = await api(taskBodyPath(taskId, target.id), { signal: controller.signal });
+        if (response.version && response.version !== task.version && target.state !== "succeeded") {
+          wakeTaskPoll.current?.();
+          return null;
+        }
+        const body = response.bodies?.find(item => item.assignmentId === target.id);
+        content = body ? { body } : { error: "工作机未返回派发正文。" };
+      } catch (error) {
+        content = { error: error.message };
+      }
+      return [target.id, { ...content, taskId, state: target.state, resultId: target.resultId }];
+    })).then(entries => {
+      if (!controller.signal.aborted && currentTaskId.current === taskId) {
+        const currentEntries = entries.filter(Boolean);
+        if (currentEntries.length) setHistoryBodies(current => new Map([...current, ...currentEntries]));
+      }
+    });
+    return () => controller.abort();
+  }, [bodyTargets, task?.version, taskId, historyBodies, connectionBlocked, visible]);
 
   useLayoutEffect(() => {
     if (!task || pendingFeedback.current?.data !== task) return;
@@ -1136,7 +1212,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     const pending = pendingAnchor.current;
     if (pending?.taskId === task.taskId && location.hash === `#${encodeURIComponent(pending.anchor)}`) {
       const target = document.getElementById(pending.anchor);
-      if (target && scroller.contains(target)) {
+      if (target && scroller.contains(target) && !target.closest("[data-body-pending]")) {
         pendingAnchor.current = null;
         target.scrollIntoView({ block: "start" });
       }
@@ -1150,7 +1226,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - reading.offset;
       }
     }
-  }, [task, dispatchSource, toolsPage, selectedAnchor, visible, workstationContent]);
+  }, [task, dispatchSource, toolsPage, selectedAnchor, visible, workstationContent, historyBodies]);
 
   useLayoutEffect(() => {
     if (visible && !taskId && !toolsPage && focusNewTask.current && focusNewTaskControl()) {
@@ -1185,6 +1261,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       }
       const anchor = activeAnchor();
       setSelectedAnchor(anchor);
+      setSelectedApproval(approvalFromLocation());
       if (id && anchor) revealAnchor(id, anchor);
     };
     const shortcuts = event => {
@@ -1335,8 +1412,17 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     const origin = dispatchOrigin();
     setBusy(true);
     try {
-      const original = id ? await api(`/api/tasks/${encodeURIComponent(id)}`, undefined, targetInstanceId) : null;
+      const anchorId = sourceResultId ? `result-${sourceResultId}` : resumeFromAssignmentId ? `assignment-${resumeFromAssignmentId}` : undefined;
+      const original = id ? await api(taskDetailPath(id, bootstrap?.taskDetailCompact === true, anchorId), undefined, targetInstanceId) : null;
       if (!originStillOpen(origin)) return;
+      const resultSource = sourceResultId && original?.assignments.find(item => item.result?.resultId === sourceResultId);
+      let selectedText = resultSource?.result?.text;
+      if (sourceRange && resultSource?.bodiesLoaded === false) {
+        const response = await api(taskBodyPath(id, resultSource.assignmentId), undefined, targetInstanceId);
+        if (!originStillOpen(origin)) return;
+        selectedText = response.bodies?.find(item => item.assignmentId === resultSource.assignmentId &&
+          item.result?.resultId === sourceResultId)?.result?.text;
+      }
       const originalProjectId = original?.projectId ?? command.input.projectId;
       const originalProject = projects.find(project => project.id === originalProjectId ||
         (originalProjectId && project.previousId === originalProjectId));
@@ -1347,8 +1433,8 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       const projectId = originalProject?.id;
       if (!projects.some(project => project.id === projectId) || (isExcerptCommand(command) && !hasExcerptSource(command)) ||
         (isForkCommand(command) && !hasForkSource(command)) ||
-        (sourceResultId && !original?.assignments.some(item => item.result?.resultId === sourceResultId &&
-          item.state === "succeeded" && (!sourceRange || isValidSourceRange(item.result.text, sourceRange)))) ||
+        (sourceResultId && (resultSource?.state !== "succeeded" || sourceRange &&
+          (typeof selectedText !== "string" || !isValidSourceRange(selectedText, sourceRange)))) ||
         (resumeFromAssignmentId && !isRecentCommand(command) && !original?.assignments.some(item =>
           item.assignmentId === resumeFromAssignmentId && item.state === "succeeded" && item.sessionId))) {
         setMessage("原项目或派发来源已不可用。可复制原指令后重新选择。");
@@ -1465,6 +1551,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
       removePending(command.key);
       if (command.draft?.persistentRevision) {
         void draftJournal.remove(command.draft.key, command.draft.persistentRevision).catch(() => {});
+        void dispatchDraftJournal.remove(command.draft.key, command.draft.persistentRevision).catch(() => {});
       }
       if (command.draft && drafts.current.get(command.draft.key)?.revision === command.draft.revision) {
         drafts.current.delete(command.draft.key);
@@ -1577,8 +1664,12 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     setMessage("");
     setCancelMessage("");
     try {
-      const persistentDraft = snapshot && keepTextDrafts() ? draftJournal.record(snapshot.key, snapshot.revision, input.instruction)
-        .then(() => snapshot.revision, () => null) : null;
+      const draftWrites = [];
+      if (snapshot && keepTextDrafts()) draftWrites.push(draftJournal.record(snapshot.key, snapshot.revision, input.instruction));
+      if (snapshot?.dispatch && keepDispatchDrafts()) {
+        draftWrites.push(dispatchDraftJournal.record(snapshot.key, snapshot.revision, input.instruction, snapshot.dispatch));
+      }
+      const persistentDraft = draftWrites.length ? Promise.any(draftWrites).then(() => snapshot.revision, () => null) : null;
       if (snapshot?.image) {
         const { file, mimeType } = snapshot.image;
         const query = new URLSearchParams({ name: file.name });
@@ -1677,10 +1768,16 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     : { state: "connecting", label: "正在连接" };
   usePwaBadge(workstation, bootstrap, connection);
   const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
-  const records = task?.assignments;
+  const records = useMemo(() => task?.assignments.map(item => {
+    if (item.bodiesLoaded !== false) return item;
+    const entry = historyBodies.get(item.assignmentId);
+    if (!validHistoryBody(item, entry) || !entry.body) return item;
+    const { assignmentId, ...body } = entry.body;
+    return { ...item, ...body, bodiesLoaded: true };
+  }), [task, historyBodies]);
   const { assignmentsById, assignmentGroups, results } = useMemo(() => {
     const assignments = records?.map((item, index) => ({
-      item, label: `第 ${index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
+      item, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
     })) ?? [];
     return {
       assignmentsById: new Map(assignments.map(entry => [entry.item.assignmentId, entry])),
@@ -1692,7 +1789,9 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     };
   }, [records, toolNames]);
   const openEvidence = assignmentsById.get(evidenceAssignment);
-  const selectedResult = results.get(dispatchSource?.resultId);
+  const chosenResult = results.get(dispatchSource?.resultId);
+  const selectedResult = typeof chosenResult?.text === "string" ? chosenResult : null;
+  const selectedSourceLoading = Boolean(chosenResult && !selectedResult);
   const resumeFrom = assignmentsById.get(dispatchSource?.assignmentId);
   const forkFrom = assignmentsById.get(dispatchSource?.forkFromAssignmentId);
   const sidebarPending = sidebarOpen ? pending.filter(command => command.cancelTaskId) : [];
@@ -1778,8 +1877,19 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     requestAnimationFrame(() => evidenceTrigger.current?.focus({ preventScroll: true }));
   }
 
+  const [savedFailedDraft, setSavedFailedDraft] = useState(null);
+  const mayRestoreFailedDraft = visible && taskId && currentAssignment?.state === "failed" && keepDispatchDrafts();
+  useEffect(() => {
+    if (!mayRestoreFailedDraft || connectionBlocked) return;
+    let active = true;
+    void dispatchDraftJournal.read(taskDraftKey).then(versions => {
+      if (active) setSavedFailedDraft(versions.length ? taskId : null);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [mayRestoreFailedDraft, taskId, taskDraftKey, dispatchDraftJournal, connectionBlocked]);
   const showComposer = Boolean(DispatchForm && visible && !toolsPage && bootstrap && (!taskId || task) &&
-    (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source));
+    (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
+      mayRestoreFailedDraft && savedFailedDraft === taskId));
   useLayoutEffect(() => {
     if (!showComposer || !focusTaskComposer.current || !composerInput.current) return;
     focusTaskComposer.current = false;
@@ -1806,10 +1916,19 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         }}
         forkSourceRefreshing={forkSourceRefreshing}
         refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchSource.forkFromAssignmentId })}
-        busy={disableForms} onSubmit={submit} inputRef={composerInput}
+        busy={disableForms} sourceBodyPending={selectedSourceLoading && !validHistoryBody(
+          assignmentsById.get(chosenResult?.assignmentId)?.item, historyBodies.get(chosenResult?.assignmentId))}
+        onSubmit={submit} inputRef={composerInput}
         drafts={drafts} uploadingImage={uploadingImage}
         draftRestoreGenerations={draftRestoreGenerations}
         dispatchRecoveries={dispatchRecoveries} updateRecovery={updateRecovery}
+        onRestoreStructured={(key, dispatch) => {
+          const { source, toolId, sessionMode, sessionId, requireImage, ...settings } = dispatch;
+          setDispatchRecoveries(current => new Map(current).set(key, {
+            key: crypto.randomUUID(), input: settings, toolId, sessionMode, sessionId, source, requireImage,
+            structured: true,
+          }));
+        }}
         recoveryProject={recoveryProject}
         consumeRecoveryProject={value => setRecoveryProject(current => current === value ? null : current)}
         dispatchSource={dispatchSource} importFiles={importFiles} setImportFiles={setImportFiles} targetLabel={targetLabel}
@@ -1827,6 +1946,26 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   function renderAssignment({ item, label }) {
     const anchored = selectedAnchor === `assignment-${item.assignmentId}` ||
       Boolean(item.result && selectedAnchor === `result-${item.result.resultId}`);
+    if (item.bodiesLoaded === false && !liveStates.has(item.state)) {
+      const entry = historyBodies.get(item.assignmentId);
+      const error = validHistoryBody(item, entry) ? entry.error : null;
+      const pending = !error && pendingBodyIds.has(item.assignmentId);
+      return <article key={item.assignmentId} className="assignment" id={`assignment-${item.assignmentId}`}
+        data-assignment={item.assignmentId} data-body-pending={pending || undefined}>
+        {item.result && <span id={`result-${item.result.resultId}`} />}
+        <p>{label} · <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} /></p>
+        {error && <p role="status">{error}</p>}
+        <button type="button" className="quiet" disabled={pending} onClick={() => {
+          setHistoryBodies(current => {
+            if (!current.has(item.assignmentId)) return current;
+            const next = new Map(current);
+            next.delete(item.assignmentId);
+            return next;
+          });
+          setHistoryRequests(current => new Set(current).add(item.assignmentId));
+        }}>{pending ? "正在读取正文…" : error ? "重试读取正文" : "读取本轮正文"}</button>
+      </article>;
+    }
     return <Assignment key={item.assignmentId} item={item}
     label={label} source={results.get(item.sourceResultId)}
     materialSourceLabel={resultId => results.get(resultId)?.label}
@@ -1841,6 +1980,9 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     onResume={id => chooseSource({ assignmentId: id })}
     busy={disableForms} onSubmit={submit} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}
+    approvalConnection={!connectionBlocked} approvalsAvailable={bootstrap?.toolApprovals === true}
+    requestedApproval={selectedAnchor === `assignment-${item.assignmentId}` ? selectedApproval : null}
+    onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
     onCancel={cancelAssignment}
     onStop={assignmentStopping ? stopAssignment : undefined}
     cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} dispatchUnavailable={projectDispatchUnavailable}
@@ -2019,9 +2161,11 @@ function launchUrl(value) {
   if (url.origin !== location.origin || url.username || url.password ||
       (url.pathname !== "/" && !/^\/w\/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\/$/.test(url.pathname))) return null;
   const task = url.searchParams.get("task");
-  if (task !== null && !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(task)) return null;
+  const approval = url.searchParams.get("approval");
+  if (task !== null && !uuid.test(task)) return null;
   if (url.hash && !/^#(?:result|assignment)-[a-zA-Z0-9-]+$/.test(url.hash)) return null;
-  if ([...url.searchParams.keys()].some(key => !["task", "tools", "history", "new", "import"].includes(key))) return null;
+  if (approval !== null && (!task || !uuid.test(approval) || !url.hash.startsWith("#assignment-"))) return null;
+  if ([...url.searchParams.keys()].some(key => !["task", "tools", "history", "new", "import", "approval"].includes(key))) return null;
   return url;
 }
 
@@ -2335,16 +2479,16 @@ export function Workspace() {
     focusSearch(value => value + 1);
   }
 
-  function taskHref(key, taskId, anchor) {
-    return workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, "")) ?? overviewLink;
+  function taskHref(key, taskId, anchor, approvalId) {
+    return workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""), approvalId) ?? overviewLink;
   }
 
-  function openOverviewTask(key, taskId, hash, query, item) {
+  function openOverviewTask(key, taskId, hash, query, item, approvalId) {
     const entry = workstations.find(item => item.key === key);
     if (!entry) return;
     entry.taskStatuses.dismiss(item);
     const anchor = hash?.replace(/^#/, "") || "";
-    switchTo(entry, entry.workstation.taskLink(taskId, anchor), anchor && query ? { taskId, anchor, query } : null);
+    switchTo(entry, entry.workstation.taskLink(taskId, anchor, approvalId), anchor && query ? { taskId, anchor, query } : null);
   }
 
   function canOpenNewTask(entry) {
@@ -2446,11 +2590,15 @@ export function Workspace() {
         setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
         return;
       }
-      if (keepTextDrafts()) {
+      const keepText = keepTextDrafts();
+      const keepSettings = keepDispatchDrafts();
+      if (keepText || keepSettings) {
         await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
           async ([key, draft]) => {
-            if (!draft.instruction) return;
-            await client.draftJournal.record(key, draft.revision, draft.instruction);
+            if (keepSettings && draft.dispatch) {
+              await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch);
+            } else if (keepText && draft.instruction) await client.draftJournal.record(key, draft.revision, draft.instruction);
+            else return;
             saved.add(draft.revision);
           })));
       }
@@ -2461,7 +2609,7 @@ export function Workspace() {
       }
       const unsaved = Boolean(currentChooserInstruction.current || currentImportFiles.current?.length) ||
         Array.from(clients.values()).some(client => Array.from(client.drafts.current.values())
-          .some(draft => draft.image || (draft.instruction && !saved.has(draft.revision))));
+          .some(draft => draft.image || ((draft.instruction || draft.dispatch) && !saved.has(draft.revision))));
       if (unsaved && !window.confirm("刷新会清除未保存的输入、截图或交接预览。确定更新？")) return;
       location.reload();
     } catch (error) {

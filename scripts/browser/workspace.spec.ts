@@ -923,7 +923,25 @@ test(timelineTestName, async ({ page, request }) => {
   await original.getByRole("button", { name: "引用选段", exact: true }).click();
   await expect(page.locator("#dispatch .source-preview")).toHaveText("再核对返回值。独立");
 
+  await original.getByRole("button", { name: "继续此会话", exact: true }).click();
+  const contextRing = page.locator(".composer-toolbar .composer-submit").getByRole("button", { name: "上下文占用 6%" });
+  const contextDetails = page.getByRole("dialog", { name: "上下文占用" });
+  await expect(contextRing).toBeVisible();
+  await expect(contextRing.locator(".composer-context-ring")).toHaveCSS("width", "12px");
+  await expect(contextDetails).toBeHidden();
+  await contextRing.hover();
+  await expect(contextDetails).toContainText("512 / 8,192 token");
+  await input(page).hover();
+  await expect(contextDetails).toBeHidden();
+  await contextRing.focus();
+  await page.keyboard.press("Enter");
+  await expect(contextDetails).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(contextDetails).toBeHidden();
+  await expect(contextRing).toBeFocused();
+
   await page.setViewportSize({ width: 320, height: 820 });
+  await expect(contextRing).toBeInViewport();
   expect(await original.getByRole("group", { name: "回复操作" }).evaluate(element => {
     const bar = element.getBoundingClientRect();
     const buttons = Array.from(element.querySelectorAll("button"), button => button.getBoundingClientRect());
@@ -1216,6 +1234,240 @@ test("从任务返回总览时保留搜索结果和原有焦点", async ({ page,
   expect(searches).toBe(1);
 });
 
+test("跨机项目筛选只搜索项目所在机器并接受空关键词", async ({ page, request }) => {
+  await createDeliveredTask(request, "可筛选的历史任务");
+  const instances = [{ id: "alpha", name: "工作机 A" }, { id: "beta", name: "工作机 B" }];
+  const queries: { instance: string; input: unknown }[] = [];
+  await page.route(url => url.pathname === "/", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace("<html ", '<html data-windrose-portal="workspace" ') });
+  });
+  await page.route("**/api/instances", route => route.fulfill({ json: { instances } }));
+  await page.route("**/w/*/api/**", async route => {
+    const url = new URL(route.request().url());
+    const [, , instance] = url.pathname.split("/");
+    url.pathname = url.pathname.replace(/^\/w\/[^/]+/, "");
+    if (url.pathname === "/api/task-history/search") queries.push({ instance, input: route.request().postDataJSON() });
+    await route.fulfill({ response: await route.fetch({ url: url.href }) });
+  });
+  await page.goto(origin);
+  const overview = page.getByRole("region", { name: "工作机任务总览" });
+  await expect(overview.getByRole("button", { name: "工作机 B 在线" })).toBeVisible();
+  await overview.getByRole("combobox", { name: "项目和工具所在工作机" }).selectOption({ label: "工作机 A" });
+  await overview.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  await overview.getByRole("combobox", { name: "任务状态" }).selectOption("succeeded");
+  await overview.getByRole("button", { name: "搜索", exact: true }).click();
+  const result = overview.getByRole("region", { name: "搜索结果" }).getByRole("link", { name: /可筛选的历史任务/ });
+  await expect(result).toHaveCount(1);
+  await expect(result).toHaveAttribute("href", /^\/w\/alpha\//);
+  expect(queries).toEqual([{ instance: "alpha", input: { query: "", status: "succeeded", projectId } }]);
+});
+
+test("历史检索失败后，工作机重连时自动补检", async ({ page, request }) => {
+  const title = "重连后找到的历史任务";
+  await createDeliveredTask(request, title);
+  let offline = false;
+  let searches = 0;
+  await page.route("**/api/task-history/search", async route => {
+    if (++searches === 1) {
+      offline = true;
+      await route.fulfill({ status: 503, json: { error: "检索连接中断" } });
+    } else await route.continue();
+  });
+  await page.route(url => url.pathname === "/api/overview", async route => {
+    if (offline) await route.fulfill({ status: 503, json: { error: "工作机离线" } });
+    else await route.continue();
+  });
+  await page.goto(origin);
+  const search = page.getByRole("searchbox", { name: "搜索任务、指令或结果" });
+  await search.fill(title);
+  await search.press("Enter");
+  const results = page.getByRole("region", { name: "搜索结果" });
+  await expect(results.getByRole("button", { name: "重试检索" })).toBeVisible();
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await expect(results.getByText("当前范围没有可检索的工作机。")).toBeVisible();
+  offline = false;
+  await page.evaluate(() => dispatchEvent(new Event("online")));
+  await expect(results.getByRole("link", { name: new RegExp(title) })).toBeVisible();
+  expect(searches).toBe(2);
+});
+
+test("旧派发正文按需加载并保留原结果深链", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "历史首轮正文");
+  const taskUrl = `${origin}/api/tasks/${taskId}`;
+  const first = (await (await request.get(taskUrl)).json()).assignments[0];
+  for (let round = 1; round <= 24; round++) {
+    const result = await request.post(`${taskUrl}/assignments`, { headers: { "Idempotency-Key": randomUUID() },
+      data: { toolId, instruction: `长任务的后续轮次 ${round}` } });
+    expect(result.status()).toBe(201);
+  }
+  await expect.poll(async () => (await (await request.get(taskUrl)).json()).assignments.at(-1).state).toBe("succeeded");
+  const bodyReads: string[] = [];
+  const detailViews: (string | null)[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    const query = url.searchParams;
+    if (query.get("view") === "bodies") bodyReads.push(query.get("ids") ?? "");
+    else if (url.pathname === `/api/tasks/${taskId}`) detailViews.push(query.get("view"));
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const article = page.locator(`#assignment-${first.assignmentId}`);
+  await expect(article.getByText("测试结果 1", { exact: true })).toHaveCount(0);
+  const openBody = article.getByRole("button", { name: "读取本轮正文" });
+  await openBody.scrollIntoViewIfNeeded();
+  await openBody.click();
+  await expect(article.getByText("测试结果 1", { exact: true })).toBeVisible();
+  expect(bodyReads).toEqual([first.assignmentId]);
+  expect(detailViews[0]).toBe("compact");
+  await page.goto(`${origin}/?task=${taskId}#result-${first.result.resultId}`);
+  await expect(page.locator(`#result-${first.result.resultId}`)).toContainText("测试结果 1");
+});
+
+test("重新打开后按需恢复派发设置并保留待重新附加的截图标记", async ({ page }) => {
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("button", { name: "派发选项" }).click();
+  await page.getByRole("checkbox", { name: "保留派发设置" }).check();
+  await page.keyboard.press("Escape");
+  await input(page).fill("这一条需要恢复派发设置");
+  await sessionMode(page).selectOption("existing");
+  await page.locator('input[type="file"]').setInputFiles({
+    name: "screen.png",
+    mimeType: "image/png",
+    buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=", "base64"),
+  });
+  await expect(page.getByRole("button", { name: "移除截图" })).toBeVisible();
+  await expect.poll(() => page.evaluate(async () => {
+    return await new Promise<boolean>((resolve, reject) => {
+      const request = indexedDB.open("windrose-text-drafts", 1);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const saved = db.transaction("drafts").objectStore("drafts").get('windrose.dispatch-draft.v2.["project","browser"]');
+        saved.onsuccess = () => { db.close(); resolve(saved.result?.some(item => item.dispatch.requireImage) === true); };
+        saved.onerror = () => { db.close(); reject(saved.error); };
+      };
+    });
+  })).toBe(true);
+  await page.reload();
+  await page.getByRole("button", { name: "派发选项" }).click();
+  const saved = page.locator(".pwa-draft-version").filter({ hasText: "这一条需要恢复派发设置" });
+  await expect(saved).toHaveCount(1);
+  await saved.getByRole("button", { name: "恢复", exact: true }).click();
+  await expect(input(page)).toHaveValue("这一条需要恢复派发设置");
+  await expect(sessionMode(page)).toHaveValue("existing");
+  await expect(page.getByRole("button", { name: "改为纯文字派发" })).toBeVisible();
+  await expect(page.locator('button[type="submit"].send-button')).toBeDisabled();
+});
+
+test("未输入指令也可恢复修改过的派发设置", async ({ page }) => {
+  await page.goto(`${origin}/?new`);
+  const options = page.getByRole("button", { name: "派发选项" });
+  await options.click();
+  await page.getByRole("checkbox", { name: "保留派发设置" }).check();
+  await expect(page.locator(".pwa-draft-version")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await sessionMode(page).selectOption("existing");
+  await options.click();
+  await expect(page.locator(".pwa-draft-version")).toContainText("派发设置草稿");
+  await page.reload();
+  await options.click();
+  await page.locator(".pwa-draft-version").getByRole("button", { name: "恢复", exact: true }).click();
+  await expect(sessionMode(page)).toHaveValue("existing");
+  await expect(input(page)).toHaveValue("");
+  expect(executions).toBe(0);
+});
+
+test("未选项目的草稿转入项目后只保留目标修订，派发后两类草稿一并清理", async ({ page }) => {
+  await page.route("**/api/bootstrap", async route => {
+    const response = await route.fetch();
+    const bootstrap = await response.json();
+    await route.fulfill({ response, json: { ...bootstrap, projects: [
+      ...bootstrap.projects, { ...bootstrap.projects[0], id: "alternate", name: "另一个项目" },
+    ] } });
+  });
+  await page.goto(`${origin}/?new`);
+  const options = page.getByRole("button", { name: "派发选项" });
+  const project = page.getByRole("combobox", { name: "项目", exact: true });
+  const saved = page.locator(".pwa-draft-version");
+  await expect(project).toHaveValue("");
+  await options.click();
+  await page.getByRole("checkbox", { name: "保留文本草稿" }).check();
+  await page.getByRole("checkbox", { name: "保留派发设置" }).check();
+  await page.keyboard.press("Escape");
+  await input(page).fill("需要转入项目的草稿");
+  await options.click();
+  await expect(saved).toContainText("含派发设置");
+  await page.keyboard.press("Escape");
+  await project.selectOption(projectId);
+  await expect(input(page)).toHaveValue("需要转入项目的草稿");
+  await sessionMode(page).selectOption("existing");
+  await sessionMode(page).selectOption("new");
+  await options.click();
+  await expect(saved).toHaveCount(1);
+  await expect(saved).toContainText("含派发设置");
+  await page.keyboard.press("Escape");
+  await send(page).click();
+  await expect(page).toHaveURL(/\?task=/);
+  await page.goto(`${origin}/?new`);
+  await options.click();
+  await expect(saved).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await project.selectOption(projectId);
+  await options.click();
+  await expect(saved).toHaveText([/派发设置草稿/]);
+  await page.goto("about:blank");
+  await page.unrouteAll({ behavior: "wait" });
+});
+
+test("旧审批提醒保留原请求定位且不会批准同轮新请求", async ({ page, request }) => {
+  const created = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: "等待手动停止" } });
+  const { taskId, assignmentId } = await created.json();
+  const previous = randomUUID();
+  const active = randomUUID();
+  let pending = true;
+  const submissions: { key: string | undefined; input: unknown }[] = [];
+  await page.route("**/api/bootstrap", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
+  });
+  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    if (pending) for (const item of data.liveAssignments) {
+      item.approval = { requestId: active, cwd: "/demo", command: "printf hello",
+        requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    }
+    await route.fulfill({ response, json: data });
+  });
+  await page.route(`**/api/assignments/${assignmentId}/approvals/${active}`, async route => {
+    submissions.push({ key: route.request().headers()["idempotency-key"], input: route.request().postDataJSON() });
+    if (submissions.length === 1) return route.abort();
+    pending = false;
+    await route.fulfill({ status: 202, json: { taskId, assignmentId, requestId: active } });
+  });
+  await page.route("**/api/commands/*", route => route.abort());
+  const url = `${origin}/?task=${taskId}`;
+  await page.goto(`${url}&approval=${previous}#assignment-${assignmentId}`);
+  const approvalButton = page.getByRole("button", { name: "仅本次允许" });
+  await expect(page.getByText("链接中的审批请求已结束。", { exact: true })).toBeVisible();
+  await expect(approvalButton).toHaveCount(0);
+  await page.goto(`${url}&approval=${active}#assignment-${assignmentId}`);
+  await expect(page.getByText("printf hello", { exact: true })).toBeVisible();
+  await approvalButton.click();
+  const retry = page.getByRole("button", { name: "重试原审批决定" });
+  await expect(retry).toBeEnabled();
+  await expect(page.getByRole("button", { name: "取消请求" })).toHaveCount(0);
+  await retry.click();
+  await expect(page.getByText("链接中的审批请求已结束。", { exact: true })).toBeVisible();
+  expect(submissions).toEqual([
+    { key: expect.stringMatching(/^[0-9a-f-]{36}$/), input: { decision: "allow" } },
+    { key: submissions[0]?.key, input: { decision: "allow" } },
+  ]);
+  await page.goto("about:blank");
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 async function openMaterialHandoff(page: Page, taskId: string) {
   await page.goto(`${origin}/?task=${taskId}`);
   await page.locator(".assignment").last().getByRole("button", { name: "用此结果交接", exact: true }).click();
@@ -1405,7 +1657,7 @@ test("分叉续聊受理不明且工作机降级时可确认取回原分叉草�
   const forkKeys: string[] = [];
   let unsupported = false;
   let ordinaryPosts = 0;
-  await page.route(`**/api/tasks/${taskId}`, async route => {
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", async route => {
     if (!unsupported) return route.continue();
     const response = await route.fetch();
     const detail = await response.json();
@@ -1489,7 +1741,7 @@ for (const rejection of [
   const { taskId, assignmentId } = await startLockedForkTask(request);
   let unsupported = false;
   let ordinaryPosts = 0;
-  await page.route(`**/api/tasks/${taskId}`, async route => {
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", async route => {
     if (!unsupported) return route.continue();
     const response = await route.fetch();
     const detail = await response.json();

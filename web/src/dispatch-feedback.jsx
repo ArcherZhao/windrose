@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { TraceLine } from "./ai-elements.jsx";
 
 const stageLabels = {
@@ -86,6 +86,86 @@ export function StopExecution({ store, taskId, assignmentId, disabled, submittin
   return <button type="button" className="quiet" disabled={disabled || stopping} onClick={onStop}>
     {stopping ? "正在停止…" : "停止执行"}
   </button>;
+}
+
+function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publicHref, onUpdate }) {
+  const [phase, setPhase] = useState("ready");
+  const answering = useRef(false);
+  const attempt = useRef(null);
+  const [expired, setExpired] = useState(false);
+  const remaining = Date.parse(approval.expiresAt) - Date.parse(feedback.serverTime);
+  useEffect(() => {
+    const timeout = setTimeout(() => setExpired(true), Math.max(0, remaining - (performance.now() - feedback.receivedAt)));
+    return () => clearTimeout(timeout);
+  }, [remaining, feedback.receivedAt]);
+
+  const canAnswer = allowed && !expired && !feedback.stale && !feedback.stopRequested && remaining > 0;
+
+  async function answer(choice) {
+    if (!canAnswer || answering.current || !["ready", "unknown"].includes(phase) ||
+      navigator.onLine === false || remaining <= performance.now() - feedback.receivedAt) return;
+    if (!attempt.current && choice) attempt.current = { key: crypto.randomUUID(), decision: choice };
+    if (!attempt.current) return;
+    const { key, decision } = attempt.current;
+    answering.current = true;
+    setPhase("sending");
+    const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === approval.requestId;
+    try {
+      const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/approvals/${encodeURIComponent(approval.requestId)}`, {
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify({ decision }), signal: AbortSignal.timeout(15000),
+      });
+      setPhase(received(receipt) ? "accepted" : "unknown");
+    } catch (error) {
+      if (error.status === 409 || error.status === 410) setPhase("ended");
+      else if (error.status === 429) setPhase("unknown");
+      else if (error.status >= 400 && error.status < 500) setPhase("rejected");
+      else {
+        try {
+          const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
+          setPhase(received(receipt) ? "accepted" : "unknown");
+        } catch {
+          setPhase("unknown");
+        }
+      }
+    } finally {
+      answering.current = false;
+      onUpdate();
+    }
+  }
+
+  return <section className="notice" aria-label="等待审批">
+    <strong>等待审批</strong>
+    <pre className="message-live-text">{approval.command}</pre>
+    <p>工作目录 <code>{approval.cwd}</code></p>
+    <p>截止 <time dateTime={approval.expiresAt}>{new Date(approval.expiresAt).toLocaleTimeString()}</time></p>
+    {expired ? <p role="status">审批等待已到期。</p> : phase === "accepted" ? <p role="status">工作机已受理决定。</p>
+      : phase === "ended" ? <p role="status">审批已经结束。</p>
+      : phase === "unknown" ? <>
+        <p role="status">无法确认审批是否已受理。</p>
+        <button type="button" className="quiet" disabled={!canAnswer} onClick={() => void answer()}>
+          重试原审批决定
+        </button>
+      </>
+      : phase === "rejected" ? <p role="status">审批请求未受理，请核对入口权限。</p>
+      : allowed ? <div className="actions">
+        <button type="button" disabled={phase !== "ready" || !canAnswer}
+          onClick={() => void answer("allow")}>仅本次允许</button>
+        <button type="button" disabled={phase !== "ready" || !canAnswer}
+          onClick={() => void answer("cancel")}>取消请求</button>
+      </div> : publicHref && <a href={publicHref}>前往已认证入口处理</a>}
+  </section>;
+}
+
+export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref, onUpdate }) {
+  const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  const approval = running && !feedback?.stopRequested ? feedback?.approval : null;
+  if (requested && (!running || feedback && !feedback.stale && approval?.requestId !== requested)) {
+    return <p className="notice" role="status">链接中的审批请求已结束。</p>;
+  }
+  if (!approval) return null;
+  return <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}
+    publicHref={publicHref?.(approval.requestId)} />;
 }
 
 const failureStageLabels = {

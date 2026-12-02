@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
-import { handoffFile, launchUrl, parseHandoff } from "./public/pwa/common.mjs";
+import { handoffFile, launchUrl, notificationPrefix, parseHandoff, uuidPattern } from "./public/pwa/common.mjs";
 
 const origin = "https://windrose.example";
 const task = "12345678-abcd-4abc-babc-123456789012";
@@ -16,6 +16,43 @@ test("system launches retain only same-origin workbench destinations and valid t
   assert.equal(launchUrl("/w/mac/api/tasks", origin), null);
   assert.equal(launchUrl("https://other.example/w/mac/", origin), null);
   assert.equal(launchUrl(`/w/mac/?task=bad`, origin), null);
+});
+
+test("approval notification retains the original request throughout launch", async () => {
+  const request = "12345678-abcd-4abc-babc-123456789013";
+  const assignment = "12345678-abcd-4abc-babc-123456789014";
+  const target = `/w/mac/?task=${task}&approval=${request}#assignment-${assignment}`;
+  assert.equal(launchUrl(target, origin).href, origin + target);
+  assert.equal(launchUrl(target.replace("#assignment-", "#result-"), origin), null);
+  assert.equal(launchUrl(target.replace(`approval=${request}`, "approval=bad"), origin), null);
+
+  const workerSource = (await readFile(new URL("./public/pwa/sw.mjs", import.meta.url), "utf8"))
+    .replace(/^import\s*\{[^}]*\}\s*from\s*[^;]+;\s*/u, "");
+  const handlers = new Map();
+  const notifications = [];
+  const opened = [];
+  runInNewContext(workerSource, {
+    URL, uuidPattern, notificationPrefix, imageByteLimit: 10, instructionLimit: 10,
+    isWorkbenchPath: path => path === "/w/mac/",
+    notificationData: async () => ({ homePath: "/w/mac/" }),
+    self: {
+      registration: { scope: `${origin}${notificationPrefix}remote-mac/`,
+        async showNotification(title, options) { notifications.push({ title, options }); } },
+      clients: { async matchAll() { return []; }, async openWindow(url) { opened.push(url); } },
+      addEventListener(type, listener) { handlers.set(type, [...handlers.get(type) ?? [], listener]); },
+    },
+  });
+  let done;
+  const waitUntil = promise => { done = promise; };
+  handlers.get("push")[0]({ waitUntil, data: { json: () => ({ type: "approval", eventId: "event",
+    taskId: task, assignmentId: assignment, requestId: request, expiresAt: 1 }) } });
+  await done;
+  assert.equal(notifications[0].title, "派发审批通知已过期");
+  assert.equal(notifications[0].options.data.requestId, request);
+  handlers.get("notificationclick")[0]({ waitUntil,
+    notification: { data: notifications[0].options.data, close() {} } });
+  await done;
+  assert.deepEqual(opened, [origin + target]);
 });
 
 test("handoff files contain only source material and ordinary web links", async () => {

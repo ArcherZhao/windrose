@@ -1,4 +1,5 @@
 const draftPreference = "windrose.pwa.keep-text-drafts";
+const settingsPreference = "windrose.pwa.keep-dispatch-drafts";
 let database;
 
 export function keepTextDrafts() {
@@ -8,6 +9,15 @@ export function keepTextDrafts() {
 export function setKeepTextDrafts(keep) {
   if (keep) localStorage.setItem(draftPreference, "1");
   else localStorage.removeItem(draftPreference);
+}
+
+export function keepDispatchDrafts() {
+  try { return localStorage.getItem(settingsPreference) === "1"; } catch { return false; }
+}
+
+export function setKeepDispatchDrafts(keep) {
+  if (keep) localStorage.setItem(settingsPreference, "1");
+  else localStorage.removeItem(settingsPreference);
 }
 
 function openDrafts() {
@@ -54,17 +64,18 @@ async function draftRecord(key, change) {
   });
 }
 
-export function replaceDraftRevision(versions, base, revision, text) {
-  if (text && versions.some(item => item.revision === revision)) return versions;
+export function replaceDraftRevision(versions, base, revision, text, dispatch) {
+  const hasDraft = Boolean(text || dispatch);
+  if (hasDraft && versions.some(item => item.revision === revision)) return versions;
   const remaining = versions.filter(item => item.revision !== base);
-  if (text) return [...remaining, { revision, text, savedAt: Date.now() }];
+  if (hasDraft) return [...remaining, { revision, text, savedAt: Date.now(), ...(dispatch ? { schemaVersion: 2, dispatch } : {}) }];
   return remaining.length !== versions.length ? remaining : versions;
 }
 
-export function createDraftJournal(workstation) {
+export function createDraftJournal(workstation, { structured = false } = {}) {
   const bases = new Map();
   const pending = new Map();
-  const recordKey = key => workstation.storageKey("draft." + key);
+  const recordKey = key => workstation.storageKey((structured ? "dispatch-draft.v2." : "draft.") + key);
 
   function ordered(key, operation) {
     const next = (pending.get(key) ?? Promise.resolve()).catch(() => {}).then(operation);
@@ -79,11 +90,12 @@ export function createDraftJournal(workstation) {
     select(key, revision) {
       return ordered(key, () => bases.set(key, revision));
     },
-    record(key, revision, text) {
+    record(key, revision, text, dispatch) {
       return ordered(key, async () => {
+        const settings = structured ? dispatch : undefined;
         const versions = await draftRecord(recordKey(key),
-          current => replaceDraftRevision(current, bases.get(key), revision, text));
-        if (text) bases.set(key, revision);
+          current => replaceDraftRevision(current, bases.get(key), revision, text, settings));
+        if (text || settings) bases.set(key, revision);
         else bases.delete(key);
         return versions;
       });

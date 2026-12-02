@@ -155,6 +155,23 @@ export async function notificationRegistration(targetKey) {
   return awaitActivation(await navigator.serviceWorker.register(workerPath, { ...workerOptions, scope }));
 }
 
+export function notificationApprovalSupport(registration) {
+  const worker = registration.active;
+  if (worker?.state !== "activated") return Promise.resolve(false);
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => finish(false), 2000);
+    function finish(supported) {
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(supported && registration.active === worker && worker.state === "activated");
+    }
+    channel.port1.onmessage = ({ data }) => finish(data?.approvalNotifications === true);
+    try { worker.postMessage({ type: "windrose-notification-capabilities" }, [channel.port2]); }
+    catch { channel.port2.close(); finish(false); }
+  });
+}
+
 export async function rememberNotification(registration, value) {
   const scope = new URL(registration.scope);
   if (scope.origin !== location.origin || !scope.pathname.startsWith(notificationPrefix)) throw new Error("通知作用域无效。");

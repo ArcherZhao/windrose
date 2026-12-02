@@ -5,6 +5,9 @@
   "timeoutMs": 120000,
   "remoteProjectManagement": false,
   "taskEvents": false,
+  "codexGracefulStop": false,
+  "remoteToolApprovals": false,
+  "approvalPushNotifications": false,
   "projects": [
     {
       "id": "example",

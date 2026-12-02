@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
+import { dateRange } from "./task-history.jsx";
 import {
   appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
   overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, searchHitAnchor, validateOverviewPage,
@@ -93,11 +94,12 @@ function useSnapshots({ workstations, active, chooserActive, refreshKey, readQue
         });
       }, controller.signal);
       try {
+        const observedAt = performance.now();
         const first = validateOverviewPage(await read("/api/overview"), allSections);
         const { snapshot, errors } = await readOverviewPages(first, observed.current.get(key)?.snapshot, wanted,
           (section, cursor) => read("/api/overview?" + new URLSearchParams({ section, cursor })));
         if (controller.signal.aborted) return;
-        update(key, () => ({ state: "online", snapshot }));
+        update(key, () => ({ state: "online", snapshot, observedAt }));
         if (active) {
           setErrors(key, workstation.name, errors, wanted.keys());
           if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
@@ -169,12 +171,12 @@ function useSnapshots({ workstations, active, chooserActive, refreshKey, readQue
   return { status, paging, pageErrors, loadMore };
 }
 
-function TaskLink({ workstation, item, anchor, query, taskHref, open, children }) {
-  const href = taskHref?.(workstation.key, item.taskId, anchor);
+function TaskLink({ workstation, item, anchor, query, approvalId, taskHref, open, children }) {
+  const href = taskHref?.(workstation.key, item.taskId, anchor, approvalId);
   function follow(event) {
     if (href && (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
     if (href) event.preventDefault();
-    open(event.currentTarget, workstation.key, item.taskId, anchor, query, item);
+    open(event.currentTarget, workstation.key, item.taskId, anchor, query, item, approvalId);
   }
   const props = { className: "overview-task-link", onClick: follow };
   return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
@@ -222,13 +224,15 @@ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
   </li>;
 }
 
-function SearchResults({ active, entries, revokedKeys, loadingMachines, query, readQueue, historyQueue, open, taskHref }) {
+function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, criteria, readQueue, historyQueue, open, taskHref }) {
+  const { query } = criteria;
   const [pages, setPages] = useState(new Map());
   const [limit, setLimit] = useState(pageSize);
   const latestPages = useRef(pages);
   const live = useRef(false);
   const visible = useRef(active);
   const available = useRef(new Set());
+  const previouslyAvailable = useRef(new Set());
   visible.current = active;
   available.current = new Set(entries.map(({ workstation }) => workstation.key));
   const availableKey = JSON.stringify(entries.map(({ workstation }) => workstation.key));
@@ -265,7 +269,7 @@ function SearchResults({ active, entries, revokedKeys, loadingMachines, query, r
         return workstation.request("/api/task-history/search", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, cursor }),
+          body: JSON.stringify({ ...criteria, cursor }),
           signal: AbortSignal.timeout(requestTimeout),
         });
       }));
@@ -295,14 +299,21 @@ function SearchResults({ active, entries, revokedKeys, loadingMachines, query, r
 
   useEffect(() => {
     if (!active) return;
+    const previous = previouslyAvailable.current;
+    previouslyAvailable.current = available.current;
     for (const { workstation } of entries) {
-      if (!latestPages.current.get(workstation.key)) void load(workstation);
+      const page = latestPages.current.get(workstation.key);
+      if (!page || page.error && !previous.has(workstation.key)) void load(workstation, page?.failedCursor);
     }
   }, [active, availableKey, pages]);
 
   const { rows, nextKey } = active ? mergedSearchPage(entries, pages) : { rows: [], nextKey: null };
   const working = loadingMachines || entries.some(({ workstation }) => !pages.get(workstation.key) || pages.get(workstation.key)?.loading);
   const failed = entries.filter(({ workstation }) => pages.get(workstation.key)?.error);
+  const covered = entries.filter(({ workstation }) => {
+    const page = pages.get(workstation.key);
+    return page && !page.error && !page.loading;
+  }).length;
 
   useEffect(() => {
     if (!active || rows.length >= limit || nextKey == null) return;
@@ -313,6 +324,7 @@ function SearchResults({ active, entries, revokedKeys, loadingMachines, query, r
   if (!active) return null;
   return <section className="overview-section" aria-label="搜索结果">
     <h2>搜索结果</h2>
+    {covered < scope.length && <p className="muted" role="status">已检索 {covered} / {scope.length} 台工作机。</p>}
     {rows.length > 0 && <ul className="overview-list">
       {rows.slice(0, limit).map(({ key, ...row }) => <SearchCard key={key} {...row} {...{ query, open, taskHref }} />)}
     </ul>}
@@ -340,8 +352,12 @@ export function WorkspaceOverview({
   const [readQueue] = useState(() => createOverviewReadQueue());
   const [historyQueue] = useState(() => createHistoryRequestQueue());
   const [offline, setOffline] = useState(null);
-  const [searchRequest, setSearchRequest] = useState({ query: "", revision: 0 });
-  const { query, revision } = searchRequest;
+  const [searchRequest, setSearchRequest] = useState(null);
+  const [searchMachine, setSearchMachine] = useState("");
+  const [searchProject, setSearchProject] = useState("");
+  const [searchTool, setSearchTool] = useState("");
+  const [searchFilterError, setSearchFilterError] = useState("");
+  const [, checkApprovalExpiry] = useState(0);
   const overview = useRef(null);
   const input = useRef(null);
   const title = useRef(null);
@@ -357,6 +373,30 @@ export function WorkspaceOverview({
     const record = status.get(workstation.key);
     return readable(record) ? [{ workstation, snapshot: record.snapshot }] : [];
   }) : [];
+  const catalogMachine = selected ?? searchMachine;
+  const catalog = catalogMachine ? status.get(catalogMachine)?.snapshot : null;
+  const filterScope = searchRequest?.machine ?? selected;
+  const searchScope = workstations.filter(machine => filterScope == null || filterScope === machine.key);
+  const searchEntries = searchScope.flatMap(workstation => {
+    const record = status.get(workstation.key);
+    return readable(record) ? [{ workstation, snapshot: record.snapshot }] : [];
+  });
+  const approvals = active ? connected.flatMap(({ workstation, snapshot }) => {
+    const record = status.get(workstation.key);
+    if (record?.state !== "online" || !Array.isArray(snapshot.pendingApprovals)) return [];
+    const serverTime = Date.parse(snapshot.snapshotAt);
+    return snapshot.pendingApprovals.flatMap(item => {
+      const deadline = record.observedAt + Date.parse(item.expiresAt) - serverTime;
+      return typeof item.requestId === "string" && typeof item.assignmentId === "string" && typeof item.taskId === "string" &&
+        deadline > performance.now() ? [{ workstation, item, deadline }] : [];
+    });
+  }).sort((left, right) => left.deadline - right.deadline) : [];
+  const approvalDeadline = approvals[0]?.deadline;
+  useEffect(() => {
+    if (!Number.isFinite(approvalDeadline)) return;
+    const timer = setTimeout(() => checkApprovalExpiry(value => value + 1), Math.max(1, approvalDeadline - performance.now() + 1));
+    return () => clearTimeout(timer);
+  }, [approvalDeadline]);
   const throttled = active && scoped.some(machine => status.get(machine.key)?.state === "busy");
   const offlineMachine = active && workstations.find(machine =>
     machine.key === offline && status.get(machine.key)?.state === "offline");
@@ -397,24 +437,36 @@ export function WorkspaceOverview({
     if (previous) {
       focusReturned.current = null;
       const link = previous.href && overview.current?.querySelector(`.overview-task-link[href="${CSS.escape(previous.href)}"]`);
-      (link || (query ? input.current : title.current))?.focus();
+      (link || (searchRequest ? input.current : title.current))?.focus();
     }
   }, [active, searchFocus]);
 
-  function open(trigger, key, taskId, anchor, match, item) {
+  function open(trigger, key, taskId, anchor, match, item, approvalId) {
     focusReturned.current = { href: trigger.getAttribute("href") };
-    onOpenTask(key, taskId, anchor, match, item);
+    onOpenTask(key, taskId, anchor, match, item, approvalId);
   }
 
   function submitSearch(event) {
     event.preventDefault();
+    setSearchFilterError("");
     const value = input.current.value.trim();
     if ([...value].length > 128) {
       input.current.setCustomValidity("关键词最多 128 个字符。");
       input.current.reportValidity();
       return;
     }
-    setSearchRequest(current => ({ query: value, revision: current.revision + 1 }));
+    const fields = new FormData(event.currentTarget);
+    const state = fields.get("status") || undefined;
+    const days = fields.get("days") || undefined;
+    const projectId = catalog?.projects?.some(item => item.id === searchProject) ? searchProject : undefined;
+    const toolId = catalog?.tools?.some(item => item.id === searchTool) ? searchTool : undefined;
+    if (searchProject && !projectId || searchTool && !toolId) {
+      setSearchFilterError("原项目或工具不可用。请重新选择筛选条件。");
+      return;
+    }
+    if (!value && !state && !days && !projectId && !toolId) return setSearchRequest(null);
+    setSearchRequest(current => ({ machine: projectId || toolId ? catalogMachine : null,
+      criteria: { query: value, status: state, projectId, toolId, ...dateRange(days) }, revision: (current?.revision ?? 0) + 1 }));
   }
 
   const staleItems = offlineRecord?.snapshot
@@ -433,13 +485,39 @@ export function WorkspaceOverview({
         <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果"
           onChange={event => {
             event.currentTarget.setCustomValidity("");
-            if (query && !event.currentTarget.value.trim()) setSearchRequest(current => ({ ...current, query: "" }));
+            if (searchRequest?.criteria.query && !event.currentTarget.value.trim() &&
+              Object.entries(searchRequest.criteria).every(([key, value]) => key === "query" || value === undefined)) setSearchRequest(null);
           }} />
       </label>
       <button type="submit"><Search size={16} aria-hidden="true" />搜索</button>
+      <div className="overview-search-filters">
+        <label>任务状态<select name="status"><option value="">全部状态</option>
+          {Object.entries(overviewStatusNames).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+        </select></label>
+        <label>创建时间<select name="days"><option value="">不限时间</option>
+          <option value="7">最近 7 天</option><option value="30">最近 30 天</option>
+        </select></label>
+        {!selected && <label>项目和工具所在工作机<select value={searchMachine} onChange={event => {
+          setSearchMachine(event.currentTarget.value); setSearchProject(""); setSearchTool("");
+        }}><option value="">请选择</option>
+          {workstations.map(({ key, name }) => <option key={key} value={key}>{name}</option>)}
+        </select></label>}
+        <label>项目<select value={searchProject} disabled={!catalog} onChange={event => setSearchProject(event.currentTarget.value)}>
+          <option value="">全部项目</option>
+          {catalog?.projects?.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+        </select></label>
+        <label>参与工具<select value={searchTool} disabled={!catalog} onChange={event => setSearchTool(event.currentTarget.value)}>
+          <option value="">全部工具</option>
+          {catalog?.tools?.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+        </select></label>
+      </div>
     </form>
+    {searchFilterError && <p className="muted" role="status">{searchFilterError}</p>}
     <div className="overview-machine-strip workstation-button-strip" role="group" aria-label="工作机筛选">
-      <button type="button" aria-pressed={selected == null} onClick={() => { onSelectionChange(null); setOffline(null); }}>
+      <button type="button" aria-pressed={selected == null} onClick={() => {
+        onSelectionChange(null); setOffline(null); setSearchProject(""); setSearchTool("");
+        if (searchRequest?.machine) setSearchRequest(null);
+      }}>
         全部工作机
       </button>
       {workstations.map(({ key, name }) => {
@@ -452,7 +530,10 @@ export function WorkspaceOverview({
           aria-controls={unavailable && offline === key ? snapshotId : undefined}
           onClick={() => {
             if (unavailable) setOffline(offline === key ? null : key);
-            else { onSelectionChange(key); setOffline(null); }
+            else {
+              onSelectionChange(key); setOffline(null); setSearchProject(""); setSearchTool("");
+              if (searchRequest?.machine) setSearchRequest(null);
+            }
           }}>
           <span className="workstation-status-dot" data-state={machineState} aria-hidden="true" />
           {name}{(unavailable || machineState === "busy") && <span className="overview-machine-unavailable">{label}</span>}
@@ -475,11 +556,22 @@ export function WorkspaceOverview({
       </> : <p className="muted">{offlineRecord.accessLost ? "恢复访问后重新读取任务。" : "尚未同步。"}</p>}
     </section>}
     {directoryMessage && <p className="muted" role="status">{directoryMessage}</p>}
-    {query ? <SearchResults key={JSON.stringify([selected, query, revision])}
-      revokedKeys={scoped.filter(machine => status.get(machine.key)?.accessLost).map(machine => machine.key)}
-      loadingMachines={scoped.some(machine => !status.has(machine.key))}
-      {...{ active, query, readQueue, historyQueue, open, taskHref }} entries={connected} /> : active && <>
+    {searchRequest ? <SearchResults key={JSON.stringify([filterScope, searchRequest.revision])}
+      revokedKeys={searchScope.filter(machine => status.get(machine.key)?.accessLost).map(machine => machine.key)}
+      loadingMachines={searchScope.some(machine => !status.has(machine.key))}
+      scope={searchScope} criteria={searchRequest.criteria} entries={searchEntries}
+      {...{ active, readQueue, historyQueue, open, taskHref }} /> : active && <>
       {scoped.some(machine => !status.has(machine.key)) && <p className="muted" role="status">正在读取工作机任务…</p>}
+      {approvals.length > 0 && <section className="overview-section" aria-label="待审批">
+        <h2>待审批</h2>
+        <ul className="overview-list">{approvals.map(({ workstation, item }) => <li className="overview-task"
+          key={JSON.stringify([workstation.key, item.assignmentId, item.requestId])}>
+          <TaskLink {...{ workstation, item, open, taskHref }} anchor={`#assignment-${item.assignmentId}`} approvalId={item.requestId}>
+            <strong>{item.objective ?? "等待工具审批"}</strong>
+            <span className="muted overview-task-meta">{workstation.name} · 截止 <time dateTime={item.expiresAt}>{timeLabel(item.expiresAt)}</time></span>
+          </TaskLink>
+        </li>)}</ul>
+      </section>}
       {overviewSections.map(([key, label]) => {
         const rows = overviewRows(key, connected);
         if (!rows.length) return null;
@@ -497,7 +589,7 @@ export function WorkspaceOverview({
               onClick={() => void loadMore(key, connected)}>{paging[key] ? "正在加载…" : `加载更多${label}`}</button>}
         </section>;
       })}
-      {connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length))
+      {!approvals.length && connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length))
         && <p className="muted" role="status">当前范围内暂无任务。</p>}
       {scoped.length > 0 && !connected.length && scoped.every(machine => status.get(machine.key)?.state === "offline")
         && <p className="muted" role="status">当前范围内的工作机暂不可达。</p>}

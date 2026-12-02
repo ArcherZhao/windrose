@@ -5,7 +5,7 @@ import {
 
 const scope = new URL(self.registration.scope);
 const isRoot = scope.pathname === "/";
-const noticeLabels = { succeeded: "派发已完成", failed: "派发失败", needs_check: "派发待核对" };
+const noticeLabels = { succeeded: "派发已完成", failed: "派发失败", needs_check: "派发待核对", approval: "派发等待审批" };
 const imagePixelLimit = 12_000_000;
 const shareBodyLimit = imageByteLimit + instructionLimit * 4 + 16 * 1024;
 
@@ -39,6 +39,12 @@ if (isRoot) {
 }
 
 if (scope.pathname.startsWith(notificationPrefix)) {
+  self.addEventListener("message", event => {
+    if (event.data?.type === "windrose-notification-capabilities" && event.source?.url &&
+        new URL(event.source.url).origin === scope.origin) {
+      event.ports[0]?.postMessage({ approvalNotifications: true });
+    }
+  });
   self.addEventListener("push", event => event.waitUntil(showDispatch(event)));
   self.addEventListener("notificationclick", event => {
     event.notification.close();
@@ -132,17 +138,21 @@ async function showDispatch(event) {
   try { data = event.data?.json(); } catch { return; }
   if (!data || !Object.hasOwn(noticeLabels, data.type) || typeof data.eventId !== "string" ||
       !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId)) return;
+  const approval = data.type === "approval";
+  if (approval && (!uuidPattern.test(data.requestId) || !Number.isSafeInteger(data.expiresAt))) return;
   const target = await notificationData(scope.href);
   if (!target || !isWorkbenchPath(target.homePath)) return;
-  await self.registration.showNotification(noticeLabels[data.type], {
+  const title = approval && data.expiresAt <= Date.now() ? "派发审批通知已过期" : noticeLabels[data.type];
+  await self.registration.showNotification(title, {
     icon: "/pwa/icon-192.png",
     tag: `windrose:${scope.pathname}:${data.eventId}`,
-    data: { taskId: data.taskId, assignmentId: data.assignmentId },
+    data: { taskId: data.taskId, assignmentId: data.assignmentId, ...(approval ? { requestId: data.requestId } : {}) },
   });
 }
 
 async function openDispatch(data) {
-  if (!data || !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId)) return;
+  if (!data || !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId) ||
+      (data.requestId !== undefined && !uuidPattern.test(data.requestId))) return;
   const target = await notificationData(scope.href);
   if (!target || !isWorkbenchPath(target.homePath)) return;
   const url = new URL(target.homePath, scope);
@@ -151,6 +161,7 @@ async function openDispatch(data) {
     return;
   }
   url.searchParams.set("task", data.taskId);
+  if (data.requestId) url.searchParams.set("approval", data.requestId);
   url.hash = `assignment-${data.assignmentId}`;
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const matching = windows.find(client => client.url === url.href);

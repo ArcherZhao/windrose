@@ -10,8 +10,8 @@ export default function UsagePopover({ children }) {
       <Info size={15} aria-hidden="true" />
     </Popover.Trigger>
     <Popover.Portal>
-      <Popover.Positioner className="message-usage-positioner" align="start" sideOffset={6}>
-        <Popover.Popup className="message-usage-panel" aria-label="本轮信息" initialFocus={false}>
+      <Popover.Positioner className="usage-popover-positioner" align="start" sideOffset={6}>
+        <Popover.Popup className="usage-popover-panel" aria-label="本轮信息" initialFocus={false}>
           {children}
         </Popover.Popup>
       </Popover.Positioner>
