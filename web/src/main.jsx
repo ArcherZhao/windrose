@@ -97,39 +97,47 @@ function WorkstationPicker({ entries, value, onChange, disabled }) {
   </div>;
 }
 
-function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask }) {
-  return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
-    {workstations.map(workstation => {
-      const sections = snapshots.get(workstation.key)?.sections;
-      if (!sections) return null;
-      const projects = new Map();
-      const seen = new Set();
-      for (const section of ["attention", "active", "delivered"]) {
-        for (const item of sections[section]?.items ?? []) {
-          if (seen.has(item.taskId)) continue;
-          seen.add(item.taskId);
-          if (!projects.has(item.projectId)) projects.set(item.projectId, { name: item.projectName ?? item.projectId, items: [] });
-          projects.get(item.projectId).items.push(item);
-        }
+function matchesSidebarTask(search, objective, project, tool) {
+  return !search || [objective, project, tool].some(value => value?.toLocaleLowerCase().includes(search));
+}
+
+function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask, taskSearch }) {
+  const groups = workstations.map(workstation => {
+    const sections = snapshots.get(workstation.key)?.sections;
+    if (!sections) return null;
+    const projects = new Map();
+    const seen = new Set();
+    for (const section of ["attention", "active", "delivered"]) {
+      for (const item of sections[section]?.items ?? []) {
+        if (seen.has(item.taskId)) continue;
+        seen.add(item.taskId);
+        const project = item.projectName ?? item.projectId;
+        if (!matchesSidebarTask(taskSearch, item.objective, project, item.toolName ?? item.toolId)) continue;
+        if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, items: [] });
+        projects.get(item.projectId).items.push(item);
       }
-      if (!projects.size) return null;
-      return <section key={workstation.key} className="sidebar-machine-group">
-        <h2 className="sidebar-machine-heading">{workstation.name}</h2>
-        {[...projects].map(([id, project]) => <section key={id} className="task-group">
-          <h3 className="group-heading">{project.name}</h3>
-          {project.items.map(item => {
-            const anchor = item.resultId ? `result-${item.resultId}` : `assignment-${item.assignmentId}`;
-            return <a className="task-link" key={item.taskId} title={item.objective}
-              href={taskHref(workstation.key, item.taskId, anchor)}
-              onClick={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, item))}>
-              <span className="task-link-title">{item.objective}</span>
-              {item.toolName && <small className="task-link-tool">{item.toolName}</small>}
-              <TaskStatusIndicator store={workstation.taskStatuses} status={item} />
-            </a>;
-          })}
-        </section>)}
-      </section>;
-    })}
+    }
+    if (!projects.size) return null;
+    return <section key={workstation.key} className="sidebar-machine-group">
+      <h2 className="sidebar-machine-heading">{workstation.name}</h2>
+      {[...projects].map(([id, project]) => <section key={id} className="task-group">
+        <h3 className="group-heading">{project.name}</h3>
+        {project.items.map(item => {
+          const anchor = item.resultId ? `result-${item.resultId}` : `assignment-${item.assignmentId}`;
+          return <a className="task-link" key={item.taskId} title={item.objective}
+            href={taskHref(workstation.key, item.taskId, anchor)}
+            onClick={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, item))}>
+            <span className="task-link-title">{item.objective}</span>
+            {item.toolName && <small className="task-link-tool">{item.toolName}</small>}
+            <TaskStatusIndicator store={workstation.taskStatuses} status={item} />
+          </a>;
+        })}
+      </section>)}
+    </section>;
+  });
+  return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
+    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && <p className="muted">没有匹配的任务</p>}
+    {groups}
   </nav>;
 }
 
@@ -601,16 +609,14 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
 function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
-  pending, overviewTasks, queueOpen, onQueueToggle, overviewQueuedCount }) {
+  pending, overviewTasks, taskFilter, taskSearch, queueOpen, onQueueToggle, overviewQueuedCount }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink } = workstation;
-  const [filter, setFilter] = useState("");
-  const search = filter.trim().toLocaleLowerCase();
   const groups = new Map();
   for (const entry of bootstrap?.tasks ?? []) {
     const project = projectNames.get(entry.projectId) ?? entry.projectId;
     const tool = toolNames.get(entry.latestToolId) ?? entry.latestToolId ?? "";
-    if (search && ![entry.objective, project, tool].some(value => value.toLocaleLowerCase().includes(search))) continue;
+    if (!matchesSidebarTask(taskSearch, entry.objective, project, tool)) continue;
     if (!groups.has(entry.projectId)) groups.set(entry.projectId, []);
     groups.get(entry.projectId).push(entry);
   }
@@ -640,18 +646,11 @@ function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstr
         </a>
         {onManageProjects && <button type="button" className="tools-nav project-manager-trigger" aria-haspopup="dialog"
           onClick={onManageProjects}><FolderOpen size={16} aria-hidden="true" />项目管理</button>}
-        {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
-          onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         <button type="button" className="quiet task-history-trigger" aria-haspopup="dialog"
           aria-keyshortcuts="Meta+K Control+K" onClick={onOpenHistory}>
           <History size={16} aria-hidden="true" />任务历史
         </button>
-        {!overviewTasks && <label className="task-search">
-          <span className="sr-only">筛选最近任务</span>
-          <Search className="search-mark" size={14} aria-hidden="true" />
-          <input type="search" value={filter}
-            onChange={event => setFilter(event.target.value)} placeholder="筛选最近任务" />
-        </label>}
+        {taskFilter}
       </div>
       <div className="sidebar-scroll">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} />}
@@ -659,9 +658,11 @@ function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstr
           open={queueOpen} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />
+        {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
+          onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">
           {bootstrap && !groups.size && <p className="muted sidebar-empty">
-            {search ? "没有匹配的任务" : "暂无任务"}
+            {taskSearch ? "没有匹配的任务" : "暂无任务"}
           </p>}
           {[...groups].map(([id, entries]) => <section className="task-group" key={id}>
             <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small></h2>
@@ -695,7 +696,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
   importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice,
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch }) {
   const { Assignment, DispatchForm, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery,
@@ -1865,7 +1866,8 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
         onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
-        pending={pending} overviewTasks={overviewTasks} queueOpen={queueOpen} onQueueToggle={setQueueOpen}
+        pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch}
+        queueOpen={queueOpen} onQueueToggle={setQueueOpen}
         overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
         onCancel={cancelAssignment} cancellingPath={cancellingPath}
         cancelDisabled={cancelDisabled || (overviewActive && !overviewQueueReady)}
@@ -2048,6 +2050,7 @@ export function Workspace() {
   const routeVisit = useRef({ url: documentUrl(), view });
   const shell = useRef(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarFilter, setSidebarFilter] = useState("");
   const [overviewSource, setOverviewSource] = useState(null);
   const [searchFocus, focusSearch] = useState(() => Number(initial.gateway && historyFromLocation()));
   const [refreshKey, refreshOverview] = useState(0);
@@ -2488,8 +2491,16 @@ export function Workspace() {
   const entry = client && workstations.find(item => item.key === client.workstation.storageKey(""));
   const showOverview = view === "overview";
   const showPicker = view === "choose";
+  const taskSearch = sidebarFilter.trim().toLocaleLowerCase();
+  const taskFilter = <label className="task-search">
+    <span className="sr-only">筛选最近任务</span>
+    <Search className="search-mark" size={14} aria-hidden="true" />
+    <input type="search" value={sidebarFilter} onChange={event => setSidebarFilter(event.target.value)}
+      placeholder="筛选最近任务" />
+  </label>;
   const overviewTasks = showOverview
-    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} taskHref={taskHref} onOpenTask={openOverviewTask} />
+    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} taskHref={taskHref}
+        onOpenTask={openOverviewTask} taskSearch={taskSearch} />
     : null;
   const currentEntry = client && { workstation: client.workstation, name: entry?.name ?? target.name };
   const pendingSource = overviewSource ?? target;
@@ -2515,7 +2526,7 @@ export function Workspace() {
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
-      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} />
+      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
         <span className="brand-mark" aria-hidden="true" />Windrose</a></div>
@@ -2530,6 +2541,7 @@ export function Workspace() {
         <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
           <Plus size={16} aria-hidden="true" />新任务
         </a>
+        {taskFilter}
       </div>
       <div className="sidebar-scroll">{overviewTasks}</div>
     </aside>}

@@ -1775,6 +1775,61 @@ test("桌面侧栏在分隔线右侧调宽并放行组合键", async ({ page }) 
   await expect(handle).toHaveAttribute("aria-valuenow", "280");
 });
 
+test("切换页面时侧栏筛选持续生效且导航位置稳定", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "ALPHA 侧栏筛选任务");
+  await createDeliveredTask(request, "另一条侧栏任务");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route("**/api/tasks", async route => {
+    const response = await route.fetch({ postData: { ...route.request().postDataJSON(), projectId: "unregistered" } });
+    await route.fulfill({ response });
+  });
+
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  const filter = sidebar.getByRole("searchbox", { name: "筛选最近任务" });
+  const match = sidebar.getByRole("link", { name: /^ALPHA 侧栏筛选任务/ });
+  const other = sidebar.getByRole("link", { name: /^另一条侧栏任务/ });
+  const position = () => sidebar.evaluate(element => {
+    const filter = element.querySelector(".task-search");
+    const scroll = element.querySelector(".sidebar-scroll")!;
+    return [filter?.getBoundingClientRect().top, scroll.getBoundingClientRect().top];
+  });
+
+  await page.goto(`${origin}/?new`);
+  await expect(other).toBeVisible();
+  await submit(page, "待恢复的侧栏测试派发");
+  await expect(page.getByRole("region", { name: "待恢复派发" })).toBeVisible();
+  await filter.fill(" alpha ");
+  await expect(match).toBeVisible();
+  await expect(other).toHaveCount(0);
+  const initialPosition = await position();
+
+  await sidebar.getByRole("link", { name: "总览", exact: true }).click();
+  await expect(match).toBeVisible();
+  await expect(other).toHaveCount(0);
+  await expect(page.getByRole("main").getByRole("link", { name: /^另一条侧栏任务/ })).toBeVisible();
+  const shortcut = sidebar.locator(".sidebar-scroll").getByRole("link", { name: /恢复派发草稿/ });
+  await expect(shortcut).toHaveAttribute("href", "/?new#pending-recovery");
+  await expect(filter).toHaveValue(" alpha ");
+  expect(await position()).toEqual(initialPosition);
+
+  await sidebar.getByRole("link", { name: "工具", exact: true }).click();
+  await expect(page).toHaveURL(`${origin}/?tools`);
+  expect(await position()).toEqual(initialPosition);
+  await match.click();
+  await expect(page).toHaveURL(`${origin}/?task=${taskId}`);
+  await expect(filter).toHaveValue(" alpha ");
+  expect(await position()).toEqual(initialPosition);
+
+  await sidebar.getByRole("link", { name: "总览", exact: true }).click();
+  await filter.fill("无匹配任务");
+  await expect(sidebar.getByText("没有匹配的任务")).toBeVisible();
+  await filter.clear();
+  await expect(other).toBeVisible();
+  await shortcut.click();
+  await expect(page).toHaveURL(`${origin}/?new#pending-recovery`);
+  await expect(page.getByRole("region", { name: "待恢复派发" })).toBeVisible();
+});
+
 for (const width of [320, 390, 768, 1280]) {
   const layoutTest = width <= 390 ? touchLayoutTest : test;
   layoutTest(`在 ${width}px 打开派发浮层时保持输入、提交和阅读位置`, async ({ page, request }) => {
