@@ -61,7 +61,9 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 
 统一部署命令是 `pnpm start`。需要在 macOS 登录后常驻时，可用 [launchd 模板](deploy/com.windrose.workstation.plist)，为服务填入该电脑的 Node.js 和配置绝对路径。
 
-已有远程入口的工作机可以继续使用该入口。升级时保留主配置和同目录下的 `var/remote`，以及已有 launchd 或 systemd 作业引用的工作机路径。公开版提供工作机侧的 `pnpm run remote status` 和 `pnpm run remote run`，新登记使用远程入口管理员提供的工具。 升级已有托管隧道时，由管理员在本机连接绑定 `var/remote/connection.json` 补齐 `relayUser` 和 `relayPort`。前者是中继 SSH 用户，后者是中继侧回环监听端口，工作机的目标端口仍由本机远程配置决定。多台工作机可以共用一个登录域名，各自保留任务数据库、队列和连接配置。
+已有远程入口的工作机可以继续使用该入口。升级时保留主配置和同目录下的 `var/remote`，以及已有 launchd 或 systemd 作业引用的工作机路径。公开版提供工作机侧的 `pnpm run remote status` 和 `pnpm run remote run`。升级已有托管隧道时，由管理员在本机连接绑定 `var/remote/connection.json` 补齐 `relayUser` 和 `relayPort`。前者是中继 SSH 用户，后者是中继侧回环监听端口，工作机的目标端口仍由本机远程配置决定。多台工作机可以共用一个登录域名，各自保留任务数据库、队列和连接配置。
+
+新机登记由远程入口管理员发起。管理员工具在工作机运行 `pnpm --silent remote prepare` 检查本机端口并取得公开材料，再经可信连接把登记配置传给 `pnpm --silent remote import` 的标准输入。两步可传入相同的 `--remote-port` 指定本机远程后端端口。初次默认 `4318`，已有绑定沿用已保存端口。私钥留在本机，登记结果保存在 `var/remote`。若工作机需要加载新配置，先等本机任务空闲，再启动或重启 Windrose。如果当前登录会话没有用户级守护服务，在 Windrose 就绪后用 `pnpm remote run` 前台连接。
 
 ## 安装为应用
 

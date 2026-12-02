@@ -1,9 +1,20 @@
 import { existsSync } from "node:fs";
-import { owner, readPaths, requireManagedProfile, run, status } from "./remote-runtime.ts";
+import { owner, readPaths, requireManagedProfile, run, status, validPort } from "./remote-runtime.ts";
 
 const setupEntry = new URL("./remote-setup.ts", import.meta.url);
 const usage = `pnpm run remote status
-pnpm run remote run`;
+pnpm run remote run
+pnpm --silent remote prepare [--remote-port <端口>]
+pnpm --silent remote import [--remote-port <端口>]    # 从标准输入读取管理员登记配置`;
+
+function enrollmentPort(args: string[]) {
+  if (args.length === 0) return;
+  const port = Number(args[1]);
+  if (args.length !== 2 || args[0] !== "--remote-port" || !/^\d+$/.test(args[1]) || !validPort(port)) {
+    throw new Error(usage);
+  }
+  return port;
+}
 
 async function main() {
   const [action, ...args] = process.argv.slice(2);
@@ -19,6 +30,14 @@ async function main() {
   if (action === "setup") {
     if (!existsSync(setupEntry)) throw new Error("公开版保留隧道运行与诊断。首次登记请使用私有连接向导");
     await (await import("./remote-setup.ts")).configureRemote(paths, args);
+  } else if (action === "prepare") {
+    const port = enrollmentPort(args);
+    const { prepareEnrollment } = await import("./remote-enrollment.ts");
+    console.log(JSON.stringify(await prepareEnrollment(paths, port)));
+  } else if (action === "import") {
+    const port = enrollmentPort(args);
+    const { importEnrollment } = await import("./remote-enrollment.ts");
+    console.log(JSON.stringify(await importEnrollment(paths, process.stdin, port)));
   } else if (action === "status" && !args.length) {
     await status(paths);
   } else if (action === "run" && !args.length) {
