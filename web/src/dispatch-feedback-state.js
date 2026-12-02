@@ -16,6 +16,7 @@ function reconcileTelemetry(previous, telemetry) {
 export function reconcileDispatchFeedback(previous, taskId, live) {
   if (!live) return null;
   const sameAssignment = previous?.taskId === taskId && previous.assignmentId === live.assignmentId;
+  if (sameAssignment && previous.revision > live.revision) return previous;
   const receivedAt = performance.now();
   const elapsedMs = Date.parse(live.serverTime) - Date.parse(live.startedAt);
   const clockDrift = sameAssignment
@@ -25,9 +26,11 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   const sameActivity = activity?.kind === priorActivity?.kind && activity?.status === priorActivity?.status &&
     activity?.at === priorActivity?.at;
   const telemetry = reconcileTelemetry(sameAssignment ? previous.telemetry : undefined, live.telemetry);
+  const sameParts = live.partsRevision === undefined || live.partsRevision === previous?.partsRevision;
   if (sameAssignment && sameActivity && telemetry === previous.telemetry && !previous.stale && previous.revision === live.revision &&
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&
-    previous.stopRequested === live.stopRequested &&
+    previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
+    sameParts && (live.parts === undefined || previous.parts !== undefined) &&
     clockDrift < 2000) return previous;
 
   return {
@@ -36,12 +39,16 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     taskId,
     stale: false,
     preview: live.preview ?? (sameAssignment ? previous.preview : ""),
+    parts: live.parts ?? (sameAssignment ? previous.parts : undefined),
     elapsedMs,
     receivedAt,
   };
 }
 
-export function reconcileTaskDispatchFeedback(previous, taskId, liveAssignments) {
-  return new Map(liveAssignments.map(live => [live.assignmentId,
-    reconcileDispatchFeedback(previous.get(live.assignmentId), taskId, live)]));
+export function reconcileTaskDispatchFeedback(previous, taskId, liveAssignments, terminalAssignments = []) {
+  const next = new Map();
+  for (const live of [...liveAssignments, ...terminalAssignments]) {
+    next.set(live.assignmentId, reconcileDispatchFeedback(next.get(live.assignmentId) ?? previous.get(live.assignmentId), taskId, live));
+  }
+  return next;
 }

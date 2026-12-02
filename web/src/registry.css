@@ -1,0 +1,34 @@
+@layer theme, base, windrose, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "./style.css" layer(windrose);
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@import "tw-animate-css";
+
+@source "./components/ui";
+@source "./composer-input.jsx";
+@source "./message-actions.jsx";
+@source "./main.jsx";
+@source "./workstation-content.jsx";
+@source "./handoff-preview.jsx";
+
+@custom-variant dark (&:where(:root, :root *));
+
+@theme inline {
+  --color-background: var(--surface);
+  --color-foreground: var(--text);
+  --color-input: var(--border);
+  --color-border: var(--border);
+  --color-muted: var(--raised);
+  --color-muted-foreground: var(--muted);
+  --color-popover: var(--panel);
+  --color-popover-foreground: var(--text);
+  --color-ring: var(--accent);
+  --color-primary: var(--accent);
+  --color-primary-foreground: var(--accent-ink);
+  --color-secondary: var(--raised);
+  --color-secondary-foreground: var(--text);
+  --color-accent: var(--raised);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--danger);
+  --radius-lg: 0.625rem;
+}

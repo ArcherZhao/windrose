@@ -149,6 +149,44 @@ async function readState(service: Pick<Awaited<ReturnType<typeof launch>>, "requ
   assert.fail(`任务 ${task} 的派发 ${index} 未到达 ${state}，最后状态 ${observed?.state}，错误 ${observed?.error ?? "无"}`);
 }
 
+test("新交付重开后仍保留消息边界，分段无效时保留正式原文", async t => {
+  const config = await fixture(t);
+  const text = "甲🙂乙";
+  const messageBoundaries = [{ id: "acp:first", start: 0, end: 3 }, { id: "acp:second", start: 3, end: 4 }];
+  const service = await launch(config, { execute: async (_tool, options) => {
+    const sessionId = options.resume?.sessionId ?? "native";
+    options.onSession?.(sessionId);
+    options.onReady?.();
+    return { text, sessionId, messageBoundaries: options.prompt === "合法" ? messageBoundaries :
+      [{ id: "split-surrogate", start: 0, end: 2 }, { id: "tail", start: 2, end: 4 }] };
+  } });
+  let taskId: string;
+  try {
+    ({ taskId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "合法",
+    }, "known-boundaries")).json());
+    await readState(service, taskId, 0, "succeeded");
+    await service.request(`/api/tasks/${taskId}/assignments`, {
+      toolId: "one", instruction: "非法", sessionId: "native",
+    }, "invalid-boundaries");
+    await readState(service, taskId, 1, "succeeded");
+  } finally {
+    await service.close();
+  }
+  const reopened = await launch(config);
+  try {
+    const { assignments } = await (await reopened.request(`/api/tasks/${taskId!}`)).json();
+    assert.equal(assignments[0].conversationKey, JSON.stringify(["one", "native"]));
+    assert.equal(assignments[1].conversationKey, assignments[0].conversationKey);
+    assert.equal(assignments[0].result.text, text);
+    assert.deepEqual(assignments[0].result.messageBoundaries, messageBoundaries);
+    assert.equal(assignments[1].result.text, text);
+    assert.equal(assignments[1].result.messageBoundaries, undefined);
+  } finally {
+    await reopened.close();
+  }
+});
+
 test("命令回执去重、同会话串行、指定已有答复交接", async t => {
   const config = await fixture(t);
   let running = 0;
@@ -2648,6 +2686,7 @@ test("分叉规范根与所选失败来源分别保留，沿用已交付来源�
     assert.equal((await fork(proven.assignmentId, "alias-fork")).status, 201);
     const temporarilyFailed = await readState(service, taskId, 3, "failed");
     assert.match(temporarilyFailed.error, /会话不在当前项目/);
+    assert.equal(temporarilyFailed.conversationKey, null);
     assert.equal(temporarilyFailed.forkStatus, undefined);
     assert.equal(temporarilyFailed.resumeFromAssignmentId, null, "旧手机不得把分叉派发当成普通父会话续聊");
     assert.equal(temporarilyFailed.forkDeliveredFromAssignmentId, undefined);
@@ -2656,6 +2695,8 @@ test("分叉规范根与所选失败来源分别保留，沿用已交付来源�
     const branch = await readState(service, taskId, 4, "succeeded");
     assert.equal(branch.forkFromAssignmentId, unproven.assignmentId);
     assert.equal(branch.sessionId, "branch");
+    assert.equal(branch.conversationKey, JSON.stringify(["codex", "branch"]));
+    assert.equal((await readState(service, taskId, 3, "failed")).conversationKey, null);
     assert.deepEqual((await readFile(trace, "utf8")).trim().split("\n"), [
       "prompt parent durable undefined", "resume parent", "fork parent durable 1", "prompt branch durable branch",
     ]);
@@ -4383,8 +4424,11 @@ test("状态接口只展示当前派发的有界预览，同版本省略文字�
     const unchanged = await status(first.taskId, query);
     const unchangedLive = unchanged.liveAssignments[0];
     assert.equal(unchangedLive.stage, "finishing");
-    assert.equal(unchangedLive.revision, shownLive.revision);
-    assert.equal(Object.hasOwn(unchangedLive, "preview"), false);
+    assert.ok(unchangedLive.revision > shownLive.revision);
+    const currentQuery = `?liveRevisions=${encodeURIComponent(JSON.stringify({ [first.assignmentId]: unchangedLive.revision }))}`;
+    const currentLive = (await status(first.taskId, currentQuery)).liveAssignments[0];
+    assert.equal(Object.hasOwn(currentLive, "preview"), false);
+    assert.equal(Object.hasOwn(currentLive, "parts"), false);
     const next = await post("next");
     assert.deepEqual((await status(next.taskId)).liveAssignments, []);
     assert.deepEqual(await post("first"), first);

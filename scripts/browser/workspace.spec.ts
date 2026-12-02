@@ -21,6 +21,13 @@ let origin: string;
 let executions: number;
 let receivedPrompts: string[];
 let sessionDelivery: PromiseWithResolvers<void>;
+const timelineTestName = "会话消息流通过 SSE 分栏并在轮询回退后保留消息边界";
+const activityOnlyPrompt = "只看到工具活动后交付";
+const activityAfterTextPrompt = "补齐回复时保留工具活动顺序";
+const longReplyPrompt = "长回复原位交付";
+const longReplyText = `检查结果。${"甲".repeat(9000)}`;
+const nextReplyText = "第二条正式回复。";
+const firstTimelineParts = ["先检查入口。", "再核对返回值。", "独立说明。"];
 
 const forkFixtureSource = `
   import { createInterface } from "node:readline";
@@ -71,6 +78,7 @@ test.beforeEach(async ({}, testInfo) => {
   receivedPrompts = [];
   sessionDelivery = Promise.withResolvers<void>();
   const forkFixture = testInfo.title.startsWith("分叉续聊");
+  const timelineFixture = testInfo.title === timelineTestName;
   app = createApp({
     port: 0,
     databasePath: join(directory, "tasks.sqlite"),
@@ -78,13 +86,51 @@ test.beforeEach(async ({}, testInfo) => {
     projects: [{ id: projectId, name: "浏览器测试项目", cwd: directory }],
     tools: [{ id: forkFixture || testInfo.title.startsWith("报告差异") ? "codex" : toolId,
       name: "测试工具", command: process.execPath, args: forkFixture ? ["--input-type=module", "-e", forkFixtureSource] : [] },
-      ...(testInfo.title.startsWith("带交接新开") ? [{ id: "alternate",
+      ...(timelineFixture || testInfo.title.startsWith("带交接新开") ? [{ id: "alternate",
         name: "接手工具", command: process.execPath, args: [] }] : [])],
     webRoot: buildDirectory,
     pushNotifications: false,
+    ...(timelineFixture ? { taskEvents: true } : {}),
   }, forkFixture ? undefined : { execute: async (_tool, options) => {
     executions++;
     receivedPrompts.push(options.prompt);
+    if (options.prompt === activityOnlyPrompt || options.prompt === activityAfterTextPrompt) {
+      options.onReady?.();
+      if (options.prompt === activityAfterTextPrompt) options.onVisibleText?.("准备。");
+      options.onActivity?.({ id: "activity-only", kind: "read", status: "completed", at: new Date().toISOString() });
+      await sessionDelivery.promise;
+      return { text: options.prompt === activityAfterTextPrompt ? "准备。正式回复已交付。" : "正式回复已交付。" };
+    }
+    if (options.prompt === longReplyPrompt) {
+      options.onReady?.();
+      options.onVisibleText?.(longReplyText, "long-reply");
+      await sessionDelivery.promise;
+      return { text: longReplyText + nextReplyText, messageBoundaries: [
+        { id: "acp:long-reply", start: 0, end: longReplyText.length },
+        { id: "acp:next-reply", start: longReplyText.length, end: longReplyText.length + nextReplyText.length },
+      ] };
+    }
+    if (timelineFixture && options.prompt === "实时消息顺序") {
+      options.onSession?.("first-conversation");
+      options.onReady?.();
+      options.onVisibleText?.(firstTimelineParts[0], "reply-a");
+      options.onActivity?.({ id: "activity-a", kind: "read", status: "completed", at: new Date().toISOString() });
+      options.onVisibleText?.(firstTimelineParts[1], "reply-a");
+      options.onVisibleText?.(firstTimelineParts[2], "reply-b");
+      await sessionDelivery.promise;
+      options.onTelemetry?.({ context: { used: 512, size: 8192 }, tokens: { inputTokens: 40, outputTokens: 24 } });
+      return { text: firstTimelineParts.join(""), sessionId: "first-conversation", messageBoundaries: [
+        { id: "reply-a", start: 0, end: firstTimelineParts[0].length + firstTimelineParts[1].length },
+        { id: "reply-b", start: firstTimelineParts[0].length + firstTimelineParts[1].length, end: firstTimelineParts.join("").length },
+      ] };
+    }
+    if (timelineFixture && options.prompt.endsWith("另一工具并行输出")) {
+      options.onSession?.("second-conversation");
+      options.onReady?.();
+      options.onVisibleText?.("第二栏实时答复。", "reply-a");
+      await sessionDelivery.promise;
+      return { text: "第二栏实时答复。", sessionId: "second-conversation" };
+    }
     if (options.prompt === "等待手动停止") {
       options.onReady?.();
       options.onVisibleText?.("首条派发的实时输出");
@@ -196,6 +242,7 @@ test("iOS 输入聚焦后工作区跟随键盘造成的视口偏移", async ({ p
   const instruction = input(page);
   await instruction.fill("键盘打开时继续输入");
   await expect(instruction).toBeFocused();
+  await expect(instruction).toHaveCSS("font-size", "16px");
 
   const edges = () => page.evaluate(() => {
     const workspace = document.querySelector(".workspace-shell")!.getBoundingClientRect();
@@ -307,7 +354,8 @@ test("视口事件按帧合并，页面滚动后浮层仍贴合锚点", async ({
   const edges = () => page.evaluate(() => ({
     scroll: window.scrollY,
     shellTop: document.querySelector(".workspace-shell")!.getBoundingClientRect().top,
-    gap: document.querySelector(".composer-input textarea")!.getBoundingClientRect().top -
+    gap: Math.min(document.querySelector(".model-picker-toggle")!.getBoundingClientRect().top,
+      document.querySelector(".composer-input textarea")!.getBoundingClientRect().top) -
       document.querySelector(".model-picker-panel")!.getBoundingClientRect().bottom,
   }));
   await expect.poll(edges).toEqual({ scroll: 0, shellTop: 0, gap: 6 });
@@ -591,12 +639,12 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   sessionDelivery.resolve();
   await expect.poll(async () => (await taskAssignments(request, taskId)).at(-1).state).toBe("succeeded");
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(page.locator(`#assignment-${latest}`)).toContainText("已交付");
+  await page.locator(`#assignment-${latest}`).getByText("查看正式原文", { exact: true }).click();
+  await expect(page.locator(`#assignment-${latest} pre.result`)).toBeVisible();
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
   await page.getByRole("button", { name: "继续最新会话", exact: true }).click();
   const latestResult = (await taskAssignments(request, taskId)).at(-1).result.resultId;
   await expect(page.locator("#dispatch .composer-source").getByRole("link")).toHaveAttribute("href", `#result-${latestResult}`);
-  await page.locator(`#assignment-${original.assignmentId} .assignment-toggle`).click();
   await page.locator(`#assignment-${original.assignmentId}`).getByRole("button", { name: "继续此会话", exact: true }).click();
   const explicit = page.waitForResponse(response => response.request().method() === "POST" &&
     response.url().endsWith(`/api/tasks/${taskId}/assignments`));
@@ -791,9 +839,6 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   await expect(other.getByText("另一会话的实时输出", { exact: true })).toBeVisible();
   await assignment.getByRole("button", { name: "停止执行", exact: true }).click();
 
-  const stoppedRound = assignment.getByRole("button", { name: /已中断/ });
-  await expect(stoppedRound).toHaveAttribute("aria-expanded", "false");
-  await stoppedRound.click();
   await expect(assignment.getByText("已手动停止执行", { exact: true })).toBeVisible();
   await expect(assignment.getByRole("button", { name: "停止执行", exact: true })).toHaveCount(0);
   await expect(assignment.getByText("未执行", { exact: true })).toHaveCount(0);
@@ -802,6 +847,207 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   await expect(input(page)).toHaveValue("保留下一轮草稿");
   await expect(send(page)).toHaveAttribute("data-state", "ready");
   expect((await taskAssignments(request, taskId)).map(item => item.state)).toEqual(["interrupted", "running"]);
+});
+
+test(timelineTestName, async ({ page, request }) => {
+  await page.setViewportSize({ width: 1280, height: 820 });
+  const first = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: "实时消息顺序" },
+  });
+  expect(first.status()).toBe(201);
+  const { taskId, assignmentId } = await first.json();
+  const eventsPath = `/api/tasks/${taskId}/events`;
+  let connections = 0;
+  await page.route(`**${eventsPath}`, route => {
+    if (++connections === 1) return route.fulfill({ status: 503, json: { error: "模拟 SSE 断开" } });
+    return route.continue();
+  });
+  const eventResponse = page.waitForResponse(response => new URL(response.url()).pathname === eventsPath && response.ok());
+  await page.goto(`${origin}/?task=${taskId}`);
+  expect((await eventResponse).headers()["content-type"]).toContain("text/event-stream");
+  expect(connections).toBe(2);
+
+  const second = await request.post(`${origin}/api/tasks/${taskId}/assignments`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { toolId: "alternate", instruction: "另一工具并行输出" },
+  });
+  expect(second.status()).toBe(201);
+  const other = page.locator(`#assignment-${(await second.json()).assignmentId}`);
+  const original = page.locator(`#assignment-${assignmentId}`);
+  await expect(original).toContainText(/先检查入口。.*读取.*再核对返回值。.*独立说明。/s);
+  await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
+  await expect.poll(async () => {
+    const [firstBox, secondBox] = await Promise.all([original.boundingBox(), other.boundingBox()]);
+    return Boolean(firstBox && secondBox && secondBox.x >= firstBox.x + firstBox.width - 1);
+  }).toBe(true);
+
+  sessionDelivery.resolve();
+  await expect.poll(async () => (await taskAssignments(request, taskId)).map(item => item.state))
+    .toEqual(["succeeded", "succeeded"]);
+  await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
+
+  await page.goto(`${origin}/?task=${taskId}&live=poll`);
+  await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
+  await expect(original.getByText("先检查入口。再核对返回值。", { exact: true })).toBeVisible();
+  await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
+  expect(connections).toBe(2);
+  const showUsage = original.getByRole("button", { name: "本轮信息" });
+  await showUsage.focus();
+  await showUsage.press("Enter");
+  const usage = page.getByRole("dialog", { name: "本轮信息" });
+  await expect(usage).toContainText("上下文占用");
+  await page.keyboard.press("Escape");
+  await expect(usage).toBeHidden();
+  await showUsage.hover();
+  await expect(usage).toBeVisible();
+  await page.keyboard.press("Escape");
+  const selectAcrossMessages = () => original.locator("pre.result").evaluateAll(([firstPart, lastPart]) => {
+    const range = document.createRange();
+    range.setStart(firstPart.firstChild!, 6);
+    range.setEnd(lastPart.firstChild!, 2);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await selectAcrossMessages();
+  const more = original.getByRole("button", { name: "导出与分享" });
+  await more.focus();
+  await more.press("Enter");
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem", { name: "复制选段交接材料" })).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(more).toBeFocused();
+  await selectAcrossMessages();
+  await original.getByRole("button", { name: "引用选段", exact: true }).click();
+  await expect(page.locator("#dispatch .source-preview")).toHaveText("再核对返回值。独立");
+
+  await page.setViewportSize({ width: 320, height: 820 });
+  expect(await original.getByRole("group", { name: "回复操作" }).evaluate(element => {
+    const bar = element.getBoundingClientRect();
+    const buttons = Array.from(element.querySelectorAll("button"), button => button.getBoundingClientRect());
+    return buttons.length >= 5 && buttons.every(button =>
+      button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
+  })).toBe(true);
+  const columns = page.getByLabel("并行会话", { exact: true });
+  await expect(columns).toHaveCSS("overflow-x", "auto");
+  expect(await columns.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  await columns.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+  expect(await columns.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+});
+
+for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyPrompt]) {
+  test(`轮询后${prompt}`, async ({ page, request }) => {
+    const response = await request.post(`${origin}/api/tasks`, {
+      headers: { "Idempotency-Key": randomUUID() },
+      data: { projectId, toolId, instruction: prompt },
+    });
+    expect(response.status()).toBe(201);
+    const { taskId, assignmentId } = await response.json();
+    const statusResponse = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === `/api/tasks/${taskId}/status` && url.searchParams.has("liveParts") && response.ok();
+    });
+    await page.goto(`${origin}/?task=${taskId}&live=poll`);
+    const liveSnapshot = (await (await statusResponse).json()).liveAssignments[0];
+    expect(liveSnapshot.partsRevision).toEqual(expect.any(Number));
+    expect(liveSnapshot).not.toHaveProperty("preview");
+    const assignment = page.locator(`#assignment-${assignmentId}`);
+    if (prompt !== longReplyPrompt) {
+      await expect(assignment.locator("[data-activity-id]")).toBeVisible();
+    } else {
+      await expect(assignment.getByText("预览已截断，完成后查看完整结果。")).toBeVisible();
+    }
+    sessionDelivery.resolve();
+
+    const messages = assignment.locator("pre.result");
+    if (prompt === activityOnlyPrompt) {
+      await expect(messages).toHaveText(["正式回复已交付。"]);
+      await expect(assignment).toContainText(/读取已完成.*正式回复已交付。/s);
+    } else if (prompt === activityAfterTextPrompt) {
+      await expect(messages).toHaveText(["准备。", "正式回复已交付。"]);
+      await expect(assignment).toContainText(/准备。.*读取已完成.*正式回复已交付。/s);
+    } else {
+      await expect(messages).toHaveText([longReplyText, nextReplyText]);
+      await page.reload();
+      await expect(messages).toHaveText([longReplyText, nextReplyText]);
+    }
+    await expect(assignment.getByText("查看正式原文", { exact: true })).toHaveCount(0);
+  });
+}
+
+test("用量浮层随工作台加载，不单独请求可失败的脚本", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "查看本轮信息");
+  let usageRequests = 0;
+  await page.route(/\/assets\/message-usage-[^/]+\.js$/, route => {
+    usageRequests++;
+    return route.abort();
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.getByRole("button", { name: "本轮信息" }).click();
+  await expect(page.getByRole("dialog", { name: "本轮信息" })).toBeVisible();
+  await expect(input(page)).toBeVisible();
+  expect(usageRequests).toBe(0);
+});
+
+test("总览和选机按需加载工作台，首次打开保留指令和焦点", async ({ page }) => {
+  let contentRequests = 0;
+  const content = Promise.withResolvers<void>();
+  await page.route(/\/assets\/workstation-content-[^/]+\.js$/, async route => {
+    contentRequests++;
+    await content.promise;
+    await route.continue();
+  });
+
+  try {
+    await page.goto(origin);
+    const overview = page.getByRole("region", { name: "工作机任务总览" });
+    await expect(overview.getByRole("button", { name: "本机工作台 在线" })).toBeVisible();
+    expect(contentRequests).toBe(0);
+
+    await overview.getByRole("button", { name: "新任务", exact: true }).click();
+    await expect(page).toHaveURL(`${origin}/?new=choose`);
+    const chooser = page.getByRole("group", { name: "工作机", exact: true });
+    const workstation = chooser.getByRole("button", { name: "本机工作台 在线" });
+    const draft = "选机时输入的首份指令";
+    await page.getByRole("textbox", { name: "任务指令", exact: true }).fill(draft);
+    expect(contentRequests).toBe(0);
+
+    await workstation.click();
+    await expect.poll(() => contentRequests).toBeGreaterThan(0);
+    await expect(input(page)).toHaveCount(0);
+    content.resolve();
+
+    await expect(page).toHaveURL(`${origin}/?new`);
+    await expect(input(page)).toHaveValue(draft);
+    await expect(input(page)).toBeFocused();
+  } finally {
+    content.resolve();
+  }
+});
+
+test("工作台分包首次加载失败后可重新加载原任务链接", async ({ page, request }) => {
+  const objective = "重新加载后打开的任务";
+  const taskId = await createDeliveredTask(request, objective);
+  const [assignment] = await taskAssignments(request, taskId);
+  const anchor = `result-${assignment.result.resultId}`;
+  const taskUrl = `${origin}/?task=${taskId}#${anchor}`;
+  const contentPath = /\/assets\/workstation-content-[^/]+\.js$/;
+  await page.route(contentPath, route => route.abort());
+
+  await page.goto(taskUrl);
+  const failure = page.getByRole("alert").filter({ hasText: "工作台内容加载失败" });
+  await expect(failure).toBeVisible();
+  await page.unroute(contentPath);
+  await failure.getByRole("button", { name: "重新加载", exact: true }).click();
+
+  await expect(failure).toHaveCount(0);
+  await expect(page).toHaveURL(taskUrl);
+  await expect(page.getByRole("heading", { name: objective, exact: true })).toBeVisible();
+  const result = page.locator(`#${anchor}`);
+  await expect(result).toBeVisible();
+  await expect(result).toContainText("测试结果 1");
 });
 
 for (const width of [320, 390, 768, 1280]) {
@@ -972,7 +1218,7 @@ test("从任务返回总览时保留搜索结果和原有焦点", async ({ page,
 
 async function openMaterialHandoff(page: Page, taskId: string) {
   await page.goto(`${origin}/?task=${taskId}`);
-  await page.getByRole("button", { name: "用此结果交接", exact: true }).click();
+  await page.locator(".assignment").last().getByRole("button", { name: "用此结果交接", exact: true }).click();
   await page.getByText("添加交接材料", { exact: true }).click();
 }
 
@@ -1315,7 +1561,6 @@ test("报告差异取回后切换来源，不会沿用另一来源的同名候�
   const first = assignments.nth(0);
   const last = assignments.nth(1);
   const resultButton = (assignment: Locator) => assignment.getByRole("button", { name: "用此结果交接", exact: true });
-  if (!await resultButton(first).isVisible()) await first.locator(".assignment-toggle").click();
   await resultButton(first).click();
   await page.getByText("添加交接材料", { exact: true }).click();
   await page.getByRole("button", { name: "读取工具报告的差异" }).click();
@@ -1497,8 +1742,11 @@ touchLayoutTest("窄屏取回缺少截图的草稿后仍可点击派发选项", 
     await page.setViewportSize({ width, height: 800 });
     const optionBox = (await options.boundingBox())!;
     const textOnlyBox = (await textOnly.boundingBox())!;
-    expect(optionBox.x + optionBox.width <= textOnlyBox.x ||
-      optionBox.y + optionBox.height <= textOnlyBox.y).toBe(true);
+    const overlap = optionBox.x < textOnlyBox.x + textOnlyBox.width &&
+      textOnlyBox.x < optionBox.x + optionBox.width &&
+      optionBox.y < textOnlyBox.y + textOnlyBox.height &&
+      textOnlyBox.y < optionBox.y + optionBox.height;
+    expect(overlap).toBe(false);
     await options.click();
     await expect(panel).toBeVisible();
     await page.keyboard.press("Escape");
@@ -1585,19 +1833,26 @@ for (const width of [320, 390, 768, 1280]) {
     const measureToolbar = () => page.locator(".composer-toolbar").evaluate(element => {
       const bar = element.getBoundingClientRect();
       const controls = [...element.querySelectorAll("button, select")].map(control => control.getBoundingClientRect());
+      const add = element.querySelector(".prompt-add")!.getBoundingClientRect();
+      const submit = element.querySelector(".send-button")!.getBoundingClientRect();
       return {
         height: bar.height,
+        panelWidth: element.closest(".dispatch-form")!.clientWidth,
         rows: new Set(controls.map(control => control.top)).size,
         fits: controls.every(control => control.left >= bar.left && control.right <= bar.right),
         shortest: Math.min(...controls.map(control => control.height)),
+        aligned: add.top === submit.top && add.left < submit.left,
       };
     });
     const toolbar = await measureToolbar();
-    expect(toolbar).toMatchObject({ rows: 1, fits: true });
-    expect(toolbar.height).toBeLessThanOrEqual(53);
+    expect(toolbar).toMatchObject({ fits: true, aligned: true });
+    expect(toolbar.rows).toBe(toolbar.panelWidth > 350 ? 1 : 2);
+    expect(toolbar.height).toBeLessThanOrEqual(toolbar.panelWidth > 350 ? 57 : 106);
     expect(toolbar.shortest).toBeGreaterThanOrEqual(width <= 390 ? 44 : 34);
     await expect(send(page)).toHaveText("");
     await expect(send(page).locator("svg")).toHaveCount(1);
+    await expect(instruction).toHaveAttribute("data-slot", "input-group-control");
+    await expect(send(page)).toHaveAttribute("data-slot", "button");
     const stable = async () => { expect(await measure()).toEqual(baseline); };
 
     const model = page.getByRole("button", { name: /^模型与推理/ });
@@ -1638,8 +1893,9 @@ for (const width of [320, 390, 768, 1280]) {
     await expect(options).toBeFocused();
 
     const add = page.getByRole("button", { name: "添加输入", exact: true });
-    const reference = page.getByRole("button", { name: "引用项目文件", exact: true });
-    await add.click();
+    const reference = page.getByRole("menuitem", { name: "引用项目文件", exact: true });
+    await add.focus();
+    await add.press("Enter");
     await expect(reference).toBeVisible();
     await stable();
     await page.keyboard.press("Escape");
@@ -1701,8 +1957,8 @@ for (const width of [320, 390, 768, 1280]) {
       await model.click();
       await enableFast.click();
       const configuredToolbar = await measureToolbar();
-      expect(configuredToolbar).toMatchObject({ rows: 1, fits: true });
-      expect(configuredToolbar.height).toBeLessThanOrEqual(53);
+      expect(configuredToolbar).toMatchObject({ rows: 2, fits: true, aligned: true });
+      expect(configuredToolbar.height).toBeLessThanOrEqual(106);
       expect(configuredToolbar.shortest).toBeGreaterThanOrEqual(44);
       await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高");
       await page.setViewportSize({ width: 1280, height: 800 });

@@ -59,3 +59,18 @@ test("并行派发分别保留正文与停止状态，结束一条时保留另�
   assert.equal(remaining.has("first"), false);
   assert.equal(remaining.get("second").preview, "第二条预览");
 });
+
+test("纯阶段更新复用已收到的部件，正文更新后用新部件替换", () => {
+  const parts = [{ type: "text", id: "text:0", messageId: "acp:one", text: "正文" }];
+  const first = reconcileDispatchFeedback(null, "current", { ...live, partsRevision: 1, parts });
+  const finishing = reconcileDispatchFeedback(first, "current", {
+    ...live, stage: "finishing", revision: 1, partsRevision: 1,
+  });
+  assert.equal(finishing.stage, "finishing");
+  assert.equal(finishing.parts, parts);
+  const updatedParts = [{ ...parts[0], text: "正文续写" }];
+  const updated = reconcileDispatchFeedback(finishing, "current", {
+    ...live, revision: 2, partsRevision: 2, parts: updatedParts,
+  });
+  assert.equal(updated.parts, updatedParts);
+});

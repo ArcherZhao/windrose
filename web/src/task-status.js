@@ -51,3 +51,19 @@ export function taskStatusStore(workstation) {
     },
   };
 }
+
+export const liveStates = new Set(["starting", "running"]);
+export const statusNames = {
+  queued: "排队中",
+  starting: "正在启动",
+  running: "执行中",
+  succeeded: "已交付",
+  failed: "失败",
+  needs_check: "待核对",
+  interrupted: "已中断",
+  cancelled: "已取消",
+};
+
+export function canRecoverAssignment(item) {
+  return item.state === "failed" || (item.state === "interrupted" && item.forkFromAssignmentId && !item.cancelledAt);
+}

@@ -1,0 +1,82 @@
+.reply-actions {
+  min-inline-size: 0;
+  container-type: inline-size;
+}
+
+.reply-toolbar {
+  display: flex;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 0;
+}
+
+.reply-toolbar .reply-action {
+  flex: 0 1 auto;
+  inline-size: 30px;
+  min-inline-size: 26px;
+  block-size: 28px;
+  min-block-size: 28px;
+  padding: 0;
+}
+
+.reply-toolbar .reply-action svg {
+  width: 16px;
+  height: 16px;
+}
+
+.reply-action-label { display: none; }
+
+@container (inline-size >= 330px) {
+  .reply-toolbar .reply-action-text {
+    inline-size: auto;
+    padding-inline: 6px;
+  }
+
+  .reply-action-label { display: inline; }
+}
+
+@media (pointer: coarse) {
+  .reply-toolbar { gap: 1px; }
+
+  .reply-toolbar .reply-action {
+    inline-size: 44px;
+    min-inline-size: 32px;
+    block-size: 44px;
+    min-block-size: 44px;
+  }
+
+  @container (inline-size >= 330px) {
+    .reply-toolbar .reply-action-text { inline-size: auto; }
+  }
+}
+
+.reply-toolbar button.reply-action {
+  color: var(--muted);
+  background: transparent;
+  border-color: transparent;
+  border-radius: 6px;
+}
+
+.reply-toolbar button.reply-action:where(:hover, :focus-visible, [data-popup-open], [aria-expanded="true"]):not(:disabled) {
+  color: var(--text);
+  background: var(--raised);
+}
+
+.reply-toolbar button.reply-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.reply-handoff-feedback { margin-block-start: 4px; }
+
+.reply-handoff-feedback textarea {
+  display: block;
+  inline-size: 100%;
+  margin-block: 5px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface);
+  resize: vertical;
+}

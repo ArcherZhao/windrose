@@ -1,11 +1,21 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import FileText from "lucide-react/icons/file-text";
+import FolderOpen from "lucide-react/icons/folder-open";
+import Image from "lucide-react/icons/image";
 import Plus from "lucide-react/icons/plus";
+import X from "lucide-react/icons/x";
 import { inputImageByteLimit, readInputImage } from "../../src/server/input-image.ts";
+import {
+  Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle,
+} from "./components/ui/attachment.tsx";
+import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "./components/ui/input-group.tsx";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 import { ComposerImagePreview } from "./composer-image-preview.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { resizeComposerImage, resizeSourceByteLimit } from "./composer-image.js";
+import { instructionLimit, setDraft } from "./composer-draft.js";
+import "./prompt-input.css";
 
-export const instructionLimit = 64000;
 const fileQueryLimit = 512;
 const textFileByteLimit = 32 * 1024;
 const screenshotMimeTypes = "image/png,image/jpeg";
@@ -17,14 +27,6 @@ function formatTextFile({ name, text }) {
   const tildes = Math.max(2, ...(text.match(/~+/gu) ?? []).map(run => run.length));
   const fence = backticks <= tildes ? "`".repeat(backticks + 1) : "~".repeat(tildes + 1);
   return `引用文件 ${JSON.stringify(name)}\n${fence}\n${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
-}
-
-export function setDraft(drafts, key, changes) {
-  const draft = { ...drafts.get(key), ...changes, revision: crypto.randomUUID() };
-  delete draft.uploadError;
-  if (draft.instruction || draft.image) drafts.set(key, draft);
-  else drafts.delete(key);
-  return draft;
 }
 
 export function imageSize(byteLength) {
@@ -96,7 +98,7 @@ function ImageThumbnail({ image }) {
 }
 
 export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, projectId, placeholder, busy, imageCapability, imageConnection,
-  uploadingImage, checkingImage, setImageCheck, setTextCheck, controls, footer, onDraftPresenceChange, onTextDraftChange,
+  uploadingImage, checkingImage, setImageCheck, setTextCheck, contextControls, target, footer, onDraftPresenceChange, onTextDraftChange,
   activeOverlay, setOverlay, overlayScope }) {
   const [fileQuery, setFileQuery] = useState(null);
   const mention = activeOverlay === "files" ? fileQuery : null;
@@ -110,14 +112,12 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   const [resizing, setResizing] = useState(false);
   const [, refreshDraft] = useState(0);
   const filePicker = useRef(null);
-  const addButton = useRef(null);
   const searchInput = useRef(null);
-  const firstMenuAction = useRef(null);
+  const movingToFileSearch = useRef(false);
   const selectedOption = useRef(null);
   const imageAttempt = useRef(0);
   const textAttempt = useRef(0);
   const listId = useId();
-  const menuId = useId();
   const filePanelId = useId();
   const previewTitleId = useId();
   const composing = useRef(false);
@@ -437,7 +437,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     }
   }
 
-  return <div className="composer-editor" onDragOver={event => {
+  return <InputGroup className="composer-editor windrose-prompt" aria-label="消息输入" onDragOver={event => {
     if (event.dataTransfer.types.includes("Files")) {
       event.preventDefault();
       event.dataTransfer.dropEffect = largePreview ? "none" : "copy";
@@ -451,8 +451,33 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     }
     acceptFiles(event.dataTransfer.files);
   }}>
+    {image && <InputGroupAddon align="block-start" className="composer-attachments" aria-label="附件">
+      <Attachment className="composer-attachment" size="sm" state={uploadingImage ? "uploading" : draft.uploadError ? "error" : "done"}>
+        <AttachmentMedia variant="image"><ImageThumbnail image={image} /></AttachmentMedia>
+        <AttachmentContent>
+          <AttachmentTitle title={image.file.name}>{image.file.name}</AttachmentTitle>
+          <AttachmentDescription>{imageSize(image.file.size)} · {image.width}×{image.height}
+            {image.isResized && " · 已缩小"}</AttachmentDescription>
+        </AttachmentContent>
+        <AttachmentActions>
+          <AttachmentAction type="button" aria-label="预览截图" title="预览截图" onClick={() => {
+            setLargePreview(image);
+            setImageCheck(draftKey);
+          }} disabled={busy || checkingImage || readingText || Boolean(textPreview)}><Image aria-hidden="true" /></AttachmentAction>
+          <AttachmentAction type="button" aria-label="替换截图" title="替换截图"
+            disabled={busy} onClick={() => openFilePicker(screenshotMimeTypes)}><FolderOpen aria-hidden="true" /></AttachmentAction>
+          <AttachmentAction type="button" aria-label="移除截图" title="移除截图" disabled={busy} onClick={() => {
+            cancelCandidate();
+            editDraft({ image: undefined });
+            setError("");
+            refreshDraft(value => value + 1);
+          }}><X aria-hidden="true" /></AttachmentAction>
+        </AttachmentActions>
+      </Attachment>
+      {imageConnection}
+    </InputGroupAddon>}
     <label className="composer-input"><span className="sr-only">指令</span>
-      <textarea key={draftKey} ref={inputRef} data-draft-key={draftKey} name="instruction" rows="2" required
+      <InputGroupTextarea key={draftKey} ref={inputRef} data-draft-key={draftKey} name="instruction" rows="2" required
         maxLength={instructionLimit} defaultValue={drafts.current.get(draftKey)?.instruction ?? ""}
         aria-autocomplete="list" aria-keyshortcuts="Control+Enter" aria-controls={mention && !mention.picker ? listId : undefined}
         aria-activedescendant={mention && !mention.picker && selected ? `${listId}-${selectedIndex}` : undefined}
@@ -496,28 +521,6 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
             : !entries.length && <p role="status">没有匹配的路径。</p>}
       {response?.truncated && <p role="status">候选已截断。可指定子目录或输入精确路径。</p>}
     </ComposerPopover>}
-    {image && <div className="composer-attachment">
-      <ImageThumbnail image={image} />
-      <div className="composer-attachment-details">
-        <span className="composer-attachment-name" title={image.file.name}>{image.file.name}</span>
-        <small className="muted">{imageSize(image.file.size)} · {image.width}×{image.height}
-          {image.isResized && " · 缩小后的发送版本"}</small>
-      </div>
-      <div className="composer-attachment-actions">
-        <button type="button" className="quiet" onClick={() => {
-          setLargePreview(image);
-          setImageCheck(draftKey);
-        }} disabled={busy || checkingImage || readingText || Boolean(textPreview)}>预览截图</button>
-        <button type="button" className="quiet" disabled={busy} onClick={() => openFilePicker(screenshotMimeTypes)}>替换截图</button>
-        <button type="button" className="quiet" aria-label="移除截图" disabled={busy} onClick={() => {
-          cancelCandidate();
-          editDraft({ image: undefined });
-          setError("");
-          refreshDraft(value => value + 1);
-        }}>移除</button>
-      </div>
-    </div>}
-    {image && imageConnection}
     {image && <ComposerImagePreview key={draftKey} image={image} open={largePreview?.file === image.file} onClose={() => {
       setLargePreview(null);
       setImageCheck(null);
@@ -559,29 +562,38 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       <p className="composer-input-note" role="alert">{draft.uploadError}</p>}
     {checkingImage && !candidate && !largePreview && <p className="composer-input-note" role="status">正在检查截图…</p>}
     {uploadingImage && <p className="composer-input-note" role="status">正在上传截图…</p>}
-    <div className="composer-toolbar">
-      <div className="composer-controls">
-        <button ref={addButton} type="button" className="quiet composer-icon-button" aria-label="添加输入" title="添加输入"
-          aria-expanded={menuOpen} aria-controls={menuOpen ? menuId : undefined}
-          onClick={() => setOverlay(menuOpen ? null : "menu")}><Plus size={18} aria-hidden="true" /></button>
-        {menuOpen && <ComposerPopover anchor={addButton} id={menuId} kind="menu" label="添加输入"
-          className="composer-add-menu" initialFocus={firstMenuAction} onClose={restoreFocus => {
-          setOverlay(null);
-          if (restoreFocus) addButton.current?.focus({ preventScroll: true });
-        }}>
-          <button ref={firstMenuAction} type="button" className="quiet" onClick={startFileSearch}>引用项目文件</button>
-          <button type="button" className="quiet" onClick={() => openFilePicker(screenshotMimeTypes)}>附加截图</button>
-          <button type="button" className="quiet" onClick={() => openFilePicker(textFileExtensions)}>导入文本到指令</button>
-        </ComposerPopover>}
-        <input ref={filePicker} type="file" hidden onChange={event => {
-          const input = event.currentTarget;
-          const files = [...input.files];
-          input.value = "";
-          acceptFiles(files, input.accept);
-        }} />
-        {controls}
-      </div>
+    <InputGroupAddon align="block-end" className="composer-toolbar" onClick={event => {
+      if (event.target === event.currentTarget) inputRef.current?.focus({ preventScroll: true });
+    }}>
+      <DropdownMenu modal={false} open={menuOpen} onOpenChange={open => {
+        if (open) {
+          movingToFileSearch.current = false;
+          setOverlay("menu");
+        } else setOverlay(null);
+      }}>
+        <DropdownMenuTrigger render={<InputGroupButton size="icon-sm" variant="outline" className="composer-icon-button prompt-add" />}
+          aria-label="添加输入" title="添加输入"><Plus size={18} aria-hidden="true" /></DropdownMenuTrigger>
+        <DropdownMenuContent side="top" sideOffset={8} finalFocus={() => !movingToFileSearch.current}
+          aria-label="添加输入" className="windrose-prompt-menu w-max">
+          <DropdownMenuItem closeOnClick={false} onClick={() => {
+            movingToFileSearch.current = true;
+            startFileSearch();
+          }}><FolderOpen aria-hidden="true" />引用项目文件</DropdownMenuItem>
+          <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(screenshotMimeTypes)}><Image aria-hidden="true" />附加截图</DropdownMenuItem>
+          <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(textFileExtensions)}><FileText aria-hidden="true" />导入文本到指令</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <input ref={filePicker} type="file" hidden onChange={event => {
+        const input = event.currentTarget;
+        const files = [...input.files];
+        input.value = "";
+        acceptFiles(files, input.accept);
+      }} />
+      {contextControls && <div className="composer-settings" role="group" aria-label="派发设置">
+        {contextControls}
+        {target && <span className="composer-target" title={target}>{target}</span>}
+      </div>}
       {footer(checkingImage || readingText || Boolean(textPreview || (image && imageCapability === false)), Boolean(image))}
-    </div>
-  </div>;
+    </InputGroupAddon>
+  </InputGroup>;
 }

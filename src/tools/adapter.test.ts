@@ -22,7 +22,8 @@ test("工具启动标识包含生效的工具配置目录", () => {
 });
 
 function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_stall" | "timeout" | "startup_exit" |
-  "turn_exit" | "inherited_exit" | "missing_key" | "detached" | "helper" | "image" | "image_refused", pidFile?: string) {
+  "turn_exit" | "inherited_exit" | "missing_key" | "detached" | "helper" | "image" | "image_refused" | "messages" |
+  "many_activities", pidFile?: string) {
   const script = `
     import { spawn } from "node:child_process";
     import { writeFileSync } from "node:fs";
@@ -37,8 +38,8 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
     for await (const line of readline.createInterface({input:process.stdin})) {
       const request = JSON.parse(line);
       const reply = result => output({id:request.id,result});
-      const update = (sessionUpdate, content) => output({
-        method:"session/update",params:{sessionId:"session",update:{sessionUpdate,content}}
+      const update = (sessionUpdate, content, messageId) => output({
+        method:"session/update",params:{sessionId:"session",update:{sessionUpdate,content,messageId}}
       });
       if (request.method === "initialize") reply({protocolVersion:1,agentCapabilities:
         mode.startsWith("image") ? {promptCapabilities:{image:true}} : {}});
@@ -90,9 +91,21 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
             break;
           }
         }
-        update("agent_message_chunk",{type:"text",text:"Hello"});
+        if (mode === "many_activities") {
+          const updateActivity = update => output({method:"session/update",params:{sessionId:"session",update}});
+          for (let i = 0; i < 64; i++) {
+            updateActivity({sessionUpdate:"tool_call",toolCallId:"missing-kind-"+i,title:"读取",status:"completed"});
+          }
+          updateActivity({sessionUpdate:"tool_call",toolCallId:"first",title:"读取",kind:"read",status:"in_progress"});
+          for (let i = 1; i < 66; i++) {
+            updateActivity({sessionUpdate:"tool_call",toolCallId:"later-"+i,title:"读取",kind:"read",status:"completed"});
+          }
+          updateActivity({sessionUpdate:"tool_call_update",toolCallId:"first",status:"completed"});
+        }
+        update("agent_message_chunk",{type:"text",text:"Hello"}, mode === "messages" ? "first" : undefined);
         update("agent_thought_chunk",{type:"text",text:"Hidden"});
-        update("agent_message_chunk",{type:"text",text:" world"});
+        update("agent_message_chunk",{type:"text",text:" world"}, mode === "messages" ? "second" : undefined);
+        if (mode === "messages") update("agent_message_chunk",{type:"text",text:"🙂"}, "second");
         reply({stopReason:mode === "truncated" ? "max_tokens" : "end_turn"});
       }
     }
@@ -101,6 +114,31 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
 }
 
 const options = { cwd: process.cwd(), prompt: "Say hello\n\nKeep it short.", timeoutMs: 2_000 };
+
+test("保留 ACP 助手消息 ID 和完整正文的 UTF-16 边界", async () => {
+  const observed: Array<[string, string | null | undefined]> = [];
+  const result = await runTool(fakeTool("messages"), {
+    ...options, onVisibleText: (chunk, id) => observed.push([chunk, id]),
+  });
+  assert.deepEqual(observed, [["Hello", "first"], [" world", "second"], ["🙂", "second"]]);
+  assert.equal(result.text, "Hello world🙂");
+  assert.deepEqual(result.messageBoundaries, [
+    { id: "acp:first", start: 0, end: 5 },
+    { id: "acp:second", start: 5, end: 13 },
+  ]);
+});
+
+test("工具活动超出上限后仍报告较早活动的终态", async () => {
+  const activities: ToolActivity[] = [];
+  let truncations = 0;
+  await runTool(fakeTool("many_activities"), {
+    ...options, onActivity: activity => activities.push(activity), onActivitiesTruncated: () => { truncations++; },
+  });
+  assert.equal(truncations, 1);
+  assert.equal(new Set(activities.map(activity => activity.id)).size, 64);
+  assert.deepEqual(activities.filter(activity => activity.id === "first").map(activity => activity.status),
+    ["in_progress", "completed"]);
+});
 
 function editFixtureTool(interrupt: boolean) {
   const fixture = readFileSync(new URL("./testdata/codex-acp-2.9.0-edit.json", import.meta.url), "utf8");
@@ -159,7 +197,12 @@ test("用真实 Codex ACP 样本报告无正文期间的工具活动与部分状
     { kind: "edit", status: "in_progress" }, { kind: "edit", status: "completed" },
     { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
   ]);
-  for (const event of activity) assert.deepEqual(Object.keys(event).sort(), ["at", "kind", "status"]);
+  for (const event of activity) {
+    assert.deepEqual(Object.keys(event).sort(), ["at", "id", "kind", "status"]);
+    assert.ok(event.id);
+  }
+  assert.equal(activity[0].id, activity[1].id);
+  assert.notEqual(activity[0].id, activity[2].id);
 });
 
 test("Codex 同意采集后，完成编辑的差异片段随成功派发返回", async () => {

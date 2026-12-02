@@ -79,8 +79,9 @@ export interface ToolOptions extends SessionOptions {
   onSession?(sessionId: string): void;
   onReady?(): void;
   onStage?(stage: ToolStage): void;
-  onVisibleText?(text: string): void;
+  onVisibleText?(text: string, messageId?: string | null): void;
   onActivity?(activity: ToolActivity): void;
+  onActivitiesTruncated?(): void;
   onTelemetry?(telemetry: ToolTelemetry): void;
   onLiveTelemetry?(telemetry: LiveToolTelemetry): void;
   onResumeFailure?(diagnostic: ResumeFailureDiagnostic): void;
@@ -806,8 +807,11 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions) {
   }));
 }
 
+export type MessageBoundary = { id: string; start: number; end: number };
+
 export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   text: string; sessionId?: string; deliveryEvidence?: DeliveryEvidence; diffCandidates?: DiffCandidates;
+  messageBoundaries?: MessageBoundary[];
 }> {
   const telemetry: ToolTelemetry = {};
   let imageSettingsApplied = false;
@@ -889,7 +893,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     // Attach after restoration and configuration so their output cannot enter this turn.
     using session = agent.attachSession(setup);
     const evidence = createDeliveryEvidence(cwd, execution.agentName, options.collectDiffs);
-    const latestActivity = options.onActivity ? trackToolActivity() : undefined;
+    const latestActivity = options.onActivity ? trackToolActivity(options.onActivitiesTruncated) : undefined;
     if (telemetry.sessionSettings || telemetry.contextInvalidated) {
       options.onLiveTelemetry?.({ sessionSettings: telemetry.sessionSettings, contextInvalidated: telemetry.contextInvalidated });
     }
@@ -898,6 +902,9 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     execution.phase = "执行";
     execution.beginPrompt();
     const startedAt = performance.now();
+    const boundaries: MessageBoundary[] = [];
+    const seenIds = new Set<string>();
+    let reliableBoundaries = true;
     const [result, text] = await Promise.all([
       session.prompt(prompt).then(result => {
         execution.endPrompt();
@@ -924,8 +931,23 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
             if (activity) options.onActivity?.(activity);
           }
           if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
+            const messageId = typeof update.messageId === "string" && update.messageId.length > 0 &&
+              update.messageId.length <= 128 ? update.messageId : undefined;
+            const chunk = update.content.text;
+            if (chunk && reliableBoundaries) {
+              const id = messageId === undefined ? undefined : `acp:${messageId}`;
+              const previous = boundaries.at(-1);
+              if (!id || (previous?.id !== id && (seenIds.has(id) || seenIds.size === 128))) {
+                reliableBoundaries = false;
+              } else if (previous?.id === id) {
+                previous.end += chunk.length;
+              } else {
+                seenIds.add(id);
+                boundaries.push({ id, start: output.length, end: output.length + chunk.length });
+              }
+            }
             output += update.content.text;
-            if (!execution.finishing) options.onVisibleText?.(update.content.text);
+            if (!execution.finishing) options.onVisibleText?.(chunk, messageId);
           }
         }
       })(),
@@ -942,10 +964,11 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const resultEvidence = deliveryEvidence.files.length || deliveryEvidence.tests.length || deliveryEvidence.truncated
       ? { deliveryEvidence } : {};
     const resultCandidates = diffCandidates ? { diffCandidates } : {};
+    const messageBoundaries = reliableBoundaries && boundaries.length ? { messageBoundaries: boundaries } : {};
     if (sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession)) {
-      return { text, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates };
+      return { text, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
     }
-    return { text, ...resultEvidence, ...resultCandidates };
+    return { text, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
   }).catch(error => {
     if (imageSettingsApplied && error instanceof Error) {
       error.message += "。发送图片前已应用本次会话设置";

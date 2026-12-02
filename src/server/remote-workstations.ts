@@ -16,6 +16,8 @@ const prefix = "/w/:instanceId";
 export const localWorkstationImagePath = `${prefix}/api/projects/:id/input-images`;
 const directoryPath = "/api/remote-workstations";
 const bindingHeader = "x-windrose-target-binding";
+const taskEventsPath = "/api/tasks/:id/events";
+const eventStreamType = /^text\/event-stream(?:\s*;|$)/i;
 
 // The relay exposes the workspace's existing browser API, not an arbitrary upstream path.
 const workspaceRoutes = {
@@ -95,10 +97,13 @@ function invalidResponse() {
   return new RequestError(502, "ECS 返回了无效的响应", "ECS_INVALID_RESPONSE");
 }
 
-async function requestGateway(url: URL, headers: OutgoingHttpHeaders, reply: FastifyReply, payload?: Buffer) {
-  const timeout = AbortSignal.timeout(15_000);
+async function requestGateway(url: URL, headers: OutgoingHttpHeaders, reply: FastifyReply, payload?: Buffer,
+  streamingShutdown?: AbortSignal) {
+  const timeout = new AbortController();
+  const timeoutTimer = setTimeout(() => timeout.abort(), 15_000);
+  timeoutTimer.unref();
   const disconnected = new AbortController();
-  const onClose = () => disconnected.abort();
+  const onClose = () => { clearTimeout(timeoutTimer); disconnected.abort(); };
   if (reply.raw.destroyed) onClose();
   reply.raw.once("close", onClose);
   const encrypted = url.protocol === "https:";
@@ -107,19 +112,24 @@ async function requestGateway(url: URL, headers: OutgoingHttpHeaders, reply: Fas
       const upstream = (encrypted ? httpsRequest : httpRequest)(url, {
         method: payload === undefined ? "GET" : "POST",
         headers: { "Accept-Encoding": "identity", ...headers },
-        signal: AbortSignal.any([timeout, disconnected.signal]),
+        signal: AbortSignal.any([timeout.signal, disconnected.signal, ...(streamingShutdown ? [streamingShutdown] : [])]),
         ...(encrypted ? { rejectUnauthorized: true } : {}),
       }, response => {
         // Some responses are discarded by the caller after headers arrive.
         response.on("error", () => {});
+        if (streamingShutdown && response.statusCode === 200 && eventStreamType.test(response.headers["content-type"] ?? "")) {
+          clearTimeout(timeoutTimer);
+          response.setTimeout(45_000, () => response.destroy());
+        }
         accept(response);
       });
       upstream.once("error", reject);
       upstream.end(payload);
     });
   } catch {
+    clearTimeout(timeoutTimer);
     reply.raw.off("close", onClose);
-    throw timeout.aborted
+    throw timeout.signal.aborted
       ? new RequestError(504, "连接 ECS 超时", "ECS_TIMEOUT")
       : new RequestError(502, "无法连接 ECS", "ECS_UNREACHABLE");
   }
@@ -181,14 +191,16 @@ async function directory(connection: Connection, reply: FastifyReply) {
 
 type WorkspaceRequest = FastifyRequest<{ Params: Record<string, string> }>;
 
-async function forward(connection: Connection, route: string, request: WorkspaceRequest, reply: FastifyReply) {
+async function forward(connection: Connection, route: string, request: WorkspaceRequest, reply: FastifyReply,
+  streamingShutdown?: AbortSignal) {
   const { instanceId } = request.params;
   const path = `/w/${instanceId}${route.replace(/:(\w+)/g, (_match, key) => encodeURIComponent(request.params[key]))}`;
   const url = new URL(path, connection.origin);
   if (url.pathname !== path) throw new RequestError(400, "无效的远端工作机请求路径");
   const queryOffset = request.url.indexOf("?");
   if (queryOffset >= 0) url.search = request.url.slice(queryOffset);
-  const headers: OutgoingHttpHeaders = { Authorization: await authorization(connection), Accept: "application/json" };
+  const headers: OutgoingHttpHeaders = { Authorization: await authorization(connection),
+    Accept: streamingShutdown ? "text/event-stream" : "application/json" };
   let payload: Buffer | undefined;
   if (request.method === "POST") {
     headers.Origin = connection.origin;
@@ -199,8 +211,17 @@ async function forward(connection: Connection, route: string, request: Workspace
     payload = Buffer.isBuffer(request.body) ? request.body : Buffer.from(JSON.stringify(request.body));
     headers["Content-Length"] = payload.length;
   }
-  const response = await requestGateway(url, headers, reply, payload);
+  const response = await requestGateway(url, headers, reply, payload, streamingShutdown);
   const status = gatewayStatus(response, reply);
+  if (streamingShutdown && status === 200 && eventStreamType.test(response.headers["content-type"] ?? "")) {
+    if (response.headers["content-encoding"] && response.headers["content-encoding"] !== "identity") {
+      response.destroy();
+      throw invalidResponse();
+    }
+    return reply.header("X-Windrose-Response-Source", "workstation")
+      .header("Cache-Control", "no-store, no-transform").header("X-Accel-Buffering", "no")
+      .type("text/event-stream; charset=utf-8").send(response);
+  }
   if (status === 204) {
     response.destroy();
     return reply.code(status).send();
@@ -254,6 +275,12 @@ export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteW
       throw new RequestError(409, "远端工作机的绑定已变化，请重新打开目标工作台", "TARGET_BINDING_CHANGED");
     }
   };
+
+  const streamingShutdown = new AbortController();
+  app.addHook("preClose", async () => { streamingShutdown.abort(); });
+  app.get<{ Params: Record<string, string> }>(`${prefix}${taskEventsPath}`, {
+    onRequest: requireBinding, exposeHeadRoute: false,
+  }, (request, reply) => forward(requireConnection(config), taskEventsPath, request, reply, streamingShutdown.signal));
 
   for (const method of ["GET", "POST"] as const) {
     for (const route of workspaceRoutes[method]) {

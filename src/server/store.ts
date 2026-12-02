@@ -10,6 +10,7 @@ import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidenc
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
 import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
+import type { MessageBoundary } from "../tools/adapter.ts";
 
 export class RequestError extends Error {
   readonly status: number;
@@ -62,7 +63,23 @@ export function forkSessionScope(scope: string) {
   return `fork:${scope}`;
 }
 export const forkUnknownMessage = "分叉结果未确认。请核对工具会话列表后再选择会话续聊";
-type Result = { resultId: string; text: string };
+type Result = { resultId: string; text: string; messageBoundaries?: MessageBoundary[] };
+
+function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
+  if (!boundaries?.length || boundaries.length > 128) return false;
+  const ids = new Set<string>();
+  let end = 0;
+  for (const boundary of boundaries) {
+    if (!boundary.id || boundary.id.length > 132 || ids.has(boundary.id) || boundary.start !== end ||
+        !Number.isSafeInteger(boundary.end) || boundary.end <= end || boundary.end > text.length) return false;
+    const nextUnit = text.charCodeAt(boundary.end);
+    const previousUnit = text.charCodeAt(boundary.end - 1);
+    if (previousUnit >= 0xd800 && previousUnit <= 0xdbff && nextUnit >= 0xdc00 && nextUnit <= 0xdfff) return false;
+    ids.add(boundary.id);
+    end = boundary.end;
+  }
+  return end === text.length;
+}
 type Receipt = { status: number; body: Record<string, unknown> };
 type ImageSummary = { name: string; mimeType: InputImageMimeType; byteLength: number };
 export type ToolPreferences = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & { timeoutMs?: number };
@@ -220,6 +237,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS results (
         id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id),
         text TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS result_message_boundaries (
+        result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
+        boundaries TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
       CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
@@ -788,9 +809,13 @@ export class Store {
       const assignments = this.db.prepare(`
         SELECT ${ASSIGNMENT_STATE}, a.task_id AS taskId, a.tool_id AS toolId, a.instruction,
           a.source_result_id AS sourceResultId, a.source_start AS sourceStart, a.source_end AS sourceEnd,
-          r.text AS resultText,
+          r.text AS resultText, b.boundaries AS resultMessageBoundaries,
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
           CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
+          CASE WHEN s.fork_from_assignment_id IS NOT NULL THEN coalesce(s.session_id,
+            CASE WHEN a.execution_session_id = f.branch_session_id OR a.state IN (${activeAssignmentStates})
+              THEN f.branch_session_id END)
+            ELSE coalesce(s.session_id, a.execution_session_id, s.requested_session_id) END AS conversationSessionId,
           s.fork_from_assignment_id AS forkFromAssignmentId,
           a.state IN (${activeAssignmentStates}) AND s.fork_from_assignment_id IS NOT NULL
             AND f.branch_session_id IS NULL AS sessionTargetUnconfirmed,
@@ -801,6 +826,7 @@ export class Store {
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
           a.material_source_result_id IS NOT NULL AS hasMaterial
         FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
+        LEFT JOIN result_message_boundaries b ON b.result_id = r.id
         ${dispatchSessionJoins}
         LEFT JOIN assignment_options o ON o.assignment_id = a.id
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
@@ -808,7 +834,7 @@ export class Store {
         WHERE a.task_id = ? ORDER BY a.rowid
       `).all(taskId) as (Assignment & {
         resultId: string | null; resultText: string | null; sessionId: string | null; sessionScope: string | null;
-        targetSessionId: string | null;
+        targetSessionId: string | null; conversationSessionId: string | null; resultMessageBoundaries: string | null;
         resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null;
@@ -819,7 +845,8 @@ export class Store {
       })[];
       return {
         ...task, version: this.taskVersion(taskId),
-        assignments: assignments.map(({ resultId, resultText, resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
+        assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId,
+          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, ...item }) => {
           const recovery = forkAccess?.toolId === item.toolId && (item.state === "failed" || item.state === "interrupted")
@@ -829,6 +856,7 @@ export class Store {
             : undefined;
           return {
             ...item,
+            conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
             canResume: canResumeSession(item, sessionScope, resumeAccess),
             ...(sessionTargetUnconfirmed ? { sessionTargetUnconfirmed: true } : {}),
             sourceRange: sourceStart !== null && sourceEnd !== null ? { start: sourceStart, end: sourceEnd } : null,
@@ -836,7 +864,9 @@ export class Store {
             telemetry: telemetry === null ? null : JSON.parse(telemetry) as ToolTelemetry,
             deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
             sessionOptions: sessionOptions === null ? null : JSON.parse(sessionOptions) as Record<string, string>,
-            result: resultId === null ? null : { resultId, text: resultText } as Result,
+            result: resultId === null ? null : { resultId, text: resultText,
+              ...(resultMessageBoundaries ? { messageBoundaries: JSON.parse(resultMessageBoundaries) as MessageBoundary[] } : {}),
+            } as Result,
             image: imageName === null ? null : { name: imageName, mimeType: imageMimeType, byteLength: imageByteLength },
             ...(hasMaterial ? { hasMaterial: true } : {}),
             ...(failureStage ? { failureStage } : {}),
@@ -1327,9 +1357,14 @@ export class Store {
         failureStage ?? null, resumeConflict ? 1 : 0);
   }
 
-  succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry, deliveryEvidence?: DeliveryEvidence) {
+  succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
+    deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[]) {
     this.transaction(() => {
-      this.db.prepare("INSERT INTO results VALUES (?, ?, ?)").run(randomUUID(), id, text);
+      const resultId = randomUUID();
+      this.db.prepare("INSERT INTO results VALUES (?, ?, ?)").run(resultId, id, text);
+      if (messageBoundaries && validMessageBoundaries(text, messageBoundaries)) {
+        this.db.prepare("INSERT INTO result_message_boundaries VALUES (?, ?)").run(resultId, JSON.stringify(messageBoundaries));
+      }
       if (session) {
         this.db.prepare(`
           INSERT INTO assignment_sessions (assignment_id, scope, session_id)

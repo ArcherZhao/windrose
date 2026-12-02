@@ -4,6 +4,7 @@
   "webRoot": "./dist",
   "timeoutMs": 120000,
   "remoteProjectManagement": false,
+  "taskEvents": false,
   "projects": [
     {
       "id": "example",

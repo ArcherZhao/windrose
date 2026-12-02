@@ -1,4 +1,5 @@
-import React, { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { TraceLine } from "./ai-elements.jsx";
 
 const stageLabels = {
   starting: "启动工具",
@@ -10,24 +11,47 @@ const stageLabels = {
 
 export function createDispatchFeedback() {
   let snapshot = new Map();
-  const listeners = new Set();
+  const listeners = new Map();
+
+  function notify(ids) {
+    for (const id of ids) for (const listener of listeners.get(id) ?? []) listener();
+  }
 
   return {
     getSnapshot: () => snapshot,
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
+    subscribe(id, listener) {
+      if (!id) return () => {};
+      const subscribers = listeners.get(id) ?? new Set();
+      subscribers.add(listener);
+      listeners.set(id, subscribers);
+      return () => {
+        subscribers.delete(listener);
+        if (!subscribers.size) listeners.delete(id);
+      };
     },
-    publish(next) {
+    publish(next, retain = false) {
       if (snapshot === next) return;
-      snapshot = next;
-      for (const listener of listeners) listener();
+      if (retain) {
+        const changed = [];
+        for (const [id, entry] of next) {
+          const previous = snapshot.get(id);
+          if (previous === entry || (previous?.revision ?? -1) > entry.revision) continue;
+          snapshot.set(id, entry);
+          changed.push(id);
+        }
+        notify(changed);
+      } else {
+        const changed = new Set([...snapshot.keys(), ...next.keys()]);
+        snapshot = new Map(next);
+        notify(changed);
+      }
     },
   };
 }
 
 function useDispatchFeedback(store, taskId, assignmentId) {
-  return useSyncExternalStore(store.subscribe, () => {
+  const subscribe = useCallback(listener => store.subscribe(assignmentId, listener), [store, assignmentId]);
+  return useSyncExternalStore(subscribe, () => {
     const feedback = store.getSnapshot().get(assignmentId);
     return feedback?.taskId === taskId ? feedback : null;
   });
@@ -82,30 +106,76 @@ const activityStatuses = {
 };
 const activityTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 
-function ToolActivity({ activity }) {
+function ToolActivity({ activity, recent = false }) {
   if (!activity || !Object.hasOwn(activityKinds, activity.kind) || !Object.hasOwn(activityStatuses, activity.status)) return null;
   const at = Date.parse(activity.at);
-  return <p className="muted" role="status">最近工具活动 · {activityKinds[activity.kind]}{activityStatuses[activity.status]}
+  const status = activity.status === "in_progress" ? "running" : activity.status === "failed" ? "error" : activity.status;
+  return <TraceLine className="muted message-trace" role="status" status={status}>{recent ? "最近工具活动 · " : ""}{activityKinds[activity.kind]}{activityStatuses[activity.status]}
     {Number.isFinite(at) && <> · <time dateTime={activity.at}>{activityTime.format(at)}</time></>}
-  </p>;
+  </TraceLine>;
 }
 
-export function DispatchPreview({ store, taskId, assignmentId, workspaceScroll, stickToEnd }) {
+function resultParts(result) {
+  if (!result.messageBoundaries?.length) return [{ type: "text", id: "result", text: result.text }];
+  return result.messageBoundaries.map(({ id, start, end }) => ({ type: "text", id, text: result.text.slice(start, end) }));
+}
+
+function completeParts(parts, result, observedLength) {
+  if (!observedLength) return [...parts, ...resultParts(result)];
+  if (observedLength === result.text.length) return parts;
+
+  const completed = parts.slice();
+  const lastPart = completed.at(-1);
+  const boundaries = result.messageBoundaries?.length
+    ? result.messageBoundaries : [{ id: "result", start: 0, end: result.text.length }];
+  for (const { id, start, end } of boundaries) {
+    if (end <= observedLength) continue;
+    if (start < observedLength && lastPart.type === "text") {
+      completed[parts.length - 1] = { ...lastPart, text: lastPart.text + result.text.slice(observedLength, end) };
+    } else {
+      completed.push({ type: "text", id: `result-${id}`, text: result.text.slice(Math.max(start, observedLength), end) });
+    }
+  }
+  return completed;
+}
+
+export function DispatchMessages({ store, taskId, assignmentId, live, result, renderText }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
   const preview = feedback?.preview;
-  const truncated = feedback?.truncated;
-  const stale = feedback?.stale;
+  let parts = feedback?.parts ?? (preview ? [{ type: "text", id: "legacy", text: preview }] : []);
+  const observed = result && parts.filter(part => part.type === "text").map(part => part.text).join("");
+  const showSeparateResult = Boolean(result && observed && !result.text.startsWith(observed));
+  const resultBody = Boolean(result && !showSeparateResult);
+  if (resultBody) parts = completeParts(parts, result, observed.length);
 
-  useLayoutEffect(() => {
-    const viewport = workspaceScroll.current;
-    if ((preview || stale) && viewport && stickToEnd.current) viewport.scrollTop = viewport.scrollHeight;
-  }, [preview, truncated, stale, workspaceScroll, stickToEnd]);
+  function renderParts(items, delivered) {
+    let offset = 0;
+    return items.map(part => {
+      if (part.type === "data-activity") return <div key={`activity-${part.id}`} data-activity-id={part.id}>
+        <ToolActivity activity={part.data} />
+      </div>;
+      if (part.type !== "text") return null;
+      const start = offset;
+      offset += part.text.length;
+      return <pre className={delivered ? "result" : "message-live-text"} data-message-part={part.id}
+        data-source-start={delivered ? start : undefined} key={`text-${part.id}`}>{renderText(part.text)}</pre>;
+    });
+  }
 
-  if (!preview && !stale && !feedback?.activity) return null;
-  return <section className="dispatch-preview" aria-label="实时预览">
-    <ToolActivity activity={feedback?.activity} />
-    {preview && <><p className="muted">实时预览</p><pre>{preview}</pre></>}
-    {truncated && <p className="muted">预览已截断，完成后查看完整结果。</p>}
-    {stale && <p className="muted" role="status">连接中断，当前内容可能滞后。</p>}
-  </section>;
+  if (!parts.length && !feedback?.stale && !feedback?.activity) return null;
+  const resultAnchor = result ? `result-${result.resultId}` : undefined;
+  return <>
+    <div className="dispatch-messages" id={resultBody || showSeparateResult ? resultAnchor : undefined}
+      data-result-body={resultBody ? result.resultId : undefined}>
+      {!feedback?.parts && (live || result) && <ToolActivity activity={feedback?.activity} recent />}
+      {renderParts(parts, resultBody)}
+      {!result && feedback?.truncated && <p className="muted">预览已截断，完成后查看完整结果。</p>}
+      {feedback?.activitiesTruncated && <p className="muted">工具活动已截断。</p>}
+      {live && feedback?.stale && <p className="muted" role="status">连接中断，当前内容可能滞后。</p>}
+      {showSeparateResult && <details className="message-result-original">
+        <summary>查看正式原文</summary>
+        <div data-result-body={result.resultId}>{renderParts(resultParts(result), true)}</div>
+      </details>}
+    </div>
+  </>;
 }

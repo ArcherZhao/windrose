@@ -7,6 +7,7 @@ import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { basename, dirname, resolve, isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import type { DataUIPart, TextUIPart } from "ai";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { handoffMaterialByteLimit, isSourceRange } from "../handoff.ts";
@@ -21,6 +22,7 @@ import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import type { DiffCandidates } from "../tools/delivery-evidence.ts";
+import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
 import { projectAvailability, projectDirectoryPresentation, ProjectCatalog, type Project } from "./project-management.ts";
@@ -32,6 +34,7 @@ import { forkSessionScope, forkUnknownMessage, readOverviewQuery, RequestError, 
   type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
+import { createTaskEventStreams } from "./task-event-stream.ts";
 
 type Tool = ToolCommand & {
   id: string;
@@ -39,17 +42,22 @@ type Tool = ToolCommand & {
   previousLaunchPaths?: Record<string, string>;
 };
 const livePreviewLimit = 24 * 1024;
+const livePartLimit = 128;
 const maxConcurrentExecutions = 4;
 const candidateTtlMs = 5 * 60_000;
 const candidateAssignmentsLimit = 16;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
   "configuring_session", "running", "finishing"];
+type LivePart = (TextUIPart & { id: string; messageId: string }) |
+  (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
+
 type LiveDispatch = {
   taskId: string;
   assignmentId: string;
   stage: ToolStage;
   startedAt: string;
   revision: number;
+  partsRevision: number;
   truncated: boolean;
   preview: string;
   activity?: ToolActivity;
@@ -59,13 +67,24 @@ type LiveDispatch = {
   stopRequested?: true;
   bytes: number;
   pendingSurrogate: string;
+  pendingMessageId?: string;
+  parts: LivePart[];
+  activitiesTruncated?: true;
 };
 
-function appendLiveText(live: LiveDispatch, text: string) {
+function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: string | null) {
   if (!text || live.truncated) return;
+  const requestedId = upstreamMessageId ? `acp:${upstreamMessageId}` : undefined;
+  if (live.pendingSurrogate && live.pendingMessageId !== requestedId) {
+    const pendingId = live.pendingMessageId;
+    live.pendingSurrogate = "";
+    appendLiveText(live, "�", pendingId?.slice(4));
+    if (live.truncated) return;
+  }
   const combined = live.pendingSurrogate + text;
   const last = combined.charCodeAt(combined.length - 1);
   live.pendingSurrogate = last >= 0xd800 && last <= 0xdbff ? combined.slice(-1) : "";
+  live.pendingMessageId = requestedId;
   const end = combined.length - live.pendingSurrogate.length;
   const remaining = livePreviewLimit - live.bytes;
   let part = combined.slice(0, Math.min(end, remaining + 1));
@@ -83,10 +102,59 @@ function appendLiveText(live: LiveDispatch, text: string) {
   }
   live.truncated = part.length < end;
   if (!part && !live.truncated) return;
-  // Copy a truncated prefix so the retained preview cannot hold an oversized chunk by reference.
-  live.preview += live.truncated ? Buffer.from(part).toString("utf8") : part.toWellFormed();
+  const lastPart = live.parts.at(-1);
+  const messageId = requestedId ?? (lastPart?.type === "text" && lastPart.messageId.startsWith("local:")
+    ? lastPart.messageId : `local:${live.parts.length}`);
+  const merge = lastPart?.type === "text" && lastPart.messageId === messageId;
+  if (!merge && live.parts.length >= livePartLimit) {
+    live.truncated = true;
+    live.revision++;
+    return;
+  }
+  const content = live.truncated ? Buffer.from(part).toString("utf8") : part.toWellFormed();
+  live.preview += content;
+  if (content) {
+    if (merge) live.parts[live.parts.length - 1] = { ...lastPart, text: lastPart.text + content };
+    else live.parts.push({ type: "text", id: `text:${live.parts.length}`, messageId, text: content });
+    live.partsRevision++;
+  }
   live.bytes += bytes;
   live.revision++;
+}
+
+function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
+  live.activity = activity;
+  const partId = id ? `tool:acp:${id}` : `tool:local:${live.parts.length}`;
+  const index = live.parts.findIndex(part => part.id === partId);
+  const part: LivePart = { type: "data-activity", id: partId, data: activity };
+  if (index !== -1) {
+    live.parts[index] = part;
+    live.partsRevision++;
+  } else if (live.parts.length < livePartLimit && live.parts.filter(item => item.type === "data-activity").length < toolActivityLimit) {
+    live.parts.push(part);
+    live.partsRevision++;
+  } else {
+    live.activitiesTruncated = true;
+  }
+  live.revision++;
+}
+
+type LiveProjection = "legacy" | "parts";
+
+function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown) {
+  const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
+    stopRequested, activitiesTruncated } = current;
+  const legacy = projection === "legacy";
+  const unchanged = knownRevision === (legacy ? revision : partsRevision);
+  return {
+    assignmentId, stage, startedAt, revision, truncated, serverTime,
+    ...(legacy ? {} : { partsRevision }),
+    ...(activity ? { activity } : {}),
+    ...(activitiesTruncated ? { activitiesTruncated } : {}),
+    ...(telemetry ? { telemetry } : {}),
+    ...(stopRequested ? { stopRequested } : {}),
+    ...(unchanged ? {} : legacy ? { preview } : { parts: parts.slice() }),
+  };
 }
 
 export type ServiceConfig = {
@@ -100,6 +168,7 @@ export type ServiceConfig = {
   webRoot?: string;
   remoteWorkstations?: RemoteWorkstationConfig;
   remoteProjectManagement?: boolean;
+  taskEvents?: boolean;
   pushNotifications?: boolean;
   pushVapidSubject?: string;
 };
@@ -286,6 +355,9 @@ export function loadConfig(filename: string): ServiceConfig {
   }
   if (raw.remoteProjectManagement !== undefined && typeof raw.remoteProjectManagement !== "boolean") {
     throw new Error("remoteProjectManagement 必须是布尔值");
+  }
+  if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
+    throw new Error("taskEvents 必须是布尔值");
   }
   const database = text(raw.databasePath, "databasePath");
   const projects = raw.projects.map(project => ({
@@ -512,6 +584,9 @@ export function createApp(config: ServiceConfig, options: {
   let wakeRequested = false;
   const reserveDirectImageUpload = imageUploadLimiter();
   const live = new Map<string, LiveDispatch>();
+  const taskEvents = config.taskEvents === true ? createTaskEventStreams() : undefined;
+  const eventTimers = new Map<string, NodeJS.Timeout>();
+  const eventResumeRevisions = new Map<string, { checkedAt: number; revision: string }>();
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let closingRemote: Promise<void> | undefined;
@@ -606,14 +681,64 @@ export function createApp(config: ServiceConfig, options: {
   }
   remoteListener?.on("error", disableRemote);
 
+  function taskLiveSnapshots(taskId: string, serverTime: string, projection: LiveProjection,
+    known: Record<string, unknown> = {}) {
+    return Array.from(live.values())
+      .filter(current => current.taskId === taskId)
+      .map(current => liveSnapshot(current, serverTime, projection, known[current.assignmentId]));
+  }
+
+  function taskEventSnapshot(taskId: string, terminal?: LiveDispatch) {
+    const state = store.taskStatus(taskId);
+    const now = Date.now();
+    let access = eventResumeRevisions.get(state.projectId);
+    if (!access || now - access.checkedAt >= 1500) {
+      access = { checkedAt: now, revision: taskResumeAccess(state.projectId).resumeRevision };
+      cacheToolSnapshot(eventResumeRevisions, state.projectId, access);
+    }
+    const serverTime = new Date(now).toISOString();
+    return {
+      type: "snapshot", version: state.version, active: state.active,
+      resumeRevision: access.revision,
+      liveAssignments: taskLiveSnapshots(taskId, serverTime, "parts"),
+      ...(terminal ? { terminalAssignments: [liveSnapshot(terminal, serverTime, "parts")] } : {}),
+    };
+  }
+
+  function notifyTaskEvent(taskId: string, terminal?: LiveDispatch) {
+    if (closing || !taskEvents?.hasSubscribers(taskId)) return;
+    function publish() {
+      if (!taskEvents?.hasSubscribers(taskId)) return;
+      try {
+        taskEvents.publish(taskId, taskEventSnapshot(taskId, terminal), { terminal: terminal !== undefined });
+      } catch (error) {
+        app.log.warn({ err: error, taskId }, "无法读取任务实时快照");
+      }
+    }
+    const queued = eventTimers.get(taskId);
+    if (terminal) {
+      clearTimeout(queued);
+      eventTimers.delete(taskId);
+      publish();
+    } else if (!queued) {
+      eventTimers.set(taskId, setTimeout(() => {
+        eventTimers.delete(taskId);
+        publish();
+      }, 80).unref());
+    }
+  }
+
   async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
     const { assignmentId } = assignment;
     const stopController = new AbortController();
     const current: LiveDispatch = {
       taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
-      revision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", stopController,
+      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", parts: [], stopController,
     };
     live.set(assignmentId, current);
+    const notify = () => notifyTaskEvent(assignment.taskId);
+    const reportChange = () => { current.revision++; notify(); };
+    notify();
     let accepting = true;
     let result: Awaited<ReturnType<typeof runTool>>;
     let scope: string;
@@ -679,12 +804,25 @@ export function createApp(config: ServiceConfig, options: {
         onSession: sessionId => {
           store.setExecutionSession(assignmentId, sessionId, scope);
           markLiveSession(sessionId);
+          notify();
         },
-        onReady: () => store.setRunning(assignmentId),
-        onStage: stage => { if (accepting) current.stage = stage; },
-        onVisibleText: chunk => { if (accepting) appendLiveText(current, chunk); },
-        onActivity: activity => { if (accepting) current.activity = activity; },
-        onLiveTelemetry: sample => { if (accepting) current.telemetry = sample; },
+        onReady: () => { store.setRunning(assignmentId); notify(); },
+        onStage: stage => {
+          if (accepting && current.stage !== stage) { current.stage = stage; reportChange(); }
+        },
+        onVisibleText: (chunk, messageId) => {
+          if (!accepting) return;
+          const revision = current.revision;
+          appendLiveText(current, chunk, messageId);
+          if (current.revision !== revision) notify();
+        },
+        onActivity: activity => { if (accepting) { appendLiveActivity(current, activity); notify(); } },
+        onActivitiesTruncated: () => {
+          if (!accepting || current.activitiesTruncated) return;
+          current.activitiesTruncated = true;
+          reportChange();
+        },
+        onLiveTelemetry: sample => { if (accepting) { current.telemetry = sample; reportChange(); } },
         onTelemetry: sample => { telemetry = sample; },
         onResumeFailure: diagnostic => {
           resumeConflict = diagnostic.kind === "thread_active_writer" &&
@@ -714,6 +852,7 @@ export function createApp(config: ServiceConfig, options: {
           stopped ? "interrupted" : "failed", resumeConflict);
         live.delete(assignmentId);
       });
+      notifyTaskEvent(assignment.taskId, current);
       push.wake();
       return;
     }
@@ -721,7 +860,7 @@ export function createApp(config: ServiceConfig, options: {
     current.stopController = undefined;
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     await retryBusy(() => {
-      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence);
+      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries);
       if (collectDiffs && result.diffCandidates) {
         if (handoffCandidates.size >= candidateAssignmentsLimit) {
           const oldest = handoffCandidates.keys().next();
@@ -732,6 +871,7 @@ export function createApp(config: ServiceConfig, options: {
       }
       live.delete(assignmentId);
     });
+    notifyTaskEvent(assignment.taskId, current);
     push.wake();
   }
 
@@ -863,6 +1003,7 @@ export function createApp(config: ServiceConfig, options: {
       if (closing) throw new RequestError(503, "工作机调度不可用");
       return action();
     });
+    if (typeof result.body.taskId === "string") notifyTaskEvent(result.body.taskId);
     schedule();
     return result;
   }
@@ -962,6 +1103,7 @@ export function createApp(config: ServiceConfig, options: {
       sessionPreview: true,
       sessionTelemetry: true,
       assignmentStopping: true,
+      ...(taskEvents ? { taskEvents: true } : {}),
       projects: entries.map(project => {
         const { id, name, previousId, archived } = project;
         return { id, name, ...(previousId ? { previousId } : {}), ...(archived ? { archived } : {}),
@@ -1174,7 +1316,7 @@ export function createApp(config: ServiceConfig, options: {
     return reply.code(receipt.status).send(receipt.body);
   });
 
-  app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string } }>(
     "/api/tasks/:id/status", async (request, reply) => {
       requireTrustedRead(request);
       reply.header("Cache-Control", "no-store");
@@ -1188,33 +1330,29 @@ export function createApp(config: ServiceConfig, options: {
         access = taskResumeAccess(state.projectId);
       }
       const status = { version: state.version, active: state.active, resumeRevision: access.resumeRevision };
-      const { liveRevisions } = request.query;
+      const { liveRevisions, liveParts } = request.query;
+      const projection = typeof liveParts === "string" ? "parts" : "legacy";
+      const revisions = projection === "parts" ? liveParts : liveRevisions;
       let known: Record<string, unknown> = {};
-      if (typeof liveRevisions === "string") {
+      if (typeof revisions === "string") {
         try {
-          const parsed = JSON.parse(liveRevisions);
+          const parsed = JSON.parse(revisions);
           if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) known = parsed;
         } catch {
-          // Return previews in full when the client's revision hints are invalid.
+          // Send the full projection when the client's revision hints are invalid.
         }
       }
-      const serverTime = new Date().toISOString();
-      const snapshots = [];
-      for (const current of live.values()) {
-        if (current.taskId !== id) continue;
-        const { assignmentId, stage, startedAt, revision, truncated, preview, activity, telemetry, stopRequested } = current;
-        const unchanged = known[assignmentId] === revision;
-        snapshots.push({
-          assignmentId, stage, startedAt, revision, truncated, serverTime,
-          ...(activity ? { activity } : {}),
-          ...(telemetry ? { telemetry } : {}),
-          ...(stopRequested ? { stopRequested } : {}),
-          ...(unchanged ? {} : { preview }),
-        });
-      }
-      return { ...status, liveAssignments: snapshots };
+      return { ...status, liveAssignments: taskLiveSnapshots(id, new Date().toISOString(), projection, known) };
     },
   );
+  if (taskEvents) {
+    app.get<{ Params: { id: string } }>("/api/tasks/:id/events", { exposeHeadRoute: false }, async (request, reply) => {
+      requireTrustedRead(request);
+      const { id } = request.params;
+      taskEvents.subscribe(id, reply, () => taskEventSnapshot(id));
+      return reply;
+    });
+  }
   app.post("/api/task-history/search", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     if (closing) return reply.code(503).send({ error: "工作机正在停止" });
@@ -1547,6 +1685,8 @@ export function createApp(config: ServiceConfig, options: {
     // Stop only after the receipt commits, and only signal this exact execution.
     if (current?.stopController && !current.stopRequested) {
       current.stopRequested = true;
+      current.revision++;
+      notifyTaskEvent(current.taskId);
       current.stopController.abort();
     }
     return reply.code(receipt.status).send(receipt.body);
@@ -1588,6 +1728,9 @@ export function createApp(config: ServiceConfig, options: {
   });
   app.addHook("preClose", async () => {
     closing = true;
+    taskEvents?.close();
+    for (const timer of eventTimers.values()) clearTimeout(timer);
+    eventTimers.clear();
     for (const current of live.values()) current.stopController?.abort();
     remoteStartup?.abort();
     closeRemote();

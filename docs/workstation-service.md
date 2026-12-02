@@ -16,11 +16,14 @@
 | POST /api/tasks | projectId、toolId、instruction，可选 sessionId 用于继续所选会话。首条指令保存为原始目标。在同一事务内创建任务、排队派发和回执，提交后返回 201、taskId、assignmentId。 |
 | POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
 | POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。分叉来源限同任务、同工具和同一配置作用域的恢复失败派发。工作机使用该派发记录的原会话，支持时创建分支。已保存的分支可用于重试。受理返回 201。 |
-| GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与正文。 |
-| GET /api/tasks/{id}/status | 返回与详情对应的 version、active 和该任务所有执行中派发的 `liveAssignments`。版本提示通过 `liveRevisions` 省略未变化的预览正文。浏览器在版本变化时重读详情。 |
+| GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
+| GET /api/tasks/{id}/status | 返回 `version`、`resumeRevision`、`active` 与执行中的 `liveAssignments`。新版客户端传 `liveParts`，其值为派发 ID 到已缓存 `partsRevision` 的 JSON 对象，首次传 `{}`。响应仅在部件版本变化时发 `parts`。旧客户端收到 `preview`，可用 `liveRevisions` 省略未变化的预览。详情版本或续接能力变化时重读详情。 |
+| GET /api/tasks/{id}/events | 可选的任务级 SSE 订阅，传送同一任务内并行派发的实时快照与有界终态过程。断开订阅不停止执行。 |
 | GET /api/commands/{requestId} | 以当前登录身份查询已提交回执；查询不到时，客户端可用原请求标识和原内容重新提交。 |
 | POST /api/assignments/{id}/stop | 空 JSON 对象，为当前正在启动或执行的派发请求停止。返回 202、taskId、assignmentId。随后查询派发状态以确认停止结果。 |
 | POST /api/assignments/{id}/resolve | 操作者提交核对说明并确认旧执行已停止。满足条件后，派发记为 interrupted，释放该会话。 |
+
+任务级 SSE 默认关闭。在工作机配置设置 `"taskEvents": true` 后可试用。远端入口需要允许该路由并逐帧转发。旧入口或连续连接失败时界面自动回到轮询。可用 URL 参数 `live=poll` 强制使用轮询。正式交付与停机状态仍以工作机记录为准。
 
 交接请求示例，工具名可替换：
 

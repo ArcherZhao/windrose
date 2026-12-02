@@ -1,0 +1,233 @@
+.dispatch-form {
+  container-type: inline-size;
+}
+
+.windrose-prompt.composer-editor {
+  gap: 0;
+  align-items: stretch;
+  border-radius: 18px;
+  background: var(--panel);
+  opacity: 1;
+}
+
+.windrose-prompt > .composer-input {
+  display: grid;
+  min-width: 0;
+  width: 100%;
+}
+
+.windrose-prompt .composer-input textarea {
+  height: 54px;
+  min-height: min(48px, 29dvh);
+  max-height: min(164px, 29dvh);
+  padding: 12px 14px 3px;
+  color: var(--text);
+  box-shadow: none;
+}
+
+@supports (field-sizing: content) {
+  .windrose-prompt .composer-input textarea { height: auto; }
+}
+
+@layer windrose {
+  .composer-editor:focus-within { border-color: #9387bb; }
+  .composer-input textarea { line-height: 1.55; }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .windrose-prompt .composer-input textarea { font-size: 16px; }
+}
+
+.windrose-prompt .composer-toolbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: end;
+  min-width: 0;
+  gap: 6px;
+  padding: 5px 8px 7px;
+}
+
+.windrose-prompt .composer-settings {
+  display: flex;
+  align-items: center;
+  justify-content: end;
+  gap: 4px;
+  min-width: 0;
+}
+
+.windrose-prompt .composer-settings > .composer-control {
+  min-width: 0;
+  max-width: min(7rem, 100%);
+}
+
+.windrose-prompt .composer-settings :is(.model-picker-toggle, select) {
+  height: var(--composer-control-height);
+  min-height: var(--composer-control-height);
+  max-width: 100%;
+  border-color: transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.windrose-prompt .composer-settings :is(.model-picker-toggle, select):is(:focus-visible, :hover) {
+  background: var(--raised);
+  color: var(--text);
+}
+
+.windrose-prompt .composer-settings select {
+  width: auto;
+  padding-inline: 5px;
+  text-overflow: ellipsis;
+}
+
+.windrose-prompt .composer-settings .model-picker {
+  max-width: min(16rem, 100%);
+}
+
+.windrose-prompt .composer-target {
+  order: -1;
+  max-width: 12rem;
+  margin-inline: 0 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--muted);
+  font-size: .76rem;
+}
+
+.windrose-prompt .composer-submit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.windrose-prompt .composer-toolbar .composer-icon-button {
+  flex: none;
+  width: var(--composer-control-height);
+  height: var(--composer-control-height);
+  min-height: var(--composer-control-height);
+  padding: 0;
+  border-radius: 50%;
+}
+
+.windrose-prompt .prompt-add {
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.windrose-prompt .send-button:is([data-state="queued"], [data-state="starting"], [data-state="running"]) {
+  background: var(--warning);
+  color: #342418;
+}
+
+.windrose-prompt .send-button:is([data-state="queued"], [data-state="starting"], [data-state="running"]):not(:disabled):hover {
+  background: #f5cda9;
+}
+
+.windrose-prompt .send-button[aria-busy="true"] {
+  background: var(--raised);
+  color: var(--accent);
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .windrose-prompt .send-button[aria-busy="true"] svg { animation: spin .85s linear infinite; }
+}
+
+.windrose-prompt .composer-settings .composer-icon-button {
+  border-color: transparent;
+}
+
+.windrose-prompt .composer-attachments {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  padding: 7px 8px 0;
+}
+
+.windrose-prompt .composer-attachment {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  min-height: 40px;
+  padding-inline: 5px;
+  background: var(--surface);
+}
+
+.windrose-prompt .composer-attachment [data-slot="attachment-content"] {
+  max-width: 16rem;
+}
+
+.windrose-prompt .composer-attachment [data-slot="attachment-action"] {
+  min-height: 28px;
+  width: 28px;
+  padding: 0;
+  color: var(--muted);
+}
+
+.windrose-prompt .composer-thumbnail {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.windrose-prompt-menu [role="menuitem"] {
+  min-height: 32px;
+}
+
+.dispatch-form > .composer-source {
+  padding: 0 1px 6px;
+}
+
+.dispatch-form > .composer-source > .source {
+  align-items: center;
+  padding: 4px 6px 4px 9px;
+}
+
+.dispatch-form > .composer-source > .source > div:first-child {
+  min-width: 0;
+}
+
+.dispatch-form > .composer-source > .source > div:first-child > a {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: bottom;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (max-width: 560px) {
+  .windrose-prompt .model-picker-setting { display: none; }
+}
+
+@container (max-width: 350px) {
+  .windrose-prompt .composer-settings {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    justify-content: start;
+  }
+  .windrose-prompt .prompt-add {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .windrose-prompt .composer-submit {
+    grid-column: 3;
+    grid-row: 1;
+  }
+  .windrose-prompt .composer-settings .model-picker {
+    max-width: min(12rem, 100%);
+  }
+  .windrose-prompt .composer-target {
+    order: 0;
+    max-width: 5rem;
+    margin-inline: auto 0;
+  }
+}
+
+@media (pointer: coarse) {
+  .windrose-prompt-menu [role="menuitem"] { min-height: 44px; }
+  .windrose-prompt .composer-attachment [data-slot="attachment-action"] { min-height: 44px; width: 44px; }
+}

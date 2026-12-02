@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { inputImageByteLimit, readInputImage } from "../../src/server/input-image.ts";
-import { instructionLimit } from "./composer-input.jsx";
+import { instructionLimit } from "./composer-draft.js";
 import { pwaRuntime } from "./pwa-runtime.js";
 
 function keyBytes(value) {
