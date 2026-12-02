@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import { createECDH, randomBytes, randomUUID } from "node:crypto";
+import { Resolver } from "node:dns/promises";
+import { EventEmitter } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
+import https from "node:https";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import { generateVAPIDKeys } from "web-push";
 import { createApp, type ServiceConfig } from "./main.ts";
-import { createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
+import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import type { PushEvent } from "./push-store.ts";
 import { Store } from "./store.ts";
 
@@ -50,6 +55,71 @@ async function until(check: () => boolean | Promise<boolean>) {
   }
   assert.fail("未观察到预期推送或服务器状态");
 }
+
+function sendFixturePush(transport: PushTransport) {
+  const subscription = device("本机设备");
+  const event = { eventId: randomBytes(16).toString("hex"), type: "succeeded", taskId: randomUUID(), assignmentId: randomUUID() } as const;
+  return transport({ ...event, subscriptionId: randomUUID(), endpoint: subscription.endpoint,
+    ...subscription.keys, expiresAt: Date.now() + 60_000, attempts: 0 }, event, generateVAPIDKeys(),
+    "mailto:operator@example.test", AbortSignal.timeout(3000));
+}
+
+test("指定推送 DNS 时优先使用公网 IPv4，仅在需要时等待 IPv6", async t => {
+  const pendingIPv6 = Promise.withResolvers<string[]>();
+  let resolve4 = async () => ["10.0.0.5", "8.8.8.8"];
+  let resolve6 = () => pendingIPv6.promise;
+  t.mock.method(Resolver.prototype, "resolve4", () => resolve4());
+  t.mock.method(Resolver.prototype, "resolve6", () => resolve6());
+  const connections: Array<{ address: string | object; family: number | undefined }> = [];
+  const request = t.mock.method(https, "request", (endpoint: URL, options: https.RequestOptions,
+    respond: (response: { statusCode: number; destroy(): void }) => void) => {
+    const outgoing = new EventEmitter();
+    return Object.assign(outgoing, { end() {
+      options.lookup!(endpoint.hostname, {}, (error, address, family) => {
+        if (error) outgoing.emit("error", error);
+        else {
+          connections.push({ address, family });
+          respond({ statusCode: 201, destroy() {} });
+        }
+      });
+    } });
+  });
+  syncBuiltinESMExports();
+  try {
+    const transport = createBrowserPushTransport("8.8.8.8");
+    const first = sendFixturePush(transport);
+    await nextTurn();
+    try {
+      assert.deepEqual(connections.slice(), [{ address: "8.8.8.8", family: 4 }]);
+    } finally {
+      pendingIPv6.reject(new Error("AAAA 查询失败"));
+      assert.equal(await first, 201);
+    }
+
+    resolve4 = async () => ["10.0.0.5"];
+    resolve6 = async () => ["::1", "2606:4700:4700::1111"];
+    assert.equal(await sendFixturePush(transport), 201);
+    assert.deepEqual(connections.at(-1), { address: "2606:4700:4700::1111", family: 6 });
+
+    resolve4 = async () => { throw new Error("A 查询失败"); };
+    assert.equal(await sendFixturePush(transport), 201);
+    assert.deepEqual(connections.at(-1), { address: "2606:4700:4700::1111", family: 6 });
+
+    resolve6 = async () => { throw new Error("AAAA 查询失败"); };
+    await assert.rejects(sendFixturePush(transport), /推送服务未解析到公网地址/);
+    assert.equal(connections.length, 3);
+  } finally {
+    request.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("指定推送 DNS 时仍拒绝非公网地址", async t => {
+  const resolve4 = t.mock.method(Resolver.prototype, "resolve4", async () => ["10.0.0.5"]);
+  t.mock.method(Resolver.prototype, "resolve6", async () => ["::1"]);
+  await assert.rejects(sendFixturePush(createBrowserPushTransport("8.8.8.8")), /推送服务未解析到公网地址/);
+  assert.deepEqual(resolve4.mock.calls[0]?.arguments, ["fcm.googleapis.com"]);
+});
 
 test("工作机推送订阅同源、可撤销、只返回公开信息且重启保留 VAPID", async t => {
   const base = await fixture(t);

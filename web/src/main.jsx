@@ -3,6 +3,7 @@ import ChevronLeft from "lucide-react/icons/chevron-left";
 import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
+import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
@@ -68,6 +69,8 @@ function historyFromLocation() {
 
 const overviewLink = "/";
 const chooseWorkstationLink = "/?new=choose";
+const searchShortcut = "Meta+K Control+K";
+const searchShortcutLabel = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl+K";
 
 function workspaceView(gateway = false) {
   const query = new URLSearchParams(location.search);
@@ -629,7 +632,7 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
 function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
-  pending, overviewTasks, taskFilter, taskSearch, queueOpen, onQueueToggle, overviewQueuedCount }) {
+  workstationActive, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen, onQueueToggle, overviewQueuedCount }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink } = workstation;
   const groups = new Map();
@@ -653,8 +656,10 @@ function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstr
           onClick={event => followLink(event, onOpenOverview)}>
           <LayoutDashboard size={16} aria-hidden="true" />总览
         </a>
-        <button type="button" className="quiet task-history-trigger" onClick={onSearchOverview}>
-          <Search size={16} aria-hidden="true" />搜索任务
+        <button type="button" className="quiet task-history-trigger" onClick={onSearchOverview}
+          aria-keyshortcuts={overviewActive ? searchShortcut : undefined}>
+          <Search size={16} aria-hidden="true" />跨机搜索
+          {overviewActive && <kbd aria-hidden="true">{searchShortcutLabel}</kbd>}
         </button>
         <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, onNewTask)}
           aria-current={!overviewActive && !taskId && !toolsPage ? "page" : undefined}>
@@ -667,8 +672,9 @@ function TaskSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstr
         {onManageProjects && <button type="button" className="tools-nav project-manager-trigger" aria-haspopup="dialog"
           onClick={onManageProjects}><FolderOpen size={16} aria-hidden="true" />项目管理</button>}
         <button type="button" className="quiet task-history-trigger" aria-haspopup="dialog"
-          aria-keyshortcuts="Meta+K Control+K" onClick={onOpenHistory}>
-          <History size={16} aria-hidden="true" />任务历史
+          aria-keyshortcuts={workstationActive ? searchShortcut : undefined} onClick={onOpenHistory}>
+          <History size={16} aria-hidden="true" />{historyTitle}
+          {workstationActive && <kbd aria-hidden="true">{searchShortcutLabel}</kbd>}
         </button>
         {taskFilter}
       </div>
@@ -1768,6 +1774,8 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
     : { state: "connecting", label: "正在连接" };
   usePwaBadge(workstation, bootstrap, connection);
   const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
+  const projectLabel = projectId ? projectNames.get(projectId) ?? projectId : null;
+  const historyTitle = workstation.instanceId ? "当前工作机历史" : "本机历史";
   const records = useMemo(() => task?.assignments.map(item => {
     if (item.bodiesLoaded !== false) return item;
     const entry = historyBodies.get(item.assignmentId);
@@ -2008,6 +2016,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
         onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
+        workstationActive={visible} historyTitle={historyTitle}
         pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch}
         queueOpen={queueOpen} onQueueToggle={setQueueOpen}
         overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
@@ -2031,18 +2040,25 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
                 <PanelLeft size={14} aria-hidden="true" />任务
               </button>
             </div>
-            <div className="workspace-heading">
-              <p className="workspace-project">
-                {projectId ? projectNames.get(projectId) ?? projectId : toolsPage ? "设置与状态" : "任务工作台"}
-              </p>
-              {toolsPage && <h1 className="workspace-title">工具中心</h1>}
-              {taskId && <h1 ref={taskHeading} className="workspace-title" tabIndex={-1} title={taskTitle}>{taskTitle ?? "任务详情"}</h1>}
-              {!toolsPage && !taskId && <h1 className="workspace-title">新任务</h1>}
+            {taskId ? <div className="workspace-heading">
+              <h1 ref={taskHeading} className="workspace-title" tabIndex={-1} title={taskTitle}>{taskTitle ?? "任务详情"}</h1>
+              <div className="workspace-task-context">
+                {projectLabel && <>
+                  <span className="workspace-project" title={projectLabel}>{projectLabel}</span>
+                  <span aria-hidden="true">·</span>
+                </>}
+                <span className="workspace-task-target" title={targetLabel}>
+                  <Monitor size={13} aria-hidden="true" /><span>{targetLabel}</span>
+                </span>
+              </div>
+            </div> : <div className="workspace-heading">
+              <p className="workspace-project">{projectLabel ?? (toolsPage ? "设置与状态" : "任务工作台")}</p>
+              <h1 className="workspace-title">{toolsPage ? "工具中心" : "新任务"}</h1>
               <span className="workspace-target-tag" title={targetLabel}>{targetLabel}</span>
-            </div>
+            </div>}
             <div className="workspace-meta">
               {taskStatus && <StatusBadge state={taskStatus} />}
-              <PwaNotifications workstation={workstation} api={api} />
+              <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />
             </div>
           </div>
         </header>
@@ -2144,7 +2160,7 @@ function App({ client, name, directory, loadDirectory, onSwitch, localEntry, reo
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
         onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}
       <TaskHistory open={historyOpen} onClose={closeTaskHistory} request={api} localRelay={Boolean(workstation.targetBinding)}
-        projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
+        title={historyTitle} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
     </>
   );
@@ -2501,7 +2517,9 @@ export function Workspace() {
     const existing = workstations.find(item => item.key === lastNewTarget.current?.workstation.storageKey(""));
     if (existing && canOpenNewTask(existing) && [...clientFor(existing.workstation).drafts.current.keys()]
       .some(key => key.startsWith('["project",'))) return existing;
-    return null;
+    if (!directory?.instances || directory.retry || directoryRequest.current || workstations.length !== 1) return null;
+    const [only] = workstations;
+    return reachability.get(only.key) === "online" ? only : null;
   }
 
   function openNewTask(entry, { projectId, instruction, fromChooser = false } = {}) {
@@ -2683,8 +2701,10 @@ export function Workspace() {
           onClick={event => followLink(event, openOverview)}>
           <LayoutDashboard size={16} aria-hidden="true" />总览
         </a>
-        <button type="button" className="quiet task-history-trigger" onClick={searchOverview}>
-          <Search size={16} aria-hidden="true" />搜索任务
+        <button type="button" className="quiet task-history-trigger" onClick={searchOverview}
+          aria-keyshortcuts={showOverview ? searchShortcut : undefined}>
+          <Search size={16} aria-hidden="true" />跨机搜索
+          {showOverview && <kbd aria-hidden="true">{searchShortcutLabel}</kbd>}
         </button>
         <a href={newTaskHref} className="new-task-button" onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
           <Plus size={16} aria-hidden="true" />新任务
@@ -2711,7 +2731,7 @@ export function Workspace() {
       </div>}
       <WorkspaceOverview workstations={workstations} active={showOverview} chooserActive={showPicker} onOpenTask={openOverviewTask}
         selection={overviewSelection} onSelectionChange={setOverviewSelection}
-        onNewTask={() => openNewTask(overviewNewTaskEntry())}
+        onNewTask={() => openNewTask(newTaskEntry)}
         taskHref={taskHref} searchFocus={searchFocus} directoryMessage={directory?.message}
         refreshKey={refreshKey} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
     </main>

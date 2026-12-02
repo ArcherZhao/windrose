@@ -71,6 +71,8 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 
 工作机使用远程 HTTPS 来源作为推送联系地址，也可在 `windrose.local.json` 中用 `pushVapidSubject` 指定自己的 HTTPS URL 或 `mailto:` 联系邮箱。纯本机使用时，配置联系地址后即可启用通知。缺少有效地址时暂停推送，已有设备订阅可在工作台撤销。
 
+系统 DNS 为推送服务返回代理合成地址时，可用 `pushDnsServer` 指定一个能返回公网地址的 DNS 服务器 IP。此设置只用于工作机发送 Web Push。
+
 `approvalPushNotifications` 默认关闭。确认远程入口的工作机实例 ID 稳定且不可复用，再和 `remoteToolApprovals` 一起启用。每台设备需在远程工作台单独开启审批通知。 [通知部署、回退与验收](docs/workstation-follow-up-plan.md#手机通知)
 
 回退前，在投递工作机配置 `pushNotifications: false` 并重启工作台服务以停发。本机回退到早于 PWA 的构建前，保留 `web/public/pwa/retire-worker.mjs`、`retire.html` 和 `retire.mjs`。旧版构建完成后，将前者复制为 `dist/sw.js`，后两者复制到 `dist/pwa/`。浏览器从对应入口的 `/pwa/retire.html` 清理后台注册，保留草稿和待核对记录。
@@ -91,7 +93,7 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 - `pnpm run smoke:workstation deepseek` 或 `pnpm run smoke:workstation antigravity` 验证该工具的真实答复能通过 HTTP 入库。可用 `WINDROSE_CONFIG` 读取本机工具配置，或通过 `WINDROSE_SMOKE_CODEX`、`WINDROSE_SMOKE_HERMES`、`WINDROSE_SMOKE_DEEPSEEK`、`WINDROSE_SMOKE_ANTIGRAVITY` 覆盖对应工具路径。
 - `pnpm run smoke:tools` 仅验证 Codex 和 Hermes 的 ACP 调用，便于隔离定位工具问题。
 
-[接口和状态](docs/workstation-service.md)
+[接口和状态](docs/workstation-service.md) · [发展路线图与双工作机远程验收](docs/roadmap.md)
 
 ## 贡献与许可证
 

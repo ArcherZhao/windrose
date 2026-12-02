@@ -141,18 +141,32 @@ function ConfigurationSelect({ label, option, value, defaultLabel, disabled, onC
   </label>;
 }
 
-function ReasoningOptions({ option, value, defaultLabel, disabled, needsModel, onChange }) {
+const reasoningInitials = new Map(Object.entries({
+  none: "N", minimal: "Min", low: "L", medium: "M", high: "H", xhigh: "XH", extrahigh: "XH", max: "Max", ultra: "U",
+}));
+
+function shortReasoning(value, label = value) {
+  const words = value?.match(/[\p{L}\p{N}]+/gu) ?? [];
+  const known = reasoningInitials.get(words.join("").toLowerCase());
+  const letters = label?.match(/[\p{L}\p{N}]+/gu) ?? words;
+  return known ?? letters.slice(0, 3).map(word => Array.from(word)[0].toUpperCase()).join("");
+}
+
+function ReasoningOptions({ option, value, defaultLabel, observedValue, disabled, needsModel, onChange }) {
   const groupName = useId();
-  return <fieldset className="model-reasoning-options" disabled={disabled || needsModel}>
-    <legend>推理强度</legend>
+  const observedLabel = optionLabel(option, observedValue) ?? observedValue;
+  const choices = [{ value: "", label: [defaultLabel, observedLabel].filter(Boolean).join(" · "),
+    text: [defaultLabel, shortReasoning(observedValue, observedLabel)].filter(Boolean).join(" · ") }, ...option.choices];
+  return <fieldset className="model-reasoning-options" aria-label="推理强度" disabled={disabled || needsModel}>
+    <legend>推理</legend>
     <div className="model-reasoning-radios">
-      {[{ value: "", label: defaultLabel }, ...option.choices].map(choice => <label key={choice.value}>
-        <input type="radio" name={groupName} value={choice.value} checked={value === choice.value}
+      {choices.map(choice => <label key={choice.value} title={choice.label}>
+        <input type="radio" name={groupName} value={choice.value} checked={value === choice.value} aria-label={choice.label}
           onChange={event => onChange(event.target.value)} />
-        <span>{choice.label}</span>
+        <span>{choice.text ?? (shortReasoning(choice.value, choice.label) || choice.label)}</span>
       </label>)}
     </div>
-    {needsModel && <small>选择模型后可调整推理强度。</small>}
+    {needsModel && <small>先选模型。</small>}
   </fieldset>;
 }
 
@@ -234,7 +248,7 @@ function ComposerContextProgress({ context }) {
 
 function FastModeButton({ enabled, disabled, detail, onClick }) {
   const label = enabled ? "关闭快速模式" : "开启快速模式";
-  return <button type="button" className="quiet composer-fast-mode" aria-label={label} aria-pressed={enabled}
+  return <button type="button" className="quiet composer-fast-mode composer-icon-button" aria-label={label} aria-pressed={enabled}
     title={detail ? `${label} · ${detail}` : label} disabled={disabled} onClick={onClick}>
     <Zap size={16} aria-hidden="true" />
   </button>;
@@ -348,7 +362,7 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
     setExtraValues(previous => previous["fast-mode"] ? { "fast-mode": previous["fast-mode"] } : {});
   }
 
-  const defaultLabel = resuming ? "沿用会话设置" : "项目或工具默认";
+  const defaultLabel = resuming ? "当前" : "默认";
   const changingSessionModel = resuming && modelId && modelId !== settings?.modelId;
   const observedModel = resuming ? settings?.modelId : catalog?.model?.currentValue;
   const observedReasoning = resuming && !changingSessionModel ? settings?.reasoningEffort
@@ -379,23 +393,20 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
   }, [onValidation, scope, validation]);
   const missingValue = catalog ? "工具未上报" : loading ? "读取中" : "未识别";
   const observedModelLabel = optionLabel(models, observedModel) || observedModel;
+  const defaultModelLabel = [defaultLabel, (resuming || !modelId) && observedModelLabel].filter(Boolean).join(" · ");
   const observedReasoningLabel = optionLabel(reasoning, observedReasoning) || observedReasoning;
-  const modelLabel = modelId ? selectionLabels.model ?? modelId : observedModelLabel || (resuming ? "沿用模型" : "默认模型");
-  const reasoningLabel = reasoningEffort ? selectionLabels.reasoning ?? reasoningEffort : observedReasoningLabel || missingValue;
-  const visibleExtras = chosenExtras.filter(([id]) => id !== "fast-mode");
+  const modelLabel = modelId ? selectionLabels.model ?? modelId : observedModelLabel || (resuming ? "当前模型" : "默认模型");
+  const reasoningValue = reasoningEffort || observedReasoning;
+  const reasoningLabel = reasoningEffort ? selectionLabels.reasoning ?? reasoningEffort : observedReasoningLabel;
+  const reasoningShort = shortReasoning(reasoningValue, reasoningLabel);
   const customSpeedLabel = speed && !binarySpeed && speedValue ? optionLabel(speed, speedValue) ?? speedValue : null;
-  const visibleSettings = [{ id: "reasoningEffort", label: `推理强度 ${reasoningLabel}` },
-    ...(customSpeedLabel ? [{ id: "fast-mode", label: `速度 ${customSpeedLabel}` }] : []),
-    ...visibleExtras.map(([id]) => ({ id, label: selectionLabels.extras[id] }))];
-  const label = ["模型与推理", modelLabel, ...visibleSettings.map(item => item.label)].join(" · ");
+  const dispatchOptionLabels = [customSpeedLabel && `速度 ${customSpeedLabel}`,
+    ...chosenExtras.filter(([id]) => id !== "fast-mode").map(([id]) => selectionLabels.extras[id])].filter(Boolean);
+  const label = ["模型与推理", `推理 ${reasoningLabel || missingValue}`, modelLabel, ...dispatchOptionLabels].join(" · ");
   const speedDetail = canSwitchSpeed
     ? optionLabel(speed, speedValue) || (!speedValue ? "工具未上报" : undefined)
     : (speedValue || speed || catalog) ? "未识别" : missingValue;
   const context = usage && (!modelId || modelId === usage.modelId) ? usage.context : null;
-  const status = (fastEnabled || validation) && <>
-    {validation && <span role="status">{validation}</span>}
-    {fastEnabled && <FastModeButton enabled disabled={busy || !canSwitchSpeed} detail={speedDetail} onClick={() => changeFastMode(false)} />}
-  </>;
   function close(restoreFocus) {
     setOverlay(null);
     if (restoreFocus) trigger.current?.focus({ preventScroll: true });
@@ -420,15 +431,16 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
       aria-controls={open ? panelId : undefined} disabled={busy}
       aria-label={label} title={label}
       onClick={() => setOverlay(open ? null : "model")}>
-      <span className="model-picker-summary">
-        <span>{modelLabel}</span>
-        {visibleSettings.map(item => <span className="model-picker-setting" key={item.id}>
-          <span aria-hidden="true">· </span>{item.label}
-        </span>)}
-      </span>
+      <span className="model-picker-reasoning" aria-hidden="true">{reasoningShort || "—"} ·</span>
+      <span className="model-picker-summary">{modelLabel}</span>
+      {dispatchOptionLabels.map(option => <span className="model-picker-extras" aria-hidden="true" key={option}>
+        · {option}
+      </span>)}
       <ChevronDown className="model-picker-arrow" size={12} aria-hidden="true" />
     </button>
-    {statusHost && status && createPortal(status, statusHost)}
+    {fastEnabled && <FastModeButton enabled disabled={busy || !canSwitchSpeed} detail={speedDetail}
+      onClick={() => changeFastMode(false)} />}
+    {statusHost && validation && createPortal(<span role="status">{validation}</span>, statusHost)}
     {contextHost && context && createPortal(<ComposerContextProgress context={context} />, contextHost)}
     {modelId && <input type="hidden" name="modelId" value={modelId} />}
     {reasoningEffort && <input type="hidden" name="reasoningEffort" value={reasoningEffort} />}
@@ -448,14 +460,13 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
       </div>
       {(models || reasoning || extras.length > 0) && <div className="model-options-grid">
         {models && <ConfigurationSelect label="模型" option={models} value={modelId} disabled={busy}
-          defaultLabel={resuming ? "沿用会话模型" : !modelId && observedModelLabel ? `${defaultLabel} · ${observedModelLabel}` : defaultLabel}
-          onChange={chooseModel} />}
+          defaultLabel={defaultModelLabel} onChange={chooseModel} />}
         {reasoning && <ReasoningOptions option={reasoning} value={reasoningEffort} disabled={busy}
-          needsModel={needsModel} onChange={setReasoningEffort}
-          defaultLabel={resuming ? changingSessionModel ? "由工具决定" : "沿用会话推理强度" : defaultLabel} />}
+          needsModel={needsModel} onChange={setReasoningEffort} observedValue={observedReasoning}
+          defaultLabel={changingSessionModel ? "默认" : defaultLabel} />}
         {extras.filter(item => item.id !== "fast-mode" || !binarySpeed).map(item => <ConfigurationSelect key={item.id}
           label={extraOptionLabels[item.id] ?? item.label} option={item}
-          value={extraValues[item.id] ?? ""} defaultLabel={resuming ? "保持当前设置" : "工具默认"} disabled={busy || needsModel}
+          value={extraValues[item.id] ?? ""} defaultLabel={defaultLabel} disabled={busy || needsModel}
           onChange={value => setExtraValues(previous => ({ ...previous, [item.id]: value }))} />)}
       </div>}
       {unconfirmedInheritedModel && sessionId && canReadSessionTelemetry &&
@@ -466,9 +477,9 @@ function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open,
         <p className="muted" role="alert">{entry.error.message || "读取工具选项失败"}</p>
         <button type="button" className="quiet" disabled={busy} onClick={() => retryCatalog(value => value + 1)}>重试</button>
       </div> : <>
-        {!models && !reasoning && <p className="muted">模型与推理强度{defaultLabel}。</p>}
-        {models && !reasoning && <p className="muted">推理强度{defaultLabel}。</p>}
-        {!models && reasoning && <p className="muted">模型{defaultLabel}。</p>}
+        {!models && !reasoning && <p className="muted">工具未提供模型与推理选项。</p>}
+        {models && !reasoning && <p className="muted">推理不可调。</p>}
+        {!models && reasoning && <p className="muted">模型不可调。</p>}
       </>}
     </ComposerPopover>}
   </div>;
@@ -891,7 +902,7 @@ export function DispatchForm({
         }}>
         {task && <option value="recent">最近会话</option>}
         <option value="new">新会话</option>
-        <option value="existing">续已有</option>
+        <option value="existing">选择会话</option>
       </select>
     </label>}
     {projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision + ":" + (recovered?.structured ? recovered.key : "")} scope={modelScope}
@@ -1152,7 +1163,7 @@ export function DispatchForm({
         draftRestoreGenerations={draftRestoreGenerations}
         projectId={projectAvailable ? projectId : null} busy={busy} imageCapability={imageCapability} uploadingImage={uploadingImage === draftKey}
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
-        placeholder={action === "续聊" || forkRequested ? "接下来希望工具做什么？" : "希望工具完成什么？"}
+        placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
         contextControls={<>{task && picker}{sessionControls}{dispatchOptions}</>}
         target={!entry && !forkRequested && targetSessionId ? `目标会话 ${targetSessionId}` : null}
         footer={(imageBlocked, hasImage) => <div className="composer-submit">

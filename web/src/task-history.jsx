@@ -54,7 +54,7 @@ function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onN
   </li>;
 }
 
-export function TaskHistory({ open, onClose, request, localRelay, projectNames, toolNames, statusNames, taskHref, onNavigate }) {
+export function TaskHistory({ open, onClose, request, localRelay, title, projectNames, toolNames, statusNames, taskHref, onNavigate }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const list = useRef(null);
@@ -176,7 +176,7 @@ export function TaskHistory({ open, onClose, request, localRelay, projectNames, 
     }}
     onCancel={event => { event.preventDefault(); close(); }}>
     <header className="task-history-header">
-      <h2 id={titleId}>任务历史</h2>
+      <h2 id={titleId}>{title}</h2>
       <button type="button" className="quiet" onClick={close}>关闭历史</button>
     </header>
     <form className="task-history-form" onSubmit={submit}>

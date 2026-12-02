@@ -200,7 +200,11 @@
 }
 
 @container (max-width: 560px) {
-  .windrose-prompt .model-picker-setting { display: none; }
+  .windrose-prompt .model-picker-extras { display: none; }
+}
+
+@container (width > 560px) {
+  .windrose-prompt .composer-settings .model-picker:has(.model-picker-extras) { max-width: min(25rem, 100%); }
 }
 
 @container (max-width: 350px) {

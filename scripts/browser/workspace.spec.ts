@@ -234,6 +234,44 @@ test("iOS 主屏幕模式为页头和抽屉留出顶部空间", async ({ page, r
   await expect(header.locator("details")).toHaveAttribute("open", "");
 });
 
+test("任务页头在窄屏保留两行标题、项目、工作机和通知入口", async ({ page, request }) => {
+  const objective = "核对长任务标题与工作机入口的布局".repeat(8);
+  const taskId = await createDeliveredTask(request, objective);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const header = page.locator(".task-workspace .workspace-topbar");
+  const heading = header.getByRole("heading", { name: objective, exact: true });
+  const context = header.locator(".workspace-task-context");
+  const badge = header.getByText("已交付", { exact: true });
+  const notification = header.locator("summary[aria-label='工作机通知']");
+  await expect(context).toContainText("浏览器测试项目");
+  await expect(context).toContainText("本机工作台");
+  await expect(notification.locator("svg")).toHaveCount(1);
+  await expect(heading).toHaveAttribute("title", objective);
+  const titleLines = () => heading.evaluate(element =>
+    Math.round(element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight)));
+  await expect.poll(titleLines).toBe(2);
+
+  const mobileHeading = (await heading.boundingBox())!;
+  const mobileContext = (await context.boundingBox())!;
+  const mobileNotification = (await notification.boundingBox())!;
+  expect(mobileNotification.y + mobileNotification.height).toBeLessThanOrEqual(mobileHeading.y);
+  expect(mobileHeading.y + mobileHeading.height).toBeLessThanOrEqual(mobileContext.y);
+  await notification.click();
+  await expect(header.getByText("工作机已暂停推送，仍可撤销已有设备。", { exact: true })).toBeVisible();
+  const panel = (await header.locator(".pwa-notification-panel").boundingBox())!;
+  expect(panel.x).toBeGreaterThanOrEqual(0);
+  expect(panel.x + panel.width).toBeLessThanOrEqual(320);
+
+  await notification.click();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const desktopHeading = (await heading.boundingBox())!;
+  const desktopBadge = (await badge.boundingBox())!;
+  const desktopNotification = (await notification.boundingBox())!;
+  expect(desktopHeading.x + desktopHeading.width).toBeLessThan(desktopBadge.x);
+  expect(desktopBadge.x + desktopBadge.width).toBeLessThan(desktopNotification.x);
+});
+
 test("iOS 输入聚焦后工作区跟随键盘造成的视口偏移", async ({ page, request }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
@@ -275,7 +313,7 @@ test("iOS 输入聚焦后工作区跟随键盘造成的视口偏移", async ({ p
   await expect.poll(edges).toEqual({ top: 0, bottom: 844, composerBottom: 844 });
 });
 
-for (const name of ["任务历史", "项目管理"]) {
+for (const name of ["本机历史", "项目管理"]) {
   test(`iOS 键盘打开时${name}的操作留在可视视口`, async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
@@ -283,7 +321,7 @@ for (const name of ["任务历史", "项目管理"]) {
     await page.getByRole("button", { name: "任务列表", exact: true }).click();
     await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("button", { name, exact: true }).click();
     const dialog = page.getByRole("dialog", { name, exact: true });
-    const history = name === "任务历史";
+    const history = name === "本机历史";
     if (!history) await dialog.getByRole("button", { name: "添加项目", exact: true }).click();
     const field = history ? dialog.getByRole("searchbox", { name: "历史关键词" })
       : dialog.getByRole("textbox", { name: "工作目录" });
@@ -1009,7 +1047,7 @@ test("用量浮层随工作台加载，不单独请求可失败的脚本", async
   expect(usageRequests).toBe(0);
 });
 
-test("总览和选机按需加载工作台，首次打开保留指令和焦点", async ({ page }) => {
+test("总览单台在线工作机直达指令，首次进入才加载工作台", async ({ page }) => {
   let contentRequests = 0;
   const content = Promise.withResolvers<void>();
   await page.route(/\/assets\/workstation-content-[^/]+\.js$/, async route => {
@@ -1022,24 +1060,18 @@ test("总览和选机按需加载工作台，首次打开保留指令和焦点",
     await page.goto(origin);
     const overview = page.getByRole("region", { name: "工作机任务总览" });
     await expect(overview.getByRole("button", { name: "本机工作台 在线" })).toBeVisible();
+    await expect(page.getByRole("link", { name: "新任务", exact: true })).toHaveAttribute("href", "/?new");
     expect(contentRequests).toBe(0);
 
     await overview.getByRole("button", { name: "新任务", exact: true }).click();
-    await expect(page).toHaveURL(`${origin}/?new=choose`);
-    const chooser = page.getByRole("group", { name: "工作机", exact: true });
-    const workstation = chooser.getByRole("button", { name: "本机工作台 在线" });
-    const draft = "选机时输入的首份指令";
-    await page.getByRole("textbox", { name: "任务指令", exact: true }).fill(draft);
-    expect(contentRequests).toBe(0);
-
-    await workstation.click();
+    await expect(page).toHaveURL(`${origin}/?new`);
     await expect.poll(() => contentRequests).toBeGreaterThan(0);
     await expect(input(page)).toHaveCount(0);
     content.resolve();
 
-    await expect(page).toHaveURL(`${origin}/?new`);
-    await expect(input(page)).toHaveValue(draft);
     await expect(input(page)).toBeFocused();
+    await expect(page.getByRole("group", { name: "工作机", exact: true })
+      .getByRole("button", { name: "本机工作台 在线" })).toHaveAttribute("aria-pressed", "true");
   } finally {
     content.resolve();
   }
@@ -1103,6 +1135,7 @@ for (const width of [320, 390, 768, 1280]) {
     await chooser.getByRole("button", { name: "测试工作机 6 在线" }).click();
     await expect(page).toHaveURL(`${origin}/w/machine-6/?new`);
     await expect(input(page)).toHaveValue("换工作机时带上这份草稿");
+    await expect(input(page)).toBeFocused();
     await expect(chooser.getByRole("button", { name: "测试工作机 6 在线" })).toHaveAttribute("aria-pressed", "true");
     await expectPickerLayout(chooser, width);
 
@@ -1216,11 +1249,18 @@ test("从任务返回总览时保留搜索结果和原有焦点", async ({ page,
   await createDeliveredTask(request, "一条可以找到的任务");
   let searches = 0;
   page.on("request", request => {
-    if (new URL(request.url()).pathname === "/api/task-history/search") searches++;
+    if (new URL(request.url()).pathname === "/api/task-history/search" && request.postDataJSON()?.query === "可以找到") searches++;
   });
 
   await page.goto(origin);
-  const search = page.getByRole("searchbox", { name: "搜索任务、指令或结果" });
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  const crossSearch = sidebar.getByRole("button", { name: "跨机搜索" });
+  const localHistory = sidebar.getByRole("button", { name: "本机历史" });
+  const search = page.getByRole("search", { name: "跨机搜索" })
+    .getByRole("searchbox", { name: "搜索任务、指令或结果" });
+  await expect(crossSearch).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
+  await page.keyboard.press("Control+k");
+  await expect(search).toBeFocused();
   await search.fill("可以找到");
   await search.press("Enter");
   const results = page.locator('.workspace-overview [aria-label="搜索结果"]');
@@ -1228,10 +1268,60 @@ test("从任务返回总览时保留搜索结果和原有焦点", async ({ page,
   await hit.click();
   await expect(page.getByRole("heading", { name: "一条可以找到的任务" })).toBeVisible();
   await expect(results).toHaveCount(0);
+  await expect(localHistory).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
+  await page.keyboard.press("Control+k");
+  const history = page.getByRole("dialog", { name: "本机历史" });
+  await expect(history.getByRole("searchbox", { name: "历史关键词" })).toBeFocused();
+  await history.getByRole("button", { name: "关闭历史" }).click();
   await page.goBack();
   await expect(search).toHaveValue("可以找到");
   await expect(hit).toBeFocused();
   expect(searches).toBe(1);
+});
+
+test("总览移动端收起筛选，收起后搜索只使用已应用条件", async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await createDeliveredTask(request, "用于筛选的已交付任务");
+  await page.goto(origin);
+  const search = page.getByRole("search", { name: "跨机搜索" });
+  const toggle = search.getByRole("button", { name: "筛选", exact: true });
+  const status = search.getByRole("combobox", { name: "任务状态" });
+  const keyword = search.getByRole("searchbox");
+  const result = page.getByRole("region", { name: "搜索结果" }).getByRole("link", { name: /用于筛选的已交付任务/ });
+  async function submitSearch() {
+    const submitted = page.waitForRequest(req => new URL(req.url()).pathname === "/api/task-history/search");
+    await search.getByRole("button", { name: "搜索", exact: true }).click();
+    return (await submitted).postDataJSON();
+  }
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(status).toBeHidden();
+  await toggle.click();
+  await status.selectOption("failed");
+  await toggle.click();
+  await keyword.fill("用于筛选");
+  expect(await submitSearch()).toEqual({ query: "用于筛选" });
+  await expect(result).toBeVisible();
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
+  await expect(status).toBeVisible();
+  await status.selectOption("succeeded");
+  expect(await submitSearch()).toEqual({ query: "用于筛选", status: "succeeded" });
+  await expect(result).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(toggle).toHaveAccessibleDescription("已交付");
+  await toggle.click();
+  await expect(status).toHaveValue("succeeded");
+  await status.selectOption("failed");
+  await toggle.click();
+  await expect(status).toBeHidden();
+  await keyword.fill("已交付");
+  expect(await submitSearch()).toEqual({ query: "已交付", status: "succeeded" });
+  await expect(result).toBeVisible();
+  await toggle.click();
+  await expect(status).toHaveValue("failed");
+  expect(await submitSearch()).toEqual({ query: "已交付", status: "failed" });
 });
 
 test("跨机项目筛选只搜索项目所在机器并接受空关键词", async ({ page, request }) => {
@@ -1956,7 +2046,7 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
   await page.getByRole("button", { name: "继续此会话", exact: true }).click();
   await page.getByRole("button", { name: /^模型与推理/ }).click();
   const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
-  const inheritedReasoning = reasoning.getByRole("radio", { name: "沿用会话推理强度" });
+  const inheritedReasoning = reasoning.getByRole("radio", { name: "当前", exact: true });
   await expect(inheritedReasoning).toBeVisible();
   await expect(inheritedReasoning).toBeDisabled();
   await expect(inheritedReasoning).toBeChecked();
@@ -1968,6 +2058,77 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
   await expect(page).toHaveURL(`${origin}/?task=${taskId}`);
   await expect(input(page)).toHaveValue("保留这份指令");
   await expect(send(page)).toBeEnabled();
+});
+
+test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档位名称", async ({ page, request }) => {
+  const taskId = await createDeliveredTask(request, "验证默认续聊 compact-settings");
+  await page.route("**/api/sessions/telemetry?**", route => route.fulfill({ json: {
+    modelId: "observed", telemetry: { sessionSettings: {
+      source: "ACP", modelId: "observed", reasoningEffort: "xhigh", fastMode: "on",
+    } },
+  } }));
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "observed", choices: [{ value: "observed", label: "当前测试模型" }] },
+    reasoning: { currentValue: "medium", choices: [
+      { value: "medium", label: "中" }, { value: "xhigh", label: "极高" },
+    ] },
+    extras: [{ id: "fast-mode", currentValue: "off", choices: [
+      { value: "off", label: "普通" }, { value: "on", label: "快速" },
+    ] }],
+  } }));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const toolbar = page.locator(".composer-toolbar");
+  const model = toolbar.getByRole("button", { name: /^模型与推理/ });
+  await expect(model).toHaveText(/XH ·\s*当前测试模型/);
+  await expect(model).toHaveAccessibleName("模型与推理 · 推理 极高 · 当前测试模型");
+  await expect(toolbar.getByRole("button", { name: "关闭快速模式", pressed: true })).toBeVisible();
+
+  await model.click();
+  const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
+  const current = reasoning.getByRole("radio", { name: "当前 · 极高", exact: true });
+  await expect(current).toBeChecked();
+  await expect(current.locator("..", { hasText: "当前 · XH" })).toBeVisible();
+  await expect(reasoning.getByRole("radio", { name: "中", exact: true }).locator("..")).toHaveText("M");
+});
+
+test("自选模型目录不改变默认模型标签，桌面操作栏显示派发模式", async ({ page }) => {
+  const modelChoices = [{ value: "base", label: "项目默认模型" },
+    { value: "chosen", label: "较长的自选模型名称 · 自选模型提供者" }];
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: new URL(route.request().url()).searchParams.get("modelId") ?? "base", choices: modelChoices },
+    reasoning: null,
+    extras: [{ id: "collaboration_mode", currentValue: "default", choices: [
+      { value: "default", label: "常规" }, { value: "plan", label: "计划" },
+    ] }, { id: "fast-mode", currentValue: "off", choices: [
+      { value: "off", label: "普通" }, { value: "on", label: "快速" }, { value: "turbo", label: "极速" },
+    ] }],
+  } }));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const toolbar = page.locator(".composer-toolbar");
+  const trigger = toolbar.getByRole("button", { name: /^模型与推理/ });
+  await trigger.click();
+  const model = page.getByRole("combobox", { name: "模型", exact: true });
+  const defaultOption = model.locator("option[value='']");
+  await expect(defaultOption).toHaveText("默认 · 项目默认模型");
+  await model.selectOption("chosen");
+  await expect(page.getByRole("combobox", { name: "协作模式" })).toBeVisible();
+  await expect(defaultOption).toHaveText("默认");
+  await page.getByRole("combobox", { name: "协作模式" }).selectOption("plan");
+  await page.getByRole("combobox", { name: "速度档" }).selectOption("turbo");
+  await page.getByRole("button", { name: "关闭模型设置" }).click();
+  for (const label of ["协作模式 计划", "速度 极速"]) {
+    const option = trigger.getByText(label);
+    await expect(option).toBeVisible();
+    expect(await option.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  }
+
+  await trigger.click();
+  await model.selectOption("");
+  await expect(defaultOption).toHaveText("默认 · 项目默认模型");
+  await expect(trigger).toContainText("项目默认模型");
 });
 
 const touchLayoutTest = test.extend({ hasTouch: true });
@@ -2255,7 +2416,7 @@ for (const width of [320, 390, 768, 1280]) {
       await page.getByRole("group", { name: "推理强度", exact: true }).getByRole("radio", { name: "高", exact: true }).check();
       await expect(modelOpensAbove).toPass({ timeout: 2_000 });
       const enableFast = page.getByRole("button", { name: "开启快速模式", exact: true });
-      const disableFast = page.getByRole("button", { name: "关闭快速模式", exact: true });
+      const disableFast = page.locator(".composer-toolbar").getByRole("button", { name: "关闭快速模式", pressed: true });
       await enableFast.click();
       await expect(modelPanel).toBeHidden();
       await expect(disableFast).toBeVisible();
@@ -2267,13 +2428,14 @@ for (const width of [320, 390, 768, 1280]) {
       expect(configuredToolbar).toMatchObject({ rows: 2, fits: true, aligned: true });
       expect(configuredToolbar.height).toBeLessThanOrEqual(106);
       expect(configuredToolbar.shortest).toBeGreaterThanOrEqual(44);
-      await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高");
+      await expect(model).toHaveText(/H ·\s*测试模型/);
+      await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型");
       await page.setViewportSize({ width: 1280, height: 800 });
       const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
       await sidebar.getByRole("link", { name: "工具", exact: true }).click();
       await expect(page).toHaveURL(`${origin}/?tools`);
       await sidebar.getByRole("link", { name: /^浮层布局测试/ }).click();
-      await expect(model).toHaveAccessibleName("模型与推理 · 测试模型 · 推理强度 高");
+      await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型");
       await expect(disableFast).toBeVisible();
       await page.setViewportSize({ width, height: 800 });
       await sessionMode(page).selectOption("new");

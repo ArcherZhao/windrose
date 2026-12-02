@@ -1,5 +1,5 @@
 import { ECDH, randomBytes } from "node:crypto";
-import { lookup } from "node:dns";
+import { lookup, Resolver } from "node:dns/promises";
 import { request } from "node:https";
 import { BlockList } from "node:net";
 import { generateRequestDetails, generateVAPIDKeys } from "web-push";
@@ -67,7 +67,34 @@ export type PushTransport = (
   delivery: PushDelivery, event: PushEvent, identity: PushKeys, subject: string, signal: AbortSignal,
 ) => Promise<number>;
 
-export const sendBrowserPush: PushTransport = async (delivery, event, identity, subject, signal) => {
+type PushAddressLookup = (hostname: string) => Promise<{ address: string; family: number } | undefined>;
+
+function isPublicIPv6(address: string) {
+  return globalV6.check(address, "ipv6") && !blockedV6.check(address, "ipv6");
+}
+
+export function createBrowserPushTransport(dnsServer?: string): PushTransport {
+  let resolveAddress: PushAddressLookup = async hostname =>
+    (await lookup(hostname, { all: true, order: "ipv4first" })).find(({ address, family }) =>
+      family === 4 ? !blockedV4.check(address) : isPublicIPv6(address));
+  if (dnsServer) {
+    const resolver = new Resolver({ timeout: 2000, tries: 1 });
+    resolver.setServers([dnsServer]);
+    resolveAddress = async hostname => {
+      // Start both queries, but only wait for AAAA when A has no usable address.
+      const ipv6 = resolver.resolve6(hostname).catch(() => []);
+      const ipv4 = await resolver.resolve4(hostname).catch(() => []);
+      const address4 = ipv4.find(address => !blockedV4.check(address));
+      if (address4) return { address: address4, family: 4 };
+      const address6 = (await ipv6).find(isPublicIPv6);
+      return address6 ? { address: address6, family: 6 } : undefined;
+    };
+  }
+  return (delivery, event, identity, subject, signal) => sendBrowserPush(delivery, event, identity, subject, signal, resolveAddress);
+}
+
+async function sendBrowserPush(delivery: PushDelivery, event: PushEvent, identity: PushKeys, subject: string,
+  signal: AbortSignal, resolveAddress: PushAddressLookup) {
   const endpoint = allowedEndpoint(delivery.endpoint);
   if (!endpoint) return 410;
   const deadline = event.type === "approval" ? approvalCutoff(delivery.expiresAt) : delivery.expiresAt;
@@ -90,14 +117,11 @@ export const sendBrowserPush: PushTransport = async (delivery, event, identity, 
       method: "POST", headers, agent: false, rejectUnauthorized: true, autoSelectFamily: false,
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
       lookup(hostname, _options, callback) {
-        lookup(hostname, { all: true, order: "ipv4first" }, (error, addresses) => {
-          if (error) return callback(error, "", 0);
+        void resolveAddress(hostname).then(address => {
           // Pass the checked address back to the socket lookup. No second resolution or redirect.
-          const address = addresses.find(({ address, family }) => family === 4 ? !blockedV4.check(address) :
-            globalV6.check(address, "ipv6") && !blockedV6.check(address, "ipv6"));
           if (!address) return callback(new Error("推送服务未解析到公网地址"), "", 0);
           callback(null, address.address, address.family);
-        });
+        }, error => callback(error, "", 0));
       },
     }, response => {
       resolve(response.statusCode ?? 502);
@@ -106,7 +130,7 @@ export const sendBrowserPush: PushTransport = async (delivery, event, identity, 
     outgoing.once("error", reject);
     outgoing.end(body);
   });
-};
+}
 
 type ApprovalNotice = {
   event: ApprovalPushEvent;

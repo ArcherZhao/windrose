@@ -5,6 +5,7 @@ import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync
 import { readFile, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
+import { isIP } from "node:net";
 import { basename, dirname, resolve, isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { DataUIPart, TextUIPart } from "ai";
@@ -26,7 +27,7 @@ import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
 import { projectAvailability, projectDirectoryPresentation, ProjectCatalog, type Project } from "./project-management.ts";
-import { createPushService, readPushSubscription, sendBrowserPush, type PushTransport } from "./push-service.ts";
+import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath, localWorkstationImagePath,
   readRemoteWorkstationConfig, registerRemoteWorkstations, type RemoteWorkstationConfig } from "./remote-workstations.ts";
@@ -176,6 +177,7 @@ export type ServiceConfig = {
   taskEvents?: boolean;
   pushNotifications?: boolean;
   pushVapidSubject?: string;
+  pushDnsServer?: string;
   remoteToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
@@ -360,6 +362,9 @@ export function loadConfig(filename: string): ServiceConfig {
   }
   if (raw.pushNotifications !== undefined && typeof raw.pushNotifications !== "boolean") {
     throw new Error("pushNotifications 必须是布尔值");
+  }
+  if (raw.pushDnsServer !== undefined && (typeof raw.pushDnsServer !== "string" || !isIP(raw.pushDnsServer))) {
+    throw new Error("pushDnsServer 必须是 DNS 服务器的 IP 地址");
   }
   if (raw.remoteProjectManagement !== undefined && typeof raw.remoteProjectManagement !== "boolean") {
     throw new Error("remoteProjectManagement 必须是布尔值");
@@ -567,6 +572,7 @@ export function createApp(config: ServiceConfig, options: {
     }
   }
   const remoteStartup = remoteListener ? new AbortController() : undefined;
+  const pushTransport = options.sendPush ?? createBrowserPushTransport(config.pushDnsServer);
   // Reserve the task database before running migrations or recovery, even when another port is used.
   const releaseDatabase = databasePath === ":memory:" ? undefined :
     acquireProcessLock(`${databasePath}.service-lock`, "同一数据库已有 Windrose 实例");
@@ -584,7 +590,7 @@ export function createApp(config: ServiceConfig, options: {
   }
   const store = openedStore;
   const approvalEnabled = Boolean(remoteListener && config.remoteToolApprovals === true);
-  const push = createPushService(store.push, vapidSubject, options.sendPush ?? sendBrowserPush,
+  const push = createPushService(store.push, vapidSubject, pushTransport,
     approvalEnabled && config.approvalPushNotifications === true);
   const execute = options.execute ?? runTool;
   const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();

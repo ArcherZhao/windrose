@@ -29,9 +29,11 @@
 
 .overview-search { display: flex; flex-wrap: wrap; min-width: 0; gap: 8px; }
 .overview-search-filters { flex: 1 0 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+.overview-search-filters[hidden] { display: none; }
+.overview-applied-filters { flex: 1 0 100%; min-width: 0; }
 .overview-search-filters label { display: grid; gap: 4px; font-size: .85rem; }
 .overview-search-filters select { max-width: 14rem; }
-.overview-search-field { flex: 1 1 auto; min-width: 0; }
+.overview-search-field { flex: 1 1 0; min-width: 0; }
 .overview-search-field input {
   width: 100%;
   min-width: 0;

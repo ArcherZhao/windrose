@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import Bell from "lucide-react/icons/bell";
 import { inputImageByteLimit, readInputImage } from "../../src/server/input-image.ts";
 import { instructionLimit } from "./composer-draft.js";
 import { pwaRuntime } from "./pwa-runtime.js";
@@ -11,7 +12,7 @@ function notificationTarget(workstation) {
   return workstation.targetBinding ?? (workstation.instanceId ? `remote-${workstation.instanceId}` : "local");
 }
 
-export function PwaNotifications({ workstation, api }) {
+export function PwaNotifications({ workstation, api, compact }) {
   const [open, setOpen] = useState(false);
   const [info, setInfo] = useState(null);
   const [subscribed, setSubscribed] = useState(false);
@@ -184,8 +185,11 @@ export function PwaNotifications({ workstation, api }) {
 
   const currentDevice = info?.subscriptions.find(subscription => subscription.id === readDevice()?.id);
   const approvalEnabled = currentDevice?.approvalNotifications === true;
-  return <details className="pwa-control pwa-notifications" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>工作机通知</summary>
+  return <details className={`pwa-control pwa-notifications${compact ? " pwa-notifications-compact" : ""}`} open={open}
+    onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary aria-label="工作机通知" title={compact ? "工作机通知" : undefined}>
+      {compact ? <Bell size={16} aria-hidden="true" /> : "工作机通知"}
+    </summary>
     <div className="pwa-notification-panel">
     {capable ? <>
       <label>设备名称 <input value={label} maxLength={80} onChange={event => setLabel(event.target.value)} /></label>

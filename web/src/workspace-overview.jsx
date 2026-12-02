@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import { dateRange } from "./task-history.jsx";
@@ -12,6 +12,16 @@ const allSections = overviewSections.map(([key]) => key);
 const pageSize = 20;
 const hitNames = { objective: "任务目标", instruction: "派发指令", result: "交付结果", error: "派发错误" };
 const requestTimeout = 15000;
+const narrowOverview = window.matchMedia("(max-width: 760px)");
+
+function subscribeToOverviewWidth(onChange) {
+  narrowOverview.addEventListener("change", onChange);
+  return () => narrowOverview.removeEventListener("change", onChange);
+}
+
+function isNarrowOverview() {
+  return narrowOverview.matches;
+}
 
 function errorMessage(error) {
   if (error.status === 401) return "认证失败，请重新登录或检查工作机配置。";
@@ -357,6 +367,10 @@ export function WorkspaceOverview({
   const [searchProject, setSearchProject] = useState("");
   const [searchTool, setSearchTool] = useState("");
   const [searchFilterError, setSearchFilterError] = useState("");
+  const narrow = useSyncExternalStore(subscribeToOverviewWidth, isNarrowOverview);
+  const [filtersExpanded, setFiltersExpanded] = useState({ narrow: false, wide: true });
+  const filterLayout = narrow ? "narrow" : "wide";
+  const filtersOpen = filtersExpanded[filterLayout];
   const [, checkApprovalExpiry] = useState(0);
   const overview = useRef(null);
   const input = useRef(null);
@@ -366,6 +380,9 @@ export function WorkspaceOverview({
   const latestSnapshots = useRef(new Map());
   const lastSearchFocus = useRef(0);
   const snapshotId = useId();
+  const filtersId = useId();
+  const appliedFiltersId = useId();
+  const appliedFilters = !filtersOpen && searchRequest?.filterLabels.length ? searchRequest.filterLabels.join(" · ") : "";
   const { status, paging, pageErrors, loadMore } = useSnapshots({ workstations, active, chooserActive, refreshKey, readQueue });
   const selected = workstations.some(machine => machine.key === selection) ? selection : null;
   const scoped = workstations.filter(machine => selected == null || selected === machine.key);
@@ -455,17 +472,32 @@ export function WorkspaceOverview({
       input.current.reportValidity();
       return;
     }
+    if (!filtersOpen) {
+      setSearchRequest(current => {
+        if (!value && !current?.filterLabels.length) return null;
+        return { machine: null, filterLabels: [], ...current,
+          criteria: { ...current?.criteria, query: value, ...dateRange(current?.days) },
+          revision: (current?.revision ?? 0) + 1 };
+      });
+      return;
+    }
     const fields = new FormData(event.currentTarget);
     const state = fields.get("status") || undefined;
     const days = fields.get("days") || undefined;
-    const projectId = catalog?.projects?.some(item => item.id === searchProject) ? searchProject : undefined;
-    const toolId = catalog?.tools?.some(item => item.id === searchTool) ? searchTool : undefined;
+    const project = catalog?.projects?.find(item => item.id === searchProject);
+    const tool = catalog?.tools?.find(item => item.id === searchTool);
+    const projectId = project?.id;
+    const toolId = tool?.id;
     if (searchProject && !projectId || searchTool && !toolId) {
       setSearchFilterError("原项目或工具不可用。请重新选择筛选条件。");
       return;
     }
     if (!value && !state && !days && !projectId && !toolId) return setSearchRequest(null);
-    setSearchRequest(current => ({ machine: projectId || toolId ? catalogMachine : null,
+    const machine = projectId || toolId ? catalogMachine : null;
+    const filterLabels = [state && overviewStatusNames[state], days && `最近 ${days} 天`,
+      !selected && machine && workstations.find(item => item.key === machine)?.name,
+      project?.name ?? projectId, tool?.name ?? toolId].filter(Boolean);
+    setSearchRequest(current => ({ machine, filterLabels, days,
       criteria: { query: value, status: state, projectId, toolId, ...dateRange(days) }, revision: (current?.revision ?? 0) + 1 }));
   }
 
@@ -479,10 +511,10 @@ export function WorkspaceOverview({
         <Plus size={16} aria-hidden="true" />新任务
       </button>
     </header>
-    <form className="overview-search" role="search" aria-label="任务搜索" onSubmit={submitSearch}>
+    <form className="overview-search" role="search" aria-label="跨机搜索" onSubmit={submitSearch}>
       <label className="overview-search-field">
         <span className="sr-only">搜索任务、指令或结果</span>
-        <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果"
+        <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果" aria-keyshortcuts="Meta+K Control+K"
           onChange={event => {
             event.currentTarget.setCustomValidity("");
             if (searchRequest?.criteria.query && !event.currentTarget.value.trim() &&
@@ -490,7 +522,11 @@ export function WorkspaceOverview({
           }} />
       </label>
       <button type="submit"><Search size={16} aria-hidden="true" />搜索</button>
-      <div className="overview-search-filters">
+      <button type="button" className="quiet" aria-expanded={filtersOpen} aria-controls={filtersId}
+        aria-describedby={appliedFilters ? appliedFiltersId : undefined}
+        onClick={() => setFiltersExpanded(current => ({ ...current, [filterLayout]: !current[filterLayout] }))}>筛选</button>
+      {appliedFilters && <p id={appliedFiltersId} className="muted overview-applied-filters">{appliedFilters}</p>}
+      <div id={filtersId} className="overview-search-filters" hidden={!filtersOpen}>
         <label>任务状态<select name="status"><option value="">全部状态</option>
           {Object.entries(overviewStatusNames).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
         </select></label>
