@@ -1,0 +1,261 @@
+import type { DatabaseSync } from "node:sqlite";
+import { activeAssignmentStates } from "../task-history.ts";
+import { occupiedAssignmentStates } from "./dispatch-session-sql.ts";
+
+const createProjectRegistrations = `
+  CREATE TABLE IF NOT EXISTS project_registrations (
+    id TEXT PRIMARY KEY,
+    name TEXT,
+    cwd TEXT,
+    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    directory_identity TEXT,
+    CHECK (cwd IS NULL OR name IS NOT NULL)
+  );
+`;
+
+export function initializeSchema(db: DatabaseSync) {
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+    PRAGMA busy_timeout = 3000;
+
+    CREATE TABLE IF NOT EXISTS tasks (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS tasks_project_id ON tasks(project_id, id);
+    CREATE INDEX IF NOT EXISTS tasks_created_id ON tasks(created_at, id);
+    CREATE TABLE IF NOT EXISTS assignments (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
+      tool_id TEXT NOT NULL, instruction TEXT NOT NULL,
+      source_result_id TEXT REFERENCES results(id),
+      source_start INTEGER, source_end INTEGER,
+      material_text TEXT, material_source_result_id TEXT REFERENCES results(id),
+      state TEXT NOT NULL CHECK (state IN (
+        'queued', 'starting', 'running', 'succeeded', 'failed', 'needs_check', 'interrupted'
+      )),
+      error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT, execution_session_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS results (
+      id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id),
+      text TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS result_message_boundaries (
+      result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
+      boundaries TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS result_handoff_candidates (
+      result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
+      expires_at INTEGER NOT NULL,
+      payload TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS result_handoff_candidates_expiration ON result_handoff_candidates(expires_at);
+    CREATE TABLE IF NOT EXISTS assignment_execution_checkpoints (
+      assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+      updated_at TEXT NOT NULL,
+      stage TEXT,
+      prompt_attempted INTEGER,
+      stop_reason TEXT
+    );
+    CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
+    CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
+      WHERE state IN (${activeAssignmentStates});
+    CREATE INDEX IF NOT EXISTS assignments_task_delivered_tool ON assignments(task_id, tool_id)
+      WHERE state = 'succeeded';
+    CREATE INDEX IF NOT EXISTS assignments_queue ON assignments(state) WHERE state = 'queued';
+    CREATE INDEX IF NOT EXISTS assignments_needs_check ON assignments(state) WHERE state = 'needs_check';
+    CREATE INDEX IF NOT EXISTS assignments_executing ON assignments(state) WHERE state IN ('starting', 'running');
+    CREATE INDEX IF NOT EXISTS assignments_failures ON assignments(state) WHERE state = 'failed';
+    CREATE INDEX IF NOT EXISTS assignments_tool ON assignments(tool_id);
+    CREATE TABLE IF NOT EXISTS command_receipts (
+      actor TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+      status INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (actor, request_id)
+    );
+    CREATE TABLE IF NOT EXISTS assignment_sessions (
+      assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
+      scope TEXT NOT NULL,
+      requested_session_id TEXT,
+      resume_from_assignment_id TEXT REFERENCES assignments(id),
+      fork_from_assignment_id TEXT REFERENCES assignments(id),
+      fork_delivered_from_assignment_id TEXT REFERENCES assignments(id),
+      session_id TEXT
+    );
+    CREATE INDEX IF NOT EXISTS assignment_sessions_lookup ON assignment_sessions(session_id, scope)
+      WHERE session_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS session_forks (
+      source_assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
+      attempted_assignment_id TEXT NOT NULL REFERENCES assignments(id),
+      branch_session_id TEXT
+    );
+    CREATE TABLE IF NOT EXISTS assignment_options (
+      assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
+      model_id TEXT,
+      reasoning_effort TEXT,
+      timeout_ms INTEGER,
+      session_options TEXT,
+      collect_diffs INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS assignment_metrics (
+      assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
+      finished_at TEXT,
+      telemetry TEXT,
+      delivery_evidence TEXT,
+      failure_stage TEXT,
+      resume_conflict INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS tool_preferences (
+      project_id TEXT NOT NULL,
+      tool_id TEXT NOT NULL,
+      model_id TEXT,
+      reasoning_effort TEXT,
+      timeout_ms INTEGER,
+      PRIMARY KEY (project_id, tool_id)
+    );
+    ${createProjectRegistrations}
+    CREATE TABLE IF NOT EXISTS input_images (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+      name TEXT NOT NULL, mime_type TEXT NOT NULL, byte_length INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL, assignment_id TEXT UNIQUE REFERENCES assignments(id)
+    );
+    CREATE TABLE IF NOT EXISTS input_image_blobs (
+      image_id TEXT PRIMARY KEY REFERENCES input_images(id) ON DELETE CASCADE, data BLOB NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS input_images_expiration ON input_images(expires_at)
+      WHERE assignment_id IS NULL;
+  `);
+  writeTransaction(db, () => {
+    db.exec(`CREATE TABLE IF NOT EXISTS task_revisions (
+      task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL
+    )`);
+    // Keep the version in the same transaction even for changes from another connection.
+    for (const table of ["assignments", "assignment_sessions", "results"]) {
+      for (const [operation, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]]) {
+        const task = table === "assignments" ? `${row}.task_id`
+          : `(SELECT task_id FROM assignments WHERE id = ${row}.assignment_id)`;
+        db.exec(`CREATE TRIGGER IF NOT EXISTS task_revision_${table}_${operation}
+          AFTER ${operation} ON ${table}
+          BEGIN
+            INSERT INTO task_revisions (task_id, revision) SELECT id, 1 FROM tasks WHERE id = ${task}
+            ON CONFLICT(task_id) DO UPDATE SET revision = task_revisions.revision + 1;
+          END`);
+      }
+    }
+    const metrics = db.prepare("PRAGMA table_info(assignment_metrics)").all();
+    if (!metrics.some(column => column.name === "delivery_evidence")) {
+      db.exec("ALTER TABLE assignment_metrics ADD COLUMN delivery_evidence TEXT");
+    }
+    if (!metrics.some(column => column.name === "failure_stage")) {
+      db.exec("ALTER TABLE assignment_metrics ADD COLUMN failure_stage TEXT");
+    }
+    if (!metrics.some(column => column.name === "resume_conflict")) {
+      db.exec("ALTER TABLE assignment_metrics ADD COLUMN resume_conflict INTEGER NOT NULL DEFAULT 0");
+    }
+    const sessions = db.prepare("PRAGMA table_info(assignment_sessions)").all();
+    if (!sessions.some(column => column.name === "fork_from_assignment_id")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_from_assignment_id TEXT REFERENCES assignments(id)");
+    }
+    if (!sessions.some(column => column.name === "fork_delivered_from_assignment_id")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_delivered_from_assignment_id TEXT REFERENCES assignments(id)");
+    }
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS assignment_sessions_fork_source ON assignment_sessions(fork_from_assignment_id)
+        WHERE fork_from_assignment_id IS NOT NULL;
+    `);
+    const columns = db.prepare("PRAGMA table_info(assignment_options)").all();
+    if (!columns.some(column => column.name === "timeout_ms")) {
+      db.exec("ALTER TABLE assignment_options ADD COLUMN timeout_ms INTEGER");
+    }
+    if (!columns.some(column => column.name === "session_options")) {
+      db.exec("ALTER TABLE assignment_options ADD COLUMN session_options TEXT");
+    }
+    if (!columns.some(column => column.name === "collect_diffs")) {
+      db.exec("ALTER TABLE assignment_options ADD COLUMN collect_diffs INTEGER NOT NULL DEFAULT 0");
+    }
+    const assignments = db.prepare("PRAGMA table_info(assignments)").all();
+    if (!assignments.some(column => column.name === "execution_session_id")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN execution_session_id TEXT");
+    }
+    db.exec(`CREATE INDEX IF NOT EXISTS assignments_execution_session ON assignments(tool_id, execution_session_id)
+      WHERE state IN (${occupiedAssignmentStates});
+      CREATE INDEX IF NOT EXISTS assignments_failed_execution_session ON assignments(tool_id, execution_session_id)
+      WHERE state IN ('failed', 'interrupted') AND execution_session_id IS NOT NULL;
+      DROP INDEX IF EXISTS assignments_dispatch_occupants`);
+    db.exec("DROP INDEX IF EXISTS one_workstation_slot");
+    if (!assignments.some(column => column.name === "cancelled_at")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN cancelled_at TEXT");
+    }
+    if (!assignments.some(column => column.name === "source_start")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN source_start INTEGER");
+    }
+    if (!assignments.some(column => column.name === "source_end")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN source_end INTEGER");
+    }
+    if (!assignments.some(column => column.name === "material_text")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN material_text TEXT");
+    }
+    if (!assignments.some(column => column.name === "material_source_result_id")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN material_source_result_id TEXT REFERENCES results(id)");
+    }
+    const registrations = db.prepare("PRAGMA table_info(project_registrations)").all();
+    if (!registrations.some(column => column.name === "directory_identity")) {
+      db.exec(`
+        ALTER TABLE project_registrations RENAME TO old_project_registrations;
+        ${createProjectRegistrations}
+        INSERT INTO project_registrations (rowid, id, name, cwd, archived)
+          SELECT rowid, id, name, cwd, archived FROM old_project_registrations ORDER BY rowid;
+        DROP TABLE old_project_registrations;
+      `);
+    }
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'overview_record_delivery_by_completion'").get()) {
+      // Results and metrics are written before the successful state, in the same transaction.
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS overview_latest_deliveries (
+          task_id TEXT PRIMARY KEY REFERENCES tasks(id),
+          assignment_id TEXT NOT NULL REFERENCES assignments(id),
+          delivered_at TEXT NOT NULL,
+          assignment_order INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS overview_delivery_order ON overview_latest_deliveries(delivered_at DESC, assignment_order DESC);
+        DROP TRIGGER IF EXISTS overview_record_delivery;
+        DELETE FROM overview_latest_deliveries;
+        INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
+        SELECT t.id, a.id, coalesce(m.finished_at, a.started_at, t.created_at), a.rowid
+        FROM tasks t JOIN assignments a ON a.rowid = (
+          SELECT latest.rowid FROM assignments latest JOIN results r ON r.assignment_id = latest.id
+          JOIN tasks owner ON owner.id = latest.task_id
+          LEFT JOIN assignment_metrics metrics ON metrics.assignment_id = latest.id
+          WHERE latest.task_id = t.id AND latest.state = 'succeeded'
+          ORDER BY coalesce(metrics.finished_at, latest.started_at, owner.created_at) DESC, latest.rowid DESC LIMIT 1
+        )
+        LEFT JOIN assignment_metrics m ON m.assignment_id = a.id;
+
+        CREATE TRIGGER overview_record_delivery_by_completion AFTER UPDATE OF state ON assignments
+        WHEN NEW.state = 'succeeded' AND OLD.state <> 'succeeded'
+        BEGIN
+          INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
+          SELECT t.id, NEW.id, coalesce(m.finished_at, NEW.started_at, t.created_at), NEW.rowid
+          FROM tasks t JOIN results r ON r.assignment_id = NEW.id
+          LEFT JOIN assignment_metrics m ON m.assignment_id = NEW.id
+          WHERE t.id = NEW.task_id
+          ON CONFLICT (task_id) DO UPDATE SET assignment_id = excluded.assignment_id,
+            delivered_at = excluded.delivered_at, assignment_order = excluded.assignment_order
+          WHERE (excluded.delivered_at, excluded.assignment_order) >
+            (overview_latest_deliveries.delivered_at, overview_latest_deliveries.assignment_order);
+        END;
+      `);
+    }
+  });
+}
+
+export function writeTransaction<T>(db: DatabaseSync, action: () => T): T {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const result = action();
+    db.exec("COMMIT");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}

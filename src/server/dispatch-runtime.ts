@@ -1,0 +1,389 @@
+import type { DataUIPart, TextUIPart } from "ai";
+import type { FastifyBaseLogger } from "fastify";
+import { runTool, ToolAbortError, UnconfirmedExitError, type ToolActivity, type ToolFailureStage, type ToolStage } from "../tools/adapter.ts";
+import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
+import { toolActivityLimit } from "../tools/tool-activity.ts";
+import { createDispatchApproval } from "./dispatch-approvals.ts";
+import { sessionScopes } from "./dispatch-session.ts";
+import type { ProjectCatalog } from "./project-management.ts";
+import type { createPushService } from "./push-service.ts";
+import type { ServiceConfig } from "./service-config.ts";
+import { retryBusy } from "./sqlite-retry.ts";
+import { forkSessionScope, forkUnknownMessage, type Store } from "./store.ts";
+
+const livePreviewLimit = 24 * 1024;
+const livePartLimit = 128;
+const maxConcurrentExecutions = 4;
+const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
+  "configuring_session", "running", "finishing"];
+
+type LivePart = (TextUIPart & { id: string; messageId: string }) |
+  (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
+
+export type LiveDispatch = {
+  taskId: string;
+  assignmentId: string;
+  stage: ToolStage;
+  startedAt: string;
+  revision: number;
+  partsRevision: number;
+  truncated: boolean;
+  preview: string;
+  activity?: ToolActivity;
+  telemetry?: LiveToolTelemetry;
+  session?: { projectId: string; toolId: string; scope: string; id: string };
+  stopController?: AbortController;
+  gracefulStopController?: AbortController;
+  stopRequested?: true;
+  approval?: ReturnType<typeof createDispatchApproval> & { projectId: string; toolId: string; objective: string };
+  bytes: number;
+  pendingSurrogate: string;
+  pendingMessageId?: string;
+  parts: LivePart[];
+  activitiesTruncated?: true;
+};
+
+function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: string | null) {
+  if (!text || live.truncated) return;
+  const requestedId = upstreamMessageId ? `acp:${upstreamMessageId}` : undefined;
+  if (live.pendingSurrogate && live.pendingMessageId !== requestedId) {
+    const pendingId = live.pendingMessageId;
+    live.pendingSurrogate = "";
+    appendLiveText(live, "�", pendingId?.slice(4));
+    if (live.truncated) return;
+  }
+  const combined = live.pendingSurrogate + text;
+  const last = combined.charCodeAt(combined.length - 1);
+  live.pendingSurrogate = last >= 0xd800 && last <= 0xdbff ? combined.slice(-1) : "";
+  live.pendingMessageId = requestedId;
+  const end = combined.length - live.pendingSurrogate.length;
+  const remaining = livePreviewLimit - live.bytes;
+  let part = combined.slice(0, Math.min(end, remaining + 1));
+  let bytes = Buffer.byteLength(part);
+  if (bytes > remaining) {
+    let chars = 0;
+    bytes = 0;
+    for (const char of part) {
+      const size = Buffer.byteLength(char);
+      if (bytes + size > remaining) break;
+      chars += char.length;
+      bytes += size;
+    }
+    part = part.slice(0, chars);
+  }
+  live.truncated = part.length < end;
+  if (!part && !live.truncated) return;
+  const lastPart = live.parts.at(-1);
+  const messageId = requestedId ?? (lastPart?.type === "text" && lastPart.messageId.startsWith("local:")
+    ? lastPart.messageId : `local:${live.parts.length}`);
+  const merge = lastPart?.type === "text" && lastPart.messageId === messageId;
+  if (!merge && live.parts.length >= livePartLimit) {
+    live.truncated = true;
+    live.revision++;
+    return;
+  }
+  const content = live.truncated ? Buffer.from(part).toString("utf8") : part.toWellFormed();
+  live.preview += content;
+  if (content) {
+    if (merge) live.parts[live.parts.length - 1] = { ...lastPart, text: lastPart.text + content };
+    else live.parts.push({ type: "text", id: `text:${live.parts.length}`, messageId, text: content });
+    live.partsRevision++;
+  }
+  live.bytes += bytes;
+  live.revision++;
+}
+
+function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
+  live.activity = activity;
+  const partId = id ? `tool:acp:${id}` : `tool:local:${live.parts.length}`;
+  const index = live.parts.findIndex(part => part.id === partId);
+  const part: LivePart = { type: "data-activity", id: partId, data: activity };
+  if (index !== -1) {
+    live.parts[index] = part;
+    live.partsRevision++;
+  } else if (live.parts.length < livePartLimit && live.parts.filter(item => item.type === "data-activity").length < toolActivityLimit) {
+    live.parts.push(part);
+    live.partsRevision++;
+  } else {
+    live.activitiesTruncated = true;
+  }
+  live.revision++;
+}
+
+export type LiveProjection = "legacy" | "parts";
+
+export function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
+  includeApproval = false) {
+  const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
+    stopRequested, activitiesTruncated } = current;
+  const legacy = projection === "legacy";
+  const unchanged = knownRevision === (legacy ? revision : partsRevision);
+  return {
+    assignmentId, stage, startedAt, revision, truncated, serverTime,
+    ...(legacy ? {} : { partsRevision }),
+    ...(activity ? { activity } : {}),
+    ...(activitiesTruncated ? { activitiesTruncated } : {}),
+    ...(telemetry ? { telemetry } : {}),
+    ...(stopRequested ? { stopRequested } : {}),
+    ...(includeApproval && current.approval?.active() ? { approval: current.approval.notice } : {}),
+    ...(unchanged ? {} : legacy ? { preview } : { parts: parts.slice() }),
+  };
+}
+
+export function createDispatchRuntime({
+  config, store, projects, push, execute, log, approvalEnabled,
+  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure,
+}: {
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop">;
+  store: Store;
+  projects: ProjectCatalog;
+  push: ReturnType<typeof createPushService>;
+  execute: typeof runTool;
+  log: Pick<FastifyBaseLogger, "warn">;
+  approvalEnabled: boolean;
+  isClosing: () => boolean;
+  isRemoteClosing: () => boolean;
+  notifyTaskEvent: (taskId: string, terminal?: LiveDispatch) => void;
+  stopAfterStorageFailure: (error: unknown) => void;
+}) {
+  const live = new Map<string, LiveDispatch>();
+  const executions = new Set<Promise<void>>();
+  let scheduler: Promise<void> | undefined;
+  let wakeRequested = false;
+
+  async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
+    const { assignmentId } = assignment;
+    const stopController = new AbortController();
+    const current: LiveDispatch = {
+      taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
+      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", parts: [], stopController,
+    };
+    live.set(assignmentId, current);
+    const notify = () => notifyTaskEvent(assignment.taskId);
+    const reportChange = () => { current.revision++; notify(); };
+    notify();
+    let accepting = true;
+    let result: Awaited<ReturnType<typeof runTool>>;
+    let scope: string;
+    let telemetry: ToolTelemetry | undefined;
+    let collectDiffs = false;
+    let unresolvedFork = false;
+    let resumeConflict = false;
+    function recordCheckpoint(checkpoint: Parameters<Store["recordExecutionCheckpoint"]>[1]) {
+      if (!accepting) return;
+      try {
+        store.recordExecutionCheckpoint(assignmentId, checkpoint);
+      } catch (error) {
+        log.warn({ err: error, assignmentId }, "无法记录派发诊断");
+      }
+    }
+    try {
+      const task = store.task(assignment.taskId);
+      const project = projects.requireActive(task.projectId);
+      const tool = config.tools.find(tool => tool.id === assignment.toolId);
+      if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
+      if (tool.id === "codex" && config.codexGracefulStop === true && execute === runTool) {
+        current.gracefulStopController = new AbortController();
+      }
+      const scopes = sessionScopes(project, tool);
+      scope = scopes.scope;
+      const session = store.assignmentSession(assignmentId);
+      const { timeoutMs, collectDiffs: requestedDiffs, ...settings } = store.assignmentSettings(assignmentId) ?? {};
+      collectDiffs = requestedDiffs === true && tool.id === "codex";
+      const forkRoot = session?.forkFromAssignmentId;
+      const requestedScope = forkRoot ? forkSessionScope(scope) : scope;
+      const requestedPreviousScope = forkRoot && scopes.previousScope
+        ? forkSessionScope(scopes.previousScope) : scopes.previousScope;
+      if (session && session.scope !== requestedScope && session.scope !== requestedPreviousScope) {
+        throw new Error("会话所属的项目目录或工具配置已变更");
+      }
+      if (forkRoot && tool.id !== "codex") throw new Error("此工具尚未开放复制会话历史");
+      const attempt = forkRoot ? store.forkAttempt(forkRoot) : undefined;
+      if (attempt && !attempt.branchSessionId) throw new Error(forkUnknownMessage);
+      const fork = forkRoot && !attempt ? {
+        onRequest: () => {
+          store.beginFork(forkRoot, assignmentId);
+          unresolvedFork = true;
+        },
+        onCreated: (branchSessionId: string) => {
+          store.recordFork(forkRoot, assignmentId, branchSessionId);
+          unresolvedFork = false;
+          schedule();
+        },
+      } : undefined;
+      const requestedSessionId = attempt?.branchSessionId ?? session?.requestedSessionId;
+      const markLiveSession = (id: string) => { current.session = { projectId: project.id, toolId: tool.id, scope, id }; };
+      if (requestedSessionId && !fork) markLiveSession(requestedSessionId);
+      const resume = session && requestedSessionId ? {
+        sessionId: requestedSessionId,
+        previouslyDelivered: Boolean(forkRoot ? session.forkDeliveredFromAssignmentId : session.resumeFromAssignmentId) &&
+          !attempt?.branchSessionId,
+        requireListed: Boolean(forkRoot) || !session.resumeFromAssignmentId ||
+          !store.hasLocallyStartedSession(task.taskId, tool.id, requestedSessionId,
+            session.resumeFromAssignmentId, scopes),
+      } : undefined;
+      const image = store.assignmentImage(assignmentId);
+      result = await execute(tool, {
+        cwd: project.cwd, previousCwd: project.previousCwd,
+        prompt: resume ? assignment.instruction : store.prompt(assignment, task.objective),
+        resume,
+        ...(fork ? { fork } : {}),
+        timeoutMs: timeoutMs ?? config.timeoutMs,
+        unlimitedExecution: true,
+        signal: stopController.signal,
+        gracefulStopSignal: current.gracefulStopController?.signal,
+        settings,
+        ...(collectDiffs ? { collectDiffs: true } : {}),
+        ...(image ? { image } : {}),
+        onSpawn: pid => {
+          store.setPid(assignmentId, pid);
+          recordCheckpoint({ stage: "starting" });
+        },
+        onSession: sessionId => {
+          store.setExecutionSession(assignmentId, sessionId, scope);
+          markLiveSession(sessionId);
+          notify();
+        },
+        onReady: () => { store.setRunning(assignmentId); notify(); },
+        onPromptAttempt: () => store.recordExecutionCheckpoint(assignmentId, { stage: "running", promptAttempted: true }),
+        onPromptTerminal: stopReason => {
+          current.approval?.settle("cancel");
+          recordCheckpoint({ stage: "finishing", stopReason });
+        },
+        onApproval: approvalEnabled && tool.id === "codex" ? (details, signal) => {
+          if (!accepting || isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted || current.approval) {
+            return Promise.resolve("cancel");
+          }
+          const approval = createDispatchApproval(details, signal, () => {
+            current.approval = undefined;
+            push.cancelApproval(approval.notice.requestId);
+            reportChange();
+          });
+          current.approval = { ...approval, projectId: project.id, toolId: tool.id, objective: task.objective.slice(0, 240).toWellFormed() };
+          reportChange();
+          push.queueApproval({ requestId: approval.notice.requestId, assignmentId, taskId: assignment.taskId,
+            expiresAt: approval.expiresAt }, approval.active);
+          return approval.promise;
+        } : undefined,
+        onStage: stage => {
+          if (accepting && current.stage !== stage) {
+            current.stage = stage;
+            if (stage === "creating_session" || stage === "resuming_session") {
+              recordCheckpoint({ stage });
+            }
+            reportChange();
+          }
+        },
+        onVisibleText: (chunk, messageId) => {
+          if (!accepting) return;
+          const revision = current.revision;
+          appendLiveText(current, chunk, messageId);
+          if (current.revision !== revision) notify();
+        },
+        onActivity: activity => { if (accepting) { appendLiveActivity(current, activity); notify(); } },
+        onActivitiesTruncated: () => {
+          if (!accepting || current.activitiesTruncated) return;
+          current.activitiesTruncated = true;
+          reportChange();
+        },
+        onLiveTelemetry: sample => { if (accepting) { current.telemetry = sample; reportChange(); } },
+        onTelemetry: sample => { telemetry = sample; },
+        onResumeFailure: diagnostic => {
+          resumeConflict = diagnostic.kind === "thread_active_writer" &&
+            (diagnostic.method === "session/resume" || diagnostic.method === "session/load");
+          console.warn(JSON.stringify({ event: "acp_resume_failed", at: new Date().toISOString(), assignmentId, ...diagnostic }));
+        },
+      });
+    } catch (error) {
+      accepting = false;
+      current.approval?.settle("cancel");
+      current.stopController = undefined;
+      const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
+      const unconfirmed = Boolean(failure?.mayStillBeRunning || failure?.requiresCheck);
+      const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
+      const stopped = (current.stopRequested || stopController.signal.aborted) &&
+        (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
+      let message = error instanceof Error ? error.message : "工具执行失败";
+      if (stopped) {
+        message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
+        if (unconfirmed) message += "，请核对本轮操作";
+      } else if (current.stopRequested && unconfirmed) {
+        message = `已请求停止执行，${message}`;
+      }
+      if (unresolvedFork) message = error instanceof UnconfirmedExitError
+        ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
+      await retryBusy(() => {
+        store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
+          stopped ? "interrupted" : "failed", resumeConflict);
+        live.delete(assignmentId);
+      });
+      notifyTaskEvent(assignment.taskId, current);
+      push.wake();
+      return;
+    }
+    accepting = false;
+    current.approval?.settle("cancel");
+    current.stopController = undefined;
+    const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
+    await retryBusy(() => {
+      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
+        collectDiffs ? result.diffCandidates : undefined);
+      live.delete(assignmentId);
+    });
+    notifyTaskEvent(assignment.taskId, current);
+    push.wake();
+  }
+
+  async function drain() {
+    while (!isClosing() && executions.size < maxConcurrentExecutions) {
+      const assignment = await retryBusy(() => isClosing() ? undefined : store.claim());
+      if (!assignment || isClosing()) return;
+      const execution = executeAssignment(assignment).catch(stopAfterStorageFailure).finally(() => {
+        executions.delete(execution);
+        schedule();
+      });
+      executions.add(execution);
+    }
+  }
+
+  function schedule() {
+    if (isClosing()) return;
+    wakeRequested = true;
+    if (scheduler) return;
+    scheduler = Promise.resolve().then(() => {
+      wakeRequested = false;
+      return drain();
+    }).catch(stopAfterStorageFailure).finally(() => {
+      scheduler = undefined;
+      if (wakeRequested) schedule();
+    });
+  }
+
+  function requestStop(current: LiveDispatch | undefined) {
+    if (current?.stopController && !current.stopRequested) {
+      current.stopRequested = true;
+      current.approval?.settle("cancel");
+      current.revision++;
+      notifyTaskEvent(current.taskId);
+      (current.gracefulStopController ?? current.stopController).abort();
+    }
+  }
+
+  function cancelApprovals() {
+    for (const current of live.values()) current.approval?.settle("cancel");
+  }
+
+  function abort() {
+    for (const current of live.values()) {
+      current.approval?.settle("cancel");
+      current.stopController?.abort();
+    }
+  }
+
+  async function waitForIdle() {
+    await scheduler;
+    await Promise.all(executions);
+  }
+
+  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, requestStop, cancelApprovals, abort, waitForIdle };
+}

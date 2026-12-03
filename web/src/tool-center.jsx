@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { InlineNotice } from "./components/ui/inline-notice.jsx";
 
 const counts = new Intl.NumberFormat("zh-CN");
 const toolManagement = {
@@ -73,7 +74,7 @@ function Option({ label, options, value, onChange, disabled }) {
   </label>;
 }
 
-function ToolPreferences({ tool, projectId, saved, request, submit, busy, unlimitedExecution }) {
+function ToolPreferences({ tool, projectId, saved, request, submit, saveError, onDismissSaveError, busy, unlimitedExecution }) {
   const [modelId, setModelId] = useState(saved.modelId ?? "");
   const [reasoningEffort, setReasoningEffort] = useState(saved.reasoningEffort ?? "");
   const [timeoutMs, setTimeoutMs] = useState(saved.timeoutMs ?? "");
@@ -107,6 +108,7 @@ function ToolPreferences({ tool, projectId, saved, request, submit, busy, unlimi
     <h2>项目派发默认</h2>
     <p className="muted">模型和推理强度用于新开会话及交接。续聊沿用会话设置。
       {unlimitedExecution ? "超时适用于工具启动和会话准备，正式执行不限时。" : "超时适用于当前项目中该工具的所有派发。"}</p>
+    {saveError && <InlineNotice>{saveError}</InlineNotice>}
     {!editing ? <>
       <dl className="tool-metrics">
         <div><dt>模型</dt><dd>{saved.modelId || "工具默认"}</dd></div>
@@ -146,6 +148,7 @@ function ToolPreferences({ tool, projectId, saved, request, submit, busy, unlimi
           setReasoningEffort(saved.reasoningEffort ?? "");
           setTimeoutMs(saved.timeoutMs ?? "");
           setEditing(false);
+          onDismissSaveError({ toolId: tool.id, projectId });
         }}>取消</button>
       </div>
     </form>}
@@ -164,7 +167,7 @@ function NativeManagement({ toolId }) {
   </section>;
 }
 
-function ToolSnapshot({ tool, projectId, request, poll, submit, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
+function ToolSnapshot({ tool, projectId, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(true);
@@ -212,6 +215,7 @@ function ToolSnapshot({ tool, projectId, request, poll, submit, busy, reload, ta
       </div>
     </div>
     {error && <div className="notice" role="alert">{error}</div>}
+    {!snapshot && saveError && <InlineNotice>{saveError}</InlineNotice>}
     {refreshing && !snapshot && <p className="muted" role="status">正在读取工具状态…</p>}
     <div className="tool-grid">
       <section className="tool-card">
@@ -240,7 +244,8 @@ function ToolSnapshot({ tool, projectId, request, poll, submit, busy, reload, ta
     </div>
     {snapshot && <>
       <ToolPreferences key={JSON.stringify(snapshot.preferences ?? {})} tool={snapshot.tool} projectId={projectId}
-        saved={snapshot.preferences ?? {}} request={request} submit={submit} busy={busy} unlimitedExecution={unlimitedExecution} />
+        saved={snapshot.preferences ?? {}} request={request} submit={submit} saveError={saveError} onDismissSaveError={onDismissSaveError}
+        busy={busy} unlimitedExecution={unlimitedExecution} />
       <section className="tool-card">
         <h2>最近派发</h2>
         {!snapshot.recent?.length ? <p className="muted">当前项目暂无该工具的派发记录</p> :
@@ -269,11 +274,15 @@ function ToolSnapshot({ tool, projectId, request, poll, submit, busy, reload, ta
   </>;
 }
 
-export function ToolCenter({ projects, tools, ...props }) {
+export function ToolCenter({ projects, tools, saveFailure, onDismissSaveFailure, ...props }) {
   const [selectedToolId, setToolId] = useState("");
   const [selectedProjectId, setProjectId] = useState("");
   const tool = tools.find(item => item.id === selectedToolId) ?? tools[0];
   const project = projects.find(item => item.id === selectedProjectId) ?? projects[0];
+  const saveError = saveFailure && tool?.id === saveFailure.toolId && project?.id === saveFailure.projectId
+    ? saveFailure.text : null;
+  const failedTool = saveFailure && !saveError && tools.find(item => item.id === saveFailure.toolId)?.name;
+  const failedProject = saveFailure && !saveError && projects.find(item => item.id === saveFailure.projectId)?.name;
   return <section className="tool-center" aria-label="工具中心">
     <div className="tool-filters">
       <label><span>工具</span><select value={tool?.id ?? ""} onChange={event => setToolId(event.target.value)}>
@@ -285,7 +294,11 @@ export function ToolCenter({ projects, tools, ...props }) {
         {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
       </select></label>
     </div>
-    {tool && project ? <ToolSnapshot key={JSON.stringify([tool.id, project.id])} tool={tool} projectId={project.id} {...props} />
+    {saveFailure && !saveError && <InlineNotice>
+      {failedProject ?? saveFailure.projectId} · {failedTool ?? saveFailure.toolId} 的默认设置保存失败。{saveFailure.text}
+    </InlineNotice>}
+    {tool && project ? <ToolSnapshot key={JSON.stringify([tool.id, project.id])} tool={tool}
+      projectId={project.id} saveError={saveError} onDismissSaveError={onDismissSaveFailure} {...props} />
       : <p className="muted">工具状态需要已登记的工具和项目。</p>}
   </section>;
 }

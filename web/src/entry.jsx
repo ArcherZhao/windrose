@@ -1,6 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { Workspace } from "./main.jsx";
+import { ToastProvider } from "./components/ui/toast.jsx";
 
 const root = document.documentElement;
 if (navigator.standalone === true) root.classList.add("ios-standalone");
@@ -18,4 +19,6 @@ window.addEventListener("focusin", () => {
   root.toggleAttribute("data-pointer-focus", pointerInput);
 }, true);
 
-createRoot(document.getElementById("root")).render(<Workspace />);
+createRoot(document.getElementById("root")).render(
+  <ToastProvider><Workspace /></ToastProvider>,
+);

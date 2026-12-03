@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "../tools/working-directory.ts";
-import { RequestError, type Store } from "./store.ts";
+import { RequestError } from "./request-error.ts";
+import type { Store } from "./store.ts";
 
 export type Project = { id: string; name: string; cwd: string; previousCwd?: string; previousId?: string };
 type RegisteredProject = Project & { archived?: true; source: "config" | "managed"; directoryIdentity?: string };

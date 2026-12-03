@@ -1,6 +1,6 @@
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { RequestError } from "./store.ts";
+import { RequestError } from "./request-error.ts";
 
 const ignored = new Set([".git", ".hg", ".svn", "node_modules", "dist", "build", "coverage", ".next", ".venv"]);
 const resultLimit = 30;

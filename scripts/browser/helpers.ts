@@ -1,0 +1,42 @@
+import { randomUUID } from "node:crypto";
+import { expect, type APIRequestContext, type Page } from "@playwright/test";
+import { projectId, toolId } from "./fixtures.ts";
+
+export const input = (page: Page) => page.getByRole("textbox", { name: "指令", exact: true });
+export const send = (page: Page) => page.getByRole("button", { name: "提交派发", exact: true });
+export const sessionMode = (page: Page) => page.getByRole("combobox", { name: "会话方式", exact: true });
+
+export async function submit(page: Page, instruction: string) {
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  await input(page).fill(instruction);
+  await send(page).click();
+}
+
+export async function createDeliveredTask(origin: string, request: APIRequestContext, instruction: string, collectDiffs = false) {
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId: collectDiffs ? "codex" : toolId, instruction, ...(collectDiffs ? { collectDiffs: true } : {}) },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId } = await response.json();
+  await expect.poll(async () => {
+    const task = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+    return task.assignments[0].state;
+  }).toBe("succeeded");
+  return taskId;
+}
+
+export async function taskAssignments(origin: string, request: APIRequestContext, taskId: string) {
+  return (await (await request.get(`${origin}/api/tasks/${taskId}`)).json()).assignments;
+}
+
+export async function addRound(origin: string, request: APIRequestContext, taskId: string,
+  fields: { instruction: string; sessionId?: string; resumeFromAssignmentId?: string }, state = "succeeded") {
+  const response = await request.post(`${origin}/api/tasks/${taskId}/assignments`, {
+    headers: { "Idempotency-Key": randomUUID() }, data: { toolId, ...fields },
+  });
+  expect(response.status()).toBe(201);
+  const { assignmentId } = await response.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe(state);
+  return assignmentId;
+}

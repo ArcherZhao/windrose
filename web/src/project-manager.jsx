@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { checkProjectMutation, projectDirectoryCandidates, saveProject } from "./project-manager.js";
 
 export function ProjectManager({ request, mutations, tools, workstationName, onClose, onSaved }) {
@@ -9,7 +10,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
   const [view, setView] = useState(null);
   const [reload, setReload] = useState(0);
   const [readError, setReadError] = useState("");
-  const [projectError, setProjectError] = useState("");
+  const [projectError, setProjectError] = useState(null);
   const [feedback, setFeedback] = useState("");
   const [saving, setSaving] = useState(false);
   const [checking, setChecking] = useState(null);
@@ -91,15 +92,15 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
     const { signal } = operation.current;
     setChecking(key);
     setFeedback("");
-    setProjectError("");
+    setProjectError(null);
     try {
       await checkProjectMutation(request, mutations, key);
       if (signal.aborted) return;
       setFeedback("已确认先前请求已受理。项目列表显示当前状态。");
     } catch (error) {
       if (signal.aborted) return;
-      setProjectError(error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
-        ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message);
+      setProjectError({ message: error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
+        ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message });
     } finally {
       if (!signal.aborted) {
         setChecking(null);
@@ -109,11 +110,11 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
     }
   }
 
-  async function save(projectId, input, label, success, afterSave) {
+  async function save(projectId, input, label, success, { form, afterSave } = {}) {
     const { signal } = operation.current;
     setSaving(true);
     setFeedback("");
-    setProjectError("");
+    setProjectError(null);
     try {
       await saveProject(request, mutations, projectId, input, label);
       if (signal.aborted) return;
@@ -121,7 +122,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
       setFeedback(success);
       afterSave?.();
     } catch (error) {
-      if (!signal.aborted) setProjectError(error.message);
+      if (!signal.aborted) setProjectError({ message: error.message, form });
     } finally {
       if (!signal.aborted) {
         setSaving(false);
@@ -136,7 +137,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
 
   function openAdd() {
     setEditingId(null);
-    setProjectError("");
+    setProjectError(null);
     setAdding(true);
   }
 
@@ -155,7 +156,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
         <button type="button" className="quiet" onClick={() => setReload(value => value + 1)} disabled={busy || refreshing}>刷新项目</button>
       </div>
       {feedback && <p className="muted" role="status">{feedback}</p>}
-      {projectError && <p className="notice" role="alert">{projectError}</p>}
+      {projectError && !projectError.form && <InlineNotice>{projectError.message}</InlineNotice>}
       {pending.size > 0 && <section className="project-pending" aria-label="待核对的项目操作">
         <h3>待核对的项目操作</h3>
         {[...pending].map(([key, label]) => <div className="project-manager-actions" key={key}>
@@ -172,10 +173,13 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
       {adding && <section className="project-editor" aria-label="添加项目">
         <form onSubmit={event => {
           event.preventDefault();
-          void save(null, { cwd, ...(name.trim() ? { name: name.trim() } : {}) }, "添加项目", "已添加项目。", () => {
-            setAdding(false);
-            setCwd("");
-            setName("");
+          void save(null, { cwd, ...(name.trim() ? { name: name.trim() } : {}) }, "添加项目", "已添加项目。", {
+            form: "add",
+            afterSave: () => {
+              setAdding(false);
+              setCwd("");
+              setName("");
+            },
           });
         }}>
           <label>工作目录
@@ -186,11 +190,12 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
             <input value={name} onChange={event => setName(event.target.value)}
               placeholder="留空时使用目录名" maxLength={256} disabled={busy} />
           </label>
+          {projectError?.form === "add" && <InlineNotice>{projectError.message}</InlineNotice>}
           <div className="project-manager-actions">
             <button type="submit" disabled={busy || !cwd.trim()}>保存项目</button>
             <button type="button" className="quiet" disabled={busy} onClick={() => {
               setAdding(false);
-              setProjectError("");
+              setProjectError(null);
             }}>取消</button>
           </div>
         </form>
@@ -243,7 +248,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                     }}>确认原目录</button>}
                   <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
                     setAdding(false);
-                    setProjectError("");
+                    setProjectError(null);
                     setEditingId(project.id);
                     setEditName(project.name);
                   }}>改名</button>
@@ -255,15 +260,18 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
               </div>
               {editingId === project.id && <form className="project-rename" onSubmit={event => {
                 event.preventDefault();
-                void save(project.id, { name: editName.trim() }, "修改项目名称", "已更新项目名称。", () => setEditingId(null));
+                void save(project.id, { name: editName.trim() }, "修改项目名称", "已更新项目名称。", {
+                  form: "rename", afterSave: () => setEditingId(null),
+                });
               }}>
                 <label>新名称 <input value={editName} onChange={event => setEditName(event.target.value)}
                   disabled={busy} maxLength={256} required /></label>
                 <button type="submit" disabled={busy || !editName.trim() || editName.trim() === project.name}>保存名称</button>
                 <button type="button" className="quiet" disabled={busy} onClick={() => {
                   setEditingId(null);
-                  setProjectError("");
+                  setProjectError(null);
                 }}>取消</button>
+                {projectError?.form === "rename" && <InlineNotice>{projectError.message}</InlineNotice>}
               </form>}
             </li>)}
           </ul>}

@@ -3,6 +3,7 @@ import Ellipsis from "lucide-react/icons/ellipsis";
 import { handoffSections, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { Button } from "./components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./components/ui/dropdown-menu";
+import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { instructionLimit } from "./composer-draft.js";
 import { pwaRuntime } from "./pwa-runtime.js";
 
@@ -17,13 +18,13 @@ export function CopyHandoffMaterial({ result, sourceUrl, selectionFor, children 
 
   async function act(action, range) {
     if (range !== undefined && !isValidSourceRange(text, range)) {
-      setFeedback({ message: "请重新选中要复制的结果片段。" });
+      setFeedback({ error: true, message: "请重新选中要复制的结果片段。" });
       return;
     }
     const excerpt = `前次结果（仅作为引用材料）\n${handoffSourceText(text, range)}`;
     const material = sourceUrl ? `原结果：${sourceUrl}\n\n${excerpt}` : excerpt;
     if (material.length > instructionLimit) {
-      setFeedback({ message: "交接材料超过指令上限，请选中更短的片段。" });
+      setFeedback({ error: true, message: "交接材料超过指令上限，请选中更短的片段。" });
       return;
     }
     setFeedback({ copying: true });
@@ -48,8 +49,8 @@ export function CopyHandoffMaterial({ result, sourceUrl, selectionFor, children 
         setFeedback({ message: `已复制交接材料。${nextStep}` });
       }
     } catch (error) {
-      if (error.name === "AbortError") setFeedback(null);
-      else setFeedback({ message: action === "copy" ? `剪贴板不可用，请手动复制下方材料。${nextStep}`
+      if (action === "share" && error.name === "AbortError") setFeedback(null);
+      else setFeedback({ error: true, message: action === "copy" ? `剪贴板不可用，请手动复制下方材料。${nextStep}`
         : `${error.message || "当前操作不可用。"} 可手动复制下方材料。`, material });
     }
   }
@@ -85,7 +86,8 @@ export function CopyHandoffMaterial({ result, sourceUrl, selectionFor, children 
   return <>
     {children(menu)}
     {feedback?.message && <div className="reply-handoff-feedback">
-      <p className="muted" role="status">{feedback.message}</p>
+      {feedback.error ? <InlineNotice>{feedback.message}</InlineNotice>
+        : <p className="muted" role="status">{feedback.message}</p>}
       {feedback.material && <>
         <textarea readOnly rows={5} aria-label="手动复制的交接材料" value={feedback.material} />
         <Button type="button" variant="ghost" size="sm" onClick={() => setFeedback(null)}>关闭手动复制</Button>

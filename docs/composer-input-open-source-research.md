@@ -14,7 +14,7 @@
 
 ## 对话流的组件边界
 
-Windrose 的任务页按派发展示指令、实时预览、交付结果、证据和下一步动作。一个任务可以包含多个工具会话。同一会话串行，不同会话可并行，每条派发可独立停止。客户端按派发 ID 合并 `/status` 的实时预览，详情版本变化后重新读取持久记录，并让最终结果接替预览。请求受理未知时，以原幂等键核对回执。见 `docs/workstation-service.md:3`、`web/src/main.jsx:1482`、`web/src/main.jsx:2106` 和 `web/src/main.jsx:2475`。
+Windrose 的任务页按派发展示指令、实时预览、交付结果、证据和下一步动作。一个任务可以包含多个工具会话。同一会话串行，不同会话可并行，每条派发可独立停止。客户端按派发 ID 合并 `/status` 的实时预览，详情版本变化后重新读取持久记录，并让最终结果接替预览。请求受理未知时，以原幂等键核对回执。 [工作机接口规格](workstation-service.md) · [任务刷新与回执恢复](../web/src/workstation-page.jsx) · [派发状态合并](../web/src/dispatch-feedback-state.js)
 
 | 层 | 本轮重构的取舍 |
 | --- | --- |
@@ -22,7 +22,7 @@ Windrose 的任务页按派发展示指令、实时预览、交付结果、证�
 | 对话视图 | 以派发为一轮，投影指令、结果、状态、来源和可用动作。开源组件负责滚动、布局和可插拔内容，后续的进度、证据或审批卡由对应业务数据驱动。 |
 | 输入与发送 | 输入值、选区与 `@文件` 交互通过明确接口接入。发送仍读取当前目标、工具、会话、草稿版本和附件，逐步替换展示与通用交互。 |
 
-线程级运行状态可以汇总展示。每轮预览、终态和停止由 `assignmentId` 定位，发送权限按当前目标会话计算。请求提交和回执核对按原幂等键关联，返回 `201` 表示受理，工具完成后才有正式交付。结果链接和选段交接仍以 `resultId` 和原文偏移定位。当前选段代码要求 `pre.result` 只有一个文本节点。若新增 Markdown 展示，先保留原文选段入口，再评估富渲染内容到原文的映射。见 `web/src/handoff-preview.jsx:8`。
+线程级运行状态可以汇总展示。每轮预览、终态和停止由 `assignmentId` 定位，发送权限按当前目标会话计算。请求提交和回执核对按原幂等键关联，返回 `201` 表示受理，工具完成后才有正式交付。结果链接和选段交接仍以 `resultId` 和原文偏移定位。选段将同一结果内各文本块的选择位置映射回原文偏移。若新增 Markdown 展示，先保留原文选段入口，再评估富渲染内容到原文的映射。 [选段与原文偏移](../web/src/result-selection.js)
 
 ## 对话流候选对比
 
@@ -42,9 +42,9 @@ Windrose 的任务页按派发展示指令、实时预览、交付结果、证�
 
 ## 消息流是否值得重做
 
-在保留同一任务内跨工具交接、并行派发、独立停止，以及刷新后找回已受理任务的前提下，独立派发 ID 和持久幂等回执有产品价值。现有事务把派发写入与回执一起提交。响应丢失时，客户端可用原请求键确认是否受理，避免重复启动可能修改工作区的任务。受理回执可以放进流协议的首个事件，仍要区分提交结果与执行结果，并保持幂等语义。见 `docs/workstation-service.md:3`、`src/server/store.ts:445`。
+在保留同一任务内跨工具交接、并行派发、独立停止，以及刷新后找回已受理任务的前提下，独立派发 ID 和持久幂等回执有产品价值。现有事务把派发写入与回执一起提交。响应丢失时，客户端可用原请求键确认是否受理，避免重复启动可能修改工作区的任务。受理回执可以放进流协议的首个事件，仍要区分提交结果与执行结果，并保持幂等语义。 [命令与回执](workstation-service.md#命令查询与文字交接) · [回执事务](../src/server/store.ts)
 
-现有刷新机制属于实现选择。运行预览存在时，客户端在一次读取结束后等待约 1 秒再发下一次请求。预览变化时发送该轮累计预览，结果版本变化时额外获取详情。这种快照方式简单，刷新与重连容易对齐。它会带来轮询等待、重复正文和两次读取间的合并逻辑。当前源码能证明这些机制，实际延迟和流量差异待测量。见 `web/src/main.jsx:2106`、`src/server/main.ts:1177`。
+现有刷新机制属于实现选择。轮询模式下有运行预览时，客户端在一次读取结束后等待约 1 秒再发下一次请求。预览变化时发送该轮累计预览，结果版本变化时额外获取详情。这种快照方式简单，刷新与重连容易对齐。它会带来轮询等待、重复正文和两次读取间的合并逻辑。当前源码能证明这些机制，实际延迟和流量差异待测量。 [客户端刷新](../web/src/workstation-page.jsx) · [任务状态接口](../src/server/main.ts)
 
 | 目标架构 | 能得到什么 | 取舍 |
 | --- | --- | --- |
@@ -82,32 +82,32 @@ Windrose 的任务页按派发展示指令、实时预览、交付结果、证�
 - 选段交接的正文与原文偏移一致，历史链接可定位。新增进度卡只增加渲染与数据映射，仍走同一套派发和回执路径。
 - 输入接入后比较手机键盘与中文组合输入、快捷键、`@文件`、草稿恢复、粘贴截图和切会话，保护文字、选区与当前派发目标。
 
-先验证 `MessageScroller` 在当前滚动容器里能接住并行更新、历史定位和移动键盘布局。通过后接入输入布局，并对照现有浏览器用例 `scripts/browser/workspace.spec.ts:191`、`scripts/browser/workspace.spec.ts:772` 和 `scripts/browser/workspace.spec.ts:851`。最终以实际替掉的滚动和 UI 代码、加入一种状态卡的改动范围、可访问性和关键行为回归作验收。
+先验证 `MessageScroller` 在当前滚动容器里能接住并行更新、历史定位和移动键盘布局。通过后接入输入布局，对照会话分栏和轮询回退、旧派发正文深链、iOS 键盘视口偏移用例。最终以实际替掉的滚动和 UI 代码、加入一种状态卡的改动范围、可访问性和关键行为回归作验收。 [会话与历史用例](../scripts/browser/conversation.spec.ts) · [移动视口用例](../scripts/browser/ui.spec.ts)
 
 ## 当前实现与替换边界
 
 ### 已经是原生编辑内核
 
-`web/src/composer-input.jsx:455` 使用非受控 `<textarea>`，带有 `required`、`maxLength`、草稿初值、组合输入事件和粘贴处理。选择区通过原生 `selectionStart`、`selectionEnd`、`setSelectionRange` 和 `setRangeText` 管理，见 `web/src/composer-input.jsx:34`、`web/src/composer-input.jsx:171`、`web/src/composer-input.jsx:190`。
+指令输入使用非受控 `<textarea>`，带有 `required`、`maxLength`、草稿初值、组合输入事件和粘贴处理。选择区通过原生 `selectionStart`、`selectionEnd`、`setSelectionRange` 和 `setRangeText` 管理。 [输入组件](../web/src/composer-input.jsx)
 
 这意味着“自研输入框”更准确地说是**原生文本控件 + 自研 composer 业务编排**，不是自研 `contentEditable` 编辑器。
 
 ### 自研代码承担的实际职责
 
-- 文件引用：`@` 触发、中文边界字符、512 字符查询上限、150 ms 防抖、请求取消、目录继续下钻、选中后文本替换，见 `web/src/composer-input.jsx:34`、`web/src/composer-input.jsx:48`、`web/src/composer-input.jsx:208`。
-- 草稿：按任务或项目保存，支持恢复、跨目标移动和发送失败取回；入口在 `web/src/composer-input.jsx:175`，集成在 `web/src/main.jsx:982`。
-- 按键与 IME：Enter 发送、Shift/Alt+Enter 换行、Ctrl+Enter 插入换行、候选上下选择，并避开组合输入，见 `web/src/composer-input.jsx:402`。
+- 文件引用：`@` 触发、中文边界字符、512 字符查询上限、150 ms 防抖、请求取消、目录继续下钻、选中后文本替换。 [文件引用与文本替换](../web/src/composer-input.jsx)
+- 草稿：按任务或项目保存，支持恢复、跨目标移动和发送失败取回。 [输入草稿同步](../web/src/composer-input.jsx) · [草稿恢复](../web/src/dispatch-form.jsx) · [失败后取回派发](../web/src/workstation-page.jsx)
+- 按键与 IME：Enter 发送、Shift/Alt+Enter 换行、Ctrl+Enter 插入换行、候选上下选择，并避开组合输入。 [按键与组合输入](../web/src/composer-input.jsx)
 - 附件：图片粘贴、拖放、校验、缩放、文本文件预览插入；这些与编辑器内核无关，应留在业务层。
-- 布局与无障碍：输入框与文件候选、模型设置共用浮层体系；候选使用 `listbox`、`option` 和 `aria-activedescendant`，见 `web/src/composer-input.jsx:454`。
+- 布局与无障碍：输入框与文件候选、模型设置共用浮层体系；候选使用 `listbox`、`option` 和 `aria-activedescendant`。 [文件候选与无障碍属性](../web/src/composer-input.jsx)
 
 ### 外部直接依赖原生 DOM 接口
 
 替换并不只影响 `composer-input.jsx`：
 
-- 提交通过 `new FormData(form).get("instruction")` 取值，见 `web/src/main.jsx:1343`。
-- 空指令使用 `setCustomValidity` 和 `reportValidity`，见 `web/src/main.jsx:1349`。
-- 草稿恢复等路径直接读写 `inputRef.current.value`，并依赖 `dataset.draftKey` 和原生 `form`，见 `web/src/main.jsx:1000`、`web/src/main.jsx:2268`。
-- 浏览器测试直接定位 `textarea[name=instruction]`、设置选择区、触发组合输入事件并验证视口布局，见 `scripts/browser/workspace.spec.ts:310`、`scripts/browser/workspace.spec.ts:424`、`scripts/browser/workspace.spec.ts:1565`。
+- 提交通过 `FormData` 读取 `instruction`。 [派发表单](../web/src/dispatch-form.jsx)
+- 空指令使用 `setCustomValidity` 和 `reportValidity`。 [派发校验](../web/src/dispatch-form.jsx)
+- 草稿恢复等路径直接读写 `inputRef.current.value`，并依赖 `dataset.draftKey` 和原生 `form`。 [派发表单恢复](../web/src/dispatch-form.jsx) · [派发回执恢复](../web/src/workstation-page.jsx)
+- 浏览器测试按可访问名称定位指令输入。默认续聊用例触发组合输入事件，派发浮层用例设置原生选择区并核对阅读位置，iOS 键盘用例验证视口布局。 [输入定位](../scripts/browser/helpers.ts) · [组合输入用例](../scripts/browser/dispatch.spec.ts) · [派发浮层与视口用例](../scripts/browser/ui.spec.ts)
 
 因此，完整替换至少需要一层稳定的 composer adapter，而不是只换 JSX 标签。
 
@@ -183,7 +183,7 @@ Tiptap 是基于 ProseMirror 的 headless 富文本编辑器；React 官方安�
 
 ## 现有实现值得单独处理的风险
 
-`replaceText` 在需要保留撤销历史时先调用 `document.execCommand("insertText")`，失败后退回 `setRangeText`，见 `web/src/composer-input.jsx:190`。MDN 将 `execCommand` 标为 deprecated 和非标准，同时说明它保留 undo buffer，某些场景尚无等价替代。[MDN execCommand](https://developer.mozilla.org/en-US/docs/Web/API/Document/execCommand)
+`replaceText` 在需要保留撤销历史时先调用 `document.execCommand("insertText")`，失败后退回 `setRangeText`。MDN 将 `execCommand` 标为 deprecated 和非标准，同时说明它保留 undo buffer，某些场景尚无等价替代。 [文本替换实现](../web/src/composer-input.jsx) · [MDN execCommand](https://developer.mozilla.org/en-US/docs/Web/API/Document/execCommand)
 
 这支持“局部处理撤销问题”，但不构成整体换编辑器的充分理由：
 

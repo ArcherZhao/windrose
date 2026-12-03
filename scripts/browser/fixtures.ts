@@ -1,0 +1,188 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { test as base } from "@playwright/test";
+import { build } from "vite";
+import { createApp } from "../../src/server/main.ts";
+
+export const projectId = "browser";
+export const toolId = "fixture";
+
+export const activityOnlyPrompt = "只看到工具活动后交付";
+export const activityAfterTextPrompt = "补齐回复时保留工具活动顺序";
+export const longReplyPrompt = "长回复原位交付";
+export const longReplyText = `检查结果。${"甲".repeat(9000)}`;
+export const nextReplyText = "第二条正式回复。";
+const firstTimelineParts = ["先检查入口。", "再核对返回值。", "独立说明。"];
+
+const forkFixtureSource = `
+  import { createInterface } from "node:readline";
+  const original = "original-session";
+  const branch = "forked-session";
+  const send = value => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...value }) + "\\n");
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params } = JSON.parse(line);
+    if (method === "initialize") {
+      send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: {
+        list: {}, resume: {}, fork: {},
+      } } } });
+    } else if (method === "session/list") {
+      send({ id, result: { sessions: [original, branch].map(sessionId => ({ sessionId, cwd: process.cwd() })) } });
+    } else if (method === "session/resume" && params.sessionId === original) {
+      send({ id, error: { code: -32600, message: "Invalid request", data: { reason: "thread_active_writer" } } });
+    } else if (method === "session/resume" && params.sessionId === branch) {
+      send({ id, result: {} });
+    } else if (method === "session/fork" && params.sessionId === original) {
+      send({ id, result: { sessionId: branch, models: { currentModelId: "kept-model",
+        availableModels: [{ modelId: "kept-model", name: "原分叉模型" }],
+      } } });
+    } else if (method === "session/prompt" && params.sessionId === branch) {
+      if (params.prompt.some(block => block.type === "text" && block.text.includes("分支首次指令被拒绝"))) {
+        send({ id, result: { stopReason: "refusal" } });
+        continue;
+      }
+      send({ method: "session/update", params: { sessionId: branch, update: {
+        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "分支工具已答复" },
+      } } });
+      send({ id, result: { stopReason: "end_turn" } });
+    }
+  }
+`;
+
+type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff";
+type Workstation = {
+  origin: string;
+  databasePath: string;
+  readonly executions: number;
+  receivedPrompts: string[];
+  releaseDelivery(): void;
+  resetDelivery(): void;
+};
+
+export const test = base.extend<{
+  workstationMode: WorkstationMode;
+  workstation: Workstation;
+}, { browserBuild: string }>({
+  serviceWorkers: "block",
+  workstationMode: ["default", { option: true }],
+  browserBuild: [async ({}, use) => {
+    const directory = await mkdtemp(join(tmpdir(), "windrose-browser-build-"));
+    try {
+      await build({ root: resolve("web"), base: "./", logLevel: "error", build: { outDir: directory } });
+      await use(directory);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, { scope: "worker" }],
+  workstation: async ({ browserBuild, workstationMode }, use) => {
+    const directory = await mkdtemp(join(tmpdir(), "windrose-browser-db-"));
+    const databasePath = join(directory, "tasks.sqlite");
+    const receivedPrompts: string[] = [];
+    const forkFixture = workstationMode === "fork";
+    const timelineFixture = workstationMode === "timeline";
+    const defaultToolFixture = workstationMode === "default-tool";
+    const switchToolFixture = workstationMode === "switch-tool";
+    let executions = 0;
+    let sessionDelivery = Promise.withResolvers<void>();
+    let app: ReturnType<typeof createApp> | undefined;
+    try {
+      app = createApp({
+        port: 0,
+        databasePath,
+        timeoutMs: 5000,
+        projects: [{ id: projectId, name: "浏览器测试项目", cwd: directory }],
+        tools: [{ id: forkFixture || workstationMode === "diff-candidates" ? "codex" : toolId,
+          name: "测试工具", command: process.execPath, args: forkFixture ? ["--input-type=module", "-e", forkFixtureSource] : [] },
+          ...(timelineFixture || defaultToolFixture || switchToolFixture || workstationMode === "handoff" ? [{ id: defaultToolFixture ? "hermes" : "alternate",
+            name: "接手工具", command: process.execPath, args: [] }] : []),
+          ...(defaultToolFixture ? [{ id: "deepseek", name: "不可用工具", command: join(directory, "missing-tool"), args: [] }] : []),
+          ...(switchToolFixture ? ["codex", "hermes", "deepseek", "antigravity"].map(id => ({
+            id, name: id, command: process.execPath, args: [],
+          })) : [])],
+        webRoot: browserBuild,
+        pushNotifications: false,
+        ...(timelineFixture ? { taskEvents: true } : {}),
+      }, forkFixture ? undefined : { execute: async (_tool, options) => {
+        executions++;
+        receivedPrompts.push(options.prompt);
+        if (options.prompt === activityOnlyPrompt || options.prompt === activityAfterTextPrompt) {
+          options.onReady?.();
+          if (options.prompt === activityAfterTextPrompt) options.onVisibleText?.("准备。");
+          options.onActivity?.({ id: "activity-only", kind: "read", status: "completed", at: new Date().toISOString() });
+          await sessionDelivery.promise;
+          return { text: options.prompt === activityAfterTextPrompt ? "准备。正式回复已交付。" : "正式回复已交付。" };
+        }
+        if (options.prompt === longReplyPrompt) {
+          options.onReady?.();
+          options.onVisibleText?.(longReplyText, "long-reply");
+          await sessionDelivery.promise;
+          return { text: longReplyText + nextReplyText, messageBoundaries: [
+            { id: "acp:long-reply", start: 0, end: longReplyText.length },
+            { id: "acp:next-reply", start: longReplyText.length, end: longReplyText.length + nextReplyText.length },
+          ] };
+        }
+        if (timelineFixture && options.prompt === "实时消息顺序") {
+          options.onSession?.("first-conversation");
+          options.onReady?.();
+          options.onVisibleText?.(firstTimelineParts[0], "reply-a");
+          options.onActivity?.({ id: "activity-a", kind: "read", status: "completed", at: new Date().toISOString() });
+          options.onVisibleText?.(firstTimelineParts[1], "reply-a");
+          options.onVisibleText?.(firstTimelineParts[2], "reply-b");
+          await sessionDelivery.promise;
+          options.onTelemetry?.({ context: { used: 512, size: 8192 }, tokens: { inputTokens: 40, outputTokens: 24 } });
+          return { text: firstTimelineParts.join(""), sessionId: "first-conversation", messageBoundaries: [
+            { id: "reply-a", start: 0, end: firstTimelineParts[0].length + firstTimelineParts[1].length },
+            { id: "reply-b", start: firstTimelineParts[0].length + firstTimelineParts[1].length, end: firstTimelineParts.join("").length },
+          ] };
+        }
+        if (timelineFixture && options.prompt.endsWith("另一工具并行输出")) {
+          options.onSession?.("second-conversation");
+          options.onReady?.();
+          options.onVisibleText?.("第二栏实时答复。", "reply-a");
+          await sessionDelivery.promise;
+          return { text: "第二栏实时答复。", sessionId: "second-conversation" };
+        }
+        if (options.prompt === "等待手动停止") {
+          options.onReady?.();
+          options.onVisibleText?.("首条派发的实时输出");
+          await delay(30_000, undefined, { signal: options.signal });
+        }
+        if (options.prompt === "等待会话交付" || options.prompt.endsWith("\n本次指令\n等待会话交付")) {
+          options.onReady?.();
+          options.onVisibleText?.("另一会话的实时输出");
+          await sessionDelivery.promise;
+        }
+        if (options.prompt.includes("固定材料复审失败")) throw new Error("模拟复审失败");
+        const sessionId = options.resume?.sessionId ?? /验证默认续聊 ([a-z-]+)$/.exec(options.prompt)?.[1] ??
+          (options.prompt.includes("会话预览测试") ? "known-session" : undefined);
+        return {
+          text: options.prompt === "浮层布局测试"
+            ? Array.from({ length: 100 }, (_, index) => `用于核对阅读位置的第 ${index + 1} 行`).join("\n")
+            : `测试结果 ${executions}`,
+          ...(sessionId ? { sessionId } : {}),
+          ...(options.collectDiffs ? { diffCandidates: { candidates: [
+            { id: "sample-1", path: "demo.txt", text: options.prompt.includes("换源后的候选") ? "另一来源的差异" : "第一处差异" },
+            { id: "sample-2", path: "demo.txt", text: "第二处差异" },
+          ], truncated: true } } : {}),
+        };
+      } });
+      const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+      await use({
+        origin,
+        databasePath,
+        receivedPrompts,
+        get executions() { return executions; },
+        releaseDelivery() { sessionDelivery.resolve(); },
+        resetDelivery() { sessionDelivery = Promise.withResolvers<void>(); },
+      });
+    } finally {
+      sessionDelivery.resolve();
+      try {
+        await app?.close();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
+  },
+});

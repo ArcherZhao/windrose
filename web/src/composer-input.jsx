@@ -9,11 +9,13 @@ import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle,
 } from "./components/ui/attachment.tsx";
 import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "./components/ui/input-group.tsx";
+import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 import { ComposerImagePreview } from "./composer-image-preview.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { resizeComposerImage, resizeSourceByteLimit } from "./composer-image.js";
 import { instructionLimit, setDraft } from "./composer-draft.js";
+import { matchesShortcut, shortcutAria, shortcuts } from "./keyboard-shortcuts.js";
 import "./prompt-input.css";
 
 const fileQueryLimit = 512;
@@ -403,17 +405,19 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   function handleKeyDown(event) {
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (mention && moveSelection(event)) return;
-    if (event.key !== "Enter" || event.altKey || event.shiftKey) return;
     const input = event.currentTarget;
-    if (event.ctrlKey) {
-      if (event.metaKey) return;
+    if ([shortcuts.shiftNewline, shortcuts.controlNewline, shortcuts.altNewline]
+      .some(shortcut => matchesShortcut(event, shortcut))) {
       event.preventDefault();
       replaceText(input, "\n", input.selectionStart, input.selectionEnd, true);
       return;
     }
+    const forceDispatch = matchesShortcut(event, shortcuts.forceDispatch);
+    const confirmMention = mention && matchesShortcut(event, shortcuts.confirmOption);
+    if (!forceDispatch && !confirmMention && !matchesShortcut(event, shortcuts.dispatch)) return;
     event.preventDefault();
     if (event.repeat) return;
-    if (mention && !event.metaKey) {
+    if (confirmMention && !forceDispatch) {
       if (selected) pickEntry(selected);
       return;
     }
@@ -421,18 +425,18 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   }
 
   function moveSelection(event) {
-    if ((event.key === "ArrowUp" || event.key === "ArrowDown") && entries.length) {
-      event.preventDefault();
-      const direction = event.key === "ArrowUp" ? -1 : 1;
-      setSelectedIndex(index => (index + direction + entries.length) % entries.length);
-      return true;
-    }
-    return false;
+    if (!entries.length) return false;
+    const previous = matchesShortcut(event, shortcuts.previousOption, { allowExtraModifiers: true });
+    if (!previous && !matchesShortcut(event, shortcuts.nextOption, { allowExtraModifiers: true })) return false;
+    event.preventDefault();
+    const direction = previous ? -1 : 1;
+    setSelectedIndex(index => (index + direction + entries.length) % entries.length);
+    return true;
   }
 
   function handleSearchKey(event) {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || moveSelection(event)) return;
-    if (event.key === "Enter") {
+    if (matchesShortcut(event, shortcuts.confirmOption, { allowExtraModifiers: true })) {
       event.preventDefault();
       if (selected) pickEntry(selected);
     }
@@ -481,7 +485,8 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     <label className="composer-input"><span className="sr-only">指令</span>
       <InputGroupTextarea key={draftKey} ref={inputRef} data-draft-key={draftKey} name="instruction" rows="2" required
         maxLength={instructionLimit} defaultValue={drafts.current.get(draftKey)?.instruction ?? ""}
-        aria-autocomplete="list" aria-keyshortcuts="Control+Enter" aria-controls={mention && !mention.picker ? listId : undefined}
+        aria-autocomplete="list" aria-keyshortcuts={shortcutAria(shortcuts.controlNewline)}
+        aria-controls={mention && !mention.picker ? listId : undefined}
         aria-activedescendant={mention && !mention.picker && selected ? `${listId}-${selectedIndex}` : undefined}
         onChange={event => updateInstruction(event.currentTarget)} onKeyDown={handleKeyDown}
         onSelect={event => {
@@ -559,9 +564,9 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       <p className="composer-input-note">插入后随指令发送</p>
       <pre tabIndex={0}>{textPreview.text}</pre>
     </section>}
-    {error && <p className="composer-input-note" role="alert">{error}</p>}
+    {error && <InlineNotice>{error}</InlineNotice>}
     {image && draft.uploadError &&
-      <p className="composer-input-note" role="alert">{draft.uploadError}</p>}
+      <InlineNotice>{draft.uploadError}</InlineNotice>}
     {checkingImage && !candidate && !largePreview && <p className="composer-input-note" role="status">正在检查截图…</p>}
     {uploadingImage && <p className="composer-input-note" role="status">正在上传截图…</p>}
     <InputGroupAddon align="block-end" className="composer-toolbar" onClick={event => {

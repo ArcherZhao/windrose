@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 
 const hitLabels = { objective: "原始目标", instruction: "派发指令", error: "派发错误", result: "已交付结果" };
 const initialSearch = { query: "" };
@@ -169,7 +170,7 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
   const page = view.status === "ready" ? view.page : null;
   return <dialog ref={dialog} className="task-history" aria-labelledby={titleId}
     onKeyDown={event => {
-      if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+      if (event.nativeEvent.isComposing || !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
       event.preventDefault();
       event.stopPropagation();
       close();

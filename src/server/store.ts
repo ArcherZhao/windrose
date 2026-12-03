@@ -3,25 +3,21 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, handoffPromptByteLimit,
   handoffSourceText, isValidSourceRange, type SourceRange } from "../handoff.ts";
 import { latestSessionTelemetry } from "../session-telemetry.ts";
-import type { DispatchSettings } from "../tools/session-settings.ts";
-import type { ToolFailureStage } from "../tools/adapter.ts";
-import type { ToolTelemetry } from "../tools/telemetry.ts";
+import type { MessageBoundary } from "../tools/adapter.ts";
 import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidence.ts";
+import type { DispatchSettings } from "../tools/session-settings.ts";
+import type { ToolTelemetry } from "../tools/telemetry.ts";
+import type { ToolFailureStage } from "../tools/tool-failure.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
+import { RequestError } from "./request-error.ts";
+import { dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
+import { initializeSchema, writeTransaction } from "./storage/sqlite.ts";
+import { WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
 import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
-import type { MessageBoundary } from "../tools/adapter.ts";
 
-export class RequestError extends Error {
-  readonly status: number;
-  readonly errorCode?: string;
-
-  constructor(status: number, message: string, errorCode?: string) {
-    super(message);
-    this.status = status;
-    this.errorCode = errorCode;
-  }
-}
+export { RequestError } from "./request-error.ts";
+export { readOverviewQuery } from "./storage/workspace-queries.ts";
 
 type Task = { taskId: string; projectId: string; objective: string; createdAt: string };
 type Assignment = {
@@ -134,103 +130,8 @@ const taskBodyBudget = 256 * 1024;
 const materialCandidateLifetimeMs = 7 * 24 * 60 * 60_000;
 const materialCandidateGroupLimit = 128;
 const materialCandidateFragmentLimit = 16;
-const QUEUE_FIELDS = `a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
-  a.tool_id AS toolId, a.state, a.started_at AS startedAt, substr(a.instruction, 1, 120) AS instruction`;
-type QueueEntry = Pick<Assignment, "assignmentId" | "taskId" | "toolId" | "state" | "startedAt" | "instruction"> &
-  { projectId: string };
-type ActiveSessionOccupant = { taskId: string; assignmentId: string; state: "starting" | "running" };
-type QueueOccupancy = {
-  blockerTaskId?: string; blockerAssignmentId?: string; activeSessionOccupant?: ActiveSessionOccupant;
-};
-const queuePageSize = 12;
-const dispatchSessionJoins = `LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
-  LEFT JOIN session_forks f ON f.source_assignment_id = s.fork_from_assignment_id`;
-// Use the native session ID across projects and launch scope migrations. A fork targets its parent until a branch exists.
-const dispatchSessionId = "coalesce(a.execution_session_id, f.branch_session_id, s.requested_session_id)";
-const occupiedAssignmentStates = "'starting', 'running', 'needs_check'";
-const dispatchOccupants = `SELECT a.rowid AS ordinal, a.id, a.task_id, a.state, a.tool_id,
-  ${dispatchSessionId} AS session_id
-  FROM assignments a ${dispatchSessionJoins}
-  WHERE a.state IN (${occupiedAssignmentStates})`;
-const indexedExecutionOccupants = (tool: string, session: string) => `SELECT a.rowid AS ordinal, a.state
-  FROM assignments a WHERE a.state IN (${occupiedAssignmentStates})
-    AND a.tool_id = ${tool} AND a.execution_session_id = ${session}`;
-const legacyOccupantCondition = `a.state IN (${occupiedAssignmentStates}) AND a.execution_session_id IS NULL`;
-const indexedSessionOccupants = (tool: string, session: string) => `${indexedExecutionOccupants(tool, session)}
-  UNION ALL
-  SELECT a.rowid, a.state
-  FROM assignments a ${dispatchSessionJoins}
-  WHERE ${legacyOccupantCondition} AND a.tool_id = ${tool} AND ${dispatchSessionId} = ${session}`;
-const overviewSections = ["attention", "active", "delivered"] as const;
-type OverviewSection = typeof overviewSections[number];
-type OverviewCursor = { priority: number; time: string; order: number };
-type OverviewQuery = { section?: OverviewSection; cursor?: OverviewCursor };
-type OverviewItem = Pick<Assignment, "assignmentId" | "taskId" | "toolId" | "state"> &
-  Pick<Task, "projectId" | "objective"> & QueueOccupancy & {
-    updatedAt: string; resultId?: string; queuePosition?: number;
-  };
-type OverviewPage = { items: OverviewItem[]; nextCursor: string | null };
-type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | keyof QueueOccupancy> & {
-  resultId: string | null; queuePosition: number | null;
-  priority: number; sortTime: string; sortOrder: number;
-};
-const overviewPageSize = 30;
 const imageStorageLimit = 32 * 1024 * 1024;
 const imageUploadTtlMs = 24 * 60 * 60 * 1000;
-
-export function readOverviewQuery({ section, cursor }: Record<string, unknown>): OverviewQuery {
-  if (section !== undefined && !overviewSections.some(value => value === section)) {
-    throw new RequestError(400, "无效的总览分组");
-  }
-  const group = section as OverviewSection | undefined;
-  if (cursor === undefined) return { section: group };
-  if (group && typeof cursor === "string" && cursor.length <= 240 && /^[A-Za-z0-9_-]+$/.test(cursor)) {
-    try {
-      const position: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
-      if (Array.isArray(position) && position.length === 4) {
-        const [savedGroup, priority, time, order] = position;
-        if (savedGroup === group && (priority === 0 || priority === 1) && typeof time === "string" &&
-            time.length <= 48 && Number.isSafeInteger(order)) {
-          return { section: group, cursor: { priority, time, order } };
-        }
-      }
-    } catch {
-      // Malformed cursor from the client.
-    }
-  }
-  throw new RequestError(400, "无效的总览分页游标");
-}
-
-const overviewCandidates: Record<Exclude<OverviewSection, "delivered">, string> = {
-  attention: `
-    SELECT min(o.ordinal) AS ordinal, 0 AS priority, NULL AS queuePosition FROM occupant o
-    WHERE o.state = 'needs_check' GROUP BY o.task_id
-    UNION ALL SELECT f.ordinal, 1, NULL FROM failures f
-  `,
-  active: `
-    SELECT min(o.ordinal) AS ordinal, 0 AS priority, NULL AS queuePosition FROM occupant o
-    WHERE o.state <> 'needs_check'
-      AND NOT EXISTS (SELECT 1 FROM occupant blocked WHERE blocked.task_id = o.task_id AND blocked.state = 'needs_check')
-      AND NOT EXISTS (SELECT 1 FROM failures f WHERE f.task_id = o.task_id)
-    GROUP BY o.task_id
-    UNION ALL
-    SELECT q.ordinal, 1, q.queuePosition FROM queued q
-    WHERE q.ordinal = q.firstForTask
-      AND NOT EXISTS (SELECT 1 FROM occupant o WHERE o.task_id = q.task_id)
-      AND NOT EXISTS (SELECT 1 FROM failures f WHERE f.task_id = q.task_id)
-  `,
-};
-
-const createProjectRegistrations = `
-  CREATE TABLE IF NOT EXISTS project_registrations (
-    id TEXT PRIMARY KEY,
-    name TEXT,
-    cwd TEXT,
-    archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
-    directory_identity TEXT,
-    CHECK (cwd IS NULL OR name IS NOT NULL)
-  );
-`;
 
 function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, "sessionScope">,
   sessionScope: string | null, resumeAccess?: ResumeAccess) {
@@ -247,242 +148,12 @@ export class Store {
   private readonly insertImageBlob: StatementSync;
   private readonly selectImageBlob: StatementSync;
   readonly push: PushStore;
-  private readonly overviewInstance = randomUUID();
+  private readonly workspaceQueries: WorkspaceQueries;
 
   constructor(path: string, pushEnabled = true) {
     this.db = new DatabaseSync(path);
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA foreign_keys = ON;
-      PRAGMA busy_timeout = 3000;
-
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS tasks_project_id ON tasks(project_id, id);
-      CREATE INDEX IF NOT EXISTS tasks_created_id ON tasks(created_at, id);
-      CREATE TABLE IF NOT EXISTS assignments (
-        id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-        tool_id TEXT NOT NULL, instruction TEXT NOT NULL,
-        source_result_id TEXT REFERENCES results(id),
-        source_start INTEGER, source_end INTEGER,
-        material_text TEXT, material_source_result_id TEXT REFERENCES results(id),
-        state TEXT NOT NULL CHECK (state IN (
-          'queued', 'starting', 'running', 'succeeded', 'failed', 'needs_check', 'interrupted'
-        )),
-        error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT, execution_session_id TEXT
-      );
-      CREATE TABLE IF NOT EXISTS results (
-        id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id),
-        text TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS result_message_boundaries (
-        result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
-        boundaries TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS result_handoff_candidates (
-        result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
-        expires_at INTEGER NOT NULL,
-        payload TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS result_handoff_candidates_expiration ON result_handoff_candidates(expires_at);
-      CREATE TABLE IF NOT EXISTS assignment_execution_checkpoints (
-        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
-        updated_at TEXT NOT NULL,
-        stage TEXT,
-        prompt_attempted INTEGER,
-        stop_reason TEXT
-      );
-      CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
-      CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
-        WHERE state IN (${activeAssignmentStates});
-      CREATE INDEX IF NOT EXISTS assignments_task_delivered_tool ON assignments(task_id, tool_id)
-        WHERE state = 'succeeded';
-      CREATE INDEX IF NOT EXISTS assignments_queue ON assignments(state) WHERE state = 'queued';
-      CREATE INDEX IF NOT EXISTS assignments_needs_check ON assignments(state) WHERE state = 'needs_check';
-      CREATE INDEX IF NOT EXISTS assignments_executing ON assignments(state) WHERE state IN ('starting', 'running');
-      CREATE INDEX IF NOT EXISTS assignments_failures ON assignments(state) WHERE state = 'failed';
-      CREATE INDEX IF NOT EXISTS assignments_tool ON assignments(tool_id);
-      CREATE TABLE IF NOT EXISTS command_receipts (
-        actor TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
-        status INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (actor, request_id)
-      );
-      CREATE TABLE IF NOT EXISTS assignment_sessions (
-        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
-        scope TEXT NOT NULL,
-        requested_session_id TEXT,
-        resume_from_assignment_id TEXT REFERENCES assignments(id),
-        fork_from_assignment_id TEXT REFERENCES assignments(id),
-        fork_delivered_from_assignment_id TEXT REFERENCES assignments(id),
-        session_id TEXT
-      );
-      CREATE INDEX IF NOT EXISTS assignment_sessions_lookup ON assignment_sessions(session_id, scope)
-        WHERE session_id IS NOT NULL;
-      CREATE TABLE IF NOT EXISTS session_forks (
-        source_assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
-        attempted_assignment_id TEXT NOT NULL REFERENCES assignments(id),
-        branch_session_id TEXT
-      );
-      CREATE TABLE IF NOT EXISTS assignment_options (
-        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
-        model_id TEXT,
-        reasoning_effort TEXT,
-        timeout_ms INTEGER,
-        session_options TEXT,
-        collect_diffs INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS assignment_metrics (
-        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
-        finished_at TEXT,
-        telemetry TEXT,
-        delivery_evidence TEXT,
-        failure_stage TEXT,
-        resume_conflict INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS tool_preferences (
-        project_id TEXT NOT NULL,
-        tool_id TEXT NOT NULL,
-        model_id TEXT,
-        reasoning_effort TEXT,
-        timeout_ms INTEGER,
-        PRIMARY KEY (project_id, tool_id)
-      );
-      ${createProjectRegistrations}
-      CREATE TABLE IF NOT EXISTS input_images (
-        id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
-        name TEXT NOT NULL, mime_type TEXT NOT NULL, byte_length INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL, assignment_id TEXT UNIQUE REFERENCES assignments(id)
-      );
-      CREATE TABLE IF NOT EXISTS input_image_blobs (
-        image_id TEXT PRIMARY KEY REFERENCES input_images(id) ON DELETE CASCADE, data BLOB NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS input_images_expiration ON input_images(expires_at)
-        WHERE assignment_id IS NULL;
-    `);
-    this.transaction(() => {
-      this.db.exec(`CREATE TABLE IF NOT EXISTS task_revisions (
-        task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-        revision INTEGER NOT NULL
-      )`);
-      // Keep the version in the same transaction even for changes from another connection.
-      for (const table of ["assignments", "assignment_sessions", "results"]) {
-        for (const [operation, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]]) {
-          const task = table === "assignments" ? `${row}.task_id`
-            : `(SELECT task_id FROM assignments WHERE id = ${row}.assignment_id)`;
-          this.db.exec(`CREATE TRIGGER IF NOT EXISTS task_revision_${table}_${operation}
-            AFTER ${operation} ON ${table}
-            BEGIN
-              INSERT INTO task_revisions (task_id, revision) SELECT id, 1 FROM tasks WHERE id = ${task}
-              ON CONFLICT(task_id) DO UPDATE SET revision = task_revisions.revision + 1;
-            END`);
-        }
-      }
-      const metrics = this.db.prepare("PRAGMA table_info(assignment_metrics)").all();
-      if (!metrics.some(column => column.name === "delivery_evidence")) {
-        this.db.exec("ALTER TABLE assignment_metrics ADD COLUMN delivery_evidence TEXT");
-      }
-      if (!metrics.some(column => column.name === "failure_stage")) {
-        this.db.exec("ALTER TABLE assignment_metrics ADD COLUMN failure_stage TEXT");
-      }
-      if (!metrics.some(column => column.name === "resume_conflict")) {
-        this.db.exec("ALTER TABLE assignment_metrics ADD COLUMN resume_conflict INTEGER NOT NULL DEFAULT 0");
-      }
-      const sessions = this.db.prepare("PRAGMA table_info(assignment_sessions)").all();
-      if (!sessions.some(column => column.name === "fork_from_assignment_id")) {
-        this.db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_from_assignment_id TEXT REFERENCES assignments(id)");
-      }
-      if (!sessions.some(column => column.name === "fork_delivered_from_assignment_id")) {
-        this.db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_delivered_from_assignment_id TEXT REFERENCES assignments(id)");
-      }
-      this.db.exec(`
-        CREATE INDEX IF NOT EXISTS assignment_sessions_fork_source ON assignment_sessions(fork_from_assignment_id)
-          WHERE fork_from_assignment_id IS NOT NULL;
-      `);
-      const columns = this.db.prepare("PRAGMA table_info(assignment_options)").all();
-      if (!columns.some(column => column.name === "timeout_ms")) {
-        this.db.exec("ALTER TABLE assignment_options ADD COLUMN timeout_ms INTEGER");
-      }
-      if (!columns.some(column => column.name === "session_options")) {
-        this.db.exec("ALTER TABLE assignment_options ADD COLUMN session_options TEXT");
-      }
-      if (!columns.some(column => column.name === "collect_diffs")) {
-        this.db.exec("ALTER TABLE assignment_options ADD COLUMN collect_diffs INTEGER NOT NULL DEFAULT 0");
-      }
-      const assignments = this.db.prepare("PRAGMA table_info(assignments)").all();
-      if (!assignments.some(column => column.name === "execution_session_id")) {
-        this.db.exec("ALTER TABLE assignments ADD COLUMN execution_session_id TEXT");
-      }
-      this.db.exec(`CREATE INDEX IF NOT EXISTS assignments_execution_session ON assignments(tool_id, execution_session_id)
-        WHERE state IN (${occupiedAssignmentStates});
-        CREATE INDEX IF NOT EXISTS assignments_failed_execution_session ON assignments(tool_id, execution_session_id)
-        WHERE state IN ('failed', 'interrupted') AND execution_session_id IS NOT NULL;
-        DROP INDEX IF EXISTS assignments_dispatch_occupants`);
-      this.db.exec("DROP INDEX IF EXISTS one_workstation_slot");
-      if (!assignments.some(column => column.name === "cancelled_at")) {
-        this.db.exec("ALTER TABLE assignments ADD COLUMN cancelled_at TEXT");
-      }
-      if (!assignments.some(column => column.name === "source_start")) {
-        this.db.exec("ALTER TABLE assignments ADD COLUMN source_start INTEGER");
-      }
-      if (!assignments.some(column => column.name === "source_end")) {
-        this.db.exec("ALTER TABLE assignments ADD COLUMN source_end INTEGER");
-      }
-      if (!assignments.some(column => column.name === "material_text")) {
-        this.db.exec("ALTER TABLE assignments ADD COLUMN material_text TEXT");
-      }
-      if (!assignments.some(column => column.name === "material_source_result_id")) {
-        this.db.exec("ALTER TABLE assignments ADD COLUMN material_source_result_id TEXT REFERENCES results(id)");
-      }
-      const registrations = this.db.prepare("PRAGMA table_info(project_registrations)").all();
-      if (!registrations.some(column => column.name === "directory_identity")) {
-        this.db.exec(`
-          ALTER TABLE project_registrations RENAME TO old_project_registrations;
-          ${createProjectRegistrations}
-          INSERT INTO project_registrations (rowid, id, name, cwd, archived)
-            SELECT rowid, id, name, cwd, archived FROM old_project_registrations ORDER BY rowid;
-          DROP TABLE old_project_registrations;
-        `);
-      }
-      if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'overview_record_delivery_by_completion'").get()) {
-        // Results and metrics are written before the successful state, in the same transaction.
-        this.db.exec(`
-          CREATE TABLE IF NOT EXISTS overview_latest_deliveries (
-            task_id TEXT PRIMARY KEY REFERENCES tasks(id),
-            assignment_id TEXT NOT NULL REFERENCES assignments(id),
-            delivered_at TEXT NOT NULL,
-            assignment_order INTEGER NOT NULL
-          );
-          CREATE INDEX IF NOT EXISTS overview_delivery_order ON overview_latest_deliveries(delivered_at DESC, assignment_order DESC);
-          DROP TRIGGER IF EXISTS overview_record_delivery;
-          DELETE FROM overview_latest_deliveries;
-          INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
-          SELECT t.id, a.id, coalesce(m.finished_at, a.started_at, t.created_at), a.rowid
-          FROM tasks t JOIN assignments a ON a.rowid = (
-            SELECT latest.rowid FROM assignments latest JOIN results r ON r.assignment_id = latest.id
-            JOIN tasks owner ON owner.id = latest.task_id
-            LEFT JOIN assignment_metrics metrics ON metrics.assignment_id = latest.id
-            WHERE latest.task_id = t.id AND latest.state = 'succeeded'
-            ORDER BY coalesce(metrics.finished_at, latest.started_at, owner.created_at) DESC, latest.rowid DESC LIMIT 1
-          )
-          LEFT JOIN assignment_metrics m ON m.assignment_id = a.id;
-
-          CREATE TRIGGER overview_record_delivery_by_completion AFTER UPDATE OF state ON assignments
-          WHEN NEW.state = 'succeeded' AND OLD.state <> 'succeeded'
-          BEGIN
-            INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
-            SELECT t.id, NEW.id, coalesce(m.finished_at, NEW.started_at, t.created_at), NEW.rowid
-            FROM tasks t JOIN results r ON r.assignment_id = NEW.id
-            LEFT JOIN assignment_metrics m ON m.assignment_id = NEW.id
-            WHERE t.id = NEW.task_id
-            ON CONFLICT (task_id) DO UPDATE SET assignment_id = excluded.assignment_id,
-              delivered_at = excluded.delivered_at, assignment_order = excluded.assignment_order
-            WHERE (excluded.delivered_at, excluded.assignment_order) >
-              (overview_latest_deliveries.delivered_at, overview_latest_deliveries.assignment_order);
-          END;
-        `);
-      }
-    });
+    initializeSchema(this.db);
+    this.workspaceQueries = new WorkspaceQueries(this.db);
     this.push = new PushStore(this.db, pushEnabled);
     this.db.exec("PRAGMA busy_timeout = 50");
     // Reuse these statements so SQLite retains at most one copy of a BLOB binding.
@@ -492,18 +163,6 @@ export class Store {
   }
 
   close() { this.db.close(); }
-
-  private transaction<T>(action: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const result = action();
-      this.db.exec("COMMIT");
-      return result;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
 
   receipt(actor: string, requestId: string) {
     const row = this.db.prepare(
@@ -517,7 +176,7 @@ export class Store {
 
   command(actor: string, requestId: string, target: string, input: object, action: () => Receipt) {
     const digest = createHash("sha256").update(JSON.stringify(["POST", target, input])).digest("hex");
-    return this.transaction(() => {
+    return writeTransaction(this.db, () => {
       const prior = this.receipt(actor, requestId);
       if (prior) {
         if (prior.digest !== digest) throw new RequestError(409, "请求标识已用于不同操作");
@@ -572,7 +231,7 @@ export class Store {
     const now = Date.now();
     const imageId = randomUUID();
     const byteLength = data.byteLength;
-    const stored = this.transaction(() => {
+    const stored = writeTransaction(this.db, () => {
       this.discardExpiredImages(now);
       const used = this.db.prepare(`SELECT COALESCE(SUM(i.byte_length), 0) AS used
         FROM input_image_blobs b CROSS JOIN input_images i ON i.id = b.image_id`).get();
@@ -625,192 +284,16 @@ export class Store {
     })[];
   }
 
-  queueSummary() {
-    this.db.exec("BEGIN");
-    try {
-      const occupants = this.db.prepare(`
-        SELECT ${QUEUE_FIELDS}
-        FROM assignments a JOIN tasks t ON t.id = a.task_id
-        WHERE a.state IN ('starting', 'running') ORDER BY a.rowid
-      `).all() as QueueEntry[];
-      const { count: needsCheckCount } = this.db.prepare(
-        "SELECT count(*) AS count FROM assignments WHERE state = 'needs_check'"
-      ).get() as { count: number };
-      const needsCheck = this.queueNeedsCheck();
-      const { count: queuedCount } = this.db.prepare(
-        "SELECT count(*) AS count FROM assignments WHERE state = 'queued'"
-      ).get() as { count: number };
-      const rows = queuedCount ? this.db.prepare(`
-        SELECT ${QUEUE_FIELDS}
-        FROM assignments a JOIN tasks t ON t.id = a.task_id
-        WHERE a.state = 'queued' ORDER BY a.rowid LIMIT ?
-      `).all(queuePageSize) as QueueEntry[] : [];
-      const blockers = this.queuedOccupancy(rows.map(item => item.assignmentId));
-      const head = rows.map(item => ({ ...item, ...blockers.get(item.assignmentId) }));
-      return { occupants, needsCheckCount, needsCheck, queuedCount, head, snapshotAt: new Date().toISOString() };
-    } finally {
-      this.db.exec("ROLLBACK");
-    }
-  }
+  queueSummary() { return this.workspaceQueries.queueSummary(); }
 
-  private queuedOccupancy(assignmentIds: string[]) {
-    const occupancy = new Map<string, QueueOccupancy>();
-    if (!assignmentIds.length) return occupancy;
-    // Resolve legacy session IDs once per page, with tools from this read transaction.
-    const rows = this.db.prepare(`
-      WITH queued AS MATERIALIZED (
-        SELECT a.id, a.tool_id, ${dispatchSessionId} AS session_id
-        FROM json_each(?) requested CROSS JOIN assignments a ON a.id = requested.value
-        ${dispatchSessionJoins}
-        WHERE ${dispatchSessionId} IS NOT NULL
-      ), legacy AS MATERIALIZED (
-        SELECT a.rowid AS ordinal, a.state, a.tool_id, ${dispatchSessionId} AS session_id
-        FROM (SELECT DISTINCT tool_id FROM queued) tools
-        CROSS JOIN assignments a ON a.tool_id = tools.tool_id
-        ${dispatchSessionJoins}
-        WHERE ${legacyOccupantCondition}
-      )
-      SELECT q.id AS queuedId, o.task_id AS taskId, o.id AS assignmentId, o.state
-      FROM queued q JOIN assignments o ON o.rowid = (
-        SELECT ordinal FROM (
-          ${indexedExecutionOccupants("q.tool_id", "q.session_id")}
-          UNION ALL SELECT ordinal, state FROM legacy WHERE tool_id = q.tool_id AND session_id = q.session_id
-        )
-        ORDER BY (state = 'needs_check') DESC, ordinal LIMIT 1
-      )
-    `).all(JSON.stringify(assignmentIds)) as (Omit<ActiveSessionOccupant, "state"> & {
-      queuedId: string; state: ActiveSessionOccupant["state"] | "needs_check";
-    })[];
-    for (const { queuedId, taskId, assignmentId, state } of rows) {
-      occupancy.set(queuedId, state === "needs_check" ? { blockerTaskId: taskId, blockerAssignmentId: assignmentId }
-        : { activeSessionOccupant: { taskId, assignmentId, state } });
-    }
-    return occupancy;
-  }
-
-  queueNeedsCheck(after = 0) {
-    const rows = this.db.prepare(`
-      SELECT ${QUEUE_FIELDS}, a.rowid AS ordinal
-      FROM assignments a JOIN tasks t ON t.id = a.task_id
-      WHERE a.state = 'needs_check' AND a.rowid > ? ORDER BY a.rowid LIMIT ?
-    `).all(after, queuePageSize + 1) as (QueueEntry & { ordinal: number })[];
-    const items = rows.slice(0, queuePageSize).map(({ ordinal, ...entry }) => entry);
-    return { items, nextCursor: rows.length > queuePageSize ? rows[queuePageSize - 1]!.ordinal : null };
-  }
+  queueNeedsCheck(after = 0) { return this.workspaceQueries.queueNeedsCheck(after); }
 
   queueSessionState(toolId: string, sessionId: string, includeQueued = false) {
-    const row = this.db.prepare(`
-      SELECT state FROM (${indexedSessionOccupants("$tool", "$session")})
-      ORDER BY (state = 'needs_check') DESC, ordinal LIMIT 1
-    `).get({ $tool: toolId, $session: sessionId });
-    if (row) return row.state as "starting" | "running" | "needs_check";
-    if (includeQueued && this.db.prepare(`
-      SELECT 1 FROM assignments a ${dispatchSessionJoins}
-      WHERE a.state = 'queued' AND a.tool_id = ? AND ${dispatchSessionId} = ? LIMIT 1
-    `).get(toolId, sessionId)) return "queued" as const;
+    return this.workspaceQueries.queueSessionState(toolId, sessionId, includeQueued);
   }
 
   overview(query: OverviewQuery, recoverableProjectIds: string[]) {
-    this.db.exec("BEGIN");
-    try {
-      const { count: queuedCount, changes, dataVersion } = this.db.prepare(`
-        SELECT count(*) AS count, total_changes() AS changes,
-          (SELECT data_version FROM pragma_data_version) AS dataVersion
-        FROM assignments WHERE state = 'queued'
-      `).get() as { count: number; changes: number; dataVersion: number };
-      const snapshotAt = new Date().toISOString();
-      const sections: Partial<Record<OverviewSection, OverviewPage>> = {};
-      const projects = JSON.stringify(recoverableProjectIds);
-      const projectRevision = createHash("sha256").update(projects).digest("base64url");
-      const snapshotRevision = `${this.overviewInstance}:${changes}:${dataVersion}:${projectRevision}`;
-      for (const section of query.section ? [query.section] : overviewSections) {
-        sections[section] = this.overviewPage(section, projects, query.cursor);
-      }
-      return { snapshotAt, snapshotRevision, queuedCount, sections };
-    } finally {
-      this.db.exec("ROLLBACK");
-    }
-  }
-
-  private overviewPage(section: OverviewSection, projects: string, cursor?: OverviewCursor): OverviewPage {
-    const rows = section === "delivered" ? this.recentDeliveries(projects, cursor) : this.db.prepare(`
-      WITH occupant AS MATERIALIZED (
-        SELECT rowid AS ordinal, state, task_id FROM assignments WHERE state IN (${occupiedAssignmentStates})
-      ), failures AS MATERIALIZED (
-        SELECT a.rowid AS ordinal, a.task_id FROM assignments a JOIN tasks t ON t.id = a.task_id
-        WHERE a.state = 'failed'
-          AND t.project_id IN (SELECT value FROM json_each($projects))
-          AND a.rowid = (SELECT latest.rowid FROM assignments latest
-            WHERE latest.task_id = a.task_id ORDER BY latest.rowid DESC LIMIT 1)
-          AND NOT EXISTS (SELECT 1 FROM occupant o WHERE o.state = 'needs_check' AND o.task_id = a.task_id)
-      ), queued AS (
-        SELECT rowid AS ordinal, task_id, row_number() OVER (ORDER BY rowid) AS queuePosition,
-          min(rowid) OVER (PARTITION BY task_id) AS firstForTask
-        FROM assignments WHERE state = 'queued'
-      ), candidates AS (${overviewCandidates[section]}), ordered AS (
-        SELECT t.id AS taskId, a.id AS assignmentId, t.project_id AS projectId, a.tool_id AS toolId,
-          substr(t.objective, 1, 160) AS objective, a.state,
-          coalesce(m.finished_at, a.started_at, t.created_at) AS updatedAt, r.id AS resultId,
-          c.priority, c.queuePosition,
-          CASE WHEN c.queuePosition IS NULL THEN coalesce(m.finished_at, a.started_at, t.created_at) ELSE '' END AS sortTime,
-          CASE WHEN c.queuePosition IS NULL THEN -a.rowid ELSE a.rowid END AS sortOrder
-        FROM candidates c JOIN assignments a ON a.rowid = c.ordinal JOIN tasks t ON t.id = a.task_id
-        LEFT JOIN results r ON r.assignment_id = a.id
-        LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      )
-      SELECT * FROM ordered
-      WHERE $priority IS NULL OR priority > $priority
-        OR (priority = $priority AND (sortTime < $time OR (sortTime = $time AND sortOrder > $order)))
-      ORDER BY priority, sortTime DESC, sortOrder
-      LIMIT $limit
-    `).all({
-      $projects: projects, $priority: cursor?.priority ?? null, $time: cursor?.time ?? null,
-      $order: cursor?.order ?? null, $limit: overviewPageSize + 1,
-    }) as OverviewRow[];
-    const last = rows.length > overviewPageSize ? rows[overviewPageSize - 1] : undefined;
-    const page = rows.slice(0, overviewPageSize);
-    const blockers = this.queuedOccupancy(page.filter(row => row.queuePosition !== null).map(row => row.assignmentId));
-    return {
-      items: page.map(row => {
-        const { priority, sortTime, sortOrder, resultId, queuePosition, ...item } = row;
-        return { ...item,
-          ...(resultId && { resultId }),
-          ...(queuePosition !== null && { queuePosition }),
-          ...blockers.get(item.assignmentId),
-        };
-      }),
-      nextCursor: last
-        ? Buffer.from(JSON.stringify([section, last.priority, last.sortTime, last.sortOrder])).toString("base64url")
-        : null,
-    };
-  }
-
-  private recentDeliveries(projects: string, cursor?: OverviewCursor) {
-    if (cursor && cursor.priority !== 0) return [];
-    const rows = this.db.prepare(`
-      SELECT d.task_id AS taskId, a.id AS assignmentId, t.project_id AS projectId, a.tool_id AS toolId,
-        substr(t.objective, 1, 160) AS objective, a.state, d.delivered_at AS updatedAt, r.id AS resultId,
-        0 AS priority, NULL AS queuePosition,
-        d.delivered_at AS sortTime, -d.assignment_order AS sortOrder
-      FROM overview_latest_deliveries d
-      CROSS JOIN assignments a ON a.id = d.assignment_id
-      CROSS JOIN tasks t ON t.id = d.task_id
-      CROSS JOIN results r ON r.assignment_id = a.id
-      WHERE NOT EXISTS (SELECT 1 FROM assignments o WHERE o.state IN ('starting', 'running', 'needs_check')
-        AND o.task_id = d.task_id)
-        AND NOT EXISTS (SELECT 1 FROM assignments q WHERE q.task_id = d.task_id AND q.state = 'queued')
-        AND NOT EXISTS (SELECT 1 FROM assignments failure WHERE failure.state = 'failed'
-          AND t.project_id IN (SELECT value FROM json_each($projects)) AND failure.rowid = (
-            SELECT latest.rowid FROM assignments latest WHERE latest.task_id = d.task_id ORDER BY latest.rowid DESC LIMIT 1
-          ))
-        ${cursor ? "AND (d.delivered_at, d.assignment_order) < ($time, $order)" : ""}
-      ORDER BY d.delivered_at DESC, d.assignment_order DESC
-      LIMIT $limit
-    `).all({
-      $projects: projects, $limit: overviewPageSize + 1,
-      ...(cursor ? { $time: cursor.time, $order: -cursor.order } : {}),
-    }) as OverviewRow[];
-    return rows;
+    return this.workspaceQueries.overview(query, recoverableProjectIds);
   }
 
   toolActivity(toolId: string, projectId?: string) {
@@ -1431,7 +914,7 @@ export class Store {
   }
 
   recordFork(rootId: string, assignmentId: string, branchSessionId: string) {
-    this.transaction(() => {
+    writeTransaction(this.db, () => {
       this.assignExecutionSession(assignmentId, branchSessionId);
       const result = this.db.prepare(`
         UPDATE session_forks SET branch_session_id = ?
@@ -1465,7 +948,7 @@ export class Store {
 
   claim() {
     // Pick the oldest eligible row and reserve its session in the same write transaction.
-    return this.transaction(() => this.db.prepare(`
+    return writeTransaction(this.db, () => this.db.prepare(`
       WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
         SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
         FROM assignments a ${dispatchSessionJoins}
@@ -1485,7 +968,7 @@ export class Store {
   }
 
   setExecutionSession(id: string, sessionId: string, scope: string) {
-    this.transaction(() => {
+    writeTransaction(this.db, () => {
       this.assignExecutionSession(id, sessionId);
       this.db.prepare(`INSERT INTO assignment_sessions (assignment_id, scope) VALUES (?, ?)
         ON CONFLICT (assignment_id) DO NOTHING`).run(id, scope);
@@ -1564,7 +1047,7 @@ export class Store {
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
     deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates) {
-    this.transaction(() => {
+    writeTransaction(this.db, () => {
       const resultId = randomUUID();
       this.db.prepare("INSERT INTO results VALUES (?, ?, ?)").run(resultId, id, text);
       if (messageBoundaries && validMessageBoundaries(text, messageBoundaries)) {
@@ -1594,7 +1077,7 @@ export class Store {
 
   fail(id: string, error: string, unconfirmed: boolean, telemetry?: ToolTelemetry, failureStage?: ToolFailureStage,
     completedState: "failed" | "interrupted" = "failed", resumeConflict = false) {
-    this.transaction(() => {
+    writeTransaction(this.db, () => {
       this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict);
       this.db.prepare("UPDATE assignments SET state = ?, error = ? WHERE id = ?")
         .run(unconfirmed ? "needs_check" : completedState, error, id);
@@ -1606,7 +1089,7 @@ export class Store {
   }
 
   recover() {
-    this.transaction(() => {
+    writeTransaction(this.db, () => {
       this.db.prepare(`
         UPDATE assignments SET state = 'needs_check', error = '服务中断，请先核对旧执行是否停止'
         WHERE state IN ('starting','running')

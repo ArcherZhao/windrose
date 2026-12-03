@@ -1,5 +1,7 @@
 import { latestSessionTelemetry } from "../../src/session-telemetry.ts";
 
+export const extraOptionLabels = { "fast-mode": "速度档", collaboration_mode: "协作模式" };
+
 const catalogTtlMs = 30_000;
 const catalogLimit = 24;
 

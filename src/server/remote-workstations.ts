@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
-import { RequestError } from "./store.ts";
+import { RequestError } from "./request-error.ts";
 
 type Connection = { origin: string; credentialsFile: string };
 export type RemoteWorkstationConfig = Connection | null | undefined;

@@ -30,6 +30,14 @@
 
 `codexGracefulStop` 默认关闭。验证当前工作机的 Codex ACP 停止与进程清理后，可启用协议取消。`remoteToolApprovals` 默认关闭，仅经已认证的远程入口受理决定。启用前确认工具进程无法取得操作者凭据或绕过审批鉴权。使用本机代理时，打开对应的远程工作台处理审批。 [审批验收](docs/in-session-tool-approval.md)
 
+## 键盘快捷键
+
+- `⌘K` / `Ctrl+K` 打开命令菜单。总览页首项是跨机搜索，工作机页首项是当前工作机历史。可输入命令名，按方向键选择，按 `Enter` 执行。
+- `⌘⌥N` / `Ctrl+Alt+N` 打开新任务。
+- `⌘/` / `Ctrl+/` 查看快捷键。侧栏的「命令菜单」也能打开这份列表。列表超出窗口时可用 `PageUp` 和 `PageDown` 滚动。
+
+默认键位集中在配置文件中，供按键匹配、界面提示和帮助列表共用。命令菜单和快捷键帮助使用配置中的关闭键，默认是 `Esc`。 [keyboard-shortcuts.js](web/src/keyboard-shortcuts.js)
+
 ## 工具状态与设置
 
 从左侧「工具」进入工具中心，按项目和工具查看状态、账户或提供商数据、历史统计和最近派发。账单、账户额度、会话统计和上下文占用各有标注。来源未提供的字段直接显示可用状态。
@@ -85,6 +93,8 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 
 开发服务只监听本机。文件数据库使用配置路径加 `.dev` 后缀，可与常驻实例分别运行。
 
+前端提示的选用规则见[界面提示规范](docs/ui-feedback.md)。
+
 ## 验证
 
 - `pnpm test` 运行本地测试。
@@ -95,7 +105,7 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 - `pnpm run smoke:workstation deepseek` 或 `pnpm run smoke:workstation antigravity` 验证该工具的真实答复能通过 HTTP 入库。可用 `WINDROSE_CONFIG` 读取本机工具配置，或通过 `WINDROSE_SMOKE_CODEX`、`WINDROSE_SMOKE_HERMES`、`WINDROSE_SMOKE_DEEPSEEK`、`WINDROSE_SMOKE_ANTIGRAVITY` 覆盖对应工具路径。
 - `pnpm run smoke:tools` 仅验证 Codex 和 Hermes 的 ACP 调用，便于隔离定位工具问题。
 
-[接口和状态](docs/workstation-service.md) · [发展路线图与双工作机远程验收](docs/roadmap.md)
+[架构与目录](docs/architecture.md) · [接口和状态](docs/workstation-service.md) · [发展路线图与双工作机远程验收](docs/roadmap.md)
 
 ## 贡献与许可证
 

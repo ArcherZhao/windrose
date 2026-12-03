@@ -1,4 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
+import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 
 const savedWidthKey = "windrose.sidebar.width";
 const defaultWidth = 264;
@@ -67,12 +68,15 @@ export function SidebarResize() {
   }
 
   function resizeWithKeyboard(event) {
-    if (drag.current || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-    const widths = { ArrowLeft: width - 16, ArrowRight: width + 16, Home: minWidth, End: limit };
-    const target = widths[event.key];
-    if (typeof target !== "number") return;
+    if (drag.current) return;
+    const widths = [
+      [shortcuts.narrowSidebar, width - 16], [shortcuts.widenSidebar, width + 16],
+      [shortcuts.minSidebar, minWidth], [shortcuts.maxSidebar, limit],
+    ];
+    const match = widths.find(([shortcut]) => matchesShortcut(event, shortcut));
+    if (!match) return;
     event.preventDefault();
-    const nextWidth = clamp(target);
+    const nextWidth = clamp(match[1]);
     if (nextWidth === width) return;
     setPreferredWidth(nextWidth);
     saveWidth(nextWidth);

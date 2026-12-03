@@ -1,188 +1,45 @@
-import { execFile } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { readFile, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { isIP } from "node:net";
-import { basename, dirname, resolve, isAbsolute } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
-import type { DataUIPart, TextUIPart } from "ai";
+import { basename, dirname, resolve } from "node:path";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
-import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { handoffMaterialByteLimit, isSourceRange } from "../handoff.ts";
 import { acquireProcessLock } from "../process-lock.ts";
-import { isRemoteOrigin, loadRemoteCertificate, loadRemoteConfig, loadRemotePrivateKey, remoteHealthProof,
+import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
   validRemotePort } from "../remote-config.ts";
-import { activePreviousCwd, discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings,
-  runTool, ToolAbortError, toolLaunchIdentity, UnconfirmedExitError,
-  type ToolActivity, type ToolCommand, type ToolFailureStage, type ToolStage } from "../tools/adapter.ts";
+import { listToolSessions, readToolHandshake, readToolSettings, runTool } from "../tools/adapter.ts";
 import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
 import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
-import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import type { ApprovalDecision } from "../tools/approval.ts";
-import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
-import { projectAvailability, projectDirectoryPresentation, ProjectCatalog, type Project } from "./project-management.ts";
+import { projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
 import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath, localWorkstationImagePath,
-  readRemoteWorkstationConfig, registerRemoteWorkstations, type RemoteWorkstationConfig } from "./remote-workstations.ts";
-import { forkSessionScope, forkUnknownMessage, readOverviewQuery, RequestError, Store, taskBodiesLimit,
-  type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
+  registerRemoteWorkstations } from "./remote-workstations.ts";
+import { Store, taskBodiesLimit, type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
+import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { createDispatchApproval } from "./dispatch-approvals.ts";
+import { createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
+import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
+import { RequestError } from "./request-error.ts";
+import { body, text } from "./request-input.ts";
+import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
+import type { ServiceConfig, Tool } from "./service-config.ts";
+import { isBusy, retryBusy } from "./sqlite-retry.ts";
+import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
 
-type Tool = ToolCommand & {
-  id: string;
-  name: string;
-  previousLaunchPaths?: Record<string, string>;
-};
-const livePreviewLimit = 24 * 1024;
-const livePartLimit = 128;
-const maxConcurrentExecutions = 4;
+export { loadConfig, type ServiceConfig } from "./service-config.ts";
+
 const candidateSweepMs = 60 * 60_000;
-const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
-  "configuring_session", "running", "finishing"];
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-type LivePart = (TextUIPart & { id: string; messageId: string }) |
-  (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
-
-type LiveDispatch = {
-  taskId: string;
-  assignmentId: string;
-  stage: ToolStage;
-  startedAt: string;
-  revision: number;
-  partsRevision: number;
-  truncated: boolean;
-  preview: string;
-  activity?: ToolActivity;
-  telemetry?: LiveToolTelemetry;
-  session?: { projectId: string; toolId: string; scope: string; id: string };
-  stopController?: AbortController;
-  gracefulStopController?: AbortController;
-  stopRequested?: true;
-  approval?: ReturnType<typeof createDispatchApproval> & { projectId: string; toolId: string; objective: string };
-  bytes: number;
-  pendingSurrogate: string;
-  pendingMessageId?: string;
-  parts: LivePart[];
-  activitiesTruncated?: true;
-};
-
-function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: string | null) {
-  if (!text || live.truncated) return;
-  const requestedId = upstreamMessageId ? `acp:${upstreamMessageId}` : undefined;
-  if (live.pendingSurrogate && live.pendingMessageId !== requestedId) {
-    const pendingId = live.pendingMessageId;
-    live.pendingSurrogate = "";
-    appendLiveText(live, "�", pendingId?.slice(4));
-    if (live.truncated) return;
-  }
-  const combined = live.pendingSurrogate + text;
-  const last = combined.charCodeAt(combined.length - 1);
-  live.pendingSurrogate = last >= 0xd800 && last <= 0xdbff ? combined.slice(-1) : "";
-  live.pendingMessageId = requestedId;
-  const end = combined.length - live.pendingSurrogate.length;
-  const remaining = livePreviewLimit - live.bytes;
-  let part = combined.slice(0, Math.min(end, remaining + 1));
-  let bytes = Buffer.byteLength(part);
-  if (bytes > remaining) {
-    let chars = 0;
-    bytes = 0;
-    for (const char of part) {
-      const size = Buffer.byteLength(char);
-      if (bytes + size > remaining) break;
-      chars += char.length;
-      bytes += size;
-    }
-    part = part.slice(0, chars);
-  }
-  live.truncated = part.length < end;
-  if (!part && !live.truncated) return;
-  const lastPart = live.parts.at(-1);
-  const messageId = requestedId ?? (lastPart?.type === "text" && lastPart.messageId.startsWith("local:")
-    ? lastPart.messageId : `local:${live.parts.length}`);
-  const merge = lastPart?.type === "text" && lastPart.messageId === messageId;
-  if (!merge && live.parts.length >= livePartLimit) {
-    live.truncated = true;
-    live.revision++;
-    return;
-  }
-  const content = live.truncated ? Buffer.from(part).toString("utf8") : part.toWellFormed();
-  live.preview += content;
-  if (content) {
-    if (merge) live.parts[live.parts.length - 1] = { ...lastPart, text: lastPart.text + content };
-    else live.parts.push({ type: "text", id: `text:${live.parts.length}`, messageId, text: content });
-    live.partsRevision++;
-  }
-  live.bytes += bytes;
-  live.revision++;
-}
-
-function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
-  live.activity = activity;
-  const partId = id ? `tool:acp:${id}` : `tool:local:${live.parts.length}`;
-  const index = live.parts.findIndex(part => part.id === partId);
-  const part: LivePart = { type: "data-activity", id: partId, data: activity };
-  if (index !== -1) {
-    live.parts[index] = part;
-    live.partsRevision++;
-  } else if (live.parts.length < livePartLimit && live.parts.filter(item => item.type === "data-activity").length < toolActivityLimit) {
-    live.parts.push(part);
-    live.partsRevision++;
-  } else {
-    live.activitiesTruncated = true;
-  }
-  live.revision++;
-}
-
-type LiveProjection = "legacy" | "parts";
-
-function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
-  includeApproval = false) {
-  const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
-    stopRequested, activitiesTruncated } = current;
-  const legacy = projection === "legacy";
-  const unchanged = knownRevision === (legacy ? revision : partsRevision);
-  return {
-    assignmentId, stage, startedAt, revision, truncated, serverTime,
-    ...(legacy ? {} : { partsRevision }),
-    ...(activity ? { activity } : {}),
-    ...(activitiesTruncated ? { activitiesTruncated } : {}),
-    ...(telemetry ? { telemetry } : {}),
-    ...(stopRequested ? { stopRequested } : {}),
-    ...(includeApproval && current.approval?.active() ? { approval: current.approval.notice } : {}),
-    ...(unchanged ? {} : legacy ? { preview } : { parts: parts.slice() }),
-  };
-}
-
-export type ServiceConfig = {
-  port: number;
-  databasePath: string;
-  timeoutMs: number;
-  projects: Project[];
-  tools: Tool[];
-  publicOrigin?: string;
-  remotePort?: number;
-  webRoot?: string;
-  remoteWorkstations?: RemoteWorkstationConfig;
-  remoteProjectManagement?: boolean;
-  taskEvents?: boolean;
-  pushNotifications?: boolean;
-  pushVapidSubject?: string;
-  pushDnsServer?: string;
-  remoteToolApprovals?: boolean;
-  approvalPushNotifications?: boolean;
-  codexGracefulStop?: boolean;
-};
-
 type ToolStatusSnapshot = { checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number };
 type HandshakeSnapshot = {
   section: StatusSection; imagePrompt?: boolean; sessionList?: boolean; sessionFork?: boolean; sessionResume?: boolean;
@@ -194,7 +51,6 @@ const toolSettingsMaxAgeMs = 5 * 60_000;
 const maxConcurrentSettingsProbes = 4;
 const toolSnapshotCacheLimit = 64;
 const imageUploadPath = "/api/projects/:id/input-images";
-const projectManagementPath = "/api/project-management";
 
 function cacheToolSnapshot<T>(snapshots: Map<string, T>, key: string, snapshot: T) {
   snapshots.delete(key);
@@ -203,13 +59,6 @@ function cacheToolSnapshot<T>(snapshots: Map<string, T>, key: string, snapshot: 
     if (!oldest.done) snapshots.delete(oldest.value);
   }
   snapshots.set(key, snapshot);
-}
-
-function text(value: unknown, name: string, limit = 64_000) {
-  if (typeof value !== "string" || !value.trim() || value.length > limit) {
-    throw new RequestError(400, `无效的 ${name}`);
-  }
-  return value;
 }
 
 function readCollectDiffs(value: unknown, toolId: string) {
@@ -290,14 +139,6 @@ function readPreferences(input: Record<string, unknown>): ToolPreferences {
   return { modelId, reasoningEffort, timeoutMs: timeoutMs as number | undefined };
 }
 
-function body(request: FastifyRequest) {
-  const value = request.body;
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new RequestError(400, "需要 JSON 对象");
-  }
-  return value as Record<string, unknown>;
-}
-
 function available(tool: Tool) {
   const { command } = tool;
   const candidates = command.includes("/") ? [command] : (tool.env?.PATH ?? process.env.PATH ?? "").split(":")
@@ -312,114 +153,6 @@ function available(tool: Tool) {
   });
 }
 
-function sessionDirectory(project: Project) {
-  let cwd: string;
-  try { cwd = realpathSync(project.cwd); } catch { throw new RequestError(400, "项目目录不可用"); }
-  return { cwd, previousCwd: activePreviousCwd(cwd, project.previousCwd) };
-}
-
-function sessionScopes(project: Project, tool: Tool, { cwd, previousCwd } = sessionDirectory(project)) {
-  const scopeFor = (directory: string, command: string, args: string[]) =>
-    createHash("sha256").update(JSON.stringify([directory, ...toolLaunchIdentity({ ...tool, command, args })])).digest("hex");
-  const scope = scopeFor(cwd, tool.command, tool.args);
-  if ((project.previousCwd && !previousCwd) || (!previousCwd && !tool.previousLaunchPaths)) return { scope };
-  const formerPath = (value: string) => {
-    const paths = tool.previousLaunchPaths;
-    return paths && Object.hasOwn(paths, value) ? paths[value]! : value;
-  };
-  const previousScope = scopeFor(previousCwd ?? cwd, formerPath(tool.command), tool.args.map(formerPath));
-  return { scope, previousScope };
-}
-
-function previousProjectPath(value: unknown) {
-  const path = text(value, "project.previousCwd");
-  if (!isAbsolute(path) || resolve(path) === "/") throw new Error("project.previousCwd 必须是旧项目的绝对路径");
-  return resolve(path);
-}
-
-function readPreviousLaunchPaths(input: unknown, launch: string[]) {
-  if (input === undefined) return;
-  if (!input || typeof input !== "object" || Array.isArray(input)) {
-    throw new Error("tool.previousLaunchPaths 必须是工具启动路径映射");
-  }
-  const entries = Object.entries(input);
-  if (!entries.length || entries.some(([path, former]) =>
-    !launch.includes(path) || !isAbsolute(path) || typeof former !== "string" ||
-    !isAbsolute(former) || path === former)) {
-    throw new Error("tool.previousLaunchPaths 需要明确对应当前启动命令或参数中的绝对路径及原路径");
-  }
-  return Object.fromEntries(entries) as Record<string, string>;
-}
-
-export function loadConfig(filename: string): ServiceConfig {
-  const location = resolve(filename);
-  const root = dirname(location);
-  const raw = JSON.parse(readFileSync(location, "utf8")) as ServiceConfig;
-  if (!Number.isInteger(raw.port) || raw.port < 1 || raw.port > 65535 ||
-      !Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs < 1 || raw.timeoutMs > 2_147_483_647 ||
-      !Array.isArray(raw.projects) || !Array.isArray(raw.tools)) {
-    throw new Error("配置需要有效的 port、timeoutMs、projects 与 tools");
-  }
-  if (raw.pushNotifications !== undefined && typeof raw.pushNotifications !== "boolean") {
-    throw new Error("pushNotifications 必须是布尔值");
-  }
-  if (raw.pushDnsServer !== undefined && (typeof raw.pushDnsServer !== "string" || !isIP(raw.pushDnsServer))) {
-    throw new Error("pushDnsServer 必须是 DNS 服务器的 IP 地址");
-  }
-  if (raw.remoteProjectManagement !== undefined && typeof raw.remoteProjectManagement !== "boolean") {
-    throw new Error("remoteProjectManagement 必须是布尔值");
-  }
-  if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
-    throw new Error("taskEvents 必须是布尔值");
-  }
-  for (const option of ["remoteToolApprovals", "approvalPushNotifications", "codexGracefulStop"] as const) {
-    if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
-  }
-  const database = text(raw.databasePath, "databasePath");
-  const projects = raw.projects.map(project => ({
-    id: text(project.id, "project.id", 128),
-    name: text(project.name, "project.name", 256),
-    cwd: resolve(root, text(project.cwd, "project.cwd")),
-    ...(project.previousCwd === undefined ? {} : { previousCwd: previousProjectPath(project.previousCwd) }),
-    ...(project.previousId === undefined ? {} : { previousId: text(project.previousId, "project.previousId", 128) }),
-  }));
-  const tools = raw.tools.map(tool => {
-    const configuredCommand = text(tool.command, "tool.command");
-    const command = configuredCommand.includes("/") && !isAbsolute(configuredCommand)
-      ? resolve(root, configuredCommand) : configuredCommand;
-    if (!Array.isArray(tool.args) || !tool.args.every(arg => typeof arg === "string")) {
-      throw new Error("tool.args 必须是字符串数组");
-    }
-    if (tool.env !== undefined && (tool.env === null || typeof tool.env !== "object" ||
-        Array.isArray(tool.env) || Object.values(tool.env).some(value => typeof value !== "string"))) {
-      throw new Error("tool.env 必须是字符串映射");
-    }
-    return {
-      id: text(tool.id, "tool.id", 128),
-      name: text(tool.name, "tool.name", 256),
-      command,
-      args: tool.args,
-      env: tool.env,
-      previousLaunchPaths: readPreviousLaunchPaths(tool.previousLaunchPaths, [command, ...tool.args]),
-    };
-  });
-  const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);
-  const priorPaths = projects.flatMap(project => project.previousCwd ? [project.previousCwd] : []);
-  if (new Set(priorPaths).size !== priorPaths.length ||
-      priorPaths.some(path => projects.some(project => project.cwd === path))) {
-    throw new Error("旧项目路径不能与已登记的项目路径重复");
-  }
-  if (new Set(projectIds).size !== projectIds.length ||
-      new Set(tools.map(x => x.id)).size !== tools.length) {
-    throw new Error("项目与工具 ID 各自必须唯一");
-  }
-  return {
-    ...raw, databasePath: database === ":memory:" ? database : resolve(root, database), projects, tools,
-    webRoot: raw.webRoot ? resolve(root, raw.webRoot) : undefined,
-    remoteWorkstations: readRemoteWorkstationConfig(raw.remoteWorkstations, root),
-  };
-}
-
 function resolveDatabasePath(path: string) {
   if (path === ":memory:") return path;
   const directory = dirname(path);
@@ -430,29 +163,6 @@ function resolveDatabasePath(path: string) {
   if (!info.isFile()) throw new Error("任务数据库必须是普通文件");
   if (info.nlink > 1) throw new Error("数据库文件不得通过多个硬链接打开");
   return realPath;
-}
-
-function warnRemoteDisabled(reason: string) {
-  console.warn(`远程入口已停用（${reason}），本机入口继续可用`);
-}
-
-function stopManagedTunnel(directory: string) {
-  const uid = process.getuid?.();
-  try {
-    const state = lstatSync(directory, { throwIfNoEntry: false });
-    if (!state?.isDirectory() || state.uid !== uid || state.mode & 0o077) return;
-    const control = lstatSync(resolve(directory, "control"), { throwIfNoEntry: false });
-    if (!control?.isSocket() || control.uid !== uid) return;
-  } catch {
-    return;
-  }
-  execFile("/usr/bin/ssh", ["-F", "/dev/null", "-S", "control", "-O", "exit", "--", "windrose-relay"], {
-    cwd: directory, timeout: 1500,
-  }, (error, _stdout, stderr) => {
-    if (error && !stderr.includes("Control socket connect")) {
-      console.warn("未能停止已建立的 Windrose 隧道，请检查连接状态");
-    }
-  });
 }
 
 function remoteEndpoint(config: ServiceConfig, proxySecret: string | undefined) {
@@ -481,21 +191,6 @@ function pushSubject(config: ServiceConfig, remoteOrigin: string | undefined) {
     }
   }
   console.warn("已暂停推送通知，pushVapidSubject 需要无凭据的 HTTPS URL 或 mailto 地址");
-}
-
-function isBusy(error: unknown) {
-  const sqlite = error as { code?: string; errcode?: number } | null;
-  return sqlite?.code === "ERR_SQLITE_ERROR" && sqlite.errcode !== undefined &&
-    (sqlite.errcode & 0xff) === 5;
-}
-
-async function retryBusy<T>(action: () => T): Promise<T> {
-  const backoffs = [50, 150, 300];
-  for (const backoff of backoffs) {
-    try { return action(); } catch (error) { if (!isBusy(error)) throw error; }
-    await delay(backoff);
-  }
-  return action();
 }
 
 function imageUploadLimiter() {
@@ -596,24 +291,25 @@ export function createApp(config: ServiceConfig, options: {
   const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();
   const settingsSnapshots = new Map<string, { checkedAt: number; snapshot: ToolSettingsSnapshot }>();
   const sessionListProbes = new Map<string, ReturnType<typeof listToolSessions>>();
-  const directoryProbes = new Map<string, ReturnType<typeof discoverToolDirectories>>();
   const discoveryCwd = process.cwd();
   let closing = false;
   let recovered = false;
-  let wakeRequested = false;
   const reserveDirectImageUpload = imageUploadLimiter();
-  const live = new Map<string, LiveDispatch>();
   const taskEvents = config.taskEvents === true ? createTaskEventStreams() : undefined;
   const eventTimers = new Map<string, NodeJS.Timeout>();
   const eventResumeRevisions = new Map<string, { checkedAt: number; revision: string }>();
-  const executions = new Set<Promise<void>>();
-  let scheduler: Promise<void> | undefined;
   let closingRemote: Promise<void> | undefined;
   const statusProbes = new Map<string, Promise<ToolStatusSnapshot>>();
   const handshakeSnapshots = new Map<string, { expiresAt: number; snapshot: HandshakeSnapshot }>();
   const resumeCapabilities = new Map<string, { supported: boolean; expiresAt: number; retryAt: number }>();
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
   let candidateSweep: NodeJS.Timeout | undefined;
+  const dispatch = createDispatchRuntime({
+    config, store, projects, push, execute, log: app.log, approvalEnabled,
+    isClosing: () => closing, isRemoteClosing: () => closingRemote !== undefined,
+    notifyTaskEvent, stopAfterStorageFailure,
+  });
+  const { assignments: live, schedule } = dispatch;
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
 
@@ -679,7 +375,7 @@ export function createApp(config: ServiceConfig, options: {
     const reason = (error as NodeJS.ErrnoException)?.code === "EADDRINUSE" ? "远程端口已占用" : "远程端口无法监听";
     warnRemoteDisabled(reason);
     closeRemote();
-    for (const current of live.values()) current.approval?.settle("cancel");
+    dispatch.cancelApprovals();
     if (recovered) options.onRemoteDisabled?.();
   }
   remoteListener?.on("error", disableRemote);
@@ -735,214 +431,6 @@ export function createApp(config: ServiceConfig, options: {
         publish();
       }, 80).unref());
     }
-  }
-
-  async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
-    const { assignmentId } = assignment;
-    const stopController = new AbortController();
-    const current: LiveDispatch = {
-      taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
-      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", parts: [], stopController,
-    };
-    live.set(assignmentId, current);
-    const notify = () => notifyTaskEvent(assignment.taskId);
-    const reportChange = () => { current.revision++; notify(); };
-    notify();
-    let accepting = true;
-    let result: Awaited<ReturnType<typeof runTool>>;
-    let scope: string;
-    let telemetry: ToolTelemetry | undefined;
-    let collectDiffs = false;
-    let unresolvedFork = false;
-    let resumeConflict = false;
-    function recordCheckpoint(checkpoint: Parameters<Store["recordExecutionCheckpoint"]>[1]) {
-      if (!accepting) return;
-      try {
-        store.recordExecutionCheckpoint(assignmentId, checkpoint);
-      } catch (error) {
-        app.log.warn({ err: error, assignmentId }, "无法记录派发诊断");
-      }
-    }
-    try {
-      const task = store.task(assignment.taskId);
-      const project = projects.requireActive(task.projectId);
-      const tool = config.tools.find(tool => tool.id === assignment.toolId);
-      if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
-      if (tool.id === "codex" && config.codexGracefulStop === true && execute === runTool) {
-        current.gracefulStopController = new AbortController();
-      }
-      const scopes = sessionScopes(project, tool);
-      scope = scopes.scope;
-      const session = store.assignmentSession(assignmentId);
-      const { timeoutMs, collectDiffs: requestedDiffs, ...settings } = store.assignmentSettings(assignmentId) ?? {};
-      collectDiffs = requestedDiffs === true && tool.id === "codex";
-      const forkRoot = session?.forkFromAssignmentId;
-      const requestedScope = forkRoot ? forkSessionScope(scope) : scope;
-      const requestedPreviousScope = forkRoot && scopes.previousScope
-        ? forkSessionScope(scopes.previousScope) : scopes.previousScope;
-      if (session && session.scope !== requestedScope && session.scope !== requestedPreviousScope) {
-        throw new Error("会话所属的项目目录或工具配置已变更");
-      }
-      if (forkRoot && tool.id !== "codex") throw new Error("此工具尚未开放复制会话历史");
-      const attempt = forkRoot ? store.forkAttempt(forkRoot) : undefined;
-      if (attempt && !attempt.branchSessionId) throw new Error(forkUnknownMessage);
-      const fork = forkRoot && !attempt ? {
-        onRequest: () => {
-          store.beginFork(forkRoot, assignmentId);
-          unresolvedFork = true;
-        },
-        onCreated: (branchSessionId: string) => {
-          store.recordFork(forkRoot, assignmentId, branchSessionId);
-          unresolvedFork = false;
-          schedule();
-        },
-      } : undefined;
-      const requestedSessionId = attempt?.branchSessionId ?? session?.requestedSessionId;
-      const markLiveSession = (id: string) => { current.session = { projectId: project.id, toolId: tool.id, scope, id }; };
-      if (requestedSessionId && !fork) markLiveSession(requestedSessionId);
-      const resume = session && requestedSessionId ? {
-        sessionId: requestedSessionId,
-        previouslyDelivered: Boolean(forkRoot ? session.forkDeliveredFromAssignmentId : session.resumeFromAssignmentId) &&
-          !attempt?.branchSessionId,
-        requireListed: Boolean(forkRoot) || !session.resumeFromAssignmentId ||
-          !store.hasLocallyStartedSession(task.taskId, tool.id, requestedSessionId,
-            session.resumeFromAssignmentId, scopes),
-      } : undefined;
-      const image = store.assignmentImage(assignmentId);
-      result = await execute(tool, {
-        cwd: project.cwd, previousCwd: project.previousCwd,
-        prompt: resume ? assignment.instruction : store.prompt(assignment, task.objective),
-        resume,
-        ...(fork ? { fork } : {}),
-        timeoutMs: timeoutMs ?? config.timeoutMs,
-        unlimitedExecution: true,
-        signal: stopController.signal,
-        gracefulStopSignal: current.gracefulStopController?.signal,
-        settings,
-        ...(collectDiffs ? { collectDiffs: true } : {}),
-        ...(image ? { image } : {}),
-        onSpawn: pid => {
-          store.setPid(assignmentId, pid);
-          recordCheckpoint({ stage: "starting" });
-        },
-        onSession: sessionId => {
-          store.setExecutionSession(assignmentId, sessionId, scope);
-          markLiveSession(sessionId);
-          notify();
-        },
-        onReady: () => { store.setRunning(assignmentId); notify(); },
-        onPromptAttempt: () => store.recordExecutionCheckpoint(assignmentId, { stage: "running", promptAttempted: true }),
-        onPromptTerminal: stopReason => {
-          current.approval?.settle("cancel");
-          recordCheckpoint({ stage: "finishing", stopReason });
-        },
-        onApproval: approvalEnabled && tool.id === "codex" ? (details, signal) => {
-          if (!accepting || closing || closingRemote || current.stopRequested || signal.aborted || current.approval) {
-            return Promise.resolve("cancel");
-          }
-          const approval = createDispatchApproval(details, signal, () => {
-            current.approval = undefined;
-            push.cancelApproval(approval.notice.requestId);
-            reportChange();
-          });
-          current.approval = { ...approval, projectId: project.id, toolId: tool.id, objective: task.objective.slice(0, 240).toWellFormed() };
-          reportChange();
-          push.queueApproval({ requestId: approval.notice.requestId, assignmentId, taskId: assignment.taskId,
-            expiresAt: approval.expiresAt }, approval.active);
-          return approval.promise;
-        } : undefined,
-        onStage: stage => {
-          if (accepting && current.stage !== stage) {
-            current.stage = stage;
-            if (stage === "creating_session" || stage === "resuming_session") {
-              recordCheckpoint({ stage });
-            }
-            reportChange();
-          }
-        },
-        onVisibleText: (chunk, messageId) => {
-          if (!accepting) return;
-          const revision = current.revision;
-          appendLiveText(current, chunk, messageId);
-          if (current.revision !== revision) notify();
-        },
-        onActivity: activity => { if (accepting) { appendLiveActivity(current, activity); notify(); } },
-        onActivitiesTruncated: () => {
-          if (!accepting || current.activitiesTruncated) return;
-          current.activitiesTruncated = true;
-          reportChange();
-        },
-        onLiveTelemetry: sample => { if (accepting) { current.telemetry = sample; reportChange(); } },
-        onTelemetry: sample => { telemetry = sample; },
-        onResumeFailure: diagnostic => {
-          resumeConflict = diagnostic.kind === "thread_active_writer" &&
-            (diagnostic.method === "session/resume" || diagnostic.method === "session/load");
-          console.warn(JSON.stringify({ event: "acp_resume_failed", at: new Date().toISOString(), assignmentId, ...diagnostic }));
-        },
-      });
-    } catch (error) {
-      accepting = false;
-      current.approval?.settle("cancel");
-      current.stopController = undefined;
-      const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
-      const unconfirmed = Boolean(failure?.mayStillBeRunning || failure?.requiresCheck);
-      const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
-      const stopped = (current.stopRequested || stopController.signal.aborted) &&
-        (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
-      let message = error instanceof Error ? error.message : "工具执行失败";
-      if (stopped) {
-        message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
-        if (unconfirmed) message += "，请核对本轮操作";
-      } else if (current.stopRequested && unconfirmed) {
-        message = `已请求停止执行，${message}`;
-      }
-      if (unresolvedFork) message = error instanceof UnconfirmedExitError
-        ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
-      await retryBusy(() => {
-        store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-          stopped ? "interrupted" : "failed", resumeConflict);
-        live.delete(assignmentId);
-      });
-      notifyTaskEvent(assignment.taskId, current);
-      push.wake();
-      return;
-    }
-    accepting = false;
-    current.approval?.settle("cancel");
-    current.stopController = undefined;
-    const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
-    await retryBusy(() => {
-      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
-        collectDiffs ? result.diffCandidates : undefined);
-      live.delete(assignmentId);
-    });
-    notifyTaskEvent(assignment.taskId, current);
-    push.wake();
-  }
-
-  async function drain() {
-    while (!closing && executions.size < maxConcurrentExecutions) {
-      const assignment = await retryBusy(() => closing ? undefined : store.claim());
-      if (!assignment || closing) return;
-      const execution = executeAssignment(assignment).catch(stopAfterStorageFailure).finally(() => {
-        executions.delete(execution);
-        schedule();
-      });
-      executions.add(execution);
-    }
-  }
-
-  function schedule() {
-    if (closing) return;
-    wakeRequested = true;
-    if (scheduler) return;
-    scheduler = Promise.resolve().then(() => {
-      wakeRequested = false;
-      return drain();
-    }).catch(stopAfterStorageFailure).finally(() => {
-      scheduler = undefined;
-      if (wakeRequested) schedule();
-    });
   }
 
   app.addHook("onRequest", async (request, reply) => {
@@ -1234,59 +722,7 @@ export function createApp(config: ServiceConfig, options: {
       ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });
 
-  app.get(projectManagementPath, async () => ({
-    projects: projects.list().map(project => {
-      const { id, name, archived, source } = project;
-      return { id, name, ...projectDirectoryPresentation(project),
-        ...(archived ? { archived } : {}), source };
-    }),
-  }));
-
-  app.post(projectManagementPath + "/projects", async (request, reply) => {
-    const input = body(request);
-    const cwd = text(input.cwd, "项目目录", 4096);
-    const name = input.name === undefined ? undefined : text(input.name, "项目名称", 256).trim();
-    if (Object.keys(input).some(key => key !== "cwd" && key !== "name")) throw new RequestError(400, "未知的项目字段");
-    const receipt = write(request, projectManagementPath + "/projects", { cwd, name }, () => ({
-      status: 201, body: { projectId: projects.add(cwd, name) },
-    }));
-    return reply.code(receipt.status).send(receipt.body);
-  });
-
-  app.post<{ Params: { id: string } }>(projectManagementPath + "/projects/:id", async (request, reply) => {
-    const id = text(request.params.id, "项目 ID", 128);
-    const input = body(request);
-    const keys = Object.keys(input);
-    if (keys.length !== 1 || !["name", "archived", "confirmDirectory"].includes(keys[0]!)) {
-      throw new RequestError(400, "请选择改名、归档、恢复或确认目录");
-    }
-    let change;
-    if (keys[0] === "name") change = { name: text(input.name, "项目名称", 256).trim() };
-    else if (typeof input.archived === "boolean") change = { archived: input.archived };
-    else if (typeof input.confirmDirectory === "string" && /^[a-f0-9]{64}$/.test(input.confirmDirectory)) {
-      change = { confirmDirectory: input.confirmDirectory };
-    } else throw new RequestError(400, "无效的项目操作");
-    const receipt = write(request, projectManagementPath + "/projects/" + encodeURIComponent(id), change, () => ({
-      status: 200, body: { projectId: projects.update(id, change) },
-    }));
-    return reply.code(receipt.status).send(receipt.body);
-  });
-
-  app.post(projectManagementPath + "/discover", async request => {
-    const tool = requireTool(text(body(request).toolId, "工具 ID", 128));
-    let probe = directoryProbes.get(tool.id);
-    if (!probe) {
-      if (directoryProbes.size >= 2) throw new RequestError(409, "正在发现项目目录，请稍后重试");
-      probe = discoverToolDirectories(tool, { cwd: discoveryCwd, timeoutMs: Math.min(config.timeoutMs, 6500) })
-        .finally(() => directoryProbes.delete(tool.id));
-      directoryProbes.set(tool.id, probe);
-    }
-    const result = await probe.catch((error: unknown) => {
-      throw new RequestError(422, error instanceof Error ? error.message : "读取工具目录失败", "PROJECT_DISCOVERY_FAILED");
-    });
-    if (!result.supported) throw new RequestError(422, "工具不支持列出会话目录", "PROJECT_DISCOVERY_UNSUPPORTED");
-    return { directories: projects.excludeReservedDirectories(result.directories), truncated: result.truncated };
-  });
+  registerProjectManagementRoutes(app, { projects, requireTool, config, discoveryCwd, write });
 
   app.get<{ Params: { id: string }; Querystring: Record<string, unknown> }>(
     "/api/projects/:id/files", async (request, reply) => {
@@ -1773,13 +1209,7 @@ export function createApp(config: ServiceConfig, options: {
       return { status: 202, body: { taskId: current.taskId, assignmentId: id } };
     });
     // Stop only after the receipt commits, and only signal this exact execution.
-    if (current?.stopController && !current.stopRequested) {
-      current.stopRequested = true;
-      current.approval?.settle("cancel");
-      current.revision++;
-      notifyTaskEvent(current.taskId);
-      (current.gracefulStopController ?? current.stopController).abort();
-    }
+    dispatch.requestStop(current);
     return reply.code(receipt.status).send(receipt.body);
   });
 
@@ -1849,10 +1279,7 @@ export function createApp(config: ServiceConfig, options: {
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
-    for (const current of live.values()) {
-      current.approval?.settle("cancel");
-      current.stopController?.abort();
-    }
+    dispatch.abort();
     remoteStartup?.abort();
     closeRemote();
     await push.close();
@@ -1861,8 +1288,7 @@ export function createApp(config: ServiceConfig, options: {
   app.addHook("onClose", async () => {
     try {
       await closingRemote;
-      await scheduler;
-      await Promise.all(executions);
+      await dispatch.waitForIdle();
       await Promise.allSettled(settingsProbes.values());
     } finally {
       try { store.close(); } finally { releaseDatabase?.(); }
@@ -1897,54 +1323,4 @@ export function createApp(config: ServiceConfig, options: {
   return app;
 }
 
-if (import.meta.main) {
-  const configPath = serviceConfigPath();
-  const config = loadConfig(configPath);
-  const remotePath = remoteConfigOverride()?.path;
-  const stateDirectory = resolve(dirname(resolve(configPath)), "var/remote");
-  const managedProfile = resolve(stateDirectory, "workstation.json");
-  const useManagedProfile = remotePath === undefined || remotePath === managedProfile;
-  let remoteProfileLoaded = false;
-  let proxySecret = process.env.WINDROSE_PROXY_SECRET;
-  try {
-    const remote = loadRemoteConfig(remotePath ?? managedProfile,
-      remotePath === undefined);
-    if (remote) {
-      config.publicOrigin = remote.publicOrigin;
-      config.remotePort = remote.remotePort;
-      proxySecret = remote.proxySecret;
-      remoteProfileLoaded = true;
-    }
-  } catch {
-    delete config.publicOrigin;
-    delete config.remotePort;
-    proxySecret = undefined;
-    warnRemoteDisabled("远程配置文件缺失、权限不符或内容无效");
-  }
-  const certPath = process.env.WINDROSE_TLS_CERT;
-  const keyPath = process.env.WINDROSE_TLS_KEY;
-  const materialDirectory = dirname(resolve(remotePath ?? managedProfile));
-  const remoteTls = certPath !== undefined || keyPath !== undefined
-    ? certPath && keyPath ? { certPath, keyPath } : undefined
-    : remoteProfileLoaded ? {
-      certPath: resolve(materialDirectory, "workstation.crt"),
-      keyPath: resolve(materialDirectory, "workstation.key"),
-    } : undefined;
-  const app = createApp(config, {
-    proxySecret,
-    remoteTls,
-    onFatal: () => { process.exitCode = 1; },
-    onAvailable: remoteListening => {
-      console.log(`Windrose http://127.0.0.1:${config.port}`);
-      if (useManagedProfile && (!remoteProfileLoaded || !remoteListening)) stopManagedTunnel(stateDirectory);
-    },
-    onRemoteDisabled: useManagedProfile ? () => stopManagedTunnel(stateDirectory) : undefined,
-  });
-  for (const signal of ["SIGTERM", "SIGINT"] as const) {
-    process.once(signal, () => void app.close());
-  }
-  await app.listen({ host: "127.0.0.1", port: config.port }).catch(async error => {
-    await app.close();
-    throw error;
-  });
-}
+if (import.meta.main) await startWorkstation(createApp);

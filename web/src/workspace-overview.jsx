@@ -528,7 +528,7 @@ export function WorkspaceOverview({
     <form className="overview-search" role="search" aria-label="跨机搜索" onSubmit={submitSearch}>
       <label className="overview-search-field">
         <span className="sr-only">搜索任务、指令或结果</span>
-        <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果" aria-keyshortcuts="Meta+K Control+K"
+        <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果"
           onChange={event => {
             event.currentTarget.setCustomValidity("");
             if (searchRequest?.criteria.query && !event.currentTarget.value.trim() &&

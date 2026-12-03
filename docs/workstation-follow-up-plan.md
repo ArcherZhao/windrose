@@ -44,18 +44,18 @@ Codex 报告的候选随成功结果一同保存到 SQLite，重启后可继续�
 
 ### 本地可恢复的派发草稿
 
-草稿通过 IndexedDB 按工作机和表单键保存，多窗口按所见基线保留各自的修订。工作机待核对命令通过单独的幂等流程恢复。 [草稿事务](../web/src/pwa-drafts.js) · [恢复入口](../web/src/workstation-content.jsx) · [命令待核对](../web/src/pending-commands.js)
+草稿通过 IndexedDB 按工作机和表单键保存，多窗口按所见基线保留各自的修订。工作机待核对命令通过单独的幂等流程恢复。 [草稿事务](../web/src/pwa-drafts.js) · [恢复入口](../web/src/dispatch-form.jsx) · [命令待核对](../web/src/pending-commands.js)
 
 **首版。** 用户可另行开启「保留派发设置」。复用现有 IndexedDB 事务和修订分支，给结构化草稿使用独立的版本化键，防止旧标签页把同一修订回写成纯文本。新版可以读取旧纯文本草稿，由用户选择恢复。结构化草稿记录项目、工具、会话模式、模型和推理选项及互斥来源。来源可引用旧派发、已选会话、结果及选段、分叉或原自动续聊目标。提交时生成新的幂等键，自动续聊已有任务时使用当前任务版本。 [旧版修订写入](../web/src/pwa-drafts.js)
 
-- 保留已选候选、附带测试、继承及固定材料复用等选项。对截图和手工材料只记需要重新附加的标记。恢复后如原附件缺失或候选过期，要求重新附加、重选或明确移除再发送。 [交接选择](../web/src/handoff-materials.jsx) · [派发校验](../web/src/workstation-content.jsx)
+- 保留已选候选、附带测试、继承及固定材料复用等选项。对截图和手工材料只记需要重新附加的标记。恢复后如原附件缺失或候选过期，要求重新附加、重选或明确移除再发送。 [交接选择](../web/src/handoff-materials.jsx) · [派发校验](../web/src/dispatch-form.jsx)
 
-- 修改派发设置会生成草稿修订。未输入指令也可恢复所选设置。恢复时复核工作机、项目及工具可用性，重新读取会话、模型和材料，确认自动续聊目标。来源失效时保留文字并要求重选，用户可明确选择新开。恢复后进入当前编辑区，确认后才发送。迟到回执只清除它提交的修订，受理不明的命令继续按原键核对。 [当前草稿事务](../web/src/pwa-drafts.js) · [现有回执清理](../web/src/main.jsx)
+- 修改派发设置会生成草稿修订。未输入指令也可恢复所选设置。恢复时复核工作机、项目及工具可用性，重新读取会话、模型和材料，确认自动续聊目标。来源失效时保留文字并要求重选，用户可明确选择新开。恢复后进入当前编辑区，确认后才发送。迟到回执只清除它提交的修订，受理不明的命令继续按原键核对。 [当前草稿事务](../web/src/pwa-drafts.js) · [现有回执清理](../web/src/workstation-page.jsx)
 - 验收旧草稿、新旧标签页同时写入、两新版标签页从同一修订分叉、重开恢复会话和选项、缺少原附件、撤销访问或目标变化、引用失效及迟到回执只清除已提交的修订。
 
 ## 5. 长任务按需加载
 
-紧凑详情保留全部轮次元数据，按预算加载最近正文和深链目标正文。兼容接口可继续返回全部正文。本机 Chromium 用同一份 500 轮合成任务对照两种接口，每种打开 4 次。详情 JSON 从约 14.29 MB 降至 0.57 MB，打开页面到最新正文可见的中位耗时从约 1.21 秒降至 0.13 秒。 [详情查询](../src/server/store.ts) · [详情刷新](../web/src/main.jsx)
+紧凑详情保留全部轮次元数据，按预算加载最近正文和深链目标正文。兼容接口可继续返回全部正文。本机 Chromium 用同一份 500 轮合成任务对照两种接口，每种打开 4 次。详情 JSON 从约 14.29 MB 降至 0.57 MB，打开页面到最新正文可见的中位耗时从约 1.21 秒降至 0.13 秒。 [详情查询](../src/server/store.ts) · [详情刷新](../web/src/workstation-page.jsx)
 
 **首版。** 在已有 `GET /api/tasks/:id` 增加 `view=compact`，声明 `taskDetailCompact` 能力并用响应标识确认协议。保留原全量响应给旧客户端。紧凑视图读全量轻量轮次元数据，包含稳定派发 ID、结果 ID、绝对轮次号、状态、时间、并行归组键及交接来源。按条数和字节预算返回少量最近轮次的指令、错误与结果正文，根据已有深链优先取锚点正文。旧正文和超出首屏的正文沿用同路由的 `view=bodies` 按 ID 读取，校验归属，限制批量 ID 数和响应字节。单条超出首屏预算时提供独立读取。老工作机或中继降级沿用全量详情。 [已有代理路由](../src/server/remote-workstations.ts) · [路由查询参数转发](../src/server/remote-workstations.ts)
 
@@ -71,7 +71,7 @@ Codex 报告的候选随成功结果一同保存到 SQLite，重启后可继续�
 **首版。** 在当前派发已尝试发出指令、会话 ID 匹配且仍可接收审批时，核对工具登记、握手版本和原始请求结构。要求有唯一可映射的 `allow_once` 选项，适配器上报的命令文本和工作目录完整且有界。额外权限、网络及文件范围、表单交互、初始化和探测走现有拒绝路径。每条派发保留一条活跃请求，其它派发独立，当前请求结束后可接受下一条。 [请求识别和范围](in-session-tool-approval.md#首版范围)
 
 - 锁定 SDK 2.9.1 有自定义请求解析器入口。默认解析器会丢弃部分未知字段和未知内容项，审批分类在保留原始字段的解析边界上完成，未知范围按现有规则取消。锁定 Codex ACP 2.9.0 的包中，明确命令提供 `rawInput.command` 和 `rawInput.cwd`，其它审批有不同形状。 [锁定版本](../package.json) · [现有请求限制](in-session-tool-approval.md#首版范围)
-- `LiveDispatch` 加可选审批投影，携带服务端随机 `requestId`、命令、目录、到期时间与允许操作，走任务状态轮询和 SSE。更新审批不依赖正文版本，刷新后能看到仍有效的请求。任务页展示「仅本次允许」和「取消请求」。 [任务快照](../src/server/main.ts) · [状态接口](../src/server/main.ts)
+- `LiveDispatch` 加可选审批投影，携带服务端随机 `requestId`、命令、目录、到期时间与允许操作，走任务状态轮询和 SSE。更新审批不依赖正文版本，刷新后能看到仍有效的请求。任务页展示「仅本次允许」和「取消请求」。 [审批投影](../src/server/dispatch-runtime.ts) · [任务状态与事件接口](../src/server/main.ts)
 - `POST /api/assignments/:id/approvals/:requestId` 接收允许或取消决定。写入口仅通过满足信任边界的远程入口开放，托管入口放行该路由属于部署验收。事务内校验派发、请求、停止状态、撤回和过期，写回执后同步消费原请求。回执表示工作机受理。原键重放只读取原回执，双断线后可由用户用原键重试同一决定。 [审批专项方案](in-session-tool-approval.md)
 - 每条审批最多等待 5 分钟。用户取消或到期后回 ACP `cancelled`，有界等待原轮终态。允许后回到正常不限时执行。提交整轮停止后，先禁止登记和回应审批，再取消现有请求并发送会话取消。停止期间收到的新许可请求直接回复取消。ACP 撤回、终态、传输断线及服务关闭共用清理。浏览器断线后仍可重连处理活跃请求。 [审批清理](in-session-tool-approval.md#实现) · [ACP 取消规范](https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation)
 - 默认关闭。首版按操作者本人授权设计。真实审批仅向通过验收的入口开放，操作者通道和凭据须与工具进程隔离。回环入口和本机代理禁止写入审批决定。 [工作机入口](../src/server/main.ts) · [信任边界](in-session-tool-approval.md#信任边界)
@@ -82,9 +82,9 @@ Codex 报告的候选随成功结果一同保存到 SQLite，重启后可继续�
 
 ### 总览首版
 
-现有「待处理」对每个任务取一条待核对记录或最新可恢复的失败记录。总览再按工作机和任务去重。同一个任务可有并行派发，需要逐个展示待审批请求。 [待处理 SQL](../src/server/store.ts) · [失败候选](../src/server/store.ts) · [总览去重](../web/src/workspace-overview.js)
+现有「待处理」对每个任务取一条待核对记录或最新可恢复的失败记录。总览再按工作机和任务去重。同一个任务可有并行派发，需要逐个展示待审批请求。 [待处理与失败候选查询](../src/server/storage/workspace-queries.ts) · [总览去重](../web/src/workspace-overview.js)
 
-- 在 `GET /api/overview` 首屏追加可选 `pendingApprovals`，每项带 `taskId`、`assignmentId`、`requestId`、`projectId`、`toolId`、`requestedAt`、`expiresAt` 和任务短摘要。按工作机绑定、派发和请求去重。当前全机最多 4 条在执行、每条至多一个有效请求，足以保持数组有界。与现有待核对、失败并列呈现，沿用其分页。缺少新字段的工作机仍显示原有待处理记录。 [总览入口](../src/server/main.ts) · [调度上限](../src/server/main.ts) · [审批设计](in-session-tool-approval.md#实现)
+- 在 `GET /api/overview` 首屏追加可选 `pendingApprovals`，每项带 `taskId`、`assignmentId`、`requestId`、`projectId`、`toolId`、`requestedAt`、`expiresAt` 和任务短摘要。按工作机绑定、派发和请求去重。当前全机最多 4 条在执行、每条至多一个有效请求，足以保持数组有界。与现有待核对、失败并列呈现，沿用其分页。缺少新字段的工作机仍显示原有待处理记录。 [总览入口](../src/server/main.ts) · [调度上限](../src/server/dispatch-runtime.ts) · [审批设计](in-session-tool-approval.md#实现)
 - 优先呈现即将到期的审批，点击跳到相应派发。沿用总览限速、可见性轮询、429 退避和目标绑定。旧快照标明时间与未知范围，过期项不进入当前待审批，失去访问立即移除机器缓存。从受理审批回到总览时刷新相关工作机。 [总览轮询](../web/src/workspace-overview.jsx) · [掉线标记](../web/src/workspace-overview.jsx) · [缓存覆盖](../web/src/workspace-overview.jsx)
 
 ### 手机通知

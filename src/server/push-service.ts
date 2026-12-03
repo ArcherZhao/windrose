@@ -3,7 +3,7 @@ import { lookup, Resolver } from "node:dns/promises";
 import { request } from "node:https";
 import { BlockList } from "node:net";
 import { generateRequestDetails, generateVAPIDKeys } from "web-push";
-import { RequestError } from "./store.ts";
+import { RequestError } from "./request-error.ts";
 import type { ApprovalPushEvent, ApprovalPushRequest, PushDelivery, PushEvent, PushKeys, PushStore,
   PushSubscription } from "./push-store.ts";
 

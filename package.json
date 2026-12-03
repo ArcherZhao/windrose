@@ -11,7 +11,7 @@
     "remote": "node scripts/remote.ts",
     "build": "vite build web --base ./ --outDir ../dist --emptyOutDir",
     "test": "node --test",
-    "test:browser": "playwright test scripts/browser/workspace.spec.ts --workers=1",
+    "test:browser": "playwright test scripts/browser --workers=1",
     "smoke:tools": "node scripts/smoke-tools.ts",
     "smoke:workstation": "node scripts/smoke-workstation.ts"
   },

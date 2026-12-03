@@ -1,5 +1,9 @@
 const legacyPendingPrefix = "tessera.pending.";
 
+export function canRestoreCommand(command) {
+  return command.imageRecovery === "unavailable" || command.imageRecovery === "rejected";
+}
+
 export function pendingCommandStore(scope, storage) {
   const pendingPrefix = scope.storageKey("pending.");
   const manualMaterials = new Map();

@@ -8,7 +8,12 @@
 @source "./composer-input.jsx";
 @source "./message-actions.jsx";
 @source "./main.jsx";
-@source "./workstation-content.jsx";
+@source "./workspace-navigation.jsx";
+@source "./workstation-page.jsx";
+@source "./workstation-sidebar.jsx";
+@source "./dispatch-form.jsx";
+@source "./dispatch-model-picker.jsx";
+@source "./conversation-assignment.jsx";
 @source "./handoff-preview.jsx";
 
 @custom-variant dark (&:where(:root, :root *));

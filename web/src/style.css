@@ -170,7 +170,6 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 }
 .task-search input::placeholder { color: var(--muted); }
 .task-history-trigger { text-align: left; }
-.task-history-trigger kbd { margin-inline-start: auto; color: var(--muted); font-size: .78rem; white-space: nowrap; }
 .search-mark {
   position: absolute;
   inset: 0 auto 0 9px;
@@ -534,6 +533,33 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   overflow-wrap: anywhere;
 }
 .notice p + *, .notice > * + p { margin-top: 5px; }
+.inline-notice, .toast-error {
+  min-width: 0;
+  padding: 8px 11px;
+  border: 1px solid var(--feedback-border, var(--border));
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.inline-notice[data-tone="error"], .toast-error {
+  --feedback-border: color-mix(in srgb, var(--danger) 48%, var(--border));
+}
+.toast-viewport {
+  position: fixed;
+  z-index: 60;
+  margin: 0;
+  inset-block-start: max(12px, env(safe-area-inset-top));
+  inset-inline-end: max(12px, env(safe-area-inset-right));
+  display: grid;
+  gap: 8px;
+  width: min(360px, calc(100vw - 24px));
+  pointer-events: none;
+}
+.toast-error { box-shadow: 0 4px 18px #0005; pointer-events: auto; }
+.toast-content { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.toast-title { font-size: .92rem; font-weight: 500; }
+.toast-close { flex: none; min-width: 36px; min-height: 36px; padding: 4px; }
 .pending h2 { margin: 0 0 5px; font-size: .93rem; }
 .pending-row { justify-content: space-between; padding-block: 4px; }
 .pending-row code { font-size: .82rem; }
@@ -915,7 +941,7 @@ select, .resolve input:not([type="checkbox"]) {
 .dispatch-form > .muted { padding: 0 11px 7px; }
 
 @media (pointer: coarse) {
-  .quiet, .task-link, .sidebar-actions > :is(a, button), .dispatch-target-fields select {
+  .quiet, .task-link, .sidebar-actions > :is(a, button), .dispatch-target-fields .composer-control select {
     min-height: 40px;
   }
   .composer { --composer-control-height: 44px; }
@@ -1177,6 +1203,7 @@ select, .resolve input:not([type="checkbox"]) {
 .project-directories li { padding: 7px; border: 1px solid var(--line); border-radius: 6px; }
 .project-rename { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 8px; }
 .project-rename label { flex: 1 1 170px; }
+.project-rename > .inline-notice { flex-basis: 100%; }
 .overview-frame {
   min-width: 0;
   min-height: 0;
@@ -1204,7 +1231,7 @@ select, .resolve input:not([type="checkbox"]) {
   padding: 10px 11px 7px;
 }
 .dispatch-target-fields { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.dispatch-target-fields label {
+.dispatch-target-fields > .composer-control {
   display: flex;
   align-items: center;
   gap: 5px;
@@ -1213,7 +1240,7 @@ select, .resolve input:not([type="checkbox"]) {
   font-size: .88rem;
   white-space: nowrap;
 }
-.dispatch-target-fields select { field-sizing: content; min-width: 0; max-width: 16rem; text-overflow: ellipsis; }
+.dispatch-target-fields .composer-control select { field-sizing: content; min-width: 0; max-width: 16rem; text-overflow: ellipsis; }
 .target-picker label { display: grid; gap: 5px; color: var(--muted); font-size: .88rem; }
 .workstation-picker { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-size: .88rem; }
 .workstation-picker .workstation-button-strip { flex-wrap: wrap; }

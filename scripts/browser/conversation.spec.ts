@@ -1,0 +1,655 @@
+import { randomUUID } from "node:crypto";
+import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
+import { activityAfterTextPrompt, activityOnlyPrompt, longReplyPrompt, longReplyText, nextReplyText, projectId, toolId, test } from "./fixtures.ts";
+import { createDeliveredTask, input, send, taskAssignments } from "./helpers.ts";
+
+const timelineTest = test.extend({ workstationMode: "timeline" });
+const switchToolTest = test.extend({ workstationMode: "switch-tool" });
+const handoffTest = test.extend({ workstationMode: "handoff" });
+const forkTest = test.extend({ workstationMode: "fork" });
+const diffCandidatesTest = test.extend({ workstationMode: "diff-candidates" });
+
+timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息边界", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  await page.setViewportSize({ width: 1280, height: 820 });
+  const first = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: "实时消息顺序" },
+  });
+  expect(first.status()).toBe(201);
+  const { taskId, assignmentId } = await first.json();
+  const eventsPath = `/api/tasks/${taskId}/events`;
+  let connections = 0;
+  await page.route(`**${eventsPath}`, route => {
+    if (++connections === 1) return route.fulfill({ status: 503, json: { error: "模拟 SSE 断开" } });
+    return route.continue();
+  });
+  const eventResponse = page.waitForResponse(response => new URL(response.url()).pathname === eventsPath && response.ok());
+  await page.goto(`${origin}/?task=${taskId}`);
+  expect((await eventResponse).headers()["content-type"]).toContain("text/event-stream");
+  expect(connections).toBe(2);
+
+  const second = await request.post(`${origin}/api/tasks/${taskId}/assignments`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { toolId: "alternate", instruction: "另一工具并行输出" },
+  });
+  expect(second.status()).toBe(201);
+  const other = page.locator(`#assignment-${(await second.json()).assignmentId}`);
+  const original = page.locator(`#assignment-${assignmentId}`);
+  await expect(original).toContainText(/先检查入口。.*读取.*再核对返回值。.*独立说明。/s);
+  await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
+  await expect.poll(async () => {
+    const [firstBox, secondBox] = await Promise.all([original.boundingBox(), other.boundingBox()]);
+    return Boolean(firstBox && secondBox && secondBox.x >= firstBox.x + firstBox.width - 1);
+  }).toBe(true);
+
+  workstation.releaseDelivery();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).map(item => item.state))
+    .toEqual(["succeeded", "succeeded"]);
+  await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
+
+  await page.goto(`${origin}/?task=${taskId}&live=poll`);
+  await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
+  await expect(original.getByText("先检查入口。再核对返回值。", { exact: true })).toBeVisible();
+  await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
+  expect(connections).toBe(2);
+  const showUsage = original.getByRole("button", { name: "本轮信息" });
+  await showUsage.focus();
+  await showUsage.press("Enter");
+  const usage = page.getByRole("dialog", { name: "本轮信息" });
+  await expect(usage).toContainText("上下文占用");
+  await page.keyboard.press("Escape");
+  await expect(usage).toBeHidden();
+  await showUsage.hover();
+  await expect(usage).toBeVisible();
+  await page.keyboard.press("Escape");
+  const selectAcrossMessages = () => original.locator("pre.result").evaluateAll(([firstPart, lastPart]) => {
+    const range = document.createRange();
+    range.setStart(firstPart.firstChild!, 6);
+    range.setEnd(lastPart.firstChild!, 2);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await selectAcrossMessages();
+  const more = original.getByRole("button", { name: "导出与分享" });
+  await more.focus();
+  await more.press("Enter");
+  const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem", { name: "复制选段交接材料" })).toBeEnabled();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(more).toBeFocused();
+  await selectAcrossMessages();
+  await original.getByRole("button", { name: "引用选段", exact: true }).click();
+  await expect(page.locator("#dispatch .source-preview")).toHaveText("再核对返回值。独立");
+
+  await original.getByRole("button", { name: "继续此会话", exact: true }).click();
+  const contextRing = page.locator(".composer-toolbar .composer-submit").getByRole("button", { name: "上下文占用 6%" });
+  const contextDetails = page.getByRole("dialog", { name: "上下文占用" });
+  await expect(contextRing).toBeVisible();
+  await expect(contextRing.locator(".composer-context-ring")).toHaveCSS("width", "12px");
+  await expect(contextDetails).toBeHidden();
+  await contextRing.hover();
+  await expect(contextDetails).toContainText("512 / 8,192 token");
+  await input(page).hover();
+  await expect(contextDetails).toBeHidden();
+  await contextRing.focus();
+  await page.keyboard.press("Enter");
+  await expect(contextDetails).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(contextDetails).toBeHidden();
+  await expect(contextRing).toBeFocused();
+
+  await page.setViewportSize({ width: 320, height: 820 });
+  await expect(contextRing).toBeInViewport();
+  expect(await original.getByRole("group", { name: "回复操作" }).evaluate(element => {
+    const bar = element.getBoundingClientRect();
+    const buttons = Array.from(element.querySelectorAll("button"), button => button.getBoundingClientRect());
+    return buttons.length >= 5 && buttons.every(button =>
+      button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
+  })).toBe(true);
+  const columns = page.getByLabel("并行会话", { exact: true });
+  await expect(columns).toHaveCSS("overflow-x", "auto");
+  expect(await columns.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  await columns.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+  expect(await columns.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+});
+
+for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyPrompt]) {
+  test(`轮询后${prompt}`, async ({ page, request, workstation }) => {
+    const { origin } = workstation;
+    const response = await request.post(`${origin}/api/tasks`, {
+      headers: { "Idempotency-Key": randomUUID() },
+      data: { projectId, toolId, instruction: prompt },
+    });
+    expect(response.status()).toBe(201);
+    const { taskId, assignmentId } = await response.json();
+    const statusResponse = page.waitForResponse(response => {
+      const url = new URL(response.url());
+      return url.pathname === `/api/tasks/${taskId}/status` && url.searchParams.has("liveParts") && response.ok();
+    });
+    await page.goto(`${origin}/?task=${taskId}&live=poll`);
+    const liveSnapshot = (await (await statusResponse).json()).liveAssignments[0];
+    expect(liveSnapshot.partsRevision).toEqual(expect.any(Number));
+    expect(liveSnapshot).not.toHaveProperty("preview");
+    const assignment = page.locator(`#assignment-${assignmentId}`);
+    if (prompt !== longReplyPrompt) {
+      await expect(assignment.locator("[data-activity-id]")).toBeVisible();
+    } else {
+      await expect(assignment.getByText("预览已截断，完成后查看完整结果。")).toBeVisible();
+    }
+    workstation.releaseDelivery();
+
+    const messages = assignment.locator("pre.result");
+    if (prompt === activityOnlyPrompt) {
+      await expect(messages).toHaveText(["正式回复已交付。"]);
+      await expect(assignment).toContainText(/读取已完成.*正式回复已交付。/s);
+    } else if (prompt === activityAfterTextPrompt) {
+      await expect(messages).toHaveText(["准备。", "正式回复已交付。"]);
+      await expect(assignment).toContainText(/准备。.*读取已完成.*正式回复已交付。/s);
+    } else {
+      await expect(messages).toHaveText([longReplyText, nextReplyText]);
+      await page.reload();
+      await expect(messages).toHaveText([longReplyText, nextReplyText]);
+    }
+    await expect(assignment.getByText("查看正式原文", { exact: true })).toHaveCount(0);
+  });
+}
+
+test("旧派发正文按需加载并保留原结果深链", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "历史首轮正文");
+  const taskUrl = `${origin}/api/tasks/${taskId}`;
+  const first = (await (await request.get(taskUrl)).json()).assignments[0];
+  for (let round = 1; round <= 24; round++) {
+    const result = await request.post(`${taskUrl}/assignments`, { headers: { "Idempotency-Key": randomUUID() },
+      data: { toolId, instruction: `长任务的后续轮次 ${round}` } });
+    expect(result.status()).toBe(201);
+  }
+  await expect.poll(async () => (await (await request.get(taskUrl)).json()).assignments.at(-1).state).toBe("succeeded");
+  const bodyReads: string[] = [];
+  const detailViews: (string | null)[] = [];
+  page.on("request", request => {
+    const url = new URL(request.url());
+    const query = url.searchParams;
+    if (query.get("view") === "bodies") bodyReads.push(query.get("ids") ?? "");
+    else if (url.pathname === `/api/tasks/${taskId}`) detailViews.push(query.get("view"));
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const article = page.locator(`#assignment-${first.assignmentId}`);
+  await expect(article.getByText("测试结果 1", { exact: true })).toHaveCount(0);
+  const openBody = article.getByRole("button", { name: "读取本轮正文" });
+  await openBody.scrollIntoViewIfNeeded();
+  await openBody.click();
+  await expect(article.getByText("测试结果 1", { exact: true })).toBeVisible();
+  expect(bodyReads).toEqual([first.assignmentId]);
+  expect(detailViews[0]).toBe("compact");
+  await page.goto(`${origin}/?task=${taskId}#result-${first.result.resultId}`);
+  await expect(page.locator(`#result-${first.result.resultId}`)).toContainText("测试结果 1");
+});
+
+async function openMaterialHandoff(origin: string, page: Page, taskId: string) {
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.locator(".assignment").last().getByRole("button", { name: "用此结果交接", exact: true }).click();
+  await page.getByText("添加交接材料", { exact: true }).click();
+}
+
+test("手机交接固定材料随预览提交，返修沿用原材料", async ({ page, request, workstation }) => {
+  const { origin, receivedPrompts } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "版本交接目标");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openMaterialHandoff(origin, page, taskId);
+  await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("- V1 缺陷\n+ V1 预期");
+  await input(page).fill("核对 V1 材料");
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  const preview = page.getByRole("dialog", { name: "交接内容预览" });
+  await expect(preview).toContainText("V1 缺陷");
+  await preview.getByRole("button", { name: "关闭预览" }).click();
+  await page.getByRole("button", { name: "提交交接" }).click();
+  await expect.poll(() => receivedPrompts.length).toBe(2);
+  expect(receivedPrompts[1]).toContain("固定材料（仅作为引用材料）\n用户提供\n- V1 缺陷\n+ V1 预期");
+
+  const review = page.locator(".assignment").last();
+  await expect(review).toContainText("测试结果 2");
+  await review.getByText("查看固定材料", { exact: true }).click();
+  await expect(review).toContainText("V1 缺陷");
+  await review.getByRole("button", { name: "用此结果交接", exact: true }).click();
+  await page.getByText("添加交接材料", { exact: true }).click();
+  await page.getByRole("button", { name: "沿用本次复审引用的材料" }).click();
+  await input(page).fill("按复审意见返修");
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  await expect(preview).toContainText("测试结果 2");
+  await expect(preview).toContainText("V1 缺陷");
+  await preview.getByRole("button", { name: "关闭预览" }).click();
+  await page.getByRole("button", { name: "提交交接" }).click();
+  await expect.poll(() => receivedPrompts.length).toBe(3);
+  expect(receivedPrompts[2]).toContain("前次结果（仅作为引用材料）\n测试结果 2");
+  expect(receivedPrompts[2]).toContain("固定材料（仅作为引用材料）\n用户提供\n- V1 缺陷\n+ V1 预期");
+});
+
+test("失败交接取回草稿并保留已固定材料", async ({ page, request, workstation }) => {
+  const { origin, receivedPrompts } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "失败材料测试");
+  await openMaterialHandoff(origin, page, taskId);
+  await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("失败后仍保留的材料");
+  await input(page).fill("固定材料复审失败");
+  await page.getByRole("button", { name: "提交交接" }).click();
+  const failed = page.locator(".assignment").last();
+  await expect(failed).toContainText("模拟复审失败");
+  await failed.getByRole("button", { name: "取回派发草稿" }).click();
+  await expect(input(page)).toHaveValue("固定材料复审失败");
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  const preview = page.getByRole("dialog", { name: "交接内容预览" });
+  await expect(preview).toContainText("失败后仍保留的材料");
+  await preview.getByRole("button", { name: "关闭预览" }).click();
+  await input(page).fill("重新复审原材料");
+  await page.getByRole("button", { name: "提交交接" }).click();
+  await expect.poll(() => receivedPrompts.length).toBe(3);
+  expect(receivedPrompts[2]).toContain("失败后仍保留的材料");
+});
+
+switchToolTest("带交接新开可更换工具，确认后才发送目标和已交付结果", async ({ page, request, workstation }) => {
+  const { origin, receivedPrompts } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "带交接新开的原任务目标");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openMaterialHandoff(origin, page, taskId);
+  const tools = page.getByRole("combobox", { name: "执行工具", exact: true });
+  const toolList = page.getByRole("listbox", { name: "执行工具", exact: true });
+  await tools.click();
+  await toolList.getByRole("option", { name: "测试工具", exact: true }).click();
+  await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("适用原交接的固定材料");
+  await input(page).fill("固定材料复审失败");
+  await page.getByRole("button", { name: "提交交接" }).click();
+  const failed = page.locator(".assignment").last();
+  await expect(failed).toContainText("模拟复审失败");
+
+  await failed.getByRole("button", { name: "带交接新开", exact: true }).click();
+  await expect(input(page)).toHaveValue("固定材料复审失败");
+  await expect(tools).toHaveAccessibleDescription("测试工具");
+  await expect(tools.locator(".composer-tool-initial")).toHaveText("测");
+  const toolIcon = tools.locator("img");
+  for (const id of ["codex", "hermes", "deepseek", "antigravity"]) {
+    await tools.click();
+    const option = toolList.getByRole("option", { name: id, exact: true });
+    const source = new RegExp(`/${id}-[^/]+\\.png$`);
+    await expect(option).toHaveText(id);
+    await expect(option.locator("img")).toHaveAttribute("src", source);
+    await option.click();
+    await expect(toolIcon).toHaveAttribute("src", source);
+    await toolIcon.evaluate((image: HTMLImageElement) => image.decode());
+  }
+  await tools.click();
+  await toolList.getByRole("option", { name: "接手工具", exact: true }).click();
+  await expect(tools.locator(".composer-tool-initial")).toHaveText("接");
+  expect(receivedPrompts).toHaveLength(2);
+  await input(page).fill("换工具完成本轮");
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  const preview = page.getByRole("dialog", { name: "交接内容预览" });
+  await expect(preview).toContainText("带交接新开的原任务目标");
+  await expect(preview).toContainText("测试结果 1");
+  await expect(preview).toContainText("适用原交接的固定材料");
+  await preview.getByRole("button", { name: "关闭预览" }).click();
+  const sending = page.waitForRequest(request => request.method() === "POST" &&
+    request.url().endsWith("/assignments/material"));
+  await page.getByRole("button", { name: "提交交接" }).click();
+  expect((await sending).postDataJSON()).toMatchObject({ toolId: "alternate", instruction: "换工具完成本轮" });
+  await expect.poll(() => receivedPrompts.length).toBe(3);
+  expect(receivedPrompts[2].match(/带交接新开的原任务目标/g)).toHaveLength(1);
+  expect(receivedPrompts[2]).toContain("测试结果 1");
+  expect(receivedPrompts[2]).toContain("适用原交接的固定材料");
+  expect(receivedPrompts[2]).not.toContain("模拟复审失败");
+});
+
+handoffTest("带交接新开在没有交付结果时仍携带原任务目标", async ({ page, request, workstation }) => {
+  const { origin, receivedPrompts } = workstation;
+  const objective = "无已交付结果的原目标";
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: `${objective}固定材料复审失败` },
+  });
+  const { taskId } = await response.json();
+  await page.goto(`${origin}/?task=${taskId}`);
+  const failed = page.locator(".assignment").last();
+  await expect(failed).toContainText("模拟复审失败");
+  await failed.getByRole("button", { name: "带交接新开", exact: true }).click();
+  await expect(input(page)).toHaveValue(`${objective}固定材料复审失败`);
+  await expect(page.getByText("会带入原任务目标。", { exact: false })).toBeVisible();
+  await input(page).fill("尝试另一种方法");
+  await page.getByRole("button", { name: "提交新会话", exact: true }).click();
+  await expect.poll(() => receivedPrompts.length).toBe(2);
+  expect(receivedPrompts[1]).toBe(`原始目标\n${objective}固定材料复审失败\n\n本次指令\n尝试另一种方法`);
+});
+
+async function startLockedForkTask(origin: string, request: APIRequestContext): Promise<{ taskId: string; assignmentId: string }> {
+  const initialResponse = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId: "codex", sessionId: "original-session", instruction: "在原会话核对失败原因" },
+  });
+  expect(initialResponse.status()).toBe(201);
+  return initialResponse.json();
+}
+
+forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只核对原请求", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  let posts = 0;
+  let key = "";
+  let body: unknown;
+  let receipt: unknown;
+  await page.route("**/assignments/fork", async route => {
+    posts++;
+    key = route.request().headers()["idempotency-key"];
+    body = route.request().postDataJSON();
+    const response = await route.fetch();
+    expect(response.status()).toBe(201);
+    receipt = await response.json();
+    await route.abort("connectionreset");
+  });
+
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const failed = page.locator(`#assignment-${assignmentId}`);
+  await expect(failed).toContainText("原会话被另一个客户端占用");
+  await expect(failed.locator(".actions").first().getByRole("button").first()).toHaveText("复制历史并继续");
+  await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
+  await expect(page.getByText("两条会话共用项目目录。", { exact: false })).toBeVisible();
+  await expect(page.getByRole("combobox", { name: "执行工具", exact: true })).toBeDisabled();
+  await expect(input(page)).toHaveValue("在原会话核对失败原因");
+  expect(posts).toBe(0);
+  await input(page).fill("在分支核对失败原因");
+  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
+  const pending = page.getByRole("region", { name: "待核对提交" });
+  await expect(pending).toContainText("受理状态未知");
+  expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId });
+  const lookup = page.waitForResponse(response => new URL(response.url()).pathname === `/api/commands/${key}`);
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  expect(await (await lookup).json()).toEqual(receipt);
+  await expect(pending).toHaveCount(0);
+  await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
+  expect(posts).toBe(1);
+});
+
+forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  const forkPath = `${origin}/api/tasks/${taskId}/assignments/fork`;
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.locator(`#assignment-${assignmentId}`)
+    .getByRole("button", { name: "复制历史并继续", exact: true }).click();
+  await input(page).fill("分支首次指令被拒绝");
+  const accepted = page.waitForResponse(response => response.url() === forkPath && response.status() === 201);
+  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
+  const { assignmentId: failedBranchId } = await (await accepted).json();
+  expect(failedBranchId).not.toBe(assignmentId);
+  const failedBranch = page.locator(`#assignment-${failedBranchId}`);
+  await expect(failedBranch).toContainText("工具未正常交付（refusal）");
+  await failedBranch.getByRole("button", { name: "继续已建立的分支", exact: true }).click();
+  await expect(input(page)).toHaveValue("分支首次指令被拒绝");
+  await input(page).fill("在原分支重新尝试");
+  const sending = page.waitForRequest(request => request.url() === forkPath && request.method() === "POST");
+  await page.getByRole("button", { name: "发送到分支", exact: true }).click();
+  expect((await sending).postDataJSON()).toEqual({
+    toolId: "codex", instruction: "在原分支重新尝试", forkFromAssignmentId: failedBranchId,
+  });
+  await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
+});
+
+forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉草稿", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  const forkKeys: string[] = [];
+  let unsupported = false;
+  let ordinaryPosts = 0;
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", async route => {
+    if (!unsupported) return route.continue();
+    const response = await route.fetch();
+    const detail = await response.json();
+    delete detail.assignments[0].canFork;
+    return route.fulfill({ response, json: detail });
+  });
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { choices: [{ value: "kept-model", label: "原分叉模型" }] }, reasoning: null, extras: [],
+  } }));
+  await page.route("**/assignments/fork", async route => {
+    forkKeys.push(route.request().headers()["idempotency-key"]);
+    if (forkKeys.length === 1) return route.abort("connectionreset");
+    if (forkKeys.length > 2) return route.continue();
+    unsupported = true;
+    await route.fulfill({ status: 404, json: { error: "Not Found" } });
+  });
+  await page.route("**/assignments", route => {
+    if (route.request().method() === "POST") ordinaryPosts++;
+    return route.continue();
+  });
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  const failed = page.locator(`#assignment-${assignmentId}`);
+  await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
+  await input(page).fill("分叉请求断网后保留文字");
+  await page.getByRole("button", { name: /^模型与推理/ }).click();
+  await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("kept-model");
+  await page.getByRole("button", { name: "关闭模型设置" }).click();
+  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
+  const pending = page.getByRole("region", { name: "待核对提交" });
+  await expect(pending).toContainText("受理状态未知");
+
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  await expect(page.getByRole("alert")).toContainText("暂未找到回执");
+  await expect(pending).toContainText("受理状态未知");
+  await expect(page.getByRole("region", { name: "待恢复派发" })).toHaveCount(0);
+  expect(forkKeys).toHaveLength(2);
+  expect(forkKeys[1]).toBe(forkKeys[0]);
+
+  const restore = pending.getByRole("button", { name: "取回分叉草稿" });
+  await Promise.all([page.waitForEvent("dialog").then(dialog => dialog.dismiss()), restore.click()]);
+  await expect(restore).toBeEnabled();
+  await Promise.all([
+    page.waitForEvent("dialog").then(async dialog => {
+      expect(dialog.message()).toContain("原派发可能已受理或执行");
+      await dialog.accept();
+    }),
+    restore.click(),
+  ]);
+  await expect(pending).toHaveCount(0);
+  await expect(page.getByRole("alert")).toContainText("原派发的受理状态仍未确认");
+  await expect(input(page)).toHaveValue("分叉请求断网后保留文字");
+  const restored = page.getByRole("region", { name: "分叉续聊" });
+  await expect(restored.getByRole("link")).toHaveAttribute("href", `#assignment-${assignmentId}`);
+  await expect(restored.locator('input[name="modelId"]')).toHaveValue("kept-model");
+  await expect(restored.getByRole("button", { name: "确认分叉并发送", exact: true })).toBeDisabled();
+  await expect(restored.getByText("原分叉来源暂不可用。", { exact: true })).toBeVisible();
+  await input(page).fill("工作机恢复后保留已编辑的指令");
+  const { version } = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  unsupported = false;
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === `/api/tasks/${taskId}`);
+  await restored.getByRole("button", { name: "重新检查分叉来源", exact: true }).click();
+  const latest = await (await refreshed).json();
+  expect(latest.version).toBe(version);
+  expect(latest.assignments[0].canFork).toBe(true);
+  await expect(input(page)).toHaveValue("工作机恢复后保留已编辑的指令");
+  await expect(restored.locator('input[name="modelId"]')).toHaveValue("kept-model");
+  const sending = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/assignments/fork"));
+  await restored.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
+  expect((await sending).postDataJSON()).toEqual({
+    toolId: "codex", instruction: "工作机恢复后保留已编辑的指令", forkFromAssignmentId: assignmentId, modelId: "kept-model",
+  });
+  await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
+  expect(ordinaryPosts).toBe(0);
+});
+
+for (const rejection of [
+  { label: "旧入口", status: 404, json: { error: "Not Found" } },
+  { label: "并发冲突", status: 409, json: { error: "已有分叉派发在执行", errorCode: "FORK_REJECTED" } },
+]) forkTest(`分叉续聊遇到${rejection.label}可保留草稿，改用新会话前不会发送普通派发`, async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  let unsupported = false;
+  let ordinaryPosts = 0;
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", async route => {
+    if (!unsupported) return route.continue();
+    const response = await route.fetch();
+    const detail = await response.json();
+    delete detail.assignments[0].canFork;
+    return route.fulfill({ response, json: detail });
+  });
+  await page.route("**/assignments/fork", async route => {
+    unsupported = true;
+    await route.fulfill({ status: rejection.status, json: rejection.json });
+  });
+  await page.route("**/assignments", route => {
+    if (route.request().method() === "POST") ordinaryPosts++;
+    return route.continue();
+  });
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  const failed = page.locator(`#assignment-${assignmentId}`);
+  await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
+  await input(page).fill("旧入口拒绝后仍保留这段文字");
+  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
+  const pending = page.getByRole("region", { name: "待恢复派发" });
+  await expect(pending).toContainText("工作机未受理");
+  await pending.getByRole("button", { name: "取回派发草稿" }).click();
+  await expect(input(page)).toHaveValue("旧入口拒绝后仍保留这段文字");
+  await expect(page.getByRole("button", { name: "确认分叉并发送", exact: true })).toBeDisabled();
+  expect(ordinaryPosts).toBe(0);
+  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+  await expect(input(page)).toHaveValue("旧入口拒绝后仍保留这段文字");
+  await expect(send(page)).toBeEnabled();
+  expect(ordinaryPosts).toBe(0);
+});
+
+diffCandidatesTest("报告差异同文件片段能按需查看和选择", async ({ page, request, workstation }) => {
+  const { origin, receivedPrompts } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "报告差异测试", true);
+  await page.setViewportSize({ width: 390, height: 800 });
+  await openMaterialHandoff(origin, page, taskId);
+  await page.getByRole("button", { name: "读取工具报告的差异" }).click();
+  await page.getByText("查看片段 2", { exact: true }).click();
+  await expect(page.getByText("第二处差异", { exact: true })).toBeVisible();
+  await page.getByRole("checkbox", { name: "选入片段 2 · demo.txt" }).check();
+  await input(page).fill("审查选中的片段");
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  const preview = page.getByRole("dialog", { name: "交接内容预览" });
+  await expect(preview).toContainText("第二处差异");
+  await expect(preview).not.toContainText("第一处差异");
+  await expect(preview).toContainText("工具报告可能不完整或已截断");
+  await preview.getByRole("button", { name: "关闭预览" }).click();
+  await page.getByRole("button", { name: "提交交接" }).click();
+  await expect.poll(() => receivedPrompts.length).toBe(2);
+  expect(receivedPrompts[1]).toContain("本轮工具报告 · demo.txt\n第二处差异");
+  expect(receivedPrompts[1]).not.toContain("第一处差异");
+});
+
+diffCandidatesTest("报告差异取回后切换来源，不会沿用另一来源的同名候选", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "原候选来源", true);
+  const second = await request.post(`${origin}/api/tasks/${taskId}/assignments`, {
+    headers: { "Idempotency-Key": randomUUID() }, data: { toolId: "codex", instruction: "换源后的候选", collectDiffs: true },
+  });
+  expect(second.status()).toBe(201);
+  await expect.poll(async () => {
+    const task = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+    return task.assignments[1].state;
+  }).toBe("succeeded");
+
+  await page.route("**/assignments/material", route => route.abort("connectionreset"));
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignments = page.locator(".assignment");
+  await expect(assignments).toHaveCount(2);
+  const first = assignments.nth(0);
+  const last = assignments.nth(1);
+  const resultButton = (assignment: Locator) => assignment.getByRole("button", { name: "用此结果交接", exact: true });
+  await resultButton(first).click();
+  await page.getByText("添加交接材料", { exact: true }).click();
+  await page.getByRole("button", { name: "读取工具报告的差异" }).click();
+  await page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" }).check();
+  await input(page).fill("已有草稿");
+  await page.getByRole("button", { name: "提交交接" }).click();
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "取回交接草稿" }).click();
+  await expect(page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" })).toBeChecked();
+
+  await resultButton(last).click();
+  await expect(page.getByText("交接来源已更换。请重新选择材料，或明确移除材料。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "提交交接" })).toBeDisabled();
+  await page.getByRole("button", { name: "读取工具报告的差异" }).click();
+  await expect(page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" })).not.toBeChecked();
+  await page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" }).check();
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  await expect(page.getByRole("dialog", { name: "交接内容预览" })).toContainText("另一来源的差异");
+});
+
+test("关闭草稿保留时，刷新只核对材料派发回执", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "材料回执测试");
+  let submissions = 0;
+  await page.route("**/assignments/material", route => {
+    if (route.request().method() !== "POST") return route.continue();
+    submissions++;
+    return route.abort("connectionreset");
+  });
+  await openMaterialHandoff(origin, page, taskId);
+  await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("材料原文不得进入本地存储");
+  await input(page).fill("派发待核对");
+  await page.getByRole("button", { name: "提交交接" }).click();
+  const pending = page.getByRole("region", { name: "待核对提交" });
+  await expect(pending).toBeVisible();
+  expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("材料原文不得进入本地存储");
+  await page.reload();
+  await expect(pending).toBeVisible();
+  await expect(pending.getByRole("button", { name: "重试原请求" })).toHaveCount(0);
+  await pending.getByRole("button", { name: "核对回执" }).click();
+  await expect(pending).toContainText("暂未找到回执");
+  page.once("dialog", async dialog => {
+    expect(dialog.message()).toContain("原派发可能已受理或执行");
+    await dialog.accept();
+  });
+  await pending.getByRole("button", { name: "取回交接草稿" }).click();
+  await expect(input(page)).toHaveValue("派发待核对");
+  await expect(page.getByText("原材料正文未保留。请重新输入材料，或明确移除材料。")).toBeVisible();
+  await expect(page.getByRole("button", { name: "提交交接" })).toBeDisabled();
+  expect(submissions).toBe(1);
+});
+
+test("材料派发晚于首次回执查询到达时，仍能核对原提交", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "迟到的材料回执");
+  let submissions = 0;
+  let original: { url: string; key: string; body: string | null } | undefined;
+  await page.route("**/assignments/material", route => {
+    const submission = route.request();
+    submissions++;
+    original = { url: submission.url(), key: submission.headers()["idempotency-key"], body: submission.postData() };
+    return route.abort("connectionreset");
+  });
+  await openMaterialHandoff(origin, page, taskId);
+  await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("原材料");
+  await input(page).fill("核对迟到的派发");
+  await page.getByRole("button", { name: "提交交接" }).click();
+  await expect.poll(() => submissions).toBe(1);
+  await page.reload();
+
+  const pending = page.getByRole("region", { name: "待核对提交" });
+  const key = original!.key;
+  const lookup = () => page.waitForResponse(response => new URL(response.url()).pathname === `/api/commands/${key}`);
+  const missing = lookup();
+  await pending.getByRole("button", { name: "核对回执" }).click();
+  expect((await missing).status()).toBe(404);
+  await expect(pending).toContainText("暂未找到回执");
+  await expect(page.getByRole("region", { name: "待恢复派发" })).toHaveCount(0);
+
+  // Let the original submission arrive after the first query, with its original key and body.
+  const accepted = await request.post(original!.url, {
+    headers: { "Idempotency-Key": key, "Content-Type": "application/json" }, data: original!.body!,
+  });
+  expect(accepted.status()).toBe(201);
+  const found = lookup();
+  await pending.getByRole("button", { name: "核对回执" }).click();
+  expect(await (await found).json()).toEqual(await accepted.json());
+  await expect(pending).toHaveCount(0);
+  await expect.poll(() => workstation.executions).toBe(2);
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  expect(detail.assignments).toHaveLength(2);
+  expect(submissions).toBe(1);
+});

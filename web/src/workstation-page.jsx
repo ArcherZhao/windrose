@@ -1,0 +1,1634 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import ChevronLeft from "lucide-react/icons/chevron-left";
+import Monitor from "lucide-react/icons/monitor";
+import PanelLeft from "lucide-react/icons/panel-left";
+import { InlineNotice } from "./components/ui/inline-notice.jsx";
+import { dismissError, notifyError } from "./components/ui/toast.jsx";
+import { setDraft } from "./composer-draft.js";
+import { DeliveryEvidence } from "./delivery-evidence.jsx";
+import { createDispatchFeedback } from "./dispatch-feedback.jsx";
+import { conversationGroups } from "./conversation-layout.js";
+import { reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
+import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
+import { ProjectManager } from "./project-manager.jsx";
+import { cancelPath, StatusBadge, stopPath } from "./task-controls.jsx";
+import { TaskHistory } from "./task-history.jsx";
+import { canRecoverAssignment, liveStates, statusNames } from "./task-status.js";
+import { ToolCenter } from "./tool-center.jsx";
+import { overviewAccessLost as isWorkstationAccessLost } from "./workspace-overview.js";
+import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
+import { canRestoreCommand } from "./pending-commands.js";
+import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
+import { PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-controls.jsx";
+import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
+  WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
+import { WorkstationSidebar } from "./workstation-sidebar.jsx";
+import { useResultSelection } from "./result-selection.js";
+
+const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
+const preferencesPath = /^\/api\/tools\/([^/]+)\/preferences$/;
+const clipboardFailure = "无法写入剪贴板，请检查浏览器权限后重试。";
+let latestCopyAttempt = 0;
+
+function approvalFromLocation() {
+  const approval = new URLSearchParams(location.search).get("approval");
+  return approval && uuidPattern.test(approval) ? approval : null;
+}
+
+function taskDetailPath(id, compact, anchor) {
+  const path = `/api/tasks/${encodeURIComponent(id)}`;
+  if (!compact) return path;
+  const query = new URLSearchParams({ view: "compact" });
+  const target = /^(?:assignment|result)-(.+)$/.exec(anchor ?? "")?.[1];
+  if (target && uuidPattern.test(target)) query.set("anchorId", target);
+  return `${path}?${query}`;
+}
+
+function taskBodyPath(id, assignmentId) {
+  return `/api/tasks/${encodeURIComponent(id)}?${new URLSearchParams({ view: "bodies", ids: assignmentId })}`;
+}
+
+function taskFromLocation() {
+  const query = new URLSearchParams(location.search);
+  return query.has("tools") ? null : query.get("task") || null;
+}
+
+function toolsFromLocation() {
+  return new URLSearchParams(location.search).has("tools");
+}
+
+function activeAnchor() {
+  try { return decodeURIComponent(location.hash.slice(1)); } catch { return ""; }
+}
+
+function isDispatchCommand(command) {
+  return command.path === "/api/tasks" || /^\/api\/tasks\/[^/]+\/assignments(?:\/(?:excerpt|material|fork|recent))?$/.test(command.path);
+}
+
+function isRecentCommand(command) {
+  return /^\/api\/tasks\/[^/]+\/assignments\/recent$/.test(command.path);
+}
+
+function isForkCommand(command) {
+  return /^\/api\/tasks\/[^/]+\/assignments\/fork$/.test(command.path);
+}
+
+function isMaterialCommand(command) {
+  return /^\/api\/tasks\/[^/]+\/assignments\/material$/.test(command.path);
+}
+
+function isExcerptCommand(command) {
+  return /^\/api\/tasks\/[^/]+\/assignments\/excerpt$/.test(command.path);
+}
+
+function hasExcerptSource(command) {
+  return typeof command.input?.sourceResultId === "string" && Boolean(command.input.sourceResultId) &&
+    isSourceRange(command.input.sourceRange);
+}
+
+function hasForkSource(command) {
+  return typeof command.input?.forkFromAssignmentId === "string" && Boolean(command.input.forkFromAssignmentId.trim());
+}
+
+function sameDispatchSource(left, right) {
+  return left?.resultId === right?.resultId && left?.assignmentId === right?.assignmentId &&
+    left?.forkFromAssignmentId === right?.forkFromAssignmentId &&
+    left?.range?.start === right?.range?.start && left?.range?.end === right?.range?.end &&
+    Boolean(left?.unknownRange) === Boolean(right?.unknownRange);
+}
+
+function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
+  return pendingGroups.map(group => {
+    const records = commands.filter(command => canRestoreCommand(command) === group.recoverable);
+    return records.length > 0 && <section className="pending" aria-label={group.heading} key={group.anchor}>
+    <h2 id={focusable ? group.anchor : undefined} tabIndex={focusable ? -1 : undefined}>{group.heading}</h2>
+    {records.map(command => <div className="pending-row" key={command.key}>
+      <div>
+        <span>{command.label} · <code>{command.key.slice(0, 8)}</code>
+          {command.imageRecovery === "unavailable" && " · 截图待重新附加"}
+          {command.imageRecovery === "rejected" && " · 工作机未受理"}
+          {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}</span>
+        {!group.recoverable &&
+          <p className="muted">原请求受理状态未知。先核对回执，确认工作机是否已受理。</p>}
+      </div>
+      <div className="actions">
+        {!canRestoreCommand(command) && <button className="quiet" disabled={disabled}
+          onClick={() => onSend(command, true)}>核对回执</button>}
+        {!command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
+          onClick={() => onSend(command)}>重试原请求</button>}
+        {canRestoreCommand(command) && <button className="quiet" disabled={disabled}
+          onClick={() => onRestorePending(command)}>取回派发草稿</button>}
+        {isDispatchCommand(command) && <button className="quiet" disabled={disabled && !copyWhenDisabled}
+          onClick={() => onCopyInstruction(command.input.instruction)}>复制原指令</button>}
+        {isDispatchCommand(command) &&
+          <button className="quiet" disabled={disabled} onClick={() => onDiscardPending(command)}>
+            {canRestoreCommand(command) ? "丢弃待恢复记录" : "结束核对"}</button>}
+        {!canRestoreCommand(command) && ((isExcerptCommand(command) && hasExcerptSource(command)) || isMaterialCommand(command)) &&
+          <button className="quiet" disabled={disabled} onClick={() => onRestorePending(command)}>取回交接草稿</button>}
+        {!canRestoreCommand(command) && isForkCommand(command) && hasForkSource(command) &&
+          <button className="quiet" disabled={disabled} onClick={() => onRestorePending(command)}>取回分叉草稿</button>}
+      </div>
+    </div>)}
+    </section>;
+  });
+}
+
+export function WorkstationPage({ client, name, directory, loadDirectory, onSwitch, localEntry, reopenTarget, pushUrl, isActiveClient, getRouteVisit,
+  importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice,
+  visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
+  commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
+  newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch }) {
+  const { Assignment, DispatchForm, MessageScroller } = workstationContent || {};
+  const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
+    pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery,
+    drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds, beginWrite, getWriting, subscribeWriting, subscribe,
+    getUploadingImage, setUploadingImage, subscribeUpload } = client;
+  const { homePath, taskLink, toolsLink, newTaskLink } = workstation;
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  function isCurrent() {
+    return mounted.current && isActiveClient(client) && location.pathname === homePath;
+  }
+
+  const [taskId, setTaskId] = useState(taskFromLocation);
+  const [toolsPage, setToolsPage] = useState(toolsFromLocation);
+  const currentTaskId = useRef(taskId);
+  const [bootstrapSnapshot, setBootstrap] = useState(null);
+  const [loadedTask, setTask] = useState(null);
+  const [historyBodies, setHistoryBodies] = useState(() => new Map());
+  const [historyRequests, setHistoryRequests] = useState(() => new Set());
+  const [forkRefreshRequest, setForkRefreshRequest] = useState(null);
+  const [feedbackStore] = useState(createDispatchFeedback);
+  const pendingFeedback = useRef(null);
+  const [taskError, setTaskError] = useState(null);
+  const [transientSource, showTransientSource] = useState(() => client.dispatchSources.get(taskId));
+  const [, refreshDispatchSource] = useState(0);
+  const [selectedAnchor, setSelectedAnchor] = useState(activeAnchor);
+  const [selectedApproval, setSelectedApproval] = useState(approvalFromLocation);
+  const [evidenceAssignment, setEvidenceAssignment] = useState(null);
+  const [evidenceMessage, setEvidenceMessage] = useState("");
+  const evidenceTrigger = useRef(null);
+  const evidenceHeading = useRef(null);
+  const [historyOpen, setHistoryOpen] = useState(historyFromLocation);
+  const [projectManagerOpen, setProjectManagerOpen] = useState(false);
+  const [pending, setPending] = useState(pendingCommands);
+  const [dispatchRecoveries, showDispatchRecoveries] = useState(client.dispatchRecoveries);
+  const [recoveryProject, setRecoveryProject] = useState(null);
+  const [localBusy, setBusy] = useState(false);
+  const writing = useSyncExternalStore(subscribeWriting, getWriting);
+  const busy = localBusy || writing;
+  const uploadingImage = useSyncExternalStore(subscribeUpload, getUploadingImage);
+  const [dispatchNotice, setDispatchNotice] = useState(null);
+  const [copyNotice, setCopyNotice] = useState(null);
+  const [acceptance, setAcceptance] = useState(null);
+  const [cancelMessage, setCancelMessage] = useState("");
+  const [connectionError, setConnectionError] = useState(null);
+  const [needsLogin, setNeedsLogin] = useState(false);
+  const bindingError = useSyncExternalStore(subscribeBinding, getBindingError);
+  const connectionBlocked = needsLogin || Boolean(bindingError);
+  const accessLost = connectionBlocked || (overviewActive && overviewAccessLost) ||
+    Boolean(connectionError && isWorkstationAccessLost(connectionError));
+  useLayoutEffect(() => {
+    setBlockedHistoryClient(accessLost ? client : null);
+  }, [accessLost, client, setBlockedHistoryClient]);
+  const bootstrap = accessLost ? null : bootstrapSnapshot;
+  const bootstrapReady = bootstrap !== null;
+  const [reload, setReload] = useState(0);
+  const [queueReload, setQueueReload] = useState(0);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [overviewQueueReady, setOverviewQueueReady] = useState(false);
+  const followOverviewQueue = overviewActive && queueOpen && !overviewAccessLost;
+  const wakeTaskPoll = useRef(null);
+  const taskDetailRevision = useRef(0);
+  const previousResumeAvailability = useRef(null);
+  const taskHeading = useRef(null);
+  const composerInput = useRef(null);
+  const focusTaskComposer = useRef(false);
+  const focusNewTask = useRef(visible && !taskId && !toolsPage && !historyOpen);
+  const [focusRevision, refreshNewTaskFocus] = useState(0);
+  const sidebarToggle = useRef(null);
+  const workspaceScroll = useRef(null);
+  const readingAnchor = useRef(null);
+  const { resultId: selectionResultId, selectionFor } = useResultSelection(workspaceScroll, taskId);
+  const scrolledTaskId = useRef(null);
+  const pendingAnchor = useRef(null);
+  const task = !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
+  const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
+  const taskRecovery = dispatchRecoveries.get(taskDraftKey);
+  const chosenSessionMode = taskRecovery?.sessionMode ?? client.dispatchChoices.get(taskId)?.sessionMode ?? "recent";
+  const automatic = chosenSessionMode === "recent" && (taskRecovery
+    ? !taskRecovery.source?.resultId && !taskRecovery.source?.forkFromAssignmentId : !transientSource?.explicit);
+  const project = task && bootstrap?.projects.find(item => item.id === task.projectId);
+  const availableResumeTools = new Set(bootstrap?.tools.filter(item => item.available).map(item => item.id));
+  const resumeAvailability = task && bootstrap ? JSON.stringify([Boolean(project), Boolean(project?.archived),
+    Boolean(project?.directoryUnavailable), [...new Set(task.assignments.map(item => item.toolId))]
+      .filter(id => availableResumeTools.has(id)).sort()]) : null;
+  function canResumeAutomatically(item) {
+    return item.state === "succeeded" && item.sessionId && item.canResume === true &&
+      availableResumeTools.has(item.toolId);
+  }
+  const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
+  const latestSessionIndex = automatic && project && !project.archived && !project.directoryUnavailable
+    ? task.assignments.findLastIndex(canResumeAutomatically) : -1;
+  const latestSession = latestSessionIndex >= 0 ? task.assignments[latestSessionIndex] : undefined;
+  const autoSession = latestSession && pinnedSource
+    ? task.assignments.find(item => item.assignmentId === pinnedSource.assignmentId && canResumeAutomatically(item)) : latestSession;
+  const recentChanged = pinnedSource && latestSession &&
+    (autoSession?.toolId !== latestSession.toolId || autoSession?.sessionId !== latestSession.sessionId);
+  const waitingForRecent = automatic && task?.assignments.findLast((item, index) =>
+    index > latestSessionIndex && activeStates.has(item.state) && (!autoSession || item.sessionTargetUnconfirmed ||
+      item.toolId !== autoSession.toolId || item.targetSessionId !== autoSession.sessionId));
+  const automaticResume = Boolean(autoSession && !recentChanged && !waitingForRecent &&
+    typeof task.version === "string" && task.version);
+  const dispatchSource = automatic ? automaticResume ? { assignmentId: autoSession.assignmentId } : null
+    : taskRecovery ? taskRecovery.source : transientSource?.explicit ? transientSource.source : null;
+  const forkSourceRefreshing = Boolean(forkRefreshRequest && forkRefreshRequest.taskId === taskId &&
+    forkRefreshRequest.assignmentId === dispatchSource?.forkFromAssignmentId && loadedTask?.forkRefreshRequest !== forkRefreshRequest);
+
+  function closeTaskHistory() {
+    setHistoryOpen(false);
+    if (!historyFromLocation()) return;
+    const url = new URL(location.href);
+    url.searchParams.delete("history");
+    const next = url.pathname + url.search + url.hash;
+    history.replaceState(history.state, "", next);
+    client.lastUrl = next;
+    onRouteChange();
+  }
+
+  function setDispatchRecoveries(update) {
+    client.dispatchRecoveries = update(client.dispatchRecoveries);
+    showDispatchRecoveries(client.dispatchRecoveries);
+  }
+
+  function setTransientSource(source) {
+    if (source) client.dispatchSources.set(currentTaskId.current, source);
+    else client.dispatchSources.delete(currentTaskId.current);
+    showTransientSource(source);
+  }
+
+  function pinDraftSource(hasDraft) {
+    if (taskRecovery) {
+      if (hasDraft && automaticResume && !taskRecovery.source) updateRecovery(taskDraftKey, { source: dispatchSource });
+      return;
+    }
+    if (!taskId || transientSource?.explicit) return;
+    if (hasDraft && dispatchSource && transientSource === undefined) setTransientSource({ source: dispatchSource, explicit: false });
+    else if (!hasDraft && transientSource) setTransientSource(undefined);
+  }
+
+  useLayoutEffect(() => {
+    if (drafts.current.has(taskDraftKey)) pinDraftSource(true);
+  }, [taskDraftKey, dispatchSource?.assignmentId]);
+
+  function invalidateTaskDetail() {
+    taskDetailRevision.current += 1;
+    wakeTaskPoll.current?.();
+  }
+
+  useLayoutEffect(() => {
+    const previous = previousResumeAvailability.current;
+    previousResumeAvailability.current = { taskId, value: resumeAvailability };
+    if (previous?.taskId === taskId && previous.value !== null && resumeAvailability !== null &&
+        previous.value !== resumeAvailability) invalidateTaskDetail();
+  }, [taskId, resumeAvailability]);
+
+  function selectTask(id, showTools = false) {
+    setToolsPage(showTools);
+    if (currentTaskId.current !== id) {
+      currentTaskId.current = id;
+      pendingFeedback.current = null;
+      pendingAnchor.current = null;
+      readingAnchor.current = null;
+      focusTaskComposer.current = false;
+      feedbackStore.publish(new Map());
+      setTaskId(id);
+      showTransientSource(client.dispatchSources.get(id));
+      setEvidenceAssignment(null);
+      setTaskError(null);
+    }
+    closeSidebar();
+  }
+
+  function closeSidebar(restoreFocus = false) {
+    setSidebarOpen(false);
+    if (restoreFocus && sidebarToggle.current?.offsetParent) {
+      sidebarToggle.current.focus({ preventScroll: true });
+    }
+  }
+
+  function revealAnchor(id, anchor) {
+    pendingAnchor.current = { taskId: id, anchor };
+    const target = document.getElementById(anchor);
+    if (target && workspaceScroll.current?.contains(target) && target.getClientRects().length) {
+      target.scrollIntoView({ block: "start" });
+    }
+  }
+
+  function navigate(id, showTools = false, anchor = "") {
+    if (!isCurrent()) return;
+    const url = showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : "");
+    if (location.pathname + location.search + location.hash !== url) pushUrl(url);
+    const sameTask = currentTaskId.current === id;
+    selectTask(id, showTools);
+    setSelectedAnchor(anchor);
+    setSelectedApproval(null);
+    if (sameTask) {
+      pendingAnchor.current = anchor ? { taskId: id, anchor } : null;
+      if (id && anchor) {
+        revealAnchor(id, anchor);
+        wakeTaskPoll.current?.();
+      }
+    }
+  }
+
+  function followTaskLink(event, id, showTools = false, anchor = "", status) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    client.taskStatuses.dismiss(status);
+    if (showTools) focusNewTask.current = false;
+    else if (!id) focusNewTaskAfterRoute();
+    else if (sidebarOpen) closeSidebar(true);
+    if (isCurrent()) navigate(id, showTools, anchor);
+    else if (mounted.current && isActiveClient(client)) {
+      onNavigateWorkstation(showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : ""));
+    }
+  }
+
+  const clearWorkstationReads = useCallback(() => {
+    setBootstrap(null);
+    setTask(null);
+    setHistoryBodies(current => current.size ? new Map() : current);
+    pendingFeedback.current = null;
+    feedbackStore.publish(new Map(), true);
+    setQueueOpen(false);
+    setHistoryOpen(false);
+    setProjectManagerOpen(false);
+  }, [feedbackStore]);
+
+  useEffect(() => {
+    if (accessLost) clearWorkstationReads();
+  }, [accessLost, clearWorkstationReads]);
+
+  useEffect(() => {
+    setOverviewQueueReady(false);
+    if (connectionBlocked || (overviewActive && overviewAccessLost)) return;
+    return pollWhileVisible(async (read, signal) => {
+      try {
+        const data = await read("/api/bootstrap");
+        if (signal.aborted) return;
+        client.taskStatuses.observe(data.queue?.snapshotAt);
+        setBootstrap(data);
+        setConnectionError(null);
+        if (followOverviewQueue) setOverviewQueueReady(true);
+        if (!visible && !followOverviewQueue) return;
+        const active = data.queue.occupants.length > 0 || (data.queue.queuedCount > 0 && !data.queue.needsCheckCount);
+        return active ? 3500 : 12000;
+      } catch (error) {
+        if (signal.aborted) return;
+        if (followOverviewQueue) setOverviewQueueReady(false);
+        if (isLoginError(error)) setNeedsLogin(true);
+        else setConnectionError(error);
+        return visible || followOverviewQueue ? 4500 : undefined;
+      }
+    });
+  }, [reload, queueReload, connectionBlocked, visible, overviewActive, overviewAccessLost, followOverviewQueue]);
+
+  useEffect(() => {
+    if (!taskId || !bootstrapReady || connectionBlocked || !visible) return;
+    let version;
+    let resumeRevision;
+    let readDetailRevision;
+    let active = false;
+    let feedback = new Map();
+    let streamController;
+    let streamRetryTimer;
+    let streamRetryDelay = 2000;
+    let streamUnavailable = false;
+    let announcedRevision;
+    let streaming = false;
+    let disposed = false;
+    const path = `/api/tasks/${encodeURIComponent(taskId)}`;
+    const readDetail = read => read(taskDetailPath(taskId, bootstrap?.taskDetailCompact === true, activeAnchor()));
+    const pollFast = ({ state }) => liveStates.has(state) || state === "queued";
+    function keepRunning(snapshot, assignments) {
+      const running = assignments.filter(item => liveStates.has(item.state));
+      return new Map(running.flatMap(({ assignmentId }) => {
+        const entry = snapshot.get(assignmentId);
+        return entry?.taskId === taskId ? [[assignmentId, entry]] : [];
+      }));
+    }
+    function publishFeedback(snapshot) {
+      const pending = pendingFeedback.current;
+      if (pending?.data.taskId === taskId) {
+        for (const [id, entry] of snapshot) {
+          if ((pending.snapshot.get(id)?.revision ?? -1) <= entry.revision) pending.snapshot.set(id, entry);
+        }
+      } else feedbackStore.publish(snapshot, true);
+    }
+    function publishDetail(data, snapshot) {
+      const viewport = workspaceScroll.current;
+      const atBottom = viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 48;
+      if (viewport && scrolledTaskId.current === taskId && !atBottom) {
+        const top = viewport.getBoundingClientRect().top;
+        for (const turn of viewport.querySelectorAll("article[data-assignment]")) {
+          const column = turn.closest(".parallel-conversation");
+          if (column) {
+            const scroller = column.parentElement.getBoundingClientRect();
+            const bounds = column.getBoundingClientRect();
+            if (bounds.right <= scroller.left || bounds.left >= scroller.right) continue;
+          }
+          const bounds = turn.getBoundingClientRect();
+          if (bounds.bottom <= top) continue;
+          readingAnchor.current = { taskId, id: turn.id, offset: bounds.top - top };
+          break;
+        }
+      }
+      const pending = pendingFeedback.current;
+      pendingFeedback.current = { data, snapshot: pending?.data.taskId === taskId ? pending.snapshot : new Map() };
+      publishFeedback(snapshot);
+      setTask({ data, forkRefreshRequest });
+    }
+    async function streamTask() {
+      clearTimeout(streamRetryTimer);
+      if (disposed || streamUnavailable || bootstrap?.taskEvents !== true ||
+          new URLSearchParams(location.search).get("live") === "poll") return;
+      if (document.hidden) {
+        streamController?.abort();
+        streamController = undefined;
+        streaming = false;
+        return;
+      }
+      if (streamController) return;
+      const controller = new AbortController();
+      streamController = controller;
+      const connectedAt = Date.now();
+      let retryAfter = 0;
+      try {
+        const { readTaskEventStream } = await import("./task-event-stream.js");
+        if (controller.signal.aborted) return;
+        await readTaskEventStream(workstation, taskId, { signal: controller.signal, onSnapshot(snapshot) {
+          if (controller.signal.aborted || currentTaskId.current !== taskId) return;
+          streaming = true;
+          const next = reconcileTaskDispatchFeedback(feedback, taskId, snapshot.liveAssignments, snapshot.terminalAssignments);
+          const terminals = snapshot.terminalAssignments ?? [];
+          publishFeedback(next);
+          feedback = terminals.length ? new Map(snapshot.liveAssignments.map(entry => [entry.assignmentId, next.get(entry.assignmentId)])) : next;
+          if (snapshot.version !== announcedRevision?.version || snapshot.resumeRevision !== announcedRevision?.resumeRevision) {
+            announcedRevision = { version: snapshot.version, resumeRevision: snapshot.resumeRevision };
+            if (snapshot.version !== version || snapshot.resumeRevision !== resumeRevision) wakeTaskPoll.current?.();
+          }
+        } });
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          streamUnavailable = [401, 403, 404, 410, 501].includes(error.status);
+          retryAfter = error.retryAfter ?? 0;
+        }
+      } finally {
+        if (streamController === controller) {
+          streamController = undefined;
+          streaming = false;
+          if (!disposed && !controller.signal.aborted) {
+            wakeTaskPoll.current?.();
+            if (!streamUnavailable && !document.hidden) {
+              if (Date.now() - connectedAt >= 35000) streamRetryDelay = 2000;
+              const retryDelay = Math.min(2147483647, Math.max(streamRetryDelay, retryAfter - Date.now()));
+              streamRetryTimer = setTimeout(streamTask, retryDelay);
+              streamRetryDelay = Math.min(30000, streamRetryDelay * 2);
+            }
+          }
+        }
+      }
+    }
+    const stopPolling = pollWhileVisible(async (read, signal) => {
+      try {
+        const detailRevision = taskDetailRevision.current;
+        if (version === undefined || detailRevision !== readDetailRevision) {
+          const data = await readDetail(read);
+          if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
+          const running = data.assignments.some(item => liveStates.has(item.state));
+          feedback = keepRunning(feedback, data.assignments);
+          publishDetail(data, feedback);
+          version = data.version;
+          resumeRevision = data.resumeRevision;
+          readDetailRevision = detailRevision;
+          setTaskError(null);
+          active = data.assignments.some(pollFast);
+          if (!running && !streaming) return active ? 2500 : 12000;
+        }
+        const query = new URLSearchParams();
+        const revisions = [];
+        const partsRevisions = [];
+        for (const entry of feedback.values()) {
+          revisions.push([entry.assignmentId, entry.revision]);
+          if (Number.isSafeInteger(entry.partsRevision) && Array.isArray(entry.parts)) {
+            partsRevisions.push([entry.assignmentId, entry.partsRevision]);
+          }
+        }
+        if (revisions.length) query.set("liveRevisions", JSON.stringify(Object.fromEntries(revisions)));
+        query.set("liveParts", JSON.stringify(Object.fromEntries(partsRevisions)));
+        const status = await read(`${path}/status?${query}`);
+        if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
+        let next = streaming ? feedback : reconcileTaskDispatchFeedback(feedback, taskId, status.liveAssignments);
+        if (status.version !== version || status.resumeRevision !== resumeRevision) {
+          const data = await readDetail(read);
+          if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
+          next = keepRunning(streaming ? feedback : next, data.assignments);
+          // Publish the snapshot after the new persisted cards commit, so a terminal result
+          // replaces the preview without briefly clearing the active card's body.
+          publishDetail(data, next);
+          version = data.version;
+          resumeRevision = data.resumeRevision;
+          active = data.assignments.some(pollFast);
+        } else {
+          publishFeedback(next);
+        }
+        feedback = next;
+        setTaskError(null);
+        return streaming ? 12000 : next.size ? 1000 : active ? 2500 : 12000;
+      } catch (error) {
+        if (signal.aborted || currentTaskId.current !== taskId) return;
+        if ([...feedback.values()].some(entry => !entry.stale)) {
+          feedback = new Map([...feedback].map(([id, entry]) => [id, entry.stale ? entry : { ...entry, stale: true }]));
+          publishFeedback(feedback);
+        }
+        if (isWorkstationAccessLost(error)) {
+          clearWorkstationReads();
+          if (isLoginError(error)) setNeedsLogin(true);
+          else setConnectionError(error);
+        } else setTaskError({ taskId, message: error.message });
+        return error.status === 404 && (!workstation.targetBinding || error.fromApi) ? undefined : 4500;
+      }
+    }, wakeTaskPoll);
+    document.addEventListener("visibilitychange", streamTask);
+    window.addEventListener("online", streamTask);
+    void streamTask();
+    return () => {
+      disposed = true;
+      clearTimeout(streamRetryTimer);
+      streamController?.abort();
+      document.removeEventListener("visibilitychange", streamTask);
+      window.removeEventListener("online", streamTask);
+      stopPolling();
+    };
+  }, [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearWorkstationReads, feedbackStore, visible,
+    bootstrap?.taskEvents, bootstrap?.taskDetailCompact]);
+
+  useEffect(() => {
+    setHistoryBodies(new Map());
+    setHistoryRequests(new Set());
+  }, [taskId]);
+
+  const bodyTargets = useMemo(() => {
+    if (task?.view !== "compact") return [];
+    return task.assignments.filter(item => item.bodiesLoaded === false && (
+      liveStates.has(item.state) || historyRequests.has(item.assignmentId) || selectedAnchor === `assignment-${item.assignmentId}` ||
+      item.result && (selectedAnchor === `result-${item.result.resultId}` || dispatchSource?.resultId === item.result.resultId)
+    )).map(item => ({ id: item.assignmentId, state: item.state, resultId: item.result?.resultId }));
+  }, [task, selectedAnchor, dispatchSource?.resultId, historyRequests]);
+  const pendingBodyIds = useMemo(() => new Set(bodyTargets.map(target => target.id)), [bodyTargets]);
+
+  function validHistoryBody(item, entry) {
+    return Boolean(item && entry?.taskId === taskId && entry.state === item.state && entry.resultId === item.result?.resultId);
+  }
+
+  useEffect(() => {
+    if (connectionBlocked || !visible || !bodyTargets.length) return;
+    const missing = bodyTargets.filter(target => {
+      const cached = historyBodies.get(target.id);
+      return cached?.taskId !== taskId || cached.state !== target.state || cached.resultId !== target.resultId;
+    });
+    if (!missing.length) return;
+    const controller = new AbortController();
+    void Promise.all(missing.slice(0, 4).map(async target => {
+      let content;
+      try {
+        const response = await api(taskBodyPath(taskId, target.id), { signal: controller.signal });
+        if (response.version && response.version !== task.version && target.state !== "succeeded") {
+          wakeTaskPoll.current?.();
+          return null;
+        }
+        const body = response.bodies?.find(item => item.assignmentId === target.id);
+        content = body ? { body } : { error: "工作机未返回派发正文。" };
+      } catch (error) {
+        content = { error: error.message };
+      }
+      return [target.id, { ...content, taskId, state: target.state, resultId: target.resultId }];
+    })).then(entries => {
+      if (!controller.signal.aborted && currentTaskId.current === taskId) {
+        const currentEntries = entries.filter(Boolean);
+        if (currentEntries.length) setHistoryBodies(current => new Map([...current, ...currentEntries]));
+      }
+    });
+    return () => controller.abort();
+  }, [bodyTargets, task?.version, taskId, historyBodies, connectionBlocked, visible]);
+
+  useLayoutEffect(() => {
+    if (!task || pendingFeedback.current?.data !== task) return;
+    feedbackStore.publish(pendingFeedback.current.snapshot, true);
+    pendingFeedback.current = null;
+  }, [task, feedbackStore]);
+
+  useLayoutEffect(() => {
+    if (evidenceAssignment) evidenceHeading.current?.focus({ preventScroll: true });
+  }, [evidenceAssignment]);
+
+  useLayoutEffect(() => {
+    if (visible && taskId) taskHeading.current?.focus({ preventScroll: true });
+  }, [visible, taskId]);
+
+  useLayoutEffect(() => {
+    const scroller = workspaceScroll.current;
+    if (!scroller || !visible) return;
+    if (!task) {
+      scroller.scrollTop = 0;
+      scrolledTaskId.current = null;
+      return;
+    }
+    if (scrolledTaskId.current !== task.taskId) {
+      scrolledTaskId.current = task.taskId;
+      const anchor = activeAnchor();
+      if (anchor) pendingAnchor.current = { taskId: task.taskId, anchor };
+      else scroller.scrollTop = scroller.scrollHeight;
+    }
+    const pending = pendingAnchor.current;
+    if (pending?.taskId === task.taskId && location.hash === `#${encodeURIComponent(pending.anchor)}`) {
+      const target = document.getElementById(pending.anchor);
+      if (target && scroller.contains(target) && !target.closest("[data-body-pending]")) {
+        pendingAnchor.current = null;
+        target.scrollIntoView({ block: "start" });
+      }
+      return;
+    }
+    const reading = readingAnchor.current;
+    readingAnchor.current = null;
+    if (reading?.taskId === task.taskId) {
+      const target = document.getElementById(reading.id);
+      if (target && scroller.contains(target)) {
+        scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - reading.offset;
+      }
+    }
+  }, [task, dispatchSource, toolsPage, selectedAnchor, visible, workstationContent, historyBodies]);
+
+  useLayoutEffect(() => {
+    if (visible && !taskId && !toolsPage && focusNewTask.current && focusNewTaskControl()) {
+      focusNewTask.current = false;
+    }
+  }, [taskId, bootstrap, toolsPage, visible, selectedAnchor, focusRevision, pending, workstationContent]);
+
+  useEffect(() => {
+    const sync = () => setPending(pendingCommands());
+    const stopSync = subscribe("pending", sync);
+    sync();
+    const syncStorage = event => {
+      if (affectsStorageEvent(event)) sync();
+    };
+    const restore = event => {
+      if (event.persisted) {
+        sync();
+        setReload(value => value + 1);
+      }
+    };
+    const routeChanged = event => {
+      if (!isCurrent()) return;
+      const id = taskFromLocation();
+      const showTools = toolsFromLocation();
+      const searchHistory = historyFromLocation();
+      setHistoryOpen(searchHistory);
+      setProjectManagerOpen(false);
+      selectTask(id, showTools);
+      if ((event.type === "windrose-launch" || event.type === "windrose-route") && !id && !showTools && !searchHistory &&
+        workspaceView() === "workstation") {
+        focusNewTaskAfterRoute();
+      }
+      const anchor = activeAnchor();
+      setSelectedAnchor(anchor);
+      setSelectedApproval(approvalFromLocation());
+      if (id && anchor) revealAnchor(id, anchor);
+    };
+    const closeSidebarOnEscape = event => {
+      if (matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true }) && !event.defaultPrevented && !event.isComposing &&
+        !document.querySelector("dialog[open]") && sidebarToggle.current?.getAttribute("aria-expanded") === "true") {
+        closeSidebar(true);
+      }
+    };
+    window.addEventListener("storage", syncStorage);
+    window.addEventListener("pageshow", restore);
+    window.addEventListener("popstate", routeChanged);
+    window.addEventListener("hashchange", routeChanged);
+    window.addEventListener("windrose-route", routeChanged);
+    window.addEventListener("windrose-launch", routeChanged);
+    window.addEventListener("keydown", closeSidebarOnEscape);
+    return () => {
+      stopSync();
+      window.removeEventListener("storage", syncStorage);
+      window.removeEventListener("pageshow", restore);
+      window.removeEventListener("popstate", routeChanged);
+      window.removeEventListener("hashchange", routeChanged);
+      window.removeEventListener("windrose-route", routeChanged);
+      window.removeEventListener("windrose-launch", routeChanged);
+      window.removeEventListener("keydown", closeSidebarOnEscape);
+    };
+  }, []);
+
+  useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
+    const input = composerInput.current;
+    if (input?.dataset.draftKey === key) input.value = "";
+    showDispatchRecoveries(client.dispatchRecoveries);
+    showTransientSource(client.dispatchSources.get(currentTaskId.current));
+  }), [client]);
+
+  function dispatchOrigin() {
+    const draftKey = composerInput.current?.dataset.draftKey;
+    return { taskId: currentTaskId.current, url: documentUrl(), visit: getRouteVisit(),
+      draftKey, draftRevision: drafts.current.get(draftKey)?.revision };
+  }
+
+  function originStillOpen(origin) {
+    return isCurrent() && currentTaskId.current === origin.taskId &&
+      documentUrl() === origin.url && getRouteVisit() === origin.visit;
+  }
+
+  function refreshAfterCancel(affectedTaskId) {
+    setQueueReload(value => value + 1);
+    onWorkstationUpdate();
+    if (affectedTaskId === currentTaskId.current) wakeTaskPoll.current?.();
+  }
+
+  function restoreDraft(command, key, { source = null } = {}) {
+    const { instruction } = command.input;
+    const existing = drafts.current.get(key);
+    const sameImage = existing?.image && command.draft?.imageDraftId &&
+      imageDraftIds.get(existing.image.file) === command.draft.imageDraftId;
+    const previous = dispatchRecoveries.get(key);
+    const activeForm = composerInput.current?.dataset.draftKey === key ? composerInput.current.form : null;
+    const previousSource = previous ? previous.source : activeForm ? dispatchSource : null;
+    const previousSession = previous?.sessionId || activeForm?.elements.namedItem("sessionId")?.value;
+    const replacesSource = previousSource && !sameDispatchSource(previousSource, source);
+    if ((existing?.instruction && existing.instruction !== instruction || existing?.image && !sameImage ||
+      replacesSource || previousSession) &&
+      !window.confirm("取回将替换当前草稿中不同的指令、截图或派发来源。继续吗？")) return false;
+    if (command.key) {
+      const pending = pendingCommands();
+      if (!pending.some(item => item.key === command.key)) {
+        setPending(pending);
+        return false;
+      }
+    }
+    draftRestoreGenerations.current.set(key, Symbol());
+    const restored = setDraft(drafts.current, key, { instruction,
+      ...(!sameImage ? { image: undefined } : {}),
+    });
+    if (keepTextDrafts()) void draftJournal.record(key, restored.revision, instruction).catch(() => {});
+    const input = composerInput.current;
+    if (input?.dataset.draftKey === key) {
+      input.value = instruction;
+      input.setCustomValidity("");
+    }
+    if (command.key) removePending(command.key);
+    return true;
+  }
+
+  function recoverDispatch(command, id, projectId, source, {
+    fromFailed = false, handoff = false, unconfirmedFork = false,
+  } = {}) {
+    const key = JSON.stringify(id ? ["task", id] : ["project", projectId]);
+    if (!restoreDraft(command, key, { source })) return;
+    const switchingTask = currentTaskId.current !== id;
+    navigate(id);
+    if (isForkCommand(command) && source?.forkFromAssignmentId) {
+      setForkRefreshRequest({ taskId: id, assignmentId: source.forkFromAssignmentId });
+    }
+    setDispatchRecoveries(current => new Map(current).set(key, {
+      key: crypto.randomUUID(), input: command.input, source, toolId: command.input.toolId, handoff,
+      requireImage: Boolean(command.input.imageId || command.hadImage),
+      sessionMode: isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new",
+      sessionId: "",
+    }));
+    if (!id) setRecoveryProject({ id: projectId });
+    if (switchingTask) focusTaskComposer.current = true;
+    else focusComposer();
+    setMessage(unconfirmedFork ? "已取回分叉草稿。原派发的受理状态仍未确认。"
+      : fromFailed ? "已取回失败派发。原派发可能已产生文件或其他副作用，请检查后再提交。"
+      : "已取回派发草稿。请核对来源、工具和截图后再提交。", { tone: unconfirmedFork ? "error" : "status" });
+  }
+
+  function restoreFailedDispatch(item, mode) {
+    if (!task || !canRecoverAssignment(item) || busy) return;
+    if (!projects.some(project => project.id === task.projectId)) {
+      setMessage("原项目已不可用。可复制本轮指令。");
+      return;
+    }
+    const originalSource = item.sourceResultId ? { resultId: item.sourceResultId, range: item.sourceRange,
+      ...(item.sourceRange === undefined ? { unknownRange: true } : {}) }
+      : item.resumeFromAssignmentId ? { assignmentId: item.resumeFromAssignmentId } : null;
+    const handoff = mode === "handoff";
+    const fork = mode === "fork";
+    if (fork && (!item.canFork || item.forkStatus === "unknown")) return;
+    // A fixed attachment or explicit result range belongs to its original result.
+    const keepHandoffSource = handoff && item.sourceResultId &&
+      (item.hasMaterial || item.sourceRange || item.sourceRange === undefined);
+    const latestResult = handoff && !keepHandoffSource
+      ? task.assignments.findLast(entry => entry.state === "succeeded" && entry.result)?.result : null;
+    const source = fork ? { forkFromAssignmentId: item.assignmentId }
+      : handoff && !keepHandoffSource ? latestResult && { resultId: latestResult.resultId }
+      : originalSource;
+    const { instruction, toolId, modelId, reasoningEffort, sessionOptions } = item;
+    recoverDispatch({ input: { instruction, toolId, modelId, reasoningEffort, sessionOptions,
+      ...(item.hasMaterial && source?.resultId === item.sourceResultId
+        ? { material: { reuseFromAssignmentId: item.assignmentId } } : {}),
+      reselectSession: !mode && item.resumed && !item.resumeFromAssignmentId }, hadImage: Boolean(item.image) },
+    task.taskId, task.projectId, source, { fromFailed: true, handoff });
+  }
+
+  async function restorePendingDispatch(command) {
+    const targetInstanceId = command.instanceId ?? null;
+    if (getBindingError() || !workstation.matchesTarget(command)) return;
+    const id = command.path === "/api/tasks" ? null : decodeURIComponent(command.path.split("/")[3]);
+    const { sourceResultId, sourceRange, resumeFromAssignmentId, forkFromAssignmentId } = command.input;
+    const origin = dispatchOrigin();
+    setBusy(true);
+    try {
+      const anchorId = sourceResultId ? `result-${sourceResultId}` : resumeFromAssignmentId ? `assignment-${resumeFromAssignmentId}` : undefined;
+      const original = id ? await api(taskDetailPath(id, bootstrap?.taskDetailCompact === true, anchorId), undefined, targetInstanceId) : null;
+      if (!originStillOpen(origin)) return;
+      const resultSource = sourceResultId && original?.assignments.find(item => item.result?.resultId === sourceResultId);
+      let selectedText = resultSource?.result?.text;
+      if (sourceRange && resultSource?.bodiesLoaded === false) {
+        const response = await api(taskBodyPath(id, resultSource.assignmentId), undefined, targetInstanceId);
+        if (!originStillOpen(origin)) return;
+        selectedText = response.bodies?.find(item => item.assignmentId === resultSource.assignmentId &&
+          item.result?.resultId === sourceResultId)?.result?.text;
+      }
+      const originalProjectId = original?.projectId ?? command.input.projectId;
+      const originalProject = projects.find(project => project.id === originalProjectId ||
+        (originalProjectId && project.previousId === originalProjectId));
+      if (originalProject?.archived && !id) {
+        setMessage("原项目已归档。恢复项目后可取回派发草稿。");
+        return;
+      }
+      const projectId = originalProject?.id;
+      if (!projects.some(project => project.id === projectId) || (isExcerptCommand(command) && !hasExcerptSource(command)) ||
+        (isForkCommand(command) && !hasForkSource(command)) ||
+        (sourceResultId && (resultSource?.state !== "succeeded" || sourceRange &&
+          (typeof selectedText !== "string" || !isValidSourceRange(selectedText, sourceRange)))) ||
+        (resumeFromAssignmentId && !isRecentCommand(command) && !original?.assignments.some(item =>
+          item.assignmentId === resumeFromAssignmentId && item.state === "succeeded" && item.sessionId))) {
+        setMessage("原项目或派发来源已不可用。可复制原指令后重新选择。");
+        return;
+      }
+      const source = sourceResultId ? { resultId: sourceResultId, range: sourceRange }
+        : resumeFromAssignmentId ? { assignmentId: resumeFromAssignmentId }
+        : forkFromAssignmentId ? { forkFromAssignmentId } : null;
+      const unconfirmed = !canRestoreCommand(command);
+      if (unconfirmed &&
+        !window.confirm("原派发可能已受理或执行。取回仅结束本地核对，不会撤销原派发。继续吗？")) return;
+      recoverDispatch(command.materialTextMissing
+        ? { ...command, input: { ...command.input, material: { ...command.input.material, requiresText: true } } }
+        : command, id, projectId, source, { unconfirmedFork: unconfirmed && isForkCommand(command) });
+    } catch (error) {
+      setMessage(error.status === 404 && error.fromApi ? "原任务已不可用。可复制原指令后重新选择。" : error.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function discardPendingRecovery(command) {
+    if (!window.confirm(canRestoreCommand(command) ? "丢弃此待恢复的派发记录？"
+      : "原派发可能已受理或执行。结束核对只移除本地记录，不会撤销原派发。继续吗？")) return;
+    removePending(command.key);
+  }
+
+  function setMessage(text, { pendingKey, tone = "error", preferences } = {}) {
+    setDispatchNotice(text ? { text, pendingKey, tone, preferences } : null);
+  }
+
+  function reportPreferenceFailure(text, toolId, projectId, origin) {
+    if (toolsPage && originStillOpen(origin)) setMessage(text, { preferences: { toolId: decodeURIComponent(toolId), projectId } });
+    else if (originStillOpen(origin)) setMessage(text);
+    else notifyError(`保存工具默认设置失败。${text}`);
+  }
+
+  async function copyText(text, message = "已复制原指令。", report) {
+    const attempt = ++latestCopyAttempt;
+    const origin = dispatchOrigin();
+    if (report) report("");
+    else setCopyNotice(null);
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      if (attempt === latestCopyAttempt) notifyError(clipboardFailure);
+      return;
+    }
+    if (attempt !== latestCopyAttempt) return;
+    dismissError(clipboardFailure);
+    if (!originStillOpen(origin)) return;
+    if (report) report(message);
+    else setCopyNotice({ message, origin });
+  }
+
+  async function send(command, checkOnly = false, origin = dispatchOrigin(), fresh = false) {
+    const targetInstanceId = command.instanceId ?? null;
+    if (getBindingError() || !workstation.matchesTarget(command)) return;
+    if (command.imageRecovery && (canRestoreCommand(command) || !checkOnly)) return;
+    const finishWrite = fresh ? null : beginWrite();
+    if (!fresh && !finishWrite) return;
+    const cancellation = /^\/api\/assignments\/[^/]+\/(?:cancel|stop)$/.test(command.path);
+    const dispatch = isDispatchCommand(command);
+    const excerpt = isExcerptCommand(command);
+    const fork = isForkCommand(command);
+    const recent = isRecentCommand(command);
+    const preferences = preferencesPath.exec(command.path);
+    const report = cancellation ? setCancelMessage : text => setMessage(text, { pendingKey: recent ? command.key : undefined });
+    let checkingReceipt = checkOnly || command.materialTextMissing;
+    let foundOriginalReceipt = false;
+    let recentRouteMissing = false;
+    const waitingForImage = fresh && command.input?.imageId ? {
+      url: origin.url, visit: origin.visit, message: "截图已上传，正在等待派发受理…",
+    } : null;
+    setBusy(true);
+    setAcceptance(waitingForImage);
+    setMessage("");
+    setCopyNotice(null);
+    setCancelMessage("");
+    try {
+      let receipt;
+      const receiptPath = `/api/commands/${encodeURIComponent(command.key)}`;
+      if (!fresh && !checkingReceipt && dispatch) {
+        try {
+          receipt = await api(receiptPath, undefined, targetInstanceId);
+          foundOriginalReceipt = true;
+        } catch (error) {
+          if (error.status !== 404 || error.errorCode !== "COMMAND_RECEIPT_MISSING") throw error;
+        }
+      }
+      if (!receipt && !checkingReceipt) {
+        try {
+          receipt = await api(command.path, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Idempotency-Key": command.key },
+            body: JSON.stringify(command.input),
+          }, targetInstanceId);
+        } catch (error) {
+          recentRouteMissing = recent && error.status === 404 && error.fromApi && error.errorCode !== "DISPATCH_REJECTED";
+          if (fresh || !(excerpt || fork || recent) || error.status !== 404 || !error.fromApi ||
+            error.errorCode === "DISPATCH_REJECTED") throw error;
+          // A downgraded workstation can still return a receipt for an earlier submission.
+          checkingReceipt = true;
+        }
+      }
+      if (checkingReceipt) {
+        receipt = await api(receiptPath, undefined, targetInstanceId);
+        foundOriginalReceipt = true;
+      }
+      if (preferences) {
+        if (!receipt.preferences || typeof receipt.preferences !== "object") throw new Error("回执缺少工具默认设置");
+        removePending(command.key);
+        setReload(value => value + 1);
+        if (originStillOpen(origin)) setMessage("已保存工具默认设置。", { tone: "status" });
+        setBusy(false);
+        return;
+      }
+      if (typeof receipt.taskId !== "string") throw new Error("回执缺少任务标识");
+      if (cancellation) {
+        removePending(command.key);
+        refreshAfterCancel(receipt.taskId);
+        if (originStillOpen(origin)) report(command.path.endsWith("/stop") ? "已请求停止执行。" : "已取消排队派发。");
+        setBusy(false);
+        return;
+      }
+      const stillAtOrigin = originStillOpen(origin);
+      const currentDraftKey = composerInput.current?.dataset.draftKey;
+      const sameDraft = origin.draftKey === undefined ? !drafts.current.has(currentDraftKey)
+        : currentDraftKey === origin.draftKey && drafts.current.get(currentDraftKey)?.revision === origin.draftRevision;
+      removePending(command.key);
+      if (command.draft?.persistentRevision) {
+        void draftJournal.remove(command.draft.key, command.draft.persistentRevision).catch(() => {});
+        void dispatchDraftJournal.remove(command.draft.key, command.draft.persistentRevision).catch(() => {});
+      }
+      if (command.draft && drafts.current.get(command.draft.key)?.revision === command.draft.revision) {
+        drafts.current.delete(command.draft.key);
+        draftRestoreGenerations.current.delete(command.draft.key);
+        client.modelChoices.delete(command.draft.key);
+        const choiceKey = command.path === "/api/tasks" ? null : receipt.taskId;
+        const choice = client.dispatchChoices.get(choiceKey);
+        if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId)) {
+          client.dispatchChoices.delete(choiceKey);
+        } else if (choiceKey !== null && choice && choice.sessionMode !== "recent") {
+          if (choice.tool) client.dispatchChoices.set(choiceKey, { ...choice, sessionMode: "recent", sessionId: "" });
+          else client.dispatchChoices.delete(choiceKey);
+        }
+        if (choiceKey !== null) client.dispatchSources.delete(receipt.taskId);
+        client.dispatchRecoveries = new Map(client.dispatchRecoveries);
+        client.dispatchRecoveries.delete(command.draft.key);
+        client.draftCleared(command.draft.key);
+      }
+      if (stillAtOrigin) {
+        if (sameDraft && origin.taskId !== receipt.taskId) navigate(receipt.taskId);
+        if (dispatch && (foundOriginalReceipt || command.input?.imageId || !sameDraft)) {
+          setAcceptance({ taskId: receipt.taskId, url: documentUrl(), visit: getRouteVisit(),
+            message: foundOriginalReceipt ? "已查到原回执，工作机已受理。"
+              : command.input?.imageId ? "带图派发已受理。" : "工作机已受理派发。" });
+        }
+      }
+      setReload(value => value + 1);
+      onWorkstationUpdate();
+      setBusy(false);
+    } catch (error) {
+      if (error.errorCode === "TARGET_BINDING_CHANGED") {
+        report("原请求已保留，可在恢复原连接后核对。");
+      } else if (isLoginError(error)) {
+        setNeedsLogin(true);
+        report(workstation.targetBinding ? "请求已暂存。更新本机连接配置后可核对。" : "请求已暂存。重新登录后可核对。");
+      } else if (!checkingReceipt && error.fromApi && error.errorCode === "SESSION_SETTINGS_CHANGED") {
+        if (fresh && command.draft && drafts.current.get(command.draft.key)?.revision === command.draft.revision) {
+          removePending(command.key);
+          if (originStillOpen(origin)) setMessage(error.message);
+        } else {
+          updatePendingRecovery(command, "rejected");
+          report(`${error.message}。工作机未受理，可取回原派发草稿。`);
+        }
+      } else if (recent && !checkingReceipt && error.status === 503 && error.errorCode === "AUTO_RESUME_UNVERIFIED") {
+        report("暂时无法确认会话恢复能力。原请求仍待核对，可稍后重试。");
+      } else if (recent && !checkingReceipt && [400, 404, 409, 422].includes(error.status)) {
+        // Another tab may already have submitted this same key.
+        const staleRecent = error.fromApi && error.status === 409 && error.errorCode === "AUTO_RESUME_STALE";
+        if ((staleRecent || recentRouteMissing) &&
+          command.path === `/api/tasks/${encodeURIComponent(currentTaskId.current)}/assignments/recent`) {
+          invalidateTaskDetail();
+        }
+        const message = recentRouteMissing ? "当前工作机不支持自动续聊" : error.message;
+        report(`${message}。原请求仍待核对。`);
+      } else if (checkingReceipt && error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING") {
+        if (command.materialTextMissing) {
+          updatePendingRecovery(command, "noReceipt");
+          report("工作机暂未找到原回执。可继续核对，或确认原派发可能已受理后取回草稿并重新选材。");
+        } else if (command.imageRecovery) {
+          updatePendingRecovery(command, "noReceipt");
+          report("工作机暂未找到原回执。可复制原指令并结束核对。");
+        } else if (excerpt && hasExcerptSource(command)) {
+          report("工作机暂未找到回执。可升级后重试，或取回交接草稿。");
+        } else if (fork && hasForkSource(command)) {
+          report("工作机暂未找到回执。可继续核对，或确认受理状态未知后取回分叉草稿。");
+        } else if (recentRouteMissing) {
+          report("当前工作机不支持自动续聊，且暂未找到原回执。原请求仍待核对。");
+        } else {
+          report("工作机暂未找到回执。可用同一请求重试。");
+        }
+      } else if (!checkingReceipt && command.input?.imageId && error.status === 422 && error.fromApi) {
+        const unavailable = error.errorCode === "INPUT_IMAGE_UNAVAILABLE";
+        updatePendingRecovery(command, unavailable ? "unavailable" : "verify");
+        report(unavailable ? "原截图引用已失效。可取回派发草稿并重新附图。" : `${error.message}。请先核对原回执。`);
+      } else if (!checkingReceipt && dispatch && error.errorCode === "DISPATCH_REJECTED" &&
+        (error.status === 400 || error.status === 404)) {
+        updatePendingRecovery(command, "rejected");
+        report(`${error.message}。工作机未受理，可取回原派发草稿。`);
+      } else if (!checkingReceipt && fork && error.fromApi && error.status === 409 && error.errorCode === "FORK_REJECTED") {
+        updatePendingRecovery(command, "rejected");
+        setReload(value => value + 1);
+        report(`${error.message}。工作机未受理，可取回原派发草稿。`);
+      } else if (!checkingReceipt && isMaterialCommand(command) && error.status === 404 && error.fromApi && fresh) {
+        updatePendingRecovery(command, "rejected");
+        report("当前工作机或中继不支持固定材料交接。可取回草稿并明确移除材料。");
+      } else if (!checkingReceipt && fork && error.status === 404 && error.fromApi && fresh) {
+        updatePendingRecovery(command, "rejected");
+        report("当前工作机或中继不支持分叉派发。可取回草稿后改用带交接新开。");
+      } else if (!checkingReceipt && !dispatch && error.fromApi && [400, 404, 409, 413, 415, 422].includes(error.status)) {
+        removePending(command.key);
+        if (cancellation && error.status === 409) refreshAfterCancel(command.cancelTaskId);
+        if (preferences) reportPreferenceFailure(error.message, preferences[1], command.input.projectId, origin);
+        else report(error.message);
+      } else {
+        report(`${error.message}。请求已暂存，恢复连接后可核对。`);
+      }
+      setBusy(false);
+    } finally {
+      if (waitingForImage) setAcceptance(current => current === waitingForImage ? null : current);
+      finishWrite?.();
+    }
+  }
+
+  async function submit(path, input, label, snapshot, cancelTaskId) {
+    if (getBindingError() || busy || pendingCommands().some(item => !canRestoreCommand(item))) return;
+    const finishWrite = beginWrite();
+    if (!finishWrite) return;
+    const origin = dispatchOrigin();
+    const targetInstanceId = workstation.instanceId;
+    setBusy(true);
+    setMessage("");
+    setCopyNotice(null);
+    setCancelMessage("");
+    try {
+      const draftWrites = [];
+      if (snapshot && keepTextDrafts()) draftWrites.push(draftJournal.record(snapshot.key, snapshot.revision, input.instruction));
+      if (snapshot?.dispatch && keepDispatchDrafts()) {
+        draftWrites.push(dispatchDraftJournal.record(snapshot.key, snapshot.revision, input.instruction, snapshot.dispatch));
+      }
+      const persistentDraft = draftWrites.length ? Promise.any(draftWrites).then(() => snapshot.revision, () => null) : null;
+      if (snapshot?.image) {
+        const { file, mimeType } = snapshot.image;
+        const query = new URLSearchParams({ name: file.name });
+        const draft = drafts.current.get(snapshot.key);
+        if (draft?.revision === snapshot.revision) delete draft.uploadError;
+        setUploadingImage(snapshot.key);
+        try {
+          const uploaded = await api(`/api/projects/${encodeURIComponent(snapshot.projectId)}/input-images?${query}`, {
+            method: "POST", headers: { "Content-Type": mimeType }, body: file,
+          }, targetInstanceId);
+          if (typeof uploaded.imageId !== "string" || !uploaded.imageId) throw new Error("上传回执缺少图片标识。");
+          input = { ...input, imageId: uploaded.imageId };
+        } catch (error) {
+          if (isLoginError(error)) setNeedsLogin(true);
+          if (draft?.revision === snapshot.revision && drafts.current.get(snapshot.key) === draft) {
+            draft.uploadError = `截图上传失败。${error.message} 草稿已保留，可重新提交。`;
+          }
+          return;
+        } finally {
+          setUploadingImage(null);
+        }
+        const pending = pendingCommands();
+        if (pending.some(item => !canRestoreCommand(item))) {
+          setPending(pending);
+          setMessage("有请求待核对。请先核对后再提交截图。");
+          return;
+        }
+      }
+      if (getBindingError()) return;
+      const command = { key: crypto.randomUUID(), path, input, label,
+        ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
+        ...(workstation.targetBinding ? { targetBinding: workstation.targetBinding } : {}),
+      };
+      if (snapshot) {
+        command.draft = { key: snapshot.key, revision: snapshot.revision };
+        const persistentRevision = await persistentDraft;
+        if (persistentRevision) command.draft.persistentRevision = persistentRevision;
+        if (snapshot.image) {
+          const file = snapshot.image.file;
+          const imageDraftId = imageDraftIds.get(file) ?? crypto.randomUUID();
+          imageDraftIds.set(file, imageDraftId);
+          command.draft.imageDraftId = imageDraftId;
+        }
+      }
+      if (cancelTaskId) command.cancelTaskId = cancelTaskId;
+      savePending(command, { retainInTab: isRecentCommand(command) });
+      await send(command, false, origin, true);
+    } catch {
+      const failure = "浏览器无法暂存请求。请允许本地存储后重试。";
+      const preferences = preferencesPath.exec(path);
+      if (cancelTaskId) setCancelMessage(failure);
+      else if (preferences) reportPreferenceFailure(failure, preferences[1], input.projectId, origin);
+      else setMessage(failure);
+    } finally {
+      finishWrite();
+      setBusy(false);
+    }
+  }
+
+  function cancelAssignment(assignmentId, affectedTaskId) {
+    void submit(cancelPath(assignmentId), {}, "取消排队", undefined, affectedTaskId);
+  }
+
+  function stopAssignment(assignmentId, affectedTaskId) {
+    void submit(stopPath(assignmentId), {}, "停止执行", undefined, affectedTaskId);
+  }
+
+  const assignmentStopping = bootstrap?.assignmentStopping === true;
+  const tools = bootstrap?.tools ?? [];
+  const projects = bootstrap?.projects ?? [];
+  const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
+  const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
+    ? () => setProjectManagerOpen(true) : undefined;
+  const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(item => !canRestoreCommand(item));
+  const cancelDisabled = disableForms || Boolean(connectionError);
+  const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
+  const toolNames = useMemo(() => new Map(tools.map(tool => [tool.id, tool.name])), [tools]);
+  const projectNames = new Map(projects.map(project => [project.id, project.name]));
+  const currentSummary = bootstrap?.tasks.find(entry => entry.taskId === taskId);
+  const projectId = task?.projectId ?? currentSummary?.projectId;
+  const projectDispatchUnavailable = projects.some(project => project.id === projectId &&
+    (project.archived || project.directoryUnavailable));
+  const taskTitle = task?.objective ?? currentSummary?.objective;
+  const currentAssignment = task && (task.assignments.findLast(item => liveStates.has(item.state))
+    ?? task.assignments.findLast(item => item.state === "needs_check")
+    ?? task.assignments.findLast(item => item.state === "queued")
+    ?? task.assignments.at(-1));
+  const cancelledAt = currentAssignment ? currentAssignment.cancelledAt : currentSummary?.latestCancelledAt;
+  const taskStatus = cancelledAt ? "cancelled" : currentAssignment?.state ?? currentSummary?.latestState;
+  const currentPickerStatus = accessLost ? "access-lost"
+    : connectionError?.status === 429 ? bootstrap ? "busy" : "busy-unverified"
+      : connectionError ? "offline" : bootstrap ? "online" : "loading";
+  const connection = bindingError ? { state: "offline", label: "目标绑定已失效" }
+    : needsLogin ? { state: "offline", label: workstation.targetBinding ? "远端认证失败" : "需要重新登录" }
+    : currentPickerStatus === "access-lost" ? { state: "offline", label: "工作机访问受限" }
+    : currentPickerStatus.startsWith("busy") ? { state: "busy", label: "工作机请求繁忙" }
+    : currentPickerStatus === "offline" ? { state: "offline", label: "工作机不可达" }
+    : currentPickerStatus === "online" ? { state: "online", label: "工作机已连接" }
+    : { state: "connecting", label: "正在连接" };
+  usePwaBadge(workstation, bootstrap, connection);
+  const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
+  const projectLabel = projectId ? projectNames.get(projectId) ?? projectId : null;
+  const historyTitle = historyLabel(workstation);
+  const records = useMemo(() => task?.assignments.map(item => {
+    if (item.bodiesLoaded !== false) return item;
+    const entry = historyBodies.get(item.assignmentId);
+    if (!validHistoryBody(item, entry) || !entry.body) return item;
+    const { assignmentId, ...body } = entry.body;
+    return { ...item, ...body, bodiesLoaded: true };
+  }), [task, historyBodies]);
+  const { assignmentsById, assignmentGroups, results } = useMemo(() => {
+    const assignments = records?.map((item, index) => ({
+      item, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
+    })) ?? [];
+    return {
+      assignmentsById: new Map(assignments.map(entry => [entry.item.assignmentId, entry])),
+      assignmentGroups: conversationGroups(assignments),
+      results: new Map(assignments.flatMap(({ item, label }) =>
+        item.result ? [[item.result.resultId, { ...item.result, label, assignmentId: item.assignmentId,
+          deliveryEvidence: item.deliveryEvidence, hasMaterial: item.hasMaterial }]] : [],
+      )),
+    };
+  }, [records, toolNames]);
+  const openEvidence = assignmentsById.get(evidenceAssignment);
+  const chosenResult = results.get(dispatchSource?.resultId);
+  const selectedResult = typeof chosenResult?.text === "string" ? chosenResult : null;
+  const selectedSourceLoading = Boolean(chosenResult && !selectedResult);
+  const resumeFrom = assignmentsById.get(dispatchSource?.assignmentId);
+  const forkFrom = assignmentsById.get(dispatchSource?.forkFromAssignmentId);
+  const sidebarPending = sidebarOpen ? pending.filter(command => command.cancelTaskId) : [];
+  const workspacePending = sidebarOpen ? pending.filter(command => !command.cancelTaskId) : pending;
+  const preferencesFailure = toolsPage && dispatchNotice?.preferences && {
+    ...dispatchNotice.preferences, text: dispatchNotice.text,
+  };
+  const message = dispatchNotice && !dispatchNotice.preferences &&
+    (!dispatchNotice.pendingKey || pending.some(command => command.key === dispatchNotice.pendingKey))
+    ? dispatchNotice.text : "";
+  const sidebarCancelMessage = sidebarOpen ? cancelMessage : "";
+
+  function updateRecovery(key, changes) {
+    setDispatchRecoveries(current => {
+      const recovery = current.get(key);
+      return recovery ? new Map(current).set(key, { ...recovery, ...changes }) : current;
+    });
+  }
+
+  function chooseSource(source, targetTaskId = taskId) {
+    const key = JSON.stringify(["task", targetTaskId]);
+    if (drafts.current.has(key)) setDraft(drafts.current, key, {});
+    const recovery = dispatchRecoveries.get(key);
+    const isHandoff = Boolean(source?.resultId);
+    if (recovery) {
+      const changed = !sameDispatchSource(recovery.source, source);
+      const beforeHandoff = recovery.source?.resultId ? recovery.beforeHandoff
+        : { source: recovery.source, key: recovery.key, material: recovery.input.material };
+      updateRecovery(key, { source, ...(isHandoff ? { beforeHandoff } : {
+        sessionMode: "new", sessionId: "", beforeHandoff: undefined, handoffToolId: undefined,
+      }), ...(changed ? {
+        key: crypto.randomUUID(), input: { ...recovery.input, material: recovery.input.material && source?.resultId
+          ? { requiresReselection: true } : undefined },
+      } : {}) });
+    } else {
+      const beforeHandoff = transientSource?.source?.resultId ? transientSource.beforeHandoff : transientSource;
+      setTransientSource({ source, explicit: true, ...(isHandoff ? {
+        beforeHandoff, handoffToolId: transientSource?.handoffToolId,
+      } : {}) });
+    }
+    focusComposer();
+  }
+
+  function removeHandoff() {
+    if (taskRecovery && !taskRecovery.beforeHandoff) {
+      chooseSource(null);
+      return;
+    }
+    if (drafts.current.has(taskDraftKey)) setDraft(drafts.current, taskDraftKey, {});
+    if (taskRecovery) {
+      const { source, key, material } = taskRecovery.beforeHandoff;
+      updateRecovery(taskDraftKey, { source, key, beforeHandoff: undefined, handoffToolId: undefined,
+        input: { ...taskRecovery.input, material } });
+    } else {
+      setTransientSource(transientSource?.beforeHandoff);
+    }
+    focusComposer();
+  }
+
+  function chooseHandoffTool(toolId) {
+    if (taskRecovery) updateRecovery(taskDraftKey, { handoffToolId: toolId });
+    else setTransientSource({ ...transientSource, handoffToolId: toolId });
+  }
+
+  function focusComposer() {
+    if (composerInput.current) composerInput.current.focus({ preventScroll: true });
+    else focusTaskComposer.current = true;
+  }
+
+  function focusNewTaskControl() {
+    const anchor = activeAnchor();
+    const heading = pendingGroups.some(group => group.anchor === anchor) ? document.getElementById(anchor) : null;
+    const control = heading ?? composerInput.current;
+    if (!control?.getClientRects().length) return false;
+    control.focus({ preventScroll: control !== heading });
+    return true;
+  }
+
+  function focusNewTaskAfterRoute() {
+    focusNewTask.current = true;
+    refreshNewTaskFocus(value => value + 1);
+  }
+
+  function closeEvidence() {
+    setEvidenceAssignment(null);
+    setEvidenceMessage("");
+    requestAnimationFrame(() => evidenceTrigger.current?.focus({ preventScroll: true }));
+  }
+
+  const [savedFailedDraft, setSavedFailedDraft] = useState(null);
+  const mayRestoreFailedDraft = visible && taskId && currentAssignment?.state === "failed" && keepDispatchDrafts();
+  useEffect(() => {
+    if (!mayRestoreFailedDraft || connectionBlocked) return;
+    let active = true;
+    void dispatchDraftJournal.read(taskDraftKey).then(versions => {
+      if (active) setSavedFailedDraft(versions.length ? taskId : null);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [mayRestoreFailedDraft, taskId, taskDraftKey, dispatchDraftJournal, connectionBlocked]);
+  const showComposer = Boolean(DispatchForm && visible && !toolsPage && bootstrap && (!taskId || task) &&
+    (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
+      mayRestoreFailedDraft && savedFailedDraft === taskId));
+  useLayoutEffect(() => {
+    if (!showComposer || !focusTaskComposer.current || !composerInput.current) return;
+    focusTaskComposer.current = false;
+    composerInput.current.focus({ preventScroll: true });
+  }, [showComposer, taskId]);
+  const composer = showComposer && <div className="composer-dock">
+    <section className="composer" id="dispatch"
+      aria-label={dispatchSource?.forkFromAssignmentId ? "分叉续聊" : selectedResult ? "交接结果"
+        : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
+      <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
+        feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
+        selectedResult={selectedResult} sourceRange={dispatchSource?.range}
+        useWholeResult={() => chooseSource({ resultId: selectedResult.resultId })}
+        resumeFrom={resumeFrom} forkFrom={forkFrom} clearSource={() => chooseSource(null)}
+        automaticResume={automaticResume} recentChanged={recentChanged} waitingForRecent={waitingForRecent}
+        removeHandoff={removeHandoff} chooseHandoffTool={chooseHandoffTool}
+        handoffToolId={taskRecovery ? taskRecovery.handoffToolId : transientSource?.handoffToolId}
+        continueRecent={() => {
+          if (taskRecovery) updateRecovery(taskDraftKey, { source: null, sessionMode: "recent", sessionId: "" });
+          else {
+            setTransientSource(undefined);
+            refreshDispatchSource(value => value + 1);
+          }
+        }}
+        forkSourceRefreshing={forkSourceRefreshing}
+        refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchSource.forkFromAssignmentId })}
+        busy={disableForms} sourceBodyPending={selectedSourceLoading && !validHistoryBody(
+          assignmentsById.get(chosenResult?.assignmentId)?.item, historyBodies.get(chosenResult?.assignmentId))}
+        onSubmit={submit} inputRef={composerInput}
+        drafts={drafts} uploadingImage={uploadingImage}
+        draftRestoreGenerations={draftRestoreGenerations}
+        dispatchRecoveries={dispatchRecoveries} updateRecovery={updateRecovery}
+        onRestoreStructured={(key, dispatch) => {
+          const { source, toolId, sessionMode, sessionId, requireImage, ...settings } = dispatch;
+          setDispatchRecoveries(current => new Map(current).set(key, {
+            key: crypto.randomUUID(), input: settings, toolId, sessionMode, sessionId, source, requireImage,
+            structured: true,
+          }));
+        }}
+        recoveryProject={recoveryProject}
+        consumeRecoveryProject={value => setRecoveryProject(current => current === value ? null : current)}
+        dispatchSource={dispatchSource} importFiles={importFiles} setImportFiles={setImportFiles} targetLabel={targetLabel}
+        canHandoffMaterials={bootstrap?.handoffMaterials === true} canPreviewSession={bootstrap?.sessionPreview === true}
+        queueSnapshotAt={bootstrap?.queue.snapshotAt}
+        onManageProjects={manageProjects} newTaskSeed={newTaskSeed} onConsumeNewTaskSeed={onConsumeNewTaskSeed}
+        onDraftSourceChange={pinDraftSource}
+        targetControl={<WorkstationPicker entries={selectableWorkstations.map(entry => entry.key === workstation.storageKey("")
+          ? { ...entry, status: currentPickerStatus } : entry)} value={workstation.storageKey("")}
+          disabled={busy || Boolean(uploadingImage) || pending.length > 0}
+          onChange={key => onWorkstationChange(key, composerInput.current?.value ?? "")} />} />
+    </section>
+  </div>;
+
+  function renderAssignment({ item, label }) {
+    const anchored = selectedAnchor === `assignment-${item.assignmentId}` ||
+      Boolean(item.result && selectedAnchor === `result-${item.result.resultId}`);
+    if (item.bodiesLoaded === false && !liveStates.has(item.state)) {
+      const entry = historyBodies.get(item.assignmentId);
+      const error = validHistoryBody(item, entry) ? entry.error : null;
+      const pending = !error && pendingBodyIds.has(item.assignmentId);
+      return <article key={item.assignmentId} className="assignment" id={`assignment-${item.assignmentId}`}
+        data-assignment={item.assignmentId} data-body-pending={pending || undefined}>
+        {item.result && <span id={`result-${item.result.resultId}`} />}
+        <p>{label} · <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} /></p>
+        {error && <p role="status">{error}</p>}
+        <button type="button" className="quiet" disabled={pending} onClick={() => {
+          setHistoryBodies(current => {
+            if (!current.has(item.assignmentId)) return current;
+            const next = new Map(current);
+            next.delete(item.assignmentId);
+            return next;
+          });
+          setHistoryRequests(current => new Set(current).add(item.assignmentId));
+        }}>{pending ? "正在读取正文…" : error ? "重试读取正文" : "读取本轮正文"}</button>
+      </article>;
+    }
+    return <Assignment key={item.assignmentId} item={item}
+    label={label} source={results.get(item.sourceResultId)}
+    materialSourceLabel={resultId => results.get(resultId)?.label}
+    resumeSource={assignmentsById.get(item.resumeFromAssignmentId)}
+    forkSource={assignmentsById.get(item.forkFromAssignmentId)}
+    onSelect={id => chooseSource({ resultId: id })}
+    canQuote={item.result?.resultId === selectionResultId}
+    selectionFor={selectionFor}
+    onQuote={(id, range = selectionFor(id)) => {
+      if (range) chooseSource({ resultId: id, range });
+    }}
+    onResume={id => chooseSource({ assignmentId: id })}
+    busy={disableForms} onSubmit={submit} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
+    feedbackStore={feedbackStore} taskId={taskId}
+    approvalConnection={!connectionBlocked} approvalsAvailable={bootstrap?.toolApprovals === true}
+    requestedApproval={selectedAnchor === `assignment-${item.assignmentId}` ? selectedApproval : null}
+    onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
+    onCancel={cancelAssignment}
+    onStop={assignmentStopping ? stopAssignment : undefined}
+    cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} dispatchUnavailable={projectDispatchUnavailable}
+    query={anchored && searchMatch?.taskId === taskId && searchMatch.anchor === selectedAnchor ? searchMatch.query : ""}
+    evidenceOpen={item.assignmentId === evidenceAssignment}
+    onOpenEvidence={event => {
+      if (evidenceAssignment === item.assignmentId) closeEvidence();
+      else {
+        evidenceTrigger.current = event.currentTarget;
+        setEvidenceMessage("");
+        setEvidenceAssignment(item.assignmentId);
+      }
+    }} />;
+  }
+
+  return (
+    <>
+      <PwaTitlebar target={targetLabel} connection={connection.label} />
+      <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} taskId={taskId}
+        projectNames={projectNames} toolNames={toolNames}
+        bootstrap={bootstrap} connection={connection}
+        onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
+        directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
+        onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
+        onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
+        commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
+        historyTitle={historyTitle}
+        pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch}
+        queueOpen={queueOpen} onQueueToggle={setQueueOpen}
+        overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
+        onCancel={cancelAssignment} cancellingPath={cancellingPath}
+        cancelDisabled={cancelDisabled || (overviewActive && !overviewQueueReady)}
+        cancellationFeedback={(sidebarCancelMessage || sidebarPending.length > 0) && <div className="queue-cancellation-feedback">
+          {sidebarCancelMessage && <div className="notice" role="alert">{sidebarCancelMessage}</div>}
+          <PendingCommands commands={sidebarPending} disabled={busy || accessLost} onSend={send} />
+        </div>} />
+      {sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="关闭任务列表"
+        tabIndex={-1} onClick={() => closeSidebar(true)} />}
+      <main className={`workspace${toolsPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
+        <header className="workspace-topbar">
+          <div className="workspace-topbar-content">
+            <div className="workspace-navigation">
+              <a href={overviewLink} className="quiet overview-back" onClick={event => followLink(event, onOpenOverview)}>
+                <ChevronLeft size={14} aria-hidden="true" />总览
+              </a>
+              <button ref={sidebarToggle} type="button" className="sidebar-toggle quiet" aria-label="任务列表"
+                aria-expanded={sidebarOpen} aria-controls="task-sidebar" onClick={() => setSidebarOpen(open => !open)}>
+                <PanelLeft size={14} aria-hidden="true" />任务
+              </button>
+            </div>
+            {taskId ? <div className="workspace-heading">
+              <h1 ref={taskHeading} className="workspace-title" tabIndex={-1} title={taskTitle}>{taskTitle ?? "任务详情"}</h1>
+              <div className="workspace-task-context">
+                {projectLabel && <>
+                  <span className="workspace-project" title={projectLabel}>{projectLabel}</span>
+                  <span aria-hidden="true">·</span>
+                </>}
+                <span className="workspace-task-target" title={targetLabel}>
+                  <Monitor size={13} aria-hidden="true" /><span>{targetLabel}</span>
+                </span>
+              </div>
+            </div> : <div className="workspace-heading">
+              <p className="workspace-project">{projectLabel ?? (toolsPage ? "设置与状态" : "任务工作台")}</p>
+              <h1 className="workspace-title">{toolsPage ? "工具中心" : "新任务"}</h1>
+              <span className="workspace-target-tag" title={targetLabel}>{targetLabel}</span>
+            </div>}
+            <div className="workspace-meta">
+              {taskStatus && <StatusBadge state={taskStatus} />}
+              {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
+            </div>
+          </div>
+        </header>
+        {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && !selectedAnchor)} defaultScrollPosition="start">
+        <MessageScroller.Root className="workspace-message-root">
+        <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
+          <div className={`conversation${toolsPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
+            {updateAction && <div className="notice" role="status">更新可用。
+              <button type="button" className="quiet" disabled={busy || Boolean(uploadingImage)} onClick={reloadWorkspace}>更新并重开</button>
+            </div>}
+            {launchNotice && <div className="notice" role="status">{launchNotice}</div>}
+            {importFiles?.length > 0 && (!bootstrap || toolsPage || (taskId && !task)) &&
+              <div className="notice" role="status">交接材料待预览。请选择项目并打开任务输入页。
+                <button className="quiet" type="button" onClick={() => navigate(null)}>打开新任务</button>
+                <button className="quiet" type="button" onClick={() => setImportFiles(null)}>取消导入</button>
+              </div>}
+            {bindingError ? <div className="notice" role="alert">
+              <p>目标工作机连接已变更。请恢复原连接后核对旧请求，或打开当前目标。</p>
+              <button type="button" className="quiet" onClick={reopenTarget}>打开当前目标</button>
+              {directory?.message && <p className="muted" role="status">{directory.message}</p>}
+            </div> : needsLogin ? <div className="notice" role="status">
+              {workstation.targetBinding ? <>
+                <p>远端认证失败。请检查本机 ECS 连接配置。</p>
+                <button type="button" className="quiet" onClick={() => {
+                  setNeedsLogin(false);
+                  setReload(value => value + 1);
+                }}>重新连接</button>
+              </> : <>
+                <p>登录会话已失效。</p>
+                <a className="quiet" href={toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>
+              </>}
+            </div> : connectionError && <div className="notice" role="status">
+              <p>{connectionError.message}</p>
+              <button className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>
+            </div>}
+            {taskError?.taskId === taskId && <div className="notice" role="alert">{taskError.message}</div>}
+            {message ? <InlineNotice tone={dispatchNotice.tone}>{message}</InlineNotice>
+              : !sidebarOpen && cancelMessage && <div className="notice" role="alert">{cancelMessage}</div>}
+            {copyNotice && originStillOpen(copyNotice.origin) && <InlineNotice tone="status">{copyNotice.message}</InlineNotice>}
+            {acceptance?.visit === getRouteVisit() && acceptance.url === documentUrl() && <p className="notice" role="status">
+              {acceptance.message}{acceptance.taskId && taskId !== acceptance.taskId && <> <a href={taskLink(acceptance.taskId)}
+                onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a></>}
+            </p>}
+            <PendingCommands commands={workspacePending} focusable disabled={busy || accessLost}
+              copyWhenDisabled={Boolean(bindingError)} onSend={send}
+              onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery}
+              onCopyInstruction={copyText} />
+            {toolsPage ? bootstrap && <ToolCenter projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
+              unlimitedExecution={assignmentStopping}
+              submit={submit} saveFailure={preferencesFailure} busy={disableForms}
+              onDismissSaveFailure={({ toolId, projectId }) => setDispatchNotice(current =>
+                current?.preferences?.toolId === toolId && current.preferences.projectId === projectId ? null : current)}
+              reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />
+              : task ? <section className="assignments" aria-label="派发记录">
+              <h2>派发记录</h2>
+              <MessageScroller.Content className="conversation-messages">
+              {assignmentGroups.map(group => <MessageScroller.Item key={group.id} messageId={`assignment-${group.id}`}>
+                {group.columns ? <div className="parallel-conversations" aria-label="并行会话" tabIndex={0}>
+                  {Array.from(group.columns, ([key, entries], index) => <section key={key} className="parallel-conversation"
+                    aria-label={`${toolNames.get(entries[0].item.toolId) ?? entries[0].item.toolId} · 会话 ${index + 1}`}>
+                    <h3>{toolNames.get(entries[0].item.toolId) ?? entries[0].item.toolId} · 会话 {index + 1}</h3>
+                    {entries.map(renderAssignment)}
+                  </section>)}
+                </div> : <>
+                  {group.separator && <p className="conversation-separator">{toolNames.get(group.entry.item.toolId) ?? group.entry.item.toolId} · 会话切换</p>}
+                  {renderAssignment(group.entry)}
+                </>}
+              </MessageScroller.Item>)}
+              </MessageScroller.Content>
+              <MessageScroller.Button className="quiet conversation-latest">回到最新消息</MessageScroller.Button>
+            </section> : taskId ? !taskError && !accessLost &&
+              <p className="muted task-loading" role="status">正在读取任务…</p>
+              : !bootstrap && !connectionBlocked && !connectionError &&
+                <p className="muted task-loading" role="status">正在读取项目和工具…</p>}
+            {!taskId && composer}
+          </div>
+        </MessageScroller.Viewport>
+        </MessageScroller.Root>
+        </MessageScroller.Provider> : visible && <div className="workspace-scroll">
+          <div className="conversation">
+            {workstationContent === false ? <div className="notice" role="alert">工作台内容加载失败。
+              <button type="button" className="quiet" onClick={reloadWorkspace}>重新加载</button>
+              {launchNotice && <p role="status">{launchNotice}</p>}
+            </div> : <p className="muted task-loading" role="status">正在加载工作台…</p>}
+          </div>
+        </div>}
+        {taskId && composer}
+      </main>
+      {visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={event => {
+        if (!matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeEvidence();
+      }}>
+        <div className="evidence-header">
+          <div><h2 ref={evidenceHeading} tabIndex={-1}>交付核对</h2><p className="muted">{openEvidence.label}</p></div>
+          <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
+        </div>
+        <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
+          onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />
+        {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
+      </aside>}
+      {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
+        workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
+        onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}
+      <TaskHistory open={historyOpen && !accessLost} onClose={closeTaskHistory} request={api} localRelay={Boolean(workstation.targetBinding)}
+        title={historyTitle} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
+        onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
+    </>
+  );
+}

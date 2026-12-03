@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef } from "react";
+import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.js";
 
 const gutter = 10;
@@ -69,7 +70,7 @@ export function ComposerPopover({ anchor, aboveAnchor, children, className = "",
       if (!panel.current?.contains(event.target) && !anchor.current?.contains(event.target)) dismiss.current(false);
     }
     function onKeyDown(event) {
-      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
       event.preventDefault();
       dismiss.current(true);
     }
