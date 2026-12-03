@@ -848,8 +848,13 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
         { id:"mode", name:"权限", type:"select", currentValue:"normal", options:choices(["normal","full"]) },
       ] : []),
     ];
-    const setup = () => isHermes || mode === "legacy" ? { models: { currentModelId:"demo:" + model, availableModels:choices(["quick","think"])
-      .map(value => ({modelId:"demo:" + value.value,name:value.name})) } } : {configOptions:config()};
+    const setup = () => isHermes || mode === "legacy" ? { models: { currentModelId:"demo:" + model,
+      availableModels:[
+        { modelId:"demo:quick", name:isHermes ? "Demo Provider · quick" : "quick" },
+        { modelId:"demo:think", name:isHermes ? "Demo Provider · think" : "think" },
+        ...(isHermes ? [{ modelId:"custom:local:qwen3:32b", name:"qwen3:32b" }] : []),
+      ],
+    } } : {configOptions:config()};
     let sessionId = "fresh";
     const send = message => console.log(JSON.stringify({jsonrpc:"2.0",...message}));
     const message = text => send({method:"session/update",params:{
@@ -1059,7 +1064,11 @@ test("未知模型、不适用的强度或未确认的写入都不会投递任�
 test("Hermes 同会话模型与推理控制不进入任务结果", async () => {
   const tool = settingsTool("hermes");
   const catalog = await readToolSettings(tool, options);
-  assert.equal(catalog.model?.currentValue, "demo:quick");
+  assert.deepEqual(catalog.model, { currentValue: "demo:quick", choices: [
+    { value: "demo:quick", label: "quick · Demo Provider" },
+    { value: "demo:think", label: "think · Demo Provider" },
+    { value: "custom:local:qwen3:32b", label: "qwen3:32b" },
+  ] });
   assert.equal(catalog.reasoning?.currentValue, "low");
   assert.ok(catalog.reasoning?.choices.some(choice => choice.value === "high"));
   let telemetry: ToolTelemetry | undefined;

@@ -42,7 +42,7 @@ function ToolPicker({ tools, toolId, onChange, disabled, visibleLabel = false })
   const selectedTool = tools.find(tool => tool.id === toolId);
   return (
     <label className="composer-control"><span className={visibleLabel ? undefined : "sr-only"}>执行工具</span>
-      <select required value={toolId} title={selectedTool?.name} onChange={event => onChange(event.target.value)} disabled={disabled}>
+      <select required value={selectedTool?.id ?? ""} title={selectedTool?.name} onChange={event => onChange(event.target.value)} disabled={disabled}>
         <option value="" disabled>请选择工具</option>
         {tools.map(tool => (
           <option key={tool.id} value={tool.id} disabled={!tool.available}>
@@ -544,15 +544,16 @@ export function DispatchForm({
   const remembered = (savedChoice?.draftKey && !drafts.current.has(savedChoice.draftKey)) ||
     (requestedProject && savedChoice?.project !== requestedProject) ? null : savedChoice;
   const preferredProject = requestedProject ?? (runnableProjects.length === 1 ? runnableProjects[0].id : "");
-  const preferredTool = availableTools.length === 1 ? availableTools[0].id : "";
+  const preferredTool = !task || availableTools.length === 1 ? availableTools[0]?.id ?? "" : "";
   const defaultSessionMode = task ? "recent" : "new";
-  const [choice, setChoice] = useState(() => ({
+  const [dispatchChoice, setChoice] = useState(() => ({
     project: recoveryProject?.id ??
       (remembered?.project === "" || projects.some(project => project.id === remembered?.project) ? remembered.project : preferredProject),
     tool: remembered?.tool === "" || availableTools.some(tool => tool.id === remembered?.tool) ? remembered.tool : preferredTool,
     sessionMode: remembered?.sessionMode ?? defaultSessionMode,
     sessionId: remembered?.sessionId ?? "",
   }));
+  const choice = !task && !dispatchChoice.tool ? { ...dispatchChoice, tool: preferredTool } : dispatchChoice;
   const selectedProject = choice.project;
   const [modelRevision, refreshModel] = useState(0);
   const [overlay, setActiveOverlay] = useState(null);

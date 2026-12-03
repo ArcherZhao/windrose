@@ -79,6 +79,7 @@ test.beforeEach(async ({}, testInfo) => {
   sessionDelivery = Promise.withResolvers<void>();
   const forkFixture = testInfo.title.startsWith("分叉续聊");
   const timelineFixture = testInfo.title === timelineTestName;
+  const defaultToolFixture = testInfo.title.startsWith("新任务直接使用默认工具");
   app = createApp({
     port: 0,
     databasePath: join(directory, "tasks.sqlite"),
@@ -86,7 +87,7 @@ test.beforeEach(async ({}, testInfo) => {
     projects: [{ id: projectId, name: "浏览器测试项目", cwd: directory }],
     tools: [{ id: forkFixture || testInfo.title.startsWith("报告差异") ? "codex" : toolId,
       name: "测试工具", command: process.execPath, args: forkFixture ? ["--input-type=module", "-e", forkFixtureSource] : [] },
-      ...(timelineFixture || testInfo.title.startsWith("带交接新开") ? [{ id: "alternate",
+      ...(timelineFixture || defaultToolFixture || testInfo.title.startsWith("带交接新开") ? [{ id: "alternate",
         name: "接手工具", command: process.execPath, args: [] }] : [])],
     webRoot: buildDirectory,
     pushNotifications: false,
@@ -202,6 +203,67 @@ async function createDeliveredTask(request: APIRequestContext, instruction: stri
   }).toBe("succeeded");
   return taskId;
 }
+
+test("新任务直接使用默认工具发送，也可改选其他工具", async ({ page }) => {
+  await page.route("**/api/tool-options?**", route => {
+    const requestedTool = new URL(route.request().url()).searchParams.get("toolId");
+    if (requestedTool === toolId) return route.fulfill({ json: {
+      model: { currentValue: "base", choices: [{ value: "base", label: "默认工具模型" }] },
+      reasoning: { currentValue: "medium", choices: [{ value: "medium", label: "中" }, { value: "high", label: "高" }] },
+      extras: [{ id: "fast-mode", currentValue: "off", choices: [
+        { value: "off", label: "普通" }, { value: "on", label: "快速" },
+      ] }],
+    } });
+    if (requestedTool === "alternate") return route.fulfill({ json: {
+      model: { currentValue: "alternate-model", choices: [{ value: "alternate-model", label: "接手工具模型" }] },
+      reasoning: null,
+      extras: [],
+    } });
+    return route.abort();
+  });
+  await page.goto(`${origin}/?new`);
+  const picker = page.getByRole("combobox", { name: "执行工具", exact: true });
+  await expect(picker).toHaveValue(toolId);
+  await expect(picker.getByRole("option", { name: "接手工具" })).toBeEnabled();
+
+  const modelTrigger = page.locator(".composer-toolbar").getByRole("button", { name: /^模型与推理/ });
+  const model = page.getByRole("combobox", { name: "模型", exact: true });
+  const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
+  const fastMode = page.getByRole("button", { name: "开启快速模式", exact: true });
+  const closeModelSettings = page.getByRole("button", { name: "关闭模型设置", exact: true });
+  await expect(modelTrigger).toContainText("默认工具模型");
+  await modelTrigger.click();
+  await expect(model.getByRole("option", { name: "默认工具模型", exact: true })).toBeAttached();
+  await expect(reasoning.getByRole("radio", { name: "高", exact: true })).toBeVisible();
+  await expect(fastMode).toBeEnabled();
+  await closeModelSettings.click();
+
+  const responseForTask = () => page.waitForResponse(response =>
+    response.request().method() === "POST" && new URL(response.url()).pathname === "/api/tasks");
+  const instruction = "直接用默认工具发送";
+  await input(page).fill(instruction);
+  await expect(send(page)).toBeEnabled();
+  const [first] = await Promise.all([responseForTask(), send(page).click()]);
+  expect(first.status()).toBe(201);
+  expect(first.request().postDataJSON()).toMatchObject({ projectId, toolId, instruction });
+  await expect(page.locator(".assignment").last()).toContainText("测试结果 1");
+
+  await page.getByRole("link", { name: "新任务", exact: true }).click();
+  await picker.selectOption("alternate");
+  await expect(modelTrigger).toContainText("接手工具模型");
+  await modelTrigger.click();
+  await expect(model.getByRole("option", { name: "接手工具模型", exact: true })).toBeAttached();
+  await expect(model.getByRole("option", { name: "默认工具模型", exact: true })).toHaveCount(0);
+  await expect(reasoning).toBeHidden();
+  await expect(fastMode).toBeHidden();
+  await closeModelSettings.click();
+  const alternateInstruction = "改选工具后按 Enter 发送";
+  await input(page).fill(alternateInstruction);
+  const [second] = await Promise.all([responseForTask(), input(page).press("Enter")]);
+  expect(second.status()).toBe(201);
+  expect(second.request().postDataJSON()).toMatchObject({ projectId, toolId: "alternate", instruction: alternateInstruction });
+  await expect(page.locator(".assignment").last()).toContainText("测试结果 2");
+});
 
 test("iOS 主屏幕模式为页头和抽屉留出顶部空间", async ({ page, request }) => {
   await page.setViewportSize({ width: 390, height: 844 });

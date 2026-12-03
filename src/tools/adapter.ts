@@ -784,6 +784,15 @@ function supportsHermesControls(execution: Execution) {
   return execution.agentName === "hermes-agent" && execution.agentVersion === "0.22.3";
 }
 
+function hermesModelLabel(modelId: string, name: string) {
+  const separator = " · ";
+  const boundary = name.indexOf(separator);
+  if (boundary < 1) return name;
+  const model = name.slice(boundary + separator.length);
+  // Hermes uses a bare name for some entries and prefixes catalog names with the provider.
+  return model && modelId.endsWith(`:${model}`) ? `${model}${separator}${name.slice(0, boundary)}` : name;
+}
+
 async function hermesControl(agent: Agent, setup: SessionSetup, command: string) {
   using control = agent.attachSession(setup);
   const [result, text] = await Promise.all([control.prompt(command), control.readText()]);
@@ -830,6 +839,11 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & { 
       const setup = options.modelId ? await setSessionModel(agent, initial, execution, options.modelId) : initial;
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       const catalog = settingsCatalog(setup);
+      if (execution.agentName === "hermes-agent" && catalog.model && !sessionSelector(setup, "model")) {
+        catalog.model.choices = catalog.model.choices.map(choice => ({
+          ...choice, label: hermesModelLabel(choice.value, choice.label),
+        }));
+      }
       if (!catalog.reasoning && supportsHermesControls(execution)) {
         catalog.reasoning = await readHermesReasoning(agent, setup);
       }
