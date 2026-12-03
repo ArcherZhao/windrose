@@ -30,7 +30,7 @@
 }
 
 @layer windrose {
-  .composer-editor:focus-within { border-color: #9387bb; }
+  :root:not([data-pointer-focus]) .composer-editor:focus-within { border-color: #9387bb; }
   .composer-input textarea { line-height: 1.55; }
 }
 

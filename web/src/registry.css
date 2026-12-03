@@ -12,6 +12,8 @@
 @source "./handoff-preview.jsx";
 
 @custom-variant dark (&:where(:root, :root *));
+@custom-variant focus-visible (&:where(:root:not([data-pointer-focus]) *):focus-visible);
+@custom-variant input-group-focus-visible (&:where(:root:not([data-pointer-focus]) *):has([data-slot="input-group-control"]:focus-visible));
 
 @theme inline {
   --color-background: var(--surface);

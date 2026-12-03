@@ -204,6 +204,36 @@ async function createDeliveredTask(request: APIRequestContext, instruction: stri
   return taskId;
 }
 
+test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ page }) => {
+  await page.goto(`${origin}/?new`);
+  const instruction = input(page);
+  const editor = page.locator(".composer-editor");
+  await instruction.click();
+  await expect(instruction).toBeFocused();
+  await instruction.pressSequentially("test");
+  await expect(editor).toHaveCSS("box-shadow", "none");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(instruction).toBeFocused();
+  await expect(editor).not.toHaveCSS("box-shadow", "none");
+  await instruction.click();
+  await expect(editor).toHaveCSS("box-shadow", "none");
+
+  await page.goto(origin);
+  const search = page.getByRole("searchbox", { name: "搜索任务、指令或结果", exact: true });
+  await search.click();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveCSS("outline-style", "none");
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(search).toBeFocused();
+  await expect(search).toHaveCSS("outline-style", "solid");
+
+  await page.getByRole("region", { name: "工作机任务总览" }).getByRole("button", { name: "新任务", exact: true }).click();
+  await expect(instruction).toBeFocused();
+  await expect(editor).toHaveCSS("box-shadow", "none");
+});
+
 test("新任务直接使用默认工具发送，也可改选其他工具", async ({ page }) => {
   await page.route("**/api/tool-options?**", route => {
     const requestedTool = new URL(route.request().url()).searchParams.get("toolId");

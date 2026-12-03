@@ -45,6 +45,7 @@ button:not(:disabled):hover, .quiet:hover { border-color: #555869; background: #
 .quiet { background: transparent; color: var(--muted); }
 a { color: var(--accent); text-underline-offset: 3px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+:root[data-pointer-focus] :focus { outline: none; }
 h1, h2, h3, p { margin: 0; overflow-wrap: anywhere; }
 p { line-height: 1.58; }
 small, .muted { color: var(--muted); font-size: .86rem; }
@@ -1140,7 +1141,7 @@ select, .resolve input:not([type="checkbox"]) {
 
 .pwa-draft-version { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
 .pwa-file-label { position: relative; }
-.pwa-file-label:focus-within { outline: 2px solid var(--accent); }
+:root:not([data-pointer-focus]) .pwa-file-label:focus-within { outline: 2px solid var(--accent); }
 .pwa-file-label input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
 .pwa-import { margin: 4px 0; }
 .pwa-import pre { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
