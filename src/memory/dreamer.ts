@@ -1,0 +1,167 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { stringify } from "yaml";
+import type { DreamConfig, DreamEvidence } from "./dreamer-runner.ts";
+import { requestDream } from "./dreamer-runner.ts";
+import { bytesHash } from "./write-intent.ts";
+
+export type DreamProposal = {
+  proposalId: string;
+  sourceWorkstationUuid: string;
+  path: string;
+  content: string;
+  evidenceRefs: string[];
+  expectedTargetEtag: string | null;
+  createdAt: string;
+};
+type DraftProposal = Omit<DreamProposal, "expectedTargetEtag"> & { requestId: string };
+type Batch = { schemaVersion: 2; through: number; proposals: DraftProposal[]; manual: boolean };
+
+const kinds = new Set(["decision", "pitfall", "fact", "preference"]);
+const evidenceRef = /^wr:\/\/[a-f0-9-]+\/(?:result\/[a-z0-9-]+#chars=\d+-\d+|task\/[a-z0-9-]+\/assignment\/[a-z0-9-]+)$/i;
+const projectKey = /^(?:shared~[a-z0-9._-]{1,64}|git~[a-z0-9._-]+~[a-f0-9]{12}|local~[a-f0-9-]+~[a-f0-9]{16})$/;
+const evidenceLimit = 24;
+const retryInterval = 60_000;
+
+function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: string): DraftProposal[] {
+  if (!value || typeof value !== "object" || !("proposals" in value) || !Array.isArray(value.proposals)) {
+    throw new Error("Dreaming 模型响应缺少 proposals");
+  }
+  const allowed = new Map(evidence.filter(item => evidenceRef.test(item.ref)).map(item => [item.ref, item.projectKey]));
+  const seen = new Set<string>();
+  const createdAt = new Date().toISOString();
+  const output: DraftProposal[] = [];
+  for (const item of value.proposals.slice(0, 4)) {
+    if (!item || typeof item !== "object" || !kinds.has(item.kind) ||
+      typeof item.projectKey !== "string" || !projectKey.test(item.projectKey) ||
+      typeof item.title !== "string" || !item.title.trim() || item.title.length > 160 ||
+      /[\r\n]/.test(item.title) || typeof item.body !== "string" || !item.body.trim() ||
+      Buffer.byteLength(item.body) > 8 * 1024 || !Array.isArray(item.evidenceRefs) ||
+      !item.evidenceRefs.length || item.evidenceRefs.length > 8 ||
+      !item.evidenceRefs.every((ref: unknown) => typeof ref === "string" && allowed.get(ref) === item.projectKey)) continue;
+    const id = bytesHash(JSON.stringify([workstationUuid, item.projectKey, item.kind, item.title, item.body, item.evidenceRefs]));
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const proposalId = `dream-${id.slice(0, 32)}`;
+    const scope = `project:${item.projectKey}`;
+    const refs = [...new Set<string>(item.evidenceRefs)];
+    const frontmatter = stringify({
+      id: proposalId, kind: item.kind, scope, status: "active",
+      superseded_by: null, valid_from: createdAt, valid_until: null,
+      confidence: 0.7, trust: "tool_output", evidence_refs: refs,
+    });
+    output.push({
+      requestId: randomUUID(), proposalId, sourceWorkstationUuid: workstationUuid, createdAt, evidenceRefs: refs,
+      path: `projects/${item.projectKey}/${item.kind === "decision" ? "decisions" : "facts"}/${proposalId}.md`,
+      content: `---\n${frontmatter}---\n# ${item.title.trim()}\n\n${item.body.trim()}\n`,
+    });
+  }
+  return output;
+}
+
+export class Dreamer {
+  private readonly abort = new AbortController();
+  private readonly db: DatabaseSync;
+  private readonly config: DreamConfig;
+  private readonly workstationUuid: string;
+  private readonly isIdle: () => boolean;
+  private readonly evidence: (after: number) => DreamEvidence[];
+  private readonly publish: (proposal: DraftProposal) => void;
+  private readonly onError: (error: unknown) => void;
+  private readonly request: typeof requestDream;
+  private running?: Promise<void>;
+  private timer?: ReturnType<typeof setInterval>;
+  private idleSince?: number;
+  private nextAttempt = 0;
+
+  constructor(options: {
+    db: DatabaseSync; config: DreamConfig; workstationUuid: string;
+    isIdle: () => boolean; evidence: (after: number) => DreamEvidence[];
+    publish: (proposal: DraftProposal) => void; onError: (error: unknown) => void; request?: typeof requestDream;
+  }) {
+    this.db = options.db;
+    this.config = options.config;
+    this.workstationUuid = options.workstationUuid;
+    this.isIdle = options.isIdle;
+    this.evidence = options.evidence;
+    this.publish = options.publish;
+    this.onError = options.onError;
+    this.request = options.request ?? requestDream;
+  }
+
+  private state() {
+    return this.db.prepare(`SELECT through_revision AS through, requested,
+      last_run_at AS lastRunAt, batch FROM memory_dream_state WHERE singleton = 1`).get() as {
+      through: number; requested: number; lastRunAt: string | null; batch: string | null;
+    };
+  }
+
+  overview() {
+    return { enabled: this.config.enabled, running: Boolean(this.running),
+      lastRunAt: this.state().lastRunAt };
+  }
+
+  start() {
+    if (!this.config.enabled || this.timer) return;
+    this.timer = setInterval(() => this.wake(), 1_000).unref();
+    this.wake();
+  }
+
+  requestRun() {
+    this.db.prepare("UPDATE memory_dream_state SET requested = requested + 1 WHERE singleton = 1").run();
+  }
+
+  noteDispatchActivity() {
+    this.idleSince = undefined;
+  }
+
+  wake() {
+    if (this.abort.signal.aborted || !this.config.enabled) return;
+    try {
+      const now = Date.now();
+      this.idleSince = this.isIdle() ? this.idleSince ?? now : undefined;
+      if (this.running || now < this.nextAttempt) return;
+      const persisted = this.state();
+      const idle = this.idleSince !== undefined && now - this.idleSince >= this.config.idleMinutes * 60_000;
+      if (!persisted.batch && !persisted.requested && !idle) return;
+      this.running = this.run(persisted).catch(error => {
+        if (!this.abort.signal.aborted) this.onError(error);
+      }).finally(() => {
+        this.nextAttempt = Date.now() + retryInterval;
+        this.running = undefined;
+      });
+    } catch (error) {
+      this.nextAttempt = Date.now() + retryInterval;
+      this.onError(error);
+    }
+  }
+
+  private async run(state: ReturnType<Dreamer["state"]>) {
+    // Old proposal batches used the project's current origin rather than a frozen delivery identity.
+    let batch: Batch | undefined = state.batch ? JSON.parse(state.batch) : undefined;
+    if (batch?.schemaVersion !== 2) {
+      const evidence = this.evidence(state.through).filter(row => Number.isSafeInteger(row.revision) &&
+        row.revision > state.through).sort((left, right) => left.revision - right.revision).slice(0, evidenceLimit);
+      const eligible = evidence.filter(row => row.projectKey && evidenceRef.test(row.ref))
+        .map(row => ({ ...row, text: row.text.slice(0, 4_000) }));
+      const response = eligible.length ? await this.request(this.config, eligible, this.abort.signal) : { proposals: [] };
+      this.abort.signal.throwIfAborted();
+      batch = {
+        schemaVersion: 2,
+        through: evidence.at(-1)?.revision ?? state.through,
+        proposals: proposals(response, eligible, this.workstationUuid),
+        manual: state.requested > 0,
+      };
+      this.db.prepare("UPDATE memory_dream_state SET batch = ? WHERE singleton = 1").run(JSON.stringify(batch));
+    }
+    for (const proposal of batch.proposals) this.publish(proposal);
+    this.db.prepare(`UPDATE memory_dream_state SET through_revision = ?, requested = MAX(requested - ?, 0), batch = NULL,
+      last_run_at = ? WHERE singleton = 1`).run(batch.through, Number(batch.manual), new Date().toISOString());
+  }
+
+  async close() {
+    clearInterval(this.timer);
+    this.abort.abort();
+    await this.running;
+  }
+}

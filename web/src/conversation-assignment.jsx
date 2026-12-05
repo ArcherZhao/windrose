@@ -10,6 +10,7 @@ import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { MessageFooter } from "./components/ui/message.tsx";
 import { DispatchApproval, DispatchFailureStage, DispatchMessages, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
+import { ContextHistory } from "./context-inspector.jsx";
 import { CopyHandoffMaterial, HandoffHistory } from "./handoff-preview.jsx";
 import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
@@ -29,7 +30,7 @@ function highlightMatch(text, query) {
 
 export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, canQuote, onQuote, selectionFor, onResume, onSubmit, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, cancellingPath, cancelDisabled, dispatchUnavailable,
-  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate }) {
+  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, memoryAccess }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -89,6 +90,8 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             {" · "}{item.sourceRange ? "所选片段" : item.sourceRange === null ? "整段结果" : "当前版本无法核对范围"}</p>
           {item.sourceRange && typeof source.text === "string" && <HandoffHistory text={source.text} range={item.sourceRange} />}
         </>}
+        {memoryAccess && item.hasContext && <ContextHistory api={api} taskId={taskId}
+          assignmentId={item.assignmentId} state={item.state} access={memoryAccess} />}
         {item.hasMaterial && <FrozenMaterialHistory api={api} taskId={taskId} assignmentId={item.assignmentId}
           sourceLabel={materialSourceLabel} />}
         {forkSource ? <p className="muted">分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></p>

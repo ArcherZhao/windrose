@@ -20,12 +20,14 @@ import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, vali
   type SessionLookupProgress } from "./session-discovery.ts";
 import { decodeSessionCursor } from "./session-list-cursor.ts";
 import { ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
+import { toolEnvironment } from "./tool-environment.ts";
 import { isSupportedCodex, readCommandApproval, type ApprovalDecision, type ToolApproval } from "./approval.ts";
 
 export interface ToolCommand {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  privateEnvKeys?: readonly string[];
 }
 
 export function toolLaunchIdentity(tool: ToolCommand & { id: string }, environment: NodeJS.ProcessEnv = process.env) {
@@ -73,7 +75,7 @@ export interface ToolOptions extends SessionOptions {
   collectDiffs?: boolean;
   onSession?(sessionId: string): void;
   onReady?(): void;
-  onPromptAttempt?(): void;
+  onPromptAttempt?(cwd?: string): void;
   onPromptTerminal?(stopReason: string): void;
   onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
   onStage?(stage: ToolStage): void;
@@ -94,7 +96,7 @@ type Execution = {
   promptAttempted: boolean;
   turnEnded: boolean;
   resumeProgress?: ResumeProgress;
-  beginPrompt(sessionId: string): void;
+  beginPrompt(sessionId: string, cwd: string): void;
   endPrompt(stopReason: string): void;
   cancelSent?: true;
   agentName?: string;
@@ -216,9 +218,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
 ) => Promise<T>): Promise<T> {
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
   if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
-  const environment = { ...process.env, ...tool.env };
-  delete environment.WINDROSE_PROXY_SECRET;
-  delete environment.TESSERA_PROXY_SECRET;
+  const environment = toolEnvironment(tool);
   const processHandle = spawn(tool.command, tool.args, {
     cwd: options.cwd,
     env: environment,
@@ -241,9 +241,9 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
   const execution: Execution = {
     phase: "初始化", finishing: false, needsInteraction: false, promptAttempted: false, turnEnded: false,
-    beginPrompt(sessionId) {
+    beginPrompt(sessionId, cwd) {
       if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
-      options.onPromptAttempt?.();
+      options.onPromptAttempt?.(cwd);
       this.promptAttempted = true;
       promptSessionId = sessionId;
       if (unlimitedExecution) clearTimeout(timer);
@@ -360,7 +360,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     return await Promise.race([execute(), childError, deadline, stopped]);
   } catch (error) {
     const requiresCheck = execution.promptAttempted && !execution.turnEnded;
-    const stage = failureStageByPhase[execution.phase];
+    const stage = (error instanceof ToolFailure ? error.stage : undefined) ?? failureStageByPhase[execution.phase];
     if (error instanceof ToolAbortError) throw new ToolAbortError(error.message, requiresCheck, stage);
     const { needsInteraction, resumeProgress } = execution;
     const resumeFailure = stage === "resuming_session" && resumeProgress && options.onResumeFailure
@@ -438,10 +438,9 @@ export function listToolSessions(tool: ToolCommand, options: SessionOptions & { 
   });
 }
 
-async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, options: ToolOptions, execution: Execution) {
+async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, options: ToolOptions, execution: Execution, cwd: string) {
   const resume = options.resume!;
   const progress = execution.resumeProgress;
-  const cwd = realpathSync(options.cwd);
   const { previousCwd } = options;
   const sessionCapabilities = capabilities.sessionCapabilities;
   if (options.fork && !sessionCapabilities?.fork) throw new ToolFailure("工具当前未声明支持复制会话历史");
@@ -656,7 +655,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     options.onStage?.(options.resume ? "resuming_session" : "creating_session");
     const cwd = realpathSync(options.cwd);
     let setup = options.resume
-      ? await resumeToolSession(agent, capabilities, options, execution)
+      ? await resumeToolSession(agent, capabilities, options, execution, cwd)
       : await agent.request(methods.agent.session.new, { cwd, mcpServers: [] });
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
@@ -714,7 +713,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     options.onReady?.();
     options.onStage?.("running");
     execution.phase = "执行";
-    execution.beginPrompt(session.sessionId);
+    execution.beginPrompt(session.sessionId, cwd);
     const startedAt = performance.now();
     const boundaries: MessageBoundary[] = [];
     const seenIds = new Set<string>();

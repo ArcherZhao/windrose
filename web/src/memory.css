@@ -1,0 +1,99 @@
+.memory-capsule {
+  min-width: 0;
+  max-width: 16rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memory-badge {
+  margin-inline-start: auto;
+  min-width: 1.6em;
+  padding-inline: 0.35em;
+  border-radius: 1em;
+  background: var(--raised);
+  color: var(--muted);
+  text-align: center;
+}
+
+.context-inspector progress {
+  width: 100%;
+}
+
+.memory-center,
+.memory-editor,
+.memory-items {
+  display: grid;
+  gap: 0.85rem;
+  min-width: 0;
+}
+
+.memory-center section,
+.memory-items > li {
+  min-width: 0;
+  border: 1px solid var(--border);
+  padding: 0.8rem;
+  border-radius: 0.65rem;
+}
+
+.memory-center h2,
+.memory-center h3,
+.context-inspector h3 {
+  margin-block: 0.3rem 0.65rem;
+}
+
+.memory-center :where(p, li, dd, pre),
+.context-inspector :where(p, li, dd, pre),
+.memory-history :where(p, li, dd, pre) {
+  overflow-wrap: anywhere;
+}
+
+.memory-items {
+  list-style: none;
+  padding: 0;
+}
+
+.memory-row,
+.memory-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: start;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.memory-row > * {
+  min-width: 0;
+}
+
+.memory-tabs {
+  justify-content: start;
+}
+
+.memory-tabs .is-current {
+  font-weight: 650;
+  text-decoration: underline;
+}
+
+.memory-editor label {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.memory-editor textarea {
+  width: 100%;
+  min-height: 8rem;
+  font-family: ui-monospace, monospace;
+}
+
+.memory-evidence,
+.memory-history {
+  margin-block: 0.4rem;
+  min-width: 0;
+}
+
+.memory-center .handoff-text,
+.memory-evidence .handoff-text,
+.memory-history .handoff-text {
+  white-space: pre-wrap;
+}

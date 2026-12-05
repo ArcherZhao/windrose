@@ -169,6 +169,8 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   const needsModel = resuming && !catalogModelId;
   const chosenExtras = useMemo(() => Object.entries(extraValues).filter(([, value]) => value), [extraValues]);
   const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
+  const validatingInheritedSettings = resuming && !modelId && explicitSettings;
+  const expectedSessionModelId = validatingInheritedSettings ? guardedModelId : undefined;
   const waitingToPrefetch = checkingSession && !modelId && !open;
   const selectionLabels = useMemo(() => {
     const saved = modelChoices.get(draftKey);
@@ -197,8 +199,8 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues, chosenExtras, selectionLabels]);
 
   useLayoutEffect(() => {
-    onDraftSettings?.({ scope, modelId, reasoningEffort, sessionOptions: extraValues });
-  }, [onDraftSettings, scope, modelId, reasoningEffort, extraValues]);
+    onDraftSettings?.({ scope, modelId, reasoningEffort, expectedSessionModelId, sessionOptions: extraValues });
+  }, [onDraftSettings, scope, modelId, reasoningEffort, expectedSessionModelId, extraValues]);
 
   useEffect(() => {
     if (busy || waitingToPrefetch) return;
@@ -263,7 +265,6 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   const invalidExtras = catalog ? chosenExtras.filter(([id, value]) =>
     !optionAllows(extras.find(item => item.id === id), value)).map(([id]) => id) : [];
   const invalidSettings = invalidModel || invalidReasoning || invalidExtras.length > 0;
-  const validatingInheritedSettings = resuming && !modelId && explicitSettings;
   const unconfirmedInheritedModel = validatingInheritedSettings && !checkingSession &&
     (!guardedModelId || guardedModelId !== settings?.modelId);
   const validation = !explicitSettings ? "" : validatingInheritedSettings && sessionBusy
@@ -329,8 +330,7 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
     {contextHost && context && createPortal(<ComposerContextProgress context={context} />, contextHost)}
     {modelId && <input type="hidden" name="modelId" value={modelId} />}
     {reasoningEffort && <input type="hidden" name="reasoningEffort" value={reasoningEffort} />}
-    {validatingInheritedSettings && guardedModelId &&
-      <input type="hidden" name="expectedSessionModelId" value={guardedModelId} />}
+    {expectedSessionModelId && <input type="hidden" name="expectedSessionModelId" value={expectedSessionModelId} />}
     {chosenExtras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
     {open && <ComposerPopover anchor={trigger} aboveAnchor={inputRef} id={panelId} label="模型与推理设置" kind="model"
       className="model-picker-panel" onClose={close}>

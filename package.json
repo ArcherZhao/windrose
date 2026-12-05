@@ -12,6 +12,9 @@
     "build": "vite build web --base ./ --outDir ../dist --emptyOutDir",
     "test": "node --test",
     "test:browser": "playwright test scripts/browser --workers=1",
+    "memory:init": "node scripts/memory-init.ts",
+    "memory:migrate-legacy": "node scripts/memory-migrate-legacy.ts",
+    "memory:rekey-workstation": "node scripts/memory-rekey-workstation.ts",
     "smoke:tools": "node scripts/smoke-tools.ts",
     "smoke:workstation": "node scripts/smoke-workstation.ts"
   },
@@ -23,8 +26,10 @@
     "@agentclientprotocol/sdk": "2.9.1",
     "@fastify/static": "10.1.12",
     "ai": "7.0.187",
+    "diff": "9.0.0",
     "fastify": "5.12.8",
-    "web-push": "4.0.0"
+    "web-push": "4.0.0",
+    "yaml": "2.8.3"
   },
   "devDependencies": {
     "@base-ui/react": "1.9.0",

@@ -8,31 +8,39 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { RequestError } from "./request-error.ts";
+import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath } from "./request-input.ts";
+import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewPath, memoryMutationPaths,
+  memoryReadPaths, newContextPath } from "./routes/memory.ts";
 
 type Connection = { origin: string; credentialsFile: string };
 export type RemoteWorkstationConfig = Connection | null | undefined;
 const instanceIdPattern = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const prefix = "/w/:instanceId";
-export const localWorkstationImagePath = `${prefix}/api/projects/:id/input-images`;
+const imageUploadPaths = [imageUploadPath, boundWorkstationPath(imageUploadPath)];
+export const isImageUploadRoute = (route: string | undefined) => route !== undefined &&
+  imageUploadPaths.some(path => route === path || route === prefix + path);
 const directoryPath = "/api/remote-workstations";
 const bindingHeader = "x-windrose-target-binding";
 const taskEventsPath = "/api/tasks/:id/events";
 const eventStreamType = /^text\/event-stream(?:\s*;|$)/i;
 
-// The relay exposes the workspace's existing browser API, not an arbitrary upstream path.
+const dispatchRoutes = ["/api/tasks", newContextPath, ...assignmentModes.flatMap(mode => {
+  const path = assignmentPath(":id", mode);
+  return [path, path + "/context"];
+})];
+
+// The relay forwards explicit browser routes, including aliases the receiving workstation must verify.
 const workspaceRoutes = {
   GET: ["/api/bootstrap", "/api/overview", "/api/queue/needs-check", "/api/queue/session",
     "/api/projects/:id/files", "/api/tools/:id/status", "/api/tasks/:id/status",
-    "/api/tasks/:id", "/api/commands/:requestId", "/api/sessions", "/api/tool-options", "/api/push",
+    "/api/tasks/:id", commandReceiptPath, boundWorkstationPath(commandReceiptPath), "/api/sessions", "/api/tool-options", "/api/push",
     "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",
     "/api/tasks/:id/assignments/:assignmentId/material",
-    "/api/tasks/:id/results/:resultId/material-candidates"],
-  POST: ["/api/tools/:id/preferences", "/api/task-history/search", "/api/tasks", "/api/tasks/:id/assignments",
-    "/api/tasks/:id/assignments/recent",
-    "/api/tasks/:id/assignments/excerpt", "/api/tasks/:id/assignments/material", "/api/tasks/:id/assignments/fork",
+    "/api/tasks/:id/results/:resultId/material-candidates", assignmentContextPath, ...memoryReadPaths],
+  POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
     "/api/assignments/:id/cancel", "/api/assignments/:id/stop", "/api/assignments/:id/resolve",
     "/api/push/subscriptions", "/api/push/subscriptions/revoke", "/api/project-management/projects",
-    "/api/project-management/projects/:id", "/api/project-management/discover"],
+    "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths],
 } as const;
 
 export function isLocalWorkstationRoute(url: string | undefined) {
@@ -205,6 +213,8 @@ async function forward(connection: Connection, route: string, request: Workspace
   if (queryOffset >= 0) url.search = request.url.slice(queryOffset);
   const headers: OutgoingHttpHeaders = { Authorization: await authorization(connection),
     Accept: streamingShutdown ? "text/event-stream" : "application/json" };
+  const expectedWorkstation = request.headers[expectedWorkstationHeader];
+  if (expectedWorkstation !== undefined) headers[expectedWorkstationHeader] = expectedWorkstation;
   let payload: Buffer | undefined;
   if (request.method === "POST") {
     headers.Origin = connection.origin;
@@ -296,10 +306,11 @@ export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteW
   app.register(async uploads => {
     uploads.addContentTypeParser(["image/png", "image/jpeg"], { parseAs: "buffer", bodyLimit: inputImageByteLimit },
       (_request, data, done) => done(null, data));
-    uploads.post<{ Params: Record<string, string> }>(localWorkstationImagePath, {
-      onRequest: [requireBinding, async (_request, reply) => { reserveImageUpload(reply); }],
-      bodyLimit: inputImageByteLimit, handlerTimeout: 30_000,
-    },
-      (request, reply) => forward(requireConnection(config), localWorkstationImagePath.slice(prefix.length), request, reply));
+    for (const route of imageUploadPaths) {
+      uploads.post<{ Params: Record<string, string> }>(prefix + route, {
+        onRequest: [requireBinding, async (_request, reply) => { reserveImageUpload(reply); }],
+        bodyLimit: inputImageByteLimit, handlerTimeout: 30_000,
+      }, (request, reply) => forward(requireConnection(config), route, request, reply));
+    }
   });
 }

@@ -102,7 +102,7 @@ function splitsPair(text, offset) {
   return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
 }
 
-function TextPages({ text, range }) {
+export function TextPages({ text, range }) {
   const first = range?.start ?? 0;
   const last = range?.end ?? text.length;
   const [starts, setStarts] = useState([first]);

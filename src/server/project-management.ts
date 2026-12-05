@@ -2,9 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "../tools/working-directory.ts";
 import { RequestError } from "./request-error.ts";
-import type { Store } from "./store.ts";
+import type { ProjectRegistration, Store } from "./store.ts";
 
-export type Project = { id: string; name: string; cwd: string; previousCwd?: string; previousId?: string };
+export type Project = { id: string; name: string; cwd: string; previousCwd?: string; previousId?: string; memoryKey?: string };
 type RegisteredProject = Project & { archived?: true; source: "config" | "managed"; directoryIdentity?: string };
 
 function observeManagedDirectory(project: RegisteredProject) {
@@ -73,6 +73,44 @@ function reservedDirectoryError(owner: RegisteredProject, status: number) {
     status === 409 ? "PROJECT_DIRECTORY_RESERVED" : undefined);
 }
 
+export function registeredProjects(config: Project[], registrations: ProjectRegistration[]): RegisteredProject[] {
+  const overrides = new Map(registrations.filter(row => row.cwd === null).map(row => [row.id, row]));
+  const projects: RegisteredProject[] = config.map(project => {
+    const override = overrides.get(project.id);
+    return {
+      ...project, name: override?.name ?? project.name, source: "config",
+      ...(override?.archived ? { archived: true } : {}),
+    };
+  });
+  for (const row of registrations) {
+    if (row.cwd === null || row.name === null) continue;
+    projects.push({
+      id: row.id, name: row.name, cwd: row.cwd, source: "managed",
+      ...(row.archived ? { archived: true } : {}),
+      ...(row.directoryIdentity ? { directoryIdentity: row.directoryIdentity } : {}),
+    });
+  }
+  return projects;
+}
+
+export function requireActiveProject(projects: RegisteredProject[], id: string, allowPreviousId = false) {
+  const project = projects.find(item => item.id === id || (allowPreviousId && item.previousId === id));
+  if (!project) throw new RequestError(400, "请选择已登记的项目");
+  if (project.archived) throw new RequestError(400, "项目已归档，请恢复后再派发");
+  if (project.source === "managed" && !project.directoryIdentity) {
+    throw new RequestError(400, "旧项目需在项目管理中确认目录身份后再继续");
+  }
+  if (!directoryStillRegistered(project)) {
+    throw new RequestError(400, "项目目录不可用或已指向其他位置");
+  }
+  const reserved = managedReservationConflict(project, projects);
+  if (reserved) throw reservedDirectoryError(reserved, 400);
+  if (activeCrossSourceConflict(project, projects)) {
+    throw new RequestError(400, "该目录存在两个启用的项目，请先归档其中一项");
+  }
+  return project;
+}
+
 export class ProjectCatalog {
   private readonly config: Project[];
   private readonly store: Store;
@@ -101,43 +139,11 @@ export class ProjectCatalog {
   }
 
   list(): RegisteredProject[] {
-    const registrations = this.store.projectRegistrations();
-    const overrides = new Map(registrations.filter(row => row.cwd === null).map(row => [row.id, row]));
-    const projects: RegisteredProject[] = this.config.map(project => {
-      const override = overrides.get(project.id);
-      return {
-        ...project, name: override?.name ?? project.name, source: "config",
-        ...(override?.archived ? { archived: true } : {}),
-      };
-    });
-    for (const row of registrations) {
-      if (row.cwd === null || row.name === null) continue;
-      projects.push({
-        id: row.id, name: row.name, cwd: row.cwd, source: "managed",
-        ...(row.archived ? { archived: true } : {}),
-        ...(row.directoryIdentity ? { directoryIdentity: row.directoryIdentity } : {}),
-      });
-    }
-    return projects;
+    return registeredProjects(this.config, this.store.projectRegistrations());
   }
 
   requireActive(id: string, allowPreviousId = false) {
-    const projects = this.list();
-    const project = projects.find(item => item.id === id || (allowPreviousId && item.previousId === id));
-    if (!project) throw new RequestError(400, "请选择已登记的项目");
-    if (project.archived) throw new RequestError(400, "项目已归档，请恢复后再派发");
-    if (project.source === "managed" && !project.directoryIdentity) {
-      throw new RequestError(400, "旧项目需在项目管理中确认目录身份后再继续");
-    }
-    if (!directoryStillRegistered(project)) {
-      throw new RequestError(400, "项目目录不可用或已指向其他位置");
-    }
-    const reserved = managedReservationConflict(project, projects);
-    if (reserved) throw reservedDirectoryError(reserved, 400);
-    if (activeCrossSourceConflict(project, projects)) {
-      throw new RequestError(400, "该目录存在两个启用的项目，请先归档其中一项");
-    }
-    return project;
+    return requireActiveProject(this.list(), id, allowPreviousId);
   }
 
   defaultProject() {

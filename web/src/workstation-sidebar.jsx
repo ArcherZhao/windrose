@@ -1,4 +1,5 @@
 import React, { useContext, useEffect, useRef, useState } from "react";
+import Brain from "lucide-react/icons/brain";
 import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
@@ -109,13 +110,13 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
   </details>;
 }
 
-export function WorkstationSidebar({ open, toolsPage, taskId, projectNames, toolNames, bootstrap, connection,
+export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
   onQueueToggle, overviewQueuedCount }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
-  const { newTaskLink, taskLink, toolsLink } = workstation;
+  const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const groups = new Map();
   for (const entry of bootstrap?.tasks ?? []) {
     const project = projectNames.get(entry.projectId) ?? entry.projectId;
@@ -143,13 +144,17 @@ export function WorkstationSidebar({ open, toolsPage, taskId, projectNames, tool
         </button>
         <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
           onClick={event => followLink(event, onNewTask)}
-          aria-current={!overviewActive && !taskId && !toolsPage ? "page" : undefined}>
+          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage ? "page" : undefined}>
           <Plus size={16} aria-hidden="true" />新任务
         </a>
         <a href={toolsLink} className={`tools-nav${toolsPage ? " is-current" : ""}`}
           aria-current={toolsPage ? "page" : undefined} onClick={event => onNavigate(event, null, true)}>
           <Wrench size={16} aria-hidden="true" />工具
         </a>
+        {onOpenMemory && <a href={memoryLink} className={`tools-nav${memoryPage ? " is-current" : ""}`}
+          aria-current={memoryPage ? "page" : undefined} onClick={event => followLink(event, onOpenMemory)}>
+          <Brain size={16} aria-hidden="true" />记忆{inboxCount > 0 && <span className="memory-badge" aria-label={`${inboxCount} 条待审`}>{inboxCount}</span>}
+        </a>}
         {onManageProjects && <button type="button" className="tools-nav project-manager-trigger" aria-haspopup="dialog"
           onClick={onManageProjects}><FolderOpen size={16} aria-hidden="true" />项目管理</button>}
         <button ref={historyButtonRef} type="button" className="quiet task-history-trigger" aria-haspopup="dialog"

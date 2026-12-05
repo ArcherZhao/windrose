@@ -6,6 +6,10 @@ export const input = (page: Page) => page.getByRole("textbox", { name: "指令",
 export const send = (page: Page) => page.getByRole("button", { name: "提交派发", exact: true });
 export const sessionMode = (page: Page) => page.getByRole("combobox", { name: "会话方式", exact: true });
 
+export function isBoundRequest(url: string | URL, path: string) {
+  return /^\/api\/workstations\/[a-f\d-]+(\/api\/.*)$/i.exec(new URL(url).pathname)?.[1] === path;
+}
+
 export async function submit(page: Page, instruction: string) {
   await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
   await input(page).fill(instruction);

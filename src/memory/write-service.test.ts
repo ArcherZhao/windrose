@@ -1,0 +1,812 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync,
+  symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import test, { type TestContext } from "node:test";
+import { rekeyWorkstation } from "../../scripts/memory-rekey-workstation.ts";
+import { acquireProcessLock } from "../process-lock.ts";
+import { RequestError } from "../server/request-error.ts";
+import { Store } from "../server/store.ts";
+import { readMemoryConfig } from "./config.ts";
+import { Dreamer } from "./dreamer.ts";
+import { parseIntentions } from "./markdown-store.ts";
+import { getProjectIdentity } from "./project-key.ts";
+import { rootOwner } from "./root-owner.ts";
+import { abandonMemoryWrite, bytesHash, inspectMemoryWrite, requestDigest } from "./write-intent.ts";
+import { MemoryWriteService } from "./write-service.ts";
+
+const actor = "owner";
+const items = "/api/memory/items";
+const clips = "/api/memory/evidence/clip";
+const user = "system/USER.md";
+const projectPath = "projects/shared~phase2/facts/current.md";
+function fixture(t: TestContext) {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-memory-write-"));
+  const database = join(directory, "main.sqlite");
+  const root = join(directory, "memory");
+  const backupRoot = join(directory, "backups");
+  const store = new Store(database);
+  const db = store.memoryWriteDatabase();
+  const identity = store.memoryIdentity();
+  const project = getProjectIdentity({ id: "project", cwd: directory, memoryKey: "phase2" }, identity.workstationUuid);
+  const errors: unknown[] = [];
+  const baseOptions = {
+    db, root, backupRoot, identity, readOnly: false, isIdle: () => true,
+    dreaming: readMemoryConfig(undefined, directory).dreaming,
+    project: (key: string) => key === project.key ? project : undefined,
+    evidence: () => [], onError: (error: unknown) => errors.push(error),
+  };
+  const services: MemoryWriteService[] = [];
+  t.after(async () => {
+    await Promise.all(services.map(service => service.close()));
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+    assert.deepEqual(errors, []);
+  });
+  function open(options: Partial<ConstructorParameters<typeof MemoryWriteService>[0]> = {}) {
+    const service = new MemoryWriteService({ ...baseOptions, ...options });
+    services.push(service);
+    return service;
+  }
+  return { directory, database, root, backupRoot, store, db, identity, project, baseOptions, open };
+}
+
+function file(root: string, path: string) {
+  return readFileSync(join(root, path), "utf8");
+}
+
+function blocked(code: string) {
+  return (error: unknown) => error instanceof RequestError && error.errorCode === code;
+}
+
+function abortReceipt(db: ReturnType<Store["memoryWriteDatabase"]>, requestId: string) {
+  db.exec(`CREATE TRIGGER hold_receipt BEFORE INSERT ON command_receipts
+    WHEN NEW.request_id = '${requestId}' BEGIN SELECT RAISE(ABORT, 'interrupted before receipt'); END;`);
+}
+
+function record(id: string, ref?: string) {
+  return `---\nid: ${id}\nkind: fact\nscope: project:shared~phase2\nstatus: active\ntrust: ${ref ? "tool_output" : "user_explicit"}\n` +
+    (ref ? `confidence: 0.7\nevidence_refs:\n  - "${ref}"\n` : "") + "---\n# 项目事实\n\n保存已有证据。\n";
+}
+
+for (const legacyPath of ["intentions/active.yaml", "skills/retained/SKILL.md"]) {
+  test(`首次保存事实不会注册未认领条目 ${legacyPath}`, t => {
+    const { root, open } = fixture(t);
+    const service = open();
+    const content = legacyPath.startsWith("intentions/")
+      ? "- id: retained\n  scope: project:shared~phase2\n  intent: 仍需认领\n  trigger: {type: project_open}\n"
+      : "---\nname: 仍需认领\nscope: project:shared~phase2\n---\n原技能。\n";
+    const filename = join(root, legacyPath);
+    mkdirSync(dirname(filename), { recursive: true });
+    writeFileSync(filename, content);
+
+    assert.throws(() => service.execute(actor, "initial-fact", items, {
+      path: projectPath, expectedEtag: null, content: record("unrelated-fact"),
+    }), blocked("MEMORY_PROJECT_MISMATCH"));
+    assert.equal(file(root, legacyPath), content);
+    assert.equal(existsSync(join(root, projectPath)), false);
+    assert.equal(existsSync(join(root, "projects/shared~phase2/project.meta.json")), false);
+  });
+}
+
+test("其他项目未认领的意图不阻止首次保存选中的项目技能", t => {
+  const { root, open } = fixture(t);
+  const service = open();
+  const intentions = "- id: retained\n  scope: project:shared~other\n  intent: 其他项目\n  trigger: {type: project_open}\n";
+  mkdirSync(join(root, "intentions"), { recursive: true });
+  writeFileSync(join(root, "intentions/active.yaml"), intentions);
+
+  const saved = service.execute(actor, "initial-skill", items, {
+    path: "skills/selected/SKILL.md", expectedEtag: null,
+    content: "---\nname: 本次选中\nscope: project:shared~phase2\n---\n新技能。\n",
+  });
+  assert.equal(saved.status, 201);
+  assert.equal(file(root, "intentions/active.yaml"), intentions);
+  assert.deepEqual(JSON.parse(file(root, "projects/shared~phase2/project.meta.json")), { kind: "shared", memoryKey: "phase2" });
+});
+
+test("同物理根单主库写入，Git 仅本地忽略所有权，OCC 与命令收据共用键", t => {
+  const sample = fixture(t);
+  const { root, directory, db, store, open } = sample;
+  mkdirSync(root);
+  execFileSync("git", ["-C", root, "init", "-q"]);
+  const write = open();
+  const alias = join(directory, "alias");
+  symlinkSync(root, alias, "dir");
+  const foreign = new Store(":memory:");
+  t.after(() => foreign.close());
+  const foreignOptions = { db: foreign.memoryWriteDatabase(), root: alias, identity: foreign.memoryIdentity() };
+  assert.throws(() => open(foreignOptions), blocked("MEMORY_OWNER_MISMATCH"));
+  assert.equal(open({ ...foreignOptions, readOnly: true }).writable, false);
+  const status = execFileSync("git", ["-C", root, "status", "--short"], { encoding: "utf8" });
+  assert.equal(status, "");
+  assert.match(file(root, ".git/info/exclude"), /^\/\.windrose-local\/$/m);
+  assert.equal(rootOwner(root)?.dbUuid, sample.identity.dbUuid);
+
+  const create = { path: user, expectedEtag: null, content: "原版\n" };
+  const response = write.execute(actor, "create", items, create);
+  assert.equal(response.status, 201);
+  const updated = { path: user, expectedEtag: response.body.etag, content: "新版\n" };
+  assert.equal(write.execute(actor, "update", items, updated).status, 200);
+  assert.deepEqual(write.execute(actor, "create", items, create), response);
+  assert.equal(file(root, user), "新版\n");
+  assert.throws(() => write.execute(actor, "create", items, updated), blocked("MEMORY_KEY_CONFLICT"));
+  const conflict = write.execute(actor, "stale", items, { ...updated, content: "旧编辑\n" });
+  assert.equal(conflict.body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.deepEqual(write.execute(actor, "stale", items, { ...updated, content: "旧编辑\n" }), conflict);
+  assert.throws(() => store.command(actor, "update", "/test", {}, () => ({ status: 200, body: {} })), RequestError);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memory_write_resources").get()?.count, 0);
+});
+
+test("项目首次写原子备齐身份元数据，失配和硬链接防覆盖，可标为过时", t => {
+  const { root, open } = fixture(t);
+  const service = open();
+  const body = { path: projectPath, expectedEtag: null, content: record("fact-current") };
+  const response = service.execute(actor, "new", items, body);
+  assert.equal(response.status, 201);
+  const metaPath = "projects/shared~phase2/project.meta.json";
+  assert.deepEqual(JSON.parse(file(root, metaPath)), { kind: "shared", memoryKey: "phase2" });
+  const supersede = service.execute(actor, "retire", "/api/memory/items/fact-current/supersede", {
+    expectedEtag: response.body.etag,
+  });
+  assert.equal(supersede.status, 200);
+  assert.match(file(root, projectPath), /status: superseded\n/);
+  assert.match(file(root, projectPath), /valid_until: \d{4}-/);
+  writeFileSync(join(root, metaPath), '{"kind":"shared","memoryKey":"other"}');
+  assert.throws(() => service.execute(actor, "overwrite", items, {
+    ...body, expectedEtag: supersede.body.etag,
+  }), blocked("MEMORY_PROJECT_MISMATCH"));
+
+  const privatePath = join(root, "private");
+  writeFileSync(privatePath, "私密");
+  mkdirSync(join(root, "system"));
+  symlinkSync(privatePath, join(root, user));
+  const conflict = service.execute(actor, "alias", items, { path: user, content: "改写", expectedEtag: bytesHash("私密") });
+  assert.equal(conflict.body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.equal(file(root, "private"), "私密");
+  unlinkSync(join(root, user));
+  linkSync(privatePath, join(root, user));
+  const hardlinkConflict = service.execute(actor, "hardlink", items, { path: user, content: "改写", expectedEtag: bytesHash("私密") });
+  assert.equal(hardlinkConflict.body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.equal(file(root, "private"), "私密");
+});
+
+test("Phase A 持久化摘录后终止，过期源不参与重放，迁移同一物理根身份可恢复", async t => {
+  const { root, directory, store, db, open } = fixture(t);
+  const writer = open();
+  let reads = 0;
+  const input = { taskId: "task", resultId: "result", candidateId: "candidate" };
+  const source = () => {
+    reads++;
+    if (reads > 1) throw new Error("候选过期");
+    return { content: "已选 diff\n", trust: "local_code" as const };
+  };
+  db.exec(`CREATE TRIGGER hold_applying BEFORE UPDATE ON memory_write_intents
+    WHEN NEW.state = 'applying' BEGIN SELECT RAISE(ABORT, 'interrupted before write'); END;`);
+  assert.throws(() => writer.execute(actor, "clip-id", clips, input, source), /interrupted before write/);
+  assert.equal(existsSync(join(root, "l0/external.jsonl")), false);
+  assert.match(String(db.prepare("SELECT plan FROM memory_write_intents").get()?.plan), /已选 diff/);
+  assert.throws(() => store.command(actor, "clip-id", "/test", {}, () => ({ status: 200, body: {} })),
+    blocked("MEMORY_COMMAND_RESERVED"));
+  db.exec("DROP TRIGGER hold_applying");
+  const destination = join(directory, "relocated");
+  renameSync(root, destination);
+  const moved = open({ root: destination });
+  moved.start();
+  const receipt = moved.execute(actor, "clip-id", clips, input, source);
+  assert.equal(receipt.status, 201);
+  assert.equal(reads, 1);
+  assert.equal(moved.clipText(String(receipt.body.evidenceRef)), "已选 diff\n");
+  assert.equal(file(destination, "l0/external.jsonl").trim().split("\n").length, 1);
+  assert.equal(db.prepare("SELECT plan FROM memory_write_intents").get()?.plan, null);
+});
+
+test("摘录候选到期前未受理时同键保存拒绝回执，后到原请求不再读取候选", t => {
+  const { root, db, open } = fixture(t);
+  const writer = open();
+  const input = { taskId: "task", resultId: "result", candidateId: "candidate" };
+  const digest = requestDigest(clips, input);
+  assert.deepEqual(inspectMemoryWrite(db, actor, "expired", digest), { state: "unconfirmed" });
+  const response = writer.execute(actor, "expired", clips, input, () => {
+    throw new RequestError(404, "工具差异片段已失效", "MEMORY_EVIDENCE_MISSING");
+  });
+  assert.deepEqual(response, { status: 404, body: { error: "工具差异片段已失效", errorCode: "MEMORY_EVIDENCE_MISSING" } });
+  assert.deepEqual(inspectMemoryWrite(db, actor, "expired", digest), { state: "settled", receipt: response });
+  assert.deepEqual(writer.execute(actor, "expired", clips, input, () => assert.fail("不应再次读取候选")), response);
+  assert.throws(() => inspectMemoryWrite(db, actor, "expired", requestDigest(clips, {})), blocked("MEMORY_KEY_CONFLICT"));
+  assert.equal(existsSync(join(root, "l0/external.jsonl")), false);
+});
+
+test("显式终止先返回已有回执或活动意图，只有查无原键时原子留存终止回执", t => {
+  const { root, db, open } = fixture(t);
+  const writer = open();
+  const input = { content: "唯一可保存的原文" };
+  const digest = requestDigest(clips, input);
+  abortReceipt(db, "active");
+  assert.throws(() => writer.execute(actor, "active", clips, input), /interrupted before receipt/);
+  const activeState = inspectMemoryWrite(db, actor, "active", digest);
+  assert.deepEqual(activeState, { state: "applying" });
+  assert.deepEqual(abandonMemoryWrite(db, actor, "active", digest), activeState);
+  db.exec("DROP TRIGGER hold_receipt");
+  const success = writer.execute(actor, "active", clips, input);
+  assert.equal(success.status, 201);
+  assert.deepEqual(abandonMemoryWrite(db, actor, "active", digest), { state: "settled", receipt: success });
+  const terminal = abandonMemoryWrite(db, actor, "late", digest);
+  assert.equal(terminal.state, "settled");
+  assert.equal(terminal.receipt.body.errorCode, "MEMORY_WRITE_ABANDONED");
+  assert.deepEqual(writer.execute(actor, "late", clips, input, () => assert.fail("终止后不应再开始写入")), terminal.receipt);
+  assert.deepEqual(abandonMemoryWrite(db, actor, "late", digest), terminal);
+  assert.equal(file(root, "l0/external.jsonl").trim().split("\n").length, 1);
+});
+
+test("同一主库切到只读后允许重放已结清回执，拒绝新写和未完成写入", t => {
+  const { root, db, open } = fixture(t);
+  const writer = open();
+  const input = { content: "原文只写一次" };
+  const settled = writer.execute(actor, "script-2026-01", clips, input);
+  db.exec(`CREATE TRIGGER hold_readonly BEFORE UPDATE ON memory_write_intents
+    WHEN NEW.state = 'applying' BEGIN SELECT RAISE(ABORT, 'interrupted before write'); END;`);
+  const unfinished = { content: "仍待写入的正文" };
+  assert.throws(() => writer.execute(actor, "original-pending", clips, unfinished), /interrupted before write/);
+  db.exec("DROP TRIGGER hold_readonly");
+
+  const readonly = open({ readOnly: true });
+  assert.deepEqual(readonly.execute(actor, "script-2026-01", clips, input), settled);
+  assert.throws(() => readonly.execute(actor, "script-2026-01", clips, unfinished), blocked("MEMORY_KEY_CONFLICT"));
+  assert.throws(() => readonly.execute(actor, "original-pending", clips, unfinished), blocked("MEMORY_READ_ONLY"));
+  assert.throws(() => readonly.execute(actor, "new", clips, unfinished), blocked("MEMORY_READ_ONLY"));
+  assert.equal(inspectMemoryWrite(db, actor, "original-pending", requestDigest(clips, unfinished)).state, "pending");
+  assert.deepEqual(file(root, "l0/external.jsonl").trim().split("\n").map(line => JSON.parse(line).content), [input.content]);
+});
+
+test("落盘后无法确认的外部抢写保留备份及资源，人工结清保存原回执", t => {
+  const { root, open, db } = fixture(t);
+  const writer = open();
+  writer.execute(actor, "initial", items, { path: user, expectedEtag: null, content: "原始版本" });
+  const body = { path: user, expectedEtag: bytesHash("原始版本"), content: "Windrose 版本" };
+  abortReceipt(db, "interrupted");
+  assert.throws(() => writer.execute(actor, "interrupted", items, body), /interrupted before receipt/);
+  assert.equal(file(root, user), "Windrose 版本");
+  db.exec("DROP TRIGGER hold_receipt");
+  writeFileSync(join(root, user), "外部版本");
+  const review = writer.execute(actor, "interrupted", items, body);
+  assert.equal(review.body.errorCode, "MEMORY_WRITE_NEEDS_REVIEW");
+  assert.deepEqual(writer.execute(actor, "interrupted", items, body), review);
+  assert.equal(writer.overview().writeIntents[0].backupAvailable, true);
+  assert.throws(() => writer.execute(actor, "compete", items, {
+    path: user, expectedEtag: bytesHash("外部版本"), content: "竞争版本",
+  }), blocked("MEMORY_RESOURCE_RESERVED"));
+  const resolve = "/api/memory/write-intents/interrupted/resolve";
+  assert.throws(() => writer.execute(actor, "verify", resolve, { resolution: "applied" }), blocked("MEMORY_INTENT_NOT_APPLIED"));
+  const conclusion = writer.execute(actor, "resolve", resolve, { resolution: "keep_current" });
+  assert.equal(conclusion.status, 200);
+  assert.deepEqual(writer.execute(actor, "resolve", resolve, { resolution: "keep_current" }), conclusion);
+  const original = writer.execute(actor, "interrupted", items, body);
+  assert.equal(original.body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.equal(file(root, user), "外部版本");
+  assert.deepEqual(writer.overview().writeIntents, []);
+});
+
+test("摘录损坏尾行保持原样，跨机同请求键产生独立证据", t => {
+  const { root, directory, open } = fixture(t);
+  const writer = open();
+  const first = writer.execute(actor, "same", clips, { content: "来源一" });
+  const foreignStore = new Store(":memory:");
+  t.after(() => foreignStore.close());
+  const foreignRoot = join(directory, "foreign");
+  mkdirSync(join(foreignRoot, "l0"), { recursive: true });
+  copyFileSync(join(root, "l0/external.jsonl"), join(foreignRoot, "l0/external.jsonl"));
+  const other = open({ root: foreignRoot, db: foreignStore.memoryWriteDatabase(), identity: foreignStore.memoryIdentity() });
+  const second = other.execute(actor, "same", clips, { content: "来源二" });
+  assert.notEqual(second.body.operationId, first.body.operationId);
+  assert.equal(other.clipText(String(first.body.evidenceRef)), "来源一");
+  assert.equal(other.clipText(String(second.body.evidenceRef)), "来源二");
+  const broken = file(root, "l0/external.jsonl") + '{"partial":';
+  writeFileSync(join(root, "l0/external.jsonl"), broken);
+  const review = writer.execute(actor, "damaged", clips, { content: "稍后追加" });
+  assert.equal(review.body.errorCode, "MEMORY_WRITE_NEEDS_REVIEW");
+  assert.equal(file(root, "l0/external.jsonl"), broken);
+  assert.equal(writer.execute(actor, "resolve-damaged", "/api/memory/write-intents/damaged/resolve",
+    { resolution: "keep_current" }).status, 200);
+  assert.equal(file(root, "l0/external.jsonl"), broken);
+  const invalidUtf8 = Buffer.concat([Buffer.from(broken), Buffer.from([255])]);
+  writeFileSync(join(root, "l0/external.jsonl"), invalidUtf8);
+  assert.equal(writer.execute(actor, "damaged-utf8", clips, { content: "稍后追加" }).body.errorCode,
+    "MEMORY_WRITE_NEEDS_REVIEW");
+  assert.deepEqual(readFileSync(join(root, "l0/external.jsonl")), invalidUtf8);
+});
+
+test("意图列表按条目返回，完整文件和编辑前后的项目身份分别校验", t => {
+  const { root, open } = fixture(t);
+  const writer = open();
+  const path = "intentions/active.yaml";
+  const shared = [
+    "- id: general",
+    "  intent: 全局正文",
+    "  trigger: { type: project_open }",
+    "",
+  ].join("\n");
+  const original = shared + [
+    "- id: confidential",
+    "  scope: project:shared~phase2",
+    "  intent: 私有项目正文",
+    "  trigger: { type: project_open }",
+    "",
+  ].join("\n");
+  const result = writer.execute(actor, "intent-create", items, { path, expectedEtag: null, content: original });
+  assert.equal(result.status, 201);
+  const [general, confidential] = parseIntentions(path, original);
+  assert.equal(general.etag, bytesHash(original));
+  assert.match(general.content, /全局正文/);
+  assert.doesNotMatch(general.content, /私有项目正文/);
+  assert.doesNotMatch(confidential.content, /全局正文/);
+  assert.equal(writer.readFile(path)?.content, original);
+  assert.throws(() => writer.readFile(path, "shared~other"), blocked("MEMORY_PROJECT_SCOPE"));
+  assert.equal(open({ readOnly: true }).readFile(path, "shared~phase2")?.etag, general.etag);
+  assert.equal(writer.readFile("system/USER.md"), undefined);
+  assert.throws(() => writer.readFile(".windrose-local/owner.json"), blocked("MEMORY_CONTENT_INVALID"));
+  const retired = writer.execute(actor, "intent-retire", "/api/memory/items/confidential/supersede",
+    { path, expectedEtag: result.body.etag });
+  assert.equal(retired.status, 200);
+  const updated = file(root, path);
+  assert.match(updated, /全局正文/);
+  assert.match(updated, /status: superseded/);
+  writeFileSync(join(root, "projects/shared~phase2/project.meta.json"), "{}");
+  assert.throws(() => writer.readFile(path), blocked("MEMORY_PROJECT_MISMATCH"));
+  assert.throws(() => writer.execute(actor, "intent-remove", items,
+    { path, expectedEtag: retired.body.etag, content: shared }), blocked("MEMORY_PROJECT_MISMATCH"));
+  assert.equal(file(root, path), updated);
+});
+
+test("同名意图跨项目共存，编辑和标为过时只改动指定作用域", t => {
+  const { root, directory, identity, project, open } = fixture(t);
+  const another = getProjectIdentity({ id: "another", cwd: directory, memoryKey: "another" }, identity.workstationUuid);
+  const writer = open({ project: key => [project, another].find(item => item.key === key) });
+  const path = "intentions/active.yaml";
+  const intent = (idea: string, scope: string, id = "shared-id") =>
+    `- id: ${id}\r\n  intent: ${idea}\r\n  scope: project:${scope}\r\n  trigger: {type: project_open}\r\n`;
+  const current = intent("项目甲", project.key);
+  const other = intent("项目乙", another.key);
+  const unrelated = intent("可单独编辑", project.key, "unrelated");
+  const oldScope = "git~historical~a1a1a1a1a1a1";
+  const retained = "# 保留旧原件和注释\r\n" + intent("旧意图 # 保留行内注释", oldScope) +
+    intent("另一个保留条目", oldScope, "old-only");
+  const created = writer.execute(actor, "scoped-intents", items, {
+    path, expectedEtag: null, content: current + other + unrelated,
+  });
+  assert.equal(created.status, 201);
+  const globalConflict = "- id: shared-id\n  intent: 与项目冲突\n  trigger: {type: project_open}\n";
+  assert.equal(writer.execute(actor, "global-intent-collision", items, {
+    path, expectedEtag: created.body.etag, content: current + other + unrelated + globalConflict,
+  }).body.errorCode, "MEMORY_CONTENT_INVALID");
+  const original = current + other + unrelated + retained;
+  writeFileSync(join(root, path), original);
+  const raw = writer.readFile(path, project.key, "unrelated");
+  assert.ok(raw);
+  assert.match(raw.content, /可单独编辑/u);
+  assert.doesNotMatch(raw.content, /项目乙|旧意图/u);
+  assert.equal(raw.etag, bytesHash(original));
+  const edited = writer.execute(actor, "edit-one-intent", items, {
+    path, expectedEtag: raw.etag, intentionId: "unrelated", scope: `project:${project.key}`,
+    content: raw.content.replace("可单独编辑", "已单独编辑"),
+  });
+  assert.equal(edited.status, 200);
+  const updated = file(root, path);
+  assert.ok(updated.startsWith(current + other));
+  assert.ok(updated.endsWith(retained));
+  assert.match(updated, /已单独编辑/u);
+  const retirePath = "/api/memory/items/shared-id/supersede";
+  const ambiguous = { path, expectedEtag: edited.body.etag };
+  assert.throws(() => writer.execute(actor, "ambiguous-intent", retirePath, ambiguous), blocked("MEMORY_ITEM_AMBIGUOUS"));
+  const retired = writer.execute(actor, "retire-scoped-intent", retirePath, {
+    ...ambiguous, scope: `project:${project.key}`,
+  });
+  assert.equal(retired.status, 200);
+  const final = file(root, path);
+  assert.ok(final.includes(other));
+  assert.ok(final.endsWith(retained));
+  assert.deepEqual(parseIntentions(path, final).map(item => item.status), ["superseded", "active", "active", "active", "active"]);
+
+  assert.throws(() => writer.execute(actor, "move-unregistered-intent", items, {
+    path, expectedEtag: retired.body.etag, content: final.replace("旧意图", "修改未知旧意图"),
+  }), blocked("MEMORY_PROJECT_MISMATCH"));
+  assert.equal(file(root, path), final);
+  const unchanged = writer.execute(actor, "stale-scoped-intent", items, {
+    path, expectedEtag: raw.etag, intentionId: "unrelated", scope: `project:${project.key}`, content: raw.content,
+  });
+  assert.equal(unchanged.body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.throws(() => writer.execute(actor, "rewrite-legacy-intent-comment", items, {
+    path, expectedEtag: retired.body.etag, content: final.replace("保留行内注释", "覆盖旧注释"),
+  }), blocked("MEMORY_PROJECT_MISMATCH"));
+  assert.equal(file(root, path), final);
+
+  const global = writer.execute(actor, "global-vs-unregistered", items, {
+    path: "skills/old-only/SKILL.md", expectedEtag: null, content: "---\nid: old-only\nname: 通用技能\n---\n说明\n",
+  });
+  assert.equal(global.status, 201);
+});
+
+test("Markdown 与当前可见的意图双向检查 ID 冲突，不影响正文编辑和其他项目", t => {
+  const { root, directory, identity, project, open } = fixture(t);
+  const another = getProjectIdentity({ id: "another", cwd: directory, memoryKey: "another" }, identity.workstationUuid);
+  const writer = open({ project: key => [project, another].find(item => item.key === key) });
+  const path = "intentions/active.yaml";
+  const initial = "- id: deploy\n  intent: 发布检查\n  scope: project:shared~phase2\n  trigger: { type: project_open }\n";
+  const created = writer.execute(actor, "intent-first", items, { path, expectedEtag: null, content: initial });
+  assert.equal(created.status, 201);
+  const collision = writer.execute(actor, "fact-after-intent", items,
+    { path: projectPath, expectedEtag: null, content: record("deploy") });
+  assert.equal(collision.body.errorCode, "MEMORY_CONTENT_INVALID");
+  assert.equal(existsSync(join(root, projectPath)), false);
+
+  const otherPath = `projects/${another.key}/facts/current.md`;
+  const other = writer.execute(actor, "fact-in-other-project", items,
+    { path: otherPath, expectedEtag: null, content: record("deploy").replace(project.key, another.key) });
+  assert.equal(other.status, 201);
+  const fact = writer.execute(actor, "fact-first", items,
+    { path: projectPath, expectedEtag: null, content: record("inspect") });
+  assert.equal(fact.status, 201);
+  assert.equal(writer.execute(actor, "intent-after-fact", items, {
+    path, expectedEtag: created.body.etag, content: initial.replace("deploy", "inspect"),
+  }).body.errorCode, "MEMORY_CONTENT_INVALID");
+  assert.equal(writer.execute(actor, "change-id-to-intention", items, {
+    path: projectPath, expectedEtag: fact.body.etag, content: record("deploy"),
+  }).body.errorCode, "MEMORY_CONTENT_INVALID");
+  assert.equal(writer.execute(actor, "edit-fact-body", items, {
+    path: projectPath, expectedEtag: fact.body.etag, content: record("inspect").replace("已有证据", "新证据"),
+  }).status, 200);
+  assert.equal(writer.execute(actor, "stale-markdown", items, {
+    path: projectPath, expectedEtag: fact.body.etag, content: record("inspect"),
+  }).body.errorCode, "MEMORY_FILE_CONFLICT");
+});
+
+test("升级前缺少旧作用域核对的计划保留资源，允许按磁盘效果人工结清", t => {
+  const { root, db, open } = fixture(t);
+  const writer = open();
+  const pending = "intentions/active.yaml";
+  const applied = "skills/test/SKILL.md";
+  const intention = "- id: decision\n  scope: project:shared~phase2\n  intent: 私有意图\n  trigger: { type: project_open }\n";
+  const skill = "---\nname: 私有技能\nscope: project:shared~phase2\n---\n遵循私有规则。\n";
+  assert.equal(writer.execute(actor, "new-intent", items, { path: pending, expectedEtag: null, content: intention }).status, 201);
+  assert.equal(writer.execute(actor, "new-skill", items, { path: applied, expectedEtag: null, content: skill }).status, 201);
+  const movePending = { path: pending, expectedEtag: bytesHash(intention), content: "[]\n" };
+  db.exec(`CREATE TRIGGER hold_applying BEFORE UPDATE ON memory_write_intents
+    WHEN NEW.state = 'applying' BEGIN SELECT RAISE(ABORT, 'interrupted before write'); END;`);
+  assert.throws(() => writer.execute(actor, "legacy-scope-pending", items, movePending), /interrupted before write/);
+  db.exec("DROP TRIGGER hold_applying");
+  const newSkill = skill.replace("scope: project:shared~phase2", "scope: global");
+  const moveApplied = { path: applied, expectedEtag: bytesHash(skill), content: newSkill };
+  abortReceipt(db, "legacy-scope-applied");
+  assert.throws(() => writer.execute(actor, "legacy-scope-applied", items, moveApplied), /interrupted before receipt/);
+  db.exec("DROP TRIGGER hold_receipt");
+  db.exec(`UPDATE memory_write_intents SET plan = json_remove(plan, '$.priorScopesVerified', '$.guards')
+    WHERE request_id LIKE 'legacy-scope-%';`);
+  writeFileSync(join(root, "projects/shared~phase2/project.meta.json"), "{}");
+  writer.start();
+  assert.deepEqual(writer.overview().writeIntents.map(item => item.state), ["needs_review", "needs_review"]);
+  assert.equal(file(root, pending), intention);
+  assert.equal(file(root, applied), newSkill);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memory_write_resources").get()?.count, 2);
+  assert.equal(writer.execute(actor, "keep-legacy", "/api/memory/write-intents/legacy-scope-pending/resolve",
+    { resolution: "keep_current" }).status, 200);
+  assert.equal(writer.execute(actor, "affirm-legacy", "/api/memory/write-intents/legacy-scope-applied/resolve",
+    { resolution: "applied" }).status, 200);
+  assert.equal(writer.execute(actor, "legacy-scope-pending", items, movePending).body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.equal(writer.execute(actor, "legacy-scope-applied", items, moveApplied).status, 200);
+  assert.deepEqual(writer.overview().writeIntents, []);
+});
+
+test("历史未结清预留阻止同一文件改用其他拼写覆盖", t => {
+  const { root, open, db } = fixture(t);
+  const writer = open();
+  const path = "projects/shared~phase2/facts/Name.md";
+  const alternate = "projects/shared~phase2/facts/name.md";
+  const original = record("original-case");
+  const updated = record("updated-case");
+  assert.equal(writer.execute(actor, "case-initial", items, { path, expectedEtag: null, content: original }).status, 201);
+  const request = { path, expectedEtag: bytesHash(original), content: updated };
+  abortReceipt(db, "case-interrupted");
+  assert.throws(() => writer.execute(actor, "case-interrupted", items, request), /interrupted before receipt/);
+  db.exec("DROP TRIGGER hold_receipt");
+  // Previous versions stored the unchanged spelling as the resource key.
+  db.prepare("UPDATE memory_write_resources SET resource = ? WHERE request_id = ?")
+    .run(path, "case-interrupted");
+  const external = record("external-case");
+  writeFileSync(join(root, path), external);
+  assert.equal(writer.execute(actor, "case-interrupted", items, request).body.errorCode, "MEMORY_WRITE_NEEDS_REVIEW");
+  const alternateVersion = existsSync(join(root, alternate)) ? bytesHash(external) : null;
+  assert.throws(() => writer.execute(actor, "case-alternate", items,
+    { path: alternate, expectedEtag: alternateVersion, content: updated }), blocked("MEMORY_RESOURCE_RESERVED"));
+  assert.equal(file(root, path), external);
+});
+
+test("恢复遇到两笔历史别名预留时不自动写入", t => {
+  const { root, db, open } = fixture(t);
+  const writer = open();
+  const path = "projects/shared~phase2/facts/Reserve.md";
+  const alias = "projects/shared~phase2/facts/reserve.md";
+  db.exec(`CREATE TRIGGER hold_applying BEFORE UPDATE ON memory_write_intents
+    WHEN NEW.state = 'applying' BEGIN SELECT RAISE(ABORT, 'interrupted before write'); END;`);
+  assert.throws(() => writer.execute(actor, "legacy-a", items,
+    { path, expectedEtag: null, content: record("legacy-a") }), /interrupted before write/);
+  const existing = db.prepare(`SELECT db_uuid AS dbUuid, root, plan FROM memory_write_intents WHERE request_id = 'legacy-a'`).get()!;
+  const plan = JSON.parse(String(existing.plan));
+  plan.file.path = alias;
+  plan.resources = [alias];
+  db.prepare(`INSERT INTO memory_write_intents VALUES (?, 'legacy-b', ?, 'item', ?, ?, ?, 'pending', ?)`)
+    .run(actor, bytesHash("legacy-b"), existing.dbUuid, existing.root, JSON.stringify(plan), new Date().toISOString());
+  db.prepare("INSERT INTO memory_write_resources VALUES (?, ?, 'legacy-b')").run(alias, actor);
+  db.exec("DROP TRIGGER hold_applying");
+  writer.start();
+  assert.deepEqual(writer.overview().writeIntents.map(item => item.state), ["needs_review", "needs_review"]);
+  assert.equal(existsSync(join(root, path)), false);
+  assert.equal(existsSync(join(root, alias)), false);
+});
+
+test("已验证为不同 inode 的文件可在邻近路径保留预留时继续写入", t => {
+  const { root, db, open } = fixture(t);
+  const writer = open();
+  const path = "skills/guard/SKILL.md";
+  const distinct = "skills/guard./SKILL.md";
+  const original = "---\nname: 原版\n---\n检查。\n";
+  const updated = "---\nname: 新版\n---\n重新检查。\n";
+  assert.equal(writer.execute(actor, "separate-first", items, { path, expectedEtag: null, content: original }).status, 201);
+  if (existsSync(join(root, distinct))) {
+    t.skip("此文件系统把尾点映射到原目录");
+    return;
+  }
+  assert.equal(writer.execute(actor, "separate-other", items,
+    { path: distinct, expectedEtag: null, content: original }).status, 201);
+  const request = { path, expectedEtag: bytesHash(original), content: updated };
+  abortReceipt(db, "separate-interrupted");
+  assert.throws(() => writer.execute(actor, "separate-interrupted", items, request), /interrupted before receipt/);
+  db.exec("DROP TRIGGER hold_receipt");
+  const external = "---\nname: 外部\n---\n保留。\n";
+  writeFileSync(join(root, path), external);
+  assert.equal(writer.execute(actor, "separate-interrupted", items, request).body.errorCode, "MEMORY_WRITE_NEEDS_REVIEW");
+  assert.equal(writer.execute(actor, "separate-allowed", items, { ...request, path: distinct }).status, 200);
+  assert.equal(file(root, path), external);
+  assert.equal(file(root, distinct), updated);
+});
+
+test("已经开始的摘录在文件超过上限后仍可人工保留现状结清", t => {
+  const { root, open, db } = fixture(t);
+  const writer = open();
+  const input = { content: "在冲突前录入" };
+  abortReceipt(db, "clip-interrupted");
+  assert.throws(() => writer.execute(actor, "clip-interrupted", clips, input), /interrupted before receipt/);
+  db.exec("DROP TRIGGER hold_receipt");
+  const path = join(root, "l0/external.jsonl");
+  truncateSync(path, 16 * 1024 * 1024 + 1);
+  assert.equal(writer.execute(actor, "clip-interrupted", clips, input).body.errorCode, "MEMORY_WRITE_NEEDS_REVIEW");
+  const resolution = writer.execute(actor, "clip-preserve", "/api/memory/write-intents/clip-interrupted/resolve",
+    { resolution: "keep_current" });
+  assert.equal(resolution.status, 200);
+  assert.equal(writer.execute(actor, "clip-interrupted", clips, input).body.errorCode, "MEMORY_FILE_CONFLICT");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM memory_write_resources").get()?.count, 0);
+  assert.equal(readFileSync(path).length, 16 * 1024 * 1024 + 1);
+});
+
+test("批准在目标已写且提案已删除后可恢复，阻止反向决定与外机处理", t => {
+  const { root, directory, db, identity, open } = fixture(t);
+  const writer = open();
+  const id = "proposal-one";
+  const ref = `wr://${identity.workstationUuid}/task/one/assignment/two`;
+  const proposal = {
+    proposalId: id, sourceWorkstationUuid: identity.workstationUuid,
+    path: projectPath, content: record(id, ref), evidenceRefs: [ref],
+    expectedTargetEtag: null, createdAt: new Date().toISOString(),
+  };
+  mkdirSync(join(root, "inbox"), { recursive: true });
+  const json = JSON.stringify(proposal);
+  writeFileSync(join(root, "inbox", `${id}.json`), json);
+  const foreignRoot = join(directory, "foreign");
+  mkdirSync(join(foreignRoot, "inbox"), { recursive: true });
+  writeFileSync(join(foreignRoot, "inbox", `${id}.json`), json);
+  const target = `/api/memory/inbox/${id}/decide`;
+  const approve = { decision: "approve", expectedProposalEtag: bytesHash(json), expectedTargetEtag: null };
+  const reject = { ...approve, decision: "reject" };
+  assert.throws(() => open({ root: foreignRoot, identity: { ...identity,
+    workstationUuid: "12a56789-1234-4678-9012-123456789012" } }).execute(actor, "wrong-machine", target, reject),
+    blocked("MEMORY_PROPOSAL_FOREIGN"));
+  assert.equal(writer.inboxCount(), 1);
+  abortReceipt(db, "approve");
+  assert.throws(() => writer.execute(actor, "approve", target, approve), /interrupted before receipt/);
+  assert.equal(existsSync(join(root, "inbox", `${id}.json`)), false);
+  assert.equal(file(root, projectPath), proposal.content);
+  db.exec("DROP TRIGGER hold_receipt");
+  assert.throws(() => writer.execute(actor, "reject", target, reject), blocked("MEMORY_RESOURCE_RESERVED"));
+  assert.equal(writer.execute(actor, "approve", target, approve).status, 200);
+  assert.equal(writer.execute(actor, "reject", target, reject).body.errorCode, "MEMORY_PROPOSAL_DECIDED");
+  assert.equal(writer.decision(id)?.decision, "approve");
+  assert.equal(writer.inboxCount(), 0);
+});
+
+test("提案首次确定缺失时，原键保持终态，收件箱只回证据引用", t => {
+  const { root, db, identity, open } = fixture(t);
+  const writer = open();
+  const id = "missing-then-restored";
+  const ref = `wr://${identity.workstationUuid}/task/one/assignment/two`;
+  const path = join(root, "inbox", `${id}.json`);
+  const proposal = JSON.stringify({ proposalId: id, sourceWorkstationUuid: identity.workstationUuid,
+    path: projectPath, content: record(id, ref), evidenceRefs: [ref],
+    expectedTargetEtag: null, createdAt: new Date().toISOString() });
+  const target = `/api/memory/inbox/${id}/decide`;
+  const input = { decision: "reject", expectedProposalEtag: bytesHash(proposal) };
+  const first = writer.execute(actor, "missing-proposal", target, input);
+  assert.equal(first.status, 404);
+  assert.deepEqual(inspectMemoryWrite(db, actor, "missing-proposal", requestDigest(target, input)),
+    { state: "settled", receipt: first });
+  mkdirSync(join(root, "inbox"), { recursive: true });
+  writeFileSync(path, proposal);
+  assert.deepEqual(writer.execute(actor, "missing-proposal", target, input), first);
+  const [listed] = writer.inbox().items;
+  assert.deepEqual(listed.evidenceRefs, [ref]);
+  assert.equal(Object.hasOwn(listed, "evidence"), false);
+  assert.ok(existsSync(path));
+  assert.equal(writer.execute(actor, "new-rejection", target, input).status, 200);
+  assert.equal(existsSync(path), false);
+});
+
+test("收件箱计数反映原地编辑、删除以及同一提案的历史决定", t => {
+  const { root, identity, open, db } = fixture(t);
+  const writer = open();
+  const ref = `wr://${identity.workstationUuid}/task/one/assignment/two`;
+  const id = "proposal-cache";
+  const proposal = { proposalId: id, sourceWorkstationUuid: identity.workstationUuid,
+    path: projectPath, content: record(id, ref), evidenceRefs: [ref],
+    expectedTargetEtag: null, createdAt: new Date().toISOString() };
+  mkdirSync(join(root, "inbox"), { recursive: true });
+  const path = join(root, "inbox", `${id}.json`);
+  const serialized = JSON.stringify(proposal);
+  writeFileSync(path, serialized);
+  const time = new Date("2026-01-01T00:00:00Z");
+  utimesSync(path, time, time);
+  assert.equal(writer.inboxCount(), 1);
+  assert.equal(writer.inboxCount(), 1);
+  writeFileSync(path, serialized.replace(id, "invalid-record"));
+  utimesSync(path, time, time);
+  assert.equal(statSync(path).size, Buffer.byteLength(serialized));
+  assert.equal(writer.inboxCount(), 0);
+  assert.throws(() => writer.inbox(id), blocked("MEMORY_CONTENT_INVALID"));
+  writeFileSync(path, "{invalid-json\n");
+  assert.throws(() => writer.inbox(id), blocked("MEMORY_CONTENT_INVALID"));
+  writeFileSync(path, serialized);
+  utimesSync(path, time, time);
+  assert.equal(writer.inboxCount(), 1);
+  db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, 'reject', 'owner', 'sync', ?)").run(id, time.toISOString());
+  assert.equal(writer.inboxCount(), 0);
+  assert.equal(writer.inbox(id).items[0].decision, "reject");
+  unlinkSync(path);
+  assert.equal(writer.inboxCount(), 0);
+  assert.deepEqual(writer.inbox(id), { items: [] });
+});
+
+test("脚手架拒绝只读、其他主库与已锁住的根，持有本机权限后正常创建", t => {
+  const { root, directory, database, identity, open } = fixture(t);
+  mkdirSync(root);
+  open();
+  const config = join(directory, "windrose.local.json");
+  const configure = (databasePath: string, readOnly: boolean) => writeFileSync(config, JSON.stringify({
+    port: 4317, databasePath, timeoutMs: 5000,
+    projects: [{ id: "project", name: "项目", cwd: directory, memoryKey: "phase2" }], tools: [],
+    memory: { root, readOnly },
+  }));
+  const run = (...args: string[]) => execFileSync(process.execPath, ["scripts/memory-init.ts", ...args], {
+    env: { ...process.env, WINDROSE_CONFIG: config }, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+  });
+  configure(database, true);
+  assert.throws(() => run(), /记忆根为只读/);
+  configure(join(directory, "second.sqlite"), false);
+  assert.throws(() => run("--project", "project"), /记忆根归属其他主库/);
+  assert.equal(rootOwner(root)?.dbUuid, identity.dbUuid);
+  configure(database, false);
+  const release = acquireProcessLock(join(root, ".windrose-local", "write-lock.sqlite"), "busy");
+  try { assert.throws(() => run("--project", "project"), /记忆根正在处理另一笔写入/); }
+  finally { release(); }
+  assert.equal(existsSync(join(root, user)), false);
+  run("--project", "project");
+  assert.match(file(root, user), /个人铁律/);
+  assert.match(file(root, "projects/shared~phase2/CONVENTIONS.md"), /项目公约/);
+});
+
+test("Dreaming 对本地 OpenAI-compatible 接口执行异步提案，只接纳可核对的作用域与证据", async t => {
+  const { root, db, identity, baseOptions, open } = fixture(t);
+  const ref = `wr://${identity.workstationUuid}/result/result-id#chars=0-7`;
+  let requests = 0;
+  let received: unknown;
+  const server = createServer(async (req, res) => {
+    requests++;
+    const chunks: Buffer[] = [];
+    for await (const part of req) chunks.push(part);
+    received = { url: req.url, payload: JSON.parse(Buffer.concat(chunks).toString()) };
+    const legitimate = { kind: "fact", projectKey: "shared~phase2", title: "事实", body: "已核对交付",
+      evidenceRefs: [ref] };
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      proposals: [
+        { ...legitimate, kind: "iron_rule" },
+        { ...legitimate, projectKey: "shared~another" },
+        { ...legitimate, evidenceRefs: [ref.replace("result-id", "fake")] },
+        legitimate,
+      ],
+    }) } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const port = (server.address() as { port: number }).port;
+  const enabled = { ...baseOptions.dreaming, enabled: true, baseUrl: `http://127.0.0.1:${port}/v1` };
+  const seen: number[] = [];
+  const writer = open({ dreaming: enabled, evidence: after => {
+    seen.push(after);
+    return [{ projectKey: "shared~phase2", text: "任务交付", ref, revision: 5 }];
+  } });
+  const call = writer.execute(actor, "dream", "/api/memory/dream", {});
+  assert.equal(call.status, 202);
+  assert.deepEqual(writer.execute(actor, "dream", "/api/memory/dream", {}), call);
+  const deadline = Date.now() + 4_000;
+  while (!writer.overview().dreaming.lastRunAt && Date.now() < deadline) await sleep(10);
+  const proposal = writer.inbox().items[0];
+  assert.equal(writer.inboxCount(), 1);
+  assert.equal(proposal.sourceWorkstationUuid, identity.workstationUuid);
+  assert.deepEqual(proposal.evidenceRefs, [ref]);
+  assert.match(proposal.content, /trust: tool_output/);
+  assert.equal(existsSync(join(root, "system", "USER.md")), false);
+  assert.deepEqual(seen, [0]);
+  assert.equal(requests, 1);
+  assert.equal((received as { url: string }).url, "/v1/chat/completions");
+  assert.equal(db.prepare("SELECT through_revision FROM memory_dream_state").get()?.through_revision, 5);
+});
+
+test("轮询间完成的派发重置 Dreaming 的连续空闲时间", async t => {
+  const { db, identity, baseOptions } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 5) });
+  let scans = 0;
+  const dream = new Dreamer({ db, workstationUuid: identity.workstationUuid,
+    config: { ...baseOptions.dreaming, enabled: true, idleMinutes: 1 }, isIdle: () => true,
+    evidence: () => { scans++; return []; }, publish: () => {}, onError: assert.fail });
+  dream.wake();
+  t.mock.timers.tick(59_000);
+  dream.noteDispatchActivity();
+  t.mock.timers.tick(1_000);
+  dream.wake();
+  assert.equal(scans, 0);
+  t.mock.timers.tick(60_000);
+  dream.wake();
+  assert.equal(scans, 1);
+  await dream.close();
+});
+
+test("离线重签拒绝服务锁、活动派发和待核对意图，保留证据边界并归档命令键", t => {
+  const { database, db, store, identity, open } = fixture(t);
+  const writer = open();
+  const assignment = store.createTask("project", "codex", "objective");
+  assert.throws(() => rekeyWorkstation(database), /活动派发/);
+  db.prepare("UPDATE assignments SET state = 'failed'").run();
+  const release = acquireProcessLock(database + ".service-lock", "busy");
+  try { assert.throws(() => rekeyWorkstation(database), /仍有 Windrose 实例/); }
+  finally { release(); }
+  abortReceipt(db, "uncertain");
+  const request = { path: user, expectedEtag: null, content: "已保存" };
+  assert.throws(() => writer.execute(actor, "uncertain", items, request), /interrupted before receipt/);
+  assert.throws(() => rekeyWorkstation(database), /未结清的记忆写意图/);
+  db.exec("DROP TRIGGER hold_receipt");
+  assert.equal(writer.execute(actor, "uncertain", items, request).status, 201);
+  const child = execFileSync(process.execPath, ["scripts/memory-rekey-workstation.ts", "--", "--database", database], {
+    encoding: "utf8",
+  });
+  const renamed = JSON.parse(child);
+  assert.notEqual(renamed.dbUuid, identity.dbUuid);
+  assert.notEqual(renamed.workstationUuid, identity.workstationUuid);
+  assert.deepEqual({ ...store.memoryIdentity() }, { dbUuid: renamed.dbUuid, workstationUuid: renamed.workstationUuid });
+  assert.equal(store.receipt(actor, "uncertain"), undefined);
+  assert.equal(db.prepare("SELECT source_db_uuid FROM archived_command_receipts WHERE request_id = 'uncertain'").get()?.source_db_uuid,
+    identity.dbUuid);
+  assert.equal(db.prepare("SELECT source_db_uuid FROM archived_memory_write_intents WHERE request_id = 'uncertain'").get()?.source_db_uuid,
+    identity.dbUuid);
+  assert.equal(store.memoryAssignment(assignment.taskId, assignment.assignmentId)?.workstationUuid, identity.workstationUuid);
+});

@@ -1,21 +1,27 @@
+import { realpathSync } from "node:fs";
 import type { DataUIPart, TextUIPart } from "ai";
 import type { FastifyBaseLogger } from "fastify";
+import type { ProjectIdentity } from "../memory/types.ts";
 import { runTool, ToolAbortError, UnconfirmedExitError, type ToolActivity, type ToolFailureStage, type ToolStage } from "../tools/adapter.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
+import { ToolFailure } from "../tools/tool-failure.ts";
 import { createDispatchApproval } from "./dispatch-approvals.ts";
 import { sessionScopes } from "./dispatch-session.ts";
-import type { ProjectCatalog } from "./project-management.ts";
+import type { Project, ProjectCatalog } from "./project-management.ts";
 import type { createPushService } from "./push-service.ts";
 import type { ServiceConfig } from "./service-config.ts";
 import { retryBusy } from "./sqlite-retry.ts";
-import { forkSessionScope, forkUnknownMessage, type Store } from "./store.ts";
+import { forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
 
 const livePreviewLimit = 24 * 1024;
 const livePartLimit = 128;
 const maxConcurrentExecutions = 4;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
   "configuring_session", "running", "finishing"];
+const contextIdentityChanged = "冻结的项目上下文归属已变更或无法核验，请重新预览后派发。";
+
+type ExecutionMemoryProject = { projectId: string; identity: ProjectIdentity; cwd: string };
 
 type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
@@ -132,9 +138,9 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
 
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
-  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure,
+  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity,
 }: {
-  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop">;
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "memory">;
   store: Store;
   projects: ProjectCatalog;
   push: ReturnType<typeof createPushService>;
@@ -145,11 +151,27 @@ export function createDispatchRuntime({
   isRemoteClosing: () => boolean;
   notifyTaskEvent: (taskId: string, terminal?: LiveDispatch) => void;
   stopAfterStorageFailure: (error: unknown) => void;
+  onSettled?: (taskId: string) => void;
+  memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
 }) {
   const live = new Map<string, LiveDispatch>();
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;
+
+  function identifyForMemory(project: Project) {
+    try { return memoryProjectIdentity?.(project); }
+    catch { return undefined; }
+  }
+
+  function verifyMemoryProject(initial: ExecutionMemoryProject | undefined) {
+    if (!initial) return undefined;
+    try {
+      const current = projects.requireActive(initial.projectId);
+      if (realpathSync(current.cwd) !== initial.cwd) return undefined;
+      return sameMemoryProjectIdentity(initial.identity, identifyForMemory(current)) ? initial.identity : undefined;
+    } catch { return undefined; }
+  }
 
   async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
     const { assignmentId } = assignment;
@@ -167,6 +189,8 @@ export function createDispatchRuntime({
     let scope: string;
     let telemetry: ToolTelemetry | undefined;
     let collectDiffs = false;
+    let observedMemoryProject: ExecutionMemoryProject | undefined;
+    let sentMemoryProject: ExecutionMemoryProject | undefined;
     let unresolvedFork = false;
     let resumeConflict = false;
     function recordCheckpoint(checkpoint: Parameters<Store["recordExecutionCheckpoint"]>[1]) {
@@ -223,9 +247,19 @@ export function createDispatchRuntime({
             session.resumeFromAssignmentId, scopes),
       } : undefined;
       const image = store.assignmentImage(assignmentId);
+      const context = store.frozenContextForExecution(assignmentId);
+      const projectIdentity = identifyForMemory(project);
+      if (context?.unverifiedProjectMemory || (context?.projectProof &&
+          !sameMemoryProjectIdentity(context.projectProof, projectIdentity))) {
+        throw new ToolFailure(contextIdentityChanged, false, "starting");
+      }
+      if (projectIdentity) {
+        observedMemoryProject = { projectId: project.id, identity: projectIdentity, cwd: realpathSync(project.cwd) };
+        store.recordAssignmentMemoryProject(assignmentId, projectIdentity);
+      }
       result = await execute(tool, {
         cwd: project.cwd, previousCwd: project.previousCwd,
-        prompt: resume ? assignment.instruction : store.prompt(assignment, task.objective),
+        prompt: context?.compiledPrompt ?? (resume ? assignment.instruction : store.prompt(assignment, task.objective)),
         resume,
         ...(fork ? { fork } : {}),
         timeoutMs: timeoutMs ?? config.timeoutMs,
@@ -245,7 +279,16 @@ export function createDispatchRuntime({
           notify();
         },
         onReady: () => { store.setRunning(assignmentId); notify(); },
-        onPromptAttempt: () => store.recordExecutionCheckpoint(assignmentId, { stage: "running", promptAttempted: true }),
+        onPromptAttempt: cwd => {
+          const candidate = observedMemoryProject && (!cwd || observedMemoryProject.cwd === cwd) ? observedMemoryProject : undefined;
+          const proof = verifyMemoryProject(candidate);
+          sentMemoryProject = proof ? candidate : undefined;
+          observedMemoryProject = sentMemoryProject;
+          if (context?.projectProof && !sentMemoryProject) {
+            throw new ToolFailure(contextIdentityChanged, false, "configuring_session");
+          }
+          store.recordPromptAttempt(assignmentId, proof ?? null);
+        },
         onPromptTerminal: stopReason => {
           current.approval?.settle("cancel");
           recordCheckpoint({ stage: "finishing", stopReason });
@@ -314,10 +357,11 @@ export function createDispatchRuntime({
         ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
       await retryBusy(() => {
         store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-          stopped ? "interrupted" : "failed", resumeConflict);
+          stopped ? "interrupted" : "failed", resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null);
         live.delete(assignmentId);
       });
       notifyTaskEvent(assignment.taskId, current);
+      onSettled?.(assignment.taskId);
       push.wake();
       return;
     }
@@ -327,10 +371,12 @@ export function createDispatchRuntime({
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     await retryBusy(() => {
       store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
-        collectDiffs ? result.diffCandidates : undefined);
+        collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
+        config.memory?.enabled !== false);
       live.delete(assignmentId);
     });
     notifyTaskEvent(assignment.taskId, current);
+    onSettled?.(assignment.taskId);
     push.wake();
   }
 

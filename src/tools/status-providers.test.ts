@@ -17,7 +17,8 @@ test("Codex 额度和活动按来源采集，账户标识及原生配置秘密�
     const command = join(cwd, "codex.mjs");
     writeFileSync(command, `#!${process.execPath}
 import { createInterface } from "node:readline";
-if (process.env.TESSERA_PROXY_SECRET || process.env.WINDROSE_PROXY_SECRET) process.exit(8);
+if (["TESSERA_PROXY_SECRET", "WINDROSE_PROXY_SECRET", "WINDROSE_DREAM_API_KEY", "WINDROSE_TEST_PROVIDER_KEY"]
+    .some(key => Object.hasOwn(process.env, key))) process.exit(8);
 const replies = {
  "initialize": { userAgent: "test" },
  "account/read": {
@@ -50,9 +51,10 @@ for await (const line of createInterface({input: process.stdin})) {
 }
 `, { mode: 0o700 });
     const adapter = fileURLToPath(new URL("../../node_modules/.bin/codex-acp", import.meta.url));
-    const tool = { id: "codex", command: adapter, args: [], env: {
+    const tool = { id: "codex", command: adapter, args: [], privateEnvKeys: ["WINDROSE_TEST_PROVIDER_KEY"], env: {
       CODEX_PATH: command, CODEX_CONFIG: "", MODEL_PROVIDER: "", DEFAULT_AUTH_REQUEST: "",
       TESSERA_PROXY_SECRET: "old-private-proxy", WINDROSE_PROXY_SECRET: "new-private-proxy",
+      WINDROSE_DREAM_API_KEY: "fixture-only", WINDROSE_TEST_PROVIDER_KEY: "fixture-only",
     } };
     const result = await readProviderStatus(tool, cwd);
     assert.equal(result.length, 4);

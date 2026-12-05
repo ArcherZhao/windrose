@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityOnlyPrompt, longReplyPrompt, longReplyText, nextReplyText, projectId, toolId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, send, taskAssignments } from "./helpers.ts";
+import { createDeliveredTask, input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
 const switchToolTest = test.extend({ workstationMode: "switch-tool" });
@@ -362,7 +362,7 @@ forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只�
   const pending = page.getByRole("region", { name: "待核对提交" });
   await expect(pending).toContainText("受理状态未知");
   expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId });
-  const lookup = page.waitForResponse(response => new URL(response.url()).pathname === `/api/commands/${key}`);
+  const lookup = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
   await pending.getByRole("button", { name: "重试原请求" }).click();
   expect(await (await lookup).json()).toEqual(receipt);
   await expect(pending).toHaveCount(0);
@@ -373,12 +373,12 @@ forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只�
 forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, assignmentId } = await startLockedForkTask(origin, request);
-  const forkPath = `${origin}/api/tasks/${taskId}/assignments/fork`;
+  const forkPath = `/api/tasks/${taskId}/assignments/fork`;
   await page.goto(`${origin}/?task=${taskId}`);
   await page.locator(`#assignment-${assignmentId}`)
     .getByRole("button", { name: "复制历史并继续", exact: true }).click();
   await input(page).fill("分支首次指令被拒绝");
-  const accepted = page.waitForResponse(response => response.url() === forkPath && response.status() === 201);
+  const accepted = page.waitForResponse(response => isBoundRequest(response.url(), forkPath) && response.status() === 201);
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   const { assignmentId: failedBranchId } = await (await accepted).json();
   expect(failedBranchId).not.toBe(assignmentId);
@@ -387,7 +387,7 @@ forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ p
   await failedBranch.getByRole("button", { name: "继续已建立的分支", exact: true }).click();
   await expect(input(page)).toHaveValue("分支首次指令被拒绝");
   await input(page).fill("在原分支重新尝试");
-  const sending = page.waitForRequest(request => request.url() === forkPath && request.method() === "POST");
+  const sending = page.waitForRequest(request => isBoundRequest(request.url(), forkPath) && request.method() === "POST");
   await page.getByRole("button", { name: "发送到分支", exact: true }).click();
   expect((await sending).postDataJSON()).toEqual({
     toolId: "codex", instruction: "在原分支重新尝试", forkFromAssignmentId: failedBranchId,
@@ -632,7 +632,7 @@ test("材料派发晚于首次回执查询到达时，仍能核对原提交", as
 
   const pending = page.getByRole("region", { name: "待核对提交" });
   const key = original!.key;
-  const lookup = () => page.waitForResponse(response => new URL(response.url()).pathname === `/api/commands/${key}`);
+  const lookup = () => page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
   const missing = lookup();
   await pending.getByRole("button", { name: "核对回执" }).click();
   expect((await missing).status()).toBe(404);

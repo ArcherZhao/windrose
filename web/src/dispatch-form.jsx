@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@base-ui/react/select";
 import ArrowUp from "lucide-react/icons/arrow-up";
 import Clock from "lucide-react/icons/clock";
@@ -20,6 +20,8 @@ import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import { HandoffMaterials, SessionAnswerPreview, useHandoffMaterial } from "./handoff-materials.jsx";
 import { HandoffPreview } from "./handoff-preview.jsx";
+import { ContextInspector, contextCapsule } from "./context-inspector.jsx";
+import { rememberContextReview, readContextReview, useContextPreview } from "./memory-client.js";
 import { shortcutAria, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { PwaImport } from "./pwa-controls.jsx";
 import { keepDispatchDrafts, keepTextDrafts, setKeepDispatchDrafts, setKeepTextDrafts } from "./pwa-drafts.js";
@@ -77,11 +79,14 @@ function sessionLabel({ sessionId, title, updatedAt }) {
   return [title?.trim() || "未命名会话", time, sessionId.slice(-12)].filter(Boolean).join(" · ");
 }
 
-function SessionPicker({ projectId, toolId, busy, selectedSessionId, onSelect, canPreview }) {
+function SessionPicker({ projectId, toolId, busy, selectedSessionId, onSelect, onListed, canPreview }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const [page, setPage] = useState({ cursor: "" });
   const [catalog, setCatalog] = useState({ sessions: [], nextCursor: "", loading: true, error: "" });
   const selectedIsListed = catalog.sessions.some(session => session.sessionId === selectedSessionId);
+  useLayoutEffect(() => {
+    onListed(selectedIsListed ? { projectId, toolId, sessionId: selectedSessionId } : null);
+  }, [onListed, selectedIsListed, projectId, toolId, selectedSessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -187,7 +192,7 @@ export function DispatchForm({
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
-  feedbackStore, canReadSessionTelemetry, sourceBodyPending,
+  feedbackStore, canReadSessionTelemetry, sourceBodyPending, canCompileContext: contextCapability, memoryAccess,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
   const choiceKey = task?.taskId ?? null;
@@ -234,6 +239,7 @@ export function DispatchForm({
   const [savedDrafts, setSavedDrafts] = useState(null);
   const [savedDispatchDrafts, setSavedDispatchDrafts] = useState(null);
   const [draftModel, setDraftModel] = useState(null);
+  const [listedSession, setListedSession] = useState(null);
   const [draftError, setDraftError] = useState("");
   const activeDraftKey = useRef(draftKey);
   activeDraftKey.current = draftKey;
@@ -269,7 +275,7 @@ export function DispatchForm({
 
   function saveTextDraft(draft, key = draftKey) {
     if (!keepTextDrafts()) return Promise.resolve(false);
-    return draftJournal.record(key, draft?.revision, draft?.instruction ?? "").then(versions => {
+    return draftJournal.record(key, draft?.revision, draft?.instruction ?? "", undefined, draft?.contextReview).then(versions => {
       showSavedVersions(key, versions);
       return true;
     }).catch(() => {
@@ -280,7 +286,7 @@ export function DispatchForm({
 
   function saveDispatchDraft(draft, key, settings) {
     if (!keepDispatchDrafts()) return Promise.resolve(false);
-    return dispatchDraftJournal.record(key, draft?.revision, draft?.instruction ?? "", settings).then(versions => {
+    return dispatchDraftJournal.record(key, draft?.revision, draft?.instruction ?? "", settings, draft?.contextReview).then(versions => {
       if (activeDraftKey.current === key) setSavedDispatchDrafts({ key, versions });
       return true;
     }).catch(() => {
@@ -314,6 +320,7 @@ export function DispatchForm({
       inputRef.current.value = instruction;
       inputRef.current.setCustomValidity("");
     }
+    if (canCompileContext && instruction !== previous) refreshDraftInstruction(value => value + 1);
     rememberDraftChoice(true);
     void saveDrafts(draft);
     return null;
@@ -346,6 +353,7 @@ export function DispatchForm({
     setChoice(previous => ({ ...previous, sessionMode: defaultSessionMode, sessionId: "" }));
   }), [subscribe, choiceKey, draftKey, defaultSessionMode]);
   const recovered = dispatchRecoveries.get(draftKey);
+  const canCompileContext = contextCapability && !recovered?.legacyContextDispatch;
   const material = useHandoffMaterial(api, task?.taskId, selectedResult, recovered);
   const forkRequested = Boolean(dispatchSource?.forkFromAssignmentId);
   const handoffRecovery = recovered?.handoff === true && !resumeFrom;
@@ -573,7 +581,7 @@ export function DispatchForm({
       inputRef={inputRef} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
       pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
       statusHost={modelStatusHost} contextHost={contextHost}
-      onValidation={setModelValidation} onDraftSettings={keepDispatch ? setDraftModel : undefined} />}
+      onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined} />}
   </>;
 
   const draftControls = "indexedDB" in window && <>
@@ -615,7 +623,13 @@ export function DispatchForm({
             draftRestoreGenerations.current.set(draftKey, Symbol());
             onRestoreStructured(draftKey, item.dispatch);
           }
-          drafts.current.set(draftKey, { ...(item.dispatch ? {} : current), instruction: item.text, revision: item.revision, dispatch: item.dispatch });
+          rememberContextReview(reviewKey, item.contextReview ?? null);
+          setConfirmedContext(null);
+          setContextOverrides(null);
+          setLegacyContextConsent(null);
+          setStaleContextScope(null);
+          drafts.current.set(draftKey, { ...(item.dispatch ? {} : current), instruction: item.text, revision: item.revision,
+            dispatch: item.dispatch, contextReview: item.contextReview });
           const input = inputRef.current;
           if (input?.dataset.draftKey === draftKey) {
             input.value = item.text;
@@ -720,62 +734,186 @@ export function DispatchForm({
     {pickingSession && (projectAvailable && toolAvailable
       ? <SessionPicker key={JSON.stringify([projectId, toolId])} projectId={projectId} toolId={toolId}
           busy={busy} selectedSessionId={sessionId} canPreview={canPreviewSession}
-          onSelect={value => chooseSession({ sessionId: value })} />
+          onSelect={value => chooseSession({ sessionId: value })} onListed={setListedSession} />
       : <p className="muted">请先选择项目和可用工具。</p>)}
   </div>;
 
+  const formRef = useRef(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [contextOverrides, setContextOverrides] = useState(null);
+  const [, refreshDraftInstruction] = useState(0);
+  const [contextRevision, refreshContext] = useState(0);
+  const [confirmedContext, setConfirmedContext] = useState(null);
+  const [legacyContextConsent, setLegacyContextConsent] = useState(null);
+  const [staleContextScope, setStaleContextScope] = useState(null);
+  const contextScope = JSON.stringify([draftKey, toolId, dispatchSource?.resultId, dispatchSource?.assignmentId,
+    dispatchSource?.forkFromAssignmentId, targetSessionId, recovered?.key]);
+  const reviewKey = memoryAccess.workstation.storageKey(`context.review.${draftKey}`);
+  const workstationUuid = memoryAccess.workstationUuid ?? null;
+  const activeOverrides = contextOverrides?.scope === contextScope ? contextOverrides : null;
+  const contextOptions = activeOverrides?.options ?? recovered?.input.context ?? { enabled: true };
+  const { enabled, pinIds, excludeIds } = contextOptions;
+  const draftInstruction = drafts.current.get(draftKey)?.instruction ?? "";
+  const previewSessionId = !busy && listedSession?.projectId === projectId && listedSession?.toolId === toolId
+    ? listedSession.sessionId : undefined;
+  const previewModel = draftModel?.scope === modelScope ? draftModel : undefined;
+  const materialChoice = material.payload ? material.choice : null;
+  const materialPayload = useMemo(() => material.payload, [materialChoice, material.formatted]);
+  const contextRequest = useMemo(() => {
+    if (!canCompileContext) return null;
+    // Imports may retain CRLF in the draft map. Match the textarea value read on submit.
+    const instruction = draftInstruction.replace(/\r\n?/gu, "\n");
+    return serializeContextRequest(dispatchRequest(instruction, previewSessionId, previewModel));
+  }, [canCompileContext, draftInstruction, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
+    missingRecentSession, materialBlocked, toolId, projectId, task?.taskId, task?.objective, task?.version,
+    selectedResult?.resultId, selectedResult?.text, sourceRange?.start, sourceRange?.end, materialPayload, material.formatted,
+    collectDiffs, entry?.assignmentId, automaticResume, forkRequested, dispatchSource?.forkFromAssignmentId,
+    pickingSession, sessionId, enabled, pinIds, excludeIds]);
+  const contextTrigger = useRef(null);
+  const contextResult = useContextPreview(api, inspectorOpen || enabled !== false ? contextRequest : null,
+    `${contextRevision}:${workstationUuid}`,
+    { full: inspectorOpen, workstationUuid });
+  const review = confirmedContext?.key === reviewKey ? confirmedContext
+    : drafts.current.get(draftKey)?.contextReview ?? readContextReview(reviewKey);
+  const matchingConfirmation = confirmedContext?.scope === contextScope &&
+    confirmedContext.workstationUuid === workstationUuid ? confirmedContext : null;
+  const requiresContextReview = Boolean(review || activeOverrides || staleContextScope === contextScope || recovered?.requiresContextReview);
+  const reusableOverrides = review?.overrides === true && activeOverrides &&
+    review.workstationUuid === workstationUuid && activeOverrides.workstationUuid === workstationUuid &&
+    staleContextScope !== contextScope && !recovered?.requiresContextReview;
+  const consentMatches = legacyContextConsent?.scope === contextScope && legacyContextConsent.workstationUuid === workstationUuid;
+  const recoveredLegacyConsent = recovered?.legacyContextDispatch && Boolean(workstationUuid) &&
+    recovered.legacyWorkstationUuid === workstationUuid;
+  const hasLegacyConsent = consentMatches || recoveredLegacyConsent;
+  const needsLegacyConsent = !canCompileContext && (requiresContextReview || recovered?.legacyContextDispatch) && !hasLegacyConsent;
+  const originalWorkstation = recovered?.legacyContextDispatch ? recovered.legacyWorkstationUuid : review?.workstationUuid;
+  const identityChanged = originalWorkstation && workstationUuid && originalWorkstation !== workstationUuid;
+  const needsContextConfirmation = matchingConfirmation ? matchingConfirmation.request !== contextRequest :
+    requiresContextReview && !reusableOverrides;
+
+  function saveContextReview(marker) {
+    rememberContextReview(reviewKey, marker);
+    if (!drafts.current.has(draftKey)) return;
+    const draft = setDraft(drafts.current, draftKey, { contextReview: marker });
+    if (keepDraft || keepDispatch) void saveDrafts(draft);
+  }
+
+  function dispatchRequest(instruction, selectedSessionId, settings) {
+    if (!projectAvailable || !toolAvailable || missingSource || missingRecentSession || materialBlocked || !instruction?.trim()) return null;
+    const fields = { toolId, instruction };
+    if (!task) fields.projectId = projectId;
+    if (selectedResult) fields.sourceResultId = selectedResult.resultId;
+    if (selectedResult && sourceRange) fields.sourceRange = sourceRange;
+    if (selectedResult && materialPayload) {
+      const body = formatHandoffPrompt(task.objective, handoffSourceText(selectedResult.text, sourceRange), instruction, material.formatted);
+      if (new TextEncoder().encode(body).length > handoffPromptByteLimit) return { materialTooLarge: true };
+      fields.material = materialPayload;
+    }
+    if (collectDiffs) fields.collectDiffs = true;
+    if (entry) fields.resumeFromAssignmentId = entry.assignmentId;
+    if (automaticResume) fields.expectedTaskVersion = task.version;
+    if (forkRequested) fields.forkFromAssignmentId = dispatchSource.forkFromAssignmentId;
+    if (pickingSession) {
+      if (!sessionId || sessionId !== selectedSessionId) return null;
+      fields.sessionId = sessionId;
+    }
+    for (const field of ["modelId", "reasoningEffort", "expectedSessionModelId"]) {
+      const value = settings?.[field];
+      if (value) fields[field] = value;
+    }
+    const sessionOptions = Object.fromEntries(Object.entries(settings?.sessionOptions ?? {}).filter(([, value]) => value));
+    if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
+    const actionPath = automaticResume ? "/recent"
+      : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
+    const base = task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks";
+    if (!canCompileContext) return { target: base, fields };
+    fields.context = { enabled, pinIds, excludeIds };
+    return { target: base + "/context", fields };
+  }
+
+  function readDispatch(element) {
+    if (!element) return null;
+    const form = new FormData(element);
+    return dispatchRequest(form.get("instruction"), form.get("sessionId"), {
+      modelId: form.get("modelId"), reasoningEffort: form.get("reasoningEffort"), expectedSessionModelId: form.get("expectedSessionModelId"),
+      sessionOptions: Object.fromEntries([...form].filter(([name]) => name.startsWith("sessionOption:"))
+        .map(([name, value]) => [name.slice("sessionOption:".length), value])),
+    });
+  }
+
+  function serializeContextRequest(request) {
+    return request?.fields ? JSON.stringify({ target: request.target, input: request.fields }) : null;
+  }
+
+  function openInspector() {
+    refreshContext(value => value + 1);
+    setInspectorOpen(true);
+  }
+
+  function closeInspector() {
+    setInspectorOpen(false);
+    contextTrigger.current?.focus({ preventScroll: true });
+  }
+
+  useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
+    if (key !== draftKey) return;
+    setContextOverrides(null);
+    setConfirmedContext(null);
+    setLegacyContextConsent(null);
+    rememberContextReview(reviewKey, null);
+    setStaleContextScope(null);
+  }), [subscribe, draftKey, reviewKey]);
+  useLayoutEffect(() => {
+    setInspectorOpen(false);
+  }, [contextScope, canCompileContext, workstationUuid]);
+
   return (
-    <TooltipProvider delay={450}><form className="dispatch-form" onSubmit={async event => {
+    <TooltipProvider delay={450}><form ref={formRef} className="dispatch-form" onSubmit={async event => {
       event.preventDefault();
-      const form = new FormData(event.currentTarget);
-      const fields = { toolId, instruction: form.get("instruction") };
       const draft = drafts.current.get(draftKey);
-      if (preview || busy || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
+      if (preview || inspectorOpen || busy || needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
         (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked || modelBlocked ||
         (draft?.image && imageCapability === false)) return;
-      if (!fields.instruction?.trim()) {
+      if (!inputRef.current?.value.trim()) {
         inputRef.current?.setCustomValidity("请输入派发指令。");
         inputRef.current?.reportValidity();
         return;
       }
-      if (!task) fields.projectId = projectId;
-      if (selectedResult) fields.sourceResultId = selectedResult.resultId;
-      if (selectedResult && sourceRange) fields.sourceRange = sourceRange;
-      if (selectedResult && material.payload) {
-        const body = formatHandoffPrompt(task.objective, handoffSourceText(selectedResult.text, sourceRange), fields.instruction, material.formatted);
-        if (new TextEncoder().encode(body).length > handoffPromptByteLimit) {
-          setMaterialProblem("交接正文超过 128 KiB，请缩小引用范围或材料。");
+      const request = readDispatch(event.currentTarget);
+      if (request?.materialTooLarge) {
+        setMaterialProblem("交接正文超过 128 KiB，请缩小引用范围或材料。");
+        return;
+      }
+      if (!request) return;
+      const { target, fields } = request;
+      if (canCompileContext && needsContextConfirmation && !matchingConfirmation) {
+        openInspector();
+        return;
+      }
+      if (canCompileContext && matchingConfirmation) {
+        if (matchingConfirmation.request !== JSON.stringify({ target, input: fields })) {
+          openInspector();
           return;
         }
-        fields.material = material.payload;
+        fields.context.previewDigest = matchingConfirmation.previewDigest;
       }
-      if (collectDiffs) fields.collectDiffs = true;
-      if (entry) fields.resumeFromAssignmentId = entry.assignmentId;
-      if (automaticResume) fields.expectedTaskVersion = task.version;
-      if (forkRequested) fields.forkFromAssignmentId = dispatchSource.forkFromAssignmentId;
-      if (pickingSession) {
-        if (!sessionId || sessionId !== form.get("sessionId")) return;
-        fields.sessionId = sessionId;
-      }
-      const modelId = form.get("modelId");
-      const reasoningEffort = form.get("reasoningEffort");
-      const expectedSessionModelId = form.get("expectedSessionModelId");
-      if (modelId) fields.modelId = modelId;
-      if (reasoningEffort) fields.reasoningEffort = reasoningEffort;
-      if (expectedSessionModelId) fields.expectedSessionModelId = expectedSessionModelId;
-      const sessionOptions = Object.fromEntries([...form].filter(([name]) => name.startsWith("sessionOption:"))
-        .map(([name, value]) => [name.slice("sessionOption:".length), value]));
-      if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
       const snapshot = draft?.instruction === fields.instruction ? draft
         : setDraft(drafts.current, draftKey, { instruction: fields.instruction });
-      const actionPath = automaticResume ? "/recent"
-        : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
       setSubmitting(true);
       try {
-        await onSubmit(task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks", fields, action, {
+        const expectedWorkstationUuid = canCompileContext ? matchingConfirmation?.workstationUuid ?? workstationUuid :
+          consentMatches ? legacyContextConsent.workstationUuid : recoveredLegacyConsent ? recovered.legacyWorkstationUuid : workstationUuid;
+        const result = await onSubmit(target, fields, action, {
           key: draftKey, revision: snapshot.revision, image: snapshot.image, projectId,
+          contextReview: snapshot.contextReview,
+          expectedWorkstationUuid,
           ...(keepDispatchDrafts() ? { dispatch: draftSettings(snapshot) } : {}),
         });
+        if (result === "context-stale") {
+          setStaleContextScope(contextScope);
+          setConfirmedContext(null);
+          openInspector();
+        }
       } finally {
         setSubmitting(false);
       }
@@ -823,12 +961,21 @@ export function DispatchForm({
       <ComposerInput api={api} drafts={drafts} draftKey={draftKey} hasDraftImageRoom={hasDraftImageRoom}
         activeOverlay={activeOverlay} setOverlay={setOverlay} overlayScope={overlayScope}
         inputRef={inputRef} imageConnection={imageConnection} onDraftPresenceChange={rememberDraftChoice}
-        onTextDraftChange={saveDrafts}
+        onTextDraftChange={draft => {
+          // The composer stores text in an imperative draft map so typing does not reset selection.
+          if (canCompileContext && (draft?.instruction ?? "") !== draftInstruction) refreshDraftInstruction(value => value + 1);
+          return saveDrafts(draft);
+        }}
         draftRestoreGenerations={draftRestoreGenerations}
         projectId={projectAvailable ? projectId : null} busy={busy} imageCapability={imageCapability} uploadingImage={uploadingImage === draftKey}
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
         placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
-        contextControls={<>{task && picker}{sessionControls}{dispatchOptions}</>}
+        contextControls={<>{task && picker}{sessionControls}{dispatchOptions}
+          {canCompileContext && <button ref={contextTrigger} type="button" className="quiet memory-capsule"
+            aria-label="打开上下文透视" aria-haspopup="dialog" disabled={busy} onClick={openInspector}>
+            {contextCapsule(contextResult?.data?.summary ?? contextResult?.data?.manifest, enabled !== false)}
+          </button>}
+        </>}
         target={!entry && !forkRequested && targetSessionId ? `目标会话 ${targetSessionId}` : null}
         footer={(imageBlocked, hasImage) => <div className="composer-submit">
           {recoveryNeedsImage && !busy && !imageBlocked && !hasImage &&
@@ -852,6 +999,31 @@ export function DispatchForm({
           </Tooltip>
         </div>} />
       <div className="composer-model-status" ref={setModelStatusHost} />
+      {recoveredLegacyConsent && <p role="status" className="muted">已取回原草稿。本次发送不带上下文。</p>}
+      {needsLegacyConsent && <p className="notice" role="status">
+        {identityChanged ? "工作机身份已变化，目标工作机无法编译上下文。" : "当前工作机已无法编译上下文。"}草稿仍保留。
+        <button type="button" className="quiet" disabled={busy}
+          onClick={() => setLegacyContextConsent({ scope: contextScope, workstationUuid })}>确认不带上下文</button>
+      </p>}
+      {!canCompileContext && consentMatches && !recoveredLegacyConsent && <p role="status" className="muted">本次发送不带上下文。</p>}
+      {canCompileContext && needsContextConfirmation &&
+        <p role="status" className="muted">{identityChanged ? "工作机身份已变化" : "派发内容或上下文确认已变化"}，发送前请重新确认上下文预览。</p>}
+      {canCompileContext && inspectorOpen && <ContextInspector options={contextOptions}
+        request={contextRequest} result={contextResult} memoryAccess={memoryAccess}
+        onClose={closeInspector} onRefresh={() => refreshContext(value => value + 1)}
+        onOptions={options => {
+          setContextOverrides({ scope: contextScope, options, workstationUuid });
+          setLegacyContextConsent(null);
+          if (!review) saveContextReview({ workstationUuid, overrides: true });
+        }}
+        onConfirm={data => {
+          const request = serializeContextRequest(readDispatch(formRef.current));
+          if (request !== contextResult?.request || data.previewDigest !== contextResult.data?.previewDigest) return;
+          saveContextReview({ workstationUuid });
+          setLegacyContextConsent(null);
+          setConfirmedContext({ key: reviewKey, scope: contextScope, workstationUuid, request, previewDigest: data.previewDigest });
+          closeInspector();
+        }} />}
       {preview && <HandoffPreview snapshot={preview} onClose={() => setPreview(null)} />}
       {usable && entry && !toolAvailable && <p className="muted">此会话的工具入口不可用。</p>}
       {!task && activeProjects.length === 0 && onManageProjects && !project?.archived &&

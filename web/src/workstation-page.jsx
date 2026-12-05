@@ -17,12 +17,14 @@ import { canRecoverAssignment, liveStates, statusNames } from "./task-status.js"
 import { ToolCenter } from "./tool-center.jsx";
 import { overviewAccessLost as isWorkstationAccessLost } from "./workspace-overview.js";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
+import { contextCapability, contextReplay, dispatchPath, expectedWorkstationHeader, isContextCommand } from "./memory-client.js";
 import { canRestoreCommand } from "./pending-commands.js";
 import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
 import { PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-controls.jsx";
 import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
+import { boundWorkstationPath } from "./workstation-scope.js";
 import { useResultSelection } from "./result-selection.js";
 
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
@@ -50,11 +52,15 @@ function taskBodyPath(id, assignmentId) {
 
 function taskFromLocation() {
   const query = new URLSearchParams(location.search);
-  return query.has("tools") ? null : query.get("task") || null;
+  return query.has("tools") || query.has("memory") ? null : query.get("task") || null;
 }
 
 function toolsFromLocation() {
   return new URLSearchParams(location.search).has("tools");
+}
+
+function memoryFromLocation() {
+  return new URLSearchParams(location.search).has("memory");
 }
 
 function activeAnchor() {
@@ -62,23 +68,23 @@ function activeAnchor() {
 }
 
 function isDispatchCommand(command) {
-  return command.path === "/api/tasks" || /^\/api\/tasks\/[^/]+\/assignments(?:\/(?:excerpt|material|fork|recent))?$/.test(command.path);
+  return dispatchPath(command) === "/api/tasks" || /^\/api\/tasks\/[^/]+\/assignments(?:\/(?:excerpt|material|fork|recent))?$/.test(dispatchPath(command));
 }
 
 function isRecentCommand(command) {
-  return /^\/api\/tasks\/[^/]+\/assignments\/recent$/.test(command.path);
+  return /^\/api\/tasks\/[^/]+\/assignments\/recent$/.test(dispatchPath(command));
 }
 
 function isForkCommand(command) {
-  return /^\/api\/tasks\/[^/]+\/assignments\/fork$/.test(command.path);
+  return /^\/api\/tasks\/[^/]+\/assignments\/fork$/.test(dispatchPath(command));
 }
 
 function isMaterialCommand(command) {
-  return /^\/api\/tasks\/[^/]+\/assignments\/material$/.test(command.path);
+  return /^\/api\/tasks\/[^/]+\/assignments\/material$/.test(dispatchPath(command));
 }
 
 function isExcerptCommand(command) {
-  return /^\/api\/tasks\/[^/]+\/assignments\/excerpt$/.test(command.path);
+  return /^\/api\/tasks\/[^/]+\/assignments\/excerpt$/.test(dispatchPath(command));
 }
 
 function hasExcerptSource(command) {
@@ -107,14 +113,21 @@ function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, onSe
         <span>{command.label} · <code>{command.key.slice(0, 8)}</code>
           {command.imageRecovery === "unavailable" && " · 截图待重新附加"}
           {command.imageRecovery === "rejected" && " · 工作机未受理"}
-          {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}</span>
+          {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}
+          {command.contextRecovery === "downgraded" && " · 原上下文请求未入库"}
+          {command.contextRecovery === "identity-changed" && " · 工作机身份已变化"}
+          {command.contextRecovery === "preview-stale" && " · 上下文需重新预览"}</span>
+        {command.contextRecovery === "downgraded" &&
+          <p className="muted">工作机已降级且原请求未入库，请确认是否在不带上下文的情况下重新发送。</p>}
+        {command.contextRecovery === "identity-changed" &&
+          <p className="muted">原请求保留。请在当前工作机重新确认草稿和派发来源。</p>}
         {!group.recoverable &&
           <p className="muted">原请求受理状态未知。先核对回执，确认工作机是否已受理。</p>}
       </div>
       <div className="actions">
         {!canRestoreCommand(command) && <button className="quiet" disabled={disabled}
           onClick={() => onSend(command, true)}>核对回执</button>}
-        {!command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
+        {!canRestoreCommand(command) && !command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
           onClick={() => onSend(command)}>重试原请求</button>}
         {canRestoreCommand(command) && <button className="quiet" disabled={disabled}
           onClick={() => onRestorePending(command)}>取回派发草稿</button>}
@@ -139,12 +152,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
   newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch }) {
-  const { Assignment, DispatchForm, MessageScroller } = workstationContent || {};
+  const { Assignment, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
-    pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery,
+    pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery, markContextRecovery,
     drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds, beginWrite, getWriting, subscribeWriting, subscribe,
     getUploadingImage, setUploadingImage, subscribeUpload } = client;
-  const { homePath, taskLink, toolsLink, newTaskLink } = workstation;
+  const { homePath, taskLink, toolsLink, memoryLink, newTaskLink } = workstation;
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -157,6 +170,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   const [taskId, setTaskId] = useState(taskFromLocation);
   const [toolsPage, setToolsPage] = useState(toolsFromLocation);
+  const [memoryPage, setMemoryPage] = useState(memoryFromLocation);
   const currentTaskId = useRef(taskId);
   const [bootstrapSnapshot, setBootstrap] = useState(null);
   const [loadedTask, setTask] = useState(null);
@@ -209,7 +223,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const taskHeading = useRef(null);
   const composerInput = useRef(null);
   const focusTaskComposer = useRef(false);
-  const focusNewTask = useRef(visible && !taskId && !toolsPage && !historyOpen);
+  const focusNewTask = useRef(visible && !taskId && !toolsPage && !memoryPage && !historyOpen);
   const [focusRevision, refreshNewTaskFocus] = useState(0);
   const sidebarToggle = useRef(null);
   const workspaceScroll = useRef(null);
@@ -298,8 +312,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         previous.value !== resumeAvailability) invalidateTaskDetail();
   }, [taskId, resumeAvailability]);
 
-  function selectTask(id, showTools = false) {
+  function selectTask(id, showTools = false, showMemory = false) {
     setToolsPage(showTools);
+    setMemoryPage(showMemory);
     if (currentTaskId.current !== id) {
       currentTaskId.current = id;
       pendingFeedback.current = null;
@@ -676,10 +691,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, [task, dispatchSource, toolsPage, selectedAnchor, visible, workstationContent, historyBodies]);
 
   useLayoutEffect(() => {
-    if (visible && !taskId && !toolsPage && focusNewTask.current && focusNewTaskControl()) {
+    if (visible && !taskId && !toolsPage && !memoryPage && focusNewTask.current && focusNewTaskControl()) {
       focusNewTask.current = false;
     }
-  }, [taskId, bootstrap, toolsPage, visible, selectedAnchor, focusRevision, pending, workstationContent]);
+  }, [taskId, bootstrap, toolsPage, memoryPage, visible, selectedAnchor, focusRevision, pending, workstationContent]);
 
   useEffect(() => {
     const sync = () => setPending(pendingCommands());
@@ -698,11 +713,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       if (!isCurrent()) return;
       const id = taskFromLocation();
       const showTools = toolsFromLocation();
+      const showMemory = memoryFromLocation();
       const searchHistory = historyFromLocation();
       setHistoryOpen(searchHistory);
       setProjectManagerOpen(false);
-      selectTask(id, showTools);
-      if ((event.type === "windrose-launch" || event.type === "windrose-route") && !id && !showTools && !searchHistory &&
+      selectTask(id, showTools, showMemory);
+      if ((event.type === "windrose-launch" || event.type === "windrose-route") && !id && !showTools && !showMemory && !searchHistory &&
         workspaceView() === "workstation") {
         focusNewTaskAfterRoute();
       }
@@ -760,7 +776,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (affectedTaskId === currentTaskId.current) wakeTaskPoll.current?.();
   }
 
-  function restoreDraft(command, key, { source = null } = {}) {
+  async function restoreDraft(command, key, { source = null } = {}) {
     const { instruction } = command.input;
     const existing = drafts.current.get(key);
     const sameImage = existing?.image && command.draft?.imageDraftId &&
@@ -781,10 +797,37 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
     }
     draftRestoreGenerations.current.set(key, Symbol());
+    const downgraded = command.contextRecovery === "downgraded";
+    const contextReview = downgraded || ["identity-changed", "preview-stale"].includes(command.contextRecovery)
+      ? { workstationUuid: command.workstationUuid ?? null } : undefined;
     const restored = setDraft(drafts.current, key, { instruction,
       ...(!sameImage ? { image: undefined } : {}),
+      ...(contextReview ? { contextReview } : {}),
     });
-    if (keepTextDrafts()) void draftJournal.record(key, restored.revision, instruction).catch(() => {});
+    if (downgraded) {
+      // Replace the saved version of the pending command before removing its recovery record.
+      const previousRevision = command.draft?.key === key ? command.draft.persistentRevision : undefined;
+      async function save(journal, structured = false) {
+        let dispatch = structured ? restored.dispatch : undefined;
+        if (previousRevision) {
+          if (structured && !dispatch) {
+            dispatch = (await journal.read(key)).find(item => item.revision === previousRevision)?.dispatch;
+          }
+          await journal.select(key, previousRevision);
+        }
+        await journal.record(key, restored.revision, instruction, dispatch, contextReview);
+      }
+      const writes = [];
+      if (keepTextDrafts()) writes.push(save(draftJournal));
+      if (keepDispatchDrafts()) writes.push(save(dispatchDraftJournal, true));
+      try { await Promise.all(writes); }
+      catch {
+        setMessage("浏览器无法保存需重新确认的草稿。原派发仍可取回。");
+        return false;
+      }
+    } else if (keepTextDrafts()) {
+      void draftJournal.record(key, restored.revision, instruction, undefined, restored.contextReview).catch(() => {});
+    }
     const input = composerInput.current;
     if (input?.dataset.draftKey === key) {
       input.value = instruction;
@@ -794,11 +837,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     return true;
   }
 
-  function recoverDispatch(command, id, projectId, source, {
-    fromFailed = false, handoff = false, unconfirmedFork = false,
+  async function recoverDispatch(command, id, projectId, source, {
+    fromFailed = false, handoff = false, unconfirmedFork = false, origin,
   } = {}) {
     const key = JSON.stringify(id ? ["task", id] : ["project", projectId]);
-    if (!restoreDraft(command, key, { source })) return;
+    if (!await restoreDraft(command, key, { source }) || (origin && !originStillOpen(origin))) return;
     const switchingTask = currentTaskId.current !== id;
     navigate(id);
     if (isForkCommand(command) && source?.forkFromAssignmentId) {
@@ -807,6 +850,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     setDispatchRecoveries(current => new Map(current).set(key, {
       key: crypto.randomUUID(), input: command.input, source, toolId: command.input.toolId, handoff,
       requireImage: Boolean(command.input.imageId || command.hadImage),
+      legacyContextDispatch: command.contextRecovery === "downgraded",
+      ...(command.contextRecovery === "downgraded" ? { legacyWorkstationUuid: bootstrap?.workstationUuid ?? null } : {}),
+      requiresContextReview: command.contextRecovery === "preview-stale" || command.contextRecovery === "identity-changed",
       sessionMode: isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new",
       sessionId: "",
     }));
@@ -839,7 +885,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       : handoff && !keepHandoffSource ? latestResult && { resultId: latestResult.resultId }
       : originalSource;
     const { instruction, toolId, modelId, reasoningEffort, sessionOptions } = item;
-    recoverDispatch({ input: { instruction, toolId, modelId, reasoningEffort, sessionOptions,
+    void recoverDispatch({ input: { instruction, toolId, modelId, reasoningEffort, sessionOptions,
       ...(item.hasMaterial && source?.resultId === item.sourceResultId
         ? { material: { reuseFromAssignmentId: item.assignmentId } } : {}),
       reselectSession: !mode && item.resumed && !item.resumeFromAssignmentId }, hadImage: Boolean(item.image) },
@@ -849,7 +895,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   async function restorePendingDispatch(command) {
     const targetInstanceId = command.instanceId ?? null;
     if (getBindingError() || !workstation.matchesTarget(command)) return;
-    const id = command.path === "/api/tasks" ? null : decodeURIComponent(command.path.split("/")[3]);
+    const id = dispatchPath(command) === "/api/tasks" ? null : decodeURIComponent(command.path.split("/")[3]);
     const { sourceResultId, sourceRange, resumeFromAssignmentId, forkFromAssignmentId } = command.input;
     const origin = dispatchOrigin();
     setBusy(true);
@@ -888,9 +934,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       const unconfirmed = !canRestoreCommand(command);
       if (unconfirmed &&
         !window.confirm("原派发可能已受理或执行。取回仅结束本地核对，不会撤销原派发。继续吗？")) return;
-      recoverDispatch(command.materialTextMissing
-        ? { ...command, input: { ...command.input, material: { ...command.input.material, requiresText: true } } }
-        : command, id, projectId, source, { unconfirmedFork: unconfirmed && isForkCommand(command) });
+      const contextChanged = command.contextRecovery === "downgraded" || command.contextRecovery === "identity-changed";
+      if (contextChanged && !window.confirm(command.contextRecovery === "downgraded"
+        ? "取回草稿后，可在不带上下文的情况下重新确认发送。继续取回？"
+        : "当前工作机身份已变化。取回后请重新确认项目、会话和上下文。继续取回？")) return;
+      const input = { ...command.input };
+      if (contextChanged) delete input.context;
+      else if (input.context) {
+        const { previewDigest, ...options } = input.context;
+        input.context = options;
+      }
+      if (command.materialTextMissing) input.material = { ...input.material, requiresText: true };
+      await recoverDispatch({ ...command, input }, id, projectId, source, { origin, unconfirmedFork: unconfirmed && isForkCommand(command) });
     } catch (error) {
       setMessage(error.status === 404 && error.fromApi ? "原任务已不可用。可复制原指令后重新选择。" : error.message);
     } finally {
@@ -935,11 +990,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   async function send(command, checkOnly = false, origin = dispatchOrigin(), fresh = false) {
     const targetInstanceId = command.instanceId ?? null;
     if (getBindingError() || !workstation.matchesTarget(command)) return;
-    if (command.imageRecovery && (canRestoreCommand(command) || !checkOnly)) return;
+    if (canRestoreCommand(command) || (command.imageRecovery && !checkOnly)) return;
     const finishWrite = fresh ? null : beginWrite();
     if (!fresh && !finishWrite) return;
     const cancellation = /^\/api\/assignments\/[^/]+\/(?:cancel|stop)$/.test(command.path);
     const dispatch = isDispatchCommand(command);
+    const contextCommand = isContextCommand(command);
     const excerpt = isExcerptCommand(command);
     const fork = isForkCommand(command);
     const recent = isRecentCommand(command);
@@ -948,6 +1004,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     let checkingReceipt = checkOnly || command.materialTextMissing;
     let foundOriginalReceipt = false;
     let recentRouteMissing = false;
+    let contextRouteMissing = false;
+    let contextIdentityUnknown = false;
     const waitingForImage = fresh && command.input?.imageId ? {
       url: origin.url, visit: origin.visit, message: "截图已上传，正在等待派发受理…",
     } : null;
@@ -959,9 +1017,41 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     try {
       let receipt;
       const receiptPath = `/api/commands/${encodeURIComponent(command.key)}`;
+      const boundUuid = dispatch ? command.workstationUuid : undefined;
+      const workstationHeader = boundUuid ? { [expectedWorkstationHeader]: boundUuid } : undefined;
+      async function lookupReceipt() {
+        const options = { headers: workstationHeader };
+        try {
+          return await api(boundWorkstationPath(receiptPath, boundUuid), options, targetInstanceId);
+        } catch (error) {
+          if (!boundUuid || error.status !== 404 || error.errorCode === "COMMAND_RECEIPT_MISSING") throw error;
+          // An old service can return an existing receipt without understanding the bound route.
+          return api(receiptPath, options, targetInstanceId);
+        }
+      }
+      if (!fresh && dispatch) {
+        const target = await api("/api/bootstrap", undefined, targetInstanceId);
+        const originalIdentityUnknown = !boundUuid && Boolean(target.workstationUuid);
+        const replay = originalIdentityUnknown ? "receipt-only" :
+          contextCommand ? contextReplay(command, target) :
+          !boundUuid || boundUuid === target.workstationUuid ? "original" :
+          target.workstationUuid ? "identity-changed" : "receipt-only";
+        if (replay === "identity-changed") {
+          markContextRecovery(command, "identity-changed");
+          setQueueReload(value => value + 1);
+          report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
+          return;
+        }
+        if (replay === "receipt-only") {
+          contextRouteMissing = contextCommand || boundUuid === null;
+          contextIdentityUnknown = originalIdentityUnknown ||
+            (boundUuid !== null && (!contextCommand || (!boundUuid && contextCapability(target))));
+          checkingReceipt = true;
+        }
+      }
       if (!fresh && !checkingReceipt && dispatch) {
         try {
-          receipt = await api(receiptPath, undefined, targetInstanceId);
+          receipt = await lookupReceipt();
           foundOriginalReceipt = true;
         } catch (error) {
           if (error.status !== 404 || error.errorCode !== "COMMAND_RECEIPT_MISSING") throw error;
@@ -969,21 +1059,33 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
       if (!receipt && !checkingReceipt) {
         try {
-          receipt = await api(command.path, {
+          receipt = await api(boundWorkstationPath(command.path, boundUuid), {
             method: "POST",
-            headers: { "Content-Type": "application/json", "Idempotency-Key": command.key },
+            headers: { "Content-Type": "application/json", "Idempotency-Key": command.key, ...workstationHeader },
             body: JSON.stringify(command.input),
           }, targetInstanceId);
         } catch (error) {
-          recentRouteMissing = recent && error.status === 404 && error.fromApi && error.errorCode !== "DISPATCH_REJECTED";
-          if (fresh || !(excerpt || fork || recent) || error.status !== 404 || !error.fromApi ||
-            error.errorCode === "DISPATCH_REJECTED") throw error;
+          const routeMissing = error.status === 404 && error.errorCode !== "DISPATCH_REJECTED";
+          recentRouteMissing = recent && routeMissing && error.fromApi;
+          contextRouteMissing = contextCommand && routeMissing;
+          if (routeMissing && boundUuid && !contextCommand) {
+            const target = await api("/api/bootstrap", undefined, targetInstanceId);
+            if (target.workstationUuid && target.workstationUuid !== boundUuid) {
+              markContextRecovery(command, "identity-changed");
+              setQueueReload(value => value + 1);
+              report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
+              return;
+            }
+            contextRouteMissing = !target.workstationUuid;
+          }
+          if (!contextRouteMissing && (fresh || !(excerpt || fork || recent) || error.status !== 404 || !error.fromApi ||
+            error.errorCode === "DISPATCH_REJECTED")) throw error;
           // A downgraded workstation can still return a receipt for an earlier submission.
           checkingReceipt = true;
         }
       }
       if (checkingReceipt) {
-        receipt = await api(receiptPath, undefined, targetInstanceId);
+        receipt = await lookupReceipt();
         foundOriginalReceipt = true;
       }
       if (preferences) {
@@ -991,7 +1093,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         removePending(command.key);
         setReload(value => value + 1);
         if (originStillOpen(origin)) setMessage("已保存工具默认设置。", { tone: "status" });
-        setBusy(false);
         return;
       }
       if (typeof receipt.taskId !== "string") throw new Error("回执缺少任务标识");
@@ -999,7 +1100,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         removePending(command.key);
         refreshAfterCancel(receipt.taskId);
         if (originStillOpen(origin)) report(command.path.endsWith("/stop") ? "已请求停止执行。" : "已取消排队派发。");
-        setBusy(false);
         return;
       }
       const stillAtOrigin = originStillOpen(origin);
@@ -1015,7 +1115,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         drafts.current.delete(command.draft.key);
         draftRestoreGenerations.current.delete(command.draft.key);
         client.modelChoices.delete(command.draft.key);
-        const choiceKey = command.path === "/api/tasks" ? null : receipt.taskId;
+        const choiceKey = dispatchPath(command) === "/api/tasks" ? null : receipt.taskId;
         const choice = client.dispatchChoices.get(choiceKey);
         if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId)) {
           client.dispatchChoices.delete(choiceKey);
@@ -1038,13 +1138,25 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
       setReload(value => value + 1);
       onWorkstationUpdate();
-      setBusy(false);
     } catch (error) {
       if (error.errorCode === "TARGET_BINDING_CHANGED") {
         report("原请求已保留，可在恢复原连接后核对。");
+      } else if (dispatch && command.workstationUuid && error.errorCode === "WORKSTATION_IDENTITY_CHANGED") {
+        markContextRecovery(command, "identity-changed");
+        setQueueReload(value => value + 1);
+        report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
       } else if (isLoginError(error)) {
         setNeedsLogin(true);
         report(workstation.targetBinding ? "请求已暂存。更新本机连接配置后可核对。" : "请求已暂存。重新登录后可核对。");
+      } else if (!checkingReceipt && error.fromApi && contextCommand &&
+        ["CONTEXT_PREVIEW_STALE", "CONTEXT_PIN_INVALID"].includes(error.errorCode)) {
+        if (fresh && command.draft && drafts.current.get(command.draft.key)?.revision === command.draft.revision) {
+          removePending(command.key);
+          if (originStillOpen(origin)) setMessage(error.message);
+          return "context-stale";
+        }
+        markContextRecovery(command, "preview-stale");
+        report("上下文预览已变化。可取回草稿并重新预览。");
       } else if (!checkingReceipt && error.fromApi && error.errorCode === "SESSION_SETTINGS_CHANGED") {
         if (fresh && command.draft && drafts.current.get(command.draft.key)?.revision === command.draft.revision) {
           removePending(command.key);
@@ -1059,13 +1171,22 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         // Another tab may already have submitted this same key.
         const staleRecent = error.fromApi && error.status === 409 && error.errorCode === "AUTO_RESUME_STALE";
         if ((staleRecent || recentRouteMissing) &&
-          command.path === `/api/tasks/${encodeURIComponent(currentTaskId.current)}/assignments/recent`) {
+          dispatchPath(command) === `/api/tasks/${encodeURIComponent(currentTaskId.current)}/assignments/recent`) {
           invalidateTaskDetail();
         }
         const message = recentRouteMissing ? "当前工作机不支持自动续聊" : error.message;
         report(`${message}。原请求仍待核对。`);
       } else if (checkingReceipt && error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING") {
-        if (command.materialTextMissing) {
+        if (contextIdentityUnknown) {
+          markContextRecovery(command, "identity-changed");
+          setQueueReload(value => value + 1);
+          report("原请求没有可核对的工作机身份，可取回草稿后在当前工作机重新确认。");
+        } else if (contextRouteMissing) {
+          markContextRecovery(command, "downgraded");
+          setReload(value => value + 1);
+          setQueueReload(value => value + 1);
+          report("工作机已降级且原请求未入库，请确认是否在不带上下文的情况下重新发送。");
+        } else if (command.materialTextMissing) {
           updatePendingRecovery(command, "noReceipt");
           report("工作机暂未找到原回执。可继续核对，或确认原派发可能已受理后取回草稿并重新选材。");
         } else if (command.imageRecovery) {
@@ -1106,15 +1227,26 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       } else {
         report(`${error.message}。请求已暂存，恢复连接后可核对。`);
       }
-      setBusy(false);
     } finally {
+      setBusy(false);
       if (waitingForImage) setAcceptance(current => current === waitingForImage ? null : current);
       finishWrite?.();
     }
   }
 
   async function submit(path, input, label, snapshot, cancelTaskId) {
-    if (getBindingError() || busy || pendingCommands().some(item => !canRestoreCommand(item))) return;
+    const commands = pendingCommands();
+    if (getBindingError() || busy || commands.some(item => !canRestoreCommand(item))) return;
+    if (snapshot && commands.some(item => item.contextRecovery && item.draft?.key === snapshot.key)) {
+      setMessage("请先取回原上下文派发草稿，再重新确认发送。");
+      return;
+    }
+    const contextCommand = isContextCommand({ path });
+    const expectedWorkstation = snapshot?.expectedWorkstationUuid;
+    if (contextCommand && !expectedWorkstation) {
+      setMessage("暂时无法确认工作机身份，请稍后重试。");
+      return;
+    }
     const finishWrite = beginWrite();
     if (!finishWrite) return;
     const origin = dispatchOrigin();
@@ -1124,10 +1256,26 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     setCopyNotice(null);
     setCancelMessage("");
     try {
+      if (expectedWorkstation === null) {
+        try {
+          const target = await api("/api/bootstrap", undefined, targetInstanceId);
+          if (target.workstationUuid) {
+            setReload(value => value + 1);
+            setMessage("工作机身份已变化。草稿已保留，请在当前工作机重新确认。");
+            return;
+          }
+        } catch (error) {
+          if (isLoginError(error)) setNeedsLogin(true);
+          setMessage(`${error.message}。草稿已保留，可在恢复连接后重新确认。`);
+          return;
+        }
+      }
       const draftWrites = [];
-      if (snapshot && keepTextDrafts()) draftWrites.push(draftJournal.record(snapshot.key, snapshot.revision, input.instruction));
+      if (snapshot && keepTextDrafts()) {
+        draftWrites.push(draftJournal.record(snapshot.key, snapshot.revision, input.instruction, undefined, snapshot.contextReview));
+      }
       if (snapshot?.dispatch && keepDispatchDrafts()) {
-        draftWrites.push(dispatchDraftJournal.record(snapshot.key, snapshot.revision, input.instruction, snapshot.dispatch));
+        draftWrites.push(dispatchDraftJournal.record(snapshot.key, snapshot.revision, input.instruction, snapshot.dispatch, snapshot.contextReview));
       }
       const persistentDraft = draftWrites.length ? Promise.any(draftWrites).then(() => snapshot.revision, () => null) : null;
       if (snapshot?.image) {
@@ -1137,16 +1285,32 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         if (draft?.revision === snapshot.revision) delete draft.uploadError;
         setUploadingImage(snapshot.key);
         try {
-          const uploaded = await api(`/api/projects/${encodeURIComponent(snapshot.projectId)}/input-images?${query}`, {
-            method: "POST", headers: { "Content-Type": mimeType }, body: file,
+          const imagePath = `/api/projects/${encodeURIComponent(snapshot.projectId)}/input-images?${query}`;
+          const uploaded = await api(boundWorkstationPath(imagePath, expectedWorkstation), {
+            method: "POST", headers: { "Content-Type": mimeType,
+              ...(expectedWorkstation ? { [expectedWorkstationHeader]: expectedWorkstation } : {}) }, body: file,
           }, targetInstanceId);
           if (typeof uploaded.imageId !== "string" || !uploaded.imageId) throw new Error("上传回执缺少图片标识。");
           input = { ...input, imageId: uploaded.imageId };
         } catch (error) {
           if (isLoginError(error)) setNeedsLogin(true);
-          if (draft?.revision === snapshot.revision && drafts.current.get(snapshot.key) === draft) {
-            draft.uploadError = `截图上传失败。${error.message} 草稿已保留，可重新提交。`;
+          const bindingRejected = expectedWorkstation &&
+            ([404, 415].includes(error.status) || error.errorCode === "WORKSTATION_IDENTITY_CHANGED");
+          let retained = drafts.current.get(snapshot.key);
+          if (retained === draft && retained?.revision === snapshot.revision) {
+            if (bindingRejected && !retained.contextReview) {
+              const contextReview = { workstationUuid: expectedWorkstation };
+              retained = setDraft(drafts.current, snapshot.key, { contextReview });
+              if (keepTextDrafts()) {
+                void draftJournal.record(snapshot.key, retained.revision, input.instruction, undefined, contextReview).catch(() => {});
+              }
+              if (snapshot.dispatch && keepDispatchDrafts()) {
+                void dispatchDraftJournal.record(snapshot.key, retained.revision, input.instruction, snapshot.dispatch, contextReview).catch(() => {});
+              }
+            }
+            retained.uploadError = `截图上传失败。${error.message} 草稿已保留，可重新提交。`;
           }
+          if (bindingRejected) setReload(value => value + 1);
           return;
         } finally {
           setUploadingImage(null);
@@ -1160,6 +1324,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
       if (getBindingError()) return;
       const command = { key: crypto.randomUUID(), path, input, label,
+        ...(expectedWorkstation !== undefined ? { workstationUuid: expectedWorkstation } : {}),
         ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
         ...(workstation.targetBinding ? { targetBinding: workstation.targetBinding } : {}),
       };
@@ -1176,7 +1341,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
       if (cancelTaskId) command.cancelTaskId = cancelTaskId;
       savePending(command, { retainInTab: isRecentCommand(command) });
-      await send(command, false, origin, true);
+      return await send(command, false, origin, true);
     } catch {
       const failure = "浏览器无法暂存请求。请允许本地存储后重试。";
       const preferences = preferencesPath.exec(path);
@@ -1195,6 +1360,33 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   function stopAssignment(assignmentId, affectedTaskId) {
     void submit(stopPath(assignmentId), {}, "停止执行", undefined, affectedTaskId);
+  }
+
+  const canCompileContext = contextCapability(bootstrap);
+  const inboxCount = bootstrap?.memory?.inboxCount;
+  const memoryAccess = {
+    api, workstation, workstationUuid: bootstrap?.workstationUuid,
+    writable: bootstrap?.capabilities?.memoryWrites === true,
+    findWorkstation: async uuid => {
+      const candidates = (selectableWorkstations ?? []).filter(entry => entry.key !== workstation.storageKey(""));
+      const matches = (await Promise.allSettled(candidates.map(async entry => {
+        const data = await entry.request("/api/bootstrap");
+        return data.workstationUuid === uuid ? { ...entry, api: entry.request } : null;
+      }))).flatMap(entry => entry.status === "fulfilled" && entry.value ? [entry.value] : []);
+      if (matches.length > 1) throw new Error("多个工作机报告相同身份，无法定位来源。");
+      return matches[0];
+    },
+  };
+  function openMemory() {
+    if (!isCurrent()) {
+      if (mounted.current && isActiveClient(client)) onNavigateWorkstation(memoryLink);
+      return;
+    }
+    focusNewTask.current = false;
+    if (documentUrl() !== memoryLink) pushUrl(memoryLink);
+    selectTask(null, false, true);
+    setSelectedAnchor("");
+    setSelectedApproval(null);
   }
 
   const assignmentStopping = bootstrap?.assignmentStopping === true;
@@ -1356,7 +1548,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }).catch(() => {});
     return () => { active = false; };
   }, [mayRestoreFailedDraft, taskId, taskDraftKey, dispatchDraftJournal, connectionBlocked]);
-  const showComposer = Boolean(DispatchForm && visible && !toolsPage && bootstrap && (!taskId || task) &&
+  const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && bootstrap && (!taskId || task) &&
     (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
       mayRestoreFailedDraft && savedFailedDraft === taskId));
   useLayoutEffect(() => {
@@ -1402,6 +1594,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         consumeRecoveryProject={value => setRecoveryProject(current => current === value ? null : current)}
         dispatchSource={dispatchSource} importFiles={importFiles} setImportFiles={setImportFiles} targetLabel={targetLabel}
         canHandoffMaterials={bootstrap?.handoffMaterials === true} canPreviewSession={bootstrap?.sessionPreview === true}
+        canCompileContext={canCompileContext} memoryAccess={memoryAccess}
         queueSnapshotAt={bootstrap?.queue.snapshotAt}
         onManageProjects={manageProjects} newTaskSeed={newTaskSeed} onConsumeNewTaskSeed={onConsumeNewTaskSeed}
         onDraftSourceChange={pinDraftSource}
@@ -1450,6 +1643,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     busy={disableForms} onSubmit={submit} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}
     approvalConnection={!connectionBlocked} approvalsAvailable={bootstrap?.toolApprovals === true}
+    memoryAccess={!accessLost ? memoryAccess : undefined}
     requestedApproval={selectedAnchor === `assignment-${item.assignmentId}` ? selectedApproval : null}
     onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
     onCancel={cancelAssignment}
@@ -1470,7 +1664,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   return (
     <>
       <PwaTitlebar target={targetLabel} connection={connection.label} />
-      <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} taskId={taskId}
+      <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} taskId={taskId}
+        onOpenMemory={canCompileContext ? openMemory : undefined} inboxCount={inboxCount}
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
@@ -1490,7 +1685,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         </div>} />
       {sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="关闭任务列表"
         tabIndex={-1} onClick={() => closeSidebar(true)} />}
-      <main className={`workspace${toolsPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
+      <main className={`workspace${toolsPage || memoryPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
         <header className="workspace-topbar">
           <div className="workspace-topbar-content">
             <div className="workspace-navigation">
@@ -1514,8 +1709,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 </span>
               </div>
             </div> : <div className="workspace-heading">
-              <p className="workspace-project">{projectLabel ?? (toolsPage ? "设置与状态" : "任务工作台")}</p>
-              <h1 className="workspace-title">{toolsPage ? "工具中心" : "新任务"}</h1>
+              <p className="workspace-project">{projectLabel ?? (toolsPage || memoryPage ? "设置与状态" : "任务工作台")}</p>
+              <h1 className="workspace-title">{memoryPage ? "记忆中心" : toolsPage ? "工具中心" : "新任务"}</h1>
               <span className="workspace-target-tag" title={targetLabel}>{targetLabel}</span>
             </div>}
             <div className="workspace-meta">
@@ -1527,12 +1722,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && !selectedAnchor)} defaultScrollPosition="start">
         <MessageScroller.Root className="workspace-message-root">
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
-          <div className={`conversation${toolsPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
+          <div className={`conversation${toolsPage || memoryPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
             {updateAction && <div className="notice" role="status">更新可用。
               <button type="button" className="quiet" disabled={busy || Boolean(uploadingImage)} onClick={reloadWorkspace}>更新并重开</button>
             </div>}
             {launchNotice && <div className="notice" role="status">{launchNotice}</div>}
-            {importFiles?.length > 0 && (!bootstrap || toolsPage || (taskId && !task)) &&
+            {importFiles?.length > 0 && (!bootstrap || toolsPage || memoryPage || (taskId && !task)) &&
               <div className="notice" role="status">交接材料待预览。请选择项目并打开任务输入页。
                 <button className="quiet" type="button" onClick={() => navigate(null)}>打开新任务</button>
                 <button className="quiet" type="button" onClick={() => setImportFiles(null)}>取消导入</button>
@@ -1550,7 +1745,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 }}>重新连接</button>
               </> : <>
                 <p>登录会话已失效。</p>
-                <a className="quiet" href={toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>
+                <a className="quiet" href={memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>
               </>}
             </div> : connectionError && <div className="notice" role="status">
               <p>{connectionError.message}</p>
@@ -1568,7 +1763,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               copyWhenDisabled={Boolean(bindingError)} onSend={send}
               onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery}
               onCopyInstruction={copyText} />
-            {toolsPage ? bootstrap && <ToolCenter projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
+            {memoryPage ? visible && (canCompileContext && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
+              tasks={bootstrap.tasks ?? []} inboxCount={inboxCount}
+              onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
+              : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
+              : toolsPage ? bootstrap && <ToolCenter projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
               unlimitedExecution={assignmentStopping}
               submit={submit} saveFailure={preferencesFailure} busy={disableForms}
               onDismissSaveFailure={({ toolId, projectId }) => setDispatchNotice(current =>

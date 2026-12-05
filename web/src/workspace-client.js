@@ -62,6 +62,13 @@ export function createWorkspaceClient(workstation, allDrafts) {
     savePending({ ...current, imageRecovery });
   }
 
+  function markContextRecovery(command, contextRecovery) {
+    const current = pendingCommands().find(item => item.key === command.key);
+    if (current && !canRestoreCommand(current)) {
+      savePending({ ...current, contextRecovery }, { retainInTab: submittedRecent?.key === current.key });
+    }
+  }
+
   let targetBindingError = null;
 
   function getBindingError() {
@@ -164,7 +171,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
 
   return {
     workstation, api, pollWhileVisible, taskStatuses: taskStatusStore(workstation),
-    pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery, getBindingError, isLoginError,
+    pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery, markContextRecovery, getBindingError, isLoginError,
     subscribe, beginWrite, getWriting: () => writing, getWriteEpoch: () => writeEpoch,
     subscribeBinding: listener => subscribe("binding", listener),
     subscribeWriting: listener => subscribe("write", listener),

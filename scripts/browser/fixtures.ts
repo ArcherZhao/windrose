@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -50,10 +50,11 @@ const forkFixtureSource = `
   }
 `;
 
-type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff";
+type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory";
 type Workstation = {
   origin: string;
   databasePath: string;
+  memoryRoot: string;
   readonly executions: number;
   receivedPrompts: string[];
   releaseDelivery(): void;
@@ -78,6 +79,7 @@ export const test = base.extend<{
   workstation: async ({ browserBuild, workstationMode }, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-db-"));
     const databasePath = join(directory, "tasks.sqlite");
+    const memoryRoot = join(directory, "memory");
     const receivedPrompts: string[] = [];
     const forkFixture = workstationMode === "fork";
     const timelineFixture = workstationMode === "timeline";
@@ -87,6 +89,11 @@ export const test = base.extend<{
     let sessionDelivery = Promise.withResolvers<void>();
     let app: ReturnType<typeof createApp> | undefined;
     try {
+      if (workstationMode === "memory") {
+        const system = join(memoryRoot, "system");
+        await mkdir(system, { recursive: true });
+        await writeFile(join(system, "USER.md"), "# 私人规则\n\n始终保留原始证据。\n");
+      }
       app = createApp({
         port: 0,
         databasePath,
@@ -102,6 +109,7 @@ export const test = base.extend<{
           })) : [])],
         webRoot: browserBuild,
         pushNotifications: false,
+        memory: { enabled: workstationMode === "memory", root: memoryRoot },
         ...(timelineFixture ? { taskEvents: true } : {}),
       }, forkFixture ? undefined : { execute: async (_tool, options) => {
         executions++;
@@ -171,6 +179,7 @@ export const test = base.extend<{
       await use({
         origin,
         databasePath,
+        memoryRoot,
         receivedPrompts,
         get executions() { return executions; },
         releaseDelivery() { sessionDelivery.resolve(); },

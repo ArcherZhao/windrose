@@ -3,6 +3,10 @@ export function workstationPath(instanceId) {
     ? `/w/${instanceId}/` : null;
 }
 
+export function boundWorkstationPath(path, uuid) {
+  return uuid ? `/api/workstations/${encodeURIComponent(uuid)}${path}` : path;
+}
+
 function validShareOrigin(origin) {
   try {
     const url = new URL(origin);
@@ -41,6 +45,7 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
     homePath,
     newTaskLink: homePath + "?new",
     toolsLink: homePath + "?tools",
+    memoryLink: homePath + "?memory",
     taskLink,
     shareTaskLink(id, anchor, currentOrigin, approvalId) {
       return new URL(taskLink(id, anchor, approvalId), shareOrigin ?? currentOrigin).href;

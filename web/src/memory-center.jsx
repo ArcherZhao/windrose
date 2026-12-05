@@ -1,0 +1,534 @@
+import React, { useEffect, useId, useRef, useState } from "react";
+import { isValidSourceRange } from "../../src/handoff.ts";
+import { MemoryEvidence } from "./context-inspector.jsx";
+import { TextPages } from "./handoff-preview.jsx";
+import { abandonPendingMemoryWrite, checkMemoryWrite, memoryPendingChanged, pendingMemoryWrites, retryPendingMemoryWrite,
+  useMemoryResource, writeMemory } from "./memory-client.js";
+import "./memory.css";
+
+const intentionsPath = "intentions/active.yaml";
+
+function LoadState({ result, onRetry }) {
+  if (!result) return <p role="status">正在读取…</p>;
+  if (!result.error) return null;
+  return <div><p role="alert">{result.error.message}</p>
+    {onRetry && <button type="button" className="quiet" onClick={onRetry}>重新读取</button>}</div>;
+}
+
+function useMemoryWrite(access, changed) {
+  const [notice, setNotice] = useState(null);
+  const inFlight = useRef(false);
+  async function write(path, body, success) {
+    if (inFlight.current) return null;
+    inFlight.current = true;
+    setNotice({ pending: true });
+    try {
+      const result = await writeMemory(access, path, body);
+      setNotice({ text: typeof success === "function" ? success(result) : success });
+      changed();
+      return result;
+    } catch (error) {
+      setNotice({ error: error.message });
+      return null;
+    } finally {
+      inFlight.current = false;
+    }
+  }
+  return { write, notice, pending: notice?.pending === true };
+}
+
+function PendingMemoryWrites({ access, changed }) {
+  const [pending, setPending] = useState(() => pendingMemoryWrites(access));
+  const [notice, setNotice] = useState(null);
+  const busy = useRef(false);
+  useEffect(() => {
+    const refresh = () => setPending(pendingMemoryWrites(access));
+    refresh();
+    window.addEventListener(memoryPendingChanged, refresh);
+    window.addEventListener("storage", refresh);
+    return () => {
+      window.removeEventListener(memoryPendingChanged, refresh);
+      window.removeEventListener("storage", refresh);
+    };
+  }, [access.workstation, access.workstationUuid]);
+
+  async function reconcile(record, action) {
+    if (busy.current) return;
+    busy.current = true;
+    setNotice({ pending: true });
+    try {
+      if (action === "retry") {
+        const receipt = await retryPendingMemoryWrite(access, record);
+        changed();
+        setNotice({ text: `已保存摘录。${receipt.evidenceRef ? ` ${receipt.evidenceRef}` : ""}` });
+        return;
+      }
+      const result = await (action === "abandon" ? abandonPendingMemoryWrite(access, record) : checkMemoryWrite(access, record));
+      if (result.state === "settled") {
+        changed();
+        const { error, errorCode, evidenceRef } = result.receipt.body;
+        setNotice(error ? (errorCode === "MEMORY_WRITE_ABANDONED" ? { text: error } : { error }) : {
+          text: `已找回写入回执。${evidenceRef ? ` ${evidenceRef}` : ""}`,
+        });
+      } else {
+        const messages = {
+          unconfirmed: "尚无最终回执。以相同内容重试会保留原请求标识。",
+          pending: "原请求已受理，仍在等待写入。",
+          applying: "原请求正在写入，请稍后核对。",
+          needs_review: "写入效果待人工核对，请打开维护页面。",
+        };
+        setNotice({ text: messages[result.state] });
+      }
+    } catch (error) {
+      setNotice({ error: error.message });
+    } finally {
+      busy.current = false;
+    }
+  }
+
+  if (!pending.length && !notice) return null;
+  return <section aria-label="待核对记忆写入">
+    {pending.length > 0 && <><h3>待核对记忆写入</h3>
+      <ul className="memory-items">{pending.map(record => <li className="memory-row" key={record.key}>
+        <code>{record.path}</code>
+        <button type="button" className="quiet" disabled={notice?.pending} onClick={() => void reconcile(record, "check")}>查询原回执</button>
+        {record.retry ? <button type="button" className="quiet" disabled={notice?.pending}
+          onClick={() => void reconcile(record, "retry")}>用原引用重试摘录</button> :
+          <button type="button" className="quiet" disabled={notice?.pending} onClick={() => {
+            if (window.confirm("结束核对？已受理的操作会保留，未受理的原请求将结束。")) void reconcile(record, "abandon");
+          }}>结束核对</button>}
+      </li>)}</ul></>}
+    <WriteNotice notice={notice} />
+  </section>;
+}
+
+function WriteNotice({ notice }) {
+  if (notice?.error) return <p role="alert" className="notice">{notice.error}</p>;
+  if (notice?.pending) return <p role="status">正在等待工作机确认…</p>;
+  return notice?.text ? <p role="status">{notice.text}</p> : null;
+}
+
+function MemoryFiles({ access, writable, projects, revision, changed }) {
+  const [projectId, setProjectId] = useState("");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
+  const [edit, setEdit] = useState(null);
+  const [selectedFile, setSelectedFile] = useState(null);
+  const { write, pending, notice } = useMemoryWrite(access, changed);
+  useEffect(() => {
+    const timer = setTimeout(() => setSearch(query.trim()), 200);
+    return () => clearTimeout(timer);
+  }, [query]);
+  const params = new URLSearchParams();
+  if (projectId) params.set("projectId", projectId);
+  if (search) params.set("q", search);
+  const queryString = params.toString();
+  const endpoint = "/api/memory/items" + (queryString ? `?${queryString}` : "");
+  const result = useMemoryResource(access.api, endpoint, revision);
+  const fullFile = useMemoryResource(access.api, selectedFile
+    ? `/api/memory/file?${new URLSearchParams({ path: selectedFile.path,
+      ...(selectedFile.projectId ? { projectId: selectedFile.projectId } : {}),
+      ...(selectedFile.intentionId ? { intentionId: selectedFile.intentionId } : {}) })}` : null, selectedFile?.requestId);
+  const data = result?.data;
+  const groups = new Map();
+  const paths = new Set();
+  for (const item of data?.items ?? []) {
+    if (!item.path || (projectId && item.scope === "global") || paths.has(item.path)) continue;
+    paths.add(item.path);
+    const directory = item.path.slice(0, item.path.lastIndexOf("/"));
+    if (!groups.has(directory)) groups.set(directory, []);
+    groups.get(directory).push(item);
+  }
+  const pathId = useId();
+  const contentId = useId();
+  const intentions = data?.items?.filter(item => item.path === intentionsPath && (!projectId || item.scope !== "global")) ?? [];
+
+  useEffect(() => {
+    if (!selectedFile || !fullFile?.data) return;
+    const { path, content, etag } = fullFile.data;
+    setEdit({ ...selectedFile, path, content, original: content, etag });
+    setSelectedFile(null);
+  }, [fullFile, selectedFile]);
+
+  function canLeave() {
+    return !edit || edit.content === edit.original || window.confirm("切换将关闭当前文件草稿，继续？");
+  }
+
+  function openIntention(item) {
+    if (!canLeave()) return;
+    setEdit(null);
+    setSelectedFile({ path: item.path, requestId: crypto.randomUUID(), evidenceRefs: item.evidenceRefs,
+      ...(item.scope === "global" ? {} : { projectId }), intentionId: item.id, scope: item.scope,
+      status: item.status, validFrom: item.validFrom });
+  }
+
+  return <section aria-label="白盒记忆文件">
+    <div className="memory-row">
+      <label>记忆范围 <select value={projectId} disabled={pending} onChange={event => {
+        if (!canLeave()) return;
+        setProjectId(event.currentTarget.value);
+        setEdit(null);
+        setSelectedFile(null);
+      }}>
+        <option value="">全局</option>
+        {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select></label>
+      <label>查找文件 <input value={query} onChange={event => setQuery(event.currentTarget.value)} type="search" maxLength={256} /></label>
+      {writable && data && (!projectId || data.projectKey) && <button type="button" className="quiet" disabled={pending} onClick={() => {
+        if (!canLeave()) return;
+        setSelectedFile(null);
+        setEdit({ path: projectId ? `projects/${data.projectKey}/facts/` : "system/",
+          content: "", original: "", etag: null, projectKey: data.projectKey });
+      }}>新建文件</button>}
+    </div>
+    <LoadState result={result} onRetry={changed} />
+    {data?.warnings?.map(warning => <p key={warning} role="status" className="notice">{warning}</p>)}
+    {data && groups.size === 0 && <p className="muted">此范围暂无匹配记忆文件。</p>}
+    {[...groups].map(([directory, entries]) => <details key={directory} open>
+      <summary>{directory || "记忆根"}</summary>
+      <ul className="memory-items">{entries.map(item => <li key={item.path}>
+        <button type="button" className="quiet" disabled={pending} aria-pressed={edit?.path === item.path}
+          onClick={() => {
+            if (edit?.path === item.path || !canLeave()) return;
+            const scoped = item.path !== intentionsPath && item.scope?.startsWith("project:");
+            setEdit(null);
+            setSelectedFile({ path: item.path, requestId: crypto.randomUUID(), evidenceRefs: item.evidenceRefs,
+              ...(scoped ? { projectId, projectKey: data.projectKey } : {}) });
+          }}>
+          {item.path.slice(directory.length + (directory ? 1 : 0))}
+        </button>
+        {item.path === intentionsPath && <ul className="memory-items">{intentions.map(entry =>
+          <li key={`${entry.scope}:${entry.id}`}><button type="button" className="quiet" disabled={pending}
+            onClick={() => openIntention(entry)}>查看意图：{entry.title}</button></li>)}</ul>}
+      </li>)}</ul>
+    </details>)}
+    {selectedFile && <LoadState result={fullFile} onRetry={() => setSelectedFile({ ...selectedFile, requestId: crypto.randomUUID() })} />}
+    {edit && <form className="memory-editor" onSubmit={async event => {
+      event.preventDefault();
+      if (!writable) return;
+      const body = { path: edit.path.trim(), content: edit.content, expectedEtag: edit.etag };
+      if (edit.intentionId) Object.assign(body, { intentionId: edit.intentionId, scope: edit.scope });
+      if (edit.projectKey && body.path !== intentionsPath) body.projectKey = edit.projectKey;
+      const saved = await write("/api/memory/items", body, "已保存记忆文件。");
+      if (saved) setEdit(null);
+    }}>
+      <label htmlFor={pathId}>文件路径
+        <input id={pathId} value={edit.path} required readOnly={edit.etag !== null || !writable} disabled={pending}
+          onChange={event => setEdit({ ...edit, path: event.currentTarget.value })} />
+      </label>
+      <label htmlFor={contentId}>{edit.intentionId ? "意图正文" : "文件正文"}
+        <textarea id={contentId} rows={14} value={edit.content} readOnly={!writable} disabled={pending}
+          onChange={event => setEdit({ ...edit, content: event.currentTarget.value })} />
+      </label>
+      {edit.evidenceRefs?.map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
+      <div className="actions">
+        {writable && <button disabled={pending || (edit.etag !== null && edit.original === edit.content)}>保存记忆文件</button>}
+        {writable && edit.intentionId && edit.status === "active" && (!edit.validFrom || edit.validFrom <= new Date().toISOString()) &&
+          <button type="button" className="quiet" disabled={pending || edit.original !== edit.content} onClick={async () => {
+            if (!window.confirm("将此意图标为过时？")) return;
+            const path = `/api/memory/items/${encodeURIComponent(edit.intentionId)}/supersede`;
+            const result = await write(path, { path: edit.path, scope: edit.scope, expectedEtag: edit.etag }, "已将意图标为过时。");
+            if (result) setEdit(null);
+          }}>标为过时</button>}
+        <button type="button" className="quiet" disabled={pending} onClick={() => { if (canLeave()) setEdit(null); }}>关闭文件</button>
+      </div>
+    </form>}
+    <WriteNotice notice={notice} />
+  </section>;
+}
+
+function InboxProposal({ item, access, writable, revision, changed, selected }) {
+  const isSource = item.sourceWorkstationUuid === access.workstationUuid;
+  const [edited, setEdited] = useState(null);
+  const [source, setSource] = useState(null);
+  const { write, notice, pending } = useMemoryWrite(access, changed);
+  const open = selected === item.proposalId;
+  const content = edited ?? item.content;
+  async function locateSource() {
+    setSource({ pending: true });
+    try {
+      const entry = await access.findWorkstation(item.sourceWorkstationUuid);
+      setSource(entry ? { entry } : { missing: true });
+    } catch (error) {
+      setSource({ error: error.message });
+    }
+  }
+
+  function decide(decision) {
+    if (!window.confirm(decision === "approve" ? "批准提案并写入目标记忆文件？" : "驳回并移除此待审提案？")) return;
+    const input = { decision, expectedProposalEtag: item.etag, expectedTargetEtag: item.expectedTargetEtag ?? null };
+    if (decision === "approve" && edited !== null) input.content = content;
+    void write(`/api/memory/inbox/${encodeURIComponent(item.proposalId)}/decide`, input,
+      decision === "approve" ? "提案已批准。" : "提案已驳回。");
+  }
+
+  return <details open={open || undefined}>
+    <summary>{item.path} · {item.decision ? "已处理" : "待审"}</summary>
+    <div className="memory-editor">
+      <p className="muted">来源工作机 <code>{item.sourceWorkstationUuid}</code>
+        {item.createdAt && <> · <time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time></>}</p>
+      {item.decision && <p role="status">已处理 · {({ approve: "已批准", reject: "已驳回", abandoned: "已结清" })[item.decision] ?? item.decision}</p>}
+      {isSource && writable && !item.decision
+        ? <label>提案正文<textarea rows={12} value={content} disabled={pending} onChange={event => setEdited(event.currentTarget.value)} /></label>
+        : <TextPages key={`${item.etag}:${revision}`} text={item.content ?? ""} />}
+      {item.evidenceRefs?.map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
+      {isSource && writable && !item.decision && <div className="actions">
+        <button type="button" disabled={pending} onClick={() => decide("approve")}>{edited === null ? "批准提案" : "编辑后批准"}</button>
+        <button type="button" className="quiet" disabled={pending} onClick={() => decide("reject")}>驳回提案</button>
+      </div>}
+      {!isSource && !item.decision && (source?.entry ?
+        <a href={`${source.entry.workstation.memoryLink}&proposal=${encodeURIComponent(item.proposalId)}`}>在来源工作机审批</a> : <>
+          <button type="button" className="quiet" disabled={source?.pending} onClick={() => void locateSource()}>查找来源工作机</button>
+          {(source?.missing || source?.error) && <p role="status">{source.error ?? "来源工作机暂不可达，提案仍待审。"}</p>}
+        </>)}
+      <WriteNotice notice={notice} />
+    </div>
+  </details>;
+}
+
+function MemoryInbox({ access, writable, revision, inboxCount, changed, selectedProposal }) {
+  const inbox = useMemoryResource(access.api, "/api/memory/inbox", `${revision}:${inboxCount}`, { keepPrevious: true });
+  const items = inbox?.data?.proposals ?? inbox?.data?.items ?? [];
+  const missingSelected = Boolean(selectedProposal && inbox?.data && !items.some(item => item.proposalId === selectedProposal));
+  const decided = useMemoryResource(access.api, missingSelected
+    ? `/api/memory/inbox?${new URLSearchParams({ proposalId: selectedProposal })}` : null, revision);
+  const selected = (decided?.data?.proposals ?? decided?.data?.items)?.find(item => item.proposalId === selectedProposal);
+  const decision = decided?.data?.decision ?? selected?.decision;
+  return <section aria-label="待审收件箱">
+    <button type="button" className="quiet" onClick={changed}>刷新收件箱</button>
+    <LoadState result={inbox} onRetry={changed} />
+    {inbox?.data && !items.length && !selectedProposal && <p className="muted">暂无待审提案。</p>}
+    {missingSelected && (decided?.error ? <LoadState result={decided} onRetry={changed} />
+      : decision ? <p role="status">该提案已处理。</p>
+        : !decided?.data ? <p role="status">正在核对提案状态…</p>
+          : !selected ? <p role="status">当前工作机无此待审提案。</p> : null)}
+    {(selected && !decision ? [...items, selected] : items).map(item => <InboxProposal key={`${item.proposalId}:${item.etag}`} item={item}
+      access={access} writable={writable} revision={revision} changed={changed} selected={selectedProposal} />)}
+  </section>;
+}
+
+const workingSections = [
+  ["reportedDelivery", "工具报告的近期变更与测试（可能截断）"],
+  ["failedAttempts", "已确认失败"],
+  ["interruptedAttempts", "执行中断"],
+  ["pendingVerification", "状态待核对，可能仍在运行"],
+];
+
+function MemoryWorkingState({ access, tasks, revision, changed }) {
+  const [taskId, setTaskId] = useState("");
+  const result = useMemoryResource(access.api, taskId ? `/api/memory/tasks/${encodeURIComponent(taskId)}/state` : null, revision);
+  const data = result?.data?.state ?? result?.data;
+  return <section aria-label="任务工作记忆">
+    <label>任务 <select value={taskId} onChange={event => setTaskId(event.currentTarget.value)}>
+      <option value="">请选择任务</option>
+      {tasks.map(task => <option key={task.taskId} value={task.taskId}>{task.objective}</option>)}
+    </select></label>
+    {taskId && <LoadState result={result} onRetry={changed} />}
+    {data && <>
+      <p><a href={access.workstation.taskLink(taskId)}>{data.objective ?? "打开任务"}</a></p>
+      {workingSections.map(([key, label]) => <details key={key} open>
+        <summary>{label} · {data[key]?.length ?? 0}</summary>
+        <ul className="memory-items">{data[key]?.map(item => <li key={item.assignmentId}>
+          <strong>{item.toolId}</strong>
+          {[item.failureStage, item.summary, item.error, item.resolution].filter(Boolean).map((note, index) => <p key={index}>{note}</p>)}
+          {item.truncated && <p className="muted">报告已截断。</p>}
+          {item.files?.length > 0 && <ul>{item.files.map(file => <li key={file}><code>{file}</code></li>)}</ul>}
+          {item.tests?.length > 0 && <ul>{item.tests.map((test, index) => <li key={index}>
+            {test.label} · {test.status === "failed" ? "报告失败" : "报告完成"}{test.exitCode !== undefined && ` · 退出码 ${test.exitCode}`}
+          </li>)}</ul>}
+          {item.evidenceRef && <MemoryEvidence reference={item.evidenceRef} access={access} />}
+        </li>)}</ul>
+      </details>)}
+    </>}
+  </section>;
+}
+
+function originalOffset(text, displayOffset) {
+  // Textareas collapse CRLF to LF, while result evidence uses the original string offsets.
+  let offset = displayOffset;
+  for (const match of text.matchAll(/\r\n/gu)) {
+    if (match.index >= offset) break;
+    offset++;
+  }
+  return offset;
+}
+
+function MemoryClip({ access, tasks, changed }) {
+  const [kind, setKind] = useState("result");
+  const [taskId, setTaskId] = useState("");
+  const [resultId, setResultId] = useState("");
+  const [candidateId, setCandidateId] = useState("");
+  const [range, setRange] = useState(null);
+  const [text, setText] = useState("");
+  const { write, pending, notice } = useMemoryWrite(access, changed);
+  const taskPath = taskId ? `/api/tasks/${encodeURIComponent(taskId)}` : null;
+  const task = useMemoryResource(access.api, kind !== "manual" && taskPath ? `${taskPath}?view=compact&bodies=none` : null);
+  const assignments = task?.data?.assignments?.filter(item => item.result?.resultId) ?? [];
+  const assignment = assignments.find(item => item.result.resultId === resultId);
+  const resultBodyPath = kind === "result" && assignment && typeof assignment.result.text !== "string"
+    ? `${taskPath}?${new URLSearchParams({ view: "bodies", ids: assignment.assignmentId })}` : null;
+  const resultBody = useMemoryResource(access.api, resultBodyPath);
+  const selectedBody = resultBody?.data?.bodies?.find(item => item.assignmentId === assignment?.assignmentId)?.result;
+  const result = resultBodyPath ? selectedBody?.resultId === resultId ? selectedBody : null : assignment?.result;
+  const candidates = useMemoryResource(access.api, kind === "candidate" && taskPath && resultId
+    ? `${taskPath}/results/${encodeURIComponent(resultId)}/material-candidates` : null);
+  const candidate = candidates?.data?.candidates?.find(item => item.id === candidateId);
+  const clipInput = kind === "manual" ? text.trim() && { content: text } : kind === "candidate"
+    ? taskId && resultId && candidate && { taskId, resultId, candidateId }
+    : taskId && result && range && { taskId, resultId, ...range };
+  return <section aria-label="显式摘录">
+    <form className="memory-editor" onSubmit={async event => {
+      event.preventDefault();
+      if (!clipInput || !window.confirm("将所选内容保存到可同步的记忆摘录？")) return;
+      const saved = await write("/api/memory/evidence/clip", clipInput, value => `已保存摘录。${value.evidenceRef ? ` ${value.evidenceRef}` : ""}`);
+      if (saved) {
+        setText("");
+        setRange(null);
+        setCandidateId("");
+      }
+    }}>
+      <label>摘录来源 <select value={kind} disabled={pending} onChange={event => {
+        setKind(event.currentTarget.value);
+        setRange(null);
+        setCandidateId("");
+      }}>
+        <option value="result">结果选段</option>
+        <option value="candidate">短期差异候选</option>
+        <option value="manual">手工摘录</option>
+      </select></label>
+      {kind === "manual" ? <label>摘录正文<textarea value={text} onChange={event => setText(event.currentTarget.value)} disabled={pending} /></label> : <>
+        <label>任务 <select value={taskId} disabled={pending} onChange={event => {
+          setTaskId(event.currentTarget.value);
+          setResultId("");
+          setCandidateId("");
+          setRange(null);
+        }}>
+          <option value="">请选择任务</option>
+          {tasks.map(item => <option key={item.taskId} value={item.taskId}>{item.objective}</option>)}
+        </select></label>
+        {taskId && <LoadState result={task} />}
+        {task?.data && <label>结果 <select value={resultId} disabled={pending} onChange={event => {
+          setResultId(event.currentTarget.value);
+          setCandidateId("");
+          setRange(null);
+        }}>
+          <option value="">请选择结果</option>
+          {assignments.map(item => <option value={item.result.resultId} key={item.result.resultId}>
+            {item.toolId} · {item.result.resultId.slice(0, 8)}</option>)}
+        </select></label>}
+        {resultBodyPath && <LoadState result={resultBody} />}
+        {kind === "result" && result && <label>选中要摘录的正文
+          <textarea aria-label="选中要摘录的正文" value={result.text ?? ""} readOnly onSelect={event => {
+            const source = result.text ?? "";
+            const selected = {
+              start: originalOffset(source, event.currentTarget.selectionStart),
+              end: originalOffset(source, event.currentTarget.selectionEnd),
+            };
+            setRange(isValidSourceRange(source, selected) ? selected : null);
+          }} />
+          {range && <small className="muted">已选 {range.end - range.start} 个 UTF-16 代码单元</small>}
+        </label>}
+        {kind === "candidate" && resultId && <LoadState result={candidates} />}
+        {kind === "candidate" && candidates?.data && <label>差异候选 <select value={candidateId}
+          disabled={pending} onChange={event => setCandidateId(event.currentTarget.value)}>
+          <option value="">请选择差异</option>
+          {(candidates.data.candidates ?? []).map(item => <option value={item.id} key={item.id}>{item.path} · {item.id}</option>)}
+        </select></label>}
+        {candidate && <TextPages key={candidate.id} text={candidate.text} />}
+      </>}
+      <button disabled={pending || !clipInput}>保存摘录</button>
+    </form>
+    <WriteNotice notice={notice} />
+  </section>;
+}
+
+function MemoryMaintenance({ result, access, writable, changed }) {
+  const { write, pending, notice } = useMemoryWrite(access, changed);
+  const data = result?.data;
+  const git = data?.git;
+  const states = { pending: "待应用", applying: "正在写入", needs_review: "需人工核对" };
+  return <section aria-label="索引与维护">
+    <LoadState result={result} onRetry={changed} />
+    {data && <>
+      <p className="muted">工作机 <code>{access.workstationUuid}</code> · {writable ? "可读写" : "只读"}</p>
+      {data.ownerDbUuid && <p className="muted">记忆根所属主库 <code>{data.ownerDbUuid}</code></p>}
+      {git && <div>
+        <h3>Git 同步状态</h3>
+        {git.warnings?.map(warning => <p key={warning} role="status" className="notice">{warning}</p>)}
+        {git.available ? Object.entries({ status: "状态", diff: "差异", log: "日志" }).map(([key, label]) =>
+          <details key={key}><summary>{label}</summary><TextPages text={git[key] ||
+            (key === "diff" && git.warnings?.length ? "没有可显示的差异。" : "无输出")} /></details>)
+          : <p className="muted">当前记忆根没有可读取的 Git 状态。</p>}
+      </div>}
+      <div className="actions">
+        {(data.canReindex ?? writable) && <button type="button" className="quiet" disabled={pending}
+          onClick={() => void write("/api/memory/reindex", {}, "派生索引已重建。")}>重建索引</button>}
+        {writable && data.dreaming?.enabled && <button type="button" className="quiet" disabled={pending || data.dreaming.running}
+          onClick={() => void write("/api/memory/dream", {}, "已提交复盘请求。")}>手动触发 Dreaming</button>}
+        <button type="button" className="quiet" disabled={pending} onClick={changed}>刷新维护状态</button>
+      </div>
+      {data.dreaming?.lastRunAt && <p className="muted">上次复盘 {new Date(data.dreaming.lastRunAt).toLocaleString()}</p>}
+      {data.dreaming?.running && <p role="status">Dreaming 正在运行。</p>}
+      {data.writeIntents?.length > 0 && <div>
+        <h3>待结清写意图</h3>
+        <ul className="memory-items">{data.writeIntents.map(item => <li key={item.requestId}>
+          <strong>{states[item.state] ?? item.state} · {item.operation}</strong>
+          <p><code>{item.requestId}</code></p>
+          {item.resources?.map(resource => <p key={resource} className="muted">{resource}</p>)}
+          {item.backupAvailable && <p className="muted">有写前备份。</p>}
+          {writable && item.state === "needs_review" && <div className="actions">
+            {[
+              ["applied", "确认全部效果已落盘", "已人工核对文件及备份，确认本次写入全部落盘？"],
+              ["keep_current", "保留现状并结清", "确认保留当前文件并结束该写请求？"],
+            ].map(([resolution, label, confirm]) => <button type="button" className="quiet" key={resolution} disabled={pending}
+              onClick={() => {
+                if (window.confirm(confirm)) void write(`/api/memory/write-intents/${encodeURIComponent(item.requestId)}/resolve`,
+                  { resolution }, "已结清写意图。");
+              }}>{label}</button>)}
+          </div>}
+        </li>)}</ul>
+      </div>}
+    </>}
+    <WriteNotice notice={notice} />
+  </section>;
+}
+
+const sections = {
+  files: "白盒文件",
+  inbox: "待审收件箱",
+  task: "任务工作记忆",
+  clip: "显式摘录",
+  maintenance: "索引与维护",
+};
+
+export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemoryChange, selectedProposal }) {
+  const [view, setView] = useState(() => {
+    const tab = selectedProposal ? "inbox" : "files";
+    return { tab, visited: new Set([tab]) };
+  });
+  const { tab, visited } = view;
+  const [revision, setRevision] = useState(0);
+  const overview = useMemoryResource(memoryAccess.api, "/api/memory/overview", revision);
+  const writable = overview?.data?.writable ?? memoryAccess.writable;
+  function changed() {
+    setRevision(value => value + 1);
+    onMemoryChange();
+  }
+  return <div className="memory-center">
+    <PendingMemoryWrites access={memoryAccess} changed={changed} />
+    <nav aria-label="记忆中心栏目" className="memory-tabs">
+      {Object.entries(sections).filter(([key]) => key !== "clip" || writable).map(([key, label]) =>
+        <button type="button" className={`quiet${tab === key ? " is-current" : ""}`} aria-pressed={tab === key}
+          key={key} onClick={() => setView({ tab: key, visited: new Set([...visited, key]) })}>{label}</button>)}
+    </nav>
+    {visited.has("files") && <div hidden={tab !== "files"}><MemoryFiles access={memoryAccess} writable={writable}
+      projects={projects} revision={revision} changed={changed} /></div>}
+    {visited.has("inbox") && <div hidden={tab !== "inbox"}><MemoryInbox access={memoryAccess} writable={writable}
+      revision={revision} inboxCount={inboxCount} changed={changed} selectedProposal={selectedProposal} /></div>}
+    {visited.has("task") && <div hidden={tab !== "task"}><MemoryWorkingState access={memoryAccess} tasks={tasks}
+      revision={revision} changed={changed} /></div>}
+    {visited.has("clip") && writable && <div hidden={tab !== "clip"}><MemoryClip access={memoryAccess} tasks={tasks} changed={changed} /></div>}
+    {visited.has("maintenance") && <div hidden={tab !== "maintenance"}><MemoryMaintenance result={overview} access={memoryAccess}
+      writable={writable} changed={changed} /></div>}
+  </div>;
+}

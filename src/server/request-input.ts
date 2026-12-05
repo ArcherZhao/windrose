@@ -1,6 +1,12 @@
 import type { FastifyRequest } from "fastify";
 import { RequestError } from "./request-error.ts";
 
+export const expectedWorkstationHeader = "x-windrose-expected-workstation";
+export const boundWorkstationPrefix = "/api/workstations/:workstationUuid";
+export const boundWorkstationPath = (path: string) => boundWorkstationPrefix + path;
+export const imageUploadPath = "/api/projects/:id/input-images";
+export const commandReceiptPath = "/api/commands/:requestId";
+
 export function text(value: unknown, name: string, limit = 64_000) {
   if (typeof value !== "string" || !value.trim() || value.length > limit) {
     throw new RequestError(400, `无效的 ${name}`);

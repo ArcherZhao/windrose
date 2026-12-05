@@ -1,5 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { CompiledContext, ContextHistory, ContextManifest, ContextMode, MemoryIdentity, MemoryTask,
+  ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
+import { hasMemoryWriteIntent, requestDigest } from "../memory/write-intent.ts";
 import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, handoffPromptByteLimit,
   handoffSourceText, isValidSourceRange, type SourceRange } from "../handoff.ts";
 import { latestSessionTelemetry } from "../session-telemetry.ts";
@@ -106,9 +109,13 @@ function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
 type Receipt = { status: number; body: Record<string, unknown> };
 type ImageSummary = { name: string; mimeType: InputImageMimeType; byteLength: number };
 export type ToolPreferences = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & { timeoutMs?: number };
-type ProjectRegistration = {
+export type ProjectRegistration = {
   id: string; name: string | null; cwd: string | null; archived: number; directoryIdentity: string | null;
 };
+export function readProjectRegistrations(db: DatabaseSync) {
+  return db.prepare(`SELECT id, name, cwd, archived, directory_identity AS directoryIdentity
+    FROM project_registrations ORDER BY rowid`).all() as ProjectRegistration[];
+}
 type AssignmentOptions = DispatchSettings & { timeoutMs?: number; collectDiffs?: boolean };
 export type HandoffMaterialSelection = {
   text?: string;
@@ -118,6 +125,20 @@ export type HandoffMaterialSelection = {
   reuseFromAssignmentId?: string;
 };
 type HandoffMaterial = { text: string; sourceResultId: string };
+type PromptInput = Pick<Assignment, "taskId" | "instruction" | "sourceResultId" | "sourceStart" | "sourceEnd" |
+  "materialText" | "materialSourceResultId">;
+type FrozenDispatchDraft = { mode: ContextMode; prompt: string; taskId?: string; hasMaterial: boolean; history?: ContextHistory[] };
+export type FreezeContext = (draft: FrozenDispatchDraft) => CompiledContext;
+type EnqueueOptions = { collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean };
+
+export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectIdentity | undefined) {
+  if (!right || left.key !== right.key) return false;
+  const a = left.metadata;
+  const b = right.metadata;
+  if (a.kind === "shared") return b.kind === "shared" && a.memoryKey === b.memoryKey;
+  if (a.kind === "git") return b.kind === "git" && a.canonicalOriginUrl === b.canonicalOriginUrl;
+  return b.kind === "local" && a.projectId === b.projectId && a.workstationUuid === b.workstationUuid;
+}
 
 const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_at AS createdAt";
 const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
@@ -175,23 +196,112 @@ export class Store {
   }
 
   command(actor: string, requestId: string, target: string, input: object, action: () => Receipt) {
-    const digest = createHash("sha256").update(JSON.stringify(["POST", target, input])).digest("hex");
     return writeTransaction(this.db, () => {
-      const prior = this.receipt(actor, requestId);
-      if (prior) {
-        if (prior.digest !== digest) throw new RequestError(409, "请求标识已用于不同操作");
-        return prior;
-      }
+      const prior = this.commandReplay(actor, requestId, target, input);
+      if (prior) return prior;
       const result = action();
       this.db.prepare("INSERT INTO command_receipts VALUES (?, ?, ?, ?, ?)")
-        .run(actor, requestId, digest, result.status, JSON.stringify(result.body));
+        .run(actor, requestId, requestDigest(target, input), result.status, JSON.stringify(result.body));
       return result;
     });
   }
 
+  commandReplay(actor: string, requestId: string, target: string, input: object) {
+    const prior = this.receipt(actor, requestId);
+    if (prior && prior.digest !== requestDigest(target, input)) throw new RequestError(409, "请求标识已用于不同操作");
+    if (!prior && hasMemoryWriteIntent(this.db, actor, requestId)) {
+      throw new RequestError(409, "请求标识已用于记忆写入", "MEMORY_COMMAND_RESERVED");
+    }
+    return prior;
+  }
+
+  memoryWriteDatabase() { return this.db; }
+
+  memoryIdentity() {
+    return this.db.prepare(`SELECT workstation_uuid AS workstationUuid, db_uuid AS dbUuid
+      FROM workstation_identity WHERE singleton = 1`).get() as MemoryIdentity;
+  }
+
+  memoryTaskRevisions() {
+    return this.db.prepare(`SELECT t.id AS taskId, coalesce(v.revision, 0) AS revision
+      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id`).all() as { taskId: string; revision: number }[];
+  }
+
+  memoryTaskRevision(taskId: string) {
+    const row = this.db.prepare(`SELECT coalesce(v.revision, 0) AS revision FROM tasks t
+      LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ?`).get(taskId);
+    return row ? Number(row.revision) : null;
+  }
+
+  memoryTask(taskId: string): MemoryTask | null {
+    const ownTransaction = !this.db.isTransaction;
+    if (ownTransaction) this.db.exec("BEGIN");
+    try {
+      const task = this.db.prepare(`SELECT ${TASK_FIELDS} FROM tasks WHERE id = ?`).get(taskId) as Task | undefined;
+      if (!task) return null;
+      const rows = this.db.prepare(`SELECT a.id AS assignmentId, a.tool_id AS toolId, a.state, a.instruction, a.error,
+        a.cancelled_at AS cancelledAt, a.resolution, a.started_at AS startedAt, m.finished_at AS finishedAt,
+        m.failure_stage AS failureStage, m.delivery_evidence AS deliveryEvidence,
+        CASE WHEN p.assignment_id IS NOT NULL THEN p.project_identity
+          WHEN rp.result_id IS NOT NULL THEN json_object('key', rp.project_key, 'metadata', json(rp.project_metadata))
+          WHEN c.prompt_attempted_at IS NOT NULL AND a.state <> 'succeeded' THEN c.project_identity
+        END AS projectIdentity,
+        (SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_assignment_rowid >= a.rowid
+          ORDER BY last_assignment_rowid, rowid LIMIT 1) AS sourceWorkstationUuid
+      FROM assignments a LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      LEFT JOIN assignment_memory_projects p ON p.assignment_id = a.id
+      LEFT JOIN assignment_contexts c ON c.assignment_id = a.id
+      LEFT JOIN results r ON r.assignment_id = a.id
+      LEFT JOIN result_memory_projects rp ON rp.result_id = r.id
+      WHERE a.task_id = ? ORDER BY a.rowid`).all(taskId) as unknown as
+        (Omit<MemoryTask["assignments"][number], "deliveryEvidence" | "projectIdentity"> & {
+          deliveryEvidence: string | null; projectIdentity: string | null;
+        })[];
+      const revision = this.memoryTaskRevision(taskId)!;
+      return { task, revision, assignments: rows.map(({ sourceWorkstationUuid, deliveryEvidence, projectIdentity, ...row }) => ({
+        ...row, ...(sourceWorkstationUuid ? { sourceWorkstationUuid } : {}),
+        deliveryEvidence: deliveryEvidence ? JSON.parse(deliveryEvidence) as DeliveryEvidence : null,
+        ...(projectIdentity ? { projectIdentity: JSON.parse(projectIdentity) as ProjectIdentity } : {}),
+      })) };
+    } finally {
+      if (ownTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+
+  memoryDeliveryEvidence(afterRevision: number) {
+    const rows = this.db.prepare(`SELECT r.rowid AS revision, r.id AS resultId, t.project_id AS projectId,
+        substr(r.text, 1, 6000) AS text, p.project_key AS key, p.project_metadata AS metadata
+      FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
+      JOIN result_memory_projects p ON p.result_id = r.id
+      WHERE a.state = 'succeeded' AND length(r.text) > 0 AND r.rowid > max(?, coalesce(
+        (SELECT max(last_result_rowid) FROM workstation_evidence_origins), 0)) ORDER BY r.rowid LIMIT 24`)
+      .all(afterRevision) as unknown as {
+        revision: number; resultId: string; projectId: string; text: string; key: string; metadata: string;
+      }[];
+    return rows.map(({ key, metadata, ...row }) => ({
+      ...row, projectIdentity: { key, metadata: JSON.parse(metadata) as ProjectMetadata },
+    }));
+  }
+
+  memoryResult(resultId: string) {
+    return this.db.prepare(`SELECT r.text, a.id AS assignmentId, a.task_id AS taskId,
+        coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_result_rowid >= r.rowid
+          ORDER BY last_result_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
+      FROM results r JOIN assignments a ON a.id = r.assignment_id WHERE r.id = ? AND a.state = 'succeeded'`).get(resultId) as
+      { text: string; assignmentId: string; taskId: string; workstationUuid: string } | undefined;
+  }
+
+  memoryAssignment(taskId: string, assignmentId: string) {
+    return this.db.prepare(`SELECT a.instruction, a.state, a.error, r.text AS resultText,
+        coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_assignment_rowid >= a.rowid
+          ORDER BY last_assignment_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
+      FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
+      WHERE a.task_id = ? AND a.id = ?`).get(taskId, assignmentId) as
+      { instruction: string; state: string; error: string | null; resultText: string | null; workstationUuid: string } | undefined;
+  }
+
   projectRegistrations() {
-    return this.db.prepare(`SELECT id, name, cwd, archived, directory_identity AS directoryIdentity
-      FROM project_registrations ORDER BY rowid`).all() as ProjectRegistration[];
+    return readProjectRegistrations(this.db);
   }
 
   addProjectRegistration(id: string, name: string, cwd: string, directoryIdentity: string) {
@@ -285,6 +395,10 @@ export class Store {
   }
 
   queueSummary() { return this.workspaceQueries.queueSummary(); }
+
+  hasQueuedDispatches() {
+    return Boolean(this.db.prepare("SELECT 1 FROM assignments WHERE state = 'queued' LIMIT 1").get());
+  }
 
   queueNeedsCheck(after = 0) { return this.workspaceQueries.queueNeedsCheck(after); }
 
@@ -417,7 +531,7 @@ export class Store {
   }
 
   taskDetail(taskId: string, forkAccess?: SessionScopes & { toolId: string }, resumeAccess?: ResumeAccess,
-    compact?: { anchorId?: string }) {
+    compact?: { anchorId?: string; includeBodies?: boolean }) {
     this.db.exec("BEGIN");
     try {
       const task = this.task(taskId);
@@ -441,6 +555,7 @@ export class Store {
           m.failure_stage AS failureStage, m.resume_conflict AS resumeConflict,
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
           a.material_source_result_id IS NOT NULL AS hasMaterial,
+          EXISTS (SELECT 1 FROM assignment_contexts WHERE assignment_id = a.id) AS hasContext,
           c.updated_at AS checkpointUpdatedAt, c.stage AS checkpointStage, c.prompt_attempted AS checkpointPromptAttempted,
           c.stop_reason AS checkpointStopReason
         FROM assignments a ${compact ? "LEFT JOIN results r ON r.assignment_id = a.id" : assignmentBodyJoins}
@@ -460,25 +575,26 @@ export class Store {
         timeoutMs: number | null; finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
         imageName: string | null; imageMimeType: ImageSummary["mimeType"] | null; imageByteLength: number | null;
-        hasMaterial: 0 | 1;
+        hasMaterial: 0 | 1; hasContext: 0 | 1;
         checkpointUpdatedAt: string | null; checkpointStage: ToolFailureStage | null; checkpointPromptAttempted: 1 | null;
         checkpointStopReason: string | null;
       })[];
-      const anchor = compact?.anchorId && assignments.find(({ assignmentId, resultId }) =>
+      const includeBodies = compact && compact.includeBodies !== false;
+      const anchor = includeBodies && compact.anchorId && assignments.find(({ assignmentId, resultId }) =>
         assignmentId === compact.anchorId || resultId === compact.anchorId);
-      const bodyIds = compact ? assignments.slice(-taskBodiesLimit).reverse().map(({ assignmentId }) => assignmentId) : [];
+      const bodyIds = includeBodies ? assignments.slice(-taskBodiesLimit).reverse().map(({ assignmentId }) => assignmentId) : [];
       if (anchor) {
         const index = bodyIds.indexOf(anchor.assignmentId);
         if (index >= 0) bodyIds.splice(index, 1);
         bodyIds.unshift(anchor.assignmentId);
         if (bodyIds.length > taskBodiesLimit) bodyIds.pop();
       }
-      const bodies = compact ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
+      const bodies = includeBodies ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
       return {
         ...task, version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
-          imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial,
+          imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, ...item }, index) => {
           const recovery = forkAccess?.toolId === item.toolId && (item.state === "failed" || item.state === "interrupted")
@@ -488,7 +604,7 @@ export class Store {
             : undefined;
           const body = bodies?.get(item.assignmentId);
           return {
-            ...item,
+            ...item, ...(hasContext ? { hasContext: true } : {}),
             ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
             ...(body ? { instruction: body.instruction, error: body.error } : {}),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
@@ -721,17 +837,26 @@ export class Store {
   }
 
   createTask(projectId: string, toolId: string, instruction: string, resume?: ResumeTarget,
-    settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean) {
+    settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext) {
     const taskId = randomUUID();
     this.db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)")
       .run(taskId, projectId, instruction, new Date().toISOString());
-    return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined, { collectDiffs });
+    return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
+      { collectDiffs, freezeContext, newTask: true });
   }
 
-  enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
-    resume?: ResumeTarget, settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string,
-    sourceRange?: SourceRange, options?: { collectDiffs?: boolean; material?: HandoffMaterialSelection }) {
-    const { projectId, objective } = this.task(taskId);
+  previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
+    resume: ResumeTarget | undefined, settings: DispatchSettings | undefined, sourceRange: SourceRange | undefined,
+    options: EnqueueOptions & { freezeContext: FreezeContext }) {
+    const details = typeof task === "string" ? this.task(task) :
+      { taskId: "", projectId: task.projectId, objective: instruction, createdAt: "" };
+    return this.prepareDispatch(details, toolId, instruction, sourceResultId, resume, settings, sourceRange,
+      { ...options, newTask: typeof task !== "string" }).compiled!;
+  }
+
+  private prepareDispatch({ taskId, projectId, objective }: Task, toolId: string, instruction: string,
+    sourceResultId: string | null, resume: ResumeTarget | undefined, settings: DispatchSettings | undefined,
+    sourceRange: SourceRange | undefined, options?: EnqueueOptions) {
     let material: HandoffMaterial | undefined;
     if (sourceRange && (!sourceResultId || resume)) {
       throw new RequestError(400, "选段需要来源结果，并使用新会话交接");
@@ -797,6 +922,27 @@ export class Store {
           : "会话模型已变更或无法确认，请重新核对档位。", "SESSION_SETTINGS_CHANGED");
       }
     }
+    let compiled: CompiledContext | undefined;
+    if (options?.freezeContext) {
+      const mode = forkRootId ? "fork" : requestedSessionId ? "resume" : sourceResultId ? "handoff" : "new";
+      const prompt = requestedSessionId ? instruction : this.prompt({ taskId, instruction, sourceResultId,
+        sourceStart: sourceRange?.start ?? null, sourceEnd: sourceRange?.end ?? null,
+        materialText: material?.text ?? null, materialSourceResultId: material?.sourceResultId ?? null }, objective);
+      const history = resume && requestedSessionId
+        ? this.memorySessionHistory(projectId, toolId, resume, existingBranchId ?? requestedSessionId) : undefined;
+      compiled = options.freezeContext({ mode, prompt, taskId: options.newTask ? undefined : taskId,
+        hasMaterial: Boolean(material), history });
+    }
+    return { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled };
+  }
+
+  enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
+    resume?: ResumeTarget, settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string,
+    sourceRange?: SourceRange, options?: EnqueueOptions) {
+    const task = this.task(taskId);
+    const { projectId } = task;
+    const { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled } =
+      this.prepareDispatch(task, toolId, instruction, sourceResultId, resume, settings, sourceRange, options);
     const assignmentId = randomUUID();
     this.db.prepare(`
       INSERT INTO assignments (id, task_id, tool_id, instruction, source_result_id, source_start, source_end,
@@ -804,6 +950,10 @@ export class Store {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
     `).run(assignmentId, taskId, toolId, instruction, sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null,
       material?.text ?? null, material?.sourceResultId ?? null);
+    if (compiled) this.db.prepare(`INSERT INTO assignment_contexts
+      (assignment_id, compiled_prompt, preview_digest, manifest, project_identity)
+      VALUES (?, ?, ?, ?, ?)`).run(assignmentId, compiled.compiledPrompt, compiled.previewDigest, JSON.stringify(compiled.manifest),
+      compiled.projectProof ? JSON.stringify(compiled.projectProof) : null);
     if (imageId) this.bindImage(imageId, projectId, assignmentId);
     if (resume && requestedSessionId) {
       this.db.prepare(`
@@ -829,6 +979,88 @@ export class Store {
       );
     }
     return { taskId, assignmentId };
+  }
+
+  private memorySessionHistory(projectId: string, toolId: string, { scope, previousScope }: SessionScopes, sessionId: string) {
+    const scopes = [scope, previousScope ?? null, forkSessionScope(scope), previousScope ? forkSessionScope(previousScope) : null];
+    const context = this.db.prepare(`WITH observed AS (
+      SELECT json_extract(c.manifest, '$.included') AS included,
+        c.delivered_at IS NOT NULL AND r.rowid <= ? AS delivered,
+        c.prompt_attempted_at AS attempted_at, c.prompt_attempt_order AS attempt_order,
+        a.rowid AS assignment_order FROM assignment_contexts c
+      JOIN assignments a ON a.id = c.assignment_id JOIN tasks t ON t.id = a.task_id
+      JOIN assignment_sessions s ON s.assignment_id = a.id
+      LEFT JOIN results r ON r.assignment_id = a.id
+      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (?, ?, ?, ?)
+        AND coalesce(s.session_id, a.execution_session_id,
+          CASE WHEN s.fork_from_assignment_id IS NULL THEN s.requested_session_id END) = ?
+        AND a.rowid < ?
+      )
+      SELECT included, NOT coalesce(delivered, 0) AS uncertain FROM observed
+      WHERE delivered OR (attempt_order <= ? AND (? IS NULL OR attempted_at < ?))
+      ORDER BY assignment_order`);
+    const ancestor = this.db.prepare(`SELECT s.requested_session_id AS parentId, a.rowid AS forkRowid, a.started_at AS startedAt,
+        f.inherited_result_rowid AS resultCutoff, f.inherited_prompt_attempt_order AS attemptCutoff
+      FROM session_forks f JOIN assignments a ON a.id = f.attempted_assignment_id
+      JOIN assignment_sessions s ON s.assignment_id = a.id JOIN tasks t ON t.id = a.task_id
+      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (?, ?, ?, ?) AND f.branch_session_id = ?
+      ORDER BY a.rowid DESC LIMIT 1`);
+    const history: ContextHistory[] = [];
+    const visited = new Set<string>();
+    let current: string | null = sessionId;
+    let assignmentBefore = Number.MAX_SAFE_INTEGER;
+    let resultThrough = Number.MAX_SAFE_INTEGER;
+    let attemptThrough = Number.MAX_SAFE_INTEGER;
+    let attemptBefore: string | null = null;
+    while (current && !visited.has(current)) {
+      const observed = context.all(resultThrough, projectId, toolId, ...scopes, current,
+        assignmentBefore, attemptThrough, attemptBefore, attemptBefore);
+      for (const row of observed) {
+        if (typeof row.included === "string") history.push({ included: JSON.parse(row.included), uncertain: Boolean(row.uncertain) });
+      }
+      visited.add(current);
+      const parent = ancestor.get(projectId, toolId, ...scopes, current) as
+        { parentId: string | null; forkRowid: number; resultCutoff: number | null;
+          attemptCutoff: number | null; startedAt: string | null } | undefined;
+      if (!parent) break;
+      // Old forks did not record their delivery watermark. The queued fork row is a conservative fallback.
+      if (parent.resultCutoff === null) assignmentBefore = Math.min(assignmentBefore, parent.forkRowid);
+      else resultThrough = Math.min(resultThrough, parent.resultCutoff);
+      if (parent.attemptCutoff !== null) attemptThrough = Math.min(attemptThrough, parent.attemptCutoff);
+      // For forks created before attempt watermarks, only attempts persisted before starting the fork are provable.
+      else if (!parent.startedAt) attemptThrough = 0;
+      else if (!attemptBefore || parent.startedAt < attemptBefore) attemptBefore = parent.startedAt;
+      current = parent.parentId;
+    }
+    return history;
+  }
+
+  frozenContextForExecution(assignmentId: string) {
+    const row = this.db.prepare(`SELECT compiled_prompt AS compiledPrompt, project_identity AS projectIdentity,
+      CASE WHEN project_identity IS NULL THEN EXISTS (
+        SELECT 1 FROM json_each(manifest, '$.included') i WHERE json_extract(i.value, '$.scope') LIKE 'project:%'
+      ) ELSE 0 END AS unverifiedProjectMemory
+      FROM assignment_contexts WHERE assignment_id = ?`).get(assignmentId) as
+      { compiledPrompt: string; projectIdentity: string | null; unverifiedProjectMemory: number } | undefined;
+    if (!row) return;
+    return { compiledPrompt: row.compiledPrompt, unverifiedProjectMemory: Boolean(row.unverifiedProjectMemory),
+      projectProof: row.projectIdentity ? JSON.parse(row.projectIdentity) as ProjectIdentity : undefined };
+  }
+
+  assignmentContext(taskId: string, assignmentId: string) {
+    const row = this.db.prepare(`SELECT c.compiled_prompt AS compiledPrompt, c.preview_digest AS previewDigest,
+        c.manifest, c.prompt_attempted_at AS promptAttemptedAt, c.delivered_at AS deliveredAt,
+        a.state, a.cancelled_at AS cancelledAt, m.failure_stage AS failureStage
+      FROM assignment_contexts c JOIN assignments a ON a.id = c.assignment_id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id WHERE a.task_id = ? AND a.id = ?`)
+      .get(taskId, assignmentId) as { compiledPrompt: string; previewDigest: string; manifest: string; promptAttemptedAt: string | null;
+        deliveredAt: string | null; state: string; cancelledAt: string | null; failureStage: string | null } | undefined;
+    if (!row) return;
+    const { state, cancelledAt, failureStage, manifest, ...snapshot } = row;
+    const beforeSend = state === "queued" || state === "starting" || cancelledAt !== null ||
+      (failureStage !== null && ["starting", "creating_session", "resuming_session", "configuring_session"].includes(failureStage));
+    const sendStatus = row.deliveredAt ? "delivered" : row.promptAttemptedAt ? "attempted" : beforeSend ? "frozen" : "unknown";
+    return { assignmentId, ...snapshot, manifest: JSON.parse(manifest) as ContextManifest, sendStatus };
   }
 
   assignmentSettings(id: string): AssignmentOptions | undefined {
@@ -907,7 +1139,10 @@ export class Store {
 
   beginFork(rootId: string, assignmentId: string) {
     const result = this.db.prepare(`
-      INSERT INTO session_forks (source_assignment_id, attempted_assignment_id) VALUES (?, ?)
+      INSERT INTO session_forks (source_assignment_id, attempted_assignment_id, inherited_result_rowid,
+        inherited_prompt_attempt_order)
+      VALUES (?, ?, (SELECT coalesce(max(rowid), 0) FROM results),
+        (SELECT coalesce(max(prompt_attempt_order), 0) FROM assignment_contexts))
       ON CONFLICT(source_assignment_id) DO NOTHING
     `).run(rootId, assignmentId);
     if (!result.changes) throw new Error(forkUnknownMessage);
@@ -1010,7 +1245,27 @@ export class Store {
     `).run(new Date().toISOString(), stage ?? null, promptAttempted ? 1 : null, stopReason ?? null, id);
   }
 
-  prompt(assignment: Assignment, objective: string) {
+  recordAssignmentMemoryProject(id: string, identity: ProjectIdentity | null) {
+    const proof = identity && JSON.stringify({ key: identity.key, metadata: identity.metadata });
+    this.db.prepare(`INSERT INTO assignment_memory_projects (assignment_id, project_identity)
+      SELECT id, ? FROM assignments WHERE id = ? AND state IN ('starting', 'running')
+      ON CONFLICT (assignment_id) DO UPDATE SET project_identity = excluded.project_identity
+      WHERE assignment_memory_projects.project_identity IS NOT excluded.project_identity`).run(proof, id);
+  }
+
+  recordPromptAttempt(id: string, projectIdentity?: ProjectIdentity | null) {
+    writeTransaction(this.db, () => {
+      if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
+      this.recordExecutionCheckpoint(id, { stage: "running", promptAttempted: true });
+      this.db.prepare(`UPDATE assignment_contexts SET prompt_attempted_at = ?,
+          prompt_attempt_order = (SELECT coalesce(max(prompt_attempt_order), 0) + 1 FROM assignment_contexts)
+        WHERE assignment_id = ? AND prompt_attempted_at IS NULL
+          AND EXISTS (SELECT 1 FROM assignments WHERE id = ? AND state IN ('starting', 'running'))`)
+        .run(new Date().toISOString(), id, id);
+    });
+  }
+
+  prompt(assignment: PromptInput, objective: string) {
     const hasRange = assignment.sourceStart !== null || assignment.sourceEnd !== null;
     const { materialText, materialSourceResultId } = assignment;
     if ((materialText !== null || materialSourceResultId !== null) &&
@@ -1046,10 +1301,16 @@ export class Store {
   }
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
-    deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates) {
+    deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates,
+    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true) {
     writeTransaction(this.db, () => {
+      if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       const resultId = randomUUID();
       this.db.prepare("INSERT INTO results VALUES (?, ?, ?)").run(resultId, id, text);
+      if (projectIdentity && recordDeliveryProject) {
+        this.db.prepare("INSERT INTO result_memory_projects (result_id, project_key, project_metadata) VALUES (?, ?, ?)")
+          .run(resultId, projectIdentity.key, JSON.stringify(projectIdentity.metadata));
+      }
       if (messageBoundaries && validMessageBoundaries(text, messageBoundaries)) {
         this.db.prepare("INSERT INTO result_message_boundaries VALUES (?, ?)").run(resultId, JSON.stringify(messageBoundaries));
       }
@@ -1068,16 +1329,20 @@ export class Store {
               ELSE assignment_sessions.scope END
         `).run(id, session.scope, session.id);
       }
-      this.finishMetrics(id, new Date().toISOString(), telemetry, deliveryEvidence);
+      const deliveredAt = new Date().toISOString();
+      this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence);
       this.db.prepare("UPDATE assignments SET state = 'succeeded' WHERE id = ?").run(id);
+      this.db.prepare("UPDATE assignment_contexts SET delivered_at = ? WHERE assignment_id = ? AND delivered_at IS NULL")
+        .run(deliveredAt, id);
       this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
       this.releaseImage(id);
     });
   }
 
   fail(id: string, error: string, unconfirmed: boolean, telemetry?: ToolTelemetry, failureStage?: ToolFailureStage,
-    completedState: "failed" | "interrupted" = "failed", resumeConflict = false) {
+    completedState: "failed" | "interrupted" = "failed", resumeConflict = false, projectIdentity?: ProjectIdentity | null) {
     writeTransaction(this.db, () => {
+      if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict);
       this.db.prepare("UPDATE assignments SET state = ?, error = ? WHERE id = ?")
         .run(unconfirmed ? "needs_check" : completedState, error, id);

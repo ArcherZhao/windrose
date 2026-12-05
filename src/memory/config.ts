@@ -1,0 +1,106 @@
+import { homedir } from "node:os";
+import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
+
+export type DreamingConfig = {
+  enabled: boolean; idleMinutes: number; provider: "openai-compatible";
+  baseUrl: string; model: string; apiKeyEnv: string;
+};
+export type MemoryConfig = {
+  enabled: boolean; root: string; indexDatabasePath?: string; readOnly: boolean; remoteWrites: boolean;
+  tokenBudget: number; silenceThreshold: number; injectRepoAgentsMdTools: string[]; dreaming: DreamingConfig;
+};
+export type EffectiveMemoryConfig = MemoryConfig & {
+  databasePath: string; indexDatabasePath: string; backupsPath: string;
+};
+
+function record(value: unknown, label: string): Record<string, unknown> {
+  if (value === undefined) return {};
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error(`${label} 必须是对象`);
+  return value as Record<string, unknown>;
+}
+
+function boolean(value: unknown, fallback: boolean, label: string) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "boolean") throw new Error(`${label} 必须是布尔值`);
+  return value;
+}
+
+function number(value: unknown, fallback: number, min: number, max: number, label: string, integer = false) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || (integer && !Number.isInteger(value)) ||
+      value < min || value > max) throw new Error(`${label} 超出允许范围`);
+  return value;
+}
+
+function nonempty(value: unknown, fallback: string, label: string) {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string" || !value.trim() || /[\u0000-\u001f\u007f]/u.test(value)) {
+    throw new Error(`${label} 必须是非空字符串`);
+  }
+  return value;
+}
+
+function configPath(value: string, configDir: string) {
+  return resolve(configDir, value === "~" ? homedir() : value.startsWith("~/") ? resolve(homedir(), value.slice(2)) : value);
+}
+
+export function readMemoryConfig(input: unknown, configDir: string): MemoryConfig {
+  const raw = record(input, "memory");
+  const dreaming = record(raw.dreaming, "memory.dreaming");
+  const root = configPath(nonempty(raw.root, "~/.windrose/memory", "memory.root"), configDir);
+  if (root === dirname(root)) throw new Error("memory.root 不能是文件系统根目录");
+  const index = raw.indexDatabasePath === undefined ? undefined :
+    configPath(nonempty(raw.indexDatabasePath, "", "memory.indexDatabasePath"), configDir);
+  const tools = raw.injectRepoAgentsMdTools ?? [];
+  if (!Array.isArray(tools) || !tools.every(value => typeof value === "string" && value.trim())) {
+    throw new Error("memory.injectRepoAgentsMdTools 必须是工具 ID 数组");
+  }
+  if (dreaming.provider !== undefined && dreaming.provider !== "openai-compatible") {
+    throw new Error("memory.dreaming.provider 必须是 openai-compatible");
+  }
+  const baseUrl = nonempty(dreaming.baseUrl, "http://127.0.0.1:11434/v1", "memory.dreaming.baseUrl");
+  let url: URL;
+  try { url = new URL(baseUrl); } catch { throw new Error("memory.dreaming.baseUrl 无效"); }
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+    throw new Error("memory.dreaming.baseUrl 须为不含认证信息、查询或片段的 HTTP URL");
+  }
+  const apiKeyEnv = nonempty(dreaming.apiKeyEnv, "WINDROSE_DREAM_API_KEY", "memory.dreaming.apiKeyEnv");
+  if (!/^[A-Za-z_][A-Za-z_0-9]*$/u.test(apiKeyEnv)) throw new Error("memory.dreaming.apiKeyEnv 无效");
+  return {
+    enabled: boolean(raw.enabled, true, "memory.enabled"),
+    root,
+    ...(index === undefined ? {} : { indexDatabasePath: index }),
+    readOnly: boolean(raw.readOnly, false, "memory.readOnly"),
+    remoteWrites: boolean(raw.remoteWrites, true, "memory.remoteWrites"),
+    tokenBudget: number(raw.tokenBudget, 8_000, 0, 1_000_000, "memory.tokenBudget", true),
+    silenceThreshold: number(raw.silenceThreshold, 0.35, 0, 1, "memory.silenceThreshold"),
+    injectRepoAgentsMdTools: [...new Set<string>(tools)],
+    dreaming: {
+      enabled: boolean(dreaming.enabled, false, "memory.dreaming.enabled"),
+      idleMinutes: number(dreaming.idleMinutes, 5, 0.001, 7 * 24 * 60, "memory.dreaming.idleMinutes"),
+      provider: "openai-compatible",
+      baseUrl: url.toString().replace(/\/+$/u, ""),
+      model: nonempty(dreaming.model, "qwen2.5:14b", "memory.dreaming.model"),
+      apiKeyEnv,
+    },
+  };
+}
+
+export function effectiveMemoryConfig(config: MemoryConfig, databasePath: string, dev = false): EffectiveMemoryConfig {
+  const indexDatabasePath = databasePath === ":memory:" ? ":memory:" : config.indexDatabasePath
+    ? `${config.indexDatabasePath}${dev ? ".dev" : ""}` : `${databasePath}.memory-index.sqlite`;
+  const root = config.root + (dev && !config.readOnly ? ".dev" : "");
+  const backupsPath = databasePath === ":memory:" ? resolve(root + ".backups") :
+    resolve(dirname(databasePath), "memory-backups");
+  return { ...config, root, indexDatabasePath, databasePath, backupsPath };
+}
+
+export function pathInside(root: string, filename: string) {
+  const prefix = normalize(root);
+  const candidate = normalize(filename);
+  const suffix = relative(prefix, candidate);
+  return isAbsolute(prefix) && isAbsolute(candidate) &&
+    suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
+}
+
+export const sqliteSidecars = ["", "-wal", "-shm", "-journal"] as const;

@@ -8,6 +8,23 @@
   "codexGracefulStop": false,
   "remoteToolApprovals": false,
   "approvalPushNotifications": false,
+  "memory": {
+    "enabled": true,
+    "root": "~/.windrose/memory",
+    "readOnly": false,
+    "remoteWrites": true,
+    "tokenBudget": 8000,
+    "silenceThreshold": 0.35,
+    "injectRepoAgentsMdTools": [],
+    "dreaming": {
+      "enabled": false,
+      "idleMinutes": 5,
+      "provider": "openai-compatible",
+      "baseUrl": "http://127.0.0.1:11434/v1",
+      "model": "qwen2.5:14b",
+      "apiKeyEnv": "WINDROSE_DREAM_API_KEY"
+    }
+  },
   "projects": [
     {
       "id": "example",

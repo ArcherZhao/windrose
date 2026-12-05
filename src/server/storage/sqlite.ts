@@ -1,4 +1,6 @@
+import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import { initializeMemoryWrites } from "../../memory/write-intent.ts";
 import { activeAssignmentStates } from "../task-history.ts";
 import { occupiedAssignmentStates } from "./dispatch-session-sql.ts";
 
@@ -124,12 +126,65 @@ export function initializeSchema(db: DatabaseSync) {
       WHERE assignment_id IS NULL;
   `);
   writeTransaction(db, () => {
+    initializeMemoryWrites(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS workstation_identity (
+        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+        workstation_uuid TEXT NOT NULL, db_uuid TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS workstation_evidence_origins (
+        workstation_uuid TEXT PRIMARY KEY,
+        last_assignment_rowid INTEGER NOT NULL, last_result_rowid INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS assignment_contexts (
+        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+        compiled_prompt TEXT NOT NULL, preview_digest TEXT NOT NULL, manifest TEXT NOT NULL,
+        prompt_attempted_at TEXT, delivered_at TEXT, prompt_attempt_order INTEGER,
+        project_identity TEXT CHECK (project_identity IS NULL OR json_valid(project_identity))
+      );
+      CREATE TABLE IF NOT EXISTS result_memory_projects (
+        result_id TEXT PRIMARY KEY REFERENCES results(id) ON DELETE CASCADE,
+        project_key TEXT NOT NULL, project_metadata TEXT NOT NULL CHECK (json_valid(project_metadata))
+      );
+      CREATE TABLE IF NOT EXISTS assignment_memory_projects (
+        assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+        project_identity TEXT CHECK (project_identity IS NULL OR json_valid(project_identity))
+      );
+    `);
+    db.prepare("INSERT OR IGNORE INTO workstation_identity VALUES (1, ?, ?)").run(randomUUID(), randomUUID());
+    const forkColumns = db.prepare("PRAGMA table_info(session_forks)").all();
+    if (!forkColumns.some(column => column.name === "inherited_result_rowid")) {
+      db.exec("ALTER TABLE session_forks ADD COLUMN inherited_result_rowid INTEGER");
+    }
+    if (!forkColumns.some(column => column.name === "inherited_prompt_attempt_order")) {
+      db.exec("ALTER TABLE session_forks ADD COLUMN inherited_prompt_attempt_order INTEGER");
+    }
+    const contextColumns = db.prepare("PRAGMA table_info(assignment_contexts)").all();
+    if (!contextColumns.some(column => column.name === "prompt_attempt_order")) {
+      db.exec("ALTER TABLE assignment_contexts ADD COLUMN prompt_attempt_order INTEGER");
+    }
+    if (!contextColumns.some(column => column.name === "project_identity")) {
+      db.exec(`ALTER TABLE assignment_contexts ADD COLUMN project_identity TEXT
+        CHECK (project_identity IS NULL OR json_valid(project_identity))`);
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS assignment_context_prompt_attempt_order
+      ON assignment_contexts (prompt_attempt_order) WHERE prompt_attempt_order IS NOT NULL`);
+    // A previous release can record a timestamp without an order after a downgrade.
+    db.exec(`
+      WITH ordered_attempts AS (
+        SELECT assignment_id, (SELECT coalesce(max(prompt_attempt_order), 0) FROM assignment_contexts) +
+          row_number() OVER (ORDER BY prompt_attempted_at, rowid) AS attempt_order
+        FROM assignment_contexts WHERE prompt_attempted_at IS NOT NULL AND prompt_attempt_order IS NULL
+      )
+      UPDATE assignment_contexts SET prompt_attempt_order = ordered_attempts.attempt_order
+      FROM ordered_attempts WHERE assignment_contexts.assignment_id = ordered_attempts.assignment_id;
+    `);
     db.exec(`CREATE TABLE IF NOT EXISTS task_revisions (
       task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
       revision INTEGER NOT NULL
     )`);
     // Keep the version in the same transaction even for changes from another connection.
-    for (const table of ["assignments", "assignment_sessions", "results"]) {
+    for (const table of ["assignments", "assignment_sessions", "results", "assignment_metrics", "assignment_memory_projects"]) {
       for (const [operation, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]]) {
         const task = table === "assignments" ? `${row}.task_id`
           : `(SELECT task_id FROM assignments WHERE id = ${row}.assignment_id)`;

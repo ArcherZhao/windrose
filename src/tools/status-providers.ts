@@ -6,6 +6,8 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
+import type { ToolCommand } from "./adapter.ts";
+import { toolEnvironment } from "./tool-environment.ts";
 
 export interface StatusSection {
   title: string;
@@ -15,7 +17,7 @@ export interface StatusSection {
   metrics: { label: string; value: string | number | boolean }[];
 }
 
-type Tool = { id: string; command: string; args: string[]; env?: Record<string, string> };
+type Tool = ToolCommand & { id: string };
 type Json = Record<string, unknown>;
 type Launch = { command: string; args: string[] };
 type Value = StatusSection["metrics"][number]["value"];
@@ -57,13 +59,6 @@ function section(
   const metrics = values.flatMap(([label, value]) => value === undefined ? [] : [{ label, value }]);
   return { title, source, state: state ?? (metrics.length ? "available" : "unavailable"),
     checkedAt: new Date().toISOString(), metrics };
-}
-
-function envFor(tool: Tool) {
-  const env = { ...process.env, ...tool.env };
-  delete env.WINDROSE_PROXY_SECRET;
-  delete env.TESSERA_PROXY_SECRET;
-  return env;
 }
 
 function executable(command: string, env: NodeJS.ProcessEnv, cwd: string) {
@@ -417,7 +412,7 @@ function deepseekStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
 }
 
 export function readProviderStatus(tool: Tool, cwd: string): Promise<StatusSection[]> {
-  const env = envFor(tool);
+  const env = toolEnvironment(tool);
   switch (tool.id) {
     case "codex": return codexStatus(tool, cwd, env);
     case "hermes": return hermesStatus(tool, cwd, env);

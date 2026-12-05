@@ -1,7 +1,9 @@
 const legacyPendingPrefix = "tessera.pending.";
 
 export function canRestoreCommand(command) {
-  return command.imageRecovery === "unavailable" || command.imageRecovery === "rejected";
+  return command.contextRecovery === "downgraded" || command.contextRecovery === "identity-changed" ||
+    command.contextRecovery === "preview-stale" ||
+    command.imageRecovery === "unavailable" || command.imageRecovery === "rejected";
 }
 
 export function pendingCommandStore(scope, storage) {

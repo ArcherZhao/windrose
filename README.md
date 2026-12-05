@@ -30,6 +30,31 @@
 
 `codexGracefulStop` 默认关闭。验证当前工作机的 Codex ACP 停止与进程清理后，可启用协议取消。`remoteToolApprovals` 默认关闭，仅经已认证的远程入口受理决定。启用前确认工具进程无法取得操作者凭据或绕过审批鉴权。使用本机代理时，打开对应的远程工作台处理审批。 [审批验收](docs/in-session-tool-approval.md)
 
+## 记忆与上下文
+
+记忆默认启用，根目录为 `~/.windrose/memory`。运行 `pnpm run memory:init` 生成个人规则模板，加 `-- --project <项目 ID>` 可同时初始化项目公约。已有主库时，先停用使用该库的工作机服务。可以直接编辑这些文件，也可以在工作台侧栏「记忆」中查看和保存。
+
+派发栏的「上下文」可查看本次将发送的原文、固定或剔除记忆。新会话和结果交接可附带自动记忆。原生续聊和分叉仅附带本次明确固定的新增记忆。派发卡片可按持久化记录查看冻结正文和发送状态。`AGENTS.md` 由工具原生读取，只有写入 `memory.injectRepoAgentsMdTools` 的工具才会由 Windrose 额外挂载。
+
+在 `windrose.local.json` 中设置 `memory.readOnly: true` 可让其他主库读取同一记忆根，`memory.remoteWrites: false` 可从认证远端关闭记忆写入和重建，`memory.enabled: false` 可关闭记忆。Dreaming 默认关闭。启用时配置 `memory.dreaming` 的 `baseUrl`、`model` 和 `apiKeyEnv`。该凭据仅供工作机调用 Dreaming，工具使用各自的凭据。模型会收到待复盘的有界任务结果，提案在来源工作机审批后才进入项目记忆。
+
+多机同步时，把记忆根独立建为 Git 仓库并使用私有远端。每台工作机使用独立签出，由操作者提交、拉取和推送。Windrose 将设备本地的 `.windrose-local/` 加入 Git 本地忽略项。任务主库、派生索引和覆盖前备份保存在本机。
+
+Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身份时，在 `projects[]` 中配置独立的 `memoryKey`，也可为明确需要共享记忆的项目配置相同的值。缺少归属证明的旧目录留在原处。Dreaming 只使用交付时已记录项目身份且仍能匹配当前项目的结果。
+
+使用 `pnpm run memory:migrate-legacy -- list` 盘点旧 Git 项目记忆。清单显示候选项目和现有归属线索，候选需人工核实。项目公约、决策、事实和关系文件可单独选择，项目技能与意图也可以逐条认领。
+
+```sh
+pnpm run memory:migrate-legacy -- preview --source OLD_KEY --project PROJECT_ID --entry decisions/example.md
+pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --entry decisions/example.md --confirm PREVIEW_DIGEST
+```
+
+可重复传入 `--entry` 预览一批条目。技能使用 `skills/<slug>/SKILL.md`，意图使用 `'intentions/active.yaml#<id>'`。先看目标路径、作用域和冲突，再用输出的 `digest` 确认。预览若提示主库有未归并日志，正常停止工作机服务后重新预览。应用也需在同一主库的服务停止后进行。
+
+迁移复制所选条目并保留原件。同一主库中的既有认领会显示在清单里。旧记忆改名时，明确的源 ID 仍沿用原认领。无法证明与历史认领关系的条目需先核对。确认摘要只适用于预览时的记忆根和项目身份。目标文件已有不同内容时，先人工对照合并，或从本批选择中移除该项。影响本批认领的源、目标或项目身份变化后重新预览。
+
+整机迁移保留主库和两项 UUID，旧工作机保持停用。独立克隆使用排空后的主库一致快照，在目的副本首次启动前运行 `pnpm run memory:rekey-workstation -- --database <目的副本路径>`，并使用独立可写记忆签出及新派生索引。回退旧版前，暂停新派发、记忆变更和后台复盘，等在途派发与写意图结清后执行排空查询。 [回退 SQL 与迁移步骤](docs/memory-context-plan.md#74-版本回退规格覆盖在途队列未结算意图与浏览器待确认请求)
+
 ## 键盘快捷键
 
 - `⌘K` / `Ctrl+K` 打开命令菜单。总览页首项是跨机搜索，工作机页首项是当前工作机历史。可输入命令名，按方向键选择，按 `Enter` 执行。
@@ -91,7 +116,7 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 
 用 Node.js 26 安装依赖并准备 `windrose.local.json` 后，运行 `pnpm dev`，打开 `http://127.0.0.1:5173`。保存前端 CSS 或 React 组件即可看到更新，无需预先构建。修改后端代码或工作机配置后，重启 `pnpm dev`。
 
-开发服务只监听本机。文件数据库使用配置路径加 `.dev` 后缀，可与常驻实例分别运行。
+开发服务只监听本机。文件数据库与显式配置的派生索引使用 `.dev` 后缀，默认派生索引从实际开发数据库路径生成。可写记忆根同样使用 `.dev` 后缀。只读开发实例可以查看配置的记忆根。
 
 前端提示的选用规则见[界面提示规范](docs/ui-feedback.md)。
 

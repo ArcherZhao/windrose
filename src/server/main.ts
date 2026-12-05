@@ -5,8 +5,16 @@ import { readFile, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import { basename, dirname, resolve } from "node:path";
+import { setImmediate as yieldToRequests } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { handoffMaterialByteLimit, isSourceRange } from "../handoff.ts";
+import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
+import { isMemoryPrivateFile } from "../memory/fs-store.ts";
+import { MemoryIndexRefresh } from "../memory/indexer.ts";
+import { checkProjectIdentity, getProjectIdentity, isUuid4 } from "../memory/project-key.ts";
+import { MemoryService } from "../memory/service.ts";
+import type { CompiledContext, ContextOptions, ProjectIdentity } from "../memory/types.ts";
+import { MemoryWriteService } from "../memory/write-service.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
   validRemotePort } from "../remote-config.ts";
@@ -20,9 +28,9 @@ import { completeProjectFiles } from "./project-files.ts";
 import { projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
 import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
-import { isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath, localWorkstationImagePath,
+import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
   registerRemoteWorkstations } from "./remote-workstations.ts";
-import { Store, taskBodiesLimit, type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
+import { sameMemoryProjectIdentity, Store, taskBodiesLimit, type FreezeContext, type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
 import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
@@ -30,8 +38,11 @@ import { createTaskEventStreams } from "./task-event-stream.ts";
 import { createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
-import { body, text } from "./request-input.ts";
+import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
+  text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
+import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
+  registerMemoryRoutes, type AssignmentRouteMode } from "./routes/memory.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
 import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
@@ -39,6 +50,7 @@ import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
 export { loadConfig, type ServiceConfig } from "./service-config.ts";
 
 const candidateSweepMs = 60 * 60_000;
+const memoryReconcileMs = 60_000;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type ToolStatusSnapshot = { checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number };
 type HandshakeSnapshot = {
@@ -50,7 +62,6 @@ const toolSettingsTtlMs = 60_000;
 const toolSettingsMaxAgeMs = 5 * 60_000;
 const maxConcurrentSettingsProbes = 4;
 const toolSnapshotCacheLimit = 64;
-const imageUploadPath = "/api/projects/:id/input-images";
 
 function cacheToolSnapshot<T>(snapshots: Map<string, T>, key: string, snapshot: T) {
   snapshots.delete(key);
@@ -205,7 +216,7 @@ function imageUploadLimiter() {
   };
 }
 
-export function createApp(config: ServiceConfig, options: {
+export function createApp(inputConfig: ServiceConfig, options: {
   dev?: {
     databasePath: string;
     indexPath: string;
@@ -225,12 +236,24 @@ export function createApp(config: ServiceConfig, options: {
   onRemoteDisabled?: () => void;
 } = {}) {
   const dev = options.dev;
-  const databasePath = resolveDatabasePath(dev?.databasePath ?? config.databasePath);
+  const databasePath = resolveDatabasePath(dev?.databasePath ?? inputConfig.databasePath);
+  const memoryConfig = readMemoryConfig(inputConfig.memory, process.cwd());
+  const config = {
+    ...inputConfig,
+    tools: inputConfig.tools.map(tool => ({
+      ...tool, privateEnvKeys: [...(tool.privateEnvKeys ?? []), memoryConfig.dreaming.apiKeyEnv],
+    })),
+  };
+  const effectiveMemory = effectiveMemoryConfig(memoryConfig, databasePath, Boolean(dev));
+  const privateMemoryConfigs = [effectiveMemory];
+  if (dev) privateMemoryConfigs.push(effectiveMemoryConfig(memoryConfig, config.databasePath));
   const databaseFiles = new Set([databasePath, config.databasePath].filter(path => path !== ":memory:")
-    .flatMap(path => ["", "-wal", "-shm", "-journal"].map(suffix => path + suffix)));
+    .flatMap(path => ["", "-wal", "-shm", "-journal", ".service-lock", ".service-lock-journal"].map(suffix => path + suffix)));
   async function isPrivateWebFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>) {
     if (databaseFiles.has(resolve(filename)) ||
         await isRemoteWorkstationCredentialFile(config.remoteWorkstations, filename, metadata)) return true;
+    try { if (isMemoryPrivateFile(privateMemoryConfigs, filename, metadata)) return true; }
+    catch { return true; }
     try {
       const candidate = metadata ?? await fileStat(filename);
       for (const path of databaseFiles) {
@@ -274,13 +297,62 @@ export function createApp(config: ServiceConfig, options: {
   let openedStore: Store | undefined;
   let projects: ProjectCatalog;
   let history: HistoryReader | null;
+  let memory: MemoryService | undefined;
+  let memoryWriter: MemoryWriteService | undefined;
+  let memoryProjectIdentity: (project: Project) => ProjectIdentity | undefined;
+  let memoryIdle = () => false;
   const vapidSubject = pushSubject(config, remote?.origin);
   try {
     openedStore = new Store(databasePath, vapidSubject !== undefined);
     projects = new ProjectCatalog(config.projects, openedStore);
+    const store = openedStore;
+    const identity = store.memoryIdentity();
+    function projectIdentity(project: Project) {
+      try { return getProjectIdentity(project, identity.workstationUuid); }
+      catch { return undefined; }
+    }
+    function verifiedProjectIdentity(project: Project) {
+      const current = projectIdentity(project);
+      return current && checkProjectIdentity(effectiveMemory.root, current).valid ? current : undefined;
+    }
+    memoryProjectIdentity = effectiveMemory.enabled ? verifiedProjectIdentity : projectIdentity;
+    if (effectiveMemory.enabled) {
+      memory = new MemoryService(effectiveMemory, store, {
+        privatePaths: [...databaseFiles, ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
+        projects: () => projects.list().filter(project => !project.archived),
+        onError: error => app.log.warn({ err: error }, "无法更新任务工作记忆"),
+      });
+      memoryWriter = new MemoryWriteService({
+        db: store.memoryWriteDatabase(), root: effectiveMemory.root, backupRoot: effectiveMemory.backupsPath, identity,
+        readOnly: effectiveMemory.readOnly || (databasePath === ":memory:" &&
+          memoryConfig.root === readMemoryConfig(undefined, process.cwd()).root),
+        dreaming: effectiveMemory.dreaming, isIdle: () => memoryIdle(),
+        project: key => {
+          for (const project of projects.list()) {
+            const match = projectIdentity(project);
+            if (match?.key === key) return match;
+          }
+        },
+        legacyMigrationProject: id => projectIdentity(projects.requireActive(id)),
+        evidence: afterRevision => {
+          const delivered = store.memoryDeliveryEvidence(afterRevision);
+          if (!delivered.length) return [];
+          const used = new Set(delivered.map(item => item.projectId));
+          const identities = new Map(projects.list().filter(project => !project.archived && used.has(project.id))
+            .map(project => [project.id, verifiedProjectIdentity(project)]));
+          return delivered.map(({ revision, projectId, resultId, text, projectIdentity: deliveredProject }) => ({
+            revision, text, ref: `wr://${identity.workstationUuid}/result/${resultId}#chars=0-${text.length}`,
+            projectKey: sameMemoryProjectIdentity(deliveredProject, identities.get(projectId)) ? deliveredProject.key : undefined,
+          }));
+        },
+        onError: error => app.log.warn({ err: error }, "记忆复盘未完成"),
+      });
+    }
     history = databasePath === ":memory:" ? null : new HistoryReader(databasePath);
   } catch (error) {
-    try { openedStore?.close(); } finally { releaseDatabase?.(); }
+    try { memory?.close(); } finally {
+      try { openedStore?.close(); } finally { releaseDatabase?.(); }
+    }
     throw error;
   }
   const store = openedStore;
@@ -304,12 +376,17 @@ export function createApp(config: ServiceConfig, options: {
   const resumeCapabilities = new Map<string, { supported: boolean; expiresAt: number; retryAt: number }>();
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
   let candidateSweep: NodeJS.Timeout | undefined;
+  let memorySweep: NodeJS.Timeout | undefined;
   const dispatch = createDispatchRuntime({
-    config, store, projects, push, execute, log: app.log, approvalEnabled,
+    config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     isClosing: () => closing, isRemoteClosing: () => closingRemote !== undefined,
-    notifyTaskEvent, stopAfterStorageFailure,
+    notifyTaskEvent, stopAfterStorageFailure, onSettled: taskId => {
+      memory?.scheduleTask(taskId);
+      memoryWriter?.noteDispatchActivity();
+    },
   });
   const { assignments: live, schedule } = dispatch;
+  memoryIdle = () => recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
 
@@ -488,17 +565,32 @@ export function createApp(config: ServiceConfig, options: {
       }
       if (request.url.split("?", 1)[0] === pwaShareTarget) return;
       const contentType = request.headers["content-type"];
-      if (route === imageUploadPath || route === localWorkstationImagePath) {
+      if (isImageUploadRoute(route)) {
         if (!isInputImageMimeType(contentType)) throw new RequestError(415, "仅支持 PNG 或 JPEG 截图");
       } else if (!/^application\/json(?:\s*;|$)/i.test(contentType ?? "")) {
         throw new RequestError(415, "需要 application/json 请求");
+      }
+    }
+    const expectedWorkstation = request.headers[expectedWorkstationHeader];
+    // A local relay authenticates the selected instance binding. Only the receiving workstation can verify
+    // its persistent UUID. Keep the header optional for older API callers.
+    if (!localWorkstation && route?.startsWith("/api/")) {
+      const boundRoute = route.startsWith(boundWorkstationPrefix + "/");
+      const boundUuid = boundRoute ? (request.params as { workstationUuid?: string })?.workstationUuid : undefined;
+      if ((boundRoute && !isUuid4(boundUuid)) || (expectedWorkstation !== undefined && !isUuid4(expectedWorkstation))) {
+        throw new RequestError(400, "无效的预期工作机 UUID");
+      }
+      const actual = boundUuid || expectedWorkstation ? store.memoryIdentity().workstationUuid : undefined;
+      if ((boundUuid && boundUuid.toLowerCase() !== actual) ||
+          (typeof expectedWorkstation === "string" && expectedWorkstation.toLowerCase() !== actual)) {
+        throw new RequestError(409, "工作机身份已变化，请在当前工作机重新确认", "WORKSTATION_IDENTITY_CHANGED");
       }
     }
   });
 
   app.setErrorHandler((error, request, reply) => {
     const route = request.routeOptions.url;
-    if (route === imageUploadPath || route === localWorkstationImagePath) {
+    if (isImageUploadRoute(route)) {
       if (error.code === "FST_ERR_HANDLER_TIMEOUT") {
         return reply.header("Connection", "close").code(408).send({ error: "截图上传超时，请重试" });
       }
@@ -531,6 +623,9 @@ export function createApp(config: ServiceConfig, options: {
   function canApprove(request: FastifyRequest) {
     return approvalEnabled && !closingRemote && remoteRequests.has(request.raw);
   }
+  function canWriteMemoryRemotely(request: FastifyRequest) {
+    return !remoteRequests.has(request.raw) || memoryConfig.remoteWrites;
+  }
   function write(request: FastifyRequest, target: string, input: object, action: () => {
     status: number; body: Record<string, unknown>;
   }) {
@@ -539,13 +634,16 @@ export function createApp(config: ServiceConfig, options: {
       if (closing) throw new RequestError(503, "工作机调度不可用");
       return action();
     });
-    if (typeof result.body.taskId === "string") notifyTaskEvent(result.body.taskId);
+    if (typeof result.body.taskId === "string") {
+      notifyTaskEvent(result.body.taskId);
+      memory?.scheduleTask(result.body.taskId);
+    }
     schedule();
     return result;
   }
 
-  function writeDispatch(...[request, target, input, action]: Parameters<typeof write>) {
-    return write(request, target, input, () => {
+  async function writeDispatch(...[request, target, input, action]: Parameters<typeof write>) {
+    const dispatchAction = () => {
       try {
         return action();
       } catch (error) {
@@ -554,7 +652,22 @@ export function createApp(config: ServiceConfig, options: {
         }
         throw error;
       }
-    });
+    };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return write(request, target, input, dispatchAction);
+      } catch (error) {
+        if (error instanceof MemoryIndexRefresh) {
+          if (attempt === 2) throw new RequestError(409, "记忆文件持续变化，请重新预览", "CONTEXT_PREVIEW_STALE");
+          // The failed admission has rolled back. Refresh only derived data, then re-read live files and check the
+          // command receipt again before freezing anything.
+          error.apply();
+          await yieldToRequests();
+          continue;
+        }
+        throw error;
+      }
+    }
   }
 
   function findTool(toolId: string) {
@@ -641,6 +754,11 @@ export function createApp(config: ServiceConfig, options: {
     const queue = store.queueSummary();
     const entries = projects.list();
     return {
+      workstationUuid: store.memoryIdentity().workstationUuid,
+      ...(memory ? {
+        capabilities: { contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)) },
+        memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 },
+      } : {}),
       projectManagement: canManageProjects(request),
       handoffMaterials: true,
       sessionPreview: true,
@@ -743,23 +861,25 @@ export function createApp(config: ServiceConfig, options: {
   app.register(async uploads => {
     uploads.addContentTypeParser(["image/png", "image/jpeg"], { parseAs: "buffer", bodyLimit: inputImageByteLimit },
       (_request, data, done) => done(null, data));
-    uploads.post<{ Params: { id: string }; Querystring: Record<string, unknown>; Body: Buffer }>(imageUploadPath, {
-      handlerTimeout: 30_000,
-      onRequest: async (request, reply) => {
+    for (const path of [imageUploadPath, boundWorkstationPath(imageUploadPath)]) {
+      uploads.post<{ Params: { id: string }; Querystring: Record<string, unknown>; Body: Buffer }>(path, {
+        handlerTimeout: 30_000,
+        onRequest: async (request, reply) => {
+          projects.requireActive(request.params.id);
+          reserveDirectImageUpload(reply);
+        },
+      }, async (request, reply) => {
         projects.requireActive(request.params.id);
-        reserveDirectImageUpload(reply);
-      },
-    }, async (request, reply) => {
-      projects.requireActive(request.params.id);
-      const name = text(request.query.name, "图片文件名", 256);
-      if (/[\\/\u0000-\u001f\u007f]/u.test(name)) throw new RequestError(400, "无效的图片文件名");
-      const mimeType = request.headers["content-type"];
-      if (!isInputImageMimeType(mimeType) || !Buffer.isBuffer(request.body) || !readInputImage(request.body, mimeType)) {
-        throw new RequestError(422, "截图格式无效或像素数超过 1200 万，请裁剪或重新选择");
-      }
-      const image = store.uploadImage(request.params.id, name, mimeType, request.body);
-      return reply.code(201).send(image);
-    });
+        const name = text(request.query.name, "图片文件名", 256);
+        if (/[\\/\u0000-\u001f\u007f]/u.test(name)) throw new RequestError(400, "无效的图片文件名");
+        const mimeType = request.headers["content-type"];
+        if (!isInputImageMimeType(mimeType) || !Buffer.isBuffer(request.body) || !readInputImage(request.body, mimeType)) {
+          throw new RequestError(422, "截图格式无效或像素数超过 1200 万，请裁剪或重新选择");
+        }
+        const image = store.uploadImage(request.params.id, name, mimeType, request.body);
+        return reply.code(201).send(image);
+      });
+    }
   });
 
   app.get<{ Params: { id: string }; Querystring: Record<string, unknown> }>(
@@ -875,7 +995,7 @@ export function createApp(config: ServiceConfig, options: {
   });
   app.get<{ Params: { id: string }; Querystring: Record<string, unknown> }>("/api/tasks/:id", async request => {
     const { id } = request.params;
-    const { view, ids, anchorId } = request.query;
+    const { view, ids, anchorId, bodies } = request.query;
     if (view === "bodies") {
       requireTrustedRead(request);
       if (typeof ids !== "string" || ids.length > taskBodiesLimit * 37) {
@@ -887,13 +1007,14 @@ export function createApp(config: ServiceConfig, options: {
       }
       return store.taskBodies(id, assignmentIds);
     }
-    let compact: { anchorId?: string } | undefined;
+    let compact: { anchorId?: string; includeBodies?: boolean } | undefined;
     if (view === "compact") {
       requireTrustedRead(request);
       if (anchorId !== undefined && (typeof anchorId !== "string" || !uuidPattern.test(anchorId))) {
         throw new RequestError(400, "无效的任务锚点");
       }
-      compact = typeof anchorId === "string" ? { anchorId } : {};
+      if (bodies !== undefined && bodies !== "none") throw new RequestError(400, "无效的正文加载选项");
+      compact = { anchorId, ...(bodies === "none" ? { includeBodies: false } : {}) };
     } else if (view !== undefined) throw new RequestError(400, "无效的任务读取方式");
     const projectId = store.task(id).projectId;
     const access = taskResumeAccess(projectId);
@@ -930,11 +1051,13 @@ export function createApp(config: ServiceConfig, options: {
       return store.materialCandidates(id, resultId) ?? { candidates: [], truncated: false };
     },
   );
-  app.get<{ Params: { requestId: string } }>("/api/commands/:requestId", async request => {
-    const receipt = store.receipt(actor, request.params.requestId);
-    if (!receipt) throw new RequestError(404, "未找到已提交回执", "COMMAND_RECEIPT_MISSING");
-    return receipt.body;
-  });
+  for (const path of [commandReceiptPath, boundWorkstationPath(commandReceiptPath)]) {
+    app.get<{ Params: { requestId: string } }>(path, async request => {
+      const receipt = store.receipt(actor, request.params.requestId);
+      if (!receipt) throw new RequestError(404, "未找到已提交回执", "COMMAND_RECEIPT_MISSING");
+      return receipt.body;
+    });
+  }
 
   app.get<{ Querystring: Record<string, unknown> }>("/api/sessions/preview", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
@@ -1031,8 +1154,40 @@ export function createApp(config: ServiceConfig, options: {
     }
   });
 
-  app.post("/api/tasks", async (request, reply) => {
-    const value = body(request);
+  type PreviewView = "summary" | "full";
+  function publicContextPreview({ compiledPrompt, previewDigest, manifest }: CompiledContext, view: PreviewView) {
+    if (view === "full") return { compiledPrompt, previewDigest, manifest };
+    return { summary: {
+      mode: manifest.mode, staticTokens: manifest.staticTokens, memoryTokens: manifest.memoryTokens,
+      includedCount: manifest.included.length, dynamicCount: manifest.included.filter(item => !item.static).length,
+    } };
+  }
+
+  function contextFreezer(project: Project, toolId: string, instruction: string, context: ContextOptions,
+    preview: boolean): FreezeContext {
+    return draft => {
+      if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
+      let compiled;
+      try {
+        const { previewDigest: _previewDigest, ...options } = context;
+        compiled = memory.compile({ ...draft, project, toolId, query: instruction,
+          context: options, deferIndexWrites: !preview });
+      } catch (error) {
+        if (!preview && context.previewDigest && error instanceof RequestError && error.status === 422) {
+          throw new RequestError(409, "上下文已变化，请重新预览后确认", "CONTEXT_PREVIEW_STALE");
+        }
+        throw error;
+      }
+      if (!preview && context.previewDigest && compiled.previewDigest !== context.previewDigest) {
+        throw new RequestError(409, "上下文已变化，请重新预览后确认", "CONTEXT_PREVIEW_STALE");
+      }
+      return compiled;
+    };
+  }
+
+  async function dispatchNew(request: FastifyRequest, value: Record<string, unknown>, versioned: boolean,
+    preview: PreviewView | false = false) {
+    const context = readContextOptions(value, versioned);
     if (Object.hasOwn(value, "expectedTaskVersion")) {
       throw new RequestError(400, "任务版本仅用于默认续聊入口");
     }
@@ -1048,23 +1203,28 @@ export function createApp(config: ServiceConfig, options: {
     }
     const session = sessionId ? { sessionId } : {};
     const settings = readSettings(value);
-    const receipt = writeDispatch(request, "/api/tasks", {
-      projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
-      ...(collectDiffs ? { collectDiffs: true } : {}),
-    }, () => {
+    const action = () => {
       const project = projects.requireActive(projectId, true);
       const tool = requireTool(toolId);
       const resume = sessionId ? { sessionId, resumeFromAssignmentId: null, ...sessionScopes(project, tool) } : undefined;
+      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview));
+      if (preview) return { status: 200,
+        body: publicContextPreview(store.previewDispatch({ projectId: project.id }, toolId, instruction, null, resume, settings,
+          undefined, { freezeContext: freezeContext! }), preview) };
       return { status: 201,
-        body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId, collectDiffs) };
-    });
-    return reply.code(receipt.status).send(receipt.body);
-  });
+        body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
+          collectDiffs, freezeContext) };
+    };
+    if (preview) return action();
+    return writeDispatch(request, versioned ? newContextPath : "/api/tasks", {
+      projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
+      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
+    }, action);
+  }
 
-  async function assign(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply,
-    mode: "normal" | "recent" | "excerpt" | "material" | "fork") {
-    const { id } = request.params;
-    const value = body(request);
+  async function assign(request: FastifyRequest, id: string, value: Record<string, unknown>, mode: AssignmentRouteMode,
+    versioned: boolean, preview: PreviewView | false = false) {
+    const context = readContextOptions(value, versioned);
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
     const instruction = text(value.instruction, "instruction");
@@ -1107,13 +1267,13 @@ export function createApp(config: ServiceConfig, options: {
     const session = sessionId ? { sessionId } : resumeFromAssignmentId ? { resumeFromAssignmentId }
       : forkFromAssignmentId ? { forkFromAssignmentId } : {};
     const settings = readSettings(value);
-    const target = `/api/tasks/${id}/assignments${mode === "normal" ? "" : "/" + mode}`;
+    const target = assignmentPath(id, mode) + (versioned ? "/context" : "");
     let recentScopes: ReturnType<typeof sessionScopes> | undefined;
     let recentUnverified = false;
     if (expectedTaskVersion && resumeFromAssignmentId) {
-      const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      const requestId = preview ? undefined : text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       // Replays need no tool access. The transaction still verifies the receipt digest.
-      if (!store.receipt(actor, requestId) && store.taskVersion(id) === expectedTaskVersion) {
+      if ((!requestId || !store.receipt(actor, requestId)) && store.taskVersion(id) === expectedTaskVersion) {
         const projectId = store.task(id).projectId;
         let access = taskResumeAccess(projectId);
         let selectedUnverified = false;
@@ -1153,12 +1313,7 @@ export function createApp(config: ServiceConfig, options: {
         }
       }
     }
-    const receipt = writeDispatch(request, target, {
-      toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
-      ...(imageId ? { imageId } : {}),
-      ...(sourceRange ? { sourceRange } : {}),
-      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}),
-    }, () => {
+    const action = () => {
       const project = projects.requireActive(store.task(id).projectId);
       if (expectedTaskVersion) {
         const changed = store.taskVersion(id) !== expectedTaskVersion;
@@ -1170,21 +1325,56 @@ export function createApp(config: ServiceConfig, options: {
         sessionId, resumeFromAssignmentId, ...(forkFromAssignmentId ? { forkFromAssignmentId } : {}),
         ...(recentScopes ?? sessionScopes(project, tool)),
       } : undefined;
+      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview));
+      if (preview) return { status: 200, body: publicContextPreview(store.previewDispatch(id, toolId, instruction,
+        sourceResultId, resume, settings, sourceRange, { material, freezeContext: freezeContext! }), preview) };
       return {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
-          collectDiffs, material,
+          collectDiffs, material, freezeContext,
         }),
       };
-    });
-    return reply.code(receipt.status).send(receipt.body);
+    };
+    if (preview) return action();
+    return writeDispatch(request, target, {
+      toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
+      ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
+      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
+    }, action);
   }
 
-  app.post<{ Params: { id: string } }>("/api/tasks/:id/assignments", (request, reply) => assign(request, reply, "normal"));
-  app.post<{ Params: { id: string } }>("/api/tasks/:id/assignments/recent", (request, reply) => assign(request, reply, "recent"));
-  app.post<{ Params: { id: string } }>("/api/tasks/:id/assignments/excerpt", (request, reply) => assign(request, reply, "excerpt"));
-  app.post<{ Params: { id: string } }>("/api/tasks/:id/assignments/material", (request, reply) => assign(request, reply, "material"));
-  app.post<{ Params: { id: string } }>("/api/tasks/:id/assignments/fork", (request, reply) => assign(request, reply, "fork"));
+  for (const versioned of [false, true]) {
+    for (const bind of [false, true]) {
+      const route = (path: string) => bind ? boundWorkstationPath(path) : path;
+      app.post(route(versioned ? newContextPath : "/api/tasks"), async (request, reply) => {
+        const receipt = await dispatchNew(request, body(request), versioned);
+        return reply.code(receipt.status).send(receipt.body);
+      });
+      for (const mode of assignmentModes) {
+        app.post<{ Params: { id: string } }>(route(assignmentPath(":id", mode) + (versioned ? "/context" : "")), async (request, reply) => {
+          const receipt = await assign(request, request.params.id, body(request), mode, versioned);
+          return reply.code(receipt.status).send(receipt.body);
+        });
+      }
+    }
+  }
+
+  app.post(contextPreviewPath, async request => {
+    requireTrustedRead(request);
+    if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
+    const { target, input, view = "full" } = body(request);
+    if (view !== "full" && view !== "summary") throw new RequestError(400, "无效的上下文预览视图");
+    const route = text(target, "target", 256);
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw new RequestError(400, "需要 input 对象");
+    const value = input as Record<string, unknown>;
+    if (route === newContextPath || route === "/api/tasks") return (await dispatchNew(request, value, true, view)).body;
+    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/context)?$/.exec(route);
+    if (!match) throw new RequestError(400, "上下文预览仅支持派发入口");
+    const [, id, mode = "normal"] = match;
+    return (await assign(request, id, value, mode as AssignmentRouteMode, true, view)).body;
+  });
+  registerMemoryRoutes(app, { actor, store, projects, memory, writer: memoryWriter, requireTrustedRead,
+    canWriteRemotely: canWriteMemoryRemotely, isClosing: () => closing, write });
 
   app.post<{ Params: { id: string } }>("/api/assignments/:id/cancel", async (request, reply) => {
     const { id } = request.params;
@@ -1259,12 +1449,22 @@ export function createApp(config: ServiceConfig, options: {
     try {
       await retryBusy(() => { if (!closing) store.recover(); });
       if (!closing) {
+        memory?.reconcile();
+        await memoryWriter?.start();
+      }
+      if (!closing) {
         recovered = true;
         candidateSweep = setInterval(() => {
           void retryBusy(() => { if (!closing) store.pruneMaterialCandidates(); }).catch(error => {
             app.log.warn({ err: error }, "无法清理到期差异片段");
           });
         }, candidateSweepMs).unref();
+        if (memory) memorySweep = setInterval(() => {
+          if (closing) return;
+          void memory.reconcileInBackground().catch(error => {
+            app.log.warn({ err: error }, "无法更新派生记忆索引");
+          });
+        }, memoryReconcileMs).unref();
         push.wake();
         schedule();
         options.onAvailable?.(!!remoteListener && !closingRemote);
@@ -1276,12 +1476,14 @@ export function createApp(config: ServiceConfig, options: {
   app.addHook("preClose", async () => {
     closing = true;
     clearInterval(candidateSweep);
+    clearInterval(memorySweep);
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
     dispatch.abort();
     remoteStartup?.abort();
     closeRemote();
+    await memoryWriter?.close();
     await push.close();
     await history?.close();
   });
@@ -1291,7 +1493,9 @@ export function createApp(config: ServiceConfig, options: {
       await dispatch.waitForIdle();
       await Promise.allSettled(settingsProbes.values());
     } finally {
-      try { store.close(); } finally { releaseDatabase?.(); }
+      try { memory?.close(); } finally {
+        try { store.close(); } finally { releaseDatabase?.(); }
+      }
     }
   });
   async function renderIndex(url: string) {

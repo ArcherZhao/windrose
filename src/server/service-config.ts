@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
 import { isIP } from "node:net";
 import { dirname, isAbsolute, resolve } from "node:path";
+import { readMemoryConfig, type MemoryConfig } from "../memory/config.ts";
+import { validateMemoryKey } from "../memory/project-key.ts";
 import { text } from "./request-input.ts";
 import type { Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
@@ -30,6 +32,7 @@ export type ServiceConfig = {
   remoteToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
+  memory?: Partial<MemoryConfig>;
 };
 
 function previousProjectPath(value: unknown) {
@@ -83,6 +86,7 @@ export function loadConfig(filename: string): ServiceConfig {
     cwd: resolve(root, text(project.cwd, "project.cwd")),
     ...(project.previousCwd === undefined ? {} : { previousCwd: previousProjectPath(project.previousCwd) }),
     ...(project.previousId === undefined ? {} : { previousId: text(project.previousId, "project.previousId", 128) }),
+    ...(project.memoryKey === undefined ? {} : { memoryKey: validateMemoryKey(project.memoryKey) }),
   }));
   const tools = raw.tools.map(tool => {
     const configuredCommand = text(tool.command, "tool.command");
@@ -118,5 +122,6 @@ export function loadConfig(filename: string): ServiceConfig {
     ...raw, databasePath: database === ":memory:" ? database : resolve(root, database), projects, tools,
     webRoot: raw.webRoot ? resolve(root, raw.webRoot) : undefined,
     remoteWorkstations: readRemoteWorkstationConfig(raw.remoteWorkstations, root),
+    memory: readMemoryConfig(raw.memory, root),
   };
 }

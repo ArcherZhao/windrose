@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, isBoundRequest, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
 
@@ -55,7 +55,7 @@ defaultToolTest("新任务直接使用默认工具发送，也可改选其他工
   await closeModelSettings.click();
 
   const responseForTask = () => page.waitForResponse(response =>
-    response.request().method() === "POST" && new URL(response.url()).pathname === "/api/tasks");
+    response.request().method() === "POST" && isBoundRequest(response.url(), "/api/tasks"));
   const instruction = "直接用默认工具发送";
   await input(page).fill(instruction);
   await expect(send(page)).toBeEnabled();
@@ -116,7 +116,7 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
     return allowed;
   })).toBe(true);
   const received = page.waitForResponse(response => response.request().method() === "POST" &&
-    response.url() === `${taskApi}/assignments/recent`);
+    isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/recent`));
   await instruction.press("Enter");
   const response = await received;
   expect(response.status()).toBe(201);
@@ -131,7 +131,7 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await input(page).fill("验证默认续聊 fresh-session");
   const freshReceipt = page.waitForResponse(response => response.request().method() === "POST" &&
-    response.url() === `${taskApi}/assignments`);
+    isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments`));
   await send(page).click();
   const freshResponse = await freshReceipt;
   expect(freshResponse.status()).toBe(201);
@@ -463,7 +463,7 @@ for (const failure of [
     const path = `/api/tasks/${taskId}/assignments/recent`;
     const original = Promise.withResolvers<{ key: string; body: object }>();
     let posts = 0;
-    await page.route(url => url.pathname === path, route => {
+    await page.route(url => isBoundRequest(url, path), route => {
       if (++posts === 1) {
         original.resolve({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
         return route.abort("timedout");
@@ -504,12 +504,12 @@ for (const outcome of ["回执丢失", "首发拒绝前收到回执", "首发拒
     const releaseRetry = Promise.withResolvers<void>();
     const second = await page.context().newPage();
     try {
-      await page.route(url => url.pathname === path, async route => {
+      await page.route(url => isBoundRequest(url, path), async route => {
         firstKey.resolve(route.request().headers()["idempotency-key"]);
         await releaseFirst.promise;
         await route.fulfill({ status: 404, json: { error: "旧工作机暂不提供默认续聊" } });
       });
-      await second.route(url => url.pathname === path, async route => {
+      await second.route(url => isBoundRequest(url, path), async route => {
         const response = await route.fetch();
         retried.resolve({ key: route.request().headers()["idempotency-key"], status: response.status() });
         if (outcome === "回执丢失") await route.abort("connectionreset");
@@ -626,7 +626,7 @@ test("工作机已提交但回执丢失时，核对只读取原回执", async ({
   await submit(page, "服务已受理但浏览器丢失回执");
   const pending = page.getByRole("region", { name: "待核对提交" });
   await expect(pending).toContainText("受理状态未知");
-  const lookup = page.waitForResponse(response => new URL(response.url()).pathname === `/api/commands/${key}`);
+  const lookup = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
   await pending.getByRole("button", { name: "核对回执" }).click();
   expect(await (await lookup).json()).toEqual(receipt);
   await expect(page).toHaveURL(`${origin}/?task=${receipt?.taskId}`);
@@ -696,7 +696,7 @@ test("迟到回执保留当前任务的地址、焦点和草稿，隐藏总览�
     await expect(input(page)).toHaveValue("这份草稿还没发送");
     await input(page).focus();
 
-    const received = page.waitForResponse(response => new URL(response.url()).pathname === "/api/tasks" && response.status() === 201);
+    const received = page.waitForResponse(response => isBoundRequest(response.url(), "/api/tasks") && response.status() === 201);
     releaseReceipt();
     await received;
     await expect(send(page)).toBeEnabled();
