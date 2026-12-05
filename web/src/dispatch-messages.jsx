@@ -1,0 +1,105 @@
+import React, { lazy, Suspense, useState } from "react";
+import { TraceLine } from "./ai-elements.jsx";
+import { useDispatchFeedback } from "./dispatch-feedback.jsx";
+
+function PlainMessage({ text }) {
+  return <div className="message-markdown-fallback">{text}</div>;
+}
+
+const DispatchMarkdown = lazy(() => import("./dispatch-markdown.jsx").catch(() => ({ default: PlainMessage })));
+
+const activityKinds = {
+  read: "读取", edit: "编辑", delete: "删除", move: "移动", search: "搜索",
+  execute: "执行命令", think: "思考", fetch: "获取数据", switch_mode: "切换模式", other: "工具调用",
+};
+const activityStatuses = {
+  pending: "等待", in_progress: "进行中", completed: "已完成", failed: "失败",
+};
+const activityTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+
+function ToolActivity({ activity, recent = false }) {
+  if (!activity || !Object.hasOwn(activityKinds, activity.kind) || !Object.hasOwn(activityStatuses, activity.status)) return null;
+  const at = Date.parse(activity.at);
+  const status = activity.status === "in_progress" ? "running" : activity.status === "failed" ? "error" : activity.status;
+  return <TraceLine className="muted message-trace" role="status" status={status}>{recent ? "最近工具活动 · " : ""}{activityKinds[activity.kind]}{activityStatuses[activity.status]}
+    {Number.isFinite(at) && <> · <time dateTime={activity.at}>{activityTime.format(at)}</time></>}
+  </TraceLine>;
+}
+
+function resultParts(result) {
+  if (!result.messageBoundaries?.length) return [{ type: "text", id: "result", start: 0, text: result.text }];
+  return result.messageBoundaries.map(({ id, start, end }) => ({ type: "text", id, start, text: result.text.slice(start, end) }));
+}
+
+function deliveredParts(parts, messages) {
+  const delivered = [];
+  let observedEnd = 0;
+  let messageIndex = 0;
+  for (const part of parts) {
+    if (part.type === "data-activity") {
+      const previous = messages[messageIndex - 1];
+      // A single Markdown document cannot be split at an activity without changing its meaning.
+      if (previous && observedEnd < previous.start + previous.text.length) return null;
+      delivered.push(part);
+    } else if (part.type === "text") {
+      observedEnd += part.text.length;
+      // Anchor each complete message at its first observed text, even if activities split its preview.
+      while (messageIndex < messages.length && messages[messageIndex].start < observedEnd) {
+        delivered.push(messages[messageIndex++]);
+      }
+    }
+  }
+  return [...delivered, ...messages.slice(messageIndex)];
+}
+
+function renderMessageParts(parts, streaming) {
+  return parts.map(part => {
+    if (part.type === "data-activity") return <div key={`activity-${part.id}`} data-activity-id={part.id}>
+      <ToolActivity activity={part.data} />
+    </div>;
+    if (part.type !== "text") return null;
+    return <div className="message-markdown" data-message-part={part.id} key={`text-${part.id}`}>
+      <Suspense fallback={<PlainMessage text={part.text} />}>
+        <DispatchMarkdown text={part.text} streaming={streaming} />
+      </Suspense>
+    </div>;
+  });
+}
+
+function ResultSource({ result, renderText, defaultOpen }) {
+  const [open, setOpen] = useState(defaultOpen);
+  return <details className="message-result-original" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>查看正式原文</summary>
+    {open && <div data-result-body={result.resultId}>
+      {resultParts(result).map(part => <pre className="result" data-source-start={part.start} key={part.id}>
+        {renderText(part.text)}
+      </pre>)}
+    </div>}
+  </details>;
+}
+
+export function DispatchMessages({ store, taskId, assignmentId, live, result, sourceMatch, renderSourceText }) {
+  const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  const preview = feedback?.preview;
+  let parts = feedback?.parts ?? (preview ? [{ type: "text", id: "legacy", text: preview }] : []);
+  const observed = result && parts.filter(part => part.type === "text").map(part => part.text).join("");
+  const messages = result && resultParts(result);
+  const delivered = result?.text.startsWith(observed) && deliveredParts(parts, messages);
+  const showSeparateResult = Boolean(result && !delivered);
+  if (delivered) parts = delivered;
+
+  if (!parts.length && !feedback?.stale && !feedback?.activity) return null;
+  const resultAnchor = result ? `result-${result.resultId}` : undefined;
+  return <div className="dispatch-messages" id={showSeparateResult ? undefined : resultAnchor}>
+    {!feedback?.parts && (live || result) && <ToolActivity activity={feedback?.activity} recent />}
+    {renderMessageParts(parts, live)}
+    {!result && feedback?.truncated && <p className="muted">预览已截断，完成后查看完整结果。</p>}
+    {feedback?.activitiesTruncated && <p className="muted">工具活动已截断。</p>}
+    {live && feedback?.stale && <p className="muted" role="status">连接中断，当前内容可能滞后。</p>}
+    {showSeparateResult && <div className="dispatch-messages" id={resultAnchor}>
+      <p className="muted">正式结果</p>
+      {renderMessageParts(messages, false)}
+    </div>}
+    {result && <ResultSource key={sourceMatch} result={result} renderText={renderSourceText} defaultOpen={Boolean(sourceMatch)} />}
+  </div>;
+}

@@ -695,7 +695,7 @@ for (const width of [320, 390, 768, 1280]) {
       return {
         instruction: rect("textarea[name=instruction]"),
         submit: rect("#dispatch .send-button"),
-        readingAnchor: rect(".assignment pre.result").slice(0, 2),
+        readingAnchor: rect(".assignment .message-markdown").slice(0, 2),
         scroll: document.querySelector(".workspace-scroll")!.scrollTop,
         pageScroll: window.scrollY,
       };

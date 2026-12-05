@@ -15,6 +15,7 @@
 @source "./dispatch-model-picker.jsx";
 @source "./conversation-assignment.jsx";
 @source "./handoff-preview.jsx";
+@source "../../node_modules/streamdown/dist/*.js";
 
 @custom-variant dark (&:where(:root, :root *));
 @custom-variant focus-visible (&:where(:root:not([data-pointer-focus]) *):focus-visible);

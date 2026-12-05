@@ -10,7 +10,7 @@ export default defineConfig({
       applyToEnvironment: (environment) => environment.name === "client",
       transform: {
         filter: {
-          id: /(?:\/node_modules\/(?:lucide-react\/dist\/esm\/(?:Icon|context)\.mjs|@shadcn\/react\/dist\/message-scroller\/index\.js|@base-ui\/(?:react|utils)\/.*\.mjs)|\/src\/components\/ui\/[^/]+\.tsx)$/,
+          id: /(?:\/node_modules\/(?:lucide-react\/dist\/esm\/(?:Icon|context)\.mjs|@shadcn\/react\/dist\/message-scroller\/index\.js|@base-ui\/(?:react|utils)\/.*\.mjs|streamdown\/dist\/[^/]+\.js)|\/src\/components\/ui\/[^/]+\.tsx)$/,
         },
         handler(code) {
           // The RSC directive is redundant in the browser build. Keep the original line numbers.

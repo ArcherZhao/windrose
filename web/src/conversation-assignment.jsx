@@ -8,7 +8,8 @@ import { imageSize } from "./composer-input.jsx";
 import { extraOptionLabels } from "./composer-model-settings.js";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { MessageFooter } from "./components/ui/message.tsx";
-import { DispatchApproval, DispatchFailureStage, DispatchMessages, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
+import { DispatchApproval, DispatchFailureStage, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
+import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
 import { ContextHistory } from "./context-inspector.jsx";
 import { CopyHandoffMaterial, HandoffHistory } from "./handoff-preview.jsx";
@@ -19,10 +20,14 @@ import { canRecoverAssignment, liveStates } from "./task-status.js";
 import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 
-function highlightMatch(text, query) {
-  if (!query || typeof text !== "string") return text;
+function matchIndex(text, query) {
+  if (!query || typeof text !== "string") return -1;
   const fold = input => input.replace(/[A-Z]/g, letter => letter.toLowerCase());
-  const index = fold(text).indexOf(fold(query));
+  return fold(text).indexOf(fold(query));
+}
+
+function highlightMatch(text, query) {
+  const index = matchIndex(text, query);
   if (index < 0) return text;
   const end = index + query.length;
   return <>{text.slice(0, index)}<mark>{text.slice(index, end)}</mark>{text.slice(end)}</>;
@@ -103,7 +108,8 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             .filter(Boolean).join(" · ")}
         </p>}
         <DispatchMessages store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          live={showLive} result={item.result} renderText={text => highlightMatch(text, query)} />
+          live={showLive} result={item.result} sourceMatch={matchIndex(item.result?.text, query) >= 0 ? query : ""}
+          renderSourceText={text => highlightMatch(text, query)} />
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
         {item.forkStatus === "unknown" && <p className="muted">

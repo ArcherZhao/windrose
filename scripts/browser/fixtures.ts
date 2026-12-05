@@ -14,6 +14,12 @@ export const activityAfterTextPrompt = "补齐回复时保留工具活动顺序"
 export const longReplyPrompt = "长回复原位交付";
 export const longReplyText = `检查结果。${"甲".repeat(9000)}`;
 export const nextReplyText = "第二条正式回复。";
+export const markdownReplyPrompt = "实时渲染 Markdown 回复";
+export const markdownImageUrl = "https://example.test/reply-image.png";
+const markdownHeader = `# Markdown 标题\n\n![测试图](${markdownImageUrl})\n\n`;
+export const markdownPreview = markdownHeader + "**粗体**\n\n- 条目\n\n```js\nconst answer = 42;";
+export const markdownResult = `${markdownPreview}\n\`\`\`\n\n## 正式交付`;
+export const interleavedMarkdownPrompt = "同一 Markdown 回复中穿插工具活动";
 const firstTimelineParts = ["先检查入口。", "再核对返回值。", "独立说明。"];
 
 const forkFixtureSource = `
@@ -129,6 +135,25 @@ export const test = base.extend<{
             { id: "acp:long-reply", start: 0, end: longReplyText.length },
             { id: "acp:next-reply", start: longReplyText.length, end: longReplyText.length + nextReplyText.length },
           ] };
+        }
+        if (options.prompt === markdownReplyPrompt) {
+          options.onReady?.();
+          options.onVisibleText?.(markdownPreview.slice(0, 12), "markdown");
+          options.onVisibleText?.(markdownPreview.slice(12), "markdown");
+          await sessionDelivery.promise;
+          return { text: markdownResult };
+        }
+        if (options.prompt === interleavedMarkdownPrompt) {
+          options.onReady?.();
+          const boldSplit = markdownPreview.indexOf("粗体");
+          const codeSplit = markdownPreview.indexOf("answer");
+          options.onVisibleText?.(markdownPreview.slice(0, boldSplit), "markdown");
+          options.onActivity?.({ id: "read", kind: "read", status: "completed", at: new Date().toISOString() });
+          options.onVisibleText?.(markdownPreview.slice(boldSplit, codeSplit), "markdown");
+          options.onActivity?.({ id: "edit", kind: "edit", status: "completed", at: new Date().toISOString() });
+          options.onVisibleText?.(markdownPreview.slice(codeSplit), "markdown");
+          await sessionDelivery.promise;
+          return { text: markdownResult, messageBoundaries: [{ id: "acp:markdown", start: 0, end: markdownResult.length }] };
         }
         if (timelineFixture && options.prompt === "实时消息顺序") {
           options.onSession?.("first-conversation");

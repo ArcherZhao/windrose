@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
-import { activityAfterTextPrompt, activityOnlyPrompt, longReplyPrompt, longReplyText, nextReplyText, projectId, toolId, test } from "./fixtures.ts";
+import { activityAfterTextPrompt, activityOnlyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
+  nextReplyText, projectId, toolId, test } from "./fixtures.ts";
 import { createDeliveredTask, input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
@@ -8,6 +9,107 @@ const switchToolTest = test.extend({ workstationMode: "switch-tool" });
 const handoffTest = test.extend({ workstationMode: "handoff" });
 const forkTest = test.extend({ workstationMode: "fork" });
 const diffCandidatesTest = test.extend({ workstationMode: "diff-candidates" });
+const markdownScriptPath = /\/dispatch-markdown-[^/]+\.js$/;
+
+timelineTest("实时预览和正式结果渲染 Markdown，原文选段保留标记", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  let imageRequests = 0;
+  await page.route(markdownImageUrl, route => {
+    imageRequests++;
+    return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8"/></svg>' });
+  });
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: markdownReplyPrompt },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId, assignmentId } = await response.json();
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(`#assignment-${assignmentId}`);
+  await expect(assignment.getByRole("heading", { name: "Markdown 标题" })).toBeVisible();
+  await expect(assignment.locator('[data-streamdown="strong"]')).toHaveText("粗体");
+  await expect(assignment.getByRole("listitem")).toHaveText("条目");
+  await expect(assignment.locator("pre code")).toContainText("const answer = 42;");
+  await expect(assignment.getByText("查看正式原文")).toHaveCount(0);
+  const showImage = assignment.getByRole("button", { name: "加载图片：测试图" });
+  await expect(showImage).toBeVisible();
+  await expect(assignment.getByRole("img", { name: "测试图" })).toHaveCount(0);
+  expect(imageRequests).toBe(0);
+  const requestedImage = page.waitForRequest(markdownImageUrl);
+  await showImage.click();
+  expect((await requestedImage).resourceType()).toBe("image");
+  await expect(assignment.getByRole("img", { name: "测试图" })).toBeVisible();
+
+  workstation.releaseDelivery();
+  await expect(assignment.getByRole("heading", { name: "正式交付" })).toBeVisible();
+  await page.reload();
+  await expect(assignment.getByRole("heading", { name: "正式交付" })).toBeVisible();
+  await expect(assignment.locator("pre code")).toContainText("const answer = 42;");
+  await expect(showImage).toBeVisible();
+  expect(imageRequests).toBe(1);
+
+  await assignment.getByText("查看正式原文", { exact: true }).click();
+  const original = assignment.locator("pre.result");
+  await expect(original).toBeVisible();
+  expect(await original.textContent()).toBe(markdownResult);
+  await original.evaluate(element => {
+    const text = element.firstChild!;
+    const start = text.textContent!.indexOf("**粗体**");
+    const range = document.createRange();
+    range.setStart(text, start);
+    range.setEnd(text, start + "**粗体**".length);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  const quote = assignment.getByRole("button", { name: "引用选段", exact: true });
+  await expect(quote).toBeEnabled();
+  await quote.click();
+  await expect(page.locator("#dispatch .source-preview")).toHaveText("**粗体**");
+});
+
+timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后相同", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: interleavedMarkdownPrompt },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId, assignmentId } = await response.json();
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(`#assignment-${assignmentId}`);
+  const activities = assignment.locator("[data-activity-id]");
+  await expect(activities).toHaveText([/读取已完成/, /编辑已完成/]);
+  workstation.releaseDelivery();
+  const markdown = assignment.locator('[id^="result-"] .message-markdown');
+  const verifyMarkdown = async () => {
+    await expect(markdown).toHaveCount(1);
+    await expect(markdown.getByRole("heading", { name: "正式交付" })).toBeVisible();
+    await expect(markdown.locator('[data-streamdown="strong"]')).toHaveText("粗体");
+    await expect(markdown.locator("pre code")).toContainText("const answer = 42;");
+  };
+  await verifyMarkdown();
+  await expect(activities).toHaveText([/读取已完成/, /编辑已完成/]);
+  await expect(assignment).toContainText(/读取已完成.*编辑已完成.*正式结果/s);
+  await page.reload();
+  await verifyMarkdown();
+});
+
+test("Markdown 脚本加载失败时仍可查看正式原文", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "脚本加载失败测试");
+  let blocked = false;
+  await page.route(markdownScriptPath, route => {
+    blocked = true;
+    return route.abort();
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await expect.poll(() => blocked).toBe(true);
+  const assignment = page.locator(".assignment");
+  await expect(assignment.locator(".message-markdown")).toHaveText("测试结果 1");
+  await assignment.getByText("查看正式原文", { exact: true }).click();
+  await expect(assignment.locator("pre.result")).toHaveText("测试结果 1");
+});
 
 timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息边界", async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -63,7 +165,10 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   await showUsage.hover();
   await expect(usage).toBeVisible();
   await page.keyboard.press("Escape");
-  const selectAcrossMessages = () => original.locator("pre.result").evaluateAll(([firstPart, lastPart]) => {
+  await original.getByText("查看正式原文", { exact: true }).click();
+  const originalParts = original.locator("pre.result");
+  await expect(originalParts).toHaveCount(2);
+  const selectAcrossMessages = () => originalParts.evaluateAll(([firstPart, lastPart]) => {
     const range = document.createRange();
     range.setStart(firstPart.firstChild!, 6);
     range.setEnd(lastPart.firstChild!, 2);
@@ -129,6 +234,10 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
       const url = new URL(response.url());
       return url.pathname === `/api/tasks/${taskId}/status` && url.searchParams.has("liveParts") && response.ok();
     });
+    const markdownScripts: string[] = [];
+    page.on("request", request => {
+      if (markdownScriptPath.test(new URL(request.url()).pathname)) markdownScripts.push(request.url());
+    });
     await page.goto(`${origin}/?task=${taskId}&live=poll`);
     const liveSnapshot = (await (await statusResponse).json()).liveAssignments[0];
     expect(liveSnapshot.partsRevision).toEqual(expect.any(Number));
@@ -139,21 +248,28 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
     } else {
       await expect(assignment.getByText("预览已截断，完成后查看完整结果。")).toBeVisible();
     }
+    if (prompt === activityOnlyPrompt) expect(markdownScripts).toHaveLength(0);
     workstation.releaseDelivery();
 
-    const messages = assignment.locator("pre.result");
+    const messages = assignment.locator(".message-markdown");
     if (prompt === activityOnlyPrompt) {
       await expect(messages).toHaveText(["正式回复已交付。"]);
       await expect(assignment).toContainText(/读取已完成.*正式回复已交付。/s);
+      expect(markdownScripts).toHaveLength(1);
     } else if (prompt === activityAfterTextPrompt) {
-      await expect(messages).toHaveText(["准备。", "正式回复已交付。"]);
+      await expect(messages).toHaveText(["准备。", "准备。正式回复已交付。"]);
       await expect(assignment).toContainText(/准备。.*读取已完成.*正式回复已交付。/s);
+      const delivered = assignment.locator('[id^="result-"] .message-markdown');
+      await expect(delivered).toHaveText("准备。正式回复已交付。");
+      await page.reload();
+      await expect(delivered).toHaveText("准备。正式回复已交付。");
     } else {
       await expect(messages).toHaveText([longReplyText, nextReplyText]);
       await page.reload();
       await expect(messages).toHaveText([longReplyText, nextReplyText]);
     }
-    await expect(assignment.getByText("查看正式原文", { exact: true })).toHaveCount(0);
+    await expect(assignment.getByText("查看正式原文", { exact: true })).toBeVisible();
+    await expect(assignment.locator("pre.result")).toHaveCount(0);
   });
 }
 

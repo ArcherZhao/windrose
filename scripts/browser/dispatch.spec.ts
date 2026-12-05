@@ -393,8 +393,11 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   workstation.releaseDelivery();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe("succeeded");
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await page.locator(`#assignment-${latest}`).getByText("查看正式原文", { exact: true }).click();
-  await expect(page.locator(`#assignment-${latest} pre.result`)).toBeVisible();
+  const delivered = page.locator(`#assignment-${latest}`);
+  await expect(delivered.getByText("正式结果", { exact: true })).toBeVisible();
+  await expect(delivered.locator("[id^='result-'] .message-markdown")).toHaveText("测试结果 2");
+  await delivered.getByText("查看正式原文", { exact: true }).click();
+  await expect(delivered.locator("pre.result")).toHaveText("测试结果 2");
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
   await page.getByRole("button", { name: "继续最新会话", exact: true }).click();
   const latestResult = (await taskAssignments(origin, request, taskId)).at(-1).result.resultId;
