@@ -5,6 +5,7 @@ import type { CompiledContext, ContextHistory, ContextManifest, ContextMode, Mem
 import { hasMemoryWriteIntent, requestDigest } from "../memory/write-intent.ts";
 import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, handoffPromptByteLimit,
   handoffSourceText, isValidSourceRange, type SourceRange } from "../handoff.ts";
+import type { FileReferenceInput } from "../project-file-references.ts";
 import { latestSessionTelemetry } from "../session-telemetry.ts";
 import type { MessageBoundary } from "../tools/adapter.ts";
 import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidence.ts";
@@ -66,8 +67,13 @@ type Result = { resultId: string; text: string; messageBoundaries?: MessageBound
 type ResultProjection = Omit<Result, "text"> & { text?: string };
 type BodyRow = {
   assignmentId: string; instruction: string; error: string | null; resultId: string | null;
-  resultText: string | null; resultMessageBoundaries: string | null; deliveryEvidence: string | null;
+  resultText: string | null; resultMessageBoundaries: string | null; deliveryEvidence: string | null; fileReferenceInput: string | null;
 };
+function parseFileReferenceInput(value?: string | null): FileReferenceInput | undefined {
+  if (!value) return;
+  const { instructionParts, fileReferenceBinding } = JSON.parse(value) as FileReferenceInput;
+  return { instructionParts, fileReferenceBinding };
+}
 type ExecutionCheckpoint = {
   stage?: ToolFailureStage; promptAttempted?: true; stopReason?: string;
 };
@@ -147,7 +153,7 @@ type ReviewPlanRow = {
 };
 type EnqueueOptions = {
   collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
-  autoReview?: ReviewSelection; review?: true;
+  autoReview?: ReviewSelection; review?: true; fileReferenceInput?: FileReferenceInput;
 };
 
 export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectIdentity | undefined) {
@@ -162,7 +168,8 @@ export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectI
 const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_at AS createdAt";
 const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
   a.started_at AS startedAt, a.cancelled_at AS cancelledAt, a.resolution, r.id AS resultId`;
-const assignmentBodyColumns = "a.instruction, a.error, r.text AS resultText, b.boundaries AS resultMessageBoundaries";
+const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileReferenceInput, a.error,
+  r.text AS resultText, b.boundaries AS resultMessageBoundaries`;
 const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
   LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
 const ordinaryAssignment = "NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id = a.id)";
@@ -407,6 +414,11 @@ export class Store {
     return { mimeType: row.mimeType, data: row.data };
   }
 
+  assignmentFileReferences(id: string) {
+    const value = this.db.prepare("SELECT file_reference_input AS input FROM assignments WHERE id = ?").get(id)?.input;
+    return typeof value === "string" ? parseFileReferenceInput(value) : undefined;
+  }
+
   private releaseImage(id: string) {
     this.db.prepare(`DELETE FROM input_image_blobs
       WHERE image_id = (SELECT id FROM input_images WHERE assignment_id = ?)`).run(id);
@@ -512,11 +524,11 @@ export class Store {
   }
 
   private readTaskBodies(taskId: string, ids: string[], explicit: boolean) {
-    const bodies = new Map<string, { assignmentId: string; instruction: string; error: string | null;
+    const bodies = new Map<string, Partial<FileReferenceInput> & { assignmentId: string; instruction: string; error: string | null;
       result: Result | null; deliveryEvidence: DeliveryEvidence | null }>();
     if (!ids.length) return bodies;
     const sizes = this.db.prepare(`SELECT a.id AS id,
-        octet_length(a.instruction) + coalesce(octet_length(a.error), 0) +
+        octet_length(a.instruction) + coalesce(octet_length(a.file_reference_input), 0) + coalesce(octet_length(a.error), 0) +
         coalesce(octet_length(r.text), 0) + coalesce(octet_length(b.boundaries), 0) +
         coalesce(octet_length(m.delivery_evidence), 0) AS bytes
       FROM assignments a ${assignmentBodyJoins}
@@ -538,9 +550,10 @@ export class Store {
         if (explicit) break;
         continue;
       }
-      const { assignmentId, instruction, error, resultId, resultText, resultMessageBoundaries, deliveryEvidence } =
+      const { assignmentId, instruction, fileReferenceInput, error, resultId, resultText, resultMessageBoundaries, deliveryEvidence } =
         read.get(taskId, id) as BodyRow;
       const body = { assignmentId, instruction, error, result: assignmentResult(resultId, resultText, resultMessageBoundaries),
+        ...parseFileReferenceInput(fileReferenceInput),
         deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence };
       const encodedSize = bytes > remaining ? bytes : Buffer.byteLength(JSON.stringify(body)) + 1;
       if (encodedSize > remaining && !firstExplicit) {
@@ -644,7 +657,7 @@ export class Store {
       const bodies = includeBodies ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
       return {
         ...task, version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
-        assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId,
+        assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
@@ -659,6 +672,8 @@ export class Store {
             ...item, ...(hasContext ? { hasContext: true } : {}),
             ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
             ...(body ? { instruction: body.instruction, error: body.error } : {}),
+            ...(body?.instructionParts ? { instructionParts: body.instructionParts, fileReferenceBinding: body.fileReferenceBinding }
+              : parseFileReferenceInput(fileReferenceInput)),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
             canResume: !reviewJson && canResumeSession(item, sessionScope, resumeAccess),
             ...(reviewPlanJson ? { reviewPlan: JSON.parse(reviewPlanJson) } : {}),
@@ -1001,15 +1016,15 @@ export class Store {
 
   createTask(projectId: string, toolId: string, instruction: string, resume?: ResumeTarget,
     settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext,
-    autoReview?: ReviewSelection) {
+    autoReview?: ReviewSelection, fileReferenceInput?: FileReferenceInput) {
     if (autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
       this.createTask(projectId, toolId, instruction, resume, settings, defaultTimeoutMs, imageId, collectDiffs, freezeContext,
-        autoReview));
+        autoReview, fileReferenceInput));
     const taskId = randomUUID();
     this.db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)")
       .run(taskId, projectId, instruction, new Date().toISOString());
     return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
-      { collectDiffs, freezeContext, newTask: true, autoReview });
+      { collectDiffs, freezeContext, newTask: true, autoReview, fileReferenceInput });
   }
 
   previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
@@ -1114,10 +1129,11 @@ export class Store {
       this.prepareDispatch(task, toolId, instruction, sourceResultId, resume, settings, sourceRange, options);
     const assignmentId = randomUUID();
     this.db.prepare(`
-      INSERT INTO assignments (id, task_id, tool_id, instruction, source_result_id, source_start, source_end,
+      INSERT INTO assignments (id, task_id, tool_id, instruction, file_reference_input, source_result_id, source_start, source_end,
         material_text, material_source_result_id, state)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
-    `).run(assignmentId, taskId, toolId, instruction, sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+    `).run(assignmentId, taskId, toolId, instruction, options?.fileReferenceInput ? JSON.stringify(options.fileReferenceInput) : null,
+      sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null,
       material?.text ?? null, material?.sourceResultId ?? null);
     if (compiled) this.db.prepare(`INSERT INTO assignment_contexts
       (assignment_id, compiled_prompt, preview_digest, manifest, project_identity)
@@ -1214,13 +1230,16 @@ export class Store {
 
   frozenContextForExecution(assignmentId: string) {
     const row = this.db.prepare(`SELECT compiled_prompt AS compiledPrompt, project_identity AS projectIdentity,
+      json_extract(manifest, '$.mode') AS mode, json_array_length(manifest, '$.included') AS includedCount,
       CASE WHEN project_identity IS NULL THEN EXISTS (
         SELECT 1 FROM json_each(manifest, '$.included') i WHERE json_extract(i.value, '$.scope') LIKE 'project:%'
       ) ELSE 0 END AS unverifiedProjectMemory
       FROM assignment_contexts WHERE assignment_id = ?`).get(assignmentId) as
-      { compiledPrompt: string; projectIdentity: string | null; unverifiedProjectMemory: number } | undefined;
+      { compiledPrompt: string; projectIdentity: string | null; unverifiedProjectMemory: number;
+        mode: ContextMode; includedCount: number } | undefined;
     if (!row) return;
-    return { compiledPrompt: row.compiledPrompt, unverifiedProjectMemory: Boolean(row.unverifiedProjectMemory),
+    return { compiledPrompt: row.compiledPrompt, mode: row.mode, includedCount: row.includedCount,
+      unverifiedProjectMemory: Boolean(row.unverifiedProjectMemory),
       projectProof: row.projectIdentity ? JSON.parse(row.projectIdentity) as ProjectIdentity : undefined };
   }
 

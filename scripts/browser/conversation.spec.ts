@@ -31,6 +31,13 @@ timelineTest("实时预览和正式结果渲染 Markdown，原文选段保留标
   await expect(assignment.getByRole("listitem")).toHaveText("条目");
   await expect(assignment.locator("pre code")).toContainText("const answer = 42;");
   await expect(assignment.getByText("查看正式原文")).toHaveCount(0);
+  const website = assignment.getByText("测试网站", { exact: true });
+  await expect(website).toHaveCSS("display", "inline");
+  await expect(website).toHaveCSS("padding", "0px");
+  await expect(website).toHaveCSS("border-top-width", "0px");
+  await expect(website).toHaveCSS("text-decoration-line", "underline");
+  await website.hover();
+  await expect(website).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const showImage = assignment.getByRole("button", { name: "加载图片：测试图" });
   await expect(showImage).toBeVisible();
   await expect(assignment.getByRole("img", { name: "测试图" })).toHaveCount(0);
@@ -45,6 +52,7 @@ timelineTest("实时预览和正式结果渲染 Markdown，原文选段保留标
   await page.reload();
   await expect(assignment.getByRole("heading", { name: "正式交付" })).toBeVisible();
   await expect(assignment.locator("pre code")).toContainText("const answer = 42;");
+  await expect(website).toHaveCSS("display", "inline");
   await expect(showImage).toBeVisible();
   expect(imageRequests).toBe(1);
 
@@ -382,7 +390,7 @@ test("失败交接取回草稿并保留已固定材料", async ({ page, request,
   const failed = page.locator(".assignment").last();
   await expect(failed).toContainText("模拟复审失败");
   await failed.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(input(page)).toHaveValue("固定材料复审失败");
+  await expect(input(page)).toHaveText("固定材料复审失败");
   await page.getByRole("button", { name: "查看交接内容" }).click();
   const preview = page.getByRole("dialog", { name: "交接内容预览" });
   await expect(preview).toContainText("失败后仍保留的材料");
@@ -409,7 +417,7 @@ switchToolTest("带交接新开可更换工具，确认后才发送目标和已�
   await expect(failed).toContainText("模拟复审失败");
 
   await failed.getByRole("button", { name: "带交接新开", exact: true }).click();
-  await expect(input(page)).toHaveValue("固定材料复审失败");
+  await expect(input(page)).toHaveText("固定材料复审失败");
   await expect(tools).toHaveAccessibleDescription("测试工具");
   await expect(tools.locator(".composer-tool-initial")).toHaveText("测");
   const toolIcon = tools.locator("img");
@@ -457,7 +465,7 @@ handoffTest("带交接新开在没有交付结果时仍携带原任务目标", a
   const failed = page.locator(".assignment").last();
   await expect(failed).toContainText("模拟复审失败");
   await failed.getByRole("button", { name: "带交接新开", exact: true }).click();
-  await expect(input(page)).toHaveValue(`${objective}固定材料复审失败`);
+  await expect(input(page)).toHaveText(`${objective}固定材料复审失败`);
   await expect(page.getByText("会带入原任务目标。", { exact: false })).toBeVisible();
   await input(page).fill("尝试另一种方法");
   await page.getByRole("button", { name: "提交新会话", exact: true }).click();
@@ -499,7 +507,7 @@ forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只�
   await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
   await expect(page.getByText("两条会话共用项目目录。", { exact: false })).toBeVisible();
   await expect(page.getByRole("combobox", { name: "执行工具", exact: true })).toBeDisabled();
-  await expect(input(page)).toHaveValue("在原会话核对失败原因");
+  await expect(input(page)).toHaveText("在原会话核对失败原因");
   expect(posts).toBe(0);
   await input(page).fill("在分支核对失败原因");
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
@@ -529,7 +537,7 @@ forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ p
   const failedBranch = page.locator(`#assignment-${failedBranchId}`);
   await expect(failedBranch).toContainText("工具未正常交付（refusal）");
   await failedBranch.getByRole("button", { name: "继续已建立的分支", exact: true }).click();
-  await expect(input(page)).toHaveValue("分支首次指令被拒绝");
+  await expect(input(page)).toHaveText("分支首次指令被拒绝");
   await input(page).fill("在原分支重新尝试");
   const sending = page.waitForRequest(request => isBoundRequest(request.url(), forkPath) && request.method() === "POST");
   await page.getByRole("button", { name: "发送到分支", exact: true }).click();
@@ -597,7 +605,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   ]);
   await expect(pending).toHaveCount(0);
   await expect(page.getByRole("alert")).toContainText("原派发的受理状态仍未确认");
-  await expect(input(page)).toHaveValue("分叉请求断网后保留文字");
+  await expect(input(page)).toHaveText("分叉请求断网后保留文字");
   const restored = page.getByRole("region", { name: "分叉续聊" });
   await expect(restored.getByRole("link")).toHaveAttribute("href", `#assignment-${assignmentId}`);
   await expect(restored.locator('input[name="modelId"]')).toHaveValue("kept-model");
@@ -611,7 +619,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   const latest = await (await refreshed).json();
   expect(latest.version).toBe(version);
   expect(latest.assignments[0].canFork).toBe(true);
-  await expect(input(page)).toHaveValue("工作机恢复后保留已编辑的指令");
+  await expect(input(page)).toHaveText("工作机恢复后保留已编辑的指令");
   await expect(restored.locator('input[name="modelId"]')).toHaveValue("kept-model");
   const sending = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/assignments/fork"));
   await restored.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
@@ -654,11 +662,11 @@ for (const rejection of [
   const pending = page.getByRole("region", { name: "待恢复派发" });
   await expect(pending).toContainText("工作机未受理");
   await pending.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(input(page)).toHaveValue("旧入口拒绝后仍保留这段文字");
+  await expect(input(page)).toHaveText("旧入口拒绝后仍保留这段文字");
   await expect(page.getByRole("button", { name: "确认分叉并发送", exact: true })).toBeDisabled();
   expect(ordinaryPosts).toBe(0);
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
-  await expect(input(page)).toHaveValue("旧入口拒绝后仍保留这段文字");
+  await expect(input(page)).toHaveText("旧入口拒绝后仍保留这段文字");
   await expect(send(page)).toBeEnabled();
   expect(ordinaryPosts).toBe(0);
 });
@@ -750,7 +758,7 @@ test("关闭草稿保留时，刷新只核对材料派发回执", async ({ page,
     await dialog.accept();
   });
   await pending.getByRole("button", { name: "取回交接草稿" }).click();
-  await expect(input(page)).toHaveValue("派发待核对");
+  await expect(input(page)).toHaveText("派发待核对");
   await expect(page.getByText("原材料正文未保留。请重新输入材料，或明确移除材料。")).toBeVisible();
   await expect(page.getByRole("button", { name: "提交交接" })).toBeDisabled();
   expect(submissions).toBe(1);

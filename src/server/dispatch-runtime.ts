@@ -1,7 +1,9 @@
 import { realpathSync } from "node:fs";
 import type { DataUIPart, TextUIPart } from "ai";
 import type { FastifyBaseLogger } from "fastify";
+import { contextInstructionSuffix } from "../memory/dialects.ts";
 import type { ProjectIdentity } from "../memory/types.ts";
+import { FileReferenceBindingChanged } from "../project-file-references.ts";
 import { runTool, ToolAbortError, UnconfirmedExitError, type ToolActivity, type ToolFailureStage, type ToolStage } from "../tools/adapter.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
@@ -298,6 +300,11 @@ export function createDispatchRuntime({
             session.resumeFromAssignmentId, scopes),
       } : undefined;
       const image = store.assignmentImage(assignmentId);
+      const fileReferences = store.assignmentFileReferences(assignmentId);
+      if (fileReferences && (fileReferences.fileReferenceBinding.workstationUuid !== store.memoryIdentity().workstationUuid ||
+        fileReferences.fileReferenceBinding.projectId !== project.id)) {
+        throw new ToolFailure(new FileReferenceBindingChanged().message, false, "starting");
+      }
       const context = store.frozenContextForExecution(assignmentId);
       const projectIdentity = identifyForMemory(project);
       if (context?.unverifiedProjectMemory || (context?.projectProof &&
@@ -315,6 +322,7 @@ export function createDispatchRuntime({
         stopController.signal.throwIfAborted();
         if (current.stopRequested) throw new DOMException("已手动停止执行", "AbortError");
       }
+      const wrappedInstruction = Boolean(context?.includedCount && (context.mode === "new" || context.mode === "handoff"));
       result = await execute(tool, {
         cwd: project.cwd, previousCwd: project.previousCwd,
         prompt: context?.compiledPrompt ?? (resume ? assignment.instruction : store.prompt(assignment, task.objective)),
@@ -327,6 +335,9 @@ export function createDispatchRuntime({
         settings,
         ...(collectDiffs ? { collectDiffs: true } : {}),
         ...(image ? { image } : {}),
+        ...(fileReferences ? {
+          fileReferences: { ...fileReferences, instructionSuffix: contextInstructionSuffix(tool.id, wrappedInstruction) },
+        } : {}),
         onSpawn: pid => {
           store.setPid(assignmentId, pid);
           recordCheckpoint({ stage: "starting" });

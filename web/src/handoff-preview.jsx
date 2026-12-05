@@ -150,6 +150,8 @@ export function HandoffPreview({ snapshot, onClose }) {
         <dt>接手工具</dt><dd>{snapshot.toolName}</dd>
         <dt>来源</dt><dd>{snapshot.sourceLabel}</dd>
         <dt>引用范围</dt><dd>{snapshot.range ? "所选片段" : "整段结果"}</dd>
+        {snapshot.fileReferences?.length > 0 && <><dt>本轮文件引用</dt>
+          <dd><ul>{snapshot.fileReferences.map(path => <li key={path}><code>{path}</code></li>)}</ul></dd></>}
         {snapshot.image && <><dt>本轮截图</dt><dd>{snapshot.image}</dd></>}
       </dl>
       {handoffSections(snapshot.objective, snapshot.sourceText, snapshot.instruction, snapshot.materialText).map(({ label, text }, index) =>

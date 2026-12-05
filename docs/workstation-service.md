@@ -113,6 +113,19 @@ WHERE material_source_result_id IS NOT NULL
 
 查询应返回零行。仍有记录时，由新版服务继续处理后再查。旧版按队列状态领取派发，无法识别固定材料。切换到旧版后，核对已有结果和回执，再发一条普通派发确认队列可用。
 
+## 结构化文件引用版本回退
+
+停收新派发，用新版完成、取消或核对含结构化文件引用的未结束派发。停止新版后，在实际任务库运行只读查询。
+
+```sh
+sqlite3 -readonly /path/to/windrose.sqlite "
+SELECT id, state FROM assignments
+WHERE file_reference_input IS NOT NULL
+  AND state IN ('queued', 'starting', 'running', 'needs_check');"
+```
+
+查询返回零行后才能启动旧版。旧版会按状态领取已入库派发，并按普通文字执行。结构化请求的媒体类型只能保护新提交，浏览器会保留旧版拒绝的草稿供重新选择或转换。
+
 ## 独立审稿版本回退
 
 回退前停止接收新派发。使用当前版本处理排队、执行中及待核对的审稿轮次，等自动审稿计划入队或结算，再停止新版服务。在实际主库中以只读方式执行以下查询，两条查询均应返回零行。

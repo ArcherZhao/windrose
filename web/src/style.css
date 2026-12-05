@@ -456,6 +456,15 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .assignment .message-result-original pre { padding: 4px 2px; border: 0; border-radius: 0; background: transparent; }
 .message-markdown { min-width: 0; overflow-wrap: anywhere; }
 .message-markdown p { white-space: pre-line; }
+/* Streamdown uses a button to confirm opening external links. */
+.message-markdown button[data-streamdown="link"] {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  text-underline-offset: 3px;
+}
 .message-markdown-fallback { white-space: pre-wrap; }
 .message-markdown .message-image { max-width: 100%; height: auto; }
 .message-image-placeholder { color: var(--accent); overflow-wrap: anywhere; }

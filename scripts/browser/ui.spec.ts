@@ -84,7 +84,7 @@ test("派发入口展示快捷键，拒绝派发保留草稿，剪贴板失败�
 
   const rejection = page.getByRole("alert").filter({ hasText: "当前设置无效" });
   await expect(rejection).toContainText("可取回原派发草稿");
-  await expect(input(page)).toHaveValue(instruction);
+  await expect(input(page)).toHaveText(instruction);
   const pending = page.getByRole("region", { name: "待恢复派发" });
   await expect(pending.getByRole("button", { name: "取回派发草稿" })).toBeEnabled();
   const copy = pending.getByRole("button", { name: "复制原指令" });
@@ -463,7 +463,7 @@ test("iOS 输入聚焦后工作区跟随键盘造成的视口偏移", async ({ p
   await setVisualViewport(page, "scroll", 490, 160);
   await expect.poll(edges, { timeout: 1500 }).toEqual({ top: 160, bottom: 650, composerBottom: 650 });
   await expect(instruction).toBeFocused();
-  await expect(instruction).toHaveValue("键盘打开时继续输入");
+  await expect(input(page)).toHaveText("键盘打开时继续输入");
 
   await page.getByRole("button", { name: "任务列表", exact: true }).click();
   const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
@@ -565,7 +565,7 @@ test("视口事件按帧合并，页面滚动后浮层仍贴合锚点", async ({
     scroll: window.scrollY,
     shellTop: document.querySelector(".workspace-shell")!.getBoundingClientRect().top,
     gap: Math.min(document.querySelector(".model-picker-toggle")!.getBoundingClientRect().top,
-      document.querySelector(".composer-input textarea")!.getBoundingClientRect().top) -
+      document.querySelector(".instruction-editor-control")!.getBoundingClientRect().top) -
       document.querySelector(".model-picker-panel")!.getBoundingClientRect().bottom,
   }));
   await expect.poll(edges).toEqual({ scroll: 0, shellTop: 0, gap: 6 });
@@ -604,7 +604,7 @@ touchLayoutTest("窄屏取回缺少截图的草稿后仍可点击派发选项", 
   await page.setViewportSize({ width: 280, height: 800 });
   await page.goto(`${origin}/?task=${taskId}`);
   await page.getByRole("button", { name: "取回派发草稿", exact: true }).click();
-  await expect(input(page)).toHaveValue(instruction);
+  await expect(input(page)).toHaveText(instruction);
   const textOnly = page.getByRole("button", { name: "改为纯文字派发" });
   await expect(textOnly).toBeVisible();
   const options = page.getByRole("button", { name: "派发选项", exact: true });
@@ -655,6 +655,7 @@ for (const width of [320, 390, 768, 1280]) {
     const taskId = await createDeliveredTask(origin, request, "浮层布局测试");
     const pendingModel = Promise.withResolvers<void>();
     const pendingFiles = Promise.withResolvers<void>();
+    const { fileReferenceBinding } = await (await request.get(`${origin}/api/projects/${projectId}/files`)).json();
     let firstModelRequest = true;
     await page.route("**/api/tool-options?**", async route => {
       if (new URL(route.request().url()).searchParams.has("prefetch")) {
@@ -676,6 +677,7 @@ for (const width of [320, 390, 768, 1280]) {
     await page.route("**/api/projects/*/files?**", async route => {
       await pendingFiles.promise;
       return route.fulfill({ json: {
+        fileReferenceBinding,
         entries: Array.from({ length: 36 }, (_, index) => ({ kind: "file", path: `src/file-${index}.ts` })),
       } });
     });
@@ -683,7 +685,10 @@ for (const width of [320, 390, 768, 1280]) {
     const instruction = input(page);
     const draft = "请检查这里的实现";
     await instruction.fill(draft);
-    await instruction.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(3, 5));
+    await instruction.evaluate(element => {
+      const text = element.querySelector("[data-lexical-text]")!.firstChild!;
+      element.ownerDocument.getSelection()!.setBaseAndExtent(text, 3, text, 5);
+    });
     const records = page.getByRole("region", { name: "派发记录" });
     const scroll = records.locator("xpath=ancestor::div[contains(@class,'workspace-scroll')]");
     await scroll.evaluate(element => { element.scrollTop = Math.round(element.scrollHeight / 2); });
@@ -693,7 +698,7 @@ for (const width of [320, 390, 768, 1280]) {
         return [box.x, box.y, box.width, box.height].map(value => Math.round(value * 10) / 10);
       };
       return {
-        instruction: rect("textarea[name=instruction]"),
+        instruction: rect(".instruction-editor-control"),
         submit: rect("#dispatch .send-button"),
         readingAnchor: rect(".assignment .message-markdown").slice(0, 2),
         scroll: document.querySelector(".workspace-scroll")!.scrollTop,
@@ -799,26 +804,26 @@ for (const width of [320, 390, 768, 1280]) {
       pendingFiles.resolve();
     }
     await expect(candidates.getByRole("option", { name: "src/file-35.ts" })).toBeAttached();
-    await expect(instruction).toHaveValue(draft);
+    await expect(input(page)).toHaveText(draft);
     await stable();
     await page.keyboard.press("Escape");
     await expect(candidates).toBeHidden();
-    await expect(instruction).toHaveValue(draft);
-    expect(await instruction.evaluate((element: HTMLTextAreaElement) =>
-      [element.selectionStart, element.selectionEnd])).toEqual([3, 5]);
+    await expect(input(page)).toHaveText(draft);
+    await expect.poll(() => instruction.evaluate(element => element.ownerDocument.getSelection()?.toString())).toBe("这里");
     await stable();
 
     if (width === 390) {
       await add.click();
       await reference.click();
       await candidates.getByRole("option", { name: "src/file-0.ts", exact: true }).click();
-      await expect(instruction).toHaveValue("请检查 src/file-0.ts 的实现");
+      await expect(input(page)).toHaveText("请检查 src/file-0.ts 的实现");
+      await expect(instruction.locator('[data-project-file="src/file-0.ts"]')).toHaveText("src/file-0.ts");
       await expect(candidates).toBeHidden();
 
       await instruction.fill("引用 @");
       await expect(candidates.getByRole("option", { name: "src/file-0.ts", exact: true })).toBeVisible();
       await instruction.press("Enter");
-      await expect(instruction).toHaveValue("引用 src/file-0.ts");
+      await expect(input(page)).toHaveText("引用 src/file-0.ts");
       await expect(candidates).toBeHidden();
 
       await instruction.fill("核对 @");
@@ -826,7 +831,7 @@ for (const width of [320, 390, 768, 1280]) {
       await expect(instruction).toBeFocused();
       await instruction.press("Escape");
       await expect(candidates).toBeHidden();
-      await expect(instruction).toHaveValue("核对 @");
+      await expect(input(page)).toHaveText("核对 @");
 
       await page.setViewportSize({ width: 320, height: 800 });
       await model.click();

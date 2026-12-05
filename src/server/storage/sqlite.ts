@@ -29,7 +29,7 @@ export function initializeSchema(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS tasks_created_id ON tasks(created_at, id);
     CREATE TABLE IF NOT EXISTS assignments (
       id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
-      tool_id TEXT NOT NULL, instruction TEXT NOT NULL,
+      tool_id TEXT NOT NULL, instruction TEXT NOT NULL, file_reference_input TEXT,
       source_result_id TEXT REFERENCES results(id),
       source_start INTEGER, source_end INTEGER,
       material_text TEXT, material_source_result_id TEXT REFERENCES results(id),
@@ -289,6 +289,9 @@ export function initializeSchema(db: DatabaseSync) {
     }
     if (!assignments.some(column => column.name === "material_source_result_id")) {
       db.exec("ALTER TABLE assignments ADD COLUMN material_source_result_id TEXT REFERENCES results(id)");
+    }
+    if (!assignments.some(column => column.name === "file_reference_input")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN file_reference_input TEXT");
     }
     const registrations = db.prepare("PRAGMA table_info(project_registrations)").all();
     if (!registrations.some(column => column.name === "directory_identity")) {

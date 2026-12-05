@@ -1,16 +1,12 @@
 import { lstat, opendir, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { browsableProjectFileName, isProjectFileReferencePath } from "../project-file-references.ts";
 import { RequestError } from "./request-error.ts";
 
-const ignored = new Set([".git", ".hg", ".svn", "node_modules", "dist", "build", "coverage", ".next", ".venv"]);
 const resultLimit = 30;
 const scanLimit = 2_000;
 const scanTimeMs = 500;
 type Entry = { path: string; kind: "file" | "directory" };
-
-function allowedName(name: string) {
-  return name !== "." && name !== ".." && !ignored.has(name.toLowerCase()) && !/[\\\u0000-\u001f\u007f]/u.test(name);
-}
 
 export async function completeProjectFiles(cwd: string, query: unknown, signal: AbortSignal) {
   if (typeof query !== "string" || query.length > 1024 || /[\\\u0000-\u001f\u007f]/u.test(query)) {
@@ -19,7 +15,7 @@ export async function completeProjectFiles(cwd: string, query: unknown, signal: 
   const parts = query.replace(/^\.\//u, "").split("/");
   const fragment = parts.pop()!;
   if (query.startsWith("/") || /^[a-z]:/iu.test(query) || fragment === "." || fragment === ".." ||
-      parts.some(part => !part || !allowedName(part))) {
+      parts.some(part => !browsableProjectFileName(part))) {
     throw new RequestError(400, "请输入项目内的相对路径");
   }
   const start = performance.now();
@@ -30,14 +26,25 @@ export async function completeProjectFiles(cwd: string, query: unknown, signal: 
     const root = await realpath(cwd);
     const directory = join(root, ...parts);
     if (await realpath(directory) !== directory) throw new RequestError(400, "目录须在项目内且不能经过符号链接");
-    if (fragment && allowedName(fragment)) {
-      const exact = await lstat(join(directory, fragment)).catch((error: NodeJS.ErrnoException) => {
+    if (fragment && isProjectFileReferencePath(prefix + fragment)) {
+      const candidate = join(directory, fragment);
+      const exact = await lstat(candidate, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
         if (error.code !== "ENOENT") throw error;
       });
       if (exact?.isFile() || exact?.isDirectory()) {
+        const canonical = await realpath(candidate);
+        const path = prefix + basename(canonical);
+        if (dirname(canonical) !== directory || !isProjectFileReferencePath(path)) {
+          throw new RequestError(400, "项目文件已变更，请重新选择");
+        }
+        const verifyPaths = canonical === candidate ? [candidate] : [candidate, canonical];
+        const current = await Promise.all(verifyPaths.map(path => lstat(path, { bigint: true })));
+        if (current.some(item => item.isSymbolicLink() || item.dev !== exact.dev || item.ino !== exact.ino ||
+          item.birthtimeNs !== exact.birthtimeNs) || await realpath(directory) !== directory) {
+          throw new RequestError(400, "项目文件或目录已变更，请重新选择");
+        }
         signal.throwIfAborted();
-        if (await realpath(directory) !== directory) throw new RequestError(400, "目录已变更，请重新选择");
-        return { entries: [{ path: prefix + fragment, kind: exact.isDirectory() ? "directory" : "file" }], truncated: false };
+        return { entries: [{ path, kind: exact.isDirectory() ? "directory" : "file" }], truncated: false };
       }
     }
 
@@ -52,9 +59,10 @@ export async function completeProjectFiles(cwd: string, query: unknown, signal: 
         const entry = await handle.read();
         if (!entry) { exhausted = true; break; }
         scanned++;
-        if ((!entry.isFile() && !entry.isDirectory()) || !allowedName(entry.name) ||
-            !entry.name.toLowerCase().includes(pattern)) continue;
-        entries.push({ path: prefix + entry.name, kind: entry.isDirectory() ? "directory" : "file" });
+        const path = prefix + entry.name;
+        if ((!entry.isFile() && !entry.isDirectory()) || !entry.name.toLowerCase().includes(pattern) ||
+            !isProjectFileReferencePath(path)) continue;
+        entries.push({ path, kind: entry.isDirectory() ? "directory" : "file" });
       }
     } finally {
       await handle.close();

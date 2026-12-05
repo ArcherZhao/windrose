@@ -33,3 +33,14 @@ test("派发设置可以独立成稿，旧回执只能清除原修订", () => {
   assert.equal(replaceDraftRevision(updated, "settings", null, ""), updated);
   assert.deepEqual(replaceDraftRevision(updated, "new", null, ""), []);
 });
+
+test("文本相同的草稿分支仍分别保留文件引用", () => {
+  const instructionParts = [{ type: "text", text: "检查 " }, { type: "project_file", path: "README.md" }];
+  const fileReferenceBinding = { workstationUuid: "workstation", projectId: "project", directoryToken: "directory" };
+  const original = replaceDraftRevision([], null, "reference", "检查 README.md", undefined, undefined, { instructionParts, fileReferenceBinding });
+  const both = replaceDraftRevision(original, null, "plain", "检查 README.md");
+  assert.deepEqual(both.map(item => [item.revision, item.instructionParts]), [
+    ["reference", instructionParts], ["plain", undefined],
+  ]);
+  assert.deepEqual(both.map(item => item.fileReferenceBinding), [fileReferenceBinding, undefined]);
+});

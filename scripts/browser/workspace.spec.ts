@@ -164,14 +164,14 @@ for (const width of [320, 390, 768, 1280]) {
     await page.getByRole("textbox", { name: "任务指令", exact: true }).fill("换工作机时带上这份草稿");
     await chooser.getByRole("button", { name: "测试工作机 6 在线" }).click();
     await expect(page).toHaveURL(`${origin}/w/machine-6/?new`);
-    await expect(input(page)).toHaveValue("换工作机时带上这份草稿");
+    await expect(input(page)).toHaveText("换工作机时带上这份草稿");
     await expect(input(page)).toBeFocused();
     await expect(chooser.getByRole("button", { name: "测试工作机 6 在线" })).toHaveAttribute("aria-pressed", "true");
     await expectPickerLayout(chooser, width);
 
     await chooser.getByRole("button", { name: "测试工作机 1 在线" }).click();
     await expect(page).toHaveURL(`${origin}/w/machine-1/?new`);
-    await expect(input(page)).toHaveValue("换工作机时带上这份草稿");
+    await expect(input(page)).toHaveText("换工作机时带上这份草稿");
   });
 }
 
@@ -238,7 +238,7 @@ test("命令菜单支持键盘导航、快捷键帮助和新任务，保留原�
   await expect(shortcuts).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(instruction).toBeFocused();
-  await expect(instruction).toHaveValue("原任务的未发送草稿");
+  await expect(input(page)).toHaveText("原任务的未发送草稿");
 
   await page.keyboard.press("Control+/");
   await expect(shortcuts.getByText("打开命令菜单", { exact: true })).toBeVisible();
@@ -248,10 +248,10 @@ test("命令菜单支持键盘导航、快捷键帮助和新任务，保留原�
   await expect(page.getByRole("combobox", { name: "项目", exact: true })).toHaveValue(projectId);
   await expect(input(page)).toBeFocused();
   await input(page).press("Alt+Enter");
-  await expect(input(page)).toHaveValue("\n");
+  await expect(input(page).locator("br")).toHaveCount(2);
   await expect.poll(() => workstation.executions).toBe(1);
   await page.goBack();
-  await expect(instruction).toHaveValue("原任务的未发送草稿");
+  await expect(input(page)).toHaveText("原任务的未发送草稿");
 });
 
 test("矮窗口的快捷键帮助支持翻页及键盘和系统关闭请求", async ({ page, workstation }) => {

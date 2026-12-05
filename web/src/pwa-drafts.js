@@ -64,12 +64,13 @@ async function draftRecord(key, change) {
   });
 }
 
-export function replaceDraftRevision(versions, base, revision, text, dispatch, contextReview) {
+export function replaceDraftRevision(versions, base, revision, text, dispatch, contextReview, content) {
   const hasDraft = Boolean(text || dispatch);
   if (hasDraft && versions.some(item => item.revision === revision)) return versions;
   const remaining = versions.filter(item => item.revision !== base);
   if (hasDraft) return [...remaining, { revision, text, savedAt: Date.now(), ...(dispatch ? { schemaVersion: 2, dispatch } : {}),
-    ...(contextReview ? { contextReview } : {}) }];
+    ...(contextReview ? { contextReview } : {}), ...(content?.instructionParts ? { instructionParts: content.instructionParts,
+      ...(content.fileReferenceBinding ? { fileReferenceBinding: content.fileReferenceBinding } : {}) } : {}) }];
   return remaining.length !== versions.length ? remaining : versions;
 }
 
@@ -91,11 +92,11 @@ export function createDraftJournal(workstation, { structured = false } = {}) {
     select(key, revision) {
       return ordered(key, () => bases.set(key, revision));
     },
-    record(key, revision, text, dispatch, contextReview) {
+    record(key, revision, text, dispatch, contextReview, content) {
       return ordered(key, async () => {
         const settings = structured ? dispatch : undefined;
         const versions = await draftRecord(recordKey(key),
-          current => replaceDraftRevision(current, bases.get(key), revision, text, settings, contextReview));
+          current => replaceDraftRevision(current, bases.get(key), revision, text, settings, contextReview, content));
         if (text || settings) bases.set(key, revision);
         else bases.delete(key);
         return versions;

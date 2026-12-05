@@ -85,7 +85,7 @@ reviewTest("自动审稿走版本化派发，裁决和理由刷新后保留，�
   expect((await revision).status()).toBe(200);
   expect((await taskAssignments(workstation.origin, request, taskId)).find(item =>
     item.assignmentId === assignmentId)?.verdict?.verdict).toBe("revised");
-  await expect(input(page)).toHaveValue(/补充边界测试/);
+  await expect(input(page)).toHaveText(/补充边界测试/);
   await review.getByRole("button", { name: "补充原派发理由" }).click();
   await review.getByRole("textbox", { name: "裁决理由（可选）" }).fill("补上原派发的返工原因");
   const revisedReason = page.waitForResponse(response => response.request().method() === "POST" &&
@@ -165,7 +165,7 @@ reviewTest("手动审稿显示工作区变化，驳回记录与无会话交接�
   await expect(review.getByText("审稿裁决理由 · 此处允许这样做", { exact: true })).toBeVisible();
   await review.getByRole("button", { name: "带意见回原会话修订" }).click();
   await expect(page.getByRole("region", { name: "交接结果", exact: true })).toBeVisible();
-  await expect(input(page)).toHaveValue(/根据以下独立审稿意见/);
+  await expect(input(page)).toHaveText(/根据以下独立审稿意见/);
   const handoff = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments`));
   await page.getByRole("button", { name: "提交交接", exact: true }).click();
@@ -208,7 +208,7 @@ reviewTest("自动审稿请求遇到降级只核对回执，保留草稿并要�
   expect(posted).toHaveLength(1);
   expect(receipts).toBeGreaterThan(0);
   await page.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(input(page)).toHaveValue("等待核对的审稿草稿");
+  await expect(input(page)).toHaveText("等待核对的审稿草稿");
   await expect(page.getByRole("checkbox", { name: "自动审稿" })).toBeHidden();
   await expect(send(page)).toBeDisabled();
   await expect(page.getByRole("button", { name: "移除自动审稿" })).toBeVisible();
@@ -239,7 +239,7 @@ memoryReviewTest("自动审稿和上下文同时降级时分别确认，取回�
   await page.getByRole("button", { name: "重试原请求" }).click();
   await page.getByRole("button", { name: "取回派发草稿" }).click();
   await page.getByRole("button", { name: "移除自动审稿" }).click();
-  await expect(input(page)).toHaveValue("保留双降级草稿");
+  await expect(input(page)).toHaveText("保留双降级草稿");
   const consent = page.getByRole("button", { name: "确认不带上下文" });
   await expect(consent).toBeVisible();
   await send(page).click();
@@ -322,7 +322,7 @@ reviewTest("切换任务保留未发送草稿的审稿覆写，成功发送后�
   await page.getByRole("link", { name: "新任务", exact: true }).click();
   await expect(automatic).not.toBeChecked();
   await page.goBack();
-  await expect(input(page)).toHaveValue("切页后继续审稿");
+  await expect(input(page)).toHaveText("切页后继续审稿");
   await expect(automatic).toBeChecked();
   await sessionMode(page).selectOption("new");
   await page.getByRole("combobox", { name: "执行工具", exact: true }).click();
@@ -332,6 +332,6 @@ reviewTest("切换任务保留未发送草稿的审稿覆写，成功发送后�
   const accepted = await posted;
   expect(accepted.status()).toBe(201);
   expect(accepted.request().postDataJSON().autoReview).toEqual({ toolId: "alternate", modelId: "草稿模型", reasoningEffort: "high" });
-  await expect(input(page)).toHaveValue("");
+  await expect(input(page)).toHaveText("");
   await expect(automatic).not.toBeChecked();
 });

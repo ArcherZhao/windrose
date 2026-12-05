@@ -17,7 +17,7 @@ export const longReplyText = `检查结果。${"甲".repeat(9000)}`;
 export const nextReplyText = "第二条正式回复。";
 export const markdownReplyPrompt = "实时渲染 Markdown 回复";
 export const markdownImageUrl = "https://example.test/reply-image.png";
-const markdownHeader = `# Markdown 标题\n\n![测试图](${markdownImageUrl})\n\n`;
+const markdownHeader = `# Markdown 标题\n\n访问 [测试网站](https://example.test/) 查看详情。\n\n![测试图](${markdownImageUrl})\n\n`;
 export const markdownPreview = markdownHeader + "**粗体**\n\n- 条目\n\n```js\nconst answer = 42;";
 export const markdownResult = `${markdownPreview}\n\`\`\`\n\n## 正式交付`;
 export const interleavedMarkdownPrompt = "同一 Markdown 回复中穿插工具活动";

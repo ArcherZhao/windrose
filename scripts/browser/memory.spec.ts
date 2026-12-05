@@ -48,7 +48,7 @@ test("导入 CRLF 交接草稿后仍可确认并发送预览原文", async ({ pa
     buffer: Buffer.from("第一行不会变\r\n第二行仍保留\r第三行正常发送") });
   await page.getByRole("button", { name: "填入草稿", exact: true }).click();
   const normalized = "第一行不会变\n第二行仍保留\n第三行正常发送";
-  await expect(input(page)).toHaveValue(normalized);
+  await expect(input(page)).toHaveText(normalized, { useInnerText: true });
   await page.getByRole("button", { name: "打开上下文透视", exact: true }).click();
   await page.getByRole("button", { name: "确认本次上下文" }).click();
   await expect(page.getByRole("dialog", { name: "上下文透视" })).toBeHidden({ timeout: 1500 });
@@ -153,7 +153,7 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
       if (!existingRecord) expect(originalIdentity).toBeNull();
       page.once("dialog", dialog => dialog.accept());
       await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-      await expect(input(page)).toHaveValue("原指令只面向旧工作机");
+      await expect(input(page)).toHaveText("原指令只面向旧工作机");
     });
   }
 
@@ -198,7 +198,7 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     expect(new URL(rejected.url()).pathname).toBe(`/api/workstations/${originalWorkstation}/api/projects/${projectId}/input-images`);
     expect(rejected.request().headers()["x-windrose-expected-workstation"]).toBe(originalWorkstation);
     expect(rejected.status()).toBe(409);
-    await expect(input(page)).toHaveValue("截图只交给页面所见的工作机");
+    await expect(input(page)).toHaveText("截图只交给页面所见的工作机");
     expect(workstation.executions).toBe(0);
   });
 });
@@ -291,7 +291,7 @@ for (const received of [false, true]) {
       await expect.poll(() => workstation.executions).toBe(0);
       page.once("dialog", dialog => dialog.accept());
       await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-      await expect(input(page)).toHaveValue(instruction);
+      await expect(input(page)).toHaveText(instruction);
       await expect(recovery).toHaveCount(0);
     }
     expect(receiptReads).toBe(1);
@@ -328,7 +328,7 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
   expect(legacyPosts).toBe(0);
   page.once("dialog", dialog => dialog.accept());
   await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(input(page)).toHaveValue("明确切换为普通派发");
+  await expect(input(page)).toHaveText("明确切换为普通派发");
   await expect(page.getByRole("button", { name: "打开上下文透视" })).toHaveCount(0);
   targetUuid = randomUUID();
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
@@ -470,7 +470,7 @@ for (const confirmed of [true, false]) {
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await expect(capsule).toHaveCount(0);
     await send(page).click();
-    await expect(input(page)).toHaveValue(instruction);
+    await expect(input(page)).toHaveText(instruction);
     expect(legacyPosts).toBe(0);
     await page.getByRole("button", { name: "确认不带上下文" }).click();
     const accepted = page.waitForResponse(response => response.url() === `${origin}/api/tasks` && response.status() === 201);
@@ -624,7 +624,7 @@ test("恢复另一标签页的已保存草稿时，降级仍须同意普通派�
     await next.getByRole("button", { name: "派发选项" }).click();
     await next.locator(".pwa-draft-version").filter({ hasText: instruction }).getByRole("button", { name: "恢复" }).click();
     await next.keyboard.press("Escape");
-    await expect(input(next)).toHaveValue(instruction);
+    await expect(input(next)).toHaveText(instruction);
     await expect(next.getByRole("button", { name: "确认不带上下文" })).toBeVisible();
     await send(next).click();
     expect(legacyPosts).toBe(0);
@@ -657,7 +657,7 @@ for (const preference of ["保留文本草稿", "保留派发设置"]) {
     await expect(recovery).toContainText("工作机已降级且原请求未入库");
     page.once("dialog", dialog => dialog.accept());
     await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-    await expect(input(page)).toHaveValue(instruction);
+    await expect(input(page)).toHaveText(instruction);
 
     const next = await page.context().newPage();
     const ordinaryKeys: string[] = [];
@@ -673,7 +673,7 @@ for (const preference of ["保留文本草稿", "保留派发设置"]) {
       await expect(saved).toHaveCount(1);
       await saved.getByRole("button", { name: "恢复" }).click();
       await next.keyboard.press("Escape");
-      await expect(input(next)).toHaveValue(instruction);
+      await expect(input(next)).toHaveText(instruction);
       const consent = next.getByRole("button", { name: "确认不带上下文" });
       await expect(consent).toBeVisible();
       await send(next).click();
@@ -723,7 +723,7 @@ for (const kind of ["记忆摘录", "上下文派发"]) {
       await expect(page.getByRole("textbox", { name: "摘录正文" })).toHaveValue(instruction);
       await expect(readFile(join(memoryRoot, "l0", "external.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     } else {
-      await expect(input(page)).toHaveValue(instruction);
+      await expect(input(page)).toHaveText(instruction);
       await expect(page.getByText(/工作机身份已变化。原请求已保留/)).toBeVisible();
       expect(workstation.executions).toBe(0);
     }
@@ -791,7 +791,7 @@ test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原
   // Receipt verification is also bound, so the new workstation rejects before a replayed POST.
   await expect(page.getByText(/工作机身份已变化。原请求已保留/)).toBeVisible();
   expect(posts).toBe(1);
-  await expect(input(page)).toHaveValue(instruction);
+  await expect(input(page)).toHaveText(instruction);
   expect(workstation.executions).toBe(0);
   await page.unrouteAll({ behavior: "wait" });
 });
@@ -857,7 +857,7 @@ for (const withScreenshot of [true, false]) {
       await recovery.getByRole("button", { name: "取回派发草稿" }).click();
       await expect(page.getByRole("button", { name: "确认不带上下文" })).toBeVisible();
     }
-    await expect(input(page)).toHaveValue(instruction);
+    await expect(input(page)).toHaveText(instruction);
     expect(transmittedPaths).toEqual([`/api/workstations/${workstationUuid}${withScreenshot ? nativeImagePath : "/api/tasks"}`]);
     expect(legacyWrites).toEqual([]);
     expect(workstation.executions).toBe(0);
@@ -912,7 +912,7 @@ test("恢复草稿时丢弃上一草稿的上下文覆盖，并重新预览所�
     next.once("dialog", dialog => dialog.accept());
     await next.locator(".pwa-draft-version").filter({ hasText: oldText }).getByRole("button", { name: "恢复" }).click();
     await next.keyboard.press("Escape");
-    await expect(input(next)).toHaveValue(oldText);
+    await expect(input(next)).toHaveText(oldText);
     await send(next).click();
     const inspector = next.getByRole("dialog", { name: "上下文透视" });
     await expect(inspector.getByRole("button", { name: "确认本次上下文" })).toBeEnabled();

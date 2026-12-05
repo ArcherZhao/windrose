@@ -39,9 +39,14 @@ export function assembleReviewSections(toolId: string, sections: ContextSection[
   return [rubric, memory, prompt].filter(Boolean).join("\n\n");
 }
 
+export function contextInstructionSuffix(toolId: string, wrapInstruction: boolean) {
+  return toolId === "codex" && wrapInstruction ? "\n</instruction>" : "";
+}
+
 export function assembleSections(toolId: string, delta: boolean, sections: ContextSection[], prompt: string) {
   if (!sections.length) return prompt;
   const context = sections.map(section => section.body).join("\n\n");
   if (delta) return `[增量上下文更新]\n${context}\n\n${prompt}`;
-  return toolId === "codex" ? `${context}\n\n<instruction>\n${prompt}\n</instruction>` : `${context}\n\n${prompt}`;
+  const suffix = contextInstructionSuffix(toolId, true);
+  return suffix ? `${context}\n\n<instruction>\n${prompt}${suffix}` : `${context}\n\n${prompt}`;
 }

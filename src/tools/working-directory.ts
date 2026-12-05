@@ -24,11 +24,11 @@ function validProjectPath(value: unknown): value is string {
     !/[\u0000-\u001f\u007f]/u.test(value);
 }
 
-export function identifyProjectDirectory(value: unknown) {
+export function identifyProjectDirectory(value: unknown, { allowFilesystemRoot = false } = {}) {
   if (!validProjectPath(value)) return;
   try {
     const cwd = realpathSync.native(value);
-    if (!validProjectPath(cwd) || cwd === parse(cwd).root) return;
+    if (!validProjectPath(cwd) || (!allowFilesystemRoot && cwd === parse(cwd).root)) return;
     const identity = readDirectoryIdentity(cwd);
     if (!identity) return;
     accessSync(cwd, constants.R_OK | constants.X_OK);

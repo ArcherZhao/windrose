@@ -1,7 +1,7 @@
 const legacyPendingPrefix = "tessera.pending.";
 
 export function canRestoreCommand(command) {
-  return ["review-downgraded", "review-context-downgraded", "review-action-downgraded", "downgraded", "identity-changed", "preview-stale"]
+  return ["review-downgraded", "review-context-downgraded", "review-action-downgraded", "downgraded", "references-downgraded", "identity-changed", "preview-stale"]
     .includes(command.contextRecovery) ||
     command.imageRecovery === "unavailable" || command.imageRecovery === "rejected";
 }

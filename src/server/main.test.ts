@@ -4466,6 +4466,29 @@ test("本机中继对默认续聊、分叉、材料与会话预览路由校验�
   ]);
 });
 
+test("本机中继保留结构化指令的媒体类型和旧工作机返回的拒绝", async t => {
+  const mediaType = "application/vnd.windrose.instruction-parts+json";
+  const received: { type: string | undefined; body: unknown }[] = [];
+  const gateway = await gatewayFixture(t, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    received.push({ type: request.headers["content-type"], body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+    gatewayJson(response, 415, { error: "需要 application/json 请求" });
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const local = await launch(config);
+  t.after(() => local.close());
+  const { headers } = await readWorkspaceBinding(local.host);
+  const input = { toolId: "one", projectId: "test", instruction: "读 README.md",
+    instructionParts: [{ type: "text", text: "读 " }, { type: "project_file", path: "README.md" }] };
+  const response = await local.request("/w/pc/api/tasks", input, "structured-input", {
+    ...headers, origin: local.host, "Content-Type": mediaType,
+  });
+  assert.equal(response.status, 415);
+  assert.equal(response.headers.get("x-windrose-response-source"), "workstation");
+  assert.deepEqual(received, [{ type: mediaType, body: input }]);
+});
+
 test("状态接口只展示当前派发的有界预览，同版本省略文字，终态清除预览", async t => {
   const config = await fixture(t);
   const firstRun = Promise.withResolvers<ToolOptions>();
@@ -4623,13 +4646,18 @@ test("项目文件补全限于当前目录，支持精确路径并排除链接�
   const service = await launch(config);
   try {
     const list = (q: string) => service.request(`/api/projects/test/files?q=${encodeURIComponent(q)}`);
-    assert.deepEqual(await (await list("")).json(), { entries: [{ path: "docs", kind: "directory" }], truncated: false });
+    const root = await (await list("")).json();
+    const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+    assert.deepEqual(root, { entries: [{ path: "docs", kind: "directory" }], truncated: false,
+      fileReferenceBinding: { workstationUuid, projectId: "test", directoryToken: root.fileReferenceBinding.directoryToken } });
+    assert.match(root.fileReferenceBinding.directoryToken, /^[a-f0-9]{64}$/u);
     const partial = await (await list("docs/")).json();
     assert.equal(partial.truncated, true);
     assert.equal(partial.entries.length, 30);
     assert.ok(partial.entries.every((entry: { path: string }) => entry.path.startsWith("docs/")));
     assert.deepEqual(await (await list("docs/操作 指南.md")).json(), {
       entries: [{ path: "docs/操作 指南.md", kind: "file" }], truncated: false,
+      fileReferenceBinding: root.fileReferenceBinding,
     });
     for (const invalid of ["../outside/", "./../outside/", "shortcut/", "/etc/", ".git/", "docs\\"]) {
       assert.equal((await list(invalid)).status, 400, invalid);

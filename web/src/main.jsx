@@ -159,7 +159,7 @@ export function Workspace() {
 
   function consumeNewTaskSeed(seed, transferred) {
     setNewTaskSeed(current => current === seed ? null : current);
-    if (transferred && seed.fromChooser && currentChooserInstruction.current === seed.instruction) setChooserInstruction("");
+    if (transferred && seed.fromChooser && currentChooserInstruction.current === seed.content?.instruction) setChooserInstruction("");
   }
 
   function clientFor(workstation) {
@@ -439,13 +439,13 @@ export function Workspace() {
     return reachability.get(only.key) === "online" ? only : null;
   }
 
-  function openNewTask(entry, { projectId, instruction, fromChooser = false } = {}) {
+  function openNewTask(entry, { projectId, content, fromChooser = false } = {}) {
     if (!entry || !canOpenNewTask(entry)) {
       if (documentUrl() !== chooseWorkstationLink) pushUrl(chooseWorkstationLink);
       setSidebarOpen(false);
       return;
     }
-    setNewTaskSeed({ key: entry.workstation.storageKey(""), projectId, instruction, fromChooser });
+    setNewTaskSeed({ key: entry.workstation.storageKey(""), projectId, content, fromChooser });
     switchTo(entry, entry.workstation.newTaskLink);
   }
 
@@ -519,9 +519,10 @@ export function Workspace() {
         await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
           async ([key, draft]) => {
             if (keepSettings && draft.dispatch) {
-              await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch);
-            } else if (keepText && draft.instruction) await client.draftJournal.record(key, draft.revision, draft.instruction);
-            else return;
+              await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch, draft.contextReview, draft);
+            } else if (keepText && draft.instruction) {
+              await client.draftJournal.record(key, draft.revision, draft.instruction, undefined, draft.contextReview, draft);
+            } else return;
             saved.add(draft.revision);
           })));
       }
@@ -608,7 +609,7 @@ export function Workspace() {
       onRouteChange={onRouteChange} onWorkstationUpdate={() => {
         if (routeVisit.current.view === "overview") refreshOverview(value => value + 1);
       }}
-      onWorkstationChange={(key, instruction) => openNewTask(workstations.find(item => item.key === key), { instruction })}
+      onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
@@ -665,7 +666,7 @@ export function Workspace() {
         <div className="conversation">
           <section className="target-picker">
             <WorkstationPicker entries={selectableWorkstations} value="" onChange={key => openNewTask(
-              workstations.find(item => item.key === key), { instruction: chooserInstruction, fromChooser: true })} />
+              workstations.find(item => item.key === key), { content: { instruction: chooserInstruction }, fromChooser: true })} />
             <label>任务指令
               <textarea value={chooserInstruction} maxLength={instructionLimit}
                 onChange={event => setChooserInstruction(event.target.value)} placeholder="可先输入，再选择工作机。" />

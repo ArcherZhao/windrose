@@ -164,6 +164,9 @@ export function ContextInspector({ options, request, result, memoryAccess, onClo
               }} />
             </section>;
           })}
+          {data.fileReferences?.length > 0 && <section><h3>项目文件引用</h3>
+            <ul>{data.fileReferences.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+          </section>}
           <section><h3>最终编译原文</h3><TextPages key={data.previewDigest} text={data.compiledPrompt} /></section>
           <div className="actions">
             <button type="button" onClick={() => onConfirm(data)}>确认本次上下文</button>

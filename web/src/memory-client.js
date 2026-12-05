@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { instructionPartsMediaType } from "../../src/instruction-parts.ts";
 import { reviewableDispatch } from "./review-client.js";
 
 export const contextPath = "/api/context/preview";
@@ -189,11 +190,12 @@ export function useContextPreview(api, request, revision, { full = false, workst
     if (!request) return;
     const controller = new AbortController();
     const timer = setTimeout(() => {
+      const payload = JSON.parse(request);
       api(contextPath, {
         method: "POST",
-        headers: { "Content-Type": "application/json",
+        headers: { "Content-Type": payload.input.instructionParts ? instructionPartsMediaType : "application/json",
           ...(workstationUuid ? { [expectedWorkstationHeader]: workstationUuid } : {}) },
-        body: full ? request : JSON.stringify({ ...JSON.parse(request), view: "summary" }),
+        body: full ? request : JSON.stringify({ ...payload, view: "summary" }),
         signal: controller.signal,
       }).then(data => {
         if (controller.signal.aborted) return;

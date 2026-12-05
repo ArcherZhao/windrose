@@ -16,6 +16,9 @@ import { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions, ProjectIdentity } from "../memory/types.ts";
 import { MemoryWriteService } from "../memory/write-service.ts";
 import { acquireProcessLock } from "../process-lock.ts";
+import { instructionPartsMediaType, projectFilePaths, sameFileReferenceBinding, type FileReferenceBinding } from "../instruction-parts.ts";
+import { FileReferenceBindingChanged, identifyFileReferenceDirectory, ProjectFileReferenceError, readInstructionParts, resolveProjectFileReferences,
+  type FileReferenceInput } from "../project-file-references.ts";
 import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
   validRemotePort } from "../remote-config.ts";
 import { listToolSessions, readToolHandshake, readToolSettings, runTool } from "../tools/adapter.ts";
@@ -78,6 +81,54 @@ function readCollectDiffs(value: unknown, toolId: string) {
   if (value === undefined || value === false) return undefined;
   if (value === true && toolId === "codex") return true;
   throw new RequestError(400, "仅支持为 Codex 派发启用差异片段采集");
+}
+
+const invalidReferenceBindingMessage = "缺少有效的文件引用来源，请重新选择文件";
+
+function readDispatchInstruction(value: Record<string, unknown>): { instruction: string; fileReferenceInput?: FileReferenceInput } {
+  try {
+    const parsed = readInstructionParts(text(value.instruction, "instruction"), value.instructionParts);
+    if (!parsed.instructionParts) {
+      if (value.instructionParts !== undefined || value.fileReferenceBinding !== undefined) {
+        throw new ProjectFileReferenceError("结构化指令必须包含项目文件引用");
+      }
+      return { instruction: parsed.instruction, fileReferenceInput: undefined };
+    }
+    const binding = value.fileReferenceBinding;
+    if (!binding || typeof binding !== "object" || Array.isArray(binding) || Object.keys(binding).length !== 3) {
+      throw new ProjectFileReferenceError(invalidReferenceBindingMessage);
+    }
+    const { workstationUuid, projectId, directoryToken } = binding as Record<string, unknown>;
+    if (typeof workstationUuid !== "string" || !isUuid4(workstationUuid) ||
+      typeof projectId !== "string" || !projectId.trim() || projectId.length > 128 ||
+      typeof directoryToken !== "string" || !/^[a-f0-9]{64}$/u.test(directoryToken)) {
+      throw new ProjectFileReferenceError(invalidReferenceBindingMessage);
+    }
+    return { instruction: parsed.instruction, fileReferenceInput: { instructionParts: parsed.instructionParts,
+      fileReferenceBinding: { workstationUuid: workstationUuid.toLowerCase(), projectId, directoryToken } } };
+  } catch (error) {
+    if (error instanceof ProjectFileReferenceError) throw new RequestError(400, error.message, "DISPATCH_REJECTED");
+    throw error;
+  }
+}
+
+function referenceBindingChanged() {
+  return new RequestError(409, new FileReferenceBindingChanged().message, "FILE_REFERENCE_BINDING_CHANGED");
+}
+
+function admitProjectFileReferences(project: Project, workstationUuid: string, input: FileReferenceInput): FileReferenceInput {
+  const { fileReferenceBinding } = input;
+  if (fileReferenceBinding.workstationUuid !== workstationUuid || fileReferenceBinding.projectId !== project.id) {
+    throw referenceBindingChanged();
+  }
+  try {
+    resolveProjectFileReferences(project.cwd, input);
+    return input;
+  } catch (error) {
+    if (error instanceof FileReferenceBindingChanged) throw referenceBindingChanged();
+    if (error instanceof ProjectFileReferenceError) throw new RequestError(400, error.message, "DISPATCH_REJECTED");
+    throw error;
+  }
 }
 
 function readHandoffMaterial(value: unknown): HandoffMaterialSelection {
@@ -274,6 +325,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     bodyLimit: 512 * 1024,
     serverFactory: dev && (handler => dev.createServer(handler, isPrivateWorkstationFile)),
   });
+  app.addContentTypeParser(instructionPartsMediaType, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"));
   const remoteRequests = new WeakSet<IncomingMessage>();
   let remoteListener: ReturnType<typeof createHttpsServer> | undefined;
   if (remote) {
@@ -576,7 +628,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const contentType = request.headers["content-type"];
       if (isImageUploadRoute(route)) {
         if (!isInputImageMimeType(contentType)) throw new RequestError(415, "仅支持 PNG 或 JPEG 截图");
-      } else if (!/^application\/json(?:\s*;|$)/i.test(contentType ?? "")) {
+      } else if (!/^application\/json(?:\s*;|$)/i.test(contentType ?? "") &&
+        contentType?.split(";", 1)[0]?.trim().toLowerCase() !== instructionPartsMediaType) {
         throw new RequestError(415, "需要 application/json 请求");
       }
     }
@@ -764,7 +817,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, ...(memory ? {
+      capabilities: { independentReview: true, projectFileReferences: true, ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } } : {}),
@@ -861,7 +914,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const cancel = () => controller.abort();
       reply.raw.once("close", cancel);
       try {
-        return await completeProjectFiles(project.cwd, request.query.q ?? "", controller.signal);
+        const { root, fileReferenceBinding } = identifyFileReferenceDirectory(project.cwd, store.memoryIdentity().workstationUuid,
+          project.id);
+        try {
+          return { ...await completeProjectFiles(root, request.query.q ?? "", controller.signal), fileReferenceBinding };
+        } finally {
+          if (!controller.signal.aborted) {
+            const current = identifyFileReferenceDirectory(projectForFileReferences(project.id, fileReferenceBinding).cwd,
+              store.memoryIdentity().workstationUuid, project.id);
+            if (!sameFileReferenceBinding(fileReferenceBinding, current.fileReferenceBinding)) throw referenceBindingChanged();
+          }
+        }
+      } catch (error) {
+        if (error instanceof FileReferenceBindingChanged) throw referenceBindingChanged();
+        throw error;
       } finally {
         reply.raw.off("close", cancel);
       }
@@ -1165,8 +1231,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
 
   type PreviewView = "summary" | "full";
-  function publicContextPreview({ compiledPrompt, previewDigest, manifest }: CompiledContext, view: PreviewView) {
-    if (view === "full") return { compiledPrompt, previewDigest, manifest };
+  function publicContextPreview({ compiledPrompt, previewDigest, manifest }: CompiledContext, view: PreviewView,
+    fileReferenceInput?: FileReferenceInput) {
+    if (view === "full") return { compiledPrompt, previewDigest, manifest,
+      ...(fileReferenceInput ? { fileReferences: projectFilePaths(fileReferenceInput.instructionParts) } : {}) };
     return { summary: {
       mode: manifest.mode, staticTokens: manifest.staticTokens, memoryTokens: manifest.memoryTokens,
       includedCount: manifest.included.length, dynamicCount: manifest.included.filter(item => !item.static).length,
@@ -1174,7 +1242,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   function contextFreezer(project: Project, toolId: string, instruction: string, context: ContextOptions,
-    preview: boolean): FreezeContext {
+    preview: boolean, fileReferenceInput?: FileReferenceInput): FreezeContext {
     return draft => {
       if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
       let compiled;
@@ -1182,6 +1250,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
         const { previewDigest: _previewDigest, ...options } = context;
         compiled = memory.compile({ ...draft, project, toolId, query: instruction,
           context: options, deferIndexWrites: !preview });
+        if (fileReferenceInput) {
+          const previewDigest = createHash("sha256")
+            .update(JSON.stringify(["windrose-file-references-v1", compiled.previewDigest, fileReferenceInput])).digest("hex");
+          compiled = { ...compiled, previewDigest };
+        }
       } catch (error) {
         if (!preview && context.previewDigest && error instanceof RequestError && error.status === 422) {
           throw new RequestError(409, "上下文已变化，请重新预览后确认", "CONTEXT_PREVIEW_STALE");
@@ -1198,6 +1271,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
   type DispatchVariant = "legacy" | "context" | "reviewable";
   const dispatchSuffix = (variant: DispatchVariant) => variant === "legacy" ? "" : "/" + variant;
 
+  function projectForFileReferences(projectId: string, binding?: FileReferenceBinding, allowPreviousId = false) {
+    try {
+      return projects.requireActive(projectId, allowPreviousId);
+    } catch (error) {
+      if (binding && error instanceof RequestError && error.status === 400) throw referenceBindingChanged();
+      throw error;
+    }
+  }
+
   async function dispatchNew(request: FastifyRequest, value: Record<string, unknown>, variant: DispatchVariant,
     preview: PreviewView | false = false) {
     const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
@@ -1210,7 +1292,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const projectId = text(value.projectId, "projectId", 128);
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
-    const instruction = text(value.instruction, "instruction");
+    const { instruction, fileReferenceInput } = readDispatchInstruction(value);
     const imageId = value.imageId == null ? undefined : text(value.imageId, "imageId", 128);
     const sessionId = value.sessionId == null ? null : text(value.sessionId, "sessionId", 1024);
     if (value.resumeFromAssignmentId != null || value.sourceResultId != null || Object.hasOwn(value, "forkFromAssignmentId") ||
@@ -1220,20 +1302,22 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const session = sessionId ? { sessionId } : {};
     const settings = readSettings(value);
     const action = () => {
-      const project = projects.requireActive(projectId, true);
+      const project = projectForFileReferences(projectId, fileReferenceInput?.fileReferenceBinding, true);
       const tool = requireTool(toolId);
+      const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId ? { sessionId, resumeFromAssignmentId: null, ...sessionScopes(project, tool) } : undefined;
-      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview));
+      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences);
       if (preview) return { status: 200,
         body: publicContextPreview(store.previewDispatch({ projectId: project.id }, toolId, instruction, null, resume, settings,
-          undefined, { freezeContext: freezeContext! }), preview) };
+          undefined, { freezeContext: freezeContext! }), preview, fileReferences) };
       return { status: 201,
         body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
-          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview)) };
+          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview), fileReferences) };
     };
     if (preview) return action();
     return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant), {
       projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
+      ...fileReferenceInput,
       ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
     }, action);
   }
@@ -1246,7 +1330,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (variant === "reviewable" && !preview) requireReviewBinding(request);
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
-    const instruction = text(value.instruction, "instruction");
+    const { instruction, fileReferenceInput } = readDispatchInstruction(value);
     const imageId = value.imageId == null ? undefined : text(value.imageId, "imageId", 128);
     const sourceResultId = value.sourceResultId == null ? null : text(value.sourceResultId, "sourceResultId", 128);
     const sessionId = value.sessionId == null ? null : text(value.sessionId, "sessionId", 1024);
@@ -1333,24 +1417,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
       }
     }
     const action = () => {
-      const project = projects.requireActive(store.task(id).projectId);
+      const project = projectForFileReferences(store.task(id).projectId, fileReferenceInput?.fileReferenceBinding);
       if (expectedTaskVersion) {
         const changed = store.taskVersion(id) !== expectedTaskVersion;
         if (!changed && recentUnverified) throw new RequestError(503, "暂时无法确认会话恢复能力，请稍后重试", "AUTO_RESUME_UNVERIFIED");
         if (changed || !recentScopes) throw new RequestError(409, "任务已更新，请确认当前会话后再发送", "AUTO_RESUME_STALE");
       }
       const tool = requireTool(toolId);
+      const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId || resumeFromAssignmentId || forkFromAssignmentId ? {
         sessionId, resumeFromAssignmentId, ...(forkFromAssignmentId ? { forkFromAssignmentId } : {}),
         ...(recentScopes ?? sessionScopes(project, tool)),
       } : undefined;
-      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview));
+      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences);
       if (preview) return { status: 200, body: publicContextPreview(store.previewDispatch(id, toolId, instruction,
-        sourceResultId, resume, settings, sourceRange, { material, freezeContext: freezeContext! }), preview) };
+        sourceResultId, resume, settings, sourceRange, { material, freezeContext: freezeContext! }), preview, fileReferences) };
       return {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
-          collectDiffs, material, freezeContext,
+          collectDiffs, material, freezeContext, fileReferenceInput: fileReferences,
           autoReview: autoReview && reviews.resolveSelection(project.id, toolId, autoReview),
         }),
       };
@@ -1358,6 +1443,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (preview) return action();
     return writeDispatch(request, target, {
       toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
+      ...fileReferenceInput,
       ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
       ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
     }, action);

@@ -107,7 +107,7 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   const instruction = input(page);
   await instruction.fill("沿用刚才的上下文");
   await instruction.press("Control+Enter");
-  await expect(instruction).toHaveValue("沿用刚才的上下文\n");
+  await expect(instruction.locator("br")).toHaveCount(2);
   await page.keyboard.insertText("继续补充");
   expect(await instruction.evaluate(element => {
     element.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
@@ -122,7 +122,7 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   expect(response.status()).toBe(201);
   expect(response.request().postDataJSON()).toMatchObject({ resumeFromAssignmentId: recent, toolId });
   await expect.poll(() => receivedPrompts.at(-1)).toBe("沿用刚才的上下文\n继续补充");
-  await expect(input(page)).toHaveValue("");
+  await expect(input(page)).toHaveText("");
 
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await expect(sessionMode(page)).toHaveValue("new");
@@ -155,19 +155,19 @@ test("不同会话执行中等待目标交付，原会话执行中可继续排�
   await input(page).fill("继续当前会话");
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
   await input(page).press("Enter");
-  await expect(input(page)).toHaveValue("继续当前会话");
+  await expect(input(page)).toHaveText("继续当前会话");
   expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
 
   workstation.releaseDelivery();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).sessionId).toBe("session-b");
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(input(page)).toHaveValue("继续当前会话");
+  await expect(input(page)).toHaveText("继续当前会话");
   const resume = page.getByRole("button", { name: "发送消息", exact: true });
   await expect(resume).toBeEnabled();
   const posted = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
   await resume.click();
   expect((await posted).postDataJSON()).toMatchObject({ resumeFromAssignmentId: round });
-  await expect(input(page)).toHaveValue("");
+  await expect(input(page)).toHaveText("");
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe("succeeded");
 
   workstation.resetDelivery();
@@ -375,7 +375,7 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   expect(conflict.status()).toBe(409);
   expect((await conflict.json()).errorCode).toBe("AUTO_RESUME_STALE");
   await expect(page.getByRole("alert")).toContainText("原请求仍待核对");
-  await expect(input(page)).toHaveValue("这条草稿需要先核对目标");
+  await expect(input(page)).toHaveText("这条草稿需要先核对目标");
   const pending = page.getByRole("region", { name: "待核对提交" });
   await expect(pending).toContainText("受理状态未知");
   await pending.getByRole("button", { name: "核对回执", exact: true }).click();
@@ -387,7 +387,7 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   ]);
   await expect(pending).toHaveCount(0);
   await expect(page.getByRole("alert")).toHaveCount(0);
-  await expect(input(page)).toHaveValue("这条草稿需要先核对目标");
+  await expect(input(page)).toHaveText("这条草稿需要先核对目标");
   expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
 
   workstation.releaseDelivery();
@@ -449,7 +449,7 @@ test("只改变续聊资格修订号也会刷新当前任务", async ({ page, re
   eligible = true;
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
-  await expect(input(page)).toHaveValue("保留正在编辑的草稿");
+  await expect(input(page)).toHaveText("保留正在编辑的草稿");
   // Finish intercepted polls before the fixture closes the HTTP server.
   await page.unrouteAll({ behavior: "wait" });
 });
@@ -490,7 +490,7 @@ for (const failure of [
     expect(accepted.status()).toBe(201);
     await pending.getByRole("button", { name: "核对回执" }).click();
     await expect(pending).toHaveCount(0);
-    await expect(input(page)).toHaveValue("");
+    await expect(input(page)).toHaveText("");
     expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
   });
 }
@@ -539,13 +539,13 @@ for (const outcome of ["回执丢失", "首发拒绝前收到回执", "首发拒
       if (outcome === "回执丢失") await expect(secondPending).toContainText("受理状态未知");
       else await expect(secondPending).toHaveCount(0);
       await expect(firstPending).toContainText("受理状态未知");
-      await expect(input(page)).toHaveValue("两个标签页共用同一次派发");
+      await expect(input(page)).toHaveText("两个标签页共用同一次派发");
       await expect(page.locator("#dispatch .send-button")).toBeDisabled();
 
       await firstPending.getByRole("button", { name: "核对回执", exact: true }).click();
       await expect(firstPending).toHaveCount(0);
       await expect(secondPending).toHaveCount(0);
-      await expect(input(page)).toHaveValue("");
+      await expect(input(page)).toHaveText("");
       expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
     } finally {
       releaseFirst.resolve();
@@ -607,7 +607,7 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   await expect(assignment.getByText("未执行", { exact: true })).toHaveCount(0);
   await expect(other.getByRole("button", { name: "停止执行", exact: true })).toBeVisible();
   await expect(other.getByText("另一会话的实时输出", { exact: true })).toBeVisible();
-  await expect(input(page)).toHaveValue("保留下一轮草稿");
+  await expect(input(page)).toHaveText("保留下一轮草稿");
   await expect(send(page)).toHaveAttribute("data-state", "ready");
   expect((await taskAssignments(origin, request, taskId)).map(item => item.state)).toEqual(["interrupted", "running"]);
 });
@@ -658,7 +658,7 @@ test("明确未受理时，可以取回草稿且不产生任务", async ({ page,
   await expect(pending).toContainText("工作机未受理");
   await input(page).fill("");
   await pending.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(input(page)).toHaveValue(instruction);
+  await expect(input(page)).toHaveText(instruction);
   await expect(pending).toHaveCount(0);
   const { tasks } = await (await request.get(`${origin}/api/bootstrap`)).json();
   expect(tasks).toHaveLength(0);
@@ -696,7 +696,7 @@ test("迟到回执保留当前任务的地址、焦点和草稿，隐藏总览�
     await expect.poll(() => workstation.executions).toBe(2);
     await page.goBack();
     await expect(page).toHaveURL(taskUrl);
-    await expect(input(page)).toHaveValue("这份草稿还没发送");
+    await expect(input(page)).toHaveText("这份草稿还没发送");
     await input(page).focus();
 
     const received = page.waitForResponse(response => isBoundRequest(response.url(), "/api/tasks") && response.status() === 201);
@@ -705,7 +705,7 @@ test("迟到回执保留当前任务的地址、焦点和草稿，隐藏总览�
     await expect(send(page)).toBeEnabled();
     await expect(page).toHaveURL(taskUrl);
     await expect(input(page)).toBeFocused();
-    await expect(input(page)).toHaveValue("这份草稿还没发送");
+    await expect(input(page)).toHaveText("这份草稿还没发送");
     await expect(overviewCard).toHaveCount(0);
 
     await page.goBack();
@@ -746,7 +746,7 @@ test("重新打开后按需恢复派发设置并保留待重新附加的截图�
   const saved = page.locator(".pwa-draft-version").filter({ hasText: "这一条需要恢复派发设置" });
   await expect(saved).toHaveCount(1);
   await saved.getByRole("button", { name: "恢复", exact: true }).click();
-  await expect(input(page)).toHaveValue("这一条需要恢复派发设置");
+  await expect(input(page)).toHaveText("这一条需要恢复派发设置");
   await expect(sessionMode(page)).toHaveValue("existing");
   await expect(page.getByRole("button", { name: "改为纯文字派发" })).toBeVisible();
   await expect(page.locator('button[type="submit"].send-button')).toBeDisabled();
@@ -767,7 +767,7 @@ test("未输入指令也可恢复修改过的派发设置", async ({ page, works
   await options.click();
   await page.locator(".pwa-draft-version").getByRole("button", { name: "恢复", exact: true }).click();
   await expect(sessionMode(page)).toHaveValue("existing");
-  await expect(input(page)).toHaveValue("");
+  await expect(input(page)).toHaveText("");
   expect(workstation.executions).toBe(0);
 });
 
@@ -794,7 +794,7 @@ test("未选项目的草稿转入项目后只保留目标修订，派发后两�
   await expect(saved).toContainText("含派发设置");
   await page.keyboard.press("Escape");
   await project.selectOption(projectId);
-  await expect(input(page)).toHaveValue("需要转入项目的草稿");
+  await expect(input(page)).toHaveText("需要转入项目的草稿");
   await sessionMode(page).selectOption("existing");
   await sessionMode(page).selectOption("new");
   await options.click();
@@ -926,7 +926,7 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
   await input(page).fill("保留这份指令");
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await expect(page).toHaveURL(`${origin}/?task=${taskId}`);
-  await expect(input(page)).toHaveValue("保留这份指令");
+  await expect(input(page)).toHaveText("保留这份指令");
   await expect(send(page)).toBeEnabled();
 });
 

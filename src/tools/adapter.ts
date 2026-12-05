@@ -3,8 +3,11 @@ import { addAbortListener } from "node:events";
 import { realpathSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type ContentBlock } from "@agentclientprotocol/sdk";
+import { projectInstruction } from "../instruction-parts.ts";
+import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
 import {
   optionFromSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
@@ -62,6 +65,7 @@ export type ResumeFailureDiagnostic = Omit<SessionLookupProgress, "methodStarted
 };
 
 type ResumeProgress = SessionLookupProgress & { startedAt: number };
+type PromptFileReferences = FileReferenceInput & { instructionSuffix: string };
 
 export interface ToolOptions extends SessionOptions {
   prompt: string;
@@ -69,6 +73,7 @@ export interface ToolOptions extends SessionOptions {
   signal?: AbortSignal;
   gracefulStopSignal?: AbortSignal;
   image?: { mimeType: "image/png" | "image/jpeg"; data: Uint8Array };
+  fileReferences?: PromptFileReferences;
   resume?: { sessionId: string; requireListed: boolean; previouslyDelivered?: boolean };
   fork?: { onRequest(): void; onCreated(sessionId: string): void };
   settings?: DispatchSettings;
@@ -441,7 +446,8 @@ export function listToolSessions(tool: ToolCommand, options: SessionOptions & { 
   });
 }
 
-async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, options: ToolOptions, execution: Execution, cwd: string) {
+async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, options: ToolOptions, execution: Execution, cwd: string,
+  beforeRestore?: () => void) {
   const resume = options.resume!;
   const progress = execution.resumeProgress;
   const { previousCwd } = options;
@@ -454,6 +460,7 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
     throw new ToolFailure("工具不支持验证所选会话");
   }
   if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+  beforeRestore?.();
   const params = { sessionId: resume.sessionId, cwd, mcpServers: [] };
   if (options.fork) {
     if (execution.finishing || options.signal?.aborted) throw new ToolAbortError("工具执行已中止");
@@ -490,8 +497,9 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   return { ...response, sessionId: resume.sessionId };
 }
 
-async function setSessionOption(agent: Agent, setup: SessionSetup, selector: Selector, value: string) {
+async function setSessionOption(agent: Agent, setup: SessionSetup, selector: Selector, value: string, beforeChange?: () => void) {
   if (selector.currentValue === value) return setup;
+  beforeChange?.();
   const { configOptions } = await agent.request(methods.agent.session.setConfigOption, {
     sessionId: setup.sessionId, configId: selector.id, value,
   });
@@ -506,8 +514,7 @@ async function setSessionModel(agent: Agent, setup: SessionSetup, execution: Exe
   if (!model?.choices.some(choice => choice.value === modelId)) throw new ToolFailure("所选模型在当前工具会话中不可用");
   const selector = sessionSelector(setup, "model");
   if (selector) {
-    if (selector.currentValue !== modelId) beforeChange?.();
-    return setSessionOption(agent, setup, selector, modelId);
+    return setSessionOption(agent, setup, selector, modelId, beforeChange);
   }
   if (model.currentValue !== modelId && setup.models) {
     beforeChange?.();
@@ -559,10 +566,10 @@ async function readHermesReasoning(agent: Agent, setup: SessionSetup): Promise<S
   return { currentValue: current, choices: hermesEfforts.map(value => ({ value, label: value })) };
 }
 
-async function setSessionReasoning(agent: Agent, setup: SessionSetup, execution: Execution, value: string) {
+async function setSessionReasoning(agent: Agent, setup: SessionSetup, execution: Execution, value: string, beforeChange?: () => void) {
   const selector = sessionSelector(setup, "thought_level");
   if (selector && settingsCatalog(setup).reasoning?.choices.some(choice => choice.value === value)) {
-    return setSessionOption(agent, setup, selector, value);
+    return setSessionOption(agent, setup, selector, value, beforeChange);
   }
   if (!selector && supportsHermesControls(execution) && hermesEfforts.includes(value)) {
     const current = await readHermesReasoning(agent, setup);
@@ -570,6 +577,7 @@ async function setSessionReasoning(agent: Agent, setup: SessionSetup, execution:
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     if (current) {
       if (current.currentValue !== value) {
+        beforeChange?.();
         const reply = await hermesControl(agent, setup, `/reasoning ${value}`);
         if (!reply.includes(`Reasoning effort set to \`${value}\` (session only`)) {
           throw new ToolFailure("Hermes 未确认已应用所选推理强度");
@@ -625,6 +633,39 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions) {
 
 export type MessageBoundary = { id: string; start: number; end: number };
 
+function requirePromptFiles(projectCwd: string, sessionRoot: string, references: FileReferenceInput) {
+  try {
+    return resolveProjectFileReferences(projectCwd, references, sessionRoot);
+  } catch (error) {
+    if (error instanceof ProjectFileReferenceError) throw new ToolFailure(error.message, false, "starting");
+    throw error;
+  }
+}
+
+function fileReferencePromptBlocks(projectCwd: string, sessionRoot: string, prompt: string, references: PromptFileReferences): ContentBlock[] {
+  const { instructionParts, instructionSuffix } = references;
+  const instructionTail = projectInstruction(instructionParts) + instructionSuffix;
+  // The base prompt ends with the instruction. Frozen Codex context can add a closing tag.
+  if (!prompt.endsWith(instructionTail)) throw new ToolFailure("派发正文与文件引用位置不一致，请重新提交", false, "starting");
+
+  const files = requirePromptFiles(projectCwd, sessionRoot, references);
+  const uris = new Map(files.map(({ path, absolutePath }) => [path, pathToFileURL(absolutePath).href]));
+  const blocks: ContentBlock[] = [];
+  let text = prompt.slice(0, prompt.length - instructionTail.length);
+  for (const part of instructionParts) {
+    if (part.type === "text") {
+      text += part.text;
+      continue;
+    }
+    if (text) blocks.push({ type: "text", text });
+    blocks.push({ type: "resource_link", uri: uris.get(part.path)!, name: part.path });
+    text = "";
+  }
+  text += instructionSuffix;
+  if (text) blocks.push({ type: "text", text });
+  return blocks;
+}
+
 export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   text: string; sessionId?: string; deliveryEvidence?: DeliveryEvidence; diffCandidates?: DiffCandidates;
   messageBoundaries?: MessageBoundary[];
@@ -657,17 +698,29 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     }
     options.onStage?.(options.resume ? "resuming_session" : "creating_session");
     const cwd = realpathSync(options.cwd);
+    // File reference bindings use the native canonical spelling, including on case-insensitive volumes.
+    const { fileReferences } = options;
+    const referenceSessionRoot = fileReferences ? realpathSync.native(cwd) : cwd;
+    const verifyReferences = fileReferences && (() => requirePromptFiles(options.cwd, referenceSessionRoot, fileReferences));
+    if (!options.resume) verifyReferences?.();
     let setup = options.resume
-      ? await resumeToolSession(agent, capabilities, options, execution, cwd)
+      ? await resumeToolSession(agent, capabilities, options, execution, cwd, verifyReferences)
       : await agent.request(methods.agent.session.new, { cwd, mcpServers: [] });
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.resumeProgress = undefined;
     if (sessionIdIsValid(setup.sessionId)) options.onSession?.(setup.sessionId);
     observeSettings(setup, true);
+    // Restoring or forking an existing session can take time. Recheck before its first settings write.
+    let pendingSettingsCheck = options.resume ? verifyReferences : undefined;
+    const beforeSettingsChange = pendingSettingsCheck && (() => {
+      pendingSettingsCheck?.();
+      pendingSettingsCheck = undefined;
+    });
     if (options.settings?.modelId) {
       execution.phase = "设置模型";
       setup = await setSessionModel(agent, setup, execution, options.settings.modelId, () => {
+        beforeSettingsChange?.();
         // A failed response does not guarantee the native session kept its previous model.
         delete telemetry.sessionSettings;
         telemetry.contextInvalidated = true;
@@ -678,7 +731,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     if (options.settings?.reasoningEffort) {
       execution.phase = "设置推理强度";
-      setup = await setSessionReasoning(agent, setup, execution, options.settings.reasoningEffort);
+      setup = await setSessionReasoning(agent, setup, execution, options.settings.reasoningEffort, beforeSettingsChange);
       observeSettings(setup);
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
@@ -690,19 +743,21 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
           !optionFromSelector(selector).choices.some(choice => choice.value === value)) {
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
-      setup = await setSessionOption(agent, setup, selector, value);
+      setup = await setSessionOption(agent, setup, selector, value, beforeSettingsChange);
       observeSettings(setup);
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     }
-    let prompt: string | ContentBlock[] = options.prompt;
+    const blocks: ContentBlock[] = fileReferences
+      ? fileReferencePromptBlocks(options.cwd, referenceSessionRoot, options.prompt, fileReferences)
+      : [{ type: "text", text: options.prompt }];
     if (options.image) {
       const { data, mimeType } = options.image;
-      prompt = [{ type: "text", text: options.prompt }, {
+      blocks.push({
         type: "image",
         mimeType,
         data: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("base64"),
-      }];
+      });
       imageSettingsApplied = Boolean(options.settings?.modelId || options.settings?.reasoningEffort
         || Object.keys(options.settings?.sessionOptions ?? {}).length);
     }
@@ -722,7 +777,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const seenIds = new Set<string>();
     let reliableBoundaries = true;
     const [result, text] = await Promise.all([
-      session.prompt(prompt).then(result => {
+      session.prompt(blocks).then(result => {
         execution.endPrompt(result.stopReason);
         observePromptUsage(telemetry, result, execution.agentName);
         return result;

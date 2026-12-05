@@ -139,7 +139,7 @@ function FastModeButton({ enabled, disabled, detail, onClick }) {
   </button>;
 }
 
-export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open, setOverlay, initialSettings, inputRef,
+export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
   feedbackStore, task, sessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
@@ -332,7 +332,7 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
     {reasoningEffort && <input type="hidden" name="reasoningEffort" value={reasoningEffort} />}
     {expectedSessionModelId && <input type="hidden" name="expectedSessionModelId" value={expectedSessionModelId} />}
     {chosenExtras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
-    {open && <ComposerPopover anchor={trigger} aboveAnchor={inputRef} id={panelId} label="模型与推理设置" kind="model"
+    {open && <ComposerPopover anchor={trigger} aboveAnchor={editorAnchor} id={panelId} label="模型与推理设置" kind="model"
       className="model-picker-panel" onClose={close}>
       <div className="model-panel-header">
         <strong>模型与推理</strong>

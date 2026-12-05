@@ -8,11 +8,12 @@ import LoaderCircle from "lucide-react/icons/loader-circle";
 import Terminal from "lucide-react/icons/terminal";
 import Type from "lucide-react/icons/type";
 import { formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
+import { instructionPartLimit, projectFilePaths, projectFileReferenceLimit, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
 import antigravityIcon from "./assets/tools/antigravity.png?no-inline";
 import codexIcon from "./assets/tools/codex.png?no-inline";
 import deepseekIcon from "./assets/tools/deepseek.png?no-inline";
 import hermesIcon from "./assets/tools/hermes.png?no-inline";
-import { instructionLimit, setDraft } from "./composer-draft.js";
+import { appendDraftInstruction, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { ComposerInput, imageSize } from "./composer-input.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { InputGroupButton } from "./components/ui/input-group.tsx";
@@ -194,8 +195,12 @@ export function DispatchForm({
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
   feedbackStore, canReadSessionTelemetry, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
+  canReferenceProjectFiles: fileReferenceCapability,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
+  const editorAnchor = useRef(null);
+  const workstationUuid = memoryAccess.workstationUuid ?? null;
+  const canReferenceProjectFiles = fileReferenceCapability && Boolean(workstationUuid);
   const choiceKey = task?.taskId ?? null;
   const savedChoice = dispatchChoices.get(choiceKey);
   const availableTools = tools.filter(tool => tool.available);
@@ -277,7 +282,7 @@ export function DispatchForm({
 
   function saveTextDraft(draft, key = draftKey) {
     if (!keepTextDrafts()) return Promise.resolve(false);
-    return draftJournal.record(key, draft?.revision, draft?.instruction ?? "", undefined, draft?.contextReview).then(versions => {
+    return draftJournal.record(key, draft?.revision, draft?.instruction ?? "", undefined, draft?.contextReview, draft).then(versions => {
       showSavedVersions(key, versions);
       return true;
     }).catch(() => {
@@ -288,7 +293,7 @@ export function DispatchForm({
 
   function saveDispatchDraft(draft, key, settings) {
     if (!keepDispatchDrafts()) return Promise.resolve(false);
-    return dispatchDraftJournal.record(key, draft?.revision, draft?.instruction ?? "", settings, draft?.contextReview).then(versions => {
+    return dispatchDraftJournal.record(key, draft?.revision, draft?.instruction ?? "", settings, draft?.contextReview, draft).then(versions => {
       if (activeDraftKey.current === key) setSavedDispatchDrafts({ key, versions });
       return true;
     }).catch(() => {
@@ -314,15 +319,11 @@ export function DispatchForm({
   function applyImport({ text, image }) {
     if (!image && !text) return "没有可导入的内容。";
     if (image && !hasDraftImageRoom(draftKey)) return "本页最多保留 4 张待提交截图。";
-    const previous = drafts.current.get(draftKey)?.instruction ?? "";
-    const instruction = previous && text ? previous + "\n\n" + text : previous || text;
-    if (instruction.length > instructionLimit) return "合并后的指令超过长度上限，请缩短内容再导入。";
-    const draft = setDraft(drafts.current, draftKey, { instruction, ...(image ? { image } : {}) });
-    if (inputRef.current) {
-      inputRef.current.value = instruction;
-      inputRef.current.setCustomValidity("");
-    }
-    if (canCompileContext && instruction !== previous) refreshDraftInstruction(value => value + 1);
+    const content = appendDraftInstruction(drafts.current.get(draftKey), { instruction: text?.replace(/\r\n?/gu, "\n") });
+    if (content.instruction.length > instructionLimit) return "合并后的指令超过长度上限，请缩短内容再导入。";
+    const draft = setDraft(drafts.current, draftKey, { ...content, ...(image ? { image } : {}) });
+    if (text) inputRef.current?.write(draft);
+    if (text) refreshDraftInstruction(value => value + 1);
     rememberDraftChoice(true);
     void saveDrafts(draft);
     return null;
@@ -450,7 +451,7 @@ export function DispatchForm({
     selectedResult?.resultId, forkRequested ? recovered?.key : "",
   ]);
   const modelBlocked = Boolean(modelValidation?.scope === modelScope && modelValidation.message);
-  const overlayScope = JSON.stringify([modelScope, modelRevision, draftRestoreGenerations.current.get(draftKey)]);
+  const overlayScope = JSON.stringify([modelScope, modelRevision, draftRestoreGenerations.current.get(draftKey), workstationUuid]);
   const activeOverlay = overlay?.scope === overlayScope ? overlay.kind : null;
   const setOverlay = kind => setActiveOverlay(kind ? { scope: overlayScope, kind } : null);
   useLayoutEffect(() => setActiveOverlay(null), [overlayScope]);
@@ -477,7 +478,8 @@ export function DispatchForm({
       sourceLabel: selectedResult.label,
       range: sourceRange,
       toolName: tool.name ?? tool.id,
-      instruction: inputRef.current?.value ?? "",
+      instruction: inputRef.current?.read().instruction ?? "",
+      fileReferences: projectFilePaths(inputRef.current?.read().instructionParts),
       materialText: material.formatted,
       image: image && `${image.file.name} · ${imageSize(image.file.size)} · ${image.width}×${image.height}${image.isResized ? " · 缩小后的发送版本" : ""}`,
     });
@@ -509,23 +511,40 @@ export function DispatchForm({
     chooseDispatch({ project: id, tool: preferredTool, sessionId: "" });
   }
 
-  useLayoutEffect(() => {
+  useEffect(() => {
     if (task || !newTaskSeed) return;
-    const incoming = newTaskSeed.instruction;
-    const previous = drafts.current.get(draftKey)?.instruction;
-    if (incoming && previous !== incoming) {
-      const instruction = previous ? `${previous}\n\n${incoming}` : incoming;
-      if (instruction.length > instructionLimit) {
+    const incoming = newTaskSeed.content;
+    const existing = drafts.current.get(draftKey);
+    if (incoming?.instruction && !sameDraftInstruction(existing, incoming)) {
+      if (existing?.instructionParts && incoming.instructionParts &&
+        !sameFileReferenceBinding(existing.fileReferenceBinding, incoming.fileReferenceBinding)) {
+        setDraftError("两份草稿的文件引用来源不同。两份草稿均已保留，可转换或移除引用后再转入。");
+        onConsumeNewTaskSeed(newTaskSeed, false);
+        return;
+      }
+      const content = appendDraftInstruction(existing, incoming);
+      if (existing?.instruction && (content.instructionParts?.length ?? 0) > instructionPartLimit) {
+        setDraftError(`两份草稿合并后超过 ${instructionPartLimit} 个指令片段。两份草稿均已保留。`);
+        onConsumeNewTaskSeed(newTaskSeed, false);
+        return;
+      }
+      if (projectFilePaths(content.instructionParts).length > projectFileReferenceLimit) {
+        setDraftError(`两份草稿合并后超过 ${projectFileReferenceLimit} 个不同文件的引用上限。两份草稿均已保留。`);
+        onConsumeNewTaskSeed(newTaskSeed, false);
+        return;
+      }
+      if (content.instruction.length > instructionLimit) {
         setDraftError("两份指令合并后超过长度上限。请缩短其中一份再转入，原草稿已保留。");
         onConsumeNewTaskSeed(newTaskSeed, false);
         return;
       }
-      if (previous && !window.confirm("将转入的指令追加到此项目已有草稿？")) {
+      if (existing?.instruction && !window.confirm("将转入的指令追加到此项目已有草稿？")) {
         onConsumeNewTaskSeed(newTaskSeed, false);
         return;
       }
-      const transferred = setDraft(drafts.current, draftKey, { instruction });
-      if (inputRef.current) inputRef.current.value = instruction;
+      const transferred = setDraft(drafts.current, draftKey, content);
+      inputRef.current?.write(transferred);
+      refreshDraftInstruction(value => value + 1);
       rememberDraftChoice(true);
       void saveDrafts(transferred);
     }
@@ -592,7 +611,7 @@ export function DispatchForm({
       draftKey={draftKey} projectId={projectId} toolId={toolId}
       initialSettings={forkRequested || recovered?.structured ? recovered?.input : undefined}
       resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
-      inputRef={inputRef} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
+      editorAnchor={editorAnchor} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
       pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
       statusHost={modelStatusHost} contextHost={contextHost}
       onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined} />}
@@ -625,7 +644,8 @@ export function DispatchForm({
       <span title={item.text.slice(0, 140)}>{item.text.slice(0, 80) || "派发设置草稿"} · {new Date(item.savedAt).toLocaleString()}{item.text && item.dispatch && " · 含派发设置"}</span>
       <button type="button" disabled={busy || item.revision === drafts.current.get(draftKey)?.revision} onClick={() => {
         const current = drafts.current.get(draftKey);
-        const replaceText = current?.instruction && current.instruction !== item.text;
+        const restoredContent = { instruction: item.text, instructionParts: item.instructionParts, fileReferenceBinding: item.fileReferenceBinding };
+        const replaceText = current?.instruction && !sameDraftInstruction(current, restoredContent);
         const replaceSettings = item.dispatch && current && (current.image || JSON.stringify(current.dispatch) !== JSON.stringify(item.dispatch));
         if ((replaceText || replaceSettings) && !window.confirm(item.dispatch
           ? "恢复将替换当前指令和派发设置。截图需要重新附加。继续吗？" : "保留当前文本的独立版本，并恢复所选文本？")) return;
@@ -642,12 +662,12 @@ export function DispatchForm({
           setContextOverrides(null);
           setLegacyContextConsent(null);
           setStaleContextScope(null);
-          drafts.current.set(draftKey, { ...(item.dispatch ? {} : current), instruction: item.text, revision: item.revision,
-            dispatch: item.dispatch, contextReview: item.contextReview });
+          const restored = { ...(item.dispatch ? {} : current), ...restoredContent, revision: item.revision,
+            dispatch: item.dispatch, contextReview: item.contextReview };
+          drafts.current.set(draftKey, restored);
           const input = inputRef.current;
-          if (input?.dataset.draftKey === draftKey) {
-            input.value = item.text;
-            input.setCustomValidity("");
+          if (input?.element?.dataset.draftKey === draftKey) {
+            input.write(restored);
             input.focus({ preventScroll: true });
           }
           rememberDraftChoice(true);
@@ -756,6 +776,7 @@ export function DispatchForm({
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [contextOverrides, setContextOverrides] = useState(null);
   const [, refreshDraftInstruction] = useState(0);
+  const [missingInstruction, setMissingInstruction] = useState(null);
   const [contextRevision, refreshContext] = useState(0);
   const [confirmedContext, setConfirmedContext] = useState(null);
   const [legacyContextConsent, setLegacyContextConsent] = useState(null);
@@ -763,11 +784,21 @@ export function DispatchForm({
   const contextScope = JSON.stringify([draftKey, toolId, dispatchSource?.resultId, dispatchSource?.assignmentId,
     dispatchSource?.forkFromAssignmentId, targetSessionId, recovered?.key]);
   const reviewKey = memoryAccess.workstation.storageKey(`context.review.${draftKey}`);
-  const workstationUuid = memoryAccess.workstationUuid ?? null;
   const activeOverrides = contextOverrides?.scope === contextScope ? contextOverrides : null;
   const contextOptions = activeOverrides?.options ?? recovered?.input.context ?? { enabled: true };
   const { enabled, pinIds, excludeIds } = contextOptions;
-  const draftInstruction = drafts.current.get(draftKey)?.instruction ?? "";
+  const draftContent = drafts.current.get(draftKey);
+  const draftInstruction = draftContent?.instruction ?? "";
+  const draftInstructionParts = draftContent?.instructionParts;
+  const fileReferenceBinding = draftContent?.fileReferenceBinding;
+  const referenceProblem = (draftInstructionParts?.length ?? 0) > instructionPartLimit
+    ? `指令超过 ${instructionPartLimit} 个片段。请删除部分文件引用或将其转为路径文字。`
+    : draftInstructionParts && !referenceTargetMatches(fileReferenceBinding)
+      ? canReferenceProjectFiles
+        ? "该草稿的文件引用不属于当前工作机或项目，或缺少原目标信息。请移除引用或转为路径文字后重新选择。"
+        : "当前工作机不支持草稿中的结构化文件引用。"
+      : null;
+  const referenceBlocked = Boolean(referenceProblem);
   const previewSessionId = !busy && listedSession?.projectId === projectId && listedSession?.toolId === toolId
     ? listedSession.sessionId : undefined;
   const previewModel = draftModel?.scope === modelScope ? draftModel : undefined;
@@ -775,10 +806,10 @@ export function DispatchForm({
   const materialPayload = useMemo(() => material.payload, [materialChoice, material.formatted]);
   const contextRequest = useMemo(() => {
     if (!canCompileContext) return null;
-    // Imports may retain CRLF in the draft map. Match the textarea value read on submit.
+    // Older saved drafts may contain CRLF. Match the editor's line endings.
     const instruction = draftInstruction.replace(/\r\n?/gu, "\n");
-    return serializeContextRequest(dispatchRequest(instruction, previewSessionId, previewModel));
-  }, [canCompileContext, autoReview, reviewBlocked, draftInstruction, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
+    return serializeContextRequest(dispatchRequest({ instruction, instructionParts: draftInstructionParts, fileReferenceBinding }, previewSessionId, previewModel));
+  }, [canCompileContext, autoReview, reviewBlocked, draftInstruction, draftInstructionParts, fileReferenceBinding, referenceBlocked, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
     missingRecentSession, materialBlocked, toolId, projectId, task?.taskId, task?.objective, task?.version,
     selectedResult?.resultId, selectedResult?.text, sourceRange?.start, sourceRange?.end, materialPayload, material.formatted,
     collectDiffs, entry?.assignmentId, automaticResume, forkRequested, dispatchSource?.forkFromAssignmentId,
@@ -812,9 +843,14 @@ export function DispatchForm({
     if (keepDraft || keepDispatch) void saveDrafts(draft);
   }
 
-  function dispatchRequest(instruction, selectedSessionId, settings) {
-    if (!projectAvailable || !toolAvailable || reviewBlocked || missingSource || missingRecentSession || materialBlocked || !instruction?.trim()) return null;
-    const fields = { toolId, instruction };
+  function referenceTargetMatches(binding) {
+    return canReferenceProjectFiles && binding?.workstationUuid === workstationUuid && binding.projectId === projectId;
+  }
+
+  function dispatchRequest({ instruction, instructionParts, fileReferenceBinding }, selectedSessionId, settings) {
+    if (!projectAvailable || !toolAvailable || reviewBlocked || missingSource || missingRecentSession || materialBlocked || !instruction?.trim() ||
+      (instructionParts && (instructionParts.length > instructionPartLimit || !referenceTargetMatches(fileReferenceBinding)))) return null;
+    const fields = { toolId, instruction, ...(instructionParts ? { instructionParts, fileReferenceBinding } : {}) };
     if (!task) fields.projectId = projectId;
     if (selectedResult) fields.sourceResultId = selectedResult.resultId;
     if (selectedResult && sourceRange) fields.sourceRange = sourceRange;
@@ -849,9 +885,10 @@ export function DispatchForm({
   }
 
   function readDispatch(element) {
-    if (!element) return null;
+    const content = inputRef.current?.read();
+    if (!element || !content) return null;
     const form = new FormData(element);
-    return dispatchRequest(form.get("instruction"), form.get("sessionId"), {
+    return dispatchRequest(content, form.get("sessionId"), {
       modelId: form.get("modelId"), reasoningEffort: form.get("reasoningEffort"), expectedSessionModelId: form.get("expectedSessionModelId"),
       sessionOptions: Object.fromEntries([...form].filter(([name]) => name.startsWith("sessionOption:"))
         .map(([name, value]) => [name.slice("sessionOption:".length), value])),
@@ -879,6 +916,7 @@ export function DispatchForm({
     setLegacyContextConsent(null);
     rememberContextReview(reviewKey, null);
     setStaleContextScope(null);
+    setMissingInstruction(null);
   }), [subscribe, draftKey, reviewKey]);
   useLayoutEffect(() => {
     setInspectorOpen(false);
@@ -889,11 +927,11 @@ export function DispatchForm({
       event.preventDefault();
       const draft = drafts.current.get(draftKey);
       if (preview || inspectorOpen || busy || needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
-        (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked || modelBlocked ||
+        (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked || modelBlocked || referenceBlocked ||
         (draft?.image && imageCapability === false)) return;
-      if (!inputRef.current?.value.trim()) {
-        inputRef.current?.setCustomValidity("请输入派发指令。");
-        inputRef.current?.reportValidity();
+      if (!inputRef.current?.read().instruction.trim()) {
+        setMissingInstruction(draftKey);
+        inputRef.current?.focus({ preventScroll: true });
         return;
       }
       const request = readDispatch(event.currentTarget);
@@ -914,12 +952,13 @@ export function DispatchForm({
         }
         fields.context.previewDigest = matchingConfirmation.previewDigest;
       }
-      const snapshot = draft?.instruction === fields.instruction ? draft
-        : setDraft(drafts.current, draftKey, { instruction: fields.instruction });
+      const snapshot = sameDraftInstruction(draft, fields) ? draft
+        : setDraft(drafts.current, draftKey, { instruction: fields.instruction, instructionParts: fields.instructionParts,
+          fileReferenceBinding: fields.fileReferenceBinding });
       setSubmitting(true);
       try {
-        const expectedWorkstationUuid = canCompileContext ? matchingConfirmation?.workstationUuid ?? workstationUuid :
-          consentMatches ? legacyContextConsent.workstationUuid : recoveredLegacyConsent ? recovered.legacyWorkstationUuid : workstationUuid;
+        const expectedWorkstationUuid = fields.fileReferenceBinding?.workstationUuid ?? (canCompileContext ? matchingConfirmation?.workstationUuid ?? workstationUuid :
+          consentMatches ? legacyContextConsent.workstationUuid : recoveredLegacyConsent ? recovered.legacyWorkstationUuid : workstationUuid);
         const result = await onSubmit(target, fields, action, {
           key: draftKey, revision: snapshot.revision, image: snapshot.image, projectId,
           contextReview: snapshot.contextReview,
@@ -965,6 +1004,13 @@ export function DispatchForm({
         {!independentReview && <button type="button" className="quiet" disabled={busy}
           onClick={() => changeAutoReview(null)}>移除自动审稿</button>}
       </InlineNotice>}
+      {referenceProblem && <InlineNotice>{referenceProblem}</InlineNotice>}
+      {draftInstructionParts && <p className="composer-input-note">
+        {!referenceBlocked && <span>工具可能读取引用文件，正文或图片可能随提示发送。 </span>}
+        <button type="button" className="quiet" disabled={busy}
+          onClick={() => inputRef.current?.convertReferences()}>将文件引用转为路径文字</button>
+      </p>}
+      {missingInstruction === draftKey && <InlineNotice>请输入派发指令。</InlineNotice>}
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
       {!task && <div className="dispatch-targets">
         {targetControl}
@@ -983,10 +1029,14 @@ export function DispatchForm({
       </div>}
       <ComposerInput api={api} drafts={drafts} draftKey={draftKey} hasDraftImageRoom={hasDraftImageRoom}
         activeOverlay={activeOverlay} setOverlay={setOverlay} overlayScope={overlayScope}
-        inputRef={inputRef} imageConnection={imageConnection} onDraftPresenceChange={rememberDraftChoice}
+        inputRef={inputRef} editorAnchor={editorAnchor} imageConnection={imageConnection} onDraftPresenceChange={rememberDraftChoice}
+        canReferenceProjectFiles={canReferenceProjectFiles} workstationUuid={workstationUuid} instructionInvalid={missingInstruction === draftKey}
         onTextDraftChange={draft => {
-          // The composer stores text in an imperative draft map so typing does not reset selection.
-          if (canCompileContext && (draft?.instruction ?? "") !== draftInstruction) refreshDraftInstruction(value => value + 1);
+          if (draft?.instruction?.trim()) setMissingInstruction(null);
+          if ((canCompileContext && (draft?.instruction ?? "") !== draftInstruction) || draft?.instructionParts !== draftInstructionParts ||
+            !sameFileReferenceBinding(draft?.fileReferenceBinding, fileReferenceBinding)) {
+            refreshDraftInstruction(value => value + 1);
+          }
           return saveDrafts(draft);
         }}
         draftRestoreGenerations={draftRestoreGenerations}
@@ -1019,7 +1069,7 @@ export function DispatchForm({
               className="send-button composer-icon-button" aria-label={sendLabel} aria-busy={submitting || undefined}
               aria-describedby={sendHintId} aria-keyshortcuts={shortcutAria(shortcuts.dispatch, shortcuts.forceDispatch)} data-state={sendState}
               disabled={submitting || busy || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
-                (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked || reviewBlocked} />}>
+                (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked || reviewBlocked || referenceBlocked} />}>
               <SendIcon size={18} aria-hidden="true" />
             </TooltipTrigger>
             <TooltipContent>{sendHint}</TooltipContent>

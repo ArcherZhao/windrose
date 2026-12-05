@@ -4,15 +4,18 @@ import FolderOpen from "lucide-react/icons/folder-open";
 import Image from "lucide-react/icons/image";
 import Plus from "lucide-react/icons/plus";
 import X from "lucide-react/icons/x";
+import { projectFileReferenceLimit, projectInstruction, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
 import { inputImageByteLimit, readInputImage } from "../../src/server/input-image.ts";
 import {
   Attachment, AttachmentAction, AttachmentActions, AttachmentContent, AttachmentDescription, AttachmentMedia, AttachmentTitle,
 } from "./components/ui/attachment.tsx";
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupTextarea } from "./components/ui/input-group.tsx";
+import { InputGroup, InputGroupAddon, InputGroupButton } from "./components/ui/input-group.tsx";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 import { ComposerImagePreview } from "./composer-image-preview.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
+import { InstructionEditor } from "./instruction-editor.jsx";
+import { expectedWorkstationHeader } from "./memory-client.js";
 import { resizeComposerImage, resizeSourceByteLimit } from "./composer-image.js";
 import { instructionLimit, setDraft } from "./composer-draft.js";
 import { matchesShortcut, shortcutAria, shortcuts } from "./keyboard-shortcuts.js";
@@ -35,11 +38,18 @@ export function imageSize(byteLength) {
   return byteLength < 1024 ? `${byteLength} B` : `${Math.ceil(byteLength / 1024)} KiB`;
 }
 
-function mentionAtCaret(input) {
-  const end = input.selectionStart;
-  if (end !== input.selectionEnd) return null;
-  const { value } = input;
-  const from = Math.max(0, end - fileQueryLimit - 1);
+function mentionAtCaret({ instruction: value, instructionParts }, { start: end, end: selectionEnd }) {
+  if (end !== selectionEnd) return null;
+  let from = Math.max(0, end - fileQueryLimit - 1);
+  let position = 0;
+  for (const part of instructionParts ?? []) {
+    if (position >= end) break;
+    if (part.type === "project_file") {
+      position += part.path.length;
+      if (position > end) return null;
+      from = Math.max(from, position);
+    } else position += part.text.length;
+  }
   const tail = value.slice(from, end);
   const lineBreak = Math.max(tail.lastIndexOf("\n"), tail.lastIndexOf("\r"));
   for (let offset = tail.lastIndexOf("@"); offset > lineBreak; offset = offset ? tail.lastIndexOf("@", offset - 1) : -1) {
@@ -49,7 +59,7 @@ function mentionAtCaret(input) {
   return null;
 }
 
-function useFileSuggestions(api, scope, projectId, query) {
+function useFileSuggestions(api, scope, projectId, workstationUuid, query) {
   const [response, setResponse] = useState(null);
   useEffect(() => {
     if (!projectId || query == null) return;
@@ -57,11 +67,15 @@ function useFileSuggestions(api, scope, projectId, query) {
     const timer = setTimeout(() => {
       const search = new URLSearchParams({ q: query });
       api(`/api/projects/${encodeURIComponent(projectId)}/files?${search}`, {
+        ...(workstationUuid ? { headers: { [expectedWorkstationHeader]: workstationUuid } } : {}),
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
       }).then(data => {
         if (controller.signal.aborted) return;
         if (!Array.isArray(data.entries)) throw new Error("工作机未返回文件候选。");
-        setResponse({ scope, projectId, query, entries: data.entries, truncated: data.truncated });
+        const binding = data.fileReferenceBinding;
+        const fileReferenceBinding = binding?.workstationUuid === workstationUuid && binding?.projectId === projectId &&
+          /^[a-f0-9]{64}$/u.test(binding.directoryToken) ? binding : undefined;
+        setResponse({ scope, projectId, query, entries: data.entries, truncated: data.truncated, fileReferenceBinding });
       }).catch(error => {
         if (!controller.signal.aborted) setResponse({ scope, projectId, query, error: error.message });
       });
@@ -70,7 +84,7 @@ function useFileSuggestions(api, scope, projectId, query) {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [api, scope, projectId, query]);
+  }, [api, scope, projectId, workstationUuid, query]);
   return response?.scope === scope && response?.projectId === projectId && response.query === query ? response : null;
 }
 
@@ -99,9 +113,9 @@ function ImageThumbnail({ image }) {
   return <canvas ref={canvas} width="96" height="64" className="composer-thumbnail" aria-label="截图预览" role="img" />;
 }
 
-export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, projectId, placeholder, busy, imageCapability, imageConnection,
+export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, editorAnchor, projectId, placeholder, busy, imageCapability, imageConnection,
   uploadingImage, checkingImage, setImageCheck, setTextCheck, contextControls, target, footer, onDraftPresenceChange, onTextDraftChange,
-  activeOverlay, setOverlay, overlayScope }) {
+  activeOverlay, setOverlay, overlayScope, workstationUuid, canReferenceProjectFiles, instructionInvalid }) {
   const [fileQuery, setFileQuery] = useState(null);
   const mention = activeOverlay === "files" ? fileQuery : null;
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -127,7 +141,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   const restoreGeneration = draftRestoreGenerations.current.get(draftKey);
   const sameRestoredDraft = () => draftRestoreGenerations.current.get(draftKey) === restoreGeneration;
   const image = draft?.image;
-  const response = useFileSuggestions(api, overlayScope, projectId, mention?.query);
+  const response = useFileSuggestions(api, overlayScope, projectId, workstationUuid, mention?.query);
   const entries = response?.entries ?? [];
   const selected = entries[selectedIndex];
 
@@ -170,7 +184,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     const input = inputRef.current;
     if (restoreFocus && input) {
       input.focus({ preventScroll: true });
-      if (mention?.picker) input.setSelectionRange(mention.start, mention.end, mention.direction);
+      if (mention?.picker) input.setSelection(mention.start, mention.end, mention.direction);
     }
   }
 
@@ -182,58 +196,82 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     return previous;
   }
 
-  function updateInstruction(input) {
-    if (input.validity.customError) input.setCustomValidity("");
-    if (editDraft({ instruction: input.value })?.uploadError) refreshDraft(value => value + 1);
+  function updateInstruction({ instruction, instructionParts, fileReferenceBinding }) {
+    if (editDraft({ instruction, instructionParts, fileReferenceBinding })?.uploadError) refreshDraft(value => value + 1);
+    setError("");
     onTextDraftChange(drafts.current.get(draftKey));
-    if (!composing.current) updateMention(mentionAtCaret(input));
   }
 
-  function replaceText(input, value, start, end, undoable = false) {
-    if (input.value.length + value.length - (end - start) > instructionLimit) {
+  function replaceText(input, value, start, end, binding) {
+    const text = typeof value === "string" ? value : projectInstruction(value);
+    if (input.read().instruction.length + text.length - (end - start) > instructionLimit) {
       setError(`指令不能超过 ${instructionLimit.toLocaleString("zh-CN")} 个字符。`);
       return false;
     }
     input.focus({ preventScroll: true });
-    let inserted = false;
-    if (undoable && typeof document.execCommand === "function") {
-      // Native insertion keeps the editor's undo history when the browser supports it.
-      input.setSelectionRange(start, end);
-      inserted = document.execCommand("insertText", false, value);
+    return input.replace(start, end, value, binding);
+  }
+
+  function insertProjectFile(input, path, start, end, prefix = "", suffix = "") {
+    if (!canReferenceProjectFiles) return replaceText(input, prefix + path + suffix, start, end);
+    const binding = response?.fileReferenceBinding;
+    if (!binding) {
+      setError("无法核实文件候选所属的项目，请刷新工作机后重新选择。");
+      return false;
     }
-    if (!inserted) input.setRangeText(value, start, end, "end");
-    setError("");
-    if (!inserted || drafts.current.get(draftKey)?.instruction !== input.value) updateInstruction(input);
-    return true;
+    const current = input.read();
+    if (current.instructionParts && !sameFileReferenceBinding(current.fileReferenceBinding, binding)) {
+      setError("当前指令已有来自其他目标的文件引用。请移除或转为路径文字后再选择。");
+      return false;
+    }
+    const files = new Set([path]);
+    let offset = 0;
+    for (const part of current.instructionParts ?? []) {
+      const next = offset + (part.type === "project_file" ? part.path.length : part.text.length);
+      // Replacing a selection removes any file token it overlaps in full.
+      if (part.type === "project_file" && (start === end || next <= start || offset >= end)) files.add(part.path);
+      offset = next;
+    }
+    if (files.size > projectFileReferenceLimit) {
+      setError(`每条指令最多引用 ${projectFileReferenceLimit} 个不同的项目文件。`);
+      return false;
+    }
+    const parts = [
+      ...(prefix ? [{ type: "text", text: prefix }] : []),
+      { type: "project_file", path },
+      ...(suffix ? [{ type: "text", text: suffix }] : []),
+    ];
+    return replaceText(input, parts, start, end, binding);
   }
 
   function pickEntry(entry) {
     const input = inputRef.current;
     if (!input || !mention) return;
     const { start, end } = mention;
+    const { instruction } = input.read();
     if (mention.picker) {
       if (entry.kind === "directory") {
         setFileQuery({ ...mention, query: `${entry.path.replace(/\/$/u, "")}/` });
         setSelectedIndex(0);
         return;
       }
-      if (input.value !== mention.instruction) return closeFileSearch(false);
-      const prefix = input.value[start - 1] && !/[\s(（\[「“：:，,、。]/u.test(input.value[start - 1]) ? " " : "";
-      const suffix = input.value[end] && !/[\s)）\]」”：:，,、。]/u.test(input.value[end]) ? " " : "";
-      if (replaceText(input, `${prefix}${entry.path}${suffix}`, start, end)) closeFileSearch(false);
+      if (drafts.current.get(draftKey)?.revision !== mention.revision) return closeFileSearch(false);
+      const prefix = instruction[start - 1] && !/[\s(（\[「“：:，,、。]/u.test(instruction[start - 1]) ? " " : "";
+      const suffix = instruction[end] && !/[\s)）\]」”：:，,、。]/u.test(instruction[end]) ? " " : "";
+      if (insertProjectFile(input, entry.path, start, end, prefix, suffix)) closeFileSearch(false);
       return;
     }
-    if (input.value.slice(start, end) !== `@${mention.query}`) return;
-    const value = entry.kind === "directory" ? `@${entry.path.replace(/\/$/u, "")}/` : entry.path;
-    if (replaceText(input, value, start, end) && entry.kind === "file") updateMention(null);
+    if (instruction.slice(start, end) !== `@${mention.query}`) return;
+    if (entry.kind === "directory") replaceText(input, `@${entry.path.replace(/\/$/u, "")}/`, start, end);
+    else if (insertProjectFile(input, entry.path, start, end)) updateMention(null);
   }
 
   function startFileSearch() {
     const input = inputRef.current;
     if (!input) return;
-    const { selectionStart: start, selectionEnd: end, selectionDirection: direction } = input;
+    const { start, end, direction } = input.getSelection();
     setSelectedIndex(0);
-    setFileQuery({ start, end, direction, instruction: input.value, query: "", picker: true });
+    setFileQuery({ start, end, direction, revision: drafts.current.get(draftKey)?.revision, query: "", picker: true });
     setOverlay("files");
   }
 
@@ -286,9 +324,10 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   function insertTextFile() {
     const input = inputRef.current;
     if (!input || !textPreview) return;
-    const position = input.selectionEnd;
-    const prefix = position && !input.value.slice(Math.max(0, position - 2), position).endsWith("\n\n") ? "\n\n" : "";
-    if (replaceText(input, `${prefix}${formatTextFile(textPreview)}\n\n`, position, position, true)) {
+    const { end: position } = input.getSelection();
+    const { instruction } = input.read();
+    const prefix = position && !instruction.slice(Math.max(0, position - 2), position).endsWith("\n\n") ? "\n\n" : "";
+    if (replaceText(input, `${prefix}${formatTextFile(textPreview)}\n\n`, position, position)) {
       setTextPreview(null);
       setTextCheck(null);
       updateMention(null);
@@ -404,24 +443,31 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
 
   function handleKeyDown(event) {
     if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (mention && moveSelection(event)) return;
-    const input = event.currentTarget;
+    if (mention && moveSelection(event)) {
+      event.stopPropagation();
+      return;
+    }
+    const input = inputRef.current;
+    if (!input) return;
     if ([shortcuts.shiftNewline, shortcuts.controlNewline, shortcuts.altNewline]
       .some(shortcut => matchesShortcut(event, shortcut))) {
       event.preventDefault();
-      replaceText(input, "\n", input.selectionStart, input.selectionEnd, true);
+      event.stopPropagation();
+      const { start, end } = input.getSelection();
+      replaceText(input, "\n", start, end);
       return;
     }
     const forceDispatch = matchesShortcut(event, shortcuts.forceDispatch);
     const confirmMention = mention && matchesShortcut(event, shortcuts.confirmOption);
     if (!forceDispatch && !confirmMention && !matchesShortcut(event, shortcuts.dispatch)) return;
     event.preventDefault();
+    event.stopPropagation();
     if (event.repeat) return;
     if (confirmMention && !forceDispatch) {
       if (selected) pickEntry(selected);
       return;
     }
-    input.form?.querySelector('button[type="submit"]')?.click();
+    input.element?.closest("form")?.querySelector('button[type="submit"]')?.click();
   }
 
   function moveSelection(event) {
@@ -482,29 +528,34 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       </Attachment>
       {imageConnection}
     </InputGroupAddon>}
-    <label className="composer-input"><span className="sr-only">指令</span>
-      <InputGroupTextarea key={draftKey} ref={inputRef} data-draft-key={draftKey} name="instruction" rows="2" required
-        maxLength={instructionLimit} defaultValue={drafts.current.get(draftKey)?.instruction ?? ""}
-        aria-autocomplete="list" aria-keyshortcuts={shortcutAria(shortcuts.controlNewline)}
+    <div className="composer-input">
+      <InstructionEditor key={draftKey} ref={inputRef} elementRef={editorAnchor} draftKey={draftKey} initialDraft={draft}
+        aria-autocomplete="list" aria-keyshortcuts={shortcutAria(shortcuts.controlNewline)} aria-invalid={instructionInvalid || undefined}
         aria-controls={mention && !mention.picker ? listId : undefined}
         aria-activedescendant={mention && !mention.picker && selected ? `${listId}-${selectedIndex}` : undefined}
-        onChange={event => updateInstruction(event.currentTarget)} onKeyDown={handleKeyDown}
-        onSelect={event => {
-          if (mention && !mention.picker && !composing.current) updateMention(mentionAtCaret(event.currentTarget));
-        }} onBlur={() => {
+        onUpdate={(content, selection, changed) => {
+          if (changed) updateInstruction(content);
+          if (!composing.current && (changed || (mention && !mention.picker))) {
+            updateMention(mentionAtCaret(content, selection));
+          }
+        }} onKeyDownCapture={handleKeyDown}
+        onLimit={() => setError(`指令不能超过 ${instructionLimit.toLocaleString("zh-CN")} 个字符。`)}
+        onBlur={() => {
           if (mention && !mention.picker) updateMention(null);
         }}
-        onCompositionStart={() => { composing.current = true; }} onCompositionEnd={event => {
+        onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => {
           composing.current = false;
-          updateMention(mentionAtCaret(event.currentTarget));
-        }} onPaste={event => {
+          const input = inputRef.current;
+          if (input) updateMention(mentionAtCaret(input.read(), input.getSelection()));
+        }} onPasteCapture={event => {
           const { files } = event.clipboardData;
           if (!files.length || event.clipboardData.getData("text/plain")) return;
           event.preventDefault();
+          event.stopPropagation();
           acceptFiles(files);
         }} placeholder={placeholder} />
-    </label>
-    {mention && <ComposerPopover anchor={inputRef} id={filePanelId} kind="files" label="引用项目文件"
+    </div>
+    {mention && <ComposerPopover anchor={editorAnchor} id={filePanelId} kind="files" label="引用项目文件"
       className="composer-file-picker" initialFocus={mention.picker ? searchInput : undefined} onClose={closeFileSearch}>
       {mention.picker && <div className="composer-file-search"><input ref={searchInput} type="text" role="combobox" aria-label="搜索项目文件"
         aria-expanded="true" aria-autocomplete="list" aria-controls={listId}
@@ -526,6 +577,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
         : !response ? <p role="status">正在读取项目文件…</p>
           : response.error ? <p role="alert">{response.error}</p>
             : !entries.length && <p role="status">没有匹配的路径。</p>}
+      {entries.length > 0 && !canReferenceProjectFiles && <p>当前工作机仅支持插入路径文字。</p>}
       {response?.truncated && <p role="status">候选已截断。可指定子目录或输入精确路径。</p>}
     </ComposerPopover>}
     {image && <ComposerImagePreview key={draftKey} image={image} open={largePreview?.file === image.file} onClose={() => {
