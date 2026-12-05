@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityOnlyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
-  nextReplyText, projectId, toolId, test } from "./fixtures.ts";
+  nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
 import { createDeliveredTask, input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
@@ -93,6 +93,34 @@ timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后�
   await expect(assignment).toContainText(/读取已完成.*编辑已完成.*正式结果/s);
   await page.reload();
   await verifyMarkdown();
+});
+
+test("同名 Markdown 脚注和返链只在各自回复内跳转", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, repeatedFootnotePrompt);
+  await page.goto(`${origin}/?task=${taskId}`);
+
+  const messages = page.locator(".message-markdown");
+  await expect(messages).toHaveCount(2);
+  const firstNote = messages.first().getByRole("listitem");
+  const second = messages.last();
+  const secondNote = second.getByRole("listitem");
+  await expect(firstNote).toContainText("第一条脚注。");
+  await expect(secondNote).toContainText("第二条脚注。");
+  const firstId = await firstNote.getAttribute("id");
+  const secondId = await secondNote.getAttribute("id");
+  expect(firstId).toBeTruthy();
+  expect(secondId).toBeTruthy();
+  expect(secondId).not.toBe(firstId);
+
+  const reference = second.getByRole("link", { name: "1", exact: true });
+  await expect(reference).toHaveAttribute("href", `#${secondId}`);
+  await reference.click();
+  await expect(secondNote).toBeFocused();
+  const backlink = secondNote.getByRole("link", { name: "Back to reference 1" });
+  await backlink.click();
+  await expect(reference).toBeFocused();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
 test("Markdown 脚本加载失败时仍可查看正式原文", async ({ page, request, workstation }) => {

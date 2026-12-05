@@ -20,6 +20,7 @@ const markdownHeader = `# Markdown 标题\n\n![测试图](${markdownImageUrl})\n
 export const markdownPreview = markdownHeader + "**粗体**\n\n- 条目\n\n```js\nconst answer = 42;";
 export const markdownResult = `${markdownPreview}\n\`\`\`\n\n## 正式交付`;
 export const interleavedMarkdownPrompt = "同一 Markdown 回复中穿插工具活动";
+export const repeatedFootnotePrompt = "两条回复使用同名脚注";
 const firstTimelineParts = ["先检查入口。", "再核对返回值。", "独立说明。"];
 
 const forkFixtureSource = `
@@ -154,6 +155,14 @@ export const test = base.extend<{
           options.onVisibleText?.(markdownPreview.slice(codeSplit), "markdown");
           await sessionDelivery.promise;
           return { text: markdownResult, messageBoundaries: [{ id: "acp:markdown", start: 0, end: markdownResult.length }] };
+        }
+        if (options.prompt === repeatedFootnotePrompt) {
+          const first = "第一条回复[^1]。\n\n[^1]: 第一条脚注。";
+          const second = "第二条回复[^1]。\n\n[^1]: 第二条脚注。";
+          return { text: first + second, messageBoundaries: [
+            { id: "acp:footnote-first", start: 0, end: first.length },
+            { id: "acp:footnote-second", start: first.length, end: first.length + second.length },
+          ] };
         }
         if (timelineFixture && options.prompt === "实时消息顺序") {
           options.onSession?.("first-conversation");

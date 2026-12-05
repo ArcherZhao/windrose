@@ -3,6 +3,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringify } from "yaml";
 import type { DreamConfig, DreamEvidence } from "./dreamer-runner.ts";
 import { requestDream } from "./dreamer-runner.ts";
+import { splitMemoryMarkdown } from "./markdown-store.ts";
 import { bytesHash } from "./write-intent.ts";
 
 export type DreamProposal = {
@@ -15,7 +16,21 @@ export type DreamProposal = {
   createdAt: string;
 };
 type DraftProposal = Omit<DreamProposal, "expectedTargetEtag"> & { requestId: string };
-type Batch = { schemaVersion: 2; through: number; proposals: DraftProposal[]; manual: boolean };
+type Batch = { schemaVersion: 2 | 3; through: number; proposals: DraftProposal[]; manual: boolean };
+
+function upgradeBatch(batch: Batch): Batch {
+  return {
+    ...batch,
+    schemaVersion: 3,
+    proposals: batch.proposals.map(proposal => {
+      const { metadata, body } = splitMemoryMarkdown(proposal.content);
+      if (!("paths" in metadata)) return proposal;
+      // Version 2 saved model hints without retaining proof of their source.
+      delete metadata.paths;
+      return { ...proposal, requestId: randomUUID(), content: `---\n${stringify(metadata)}---\n${body}` };
+    }),
+  };
+}
 
 const kinds = new Set(["decision", "pitfall", "fact", "preference"]);
 const evidenceRef = /^wr:\/\/[a-f0-9-]+\/(?:result\/[a-z0-9-]+#chars=\d+-\d+|task\/[a-z0-9-]+\/assignment\/[a-z0-9-]+)$/i;
@@ -28,7 +43,7 @@ const maxHintPaths = 8;
 const maxHintEntities = 8;
 const maxHintTags = 10;
 
-function sanitizePaths(value: unknown): string[] {
+function sanitizePaths(value: unknown, evidencePaths?: ReadonlySet<string>): string[] {
   if (!Array.isArray(value)) return [];
   const seen = new Set<string>();
   const output: string[] = [];
@@ -40,7 +55,7 @@ function sanitizePaths(value: unknown): string[] {
       cleaned.startsWith("/") || uriScheme.test(cleaned)) continue;
     const segments = cleaned.split("/");
     if (segments.some(segment => !segment || segment === "." || segment === "..")) continue;
-    if (seen.has(cleaned)) continue;
+    if (seen.has(cleaned) || (evidencePaths && !evidencePaths.has(cleaned))) continue;
     seen.add(cleaned);
     output.push(cleaned);
   }
@@ -68,7 +83,7 @@ function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: s
   if (!value || typeof value !== "object" || !("proposals" in value) || !Array.isArray(value.proposals)) {
     throw new Error("Dreaming 模型响应缺少 proposals");
   }
-  const allowed = new Map(evidence.filter(item => evidenceRef.test(item.ref)).map(item => [item.ref, item.projectKey]));
+  const allowed = new Map(evidence.filter(item => evidenceRef.test(item.ref)).map(item => [item.ref, item]));
   const seen = new Set<string>();
   const createdAt = new Date().toISOString();
   const output: DraftProposal[] = [];
@@ -79,14 +94,15 @@ function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: s
       /[\r\n]/.test(item.title) || typeof item.body !== "string" || !item.body.trim() ||
       Buffer.byteLength(item.body) > 8 * 1024 || !Array.isArray(item.evidenceRefs) ||
       !item.evidenceRefs.length || item.evidenceRefs.length > 8 ||
-      !item.evidenceRefs.every((ref: unknown) => typeof ref === "string" && allowed.get(ref) === item.projectKey)) continue;
+      !item.evidenceRefs.every((ref: unknown) => typeof ref === "string" && allowed.get(ref)?.projectKey === item.projectKey)) continue;
     const id = bytesHash(JSON.stringify([workstationUuid, item.projectKey, item.kind, item.title, item.body, item.evidenceRefs]));
     if (seen.has(id)) continue;
     seen.add(id);
     const proposalId = `dream-${id.slice(0, 32)}`;
     const scope = `project:${item.projectKey}`;
     const refs = [...new Set<string>(item.evidenceRefs)];
-    const paths = sanitizePaths((item as Record<string, unknown>).paths);
+    const evidencePaths = new Set(refs.flatMap(ref => allowed.get(ref)?.files ?? []));
+    const paths = sanitizePaths((item as Record<string, unknown>).paths, evidencePaths);
     const entities = sanitizeKeywords((item as Record<string, unknown>).entities, maxHintEntities);
     const tags = sanitizeKeywords((item as Record<string, unknown>).tags, maxHintTags);
     const frontmatter = stringify({
@@ -186,7 +202,10 @@ export class Dreamer {
   private async run(state: ReturnType<Dreamer["state"]>) {
     // Old proposal batches used the project's current origin rather than a frozen delivery identity.
     let batch: Batch | undefined = state.batch ? JSON.parse(state.batch) : undefined;
-    if (batch?.schemaVersion !== 2) {
+    if (batch?.schemaVersion === 2) {
+      batch = upgradeBatch(batch);
+      this.db.prepare("UPDATE memory_dream_state SET batch = ? WHERE singleton = 1").run(JSON.stringify(batch));
+    } else if (batch?.schemaVersion !== 3) {
       const evidence = this.evidence(state.through).filter(row => Number.isSafeInteger(row.revision) &&
         row.revision > state.through).sort((left, right) => left.revision - right.revision).slice(0, evidenceLimit);
       const eligible = evidence.filter(row => row.projectKey && evidenceRef.test(row.ref))
@@ -197,7 +216,7 @@ export class Dreamer {
       const response = eligible.length ? await this.request(this.config, eligible, this.abort.signal) : { proposals: [] };
       this.abort.signal.throwIfAborted();
       batch = {
-        schemaVersion: 2,
+        schemaVersion: 3,
         through: evidence.at(-1)?.revision ?? state.through,
         proposals: proposals(response, eligible, this.workstationUuid),
         manual: state.requested > 0,

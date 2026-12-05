@@ -556,6 +556,34 @@ test("技术标签按词边界加分，中文标签可在连续文本中匹配",
   }
 });
 
+test("长指令对共享标签只扫描一次，后续查询重新匹配", t => {
+  const { config, project, identity, source, put, register } = setup(t);
+  register();
+  put("projects/shared~mine/facts/tagged.md", record("mine", "tagged", "技术备忘。", 'tags: [id]\n'));
+  using db = new DatabaseSync(":memory:");
+  const indexer = new MemoryIndexer(db, config.root, source);
+  const { items: [item], relations } = indexer.read(getProjectIdentity(project, identity.workstationUuid));
+  const items = Array.from({ length: 64 }, (_, index) => ({ ...item, id: `tagged-${index}` }));
+  t.mock.method(indexer, "ranks", () => ({ lexical: new Map(), vector: new Map(), exact: new Map() }));
+  const options = { project, scope: "project:shared~mine", toolId: "codex", relations, activityPaths: [],
+    now: new Date().toISOString(), threshold: 0.1 };
+  const query = "width log output ".repeat(3_200);
+  const indexOf = String.prototype.indexOf;
+  let scans = 0;
+  const scan = t.mock.method(String.prototype, "indexOf", function (this: string, search: string, position?: number) {
+    if (this === query && search === "id" && (position ?? 0) === 0) scans++;
+    return indexOf.call(this, search, position);
+  });
+  const misses = retrieveMemory(indexer, items, { ...options, query });
+  scan.mock.restore();
+  assert.equal(misses.length, items.length);
+  assert.ok(misses.every(candidate => candidate.score === 0.03 && candidate.reason === "lowRelevance"));
+  assert.equal(scans, 1);
+  const matches = retrieveMemory(indexer, items, { ...options, query: query + "id" });
+  assert.equal(matches.length, items.length);
+  assert.ok(matches.every(candidate => candidate.score === 0.15 && candidate.reason === undefined));
+});
+
 test("另一项目和同项目失效语料不改变可见范围的 BM25 与冻结上下文", t => {
   const { config, project, other, identity, source, open, input, put, register } = setup(t, false, { tokenBudget: 70 });
   register();

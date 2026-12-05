@@ -812,9 +812,12 @@ test("离线重签拒绝服务锁、活动派发和待核对意图，保留证�
   assert.equal(store.memoryAssignment(assignment.taskId, assignment.assignmentId)?.workstationUuid, identity.workstationUuid);
 });
 
-test("Dreaming 写时语义扩展清洗并写入中英 paths/entities/tags，批准后可跨语言召回英文记忆", async t => {
+test("Dreaming 路径限于引用的同项目证据，批准后可跨语言召回英文记忆", async t => {
   const { directory, database, root, store, identity, baseOptions, open } = fixture(t);
   const ref = `wr://${identity.workstationUuid}/result/result-jwt#chars=0-12`;
+  const uncitedRef = `wr://${identity.workstationUuid}/result/result-uncited#chars=0-12`;
+  const otherProjectRef = `wr://${identity.workstationUuid}/result/result-other#chars=0-12`;
+  const unrelatedPaths = Array.from({ length: 8 }, (_, index) => `src/other/file-${index}.ts`);
   let systemPrompt = "";
   let sentEvidence: unknown;
   const server = createServer(async (req, res) => {
@@ -831,7 +834,8 @@ test("Dreaming 写时语义扩展清洗并写入中英 paths/entities/tags，批
         title: "JWT Access Token TTL",
         body: "Keep access token lifetime at 15 minutes and renew cookie on activity.",
         evidenceRefs: [ref],
-        paths: ["./src/auth/session.ts", "../outside.ts", "/etc/passwd", "https://example.com/a", "src\\win.ts", "src/auth/session.ts"],
+        paths: [...unrelatedPaths, "src/uncited.ts", "./src/auth/session.ts", "../outside.ts",
+          "/etc/passwd", "https://example.com/a", "src\\win.ts", "src/auth/session.ts"],
         entities: ["JWT", "jwt", "a", "bad\nline", "会话", "session cookie"],
         tags: ["鉴权", "登录超时", "登录超时", "x", "auth timeout", "id"],
       }],
@@ -842,16 +846,19 @@ test("Dreaming 写时语义扩展清洗并写入中英 paths/entities/tags，批
   const port = (server.address() as { port: number }).port;
   const writer = open({
     dreaming: { ...baseOptions.dreaming, enabled: true, baseUrl: `http://127.0.0.1:${port}/v1` },
-    evidence: () => [{
-      projectKey: "shared~phase2", text: "Updated token expiry", ref, revision: 9,
-      files: ["src/auth/session.ts", "../secret.env"],
-    }],
+    evidence: () => [
+      { projectKey: "shared~phase2", text: "Updated token expiry", ref, revision: 9,
+        files: ["src/auth/session.ts", "../secret.env"] },
+      { projectKey: "shared~phase2", text: "Unrelated work", ref: uncitedRef, revision: 10, files: ["src/uncited.ts"] },
+      { projectKey: "shared~other", text: "Another project", ref: otherProjectRef, revision: 11, files: unrelatedPaths },
+    ],
   });
   assert.equal(writer.execute(actor, "dream-expand", "/api/memory/dream", {}).status, 202);
   const deadline = Date.now() + 4_000;
   while (!writer.overview().dreaming.lastRunAt && Date.now() < deadline) await sleep(10);
   assert.match(systemPrompt, /paths,entities,tags/);
-  assert.deepEqual((sentEvidence as { files?: string[] }[])[0]?.files, ["src/auth/session.ts"]);
+  assert.deepEqual((sentEvidence as { files?: string[] }[]).map(row => row.files),
+    [["src/auth/session.ts"], ["src/uncited.ts"], unrelatedPaths]);
 
   const proposal = writer.inbox().items[0];
   assert.ok(proposal);

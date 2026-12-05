@@ -28,7 +28,7 @@ export async function requestDream(config: DreamConfig, evidence: DreamEvidence[
           "Return only JSON {proposals:[{kind,projectKey,title,body,evidenceRefs,paths,entities,tags}]}. " +
           "Kinds: decision,pitfall,fact,preference. Use only supplied projectKey and evidence refs for the same project. " +
           "Include concise white-box retrieval hints when grounded in the evidence: " +
-          "paths (0-8 project-relative file paths), " +
+          "paths (0-8 project-relative paths from the files lists of the cited evidence only), " +
           "entities (0-8 technical nouns, modules, config keys, or bilingual Chinese/English aliases), " +
           "and tags (0-10 bilingual Chinese/English synonyms or search concepts a future prompt might use to recall this note). " +
           "Propose at most four concise observations and use an empty array when none qualify." },

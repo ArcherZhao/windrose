@@ -15,6 +15,7 @@ import { runTool } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "./config.ts";
 import { Dreamer } from "./dreamer.ts";
+import { splitMemoryMarkdown } from "./markdown-store.ts";
 import { getProjectIdentity } from "./project-key.ts";
 import { MemoryService } from "./service.ts";
 import type { CompileContextInput, ProjectIdentity } from "./types.ts";
@@ -312,6 +313,47 @@ test("Dreaming 忽略没有冻结归属证明的历史缓冲批次", async t => 
   assert.deepEqual(published, []);
   assert.equal(scans, 1);
   assert.equal(db.prepare("SELECT through_revision AS through FROM memory_dream_state").get()?.through, 0);
+});
+
+test("Dreaming 恢复旧待发布批次时移除未核实路径并持久化升级", async t => {
+  const { store, config } = fixture(t);
+  const db = store.memoryWriteDatabase();
+  const workstationUuid = store.memoryIdentity().workstationUuid;
+  const content = "---\nid: dream-old\npaths: [src/other-project.ts]\ntags: [保留标签]\n---\n# 原始提案\n\n正文。\n";
+  const proposal = { requestId: "old-request", proposalId: "dream-old", sourceWorkstationUuid: workstationUuid,
+    path: "projects/shared~mine/facts/dream-old.md", content,
+    evidenceRefs: [`wr://${workstationUuid}/result/a#chars=0-1`], createdAt: "2026-01-01T00:00:00.000Z" };
+  db.prepare("UPDATE memory_dream_state SET batch = ?, requested = 1 WHERE singleton = 1")
+    .run(JSON.stringify({ schemaVersion: 2, through: 20, proposals: [proposal], manual: true }));
+  const state = db.prepare("SELECT batch, requested, through_revision AS through FROM memory_dream_state");
+  const options = { db, workstationUuid, config: { ...config.dreaming, enabled: true },
+    evidence: () => assert.fail("恢复不应重新扫描或请求模型"), isIdle: () => false, onError: assert.fail };
+  const published: typeof proposal[] = [];
+  const attempt = new Dreamer({ ...options, publish: candidate => {
+    published.push(candidate);
+    throw new Error("模拟发布中断");
+  }, onError: () => {} });
+  attempt.wake();
+  await attempt.close();
+
+  const [upgraded] = published;
+  assert.ok(upgraded);
+  const { requestId, content: upgradedContent, ...identity } = upgraded;
+  const { requestId: oldRequestId, content: oldContent, ...oldIdentity } = proposal;
+  assert.notEqual(requestId, oldRequestId);
+  assert.deepEqual(identity, oldIdentity);
+  assert.deepEqual(splitMemoryMarkdown(upgradedContent), {
+    metadata: { id: "dream-old", tags: ["保留标签"] }, body: splitMemoryMarkdown(oldContent).body,
+  });
+  assert.deepEqual(JSON.parse(String(state.get()?.batch)), {
+    schemaVersion: 3, through: 20, proposals: [upgraded], manual: true,
+  });
+
+  const resumed = new Dreamer({ ...options, publish: candidate => published.push(candidate) });
+  resumed.wake();
+  await resumed.close();
+  assert.deepEqual(published, [upgraded, upgraded]);
+  assert.deepEqual({ ...state.get() }, { batch: null, requested: 0, through: 20 });
 });
 
 test("相同预览原文在换仓后具有不同摘要", t => {

@@ -61,12 +61,20 @@ export function retrieveMemory(indexer: MemoryIndexer, items: MemoryItem[], opti
   const paths = [...new Set([...options.activityPaths, ...words.filter(word => word.includes("/") || word.includes("."))])];
   const query = options.query.toLowerCase();
   const matchesEntity = (value: string) => query.includes(value.toLowerCase());
+  const tagMatches = new Map<string, boolean>();
+  const matchesQueryTag = (tag: string) => {
+    const cached = tagMatches.get(tag);
+    if (cached !== undefined) return cached;
+    const matched = matchesTag(query, tag);
+    tagMatches.set(tag, matched);
+    return matched;
+  };
   const related = new Set([...options.relations].filter(([entity]) => matchesEntity(entity))
     .flatMap(([, adjacent]) => [...adjacent]));
   const scoreItem = (item: MemoryItem) => {
     const pathOverlap = item.paths.some(path => paths.includes(path.toLowerCase()));
     const entityOverlap = item.entities.some(matchesEntity);
-    const tagOverlap = item.tags.some(tag => matchesTag(query, tag));
+    const tagOverlap = item.tags.some(matchesQueryTag);
     const oneHop = item.entities.some(entity => related.has(entity.toLowerCase()));
     const triggered = matchesIntention(item, options, paths) || passesSkillTrigger(item, options, paths);
     const similarity = Math.max(vector.get(item.id) ?? 0, 0);
