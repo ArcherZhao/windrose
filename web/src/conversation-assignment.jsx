@@ -13,6 +13,7 @@ import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
 import { ContextHistory } from "./context-inspector.jsx";
 import { CopyHandoffMaterial, HandoffHistory } from "./handoff-preview.jsx";
+import { ManualReview, ReviewHeader, ReviewPlan, VerdictControls } from "./review-controls.jsx";
 import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
 import { CancelQueued, StatusBadge, stopPath } from "./task-controls.jsx";
@@ -35,7 +36,8 @@ function highlightMatch(text, query) {
 
 export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, canQuote, onQuote, selectionFor, onResume, onSubmit, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, cancellingPath, cancelDisabled, dispatchUnavailable,
-  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, memoryAccess }) {
+  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, memoryAccess,
+  reviewEnabled, reviewDefaults, reviewTools, reviewSource, reviewSubmit, reviseFromReview }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -46,7 +48,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
   const showUsage = !item.cancelledAt && (item.telemetry || ["succeeded", "failed", "interrupted"].includes(item.state));
   const usage = showUsage && <MessageUsage><UsageSummary telemetry={item.telemetry} /></MessageUsage>;
   const replyActions = menu => <MessageFooter className="reply-toolbar" role="group" aria-label="回复操作">
-    {succeeded && item.sessionId && item.canResume !== false &&
+    {succeeded && !item.review && item.sessionId && item.canResume !== false &&
       <ReplyAction icon={ArrowRight} label="继续此会话" text="继续" disabled={busy || dispatchUnavailable}
         onClick={() => onResume(item.assignmentId)} />}
     <ReplyAction icon={Forward} label="用此结果交接" text="交接" disabled={busy || dispatchUnavailable}
@@ -75,13 +77,15 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
       data-result-id={item.result?.resultId}>
       <p className="sr-only">{label}</p>
       <div className="assignment-body" id={`turn-${item.assignmentId}`}>
-      <Message align="end">
+      {!item.review && <Message align="end">
         <MessageContent className="message-user">
           <Bubble align="end" variant="muted" className="instruction">{highlightMatch(item.instruction, query)}</Bubble>
           {item.image && <p className="assignment-image muted">截图 · {item.image.name} · {imageSize(item.image.byteLength)}</p>}
         </MessageContent>
-      </Message>
+      </Message>}
       <Message><MessageContent className="agent-turn">
+        {reviewEnabled && item.review && <ReviewHeader review={item.review} source={reviewSource} />}
+        {reviewEnabled && item.reviewPlan && <ReviewPlan plan={item.reviewPlan} tools={reviewTools} />}
         {(item.state !== "succeeded" || item.cancelledAt) && <div className="message-status">
         {showLive ? <DispatchStage store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           fallback={statusBadge} /> : statusBadge}
@@ -115,7 +119,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
         {item.forkStatus === "unknown" && <p className="muted">
           分叉结果待核对。找到已建立的分支后可从已有会话继续。
         </p>}
-        {canRecoverAssignment(item) && <>
+        {!item.review && canRecoverAssignment(item) && <>
           {item.resumeConflict && <p className="muted">恢复时，原会话被另一个客户端占用。</p>}
           <p className="muted">{item.state === "failed" ? "本轮已受理，执行失败。" : "本轮已中断。"}
             取回只恢复草稿，请检查执行影响后再提交。</p>
@@ -147,7 +151,16 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
               sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
               selectionFor={selectionFor}>{replyActions}</CopyHandoffMaterial>
             : replyActions()}
+          {reviewEnabled && succeeded && !item.review && <MessageFooter className="reply-toolbar review-toolbar"
+            role="group" aria-label="审稿与裁决">
+            <ManualReview defaults={reviewDefaults} tools={reviewTools} item={item}
+              disabled={busy || dispatchUnavailable} send={reviewSubmit} />
+            <VerdictControls item={item} disabled={busy} send={reviewSubmit} />
+          </MessageFooter>}
         </div>}
+        {reviewEnabled && succeeded && item.result && item.review &&
+          <VerdictControls item={item} source={reviewSource} disabled={busy}
+            revise={reviseFromReview} send={reviewSubmit} />}
         {item.state === "needs_check" && (
           <form className="resolve" onSubmit={event => {
             event.preventDefault();

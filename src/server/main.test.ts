@@ -5696,3 +5696,330 @@ test("记忆正文搜索返回轻量清单，既有大文件按需可读", async
     assert.deepEqual(await response.json(), { path: file, content, etag: result.items[0].etag });
   } finally { await service.close(); }
 });
+
+test("自动审稿版本化受理，审稿执行时原会话仍可续聊，冻结证据和裁决可回读", async t => {
+  const config = await fixture(t);
+  config.review = { defaultToolId: "one", fallbackToolId: "two", modelId: "first-model" };
+  const cwd = config.projects[0].cwd;
+  const git = promisify(execFile);
+  await git("git", ["init", "-q"], { cwd });
+  await writeFile(join(cwd, "example.txt"), "基线\n");
+  await git("git", ["add", "example.txt"], { cwd });
+  await git("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "initial"], { cwd });
+  // Exclude the changing test database from the worktree evidence.
+  await mkdir(join(cwd, "db"));
+  await writeFile(join(cwd, ".git/info/exclude"), "db/\n");
+  config.databasePath = join(cwd, "db", "service.sqlite");
+  const reviewStarted = Promise.withResolvers<void>();
+  const releaseReview = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (tool, options) => {
+    options.onReady?.();
+    if (options.prompt.includes("你是独立审稿官")) {
+      assert.equal(tool.id, "two");
+      assert.equal(options.settings?.modelId, "critic-model");
+      assert.equal(options.resume, undefined);
+      assert.equal(options.onApproval, undefined);
+      reviewStarted.resolve();
+      await releaseReview.promise;
+      await writeFile(join(cwd, "example.txt"), "审稿期间改动\n");
+      return { text: "## 结论\n**CONCERNS**（需补测试）", sessionId: "review-session" };
+    }
+    if (options.resume) {
+      assert.equal(options.resume.sessionId, "original-session");
+      return { text: "修订完毕", sessionId: "original-session" };
+    }
+    await writeFile(join(cwd, "example.txt"), "实际交付\n");
+    return { text: "工具报告已交付", sessionId: "original-session" };
+  } });
+  t.after(async () => { releaseReview.resolve(); await service.close(); });
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  assert.equal(bootstrap.capabilities.independentReview, true);
+  assert.equal(bootstrap.reviewDefaults.fallbackToolId, "two");
+  const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+  const input = { projectId: "test", toolId: "one", instruction: "改写示例",
+    autoReview: { toolId: "two", modelId: "critic-model" } };
+  assert.equal((await service.request("/api/tasks/reviewable", input, "missing-uuid")).status, 400);
+  assert.equal((await service.request("/api/tasks", input, "legacy", binding)).status, 400);
+  const post = (path: string, value: object, key: string) => service.request(path, value, key, binding);
+  const created = await post("/api/tasks/reviewable", input, "auto-review");
+  assert.equal(created.status, 201);
+  const { taskId, assignmentId } = await created.json();
+  await Promise.race([reviewStarted.promise, delay(4_000, undefined, { ref: false }).then(() => assert.fail("自动审稿未开始"))]);
+  const detailPath = `/api/tasks/${taskId}`;
+  const detail = await (await service.request(detailPath)).json();
+  assert.equal(detail.assignments[0].reviewPlan.status, "enqueued");
+  const reviewId = detail.assignments[0].reviewPlan.reviewAssignmentId;
+  const snapshot = await (await service.request(`${detailPath}/assignments/${reviewId}/context`)).json();
+  assert.equal(snapshot.manifest.mode, "review");
+  assert.match(snapshot.compiledPrompt, /实际交付/);
+  assert.match(snapshot.compiledPrompt, /工具报告已交付/);
+  const continuation = await post(`${detailPath}/assignments`,
+    { toolId: "one", instruction: "继续修订", resumeFromAssignmentId: assignmentId }, "continue-during-review");
+  assert.equal(continuation.status, 201);
+  assert.equal((await readState(service, taskId, 2, "succeeded")).result.text, "修订完毕");
+  releaseReview.resolve();
+  const reviewed = await readState(service, taskId, 1, "succeeded");
+  assert.equal(reviewed.review.parsedVerdict, "CONCERNS");
+  assert.equal(reviewed.review.worktreeMutated, true);
+  assert.deepEqual(reviewed.review.mutatedFiles, ["example.txt"]);
+  const reviewedPath = `${detailPath}/assignments/${reviewId}/verdict`;
+  const verdict = { verdict: "review_dismissed", reasonTags: ["误判"], note: "已有覆盖" };
+  const stored = await post(reviewedPath, verdict, "review-verdict");
+  assert.equal(stored.status, 200);
+  const receipt = await stored.json();
+  assert.deepEqual(await (await post(reviewedPath, verdict, "review-verdict")).json(), receipt);
+  assert.equal((await post(reviewedPath, { ...verdict, note: "冲突" }, "review-verdict")).status, 409);
+  assert.deepEqual((await readState(service, taskId, 1, "succeeded")).verdict,
+    { verdict: verdict.verdict, reasonTags: verdict.reasonTags, note: verdict.note, updatedAt: receipt.updatedAt });
+  assert.deepEqual(await (await post("/api/tasks/reviewable", input, "auto-review")).json(), { taskId, assignmentId });
+  const unmounted = await post(`${detailPath}/assignments/${assignmentId}/review`,
+    { context: { pinIds: ["explicit-rubric"] } }, "review-disabled-pin");
+  assert.equal(unmounted.status, 422);
+  assert.equal((await unmounted.json()).errorCode, "CONTEXT_PIN_INVALID");
+});
+
+test("只配置兜底审稿工具时，界面默认选择与手动审稿省略工具一致", async t => {
+  const config = await fixture(t);
+  config.tools = [...config.tools, { id: "three", name: "Three", command: process.execPath, args: [] }];
+  config.review = { fallbackToolId: "three", toolOverrides: { three: { modelId: "custom", reasoningEffort: "high" } } };
+  const service = await launch(config, { execute: async (tool, options) => ({
+    text: JSON.stringify([tool.id, options.settings?.modelId, options.settings?.reasoningEffort]),
+  }) });
+  t.after(() => service.close());
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  const { defaultReviewTool } = await import("../../web/src/review-client.js");
+  assert.equal(defaultReviewTool(bootstrap.reviewDefaults, bootstrap.tools, "one"), "three");
+  const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+  const submitted = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "原派发" }, "original");
+  assert.equal(submitted.status, 201);
+  const { taskId, assignmentId } = await submitted.json();
+  await readState(service, taskId, 0, "succeeded");
+  const review = await service.request(`/api/tasks/${taskId}/assignments/${assignmentId}/review`, {}, "default-review", binding);
+  assert.equal(review.status, 201);
+  const completed = await readState(service, taskId, 1, "succeeded");
+  assert.deepEqual(JSON.parse(completed.result.text), ["three", "custom", "high"]);
+});
+
+test("自动审稿只走 reviewable，覆写模型后不沿用其他模型的强度，预算不足不可忽略固定项", async t => {
+  const config = await fixture(t);
+  const root = join(dirname(config.databasePath), "memory");
+  await mkdir(join(root, "system"), { recursive: true });
+  await writeFile(join(root, "system", "USER.md"), "必须挂载的审稿固定条目。\n");
+  config.memory = { root, readOnly: true, tokenBudget: 0 };
+  config.review = { defaultToolId: "two", modelId: "quick", reasoningEffort: "low",
+    toolOverrides: { two: { modelId: "standard", reasoningEffort: "medium" } } };
+  const reviewerSettings: unknown[] = [];
+  const service = await launch(config, { execute: async (tool, options) => {
+    if (tool.id === "two") reviewerSettings.push([options.settings?.modelId, options.settings?.reasoningEffort]);
+    return { text: "PASS" };
+  } });
+  t.after(() => service.close());
+  const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+  const binding = { "x-windrose-expected-workstation": workstationUuid };
+  const post = (path: string, value: object, key: string) => service.request(path, value, key, binding);
+  const input = { projectId: "test", toolId: "one", instruction: "生成待审结果", context: { enabled: false },
+    autoReview: { toolId: "two", modelId: "think" } };
+  const previewPath = "/api/context/preview";
+  const contextPath = "/api/tasks/context";
+  const reviewable = "/api/tasks/reviewable";
+  assert.equal((await post(contextPath, input, "legacy-context")).status, 400);
+  const missing = await service.request("/api/commands/legacy-context", undefined, undefined, binding);
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).errorCode, "COMMAND_RECEIPT_MISSING");
+  assert.equal((await post(previewPath, { target: contextPath, input }, "old-preview")).status, 400);
+  const preview = await post(previewPath, { target: reviewable, input }, "preview");
+  assert.equal(preview.status, 200);
+  const { previewDigest } = await preview.json();
+  assert.match(previewDigest, /^[a-f0-9]{64}$/);
+  const submitted = await post(reviewable, { ...input, context: { ...input.context, previewDigest } }, "legacy-context");
+  assert.equal(submitted.status, 201);
+  const { taskId, assignmentId } = await submitted.json();
+  await readState(service, taskId, 1, "succeeded");
+  assert.deepEqual(reviewerSettings, [["think", undefined]]);
+  const reviewPath = `/api/tasks/${taskId}/assignments/${assignmentId}/review`;
+  const items = await (await service.request("/api/memory/items")).json();
+  const pin = items.items.find((item: { path: string }) => item.path === "system/USER.md").id;
+  const invalid = await post(reviewPath, { context: { pinIds: [pin] } }, "manual-review");
+  assert.equal(invalid.status, 422);
+  assert.equal((await invalid.json()).errorCode, "CONTEXT_PIN_INVALID");
+  assert.equal((await post(reviewPath, { modelId: "think", reasoningEffort: "high" }, "manual-review")).status, 201);
+  await readState(service, taskId, 2, "succeeded");
+  assert.deepEqual(reviewerSettings, [["think", undefined], ["think", "high"]]);
+});
+
+test("远端代理转发绑定的审稿和裁决并保留幂等键", async t => {
+  const target = await launch(await fixture(t), { execute: async tool =>
+    ({ text: tool.id === "two" ? "**PASS**（可采纳）" : "原始交付", sessionId: tool.id }) });
+  t.after(() => target.close());
+  const { workstationUuid } = await (await target.request("/api/bootstrap")).json();
+  const forwarded: { path: string; key?: string }[] = [];
+  const gateway = await gatewayFixture(t, async (request, response) => {
+    const path = request.url!.slice("/w/pc".length);
+    const key = request.headers["idempotency-key"] as string | undefined;
+    forwarded.push({ path, key });
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const result = await fetch(target.host + path, { method: request.method, headers: {
+      ...(request.method === "POST" ? { Origin: target.host, "Content-Type": "application/json" } : {}),
+      ...(key ? { "Idempotency-Key": key } : {}),
+      ...(request.headers["x-windrose-expected-workstation"] ?
+        { "x-windrose-expected-workstation": String(request.headers["x-windrose-expected-workstation"]) } : {}),
+    }, body: request.method === "POST" ? Buffer.concat(chunks) : undefined });
+    gatewayJson(response, result.status, await result.json());
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const local = await launch(config);
+  t.after(() => local.close());
+  const { headers } = await readWorkspaceBinding(local.host);
+  const root = `/w/pc/api/workstations/${workstationUuid}/api`;
+  const post = (path: string, value: object, key: string) =>
+    local.request(root + path, value, key, { ...headers, Origin: local.host });
+  const delivered = await post("/tasks/reviewable",
+    { projectId: "test", toolId: "one", instruction: "发布待审文本" }, "relay-review-source");
+  assert.equal(delivered.status, 201);
+  const { taskId, assignmentId } = await delivered.json();
+  await readState(target, taskId, 0, "succeeded");
+  const source = `/tasks/${taskId}/assignments/${assignmentId}`;
+  const first = await post(source + "/review", { instruction: "核对准确性" }, "relay-review");
+  assert.equal(first.status, 201);
+  const review = await first.json();
+  assert.deepEqual(await (await post(source + "/review", { instruction: "核对准确性" }, "relay-review")).json(), review);
+  assert.equal((await readState(target, taskId, 1, "succeeded")).review.evidenceKind, "text_only");
+  assert.equal((await post(source + "/verdict", { verdict: "accepted" }, "relay-verdict")).status, 200);
+  assert.deepEqual(forwarded.slice(-3).map(item => item.key), ["relay-review", "relay-review", "relay-verdict"]);
+  assert.deepEqual(forwarded.slice(-3).map(item => item.path.split("/").at(-1)), ["review", "review", "verdict"]);
+});
+
+test("服务恢复待入队自动审稿，项目归档时回补一次原派发推送", async t => {
+  for (const archived of [false, true]) {
+    await t.test(archived ? "归档后回补" : "恢复后入队", async t => {
+      const config = await fixture(t);
+      config.pushVapidSubject = "mailto:operator@example.test";
+      const store = new Store(config.databasePath);
+      let source: ReturnType<Store["createTask"]>;
+      try {
+        store.push.subscribe({ endpoint: "https://example.test/push", label: "测试设备", keys: { p256dh: "test", auth: "test" } });
+        source = store.createTask("test", "one", "恢复审稿的原派发", undefined, undefined, undefined, undefined,
+          undefined, undefined, { toolId: "two" });
+        assert.equal(store.succeed(source.assignmentId, "关停前已经交付"), true);
+        assert.equal(store.push.hasEvents(), false);
+        if (archived) store.setProjectArchived("test", true);
+      } finally {
+        store.close();
+      }
+      const pushes: string[] = [];
+      let reviewRuns = 0;
+      const service = await launch(config, {
+        execute: async tool => {
+          assert.equal(tool.id, "two");
+          reviewRuns++;
+          return { text: "## 结论\nPASS" };
+        },
+        sendPush: async (_delivery, event) => {
+          assert.equal(event.type, "succeeded");
+          pushes.push(event.assignmentId);
+          return 201;
+        },
+      });
+      t.after(() => service.close());
+      const path = `/api/tasks/${source.taskId}`;
+      for (let attempt = 0; attempt < 100 && pushes.length === 0; attempt++) await delay(20);
+      const { assignments } = await (await service.request(path)).json();
+      assert.equal(assignments[0].state, "succeeded");
+      if (archived) {
+        assert.equal(assignments.length, 1);
+        assert.equal(assignments[0].reviewPlan.status, "failed");
+        assert.match(assignments[0].reviewPlan.failureReason, /归档/);
+        assert.deepEqual(pushes, [source.assignmentId]);
+        assert.equal(reviewRuns, 0);
+      } else {
+        assert.equal(assignments.length, 2);
+        assert.equal(assignments[0].reviewPlan.status, "enqueued");
+        assert.equal(assignments[1].review.triggerKind, "auto");
+        assert.deepEqual(pushes, [assignments[1].assignmentId]);
+        assert.equal(reviewRuns, 1);
+      }
+    });
+  }
+});
+
+test("工作机正常关停中断自动审稿，重开主库后仍有原派发推送", async t => {
+  const config = await fixture(t);
+  config.pushVapidSubject = "mailto:operator@example.test";
+  const seed = new Store(config.databasePath);
+  let source: ReturnType<Store["createTask"]>;
+  try {
+    seed.push.subscribe({ endpoint: "https://example.test/push", label: "测试设备", keys: { p256dh: "test", auth: "test" } });
+    source = seed.createTask("test", "one", "原派发已交付", undefined, undefined, undefined, undefined,
+      undefined, undefined, { toolId: "two" });
+    seed.succeed(source.assignmentId, "已交付的结果");
+  } finally {
+    seed.close();
+  }
+  const running = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (tool, options) => {
+    assert.equal(tool.id, "two");
+    options.onReady?.();
+    running.resolve();
+    await delay(60_000, undefined, { signal: options.signal, ref: false });
+    assert.fail("审稿未被停止");
+  }, sendPush: async () => assert.fail("推送应在工作机重启后发送") });
+  try {
+    await Promise.race([running.promise, delay(4_000, undefined, { ref: false }).then(() => assert.fail("未开始审稿"))]);
+  } finally {
+    await service.close();
+  }
+  const restored = new Store(config.databasePath);
+  try {
+    restored.recover();
+    const assignments = restored.taskDetail(source.taskId).assignments;
+    assert.deepEqual(assignments.map(item => item.state), ["succeeded", "interrupted"]);
+    const event = restored.push.nextDelivery(Date.now())!;
+    assert.equal(event.type, "succeeded");
+    assert.equal(event.assignmentId, source.assignmentId);
+    restored.push.finish(event.eventId, event.subscriptionId);
+    assert.equal(restored.push.nextDelivery(Date.now()), undefined);
+  } finally {
+    restored.close();
+  }
+});
+
+test("手动审稿校验固定记忆，取证排除工作机凭据及其文件别名", async t => {
+  const config = await fixture(t);
+  const cwd = join(config.projects[0].cwd, "project");
+  await mkdir(cwd);
+  config.projects[0].cwd = cwd;
+  const root = join(dirname(config.databasePath), "memory");
+  await mkdir(join(root, "system"), { recursive: true });
+  await writeFile(join(root, "system", "USER.md"), "记忆红线：审稿结论应有证据。\n");
+  config.memory = { root, readOnly: true };
+  const credentialsFile = join(cwd, "credentials.json");
+  config.remoteWorkstations = { origin: "https://workstation.example.test", credentialsFile };
+  const git = promisify(execFile);
+  await git("git", ["init", "-q"], { cwd });
+  await git("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "initial"], { cwd });
+  await writeFile(credentialsFile, "合成凭据测试标记\n", { mode: 0o600 });
+  await link(credentialsFile, join(cwd, "alias.json"));
+  await writeFile(join(cwd, "actual.txt"), "正常证据\n");
+
+  const service = await launch(config, { execute: async () => ({ text: "已交付" }) });
+  t.after(() => service.close());
+  const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+  const binding = { "x-windrose-expected-workstation": workstationUuid };
+  const result = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "测试审稿证据" },
+    "private-review-source", binding);
+  assert.equal(result.status, 201);
+  const { taskId, assignmentId } = await result.json();
+  await readState(service, taskId, 0, "succeeded");
+  const path = `/api/tasks/${taskId}/assignments/${assignmentId}/review`;
+  const invalid = await service.request(path, { context: { pinIds: ["missing-memory"] } }, "private-review", binding);
+  assert.equal(invalid.status, 422);
+  assert.equal((await invalid.json()).errorCode, "CONTEXT_PIN_INVALID");
+  const valid = await service.request(path, {}, "private-review", binding);
+  assert.equal(valid.status, 201);
+  const reviewId = (await valid.json()).assignmentId;
+  const frozen = await (await service.request(`/api/tasks/${taskId}/assignments/${reviewId}/context`)).json();
+  assert.match(frozen.compiledPrompt, /正常证据/);
+  assert.match(frozen.compiledPrompt, /记忆红线/);
+  assert.doesNotMatch(frozen.compiledPrompt, /credentials\.json|alias\.json|合成凭据测试标记/);
+});

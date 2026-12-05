@@ -27,6 +27,7 @@ import { PwaImport } from "./pwa-controls.jsx";
 import { keepDispatchDrafts, keepTextDrafts, setKeepDispatchDrafts, setKeepTextDrafts } from "./pwa-drafts.js";
 import { liveStates, statusNames } from "./task-status.js";
 import { WorkspaceContext } from "./workspace-context.js";
+import { AutoReviewControl, reviewChoice } from "./review-controls.jsx";
 import { ModelPicker } from "./dispatch-model-picker.jsx";
 
 const toolIcons = new Map([
@@ -192,7 +193,7 @@ export function DispatchForm({
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
-  feedbackStore, canReadSessionTelemetry, sourceBodyPending, canCompileContext: contextCapability, memoryAccess,
+  feedbackStore, canReadSessionTelemetry, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
   const choiceKey = task?.taskId ?? null;
@@ -216,6 +217,7 @@ export function DispatchForm({
   }));
   const choice = !task && !dispatchChoice.tool ? { ...dispatchChoice, tool: preferredTool } : dispatchChoice;
   const selectedProject = choice.project;
+  const [, refreshReviewSelection] = useState(0);
   const [modelRevision, refreshModel] = useState(0);
   const [overlay, setActiveOverlay] = useState(null);
   const [modelStatusHost, setModelStatusHost] = useState(null);
@@ -370,6 +372,18 @@ export function DispatchForm({
   const toolId = selectedToolId || pendingRecent?.toolId;
   const tool = availableTools.find(tool => tool.id === toolId);
   const toolAvailable = Boolean(tool);
+  const draftReview = drafts.current.get(draftKey)?.autoReview;
+  const reviewOverride = draftReview === undefined ? recovered?.input.autoReview : draftReview;
+  const autoReview = useMemo(() => independentReview && reviewOverride
+    ? reviewChoice(reviewDefaults, tools, toolId, reviewOverride) : null, [independentReview, reviewOverride, reviewDefaults, tools, toolId]);
+  const reviewBlocked = Boolean(reviewOverride && (!independentReview || !availableTools.some(tool => tool.id === autoReview?.toolId)));
+  function changeAutoReview(value) {
+    setDraft(drafts.current, draftKey, { autoReview: value });
+    refreshReviewSelection(revision => revision + 1);
+  }
+  useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
+    if (key === draftKey) refreshReviewSelection(revision => revision + 1);
+  }), [subscribe, draftKey]);
   const project = projects.find(project => project.id === projectId);
   const projectAvailable = Boolean(project && !project.archived && !project.directoryUnavailable);
   const { imageCapability, refresh, checking } = useImageConnection(projectAvailable ? projectId : null, tool);
@@ -539,14 +553,14 @@ export function DispatchForm({
     const settings = {
       projectId, toolId, sessionMode, sessionId, source,
       modelId: model?.modelId, reasoningEffort: model?.reasoningEffort, sessionOptions: model?.sessionOptions,
-      collectDiffs, requireImage: Boolean(recoveryNeedsImage || draft?.image),
+      autoReview: reviewOverride ?? undefined, collectDiffs, requireImage: Boolean(recoveryNeedsImage || draft?.image),
       material: Object.values(savedMaterial).some(Boolean) ? savedMaterial : undefined,
     };
     if (draft?.instruction || (!task && selectedProject !== preferredProject) || choice.tool !== preferredTool ||
         (recovered?.toolId && recovered.toolId !== preferredTool) || sessionMode !== defaultSessionMode || sessionId ||
         (!automaticResume && source) || settings.modelId || settings.reasoningEffort ||
         Object.values(settings.sessionOptions ?? {}).some(Boolean) || settings.collectDiffs ||
-        settings.requireImage || settings.material) return settings;
+        settings.requireImage || settings.material || settings.autoReview) return settings;
   }
 
   const currentDraftSettings = keepDispatch ? JSON.stringify(draftSettings(drafts.current.get(draftKey))) : undefined;
@@ -764,7 +778,7 @@ export function DispatchForm({
     // Imports may retain CRLF in the draft map. Match the textarea value read on submit.
     const instruction = draftInstruction.replace(/\r\n?/gu, "\n");
     return serializeContextRequest(dispatchRequest(instruction, previewSessionId, previewModel));
-  }, [canCompileContext, draftInstruction, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
+  }, [canCompileContext, autoReview, reviewBlocked, draftInstruction, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
     missingRecentSession, materialBlocked, toolId, projectId, task?.taskId, task?.objective, task?.version,
     selectedResult?.resultId, selectedResult?.text, sourceRange?.start, sourceRange?.end, materialPayload, material.formatted,
     collectDiffs, entry?.assignmentId, automaticResume, forkRequested, dispatchSource?.forkFromAssignmentId,
@@ -799,7 +813,7 @@ export function DispatchForm({
   }
 
   function dispatchRequest(instruction, selectedSessionId, settings) {
-    if (!projectAvailable || !toolAvailable || missingSource || missingRecentSession || materialBlocked || !instruction?.trim()) return null;
+    if (!projectAvailable || !toolAvailable || reviewBlocked || missingSource || missingRecentSession || materialBlocked || !instruction?.trim()) return null;
     const fields = { toolId, instruction };
     if (!task) fields.projectId = projectId;
     if (selectedResult) fields.sourceResultId = selectedResult.resultId;
@@ -826,9 +840,12 @@ export function DispatchForm({
     const actionPath = automaticResume ? "/recent"
       : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
     const base = task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks";
-    if (!canCompileContext) return { target: base, fields };
-    fields.context = { enabled, pinIds, excludeIds };
-    return { target: base + "/context", fields };
+    if (canCompileContext) fields.context = { enabled, pinIds, excludeIds };
+    if (autoReview) {
+      fields.autoReview = { ...autoReview, modelId: autoReview.modelId?.trim() || undefined,
+        reasoningEffort: autoReview.reasoningEffort?.trim() || undefined };
+    }
+    return { target: base + (autoReview ? "/reviewable" : canCompileContext ? "/context" : ""), fields };
   }
 
   function readDispatch(element) {
@@ -942,6 +959,12 @@ export function DispatchForm({
         <button className="quiet" type="button" onClick={continueRecent} disabled={busy}>继续最新会话</button>
       </> : waitingForRecent ? "等待最近一轮确认会话，也可手动选择会话方式。" : "暂无可续会话，请选择会话方式。"}</p>}
       {!!importFiles?.length && importControl}
+      {reviewBlocked && <InlineNotice>
+        {independentReview ? "所选审稿工具不可用。请改选工具或关闭自动审稿。"
+          : "当前工作机不支持草稿中的自动审稿。请确认是否移除后再发送。"}
+        {!independentReview && <button type="button" className="quiet" disabled={busy}
+          onClick={() => changeAutoReview(null)}>移除自动审稿</button>}
+      </InlineNotice>}
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
       {!task && <div className="dispatch-targets">
         {targetControl}
@@ -970,7 +993,11 @@ export function DispatchForm({
         projectId={projectAvailable ? projectId : null} busy={busy} imageCapability={imageCapability} uploadingImage={uploadingImage === draftKey}
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
         placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
-        contextControls={<>{task && picker}{sessionControls}{dispatchOptions}
+        contextControls={<>{task && picker}{sessionControls}
+          {independentReview && <AutoReviewControl defaults={reviewDefaults} tools={tools} executor={toolId}
+            value={autoReview} onToggle={enabled => changeAutoReview(enabled ? {} : null)}
+            onChange={changeAutoReview} disabled={busy || !availableTools.length} />}
+          {dispatchOptions}
           {canCompileContext && <button ref={contextTrigger} type="button" className="quiet memory-capsule"
             aria-label="打开上下文透视" aria-haspopup="dialog" disabled={busy} onClick={openInspector}>
             {contextCapsule(contextResult?.data?.summary ?? contextResult?.data?.manifest, enabled !== false)}
@@ -992,7 +1019,7 @@ export function DispatchForm({
               className="send-button composer-icon-button" aria-label={sendLabel} aria-busy={submitting || undefined}
               aria-describedby={sendHintId} aria-keyshortcuts={shortcutAria(shortcuts.dispatch, shortcuts.forceDispatch)} data-state={sendState}
               disabled={submitting || busy || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
-                (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked} />}>
+                (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked || reviewBlocked} />}>
               <SendIcon size={18} aria-hidden="true" />
             </TooltipTrigger>
             <TooltipContent>{sendHint}</TooltipContent>

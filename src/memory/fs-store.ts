@@ -411,50 +411,62 @@ function databasePrivateFiles(path: string) {
     ...sqliteSidecars.map(suffix => path + ".lock" + suffix)];
 }
 
-function containsInode(root: string, target: Stats): boolean {
+function visitInodes(root: string, device: number, visit: (inode: Stats) => boolean): boolean {
   const stack = [root];
-  const seen = new Set<string>();
+  const seen = new Set<number>();
   while (stack.length) {
     const path = stack.pop()!;
     const metadata = lstatSync(path, { throwIfNoEntry: false });
-    if (!metadata || metadata.isSymbolicLink()) continue;
-    if (metadata.dev === target.dev && metadata.ino === target.ino) return true;
-    if (!metadata.isDirectory() || metadata.dev !== target.dev) continue;
-    const identity = `${metadata.dev}:${metadata.ino}`;
-    if (seen.has(identity)) continue;
-    seen.add(identity);
+    if (!metadata || metadata.isSymbolicLink() || metadata.dev !== device) continue;
+    if (visit(metadata)) return true;
+    if (!metadata.isDirectory() || seen.has(metadata.ino)) continue;
+    seen.add(metadata.ino);
     for (const entry of readdirSync(path)) stack.push(join(path, entry));
   }
   return false;
 }
 
-export function isMemoryPrivateFile(configs: EffectiveMemoryConfig[], filename: string, info?: Stats) {
+export function isMemoryPrivateFile(configs: EffectiveMemoryConfig[], filename: string, info?: Stats, hardLinks?: Map<number, Set<number>>) {
   const candidate = resolve(filename);
   const realCandidate = canonicalPath(candidate);
   const metadata = info ?? statSync(candidate, { throwIfNoEntry: false });
   const spellings = [candidate, realCandidate];
+  const linked = metadata && metadata.nlink > 1 ? metadata : undefined;
+  const cached = linked && hardLinks?.get(linked.dev);
+  if (linked && cached?.has(linked.ino)) return true;
+  const collected = linked && hardLinks && !cached ? new Set<number>() : undefined;
+  // A capture can reuse every protected inode on this device. Static requests still short-circuit.
+  function inspect(entry: Stats) {
+    if (collected) {
+      if (entry.nlink > 1) collected.add(entry.ino);
+      return false;
+    }
+    return entry.ino === linked?.ino;
+  }
   for (const config of configs) {
     for (const root of [config.root, config.backupsPath]) {
       const realRoot = canonicalPath(root);
       if (spellings.some(path => pathInside(root, path) || pathInside(realRoot, path))) return true;
-      if (metadata && metadata.nlink > 1 && containsInode(realRoot, metadata)) return true;
+      if (linked && !cached && visitInodes(realRoot, linked.dev, inspect)) return true;
     }
     for (const path of databasePrivateFiles(config.indexDatabasePath)) {
       if (spellings.includes(path) || spellings.includes(canonicalPath(path))) return true;
-      if (!metadata || metadata.nlink < 2) continue;
+      if (!linked || cached) continue;
       const indexStat = statSync(path, { throwIfNoEntry: false });
-      if (indexStat?.dev === metadata.dev && indexStat.ino === metadata.ino) return true;
+      if (indexStat?.dev === linked.dev && inspect(indexStat)) return true;
     }
     if (config.indexDatabasePath === ":memory:") continue;
-    for (const parent of [dirname(config.indexDatabasePath), canonicalPath(dirname(config.indexDatabasePath))]) {
+    for (const parent of new Set([dirname(config.indexDatabasePath), canonicalPath(dirname(config.indexDatabasePath))])) {
       const prefix = indexTempPrefix(config.indexDatabasePath);
       if (spellings.some(path => relative(parent, path).split(sep)[0].startsWith(prefix))) return true;
-      if (!metadata || metadata.nlink < 2) continue;
+      if (!linked || cached) continue;
       if (!lstatSync(parent, { throwIfNoEntry: false })?.isDirectory()) continue;
       for (const entry of readdirSync(parent)) {
-        if (entry.startsWith(prefix) && containsInode(join(parent, entry), metadata)) return true;
+        if (entry.startsWith(prefix) && visitInodes(join(parent, entry), linked.dev, inspect)) return true;
       }
     }
   }
-  return false;
+  if (!linked || !collected || !hardLinks) return false;
+  hardLinks.set(linked.dev, collected);
+  return collected.has(linked.ino);
 }

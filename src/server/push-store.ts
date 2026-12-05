@@ -24,9 +24,11 @@ const eventTtlMs = 60 * 60 * 1000;
 
 export class PushStore {
   private readonly db: DatabaseSync;
+  private readonly enabled: boolean;
 
   constructor(db: DatabaseSync, enabled: boolean) {
     this.db = db;
+    this.enabled = enabled;
     db.exec(`
       CREATE TABLE IF NOT EXISTS push_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), public_key TEXT NOT NULL, private_key TEXT NOT NULL
@@ -57,20 +59,42 @@ export class PushStore {
       return;
     }
     // The connection-local trigger keeps rollbacks to binaries without a sender from collecting events.
+    const interruptedReviewSource = `(SELECT p.source_assignment_id FROM main.assignment_review_plans p
+      WHERE p.review_assignment_id = NEW.id AND p.status = 'enqueued')`;
+    const assignmentId = `CASE WHEN NEW.state = 'interrupted' THEN ${interruptedReviewSource} ELSE NEW.id END`;
+    const eventType = "CASE WHEN NEW.state = 'interrupted' THEN 'succeeded' ELSE NEW.state END";
     db.exec(`
       CREATE TEMP TRIGGER collect_push_event AFTER UPDATE OF state ON main.assignments
-      WHEN NEW.state IN ('succeeded', 'failed', 'needs_check') AND NEW.state <> OLD.state
+      WHEN (NEW.state IN ('succeeded', 'failed', 'needs_check')
+        OR (NEW.state = 'interrupted' AND OLD.state IN ('queued', 'starting', 'running')
+          AND ${interruptedReviewSource} IS NOT NULL))
+        AND NEW.state <> OLD.state
         AND EXISTS (SELECT 1 FROM push_subscriptions)
+        AND NOT (NEW.state = 'succeeded' AND EXISTS (
+          SELECT 1 FROM main.assignment_review_plans p
+          WHERE p.source_assignment_id = NEW.id AND p.status IN ('armed', 'pending_enqueue')
+        ))
       BEGIN
         INSERT INTO push_events (id, assignment_id, type, expires_at)
-          VALUES (lower(hex(randomblob(16))), NEW.id, NEW.state,
+          VALUES (lower(hex(randomblob(16))), ${assignmentId}, ${eventType},
             CAST(unixepoch('subsec') * 1000 AS INTEGER) + ${eventTtlMs})
           ON CONFLICT (assignment_id, type) DO NOTHING;
         INSERT OR IGNORE INTO push_deliveries (event_id, subscription_id)
           SELECT e.id, s.id FROM push_events e CROSS JOIN push_subscriptions s
-          WHERE e.assignment_id = NEW.id AND e.type = NEW.state;
+          WHERE e.assignment_id = ${assignmentId} AND e.type = ${eventType};
       END;
     `);
+  }
+
+  // The caller updates the suppressed plan and restores its terminal event in the same transaction.
+  enqueueTerminalFallback(assignmentId: string, type: TerminalPushEvent["type"]) {
+    if (!this.enabled) return;
+    this.db.prepare(`INSERT INTO push_events (id, assignment_id, type, expires_at)
+      SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM push_subscriptions)
+      ON CONFLICT (assignment_id, type) DO NOTHING`).run(randomUUID(), assignmentId, type, Date.now() + eventTtlMs);
+    this.db.prepare(`INSERT OR IGNORE INTO push_deliveries (event_id, subscription_id)
+      SELECT e.id, s.id FROM push_events e CROSS JOIN push_subscriptions s
+      WHERE e.assignment_id = ? AND e.type = ?`).run(assignmentId, type);
   }
 
   identity(generate: () => PushKeys): PushKeys {

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { serviceConfigPath } from "../src/config-path.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "../src/memory/config.ts";
-import { createContextSnapshotCompiler, repeatedPinReason } from "../src/memory/context-compiler.ts";
+import { createContextSnapshotCompiler, repeatedPinReason, reviewKindExcludedReason } from "../src/memory/context-compiler.ts";
 import { memoryRootPath } from "../src/memory/fs-store.ts";
 import { MemoryIndexer } from "../src/memory/indexer.ts";
 import { getProjectIdentity } from "../src/memory/project-key.ts";
@@ -42,6 +42,17 @@ export type EvalStatsReport = {
     totalPinRequests: number;
   };
   dreaming: { approve: number; reject: number; abandoned: number; acceptanceRate: number | null };
+  verdicts?: {
+    eligibleTasks: number; annotatedTasks: number; taskCoverage: number | null;
+    eligibleAssignments: number; annotatedAssignments: number; assignmentCoverage: number | null;
+    distribution: { accepted: number; revised: number; rejected: number; review_dismissed: number };
+    acceptanceRate: number | null;
+    reviews: {
+      total: number; completed: number; conclusions: { PASS: number; CONCERNS: number; BLOCK: number };
+      reworked: number; reworkRate: number | null; dismissed: number; dismissalRate: number | null;
+      worktreeWarnings: number;
+    };
+  };
 };
 
 export type GoldenCase = {
@@ -176,7 +187,8 @@ function contextEvidence(db: DatabaseSync) {
 }
 
 function exclusions(manifest: ContextManifest) {
-  return (manifest.filtered.excluded ?? []).filter(item => item.reason !== repeatedPinReason);
+  return (manifest.filtered.excluded ?? []).filter(item =>
+    item.reason !== repeatedPinReason && item.reason !== reviewKindExcludedReason);
 }
 
 function pinRequests(manifest: ContextManifest, mounted: number) {
@@ -216,10 +228,73 @@ function summarizeGroup(group: Cohort): GroupStats {
   };
 }
 
+function collectVerdictStats(db: DatabaseSync, cutoff: string | null): EvalStatsReport["verdicts"] {
+  if (!hasTable(db, "assignment_verdicts") || !hasTable(db, "assignment_reviews")) return;
+  const params = cutoff ? [cutoff] : [];
+  const cohort = cutoff ? "AND t.created_at >= ?" : "";
+  const { eligibleTasks, annotatedTasks, eligibleAssignments, annotatedAssignments, accepted, revised, rejected,
+    review_dismissed } = db.prepare(`
+    SELECT count(DISTINCT t.id) AS eligibleTasks,
+      count(DISTINCT t.id) FILTER (WHERE v.assignment_id IS NOT NULL) AS annotatedTasks,
+      count(*) AS eligibleAssignments, count(v.assignment_id) AS annotatedAssignments,
+      count(*) FILTER (WHERE v.verdict = 'accepted') AS accepted,
+      count(*) FILTER (WHERE v.verdict = 'revised') AS revised,
+      count(*) FILTER (WHERE v.verdict = 'rejected') AS rejected,
+      count(*) FILTER (WHERE v.verdict = 'review_dismissed') AS review_dismissed
+    FROM assignments a JOIN tasks t ON t.id = a.task_id
+    LEFT JOIN assignment_verdicts v ON v.assignment_id = a.id
+    WHERE a.state = 'succeeded' ${cohort}`).get(...params)! as Record<string, number>;
+  const reworkReceipts = ["command_receipts", "archived_command_receipts"].filter(table => hasTable(db, table))
+    .map(table => `
+      SELECT body ->> '$.reviewAssignmentId' AS assignment_id FROM ${table}
+      WHERE status = 200 AND CASE WHEN json_valid(body) THEN body ->> '$.verdict' = 'revised' ELSE 0 END
+    `).join(" UNION ALL ");
+  const reworkedReviews = reworkReceipts || "SELECT NULL AS assignment_id WHERE 0";
+  const { total, completed, PASS, CONCERNS, BLOCK, reworked, dismissed, worktreeWarnings } = db.prepare(`
+    WITH reworked_reviews AS (SELECT DISTINCT assignment_id FROM (${reworkedReviews}))
+    SELECT count(*) AS total, count(*) FILTER (WHERE a.state = 'succeeded') AS completed,
+      count(*) FILTER (WHERE r.parsed_verdict = 'PASS') AS PASS,
+      count(*) FILTER (WHERE r.parsed_verdict = 'CONCERNS') AS CONCERNS,
+      count(*) FILTER (WHERE r.parsed_verdict = 'BLOCK') AS BLOCK,
+      count(reworked.assignment_id) AS reworked,
+      count(*) FILTER (WHERE a.state = 'succeeded' AND review_verdict.verdict = 'review_dismissed') AS dismissed,
+      count(*) FILTER (WHERE r.worktree_mutated = 1) AS worktreeWarnings
+    FROM assignment_reviews r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
+    LEFT JOIN reworked_reviews reworked ON reworked.assignment_id = r.assignment_id
+    LEFT JOIN assignment_verdicts review_verdict ON review_verdict.assignment_id = r.assignment_id
+    WHERE 1 = 1 ${cohort}`).get(...params)! as Record<string, number>;
+  const rate = (count: number, population: number) => population ? round(count / population, 4) : null;
+  return {
+    eligibleTasks, annotatedTasks, taskCoverage: rate(annotatedTasks, eligibleTasks),
+    eligibleAssignments, annotatedAssignments, assignmentCoverage: rate(annotatedAssignments, eligibleAssignments),
+    distribution: { accepted, revised, rejected, review_dismissed },
+    acceptanceRate: rate(accepted, accepted + revised + rejected),
+    reviews: {
+      total, completed, conclusions: { PASS, CONCERNS, BLOCK }, reworked, reworkRate: rate(reworked, completed),
+      dismissed, dismissalRate: rate(dismissed, completed), worktreeWarnings,
+    },
+  };
+}
+
+export function exportVerdictSamples(db: DatabaseSync, limit = 50, days?: number, now = Date.now()) {
+  if (!hasTable(db, "assignment_verdicts") || !hasTable(db, "assignment_reviews") || limit <= 0) return [];
+  const cutoff = days === undefined ? null : new Date(now - days * 86_400_000).toISOString();
+  return db.prepare(`
+    SELECT a.id AS assignmentId, t.id AS taskId, t.project_id AS projectId, a.tool_id AS toolId,
+      r.source_assignment_id AS sourceAssignmentId, r.parsed_verdict AS parsedVerdict,
+      v.verdict, v.reason_tags AS reasonTags, v.note, v.updated_at AS updatedAt
+    FROM assignment_verdicts v JOIN assignments a ON a.id = v.assignment_id JOIN tasks t ON t.id = a.task_id
+    LEFT JOIN assignment_reviews r ON r.assignment_id = a.id
+    WHERE (json_array_length(v.reason_tags) > 0 OR length(trim(v.note)) > 0) ${cutoff ? "AND t.created_at >= ?" : ""}
+    ORDER BY v.updated_at DESC, v.assignment_id LIMIT ?`).all(...(cutoff ? [cutoff, limit] : [limit]))
+    .map(({ reasonTags, ...row }) => ({ ...row, reasonTags: JSON.parse(String(reasonTags)) as string[] }));
+}
+
 export function collectStats(db: DatabaseSync, options: { days?: number; now?: number } = {}): EvalStatsReport {
   const cutoff = options.days !== undefined
     ? new Date((options.now ?? Date.now()) - options.days * 86_400_000).toISOString() : null;
   const evidence = contextEvidence(db);
+  const verdicts = collectVerdictStats(db, cutoff);
   const metricsAvailable = evidence.available && tableColumns(db, "assignment_metrics").has("failure_stage");
   const rows = db.prepare(`
     SELECT a.task_id AS taskId, a.state, length(a.instruction) AS instructionChars,
@@ -355,6 +430,7 @@ export function collectStats(db: DatabaseSync, options: { days?: number; now?: n
       abandoned,
       acceptanceRate: approve + reject ? round(approve / (approve + reject), 4) : null,
     },
+    ...(verdicts ? { verdicts } : {}),
   };
 }
 
@@ -728,6 +804,18 @@ export function formatStatsMarkdown(report: EvalStatsReport) {
     "## Dreaming 提案采纳率",
     `- 批准：${report.dreaming.approve} · 驳回：${report.dreaming.reject} · 搁置：${report.dreaming.abandoned} · 采纳率：${percent(report.dreaming.acceptanceRate)}`,
   ];
+  if (report.verdicts) {
+    const { verdicts } = report;
+    const { distribution, reviews } = verdicts;
+    lines.push(
+      "",
+      "## 裁决与审稿统计",
+      `- 有裁决的任务 ${verdicts.annotatedTasks}/${verdicts.eligibleTasks}（${percent(verdicts.taskCoverage)}），派发 ${verdicts.annotatedAssignments}/${verdicts.eligibleAssignments}（${percent(verdicts.assignmentCoverage)}）。分母为有成功交付的任务及成功派发。`,
+      `- 采纳 ${distribution.accepted}，需返工 ${distribution.revised}，弃用 ${distribution.rejected}。采纳率 ${percent(verdicts.acceptanceRate)}。`,
+      `- 独立审稿 ${reviews.total} 次，成功交付 ${reviews.completed} 次。PASS ${reviews.conclusions.PASS}，CONCERNS ${reviews.conclusions.CONCERNS}，BLOCK ${reviews.conclusions.BLOCK}。`,
+      `- 通过审稿卡片触发返工 ${reviews.reworked} 次（${percent(reviews.reworkRate)}，按审稿轮次去重），驳回审稿意见 ${reviews.dismissed} 次（${percent(reviews.dismissalRate)}），工作区变动告警 ${reviews.worktreeWarnings} 次。`,
+    );
+  }
   return lines.join("\n");
 }
 
@@ -809,6 +897,7 @@ function printHelp() {
     "评估使用内存索引，记忆目录只读。",
     "  stats   [--days <N>] [--json]                         L3 线上指标，按任务创建时间取样",
     "  stats   --export-overrides [--limit <N>]             导出当前新会话自动召回的黄金集素材（JSON）",
+    "  stats   --export-verdicts [--days <N>] [--limit <N>] 导出带理由的裁决样本（JSON）",
     "  replay  [--limit <N>] [--project <id>] [--tool <id>] [--threshold <0..1>] [--memory-root <dir>] [--json]",
     "                                                       L2a 用历史指令测试当前新会话策略（零 API 费用）",
     "  golden  --file <golden.json> [--memory-root <dir>] [--threshold <0..1>] [--json]",
@@ -831,6 +920,7 @@ function run() {
       file: { type: "string" },
       "memory-root": { type: "string" },
       "export-overrides": { type: "boolean" },
+      "export-verdicts": { type: "boolean" },
       json: { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
@@ -848,8 +938,11 @@ function run() {
     const limit = parseOptionalNumber(values.limit, "limit", 1, 500, true);
     const db = openReadOnlyDb(config.databasePath);
     try {
-      if (values["export-overrides"]) {
-        console.log(JSON.stringify({ cases: exportOverrideCases(db, limit ?? 50) }, null, 2));
+      if (values["export-overrides"] || values["export-verdicts"]) {
+        console.log(JSON.stringify({
+          ...(values["export-overrides"] ? { cases: exportOverrideCases(db, limit ?? 50) } : {}),
+          ...(values["export-verdicts"] ? { verdicts: exportVerdictSamples(db, limit ?? 50, days) } : {}),
+        }, null, 2));
         return;
       }
       const report = collectStats(db, { days });

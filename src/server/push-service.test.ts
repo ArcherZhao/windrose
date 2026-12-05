@@ -29,6 +29,7 @@ async function fixture(t: TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   return {
     port: 0, timeoutMs: 2000, databasePath: join(directory, "workstation.sqlite"),
+    memory: { enabled: false },
     projects: [{ id: "p", name: "Project", cwd: directory }],
     tools: [{ id: "t", name: "Tool", command: process.execPath, args: [] }],
   } satisfies ServiceConfig;

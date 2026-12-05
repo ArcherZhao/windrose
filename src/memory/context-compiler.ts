@@ -1,7 +1,7 @@
 import { handoffPromptByteLimit } from "../handoff.ts";
 import { RequestError } from "../server/request-error.ts";
 import type { EffectiveMemoryConfig } from "./config.ts";
-import { assembleSections, renderContextSection, type ContextSection } from "./dialects.ts";
+import { assembleReviewSections, assembleSections, renderContextSection, type ContextSection } from "./dialects.ts";
 import { contentHash, readMemoryFile } from "./fs-store.ts";
 import type { MemoryIndexer } from "./indexer.ts";
 import { renderTaskWorkingState } from "./l1-projector.ts";
@@ -12,7 +12,10 @@ import type { CompiledContext, CompileContextInput, ContextItem, ContextManifest
   MemoryProject, MemoryScope, ProjectIdentity, TaskWorkingState } from "./types.ts";
 
 const staticOrder = ["USER", "CONVENTIONS", "REPO_AGENTS", "GLOSSARY"];
+const reviewStaticOrder = ["USER", "PREFERENCES", "CONVENTIONS", "REPO_AGENTS", "GLOSSARY"];
+const reviewMemoryKinds = new Set(["pitfall", "decision", "preference"]);
 export const repeatedPinReason = "原会话已挂载此版本";
+export const reviewKindExcludedReason = "审稿模式不召回此类记忆";
 const reasonMessages: Record<string, string> = {
   archived: "已归档",
   superseded: "已替代",
@@ -24,13 +27,13 @@ const baseRecord = { confidence: 1, validFrom: null, validUntil: null, supersede
 type RenderedSection = { body: string; bytes: number; tokens: number; tokensWithSeparator: number };
 const renderedSections = new WeakMap<MemoryItem, Map<string, RenderedSection>>();
 
-function renderSection(item: MemoryItem, toolId: string) {
-  const dialect = toolId === "codex" ? "codex" : "markdown";
+function renderSection(item: MemoryItem, toolId: string, review: boolean) {
+  const dialect = toolId === "codex" ? "codex" : review ? "markdown-review" : "markdown";
   let entries = renderedSections.get(item);
   if (!entries) renderedSections.set(item, entries = new Map());
   let rendered = entries.get(dialect);
   if (!rendered) {
-    const body = renderContextSection(item, toolId);
+    const body = renderContextSection(item, toolId, review);
     rendered = { body, bytes: Buffer.byteLength(body), tokens: estimateTokens(body), tokensWithSeparator: estimateTokens(body + "\n\n") };
     entries.set(dialect, rendered);
   }
@@ -43,7 +46,7 @@ function asContextItem(item: MemoryItem, tokens: number, reason?: string, pinned
   return { id: item.id, title: item.title, layer, scope: item.scope, trust: item.trust,
     evidenceRefs: item.evidenceRefs, tokens, ...(exposable ? { etag: item.etag, path: item.path } : {}),
     ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
-    ...(item.staticName && staticOrder.includes(item.staticName) ? { static: true } : {}),
+    ...(item.staticName && reviewStaticOrder.includes(item.staticName) ? { static: true } : {}),
     status: item.status, ...(reason ? { reason } : {}), ...(pinned ? { pinned } : {}) };
 }
 
@@ -101,6 +104,8 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
   const context = input.context ?? {};
   const enabled = context.enabled !== false;
   const delta = input.mode === "resume" || input.mode === "fork";
+  const review = input.mode === "review";
+  const staticNames = review ? reviewStaticOrder : staticOrder;
   const filtered = { lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [], excluded: [] } as ContextManifest["filtered"];
   const manifest: ContextManifest = { mode: input.mode, enabled, included: [], filtered, warnings: [],
     memoryTokenBudget: config.tokenBudget, memoryTokens: 0, protectedBytes: Buffer.byteLength(input.prompt), staticTokens: 0 };
@@ -131,9 +136,9 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
   }
   const l1 = scope ? workingMemory(state, scope) : undefined;
   if (l1) items.push(l1);
-  // General preferences are dynamic, while the static prefix obeys its fixed order.
+  // General preferences form part of the review rubric and stay dynamic elsewhere.
   for (const [i, item] of items.entries()) {
-    if (item.staticName === "PREFERENCES") items[i] = { ...item, staticName: undefined };
+    if (!review && item.staticName === "PREFERENCES") items[i] = { ...item, staticName: undefined };
   }
   const pins = new Set(context.pinIds);
   const excludes = new Set(context.excludeIds);
@@ -158,11 +163,11 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
   let skillCount = 0;
   let selectedBytes = 0;
   let envelopeBytes: number | undefined;
-  const render = (item: MemoryItem) => renderSection(item, input.toolId);
-  const isStatic = (item: MemoryItem) => Boolean(item.staticName && staticOrder.includes(item.staticName));
+  const render = (item: MemoryItem) => renderSection(item, input.toolId, review);
+  const isStatic = (item: MemoryItem) => Boolean(item.staticName && staticNames.includes(item.staticName));
   const ordered = (sections: ContextSection[]) => [...sections].sort((a, b) =>
-    (isStatic(a.item) ? staticOrder.indexOf(a.item.staticName!) : 4) -
-    (isStatic(b.item) ? staticOrder.indexOf(b.item.staticName!) : 4));
+    (isStatic(a.item) ? staticNames.indexOf(a.item.staticName!) : staticNames.length) -
+    (isStatic(b.item) ? staticNames.indexOf(b.item.staticName!) : staticNames.length));
   const add = (item: MemoryItem, quota: number, pinned: boolean) => {
     const { body, bytes, tokensWithSeparator: estimated } = render(item);
     const contextItem = asContextItem(item, estimated, undefined, pinned);
@@ -186,13 +191,16 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
 
   const eligible = retrieveMemory(index, items.filter(item => item.kind !== "task_state"),
     { query: input.query, scope, toolId: input.toolId, project: input.project, now, relations,
-      activityPaths: l1?.paths.map(path => path.toLowerCase()) ?? [], threshold: config.silenceThreshold });
+      activityPaths: [...(l1?.paths ?? []), ...(review ? input.reviewChangedPaths ?? [] : [])].map(path => path.toLowerCase()),
+      threshold: config.silenceThreshold });
   const automatic: MemoryItem[] = [];
   for (const { item, reason, detail } of eligible) {
     const { tokens } = render(item);
     if (reason === "ineffective") filtered.ineffective.push(asContextItem(item, tokens, reasonMessages[detail!]));
     else if (excludes.has(item.id)) filtered.excluded.push(asContextItem(item, tokens));
-    else if (delta && pins.has(item.id) &&
+    else if (review && !isStatic(item) && !pins.has(item.id) && !reviewMemoryKinds.has(item.kind)) {
+      filtered.excluded.push(asContextItem(item, tokens, reviewKindExcludedReason));
+    } else if (delta && pins.has(item.id) &&
       (previouslyMounted.has(`${item.id}\u0000file:${item.etag}`) ||
         item.fingerprint && previouslyMounted.has(`${item.id}\u0000item:${item.fingerprint}`))) {
       // A repeat Pin cannot duplicate a memory that is already in the native session.
@@ -204,7 +212,7 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
     else if (item.body.trim()) automatic.push(item);
   }
   if (!delta) {
-    for (const name of staticOrder) {
+    for (const name of staticNames) {
       const item = automatic.find(entry => entry.staticName === name);
       if (item) add(item, config.tokenBudget, false);
     }
@@ -213,8 +221,8 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
       if (excludes.has(l1.id)) filtered.excluded.push(asContextItem(l1, render(l1).tokens));
       else add(l1, Math.floor(remaining * 0.25), false);
     }
-    let l2 = Math.floor(remaining * 0.45);
-    let l3 = Math.floor(remaining * 0.30);
+    let l2 = Math.floor(remaining * (review ? 0.75 : 0.45));
+    let l3 = review ? 0 : Math.floor(remaining * 0.30);
     for (const item of automatic) {
       if (isStatic(item)) continue;
       if (item.kind === "skill" || item.kind === "intention") l3 -= add(item, l3, false);
@@ -224,5 +232,7 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
   const sections = ordered(selected);
   const order = new Map(sections.map(({ item }, index) => [item.id, index]));
   manifest.included.sort((left, right) => order.get(left.id)! - order.get(right.id)!);
-  return finish(assembleSections(input.toolId, delta, sections, input.prompt), projectIdentityValid ? identity : undefined);
+  const prompt = review ? assembleReviewSections(input.toolId, sections, input.prompt)
+    : assembleSections(input.toolId, delta, sections, input.prompt);
+  return finish(prompt, projectIdentityValid ? identity : undefined);
 }

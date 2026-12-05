@@ -35,6 +35,10 @@ export function rekeyWorkstation(filename: string) {
         if (db.prepare("SELECT 1 FROM assignments WHERE state IN ('queued','starting','running','needs_check')").get()) {
           throw new Error("目标副本仍有活动派发，不能重签");
         }
+        if (hasTable.get("assignment_review_plans") && db.prepare(`SELECT 1 FROM assignment_review_plans
+          WHERE status IN ('armed','pending_enqueue')`).get()) {
+          throw new Error("目标副本仍有未结清的自动审稿计划，不能重签");
+        }
         if (hasTable.get("memory_write_intents") && db.prepare(`SELECT 1 FROM memory_write_intents
           WHERE state IN ('pending','applying','needs_review')`).get()) {
           throw new Error("目标副本仍有未结清的记忆写意图，不能重签");

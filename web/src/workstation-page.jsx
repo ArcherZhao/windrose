@@ -4,7 +4,7 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { dismissError, notifyError } from "./components/ui/toast.jsx";
-import { setDraft } from "./composer-draft.js";
+import { instructionLimit, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback } from "./dispatch-feedback.jsx";
 import { conversationGroups } from "./conversation-layout.js";
@@ -25,6 +25,7 @@ import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLin
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
 import { boundWorkstationPath } from "./workstation-scope.js";
+import { reviewableDispatch, reviewMutation } from "./review-client.js";
 import { useResultSelection } from "./result-selection.js";
 
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
@@ -103,45 +104,62 @@ function sameDispatchSource(left, right) {
     Boolean(left?.unknownRange) === Boolean(right?.unknownRange);
 }
 
-function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
+function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, canRetryReview, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
   return pendingGroups.map(group => {
     const records = commands.filter(command => canRestoreCommand(command) === group.recoverable);
     return records.length > 0 && <section className="pending" aria-label={group.heading} key={group.anchor}>
     <h2 id={focusable ? group.anchor : undefined} tabIndex={focusable ? -1 : undefined}>{group.heading}</h2>
-    {records.map(command => <div className="pending-row" key={command.key}>
-      <div>
-        <span>{command.label} · <code>{command.key.slice(0, 8)}</code>
-          {command.imageRecovery === "unavailable" && " · 截图待重新附加"}
-          {command.imageRecovery === "rejected" && " · 工作机未受理"}
-          {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}
-          {command.contextRecovery === "downgraded" && " · 原上下文请求未入库"}
-          {command.contextRecovery === "identity-changed" && " · 工作机身份已变化"}
-          {command.contextRecovery === "preview-stale" && " · 上下文需重新预览"}</span>
-        {command.contextRecovery === "downgraded" &&
-          <p className="muted">工作机已降级且原请求未入库，请确认是否在不带上下文的情况下重新发送。</p>}
-        {command.contextRecovery === "identity-changed" &&
-          <p className="muted">原请求保留。请在当前工作机重新确认草稿和派发来源。</p>}
-        {!group.recoverable &&
-          <p className="muted">原请求受理状态未知。先核对回执，确认工作机是否已受理。</p>}
-      </div>
-      <div className="actions">
-        {!canRestoreCommand(command) && <button className="quiet" disabled={disabled}
-          onClick={() => onSend(command, true)}>核对回执</button>}
-        {!canRestoreCommand(command) && !command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
-          onClick={() => onSend(command)}>重试原请求</button>}
-        {canRestoreCommand(command) && <button className="quiet" disabled={disabled}
-          onClick={() => onRestorePending(command)}>取回派发草稿</button>}
-        {isDispatchCommand(command) && <button className="quiet" disabled={disabled && !copyWhenDisabled}
-          onClick={() => onCopyInstruction(command.input.instruction)}>复制原指令</button>}
-        {isDispatchCommand(command) &&
-          <button className="quiet" disabled={disabled} onClick={() => onDiscardPending(command)}>
-            {canRestoreCommand(command) ? "丢弃待恢复记录" : "结束核对"}</button>}
-        {!canRestoreCommand(command) && ((isExcerptCommand(command) && hasExcerptSource(command)) || isMaterialCommand(command)) &&
-          <button className="quiet" disabled={disabled} onClick={() => onRestorePending(command)}>取回交接草稿</button>}
-        {!canRestoreCommand(command) && isForkCommand(command) && hasForkSource(command) &&
-          <button className="quiet" disabled={disabled} onClick={() => onRestorePending(command)}>取回分叉草稿</button>}
-      </div>
-    </div>)}
+    {records.map(command => {
+      const reviewActionRecovery = command.contextRecovery === "review-action-downgraded";
+      const reviewDowngraded = ["review-downgraded", "review-context-downgraded"].includes(command.contextRecovery);
+      return <div className="pending-row" key={command.key}>
+          <div>
+            <span>{command.label} · <code>{command.key.slice(0, 8)}</code>
+              {command.imageRecovery === "unavailable" && " · 截图待重新附加"}
+              {command.imageRecovery === "rejected" && " · 工作机未受理"}
+              {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}
+              {command.contextRecovery === "downgraded" && " · 原上下文请求未入库"}
+              {reviewDowngraded && " · 原自动审稿派发未入库"}
+              {reviewActionRecovery && " · 原请求未入库"}
+              {command.contextRecovery === "identity-changed" && " · 工作机身份已变化"}
+              {command.contextRecovery === "preview-stale" && " · 上下文需重新预览"}</span>
+            {command.contextRecovery === "downgraded" &&
+              <p className="muted">工作机已降级且原请求未入库，请确认是否在不带上下文的情况下重新发送。</p>}
+            {reviewDowngraded &&
+              <p className="muted">工作机当前不支持自动审稿。请取回草稿并重新确认审稿设置。</p>}
+            {reviewActionRecovery && <>
+              <p className="muted">原请求已保留。原工作机恢复支持后可重新确认。</p>
+              {Object.entries({
+                审稿工具: command.input.toolId, 模型: command.input.modelId, 推理强度: command.input.reasoningEffort,
+                关注点: command.input.instruction, 裁决: command.input.verdict, 理由: command.input.note,
+              }).filter(([, value]) => value).map(([label, value]) => <p key={label}>{label} · {value}</p>)}
+            </>}
+            {command.contextRecovery === "identity-changed" &&
+              <p className="muted">原请求保留。请在当前工作机重新确认草稿和派发来源。</p>}
+            {!group.recoverable &&
+              <p className="muted">原请求受理状态未知。先核对回执，确认工作机是否已受理。</p>}
+          </div>
+          <div className="actions">
+            {!canRestoreCommand(command) && <button className="quiet" disabled={disabled}
+              onClick={() => onSend(command, true)}>核对回执</button>}
+            {!canRestoreCommand(command) && !command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
+              onClick={() => onSend(command)}>重试原请求</button>}
+            {canRestoreCommand(command) && !reviewActionRecovery && <button className="quiet" disabled={disabled}
+              onClick={() => onRestorePending(command)}>取回派发草稿</button>}
+            {reviewActionRecovery && <button className="quiet" disabled={disabled || !canRetryReview?.(command)}
+              onClick={() => onSend(command)}>重新确认原审稿请求</button>}
+            {isDispatchCommand(command) && <button className="quiet" disabled={disabled && !copyWhenDisabled}
+              onClick={() => onCopyInstruction(command.input.instruction)}>复制原指令</button>}
+            {(isDispatchCommand(command) || reviewMutation(command.path)) &&
+              <button className="quiet" disabled={disabled} onClick={() => onDiscardPending(command)}>
+                {canRestoreCommand(command) ? "丢弃待恢复记录" : "结束核对"}</button>}
+            {!canRestoreCommand(command) && ((isExcerptCommand(command) && hasExcerptSource(command)) || isMaterialCommand(command)) &&
+              <button className="quiet" disabled={disabled} onClick={() => onRestorePending(command)}>取回交接草稿</button>}
+            {!canRestoreCommand(command) && isForkCommand(command) && hasForkSource(command) &&
+              <button className="quiet" disabled={disabled} onClick={() => onRestorePending(command)}>取回分叉草稿</button>}
+          </div>
+      </div>;
+    })}
     </section>;
   });
 }
@@ -243,7 +261,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     Boolean(project?.directoryUnavailable), [...new Set(task.assignments.map(item => item.toolId))]
       .filter(id => availableResumeTools.has(id)).sort()]) : null;
   function canResumeAutomatically(item) {
-    return item.state === "succeeded" && item.sessionId && item.canResume === true &&
+    return !item.review && item.state === "succeeded" && item.sessionId && item.canResume === true &&
       availableResumeTools.has(item.toolId);
   }
   const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
@@ -255,7 +273,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const recentChanged = pinnedSource && latestSession &&
     (autoSession?.toolId !== latestSession.toolId || autoSession?.sessionId !== latestSession.sessionId);
   const waitingForRecent = automatic && task?.assignments.findLast((item, index) =>
-    index > latestSessionIndex && activeStates.has(item.state) && (!autoSession || item.sessionTargetUnconfirmed ||
+    index > latestSessionIndex && !item.review && activeStates.has(item.state) && (!autoSession || item.sessionTargetUnconfirmed ||
       item.toolId !== autoSession.toolId || item.targetSessionId !== autoSession.sessionId));
   const automaticResume = Boolean(autoSession && !recentChanged && !waitingForRecent &&
     typeof task.version === "string" && task.version);
@@ -430,7 +448,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     let disposed = false;
     const path = `/api/tasks/${encodeURIComponent(taskId)}`;
     const readDetail = read => read(taskDetailPath(taskId, bootstrap?.taskDetailCompact === true, activeAnchor()));
-    const pollFast = ({ state }) => liveStates.has(state) || state === "queued";
+    const pollFast = ({ state, reviewPlan }) => liveStates.has(state) || state === "queued" || reviewPlan?.status === "pending_enqueue";
     function keepRunning(snapshot, assignments) {
       const running = assignments.filter(item => liveStates.has(item.state));
       return new Map(running.flatMap(({ assignmentId }) => {
@@ -798,13 +816,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
     draftRestoreGenerations.current.set(key, Symbol());
     const downgraded = command.contextRecovery === "downgraded";
-    const contextReview = downgraded || ["identity-changed", "preview-stale"].includes(command.contextRecovery)
+    const reviewDowngraded = ["review-downgraded", "review-context-downgraded"].includes(command.contextRecovery);
+    const contextReview = downgraded ||
+      ["review-context-downgraded", "identity-changed", "preview-stale"].includes(command.contextRecovery)
       ? { workstationUuid: command.workstationUuid ?? null } : undefined;
-    const restored = setDraft(drafts.current, key, { instruction,
+    const restored = setDraft(drafts.current, key, { instruction, autoReview: command.input.autoReview,
       ...(!sameImage ? { image: undefined } : {}),
       ...(contextReview ? { contextReview } : {}),
     });
-    if (downgraded) {
+    if (downgraded || reviewDowngraded) {
       // Replace the saved version of the pending command before removing its recovery record.
       const previousRevision = command.draft?.key === key ? command.draft.persistentRevision : undefined;
       async function save(journal, structured = false) {
@@ -815,6 +835,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           }
           await journal.select(key, previousRevision);
         }
+        if (structured && reviewDowngraded) dispatch = {
+          ...dispatch, projectId: command.input.projectId ?? dispatch?.projectId, toolId: command.input.toolId,
+          source, autoReview: command.input.autoReview,
+        };
         await journal.record(key, restored.revision, instruction, dispatch, contextReview);
       }
       const writes = [];
@@ -852,7 +876,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       requireImage: Boolean(command.input.imageId || command.hadImage),
       legacyContextDispatch: command.contextRecovery === "downgraded",
       ...(command.contextRecovery === "downgraded" ? { legacyWorkstationUuid: bootstrap?.workstationUuid ?? null } : {}),
-      requiresContextReview: command.contextRecovery === "preview-stale" || command.contextRecovery === "identity-changed",
+      requiresContextReview: ["review-context-downgraded", "preview-stale", "identity-changed"].includes(command.contextRecovery),
       sessionMode: isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new",
       sessionId: "",
     }));
@@ -955,7 +979,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   function discardPendingRecovery(command) {
     if (!window.confirm(canRestoreCommand(command) ? "丢弃此待恢复的派发记录？"
-      : "原派发可能已受理或执行。结束核对只移除本地记录，不会撤销原派发。继续吗？")) return;
+      : reviewMutation(command.path) ? "原请求可能已受理。确认结束本地核对？"
+        : "原派发可能已受理或执行。结束核对只移除本地记录，不会撤销原派发。继续吗？")) return;
     removePending(command.key);
   }
 
@@ -990,21 +1015,29 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   async function send(command, checkOnly = false, origin = dispatchOrigin(), fresh = false) {
     const targetInstanceId = command.instanceId ?? null;
     if (getBindingError() || !workstation.matchesTarget(command)) return;
-    if (canRestoreCommand(command) || (command.imageRecovery && !checkOnly)) return;
+    if ((canRestoreCommand(command) && command.contextRecovery !== "review-action-downgraded") ||
+        (command.imageRecovery && !checkOnly)) return;
     const finishWrite = fresh ? null : beginWrite();
     if (!fresh && !finishWrite) return;
     const cancellation = /^\/api\/assignments\/[^/]+\/(?:cancel|stop)$/.test(command.path);
     const dispatch = isDispatchCommand(command);
     const contextCommand = isContextCommand(command);
+    const reviewAction = reviewMutation(command.path);
+    const reviewCommand = reviewAction || reviewableDispatch(command.path);
     const excerpt = isExcerptCommand(command);
     const fork = isForkCommand(command);
     const recent = isRecentCommand(command);
     const preferences = preferencesPath.exec(command.path);
-    const report = cancellation ? setCancelMessage : text => setMessage(text, { pendingKey: recent ? command.key : undefined });
+    let reviewError;
+    const report = cancellation ? setCancelMessage : text => {
+      if (fresh && reviewAction && originStillOpen(origin)) reviewError = { message: text };
+      else setMessage(text, { pendingKey: recent ? command.key : undefined });
+    };
     let checkingReceipt = checkOnly || command.materialTextMissing;
     let foundOriginalReceipt = false;
     let recentRouteMissing = false;
     let contextRouteMissing = false;
+    let reviewRouteMissing = false;
     let contextIdentityUnknown = false;
     const waitingForImage = fresh && command.input?.imageId ? {
       url: origin.url, visit: origin.visit, message: "截图已上传，正在等待派发受理…",
@@ -1017,7 +1050,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     try {
       let receipt;
       const receiptPath = `/api/commands/${encodeURIComponent(command.key)}`;
-      const boundUuid = dispatch ? command.workstationUuid : undefined;
+      const boundUuid = dispatch || reviewAction ? command.workstationUuid : undefined;
       const workstationHeader = boundUuid ? { [expectedWorkstationHeader]: boundUuid } : undefined;
       async function lookupReceipt() {
         const options = { headers: workstationHeader };
@@ -1029,27 +1062,30 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           return api(receiptPath, options, targetInstanceId);
         }
       }
-      if (!fresh && dispatch) {
+      if (!fresh && (dispatch || reviewAction)) {
         const target = await api("/api/bootstrap", undefined, targetInstanceId);
         const originalIdentityUnknown = !boundUuid && Boolean(target.workstationUuid);
+        reviewRouteMissing = reviewCommand && target.capabilities?.independentReview !== true;
         const replay = originalIdentityUnknown ? "receipt-only" :
+          reviewRouteMissing && (!target.workstationUuid || target.workstationUuid === boundUuid) ? "receipt-only" :
           contextCommand ? contextReplay(command, target) :
           !boundUuid || boundUuid === target.workstationUuid ? "original" :
           target.workstationUuid ? "identity-changed" : "receipt-only";
         if (replay === "identity-changed") {
-          markContextRecovery(command, "identity-changed");
+          if (dispatch) markContextRecovery(command, "identity-changed");
           setQueueReload(value => value + 1);
-          report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
-          return;
+          report(dispatch ? "工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。"
+            : "工作机身份已变化。原请求已保留，可恢复原连接后核对。");
+          return reviewError;
         }
         if (replay === "receipt-only") {
-          contextRouteMissing = contextCommand || boundUuid === null;
+          contextRouteMissing = (contextCommand && (!reviewRouteMissing || !contextCapability(target))) || boundUuid === null;
           contextIdentityUnknown = originalIdentityUnknown ||
             (boundUuid !== null && (!contextCommand || (!boundUuid && contextCapability(target))));
           checkingReceipt = true;
         }
       }
-      if (!fresh && !checkingReceipt && dispatch) {
+      if (!fresh && !checkingReceipt && (dispatch || reviewAction)) {
         try {
           receipt = await lookupReceipt();
           foundOriginalReceipt = true;
@@ -1058,6 +1094,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         }
       }
       if (!receipt && !checkingReceipt) {
+        if (command.contextRecovery === "review-action-downgraded") {
+          // The POST can commit even if the browser loses its response.
+          savePending({ ...command, contextRecovery: undefined });
+        }
         try {
           receipt = await api(boundWorkstationPath(command.path, boundUuid), {
             method: "POST",
@@ -1067,19 +1107,26 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         } catch (error) {
           const routeMissing = error.status === 404 && error.errorCode !== "DISPATCH_REJECTED";
           recentRouteMissing = recent && routeMissing && error.fromApi;
+          reviewRouteMissing = reviewCommand && routeMissing && (!error.fromApi || error.message === "Not Found");
           contextRouteMissing = contextCommand && routeMissing;
-          if (routeMissing && boundUuid && !contextCommand) {
+          if (contextRouteMissing && reviewRouteMissing) {
             const target = await api("/api/bootstrap", undefined, targetInstanceId);
-            if (target.workstationUuid && target.workstationUuid !== boundUuid) {
-              markContextRecovery(command, "identity-changed");
-              setQueueReload(value => value + 1);
-              report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
-              return;
-            }
-            contextRouteMissing = !target.workstationUuid;
+            contextRouteMissing = !contextCapability(target);
           }
-          if (!contextRouteMissing && (fresh || !(excerpt || fork || recent) || error.status !== 404 || !error.fromApi ||
-            error.errorCode === "DISPATCH_REJECTED")) throw error;
+          if (!reviewRouteMissing) {
+            if (routeMissing && boundUuid && !contextCommand) {
+              const target = await api("/api/bootstrap", undefined, targetInstanceId);
+              if (target.workstationUuid && target.workstationUuid !== boundUuid) {
+                markContextRecovery(command, "identity-changed");
+                setQueueReload(value => value + 1);
+                report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
+                return;
+              }
+              contextRouteMissing = !target.workstationUuid;
+            }
+            if (!contextRouteMissing && (fresh || !(excerpt || fork || recent) || error.status !== 404 || !error.fromApi ||
+              error.errorCode === "DISPATCH_REJECTED")) throw error;
+          }
           // A downgraded workstation can still return a receipt for an earlier submission.
           checkingReceipt = true;
         }
@@ -1101,6 +1148,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         refreshAfterCancel(receipt.taskId);
         if (originStillOpen(origin)) report(command.path.endsWith("/stop") ? "已请求停止执行。" : "已取消排队派发。");
         return;
+      }
+      if (reviewAction) {
+        removePending(command.key);
+        setReload(value => value + 1);
+        wakeTaskPoll.current?.();
+        onWorkstationUpdate();
+        return originStillOpen(origin) ? "settled" : undefined;
       }
       const stillAtOrigin = originStillOpen(origin);
       const currentDraftKey = composerInput.current?.dataset.draftKey;
@@ -1177,7 +1231,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         const message = recentRouteMissing ? "当前工作机不支持自动续聊" : error.message;
         report(`${message}。原请求仍待核对。`);
       } else if (checkingReceipt && error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING") {
-        if (contextIdentityUnknown) {
+        if (reviewRouteMissing) {
+          markContextRecovery(command, reviewAction ? "review-action-downgraded" :
+            contextRouteMissing ? "review-context-downgraded" : "review-downgraded");
+          setReload(value => value + 1);
+          report(dispatch ? "工作机当前不支持自动审稿，原请求未入库。请取回草稿并重新确认审稿设置。"
+            : "工作机当前不支持审稿或裁决，暂未查到原回执。可保留原请求，待恢复支持后重新确认。");
+        } else if (contextIdentityUnknown) {
           markContextRecovery(command, "identity-changed");
           setQueueReload(value => value + 1);
           report("原请求没有可核对的工作机身份，可取回草稿后在当前工作机重新确认。");
@@ -1227,6 +1287,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       } else {
         report(`${error.message}。请求已暂存，恢复连接后可核对。`);
       }
+      return reviewError;
     } finally {
       setBusy(false);
       if (waitingForImage) setAcceptance(current => current === waitingForImage ? null : current);
@@ -1241,9 +1302,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       setMessage("请先取回原上下文派发草稿，再重新确认发送。");
       return;
     }
-    const contextCommand = isContextCommand({ path });
-    const expectedWorkstation = snapshot?.expectedWorkstationUuid;
-    if (contextCommand && !expectedWorkstation) {
+    const contextCommand = isContextCommand({ path, input });
+    const reviewAction = reviewMutation(path);
+    const expectedWorkstation = reviewAction ? bootstrap?.workstationUuid : snapshot?.expectedWorkstationUuid;
+    if ((contextCommand || reviewAction || reviewableDispatch(path)) && !expectedWorkstation) {
+      if (reviewAction) return { message: "暂时无法确认工作机身份，请稍后重试。" };
       setMessage("暂时无法确认工作机身份，请稍后重试。");
       return;
     }
@@ -1345,6 +1408,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     } catch {
       const failure = "浏览器无法暂存请求。请允许本地存储后重试。";
       const preferences = preferencesPath.exec(path);
+      if (reviewAction) return { message: failure };
       if (cancelTaskId) setCancelMessage(failure);
       else if (preferences) reportPreferenceFailure(failure, preferences[1], input.projectId, origin);
       else setMessage(failure);
@@ -1405,10 +1469,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const projectDispatchUnavailable = projects.some(project => project.id === projectId &&
     (project.archived || project.directoryUnavailable));
   const taskTitle = task?.objective ?? currentSummary?.objective;
-  const currentAssignment = task && (task.assignments.findLast(item => liveStates.has(item.state))
-    ?? task.assignments.findLast(item => item.state === "needs_check")
-    ?? task.assignments.findLast(item => item.state === "queued")
-    ?? task.assignments.at(-1));
+  const executionAssignments = task?.assignments.filter(item => !item.review);
+  const currentAssignment = executionAssignments && (executionAssignments.findLast(item => liveStates.has(item.state))
+    ?? executionAssignments.findLast(item => item.state === "needs_check")
+    ?? executionAssignments.findLast(item => item.state === "queued")
+    ?? executionAssignments.at(-1));
   const cancelledAt = currentAssignment ? currentAssignment.cancelledAt : currentSummary?.latestCancelledAt;
   const taskStatus = cancelledAt ? "cancelled" : currentAssignment?.state ?? currentSummary?.latestState;
   const currentPickerStatus = accessLost ? "access-lost"
@@ -1434,7 +1499,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }), [task, historyBodies]);
   const { assignmentsById, assignmentGroups, results } = useMemo(() => {
     const assignments = records?.map((item, index) => ({
-      item, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
+      item, turn: item.turn ?? index + 1, toolName: toolNames.get(item.toolId) ?? item.toolId, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
     })) ?? [];
     return {
       assignmentsById: new Map(assignments.map(entry => [entry.item.assignmentId, entry])),
@@ -1595,6 +1660,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         dispatchSource={dispatchSource} importFiles={importFiles} setImportFiles={setImportFiles} targetLabel={targetLabel}
         canHandoffMaterials={bootstrap?.handoffMaterials === true} canPreviewSession={bootstrap?.sessionPreview === true}
         canCompileContext={canCompileContext} memoryAccess={memoryAccess}
+        independentReview={bootstrap?.capabilities?.independentReview === true} reviewDefaults={bootstrap?.reviewDefaults}
         queueSnapshotAt={bootstrap?.queue.snapshotAt}
         onManageProjects={manageProjects} newTaskSeed={newTaskSeed} onConsumeNewTaskSeed={onConsumeNewTaskSeed}
         onDraftSourceChange={pinDraftSource}
@@ -1628,7 +1694,24 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         }}>{pending ? "正在读取正文…" : error ? "重试读取正文" : "读取本轮正文"}</button>
       </article>;
     }
+    const reviewSource = assignmentsById.get(item.review?.sourceAssignmentId);
     return <Assignment key={item.assignmentId} item={item}
+    reviewEnabled={bootstrap?.capabilities?.independentReview === true}
+    reviewDefaults={bootstrap?.reviewDefaults} reviewTools={tools} reviewSource={reviewSource}
+    reviewSubmit={(id, operation, input, label) =>
+      submit(`/api/tasks/${encodeURIComponent(taskId)}/assignments/${encodeURIComponent(id)}/${operation}`, input, label)}
+    reviseFromReview={() => {
+      const original = reviewSource?.item;
+      if (!original || !item.result || !isCurrent() || currentTaskId.current !== taskId) return;
+      const resume = Boolean(original.sessionId && original.canResume !== false);
+      const source = resume ? { assignmentId: original.assignmentId } : { resultId: item.result.resultId };
+      const header = "请根据以下独立审稿意见核对原交付，修订确认的问题，并说明验证结果。";
+      const conclusion = item.review.parsedVerdict ? `审稿结论 ${item.review.parsedVerdict}\n\n` : "";
+      const instruction = resume ? `${header}\n\n${conclusion}${item.result.text}`.slice(0, instructionLimit) : header;
+      void recoverDispatch({ input: { instruction, toolId: original.toolId } }, taskId, task.projectId, source, {
+        handoff: !resume, origin: dispatchOrigin(),
+      });
+    }}
     label={label} source={results.get(item.sourceResultId)}
     materialSourceLabel={resultId => results.get(resultId)?.label}
     resumeSource={assignmentsById.get(item.resumeFromAssignmentId)}
@@ -1761,6 +1844,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             </p>}
             <PendingCommands commands={workspacePending} focusable disabled={busy || accessLost}
               copyWhenDisabled={Boolean(bindingError)} onSend={send}
+              canRetryReview={command => bootstrap?.capabilities?.independentReview === true &&
+                bootstrap.workstationUuid === command.workstationUuid}
               onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery}
               onCopyInstruction={copyText} />
             {memoryPage ? visible && (canCompileContext && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}

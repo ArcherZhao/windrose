@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -57,7 +58,7 @@ const forkFixtureSource = `
   }
 `;
 
-type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory";
+type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "review";
 type Workstation = {
   origin: string;
   databasePath: string;
@@ -89,6 +90,7 @@ export const test = base.extend<{
     const memoryRoot = join(directory, "memory");
     const receivedPrompts: string[] = [];
     const forkFixture = workstationMode === "fork";
+    const reviewFixture = workstationMode === "review";
     const timelineFixture = workstationMode === "timeline";
     const defaultToolFixture = workstationMode === "default-tool";
     const switchToolFixture = workstationMode === "switch-tool";
@@ -101,6 +103,7 @@ export const test = base.extend<{
         await mkdir(system, { recursive: true });
         await writeFile(join(system, "USER.md"), "# 私人规则\n\n始终保留原始证据。\n");
       }
+      if (reviewFixture) execFileSync("git", ["init", "--quiet", directory]);
       app = createApp({
         port: 0,
         databasePath,
@@ -108,7 +111,7 @@ export const test = base.extend<{
         projects: [{ id: projectId, name: "浏览器测试项目", cwd: directory }],
         tools: [{ id: forkFixture || workstationMode === "diff-candidates" ? "codex" : toolId,
           name: "测试工具", command: process.execPath, args: forkFixture ? ["--input-type=module", "-e", forkFixtureSource] : [] },
-          ...(timelineFixture || defaultToolFixture || switchToolFixture || workstationMode === "handoff" ? [{ id: defaultToolFixture ? "hermes" : "alternate",
+          ...(timelineFixture || defaultToolFixture || switchToolFixture || reviewFixture || workstationMode === "handoff" ? [{ id: defaultToolFixture ? "hermes" : "alternate",
             name: "接手工具", command: process.execPath, args: [] }] : []),
           ...(defaultToolFixture ? [{ id: "deepseek", name: "不可用工具", command: join(directory, "missing-tool"), args: [] }] : []),
           ...(switchToolFixture ? ["codex", "hermes", "deepseek", "antigravity"].map(id => ({
@@ -121,6 +124,12 @@ export const test = base.extend<{
       }, forkFixture ? undefined : { execute: async (_tool, options) => {
         executions++;
         receivedPrompts.push(options.prompt);
+        if (reviewFixture && options.prompt.includes("你是独立审稿官。严格只读。")) {
+          if (options.prompt.includes("检测文件改动")) {
+            await writeFile(join(directory, "review-write.txt"), "审稿期间发生的写入");
+          }
+          return { text: "## 结论\n\n**CONCERNS** 需要核验。\n\n## 修订建议\n\n补充边界测试。" };
+        }
         if (options.prompt === activityOnlyPrompt || options.prompt === activityAfterTextPrompt) {
           options.onReady?.();
           if (options.prompt === activityAfterTextPrompt) options.onVisibleText?.("准备。");

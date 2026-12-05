@@ -113,6 +113,21 @@ WHERE material_source_result_id IS NOT NULL
 
 查询应返回零行。仍有记录时，由新版服务继续处理后再查。旧版按队列状态领取派发，无法识别固定材料。切换到旧版后，核对已有结果和回执，再发一条普通派发确认队列可用。
 
+## 独立审稿版本回退
+
+回退前停止接收新派发。使用当前版本处理排队、执行中及待核对的审稿轮次，等自动审稿计划入队或结算，再停止新版服务。在实际主库中以只读方式执行以下查询，两条查询均应返回零行。
+
+```sh
+sqlite3 -readonly /path/to/windrose.sqlite "
+SELECT source_assignment_id, status FROM assignment_review_plans
+WHERE status IN ('armed', 'pending_enqueue');
+SELECT a.id, a.state FROM assignments a
+JOIN assignment_reviews r ON r.assignment_id = a.id
+WHERE a.state IN ('queued', 'starting', 'running', 'needs_check');"
+```
+
+客户端通过 `/reviewable` 提交自动审稿派发，包括携带 `context` 的派发。降级后的工作机缺少该入口，浏览器保留原草稿，只核对原幂等回执。
+
 ## 最小回归用例
 
 1. 混入工具日志和思考的多段答复只产生预期正文；取消、截断及空答复均不会产生可交接结果。

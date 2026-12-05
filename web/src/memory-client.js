@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
+import { reviewableDispatch } from "./review-client.js";
 
 export const contextPath = "/api/context/preview";
 export const expectedWorkstationHeader = "X-Windrose-Expected-Workstation";
-export const isContextCommand = command => /^\/api\/tasks(?:\/[^/]+\/assignments(?:\/(?:excerpt|material|fork|recent))?)?\/context$/.test(command.path);
-export const dispatchPath = command => isContextCommand(command) ? command.path.slice(0, -"/context".length) : command.path;
+export const isContextCommand = command => (reviewableDispatch(command.path) && Boolean(command.input?.context)) || /^\/api\/tasks(?:\/[^/]+\/assignments(?:\/(?:excerpt|material|fork|recent))?)?\/context$/.test(command.path);
+export const dispatchPath = command => reviewableDispatch(command.path) ? command.path.slice(0, -"/reviewable".length)
+  : isContextCommand(command) ? command.path.slice(0, -"/context".length) : command.path;
 export const contextCapability = bootstrap => bootstrap?.capabilities?.contextCompiler === true;
 
 export function contextReplay(command, bootstrap) {

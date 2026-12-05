@@ -10,8 +10,11 @@ import { createDispatchApproval } from "./dispatch-approvals.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import type { Project, ProjectCatalog } from "./project-management.ts";
 import type { createPushService } from "./push-service.ts";
+import { parseReviewVerdict } from "./review-verdict-parser.ts";
+import type { createReviewService } from "./review-service.ts";
 import type { ServiceConfig } from "./service-config.ts";
-import { retryBusy } from "./sqlite-retry.ts";
+import { captureWorktreeFingerprint, changedFingerprintPaths, type PrivatePathCheck } from "./worktree-snapshot.ts";
+import { isBusy, retryBusy } from "./sqlite-retry.ts";
 import { forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
 
 const livePreviewLimit = 24 * 1024;
@@ -138,7 +141,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
 
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
-  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity,
+  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, prepareAutoReview, isPrivateReviewPath,
 }: {
   config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "memory">;
   store: Store;
@@ -153,11 +156,46 @@ export function createDispatchRuntime({
   stopAfterStorageFailure: (error: unknown) => void;
   onSettled?: (taskId: string) => void;
   memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
+  prepareAutoReview?: ReturnType<typeof createReviewService>["prepareAuto"];
+  isPrivateReviewPath?: PrivatePathCheck;
 }) {
   const live = new Map<string, LiveDispatch>();
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;
+  let autoReviews: Promise<void> | undefined;
+  let autoReviewWakeRequested = false;
+
+  function scheduleAutoReviews() {
+    if (isClosing() || !prepareAutoReview) return;
+    autoReviewWakeRequested = true;
+    if (autoReviews) return;
+    autoReviews = Promise.resolve().then(async () => {
+      autoReviewWakeRequested = false;
+      while (!isClosing()) {
+        const plan = await retryBusy(() => store.pendingReviewPlans(1)[0]);
+        if (!plan || isClosing()) return;
+        try {
+          const commit = await prepareAutoReview(plan.taskId, plan.sourceAssignmentId, plan);
+          if (isClosing()) return;
+          await retryBusy(() => isClosing() ? undefined : commit());
+          schedule();
+        } catch (error) {
+          if (isClosing()) return;
+          if (isBusy(error)) throw error;
+          log.warn({ err: error, assignmentId: plan.sourceAssignmentId }, "无法安排自动审稿");
+          const reason = error instanceof Error ? error.message : "无法安排自动审稿";
+          await retryBusy(() => store.failReviewPlan(plan.sourceAssignmentId, reason.slice(0, 1_000)));
+          push.wake();
+        }
+        notifyTaskEvent(plan.taskId);
+        onSettled?.(plan.taskId);
+      }
+    }).catch(stopAfterStorageFailure).finally(() => {
+      autoReviews = undefined;
+      if (autoReviewWakeRequested) scheduleAutoReviews();
+    });
+  }
 
   function identifyForMemory(project: Project) {
     try { return memoryProjectIdentity?.(project); }
@@ -193,6 +231,18 @@ export function createDispatchRuntime({
     let sentMemoryProject: ExecutionMemoryProject | undefined;
     let unresolvedFork = false;
     let resumeConflict = false;
+    let reviewing = false;
+    let fingerprintCwd: string | undefined;
+    let preFingerprint: Awaited<ReturnType<typeof captureWorktreeFingerprint>> = null;
+    async function reviewOutcome(text?: string) {
+      if (!reviewing) return undefined;
+      const post = fingerprintCwd && preFingerprint ? await captureWorktreeFingerprint(fingerprintCwd, isPrivateReviewPath) : null;
+      return {
+        postFingerprint: post?.hash,
+        mutatedPaths: preFingerprint && post ? changedFingerprintPaths(preFingerprint, post) : undefined,
+        parsedVerdict: text === undefined ? undefined : parseReviewVerdict(text),
+      };
+    }
     function recordCheckpoint(checkpoint: Parameters<Store["recordExecutionCheckpoint"]>[1]) {
       if (!accepting) return;
       try {
@@ -202,6 +252,7 @@ export function createDispatchRuntime({
       }
     }
     try {
+      reviewing = store.isReview(assignmentId);
       const task = store.task(assignment.taskId);
       const project = projects.requireActive(task.projectId);
       const tool = config.tools.find(tool => tool.id === assignment.toolId);
@@ -257,6 +308,13 @@ export function createDispatchRuntime({
         observedMemoryProject = { projectId: project.id, identity: projectIdentity, cwd: realpathSync(project.cwd) };
         store.recordAssignmentMemoryProject(assignmentId, projectIdentity);
       }
+      if (reviewing) {
+        fingerprintCwd = project.cwd;
+        preFingerprint = await captureWorktreeFingerprint(fingerprintCwd, isPrivateReviewPath);
+        if (preFingerprint) await retryBusy(() => store.recordReviewStart(assignmentId, preFingerprint!.hash));
+        stopController.signal.throwIfAborted();
+        if (current.stopRequested) throw new DOMException("已手动停止执行", "AbortError");
+      }
       result = await execute(tool, {
         cwd: project.cwd, previousCwd: project.previousCwd,
         prompt: context?.compiledPrompt ?? (resume ? assignment.instruction : store.prompt(assignment, task.objective)),
@@ -293,7 +351,7 @@ export function createDispatchRuntime({
           current.approval?.settle("cancel");
           recordCheckpoint({ stage: "finishing", stopReason });
         },
-        onApproval: approvalEnabled && tool.id === "codex" ? (details, signal) => {
+        onApproval: !reviewing && approvalEnabled && tool.id === "codex" ? (details, signal) => {
           if (!accepting || isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted || current.approval) {
             return Promise.resolve("cancel");
           }
@@ -355,9 +413,10 @@ export function createDispatchRuntime({
       }
       if (unresolvedFork) message = error instanceof UnconfirmedExitError
         ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
+      const outcome = await reviewOutcome();
       await retryBusy(() => {
         store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-          stopped ? "interrupted" : "failed", resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null);
+          stopped ? "interrupted" : "failed", resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null, outcome);
         live.delete(assignmentId);
       });
       notifyTaskEvent(assignment.taskId, current);
@@ -369,12 +428,15 @@ export function createDispatchRuntime({
     current.approval?.settle("cancel");
     current.stopController = undefined;
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
-    await retryBusy(() => {
-      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
+    const outcome = await reviewOutcome(result.text);
+    const pendingReview = await retryBusy(() => {
+      const pendingReview = store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
         collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
-        config.memory?.enabled !== false);
+        config.memory?.enabled !== false, outcome);
       live.delete(assignmentId);
+      return pendingReview;
     });
+    if (pendingReview) scheduleAutoReviews();
     notifyTaskEvent(assignment.taskId, current);
     onSettled?.(assignment.taskId);
     push.wake();
@@ -429,7 +491,8 @@ export function createDispatchRuntime({
   async function waitForIdle() {
     await scheduler;
     await Promise.all(executions);
+    await autoReviews;
   }
 
-  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, requestStop, cancelApprovals, abort, waitForIdle };
+  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, scheduleAutoReviews, requestStop, cancelApprovals, abort, waitForIdle };
 }

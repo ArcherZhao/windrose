@@ -9,7 +9,7 @@ import test, { type TestContext } from "node:test";
 import { ProjectCatalog } from "../src/server/project-management.ts";
 import { Store } from "../src/server/store.ts";
 import {
-  collectStats, evaluateGolden, exportOverrideCases, formatGoldenMarkdown, formatReplayMarkdown,
+  collectStats, evaluateGolden, exportOverrideCases, exportVerdictSamples, formatGoldenMarkdown, formatReplayMarkdown,
   formatStatsMarkdown, replayHistory, type GoldenSuite,
 } from "./memory-eval.ts";
 
@@ -175,6 +175,29 @@ test("L3 stats 区分上下文发送证据、人工剔除和 Pin，并导出可�
   assert.equal(exported[0].mode, "new");
 });
 
+test("审稿自动筛选不计入人工剔除或导出为人工样本", t => {
+  const store = new Store(":memory:", false);
+  t.after(() => store.close());
+  const { assignmentId } = store.createTask("eval", "codex", "独立审稿");
+  store.succeed(assignmentId, "审稿完成");
+  store.memoryWriteDatabase().prepare(`INSERT INTO assignment_contexts
+    (assignment_id, compiled_prompt, preview_digest, manifest, delivered_at)
+    VALUES (?, 'prompt', 'digest', ?, ?)`).run(assignmentId, JSON.stringify({
+    mode: "review", enabled: true, memoryTokenBudget: 8000, memoryTokens: 0, protectedBytes: 0, staticTokens: 0,
+    warnings: [], included: [],
+    filtered: {
+      lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [], excluded: [
+        { id: "automatic", title: "自动筛选", layer: "L2", scope: "global", trust: "user_explicit", evidenceRefs: [],
+          tokens: 5, reason: "审稿模式不召回此类记忆" },
+        { id: "explicit", title: "手动剔除", layer: "L2", scope: "global", trust: "user_explicit", evidenceRefs: [], tokens: 5 },
+      ],
+    },
+  }), "2026-12-03T00:00:00Z");
+  const db = store.memoryWriteDatabase();
+  assert.equal(collectStats(db).context.totalExcludedItems, 1);
+  assert.deepEqual(exportOverrideCases(db)[0].expectExcluded, ["explicit"]);
+});
+
 test("L3 读取旧主库时将缺少发送证据的历史单列，兼容缺上下文表的基线", t => {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
@@ -185,6 +208,8 @@ test("L3 读取旧主库时将缺少发送证据的历史单列，兼容缺上�
     INSERT INTO assignments VALUES ('assignment-1', 'task-1', 'codex', 'succeeded', '历史指令');`);
   assert.equal(collectStats(db).tasks.withoutContext.tasks, 1);
   assert.deepEqual(exportOverrideCases(db), []);
+  assert.deepEqual(exportVerdictSamples(db), []);
+  assert.equal(collectStats(db).verdicts, undefined);
 
   db.exec("CREATE TABLE assignment_contexts (assignment_id TEXT PRIMARY KEY, manifest TEXT)");
   db.prepare("INSERT INTO assignment_contexts VALUES (?, ?)").run("assignment-1", JSON.stringify({
@@ -383,6 +408,8 @@ test("实际 pnpm 入口在主库写事务期间导出纯 JSON 并正确返回�
   t.after(() => store.close());
   const db = store.memoryWriteDatabase();
   const committed = store.createTask(project.id, "codex", "实际导出的已提交指令");
+  store.succeed(committed.assignmentId, "实际交付");
+  store.saveVerdict(committed.taskId, committed.assignmentId, "accepted", ["精准"], "理由已提交");
   const manifest = JSON.stringify({
     mode: "new", enabled: true, included: [], memoryTokens: 0, staticTokens: 0, warnings: [],
     filtered: { excluded: [{ id: "wrong", layer: "L2" }] },
@@ -408,9 +435,14 @@ test("实际 pnpm 入口在主库写事务期间导出纯 JSON 并正确返回�
   db.exec("BEGIN IMMEDIATE");
   try {
     db.prepare("UPDATE assignments SET instruction = ? WHERE id = ?").run("未提交的改动", committed.assignmentId);
-    const exported = JSON.parse(execFileSync("pnpm", ["--silent", "run", "memory:eval", "--", "stats", "--export-overrides"], options));
+    db.prepare("UPDATE assignment_verdicts SET note = ? WHERE assignment_id = ?").run("理由未提交", committed.assignmentId);
+    const exported = JSON.parse(execFileSync("pnpm", [
+      "--silent", "run", "memory:eval", "--", "stats", "--export-overrides", "--export-verdicts",
+    ], options));
     assert.equal(exported.cases.length, 1);
     assert.equal(exported.cases[0].query, "实际导出的已提交指令");
+    assert.equal(exported.verdicts[0].assignmentId, committed.assignmentId);
+    assert.equal(exported.verdicts[0].note, "理由已提交");
     const failed = spawnSync(process.execPath, ["scripts/memory-eval.ts", "golden", "--file", goldenPath, "--json"], options);
     assert.equal(failed.status, 1, failed.stderr);
     assert.equal(JSON.parse(failed.stdout).failed, 1);

@@ -58,7 +58,7 @@ export type MemorySource = {
   memoryTask(taskId: string): MemoryTask | null | undefined;
 };
 
-export type ContextMode = "new" | "handoff" | "resume" | "fork";
+export type ContextMode = "new" | "handoff" | "resume" | "fork" | "review";
 export type ContextOptions = { enabled?: boolean; pinIds?: string[]; excludeIds?: string[]; previewDigest?: string };
 export type ContextItem = {
   id: string; title: string; scope: MemoryScope; layer: "L1" | "L2" | "L3";
@@ -77,6 +77,7 @@ export type ContextHistory = { included: Pick<ContextItem, "id" | "etag" | "fing
 export type CompileContextInput = {
   project: MemoryProject; toolId: string; mode: ContextMode; prompt: string; query: string; taskId?: string;
   hasMaterial?: boolean; context?: ContextOptions; history?: ContextHistory[]; deferIndexWrites?: boolean;
+  reviewChangedPaths?: string[];
 };
 export type CompiledContext = {
   compiledPrompt: string; previewDigest: string; manifest: ContextManifest; projectProof?: ProjectIdentity;

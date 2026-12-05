@@ -945,3 +945,29 @@ test("离线评测复用语料快照，隔离项目作用域和各目录的 AGEN
   assert.match(online.compiledPrompt, /在线更新记忆/);
   assert.match(online.compiledPrompt, /在线更新全局规则/);
 });
+
+test("独立审稿固定用户规则、偏好和项目公约，按改动路径召回记忆", t => {
+  const { put, register, open, input } = setup(t, false, { injectRepoAgentsMdTools: ["codex"] });
+  register();
+  put("system/USER.md", "用户规则内容");
+  put("system/PREFERENCES.md", "偏好正文不匹配查询");
+  put("projects/shared~mine/CONVENTIONS.md", "项目公约内容");
+  put("projects/shared~mine/facts/review-decision.md",
+    record("mine", "review-decision", "改动路径命中的项目决策", "paths: [src/changed.ts]\n"));
+  put("projects/shared~mine/facts/automatic.md",
+    record("mine", "automatic", "这条事实不参与审稿", "paths: [src/changed.ts]\n").replace("kind: decision", "kind: fact"));
+  const memory = open();
+  const review = input({ mode: "review", query: "unrelated", reviewChangedPaths: ["src/CHANGED.ts"], prompt: "待审内容" });
+  const codex = memory.compile(review);
+  assert.match(codex.compiledPrompt,
+    /<review_rubric>[\s\S]*用户规则内容[\s\S]*偏好正文不匹配查询[\s\S]*项目公约内容[\s\S]*<\/review_rubric>[\s\S]*<relevant_project_memory>[\s\S]*改动路径命中的项目决策/u);
+  assert.equal(codex.manifest.included.find(item => item.path === "system/PREFERENCES.md")?.static, true);
+  assert.equal(codex.manifest.filtered.excluded.find(item => item.id === "automatic")?.reason, "审稿模式不召回此类记忆");
+  const explicit = memory.compile({ ...review, context: { excludeIds: ["automatic"] } });
+  assert.equal(explicit.manifest.filtered.excluded.find(item => item.id === "automatic")?.reason, undefined);
+  const markdown = memory.compile({ ...review, toolId: "hermes" });
+  assert.match(markdown.compiledPrompt, /## 审稿红线（Review Rubric）[\s\S]*## 相关项目决策与踩坑/u);
+  assert.doesNotMatch(memory.compile({ ...review, reviewChangedPaths: [] }).compiledPrompt, /改动路径命中的项目决策/u);
+  assert.doesNotMatch(memory.compile(input({ query: "unrelated" })).compiledPrompt, /偏好正文不匹配查询/u);
+  assert.equal(memory.compile({ ...review, context: { enabled: false } }).compiledPrompt, "待审内容");
+});

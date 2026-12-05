@@ -8,6 +8,13 @@
   "codexGracefulStop": false,
   "remoteToolApprovals": false,
   "approvalPushNotifications": false,
+  "review": {
+    "defaultToolId": "deepseek",
+    "fallbackToolId": "hermes",
+    "modelId": "deepseek-reasoner",
+    "reasoningEffort": "high",
+    "diffByteLimit": 49152
+  },
   "memory": {
     "enabled": true,
     "root": "~/.windrose/memory",

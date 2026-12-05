@@ -43,6 +43,8 @@ import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath,
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, type AssignmentRouteMode } from "./routes/memory.ts";
+import { newReviewablePath, readAutoReview, registerReviewRoutes, requireReviewBinding } from "./routes/review.ts";
+import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
 import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
@@ -249,10 +251,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   if (dev) privateMemoryConfigs.push(effectiveMemoryConfig(memoryConfig, config.databasePath));
   const databaseFiles = new Set([databasePath, config.databasePath].filter(path => path !== ":memory:")
     .flatMap(path => ["", "-wal", "-shm", "-journal", ".service-lock", ".service-lock-journal"].map(suffix => path + suffix)));
-  async function isPrivateWebFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>) {
+  async function isPrivateWorkstationFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>,
+    memoryHardLinks?: Map<number, Set<number>>) {
     if (databaseFiles.has(resolve(filename)) ||
         await isRemoteWorkstationCredentialFile(config.remoteWorkstations, filename, metadata)) return true;
-    try { if (isMemoryPrivateFile(privateMemoryConfigs, filename, metadata)) return true; }
+    try { if (isMemoryPrivateFile(privateMemoryConfigs, filename, metadata, memoryHardLinks)) return true; }
     catch { return true; }
     try {
       const candidate = metadata ?? await fileStat(filename);
@@ -269,7 +272,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const remote = remoteEndpoint(config, options.proxySecret);
   const app = Fastify({
     bodyLimit: 512 * 1024,
-    serverFactory: dev && (handler => dev.createServer(handler, isPrivateWebFile)),
+    serverFactory: dev && (handler => dev.createServer(handler, isPrivateWorkstationFile)),
   });
   const remoteRequests = new WeakSet<IncomingMessage>();
   let remoteListener: ReturnType<typeof createHttpsServer> | undefined;
@@ -378,8 +381,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
   let candidateSweep: NodeJS.Timeout | undefined;
   let memorySweep: NodeJS.Timeout | undefined;
+  const reviews = createReviewService({ config, store, projects, memory, requireTool, toolAvailable: available,
+    isPrivatePath: isPrivateWorkstationFile,
+    onMemoryError: error => app.log.warn({ err: error }, "无法编译审稿记忆上下文"),
+  });
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
+    prepareAutoReview: reviews.prepareAuto, isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing, isRemoteClosing: () => closingRemote !== undefined,
     notifyTaskEvent, stopAfterStorageFailure, onSettled: taskId => {
       memory?.scheduleTask(taskId);
@@ -756,10 +764,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      ...(memory ? {
-        capabilities: { contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)) },
-        memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 },
-      } : {}),
+      capabilities: { independentReview: true, ...(memory ? {
+        contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
+      } : {}) },
+      ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } } : {}),
+      reviewDefaults: reviews.defaults(),
       projectManagement: canManageProjects(request),
       handoffMaterials: true,
       sessionPreview: true,
@@ -1186,9 +1195,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
     };
   }
 
-  async function dispatchNew(request: FastifyRequest, value: Record<string, unknown>, versioned: boolean,
+  type DispatchVariant = "legacy" | "context" | "reviewable";
+  const dispatchSuffix = (variant: DispatchVariant) => variant === "legacy" ? "" : "/" + variant;
+
+  async function dispatchNew(request: FastifyRequest, value: Record<string, unknown>, variant: DispatchVariant,
     preview: PreviewView | false = false) {
-    const context = readContextOptions(value, versioned);
+    const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
+      (variant === "reviewable" && Object.hasOwn(value, "context")));
+    const autoReview = readAutoReview(value, variant, readSettings);
+    if (variant === "reviewable" && !preview) requireReviewBinding(request);
     if (Object.hasOwn(value, "expectedTaskVersion")) {
       throw new RequestError(400, "任务版本仅用于默认续聊入口");
     }
@@ -1214,18 +1229,21 @@ export function createApp(inputConfig: ServiceConfig, options: {
           undefined, { freezeContext: freezeContext! }), preview) };
       return { status: 201,
         body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
-          collectDiffs, freezeContext) };
+          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview)) };
     };
     if (preview) return action();
-    return writeDispatch(request, versioned ? newContextPath : "/api/tasks", {
+    return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant), {
       projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
-      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
+      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
     }, action);
   }
 
   async function assign(request: FastifyRequest, id: string, value: Record<string, unknown>, mode: AssignmentRouteMode,
-    versioned: boolean, preview: PreviewView | false = false) {
-    const context = readContextOptions(value, versioned);
+    variant: DispatchVariant, preview: PreviewView | false = false) {
+    const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
+      (variant === "reviewable" && Object.hasOwn(value, "context")));
+    const autoReview = readAutoReview(value, variant, readSettings);
+    if (variant === "reviewable" && !preview) requireReviewBinding(request);
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
     const instruction = text(value.instruction, "instruction");
@@ -1268,7 +1286,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const session = sessionId ? { sessionId } : resumeFromAssignmentId ? { resumeFromAssignmentId }
       : forkFromAssignmentId ? { forkFromAssignmentId } : {};
     const settings = readSettings(value);
-    const target = assignmentPath(id, mode) + (versioned ? "/context" : "");
+    const target = assignmentPath(id, mode) + dispatchSuffix(variant);
     let recentScopes: ReturnType<typeof sessionScopes> | undefined;
     let recentUnverified = false;
     if (expectedTaskVersion && resumeFromAssignmentId) {
@@ -1333,6 +1351,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
           collectDiffs, material, freezeContext,
+          autoReview: autoReview && reviews.resolveSelection(project.id, toolId, autoReview),
         }),
       };
     };
@@ -1340,20 +1359,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return writeDispatch(request, target, {
       toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
       ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
-      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
+      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
     }, action);
   }
 
-  for (const versioned of [false, true]) {
+  for (const variant of ["legacy", "context", "reviewable"] as const) {
     for (const bind of [false, true]) {
       const route = (path: string) => bind ? boundWorkstationPath(path) : path;
-      app.post(route(versioned ? newContextPath : "/api/tasks"), async (request, reply) => {
-        const receipt = await dispatchNew(request, body(request), versioned);
+      app.post(route("/api/tasks" + dispatchSuffix(variant)), async (request, reply) => {
+        const receipt = await dispatchNew(request, body(request), variant);
         return reply.code(receipt.status).send(receipt.body);
       });
       for (const mode of assignmentModes) {
-        app.post<{ Params: { id: string } }>(route(assignmentPath(":id", mode) + (versioned ? "/context" : "")), async (request, reply) => {
-          const receipt = await assign(request, request.params.id, body(request), mode, versioned);
+        app.post<{ Params: { id: string } }>(route(assignmentPath(":id", mode) + dispatchSuffix(variant)), async (request, reply) => {
+          const receipt = await assign(request, request.params.id, body(request), mode, variant);
           return reply.code(receipt.status).send(receipt.body);
         });
       }
@@ -1368,11 +1387,18 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const route = text(target, "target", 256);
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new RequestError(400, "需要 input 对象");
     const value = input as Record<string, unknown>;
-    if (route === newContextPath || route === "/api/tasks") return (await dispatchNew(request, value, true, view)).body;
-    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/context)?$/.exec(route);
+    const variant = route.endsWith("/reviewable") ? "reviewable" : "context";
+    if (route === newContextPath || route === "/api/tasks" || route === newReviewablePath) {
+      return (await dispatchNew(request, value, variant, view)).body;
+    }
+    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/(?:context|reviewable))?$/.exec(route);
     if (!match) throw new RequestError(400, "上下文预览仅支持派发入口");
     const [, id, mode = "normal"] = match;
-    return (await assign(request, id, value, mode as AssignmentRouteMode, true, view)).body;
+    return (await assign(request, id, value, mode as AssignmentRouteMode, variant, view)).body;
+  });
+  registerReviewRoutes(app, { store, write, readSettings, prepare: reviews.prepareManual,
+    replay: (request, target, input) =>
+      store.commandReplay(actor, text(request.headers["idempotency-key"], "Idempotency-Key", 128), target, input),
   });
   registerMemoryRoutes(app, { actor, store, projects, memory, writer: memoryWriter, requireTrustedRead,
     canWriteRemotely: canWriteMemoryRemotely, isClosing: () => closing, write });
@@ -1384,6 +1410,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const receipt = write(request, `/api/assignments/${id}/cancel`, input, () => ({
       status: 200, body: store.cancelQueued(id),
     }));
+    push.wake();
     return reply.code(receipt.status).send(receipt.body);
   });
 
@@ -1468,6 +1495,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         }, memoryReconcileMs).unref();
         push.wake();
         schedule();
+        dispatch.scheduleAutoReviews();
         options.onAvailable?.(!!remoteListener && !closingRemote);
       }
     } catch (error) {
@@ -1501,7 +1529,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
   async function renderIndex(url: string) {
     const filename = dev?.indexPath ?? resolve(config.webRoot!, "index.html");
-    if (await isPrivateWebFile(filename)) throw new RequestError(404, "未找到工作台静态页面");
+    if (await isPrivateWorkstationFile(filename)) throw new RequestError(404, "未找到工作台静态页面");
     const html = await readFile(filename, "utf8");
     return dev ? dev.transformIndex(url, html) : html;
   }
@@ -1521,7 +1549,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         return !databaseFiles.has(filename) && !isRemoteWorkstationCredentialPath(config.remoteWorkstations, filename);
       },
       async onFile(filename, metadata) {
-        if (await isPrivateWebFile(filename, metadata)) throw new RequestError(404, "未找到工作台静态文件");
+        if (await isPrivateWorkstationFile(filename, metadata)) throw new RequestError(404, "未找到工作台静态文件");
       },
     });
   }

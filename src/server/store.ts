@@ -129,7 +129,26 @@ type PromptInput = Pick<Assignment, "taskId" | "instruction" | "sourceResultId" 
   "materialText" | "materialSourceResultId">;
 type FrozenDispatchDraft = { mode: ContextMode; prompt: string; taskId?: string; hasMaterial: boolean; history?: ContextHistory[] };
 export type FreezeContext = (draft: FrozenDispatchDraft) => CompiledContext;
-type EnqueueOptions = { collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean };
+export type ReviewSelection = Pick<DispatchSettings, "modelId" | "reasoningEffort" | "sessionOptions"> & { toolId: string };
+export type AssignmentVerdict = "accepted" | "revised" | "rejected" | "review_dismissed";
+type ReviewConclusion = "PASS" | "CONCERNS" | "BLOCK";
+type ReviewCompletion = { postFingerprint?: string; mutatedPaths?: string[]; parsedVerdict?: ReviewConclusion | null };
+type ReviewSource = Pick<Task, "taskId" | "projectId" | "objective"> & {
+  sourceAssignmentId: string; sourceResultId: string; sourceInstruction: string; toolId: string; text: string;
+};
+type ReviewDraft = {
+  toolId: string; settings?: DispatchSettings; timeoutMs?: number; instruction: string; compiled: CompiledContext;
+  triggerKind: "manual" | "auto"; evidenceKind: "git" | "tool_reported" | "text_only";
+  diffTruncated: boolean; changedFiles: string[];
+};
+type ReviewPlanRow = {
+  sourceAssignmentId: string; taskId: string; toolId: string; modelId: string | null;
+  reasoningEffort: string | null; sessionOptions: string | null;
+};
+type EnqueueOptions = {
+  collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
+  autoReview?: ReviewSelection; review?: true;
+};
 
 export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectIdentity | undefined) {
   if (!right || left.key !== right.key) return false;
@@ -146,6 +165,16 @@ const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
 const assignmentBodyColumns = "a.instruction, a.error, r.text AS resultText, b.boundaries AS resultMessageBoundaries";
 const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
   LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
+const ordinaryAssignment = "NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id = a.id)";
+const reviewPlanSelect = `SELECT p.source_assignment_id AS sourceAssignmentId, a.task_id AS taskId,
+  p.critic_tool_id AS toolId, p.model_id AS modelId, p.reasoning_effort AS reasoningEffort, p.session_options AS sessionOptions
+  FROM assignment_review_plans p JOIN assignments a ON a.id = p.source_assignment_id WHERE p.status = 'pending_enqueue'`;
+function reviewPlanSelection({ modelId, reasoningEffort, sessionOptions, ...plan }: ReviewPlanRow) {
+  return {
+    ...plan, modelId: modelId ?? undefined, reasoningEffort: reasoningEffort ?? undefined,
+    sessionOptions: sessionOptions ? JSON.parse(sessionOptions) as Record<string, string> : undefined,
+  };
+}
 export const taskBodiesLimit = 24;
 const taskBodyBudget = 256 * 1024;
 const materialCandidateLifetimeMs = 7 * 24 * 60 * 60_000;
@@ -562,6 +591,19 @@ export class Store {
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
           a.material_source_result_id IS NOT NULL AS hasMaterial,
           EXISTS (SELECT 1 FROM assignment_contexts WHERE assignment_id = a.id) AS hasContext,
+          CASE WHEN rp.source_assignment_id IS NOT NULL THEN json_object(
+            'criticToolId', rp.critic_tool_id, 'status', rp.status, 'reviewAssignmentId', rp.review_assignment_id,
+            'failureReason', rp.failure_reason) END AS reviewPlanJson,
+          CASE WHEN ar.assignment_id IS NOT NULL THEN json_object(
+            'sourceAssignmentId', ar.source_assignment_id, 'sourceResultId', ar.source_result_id,
+            'triggerKind', ar.trigger_kind, 'evidenceKind', ar.evidence_kind, 'diffTruncated', json(
+              CASE WHEN ar.diff_truncated THEN 'true' ELSE 'false' END), 'changedFiles', json(coalesce(ar.changed_files, '[]')),
+            'worktreeMutated', json(CASE WHEN ar.worktree_mutated THEN 'true' ELSE 'false' END),
+            'mutatedFiles', json(coalesce(ar.mutated_paths, '[]')), 'parsedVerdict', ar.parsed_verdict
+          ) END AS reviewJson,
+          CASE WHEN av.assignment_id IS NOT NULL THEN json_object(
+            'verdict', av.verdict, 'reasonTags', json(av.reason_tags), 'note', av.note, 'updatedAt', av.updated_at
+          ) END AS verdictJson,
           c.updated_at AS checkpointUpdatedAt, c.stage AS checkpointStage, c.prompt_attempted AS checkpointPromptAttempted,
           c.stop_reason AS checkpointStopReason
         FROM assignments a ${compact ? "LEFT JOIN results r ON r.assignment_id = a.id" : assignmentBodyJoins}
@@ -570,6 +612,9 @@ export class Store {
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
         LEFT JOIN input_images i ON i.assignment_id = a.id
         LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id AND a.state = 'needs_check'
+        LEFT JOIN assignment_review_plans rp ON rp.source_assignment_id = a.id
+        LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
+        LEFT JOIN assignment_verdicts av ON av.assignment_id = a.id
         WHERE a.task_id = ? ORDER BY a.rowid
       `).all(taskId) as (Omit<Assignment, "instruction" | "error"> &
         Partial<Omit<BodyRow, "assignmentId" | "resultId">> & {
@@ -582,6 +627,7 @@ export class Store {
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
         imageName: string | null; imageMimeType: ImageSummary["mimeType"] | null; imageByteLength: number | null;
         hasMaterial: 0 | 1; hasContext: 0 | 1;
+        reviewPlanJson: string | null; reviewJson: string | null; verdictJson: string | null;
         checkpointUpdatedAt: string | null; checkpointStage: ToolFailureStage | null; checkpointPromptAttempted: 1 | null;
         checkpointStopReason: string | null;
       })[];
@@ -602,7 +648,7 @@ export class Store {
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
-          checkpointPromptAttempted, checkpointStopReason, ...item }, index) => {
+          checkpointPromptAttempted, checkpointStopReason, reviewPlanJson, reviewJson, verdictJson, ...item }, index) => {
           const recovery = forkAccess?.toolId === item.toolId && (item.state === "failed" || item.state === "interrupted")
             ? this.forkRecovery(taskId, item.toolId, item.assignmentId, forkAccess) : undefined;
           const status = recovery?.attempt
@@ -614,7 +660,10 @@ export class Store {
             ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
             ...(body ? { instruction: body.instruction, error: body.error } : {}),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
-            canResume: canResumeSession(item, sessionScope, resumeAccess),
+            canResume: !reviewJson && canResumeSession(item, sessionScope, resumeAccess),
+            ...(reviewPlanJson ? { reviewPlan: JSON.parse(reviewPlanJson) } : {}),
+            ...(reviewJson ? { review: JSON.parse(reviewJson) } : {}),
+            ...(verdictJson ? { verdict: JSON.parse(verdictJson) } : {}),
             ...(sessionTargetUnconfirmed ? { sessionTargetUnconfirmed: true } : {}),
             sourceRange: sourceStart !== null && sourceEnd !== null ? { start: sourceStart, end: sourceEnd } : null,
             resumed: Boolean(resumed),
@@ -662,7 +711,8 @@ export class Store {
   hasDeliveredSession(taskId: string, toolId: string) {
     return Boolean(this.db.prepare(`
       SELECT 1 FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
-      WHERE a.task_id = ? AND a.tool_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL LIMIT 1
+      WHERE a.task_id = ? AND a.tool_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL
+        AND ${ordinaryAssignment} LIMIT 1
     `).get(taskId, toolId));
   }
 
@@ -672,14 +722,15 @@ export class Store {
     const sessionFields = "a.state, a.tool_id AS toolId, s.session_id AS sessionId, s.scope AS sessionScope";
     const source = this.db.prepare(`
       SELECT ${sessionFields} FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
-      WHERE a.task_id = ? AND a.id = ?
+      WHERE a.task_id = ? AND a.id = ? AND ${ordinaryAssignment}
     `);
     const picked = source.get(taskId, assignmentId) as SessionAssignment | undefined;
     if (!picked || picked.toolId !== toolId || !canResumeSession(picked, picked.sessionScope, resumeAccess)) return false;
     let latestOrdinal = 0;
     for (const row of this.db.prepare(`
       SELECT ${sessionFields}, a.rowid AS ordinal FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
-      WHERE a.task_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL ORDER BY a.rowid DESC
+      WHERE a.task_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL
+        AND ${ordinaryAssignment} ORDER BY a.rowid DESC
     `).iterate(taskId)) {
       const item = row as SessionAssignment & { ordinal: number };
       if (canResumeSession(item, item.sessionScope, resumeAccess)) {
@@ -692,6 +743,7 @@ export class Store {
       SELECT 1
       FROM assignments a ${dispatchSessionJoins}
       WHERE a.task_id = ? AND a.rowid > ? AND a.state IN (${activeAssignmentStates})
+        AND ${ordinaryAssignment}
         AND (a.tool_id <> ? OR ${dispatchSessionId} IS NOT ?
           OR (s.fork_from_assignment_id IS NOT NULL AND f.branch_session_id IS NULL))
       LIMIT 1
@@ -712,6 +764,111 @@ export class Store {
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE a.task_id = ? AND r.id = ? AND a.state = 'succeeded'
     `).get(taskId, resultId) as { assignmentId: string; deliveryEvidence: string | null } | undefined;
+  }
+
+  reviewSource(taskId: string, sourceAssignmentId: string) {
+    const row = this.db.prepare(`SELECT a.id AS sourceAssignmentId, a.tool_id AS toolId, a.state,
+      a.instruction AS sourceInstruction, t.id AS taskId, t.project_id AS projectId, t.objective,
+      r.id AS sourceResultId, r.text, m.delivery_evidence AS deliveryEvidence, ar.assignment_id AS reviewId
+      FROM assignments a JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN results r ON r.assignment_id = a.id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
+      WHERE t.id = ? AND a.id = ?`).get(taskId, sourceAssignmentId) as
+      (ReviewSource & { state: string; deliveryEvidence: string | null; reviewId: string | null }) | undefined;
+    if (!row) throw new RequestError(404, "找不到派发");
+    const { state, reviewId, deliveryEvidence, ...source } = row;
+    if (state !== "succeeded" || !source.sourceResultId || reviewId) {
+      throw new RequestError(409, "仅可对已成功交付的普通派发发起独立审稿");
+    }
+    return { ...source, deliveryEvidence: deliveryEvidence ? JSON.parse(deliveryEvidence) as DeliveryEvidence : undefined,
+      diffCandidates: this.materialCandidates(taskId, source.sourceResultId) };
+  }
+
+  pendingReviewPlans(limit = -1) {
+    return (this.db.prepare(`${reviewPlanSelect} ORDER BY p.created_at, p.source_assignment_id LIMIT ?`).all(limit) as ReviewPlanRow[])
+      .map(reviewPlanSelection);
+  }
+
+  pendingReviewPlan(sourceAssignmentId: string) {
+    const row = this.db.prepare(`${reviewPlanSelect} AND p.source_assignment_id = ?`).get(sourceAssignmentId) as
+      ReviewPlanRow | undefined;
+    return row ? reviewPlanSelection(row) : undefined;
+  }
+
+  enqueueReview(source: Pick<ReviewSource, "taskId" | "sourceAssignmentId" | "sourceResultId">, draft: ReviewDraft) {
+    const action = () => {
+      const { taskId, sourceAssignmentId, sourceResultId } = source;
+      if (draft.triggerKind === "auto" && !this.pendingReviewPlan(sourceAssignmentId)) return;
+      const current = this.reviewSource(taskId, sourceAssignmentId);
+      if (current.sourceResultId !== sourceResultId) throw new RequestError(409, "审稿来源结果已变化");
+      const { assignmentId } = this.enqueue(taskId, draft.toolId, draft.instruction, sourceResultId, undefined,
+        draft.settings, draft.timeoutMs, undefined, undefined, { freezeContext: () => draft.compiled, review: true });
+      this.db.prepare(`INSERT INTO assignment_reviews
+        (assignment_id, source_assignment_id, source_result_id, trigger_kind, evidence_kind, diff_truncated, changed_files)
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(assignmentId, sourceAssignmentId, sourceResultId, draft.triggerKind,
+        draft.evidenceKind, Number(draft.diffTruncated), JSON.stringify(draft.changedFiles));
+      if (draft.triggerKind === "auto") {
+        this.db.prepare(`UPDATE assignment_review_plans SET status = 'enqueued', review_assignment_id = ?, updated_at = ?
+          WHERE source_assignment_id = ?`).run(assignmentId, new Date().toISOString(), sourceAssignmentId);
+      }
+      return { taskId, assignmentId };
+    };
+    return this.db.isTransaction ? action() : writeTransaction(this.db, action);
+  }
+
+  failReviewPlan(sourceAssignmentId: string, reason: string) {
+    return writeTransaction(this.db, () => {
+      const row = this.db.prepare(`UPDATE assignment_review_plans SET status = 'failed', failure_reason = ?, updated_at = ?
+        WHERE source_assignment_id = ? AND status = 'pending_enqueue' RETURNING source_assignment_id`)
+        .get(reason, new Date().toISOString(), sourceAssignmentId);
+      if (row) this.push.enqueueTerminalFallback(sourceAssignmentId, "succeeded");
+      return Boolean(row);
+    });
+  }
+
+  isReview(id: string) {
+    return Boolean(this.db.prepare("SELECT 1 FROM assignment_reviews WHERE assignment_id = ?").get(id));
+  }
+
+  recordReviewStart(id: string, fingerprint: string) {
+    this.db.prepare("UPDATE assignment_reviews SET pre_worktree_fingerprint = ? WHERE assignment_id = ?")
+      .run(fingerprint, id);
+  }
+
+  private recordReviewCompletion(id: string, review?: ReviewCompletion) {
+    if (!review) return;
+    const { postFingerprint, mutatedPaths, parsedVerdict } = review;
+    this.db.prepare(`UPDATE assignment_reviews SET post_worktree_fingerprint = ?, mutated_paths = ?,
+      worktree_mutated = CASE WHEN pre_worktree_fingerprint IS NOT NULL AND pre_worktree_fingerprint <> ? THEN 1 ELSE 0 END,
+      parsed_verdict = ? WHERE assignment_id = ?`).run(postFingerprint ?? null,
+      mutatedPaths ? JSON.stringify(mutatedPaths) : null, postFingerprint ?? null, parsedVerdict ?? null, id);
+  }
+
+  saveVerdict(taskId: string, assignmentId: string, verdict: AssignmentVerdict, reasonTags: string[] = [],
+    note?: string, reasonOnly = false) {
+    const row = this.db.prepare(`SELECT a.state, ar.source_assignment_id AS sourceAssignmentId FROM assignments a
+      LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id WHERE a.id = ? AND a.task_id = ?`).get(assignmentId, taskId) as
+      { state: string; sourceAssignmentId: string | null } | undefined;
+    if (!row) throw new RequestError(404, "找不到派发");
+    if (row.state !== "succeeded") throw new RequestError(409, "仅可裁决已成功交付的派发");
+    if (verdict === "review_dismissed" && !row.sourceAssignmentId) throw new RequestError(400, "仅可驳回独立审稿意见");
+    const updatedAt = new Date().toISOString();
+    const reasonValues = [JSON.stringify(reasonTags), note ?? null, updatedAt] as const;
+    if (reasonOnly) {
+      const updated = this.db.prepare(`UPDATE assignment_verdicts SET reason_tags = ?, note = ?, updated_at = ?
+        WHERE assignment_id = ? AND verdict = ?`).run(...reasonValues, assignmentId, verdict);
+      if (!updated.changes) throw new RequestError(409, "裁决已变化，请重新打开理由编辑框", "VERDICT_CHANGED");
+      return { taskId, assignmentId, verdict, reasonTags, note: note ?? null, updatedAt };
+    }
+    const fromReview = verdict === "revised" && row.sourceAssignmentId;
+    const verdictAssignmentId = fromReview || assignmentId;
+    this.db.prepare(`INSERT INTO assignment_verdicts (assignment_id, verdict, reason_tags, note, updated_at)
+      VALUES (?, ?, ?, ?, ?) ON CONFLICT (assignment_id) DO UPDATE SET verdict = excluded.verdict,
+      reason_tags = excluded.reason_tags, note = excluded.note, updated_at = excluded.updated_at`)
+      .run(verdictAssignmentId, verdict, ...reasonValues);
+    return { taskId, assignmentId: verdictAssignmentId, verdict, reasonTags, note: note ?? null, updatedAt,
+      ...(fromReview ? { reviewAssignmentId: assignmentId } : {}) };
   }
 
   materialCandidates(taskId: string, resultId: string) {
@@ -843,12 +1000,16 @@ export class Store {
   }
 
   createTask(projectId: string, toolId: string, instruction: string, resume?: ResumeTarget,
-    settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext) {
+    settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext,
+    autoReview?: ReviewSelection) {
+    if (autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
+      this.createTask(projectId, toolId, instruction, resume, settings, defaultTimeoutMs, imageId, collectDiffs, freezeContext,
+        autoReview));
     const taskId = randomUUID();
     this.db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)")
       .run(taskId, projectId, instruction, new Date().toISOString());
     return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
-      { collectDiffs, freezeContext, newTask: true });
+      { collectDiffs, freezeContext, newTask: true, autoReview });
   }
 
   previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
@@ -897,7 +1058,7 @@ export class Store {
         SELECT s.session_id AS sessionId FROM assignments a
         JOIN assignment_sessions s ON s.assignment_id = a.id
         WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ?
-          AND a.state = 'succeeded' AND s.scope IN (?, ?) AND s.session_id IS NOT NULL
+          AND a.state = 'succeeded' AND s.scope IN (?, ?) AND s.session_id IS NOT NULL AND ${ordinaryAssignment}
       `).get(resume.resumeFromAssignmentId, taskId, toolId, resume.scope, resume.previousScope ?? null);
       if (!row) throw new RequestError(400, "续聊来源必须是本任务同一工具已交付的可恢复会话");
       requestedSessionId = String(row.sessionId);
@@ -930,8 +1091,8 @@ export class Store {
     }
     let compiled: CompiledContext | undefined;
     if (options?.freezeContext) {
-      const mode = forkRootId ? "fork" : requestedSessionId ? "resume" : sourceResultId ? "handoff" : "new";
-      const prompt = requestedSessionId ? instruction : this.prompt({ taskId, instruction, sourceResultId,
+      const mode = options.review ? "review" : forkRootId ? "fork" : requestedSessionId ? "resume" : sourceResultId ? "handoff" : "new";
+      const prompt = requestedSessionId || options.review ? instruction : this.prompt({ taskId, instruction, sourceResultId,
         sourceStart: sourceRange?.start ?? null, sourceEnd: sourceRange?.end ?? null,
         materialText: material?.text ?? null, materialSourceResultId: material?.sourceResultId ?? null }, objective);
       const history = resume && requestedSessionId
@@ -945,6 +1106,8 @@ export class Store {
   enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
     resume?: ResumeTarget, settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string,
     sourceRange?: SourceRange, options?: EnqueueOptions) {
+    if (options?.autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
+      this.enqueue(taskId, toolId, instruction, sourceResultId, resume, settings, defaultTimeoutMs, imageId, sourceRange, options));
     const task = this.task(taskId);
     const { projectId } = task;
     const { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled } =
@@ -969,12 +1132,12 @@ export class Store {
       `).run(assignmentId, forkRootId ? forkSessionScope(resume.scope) : resume.scope,
         requestedSessionId, forkRootId ? null : resume.resumeFromAssignmentId, forkRootId, forkDeliveredFromId);
     }
-    const defaults = this.toolPreferences(projectId, toolId);
-    const modelId = settings?.modelId ?? (resume ? undefined : defaults.modelId);
+    const defaults = options?.review ? undefined : this.toolPreferences(projectId, toolId);
+    const modelId = settings?.modelId ?? (resume ? undefined : defaults?.modelId);
     const reasoningEffort = settings?.reasoningEffort ??
-      (!resume && modelId === defaults.modelId ? defaults.reasoningEffort : undefined);
-    const timeoutMs = defaults.timeoutMs ?? defaultTimeoutMs;
-    if (modelId || reasoningEffort || timeoutMs || settings?.sessionOptions || options?.collectDiffs) {
+      (!resume && modelId === defaults?.modelId ? defaults?.reasoningEffort : undefined);
+    const timeoutMs = defaults?.timeoutMs ?? defaultTimeoutMs;
+    if (modelId || reasoningEffort || timeoutMs || settings?.sessionOptions || options?.collectDiffs || options?.review) {
       this.db.prepare(`
         INSERT INTO assignment_options (assignment_id, model_id, reasoning_effort, timeout_ms, session_options, collect_diffs)
         VALUES (?, ?, ?, ?, ?, ?)
@@ -983,6 +1146,14 @@ export class Store {
         settings?.sessionOptions ? JSON.stringify(settings.sessionOptions) : null,
         options?.collectDiffs ? 1 : 0,
       );
+    }
+    const plan = options?.autoReview;
+    if (plan) {
+      const now = new Date().toISOString();
+      this.db.prepare(`INSERT INTO assignment_review_plans
+        (source_assignment_id, critic_tool_id, model_id, reasoning_effort, session_options, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'armed', ?, ?)`).run(assignmentId, plan.toolId, plan.modelId ?? null, plan.reasoningEffort ?? null,
+        plan.sessionOptions ? JSON.stringify(plan.sessionOptions) : null, now, now);
     }
     return { taskId, assignmentId };
   }
@@ -1308,8 +1479,8 @@ export class Store {
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
     deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates,
-    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true) {
-    writeTransaction(this.db, () => {
+    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion) {
+    return writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       const resultId = randomUUID();
       this.db.prepare("INSERT INTO results VALUES (?, ?, ?)").run(resultId, id, text);
@@ -1337,19 +1508,26 @@ export class Store {
       }
       const deliveredAt = new Date().toISOString();
       this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence);
+      this.recordReviewCompletion(id, review);
+      const plan = this.db.prepare(`UPDATE assignment_review_plans SET status = 'pending_enqueue', updated_at = ?
+        WHERE source_assignment_id = ? AND status = 'armed'`).run(deliveredAt, id);
       this.db.prepare("UPDATE assignments SET state = 'succeeded' WHERE id = ?").run(id);
       this.db.prepare("UPDATE assignment_contexts SET delivered_at = ? WHERE assignment_id = ? AND delivered_at IS NULL")
         .run(deliveredAt, id);
       this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
       this.releaseImage(id);
+      return Number(plan.changes) > 0;
     });
   }
 
   fail(id: string, error: string, unconfirmed: boolean, telemetry?: ToolTelemetry, failureStage?: ToolFailureStage,
-    completedState: "failed" | "interrupted" = "failed", resumeConflict = false, projectIdentity?: ProjectIdentity | null) {
+    completedState: "failed" | "interrupted" = "failed", resumeConflict = false, projectIdentity?: ProjectIdentity | null,
+    review?: ReviewCompletion) {
     writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict);
+      this.recordReviewCompletion(id, review);
+      this.skipReviewPlan(id);
       this.db.prepare("UPDATE assignments SET state = ?, error = ? WHERE id = ?")
         .run(unconfirmed ? "needs_check" : completedState, error, id);
       if (!unconfirmed) {
@@ -1359,8 +1537,17 @@ export class Store {
     });
   }
 
+  private skipReviewPlan(id: string) {
+    this.db.prepare(`UPDATE assignment_review_plans SET status = 'skipped', updated_at = ?
+      WHERE source_assignment_id = ? AND status = 'armed'`).run(new Date().toISOString(), id);
+  }
+
   recover() {
     writeTransaction(this.db, () => {
+      this.db.prepare(`UPDATE assignment_review_plans SET status = 'skipped', updated_at = ?
+        WHERE status = 'armed' AND source_assignment_id IN (
+          SELECT id FROM assignments WHERE state IN ('starting', 'running', 'needs_check', 'failed', 'interrupted')
+        )`).run(new Date().toISOString());
       this.db.prepare(`
         UPDATE assignments SET state = 'needs_check', error = '服务中断，请先核对旧执行是否停止'
         WHERE state IN ('starting','running')
@@ -1382,6 +1569,7 @@ export class Store {
       RETURNING task_id AS taskId
     `).get(cancelledAt, id);
     if (updated) {
+      this.skipReviewPlan(id);
       this.releaseImage(id);
       return { taskId: updated.taskId, assignmentId: id, cancelledAt };
     }

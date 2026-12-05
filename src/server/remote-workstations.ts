@@ -12,6 +12,8 @@ import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, im
 import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewPath, memoryMutationPaths,
   memoryReadPaths, newContextPath } from "./routes/memory.ts";
 
+import { assignmentVerdictPath, manualReviewPath, newReviewablePath } from "./routes/review.ts";
+
 type Connection = { origin: string; credentialsFile: string };
 export type RemoteWorkstationConfig = Connection | null | undefined;
 const instanceIdPattern = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
@@ -24,9 +26,9 @@ const bindingHeader = "x-windrose-target-binding";
 const taskEventsPath = "/api/tasks/:id/events";
 const eventStreamType = /^text\/event-stream(?:\s*;|$)/i;
 
-const dispatchRoutes = ["/api/tasks", newContextPath, ...assignmentModes.flatMap(mode => {
+const dispatchRoutes = ["/api/tasks", newContextPath, newReviewablePath, manualReviewPath, assignmentVerdictPath, ...assignmentModes.flatMap(mode => {
   const path = assignmentPath(":id", mode);
-  return [path, path + "/context"];
+  return [path, path + "/context", path + "/reviewable"];
 })];
 
 // The relay forwards explicit browser routes, including aliases the receiving workstation must verify.

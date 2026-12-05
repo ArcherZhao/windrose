@@ -7,6 +7,15 @@ import { text } from "./request-input.ts";
 import type { Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
+import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
+
+export const defaultReviewDiffByteLimit = 48 * 1024;
+export type ReviewConfig = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & {
+  defaultToolId?: string;
+  fallbackToolId?: string;
+  diffByteLimit?: number;
+  toolOverrides?: Record<string, Pick<DispatchSettings, "modelId" | "reasoningEffort" | "sessionOptions">>;
+};
 
 export type Tool = ToolCommand & {
   id: string;
@@ -33,7 +42,56 @@ export type ServiceConfig = {
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
   memory?: Partial<MemoryConfig>;
+  review?: ReviewConfig;
 };
+
+function reviewObject(value: unknown, name: string, allowedKeys?: readonly string[]) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${name} 必须是对象`);
+  const fields = value as Record<string, unknown>;
+  const unknownKey = allowedKeys && Object.keys(fields).find(key => !allowedKeys.includes(key));
+  if (unknownKey !== undefined) throw new Error(`未知审稿配置项 ${name}.${unknownKey}`);
+  return fields;
+}
+
+function readReviewConfig(input: unknown, tools: Tool[]): ReviewConfig | undefined {
+  if (input === undefined) return;
+  const raw = reviewObject(input, "review", ["defaultToolId", "fallbackToolId", "modelId", "reasoningEffort", "diffByteLimit",
+    "toolOverrides"]);
+  if (raw.defaultToolId === undefined && (raw.modelId !== undefined || raw.reasoningEffort !== undefined)) {
+    throw new Error("review.modelId 和 review.reasoningEffort 需要指定 review.defaultToolId");
+  }
+  const toolId = (value: unknown, name: string) => {
+    const id = text(value, name, 128);
+    if (!tools.some(tool => tool.id === id)) throw new Error(`${name} 必须对应已登记的工具`);
+    return id;
+  };
+  const settings = (values: Record<string, unknown>, name: string) => ({
+    ...(values.modelId === undefined ? {} : { modelId: text(values.modelId, `${name}.modelId`, settingLimit) }),
+    ...(values.reasoningEffort === undefined ? {} : { reasoningEffort: text(values.reasoningEffort, `${name}.reasoningEffort`, settingLimit) }),
+  });
+  const diffByteLimit = raw.diffByteLimit === undefined ? defaultReviewDiffByteLimit : raw.diffByteLimit;
+  if (typeof diffByteLimit !== "number" || !Number.isInteger(diffByteLimit) || diffByteLimit < 4096 || diffByteLimit > 98304) {
+    throw new Error("review.diffByteLimit 必须为 4096 到 98304 字节的整数");
+  }
+  const toolOverrides = raw.toolOverrides === undefined ? undefined
+    : Object.fromEntries(Object.entries(reviewObject(raw.toolOverrides, "review.toolOverrides")).map(([id, value]) => {
+      const name = `review.toolOverrides.${id}`;
+      toolId(id, name);
+      const options = reviewObject(value, name, ["modelId", "reasoningEffort", "sessionOptions"]);
+      const sessionOptions = options.sessionOptions === undefined ? undefined
+        : Object.fromEntries(Object.entries(reviewObject(options.sessionOptions, `${name}.sessionOptions`)).map(([key, entry]) => {
+          if (!Object.hasOwn(sessionOptionLabels, key)) throw new Error(`${name}.sessionOptions 含未知选项`);
+          return [key, text(entry, `${name}.sessionOptions.${key}`, settingLimit)];
+        }));
+      return [id, { ...settings(options, name), ...(sessionOptions ? { sessionOptions } : {}) }];
+    }));
+  return {
+    ...settings(raw, "review"), diffByteLimit,
+    ...(raw.defaultToolId === undefined ? {} : { defaultToolId: toolId(raw.defaultToolId, "review.defaultToolId") }),
+    ...(raw.fallbackToolId === undefined ? {} : { fallbackToolId: toolId(raw.fallbackToolId, "review.fallbackToolId") }),
+    ...(toolOverrides ? { toolOverrides } : {}),
+  };
+}
 
 function previousProjectPath(value: unknown) {
   const path = text(value, "project.previousCwd");
@@ -123,5 +181,6 @@ export function loadConfig(filename: string): ServiceConfig {
     webRoot: raw.webRoot ? resolve(root, raw.webRoot) : undefined,
     remoteWorkstations: readRemoteWorkstationConfig(raw.remoteWorkstations, root),
     memory: readMemoryConfig(raw.memory, root),
+    review: readReviewConfig(raw.review, tools),
   };
 }

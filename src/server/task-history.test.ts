@@ -16,7 +16,7 @@ const date = "2026-10-12T12:00:00.000Z";
 test("磁盘历史直接检索已有记录与后续提交，按最新派发和稳定游标返回", async t => {
   const directory = await mkdtemp(join(tmpdir(), "windrose-history-"));
   const databasePath = join(directory, "service.sqlite");
-  const app = createApp({ port: 0, databasePath, timeoutMs: 2000, projects: [], tools: [] });
+  const app = createApp({ port: 0, databasePath, timeoutMs: 2000, projects: [], tools: [], memory: { enabled: false } });
   t.after(async () => {
     await app.close();
     await rm(directory, { recursive: true, force: true });
@@ -133,7 +133,7 @@ test("历史读取线程启动失败后可以重试", async () => {
 test("关停时历史 POST 的迟到正文不能再启动读取线程", { timeout: 5000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "windrose-history-close-"));
   const app = createApp({
-    port: 0, databasePath: join(directory, "service.sqlite"), timeoutMs: 2000, projects: [], tools: [],
+    port: 0, databasePath: join(directory, "service.sqlite"), timeoutMs: 2000, projects: [], tools: [], memory: { enabled: false },
   });
   const requestStarted = Promise.withResolvers<void>();
   const closeStarted = Promise.withResolvers<void>();
