@@ -9,9 +9,10 @@ import { ineffectiveness } from "./markdown-store.ts";
 import { retrieveMemory } from "./retriever.ts";
 import { estimateTokens } from "./tokenizer.ts";
 import type { CompiledContext, CompileContextInput, ContextItem, ContextManifest, MemoryItem,
-  ProjectIdentity, TaskWorkingState } from "./types.ts";
+  MemoryProject, MemoryScope, ProjectIdentity, TaskWorkingState } from "./types.ts";
 
 const staticOrder = ["USER", "CONVENTIONS", "REPO_AGENTS", "GLOSSARY"];
+export const repeatedPinReason = "原会话已挂载此版本";
 const reasonMessages: Record<string, string> = {
   archived: "已归档",
   superseded: "已替代",
@@ -46,16 +47,41 @@ function asContextItem(item: MemoryItem, tokens: number, reason?: string, pinned
     status: item.status, ...(reason ? { reason } : {}), ...(pinned ? { pinned } : {}) };
 }
 
-function repoAgents(input: CompileContextInput, scope: MemoryItem["scope"], warnings: string[]): MemoryItem | undefined {
+function readRepoAgents(project: MemoryProject, scope: MemoryScope): { item?: MemoryItem; warning?: string } {
   try {
-    const file = readMemoryFile(input.project.cwd, "AGENTS.md");
-    if (!file?.content.trim()) return;
-    return { ...baseRecord, entities: [], tags: [], id: "repo:AGENTS", title: "代码仓 AGENTS.md", scope,
+    const file = readMemoryFile(project.cwd, "AGENTS.md");
+    if (!file?.content.trim()) return {};
+    return { item: { ...baseRecord, entities: [], tags: [], id: "repo:AGENTS", title: "代码仓 AGENTS.md", scope,
       kind: "repo_agents", staticName: "REPO_AGENTS", path: file.path, etag: file.etag, body: file.content,
-      content: file.content, evidenceRefs: [], paths: [] };
+      content: file.content, evidenceRefs: [], paths: [] } };
   } catch {
-    warnings.push("无法读取项目根目录的 AGENTS.md");
+    return { warning: "无法读取项目根目录的 AGENTS.md" };
   }
+}
+
+type ContextSnapshot = {
+  memory: ReturnType<MemoryIndexer["read"]>;
+  repoAgents(scope: MemoryScope): ReturnType<typeof readRepoAgents>;
+};
+
+// The evaluator owns this index for the duration of a run. Dispatches keep using live reads.
+export function createContextSnapshotCompiler(config: EffectiveMemoryConfig, index: MemoryIndexer) {
+  const read = index.snapshotReader();
+  const repoFiles = new Map<string, ReturnType<typeof readRepoAgents>>();
+  return (identity: ProjectIdentity | undefined, input: CompileContextInput, identityWarning?: string, now?: string) => {
+    return compileContext(config, index, identity, input, null, identityWarning, now, {
+      memory: read(identity),
+      repoAgents(scope) {
+        const key = JSON.stringify([input.project.cwd, scope]);
+        let file = repoFiles.get(key);
+        if (!file) {
+          file = readRepoAgents(input.project, scope);
+          repoFiles.set(key, file);
+        }
+        return file;
+      },
+    });
+  };
 }
 
 function workingMemory(state: TaskWorkingState | null, scope: MemoryItem["scope"]): MemoryItem | undefined {
@@ -70,7 +96,8 @@ function workingMemory(state: TaskWorkingState | null, scope: MemoryItem["scope"
 }
 
 export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndexer, identity: ProjectIdentity | undefined,
-  input: CompileContextInput, state: TaskWorkingState | null, identityWarning?: string, now = new Date().toISOString()): CompiledContext {
+  input: CompileContextInput, state: TaskWorkingState | null, identityWarning?: string, now = new Date().toISOString(),
+  snapshot?: ContextSnapshot): CompiledContext {
   const context = input.context ?? {};
   const enabled = context.enabled !== false;
   const delta = input.mode === "resume" || input.mode === "fork";
@@ -90,13 +117,17 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
     return finish(input.prompt);
   }
 
-  const { items, warnings, relations, projectIdentityValid } = index.read(identity, undefined, input.deferIndexWrites);
+  const source = snapshot?.memory ?? index.read(identity, undefined, input.deferIndexWrites);
+  const { relations, projectIdentityValid } = source;
+  const items = snapshot ? [...source.items] : source.items;
+  const warnings = snapshot ? [...source.warnings] : source.warnings;
   if (identityWarning) warnings.unshift(identityWarning);
   manifest.warnings = warnings;
   const scope = identity && projectIdentityValid ? `project:${identity.key}` as const : undefined;
   if (scope && config.injectRepoAgentsMdTools.includes(input.toolId)) {
-    const agents = repoAgents(input, scope, warnings);
-    if (agents) items.push(agents);
+    const agents = snapshot?.repoAgents(scope) ?? readRepoAgents(input.project, scope);
+    if (agents.item) items.push(agents.item);
+    if (agents.warning) warnings.push(agents.warning);
   }
   const l1 = scope ? workingMemory(state, scope) : undefined;
   if (l1) items.push(l1);
@@ -165,7 +196,7 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
       (previouslyMounted.has(`${item.id}\u0000file:${item.etag}`) ||
         item.fingerprint && previouslyMounted.has(`${item.id}\u0000item:${item.fingerprint}`))) {
       // A repeat Pin cannot duplicate a memory that is already in the native session.
-      filtered.excluded.push(asContextItem(item, tokens, "原会话已挂载此版本"));
+      filtered.excluded.push(asContextItem(item, tokens, repeatedPinReason));
     } else if (pins.has(item.id)) add(item, config.tokenBudget, true);
     else if (reason === "untrusted") filtered.untrusted.push(asContextItem(item, tokens));
     else if (reason === "lowRelevance" || delta) filtered.lowRelevance.push(asContextItem(item, tokens,

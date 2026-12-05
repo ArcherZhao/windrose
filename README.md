@@ -42,6 +42,27 @@
 
 Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身份时，在 `projects[]` 中配置独立的 `memoryKey`，也可为明确需要共享记忆的项目配置相同的值。缺少归属证明的旧目录留在原处。Dreaming 只使用交付时已记录项目身份且仍能匹配当前项目的结果。
 
+### 记忆评测
+
+评测 CLI 以只读连接读取任务主库，可与运行中的工作机并发使用。SQLite 可以创建或使用 `-wal`、`-shm` 边车。评测只读取记忆目录，派生索引放在内存中。
+
+```sh
+pnpm run memory:eval -- stats --days 30
+pnpm run memory:eval -- replay --limit 20 --threshold 0.40
+pnpm run memory:eval -- golden --file ~/.windrose/memory/eval/golden.json
+```
+
+- `stats` 按任务创建时间选样本，报告平均派发轮次、指令长度、上下文人工干预和 Dreaming 提案采纳率。平均派发轮次包含首轮。上下文暴露以尝试发送或确认交付的持久记录为准，证据不足的任务单列。
+- `replay` 用最近的历史指令试跑当前新会话的召回策略，展示动态挂载、Token 开销与未达阈值的候选。无法评估的样本单列，静默率以实际评估的样本为分母。
+- `golden` 读取包含 `cases` 数组的本地 JSON，按题型报告召回率、零泄露率、静默准确率。有用例失败或无法评估时返回非零退出码。每题声明 `id`、`projectId`、`query`，并用 `expectIncluded`、`expectExcluded`、`expectSilent` 中至少一项声明期望。无 Git 项目身份、也未配置 `memoryKey` 的本地项目需要从主库读取工作机身份。
+
+手动剔除和成功固定的动态记忆可导出为当前新会话的黄金集素材。导出包含历史指令原文，请保存在本地私有目录。
+
+```sh
+mkdir -p var
+pnpm --silent run memory:eval -- stats --export-overrides > var/eval-overrides.json
+```
+
 使用 `pnpm run memory:migrate-legacy -- list` 盘点旧 Git 项目记忆。清单显示候选项目和现有归属线索，候选需人工核实。项目公约、决策、事实和关系文件可单独选择，项目技能与意图也可以逐条认领。
 
 ```sh

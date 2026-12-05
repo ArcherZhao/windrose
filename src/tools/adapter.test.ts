@@ -546,6 +546,84 @@ test("迁移项目先定向查找当前和旧目录，旧目录不可查询时�
   }
 });
 
+function codexResumeFixture(scenario: "cold" | "paged" | "stalled", previousCwd = "", log = "") {
+  const script = String.raw`
+    import { appendFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    import { setTimeout as delay } from "node:timers/promises";
+    const [, scenario, previousCwd, log] = process.argv;
+    for await (const line of createInterface({input:process.stdin})) {
+      const {id,method,params} = JSON.parse(line);
+      if (id === undefined) continue;
+      if (log) appendFileSync(log, method + "\n");
+      const send = packet => console.log(JSON.stringify({jsonrpc:"2.0",...packet}));
+      const reply = result => send({id,result});
+      if (method === "initialize") reply({protocolVersion:1,
+        agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.9.0"},
+        agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
+      if (method === "session/list") {
+        if (scenario === "cold" && params.cwd) {
+          await delay(2000);
+          reply({sessions:[{sessionId:"existing",cwd:process.cwd()}]});
+        }
+        if (scenario === "paged") {
+          if (params.cwd === process.cwd()) {
+            await delay(450);
+            reply({sessions:[],nextCursor:String(Number(params.cursor ?? 0) + 1)});
+          } else if (params.cwd) reply({sessions:[]});
+          else reply({sessions:[{sessionId:"existing",cwd:previousCwd}]});
+        }
+      }
+      if (method === "session/resume") {
+        if (params.sessionId !== "existing") throw new Error("Unexpected session id");
+        reply({sessionId:"existing"});
+      }
+      if (method === "session/prompt") {
+        send({method:"session/update",params:{sessionId:"existing",update:{
+          sessionUpdate:"agent_message_chunk",content:{type:"text",text:"resumed"},
+        }}});
+        reply({stopReason:"end_turn"});
+      }
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script, scenario, previousCwd, log] };
+}
+
+test("Codex 准备总时限为 4 秒时仍能全局查找旧项目会话并续聊", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-codex-resume-"));
+  try {
+    const previousCwd = join(root, "previous-project");
+    assert.deepEqual(await runTool(codexResumeFixture("paged", previousCwd), {
+      ...options, timeoutMs: 4000, previousCwd, resume: { sessionId: "existing", requireListed: true },
+    }), { sessionId: "existing", text: "resumed" });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex 首次项目会话查找可等待账户检查完成", async () => {
+  assert.deepEqual(await runTool(codexResumeFixture("cold"), {
+    ...options, timeoutMs: 8000, resume: { sessionId: "existing", requireListed: true },
+  }), { sessionId: "existing", text: "resumed" });
+});
+
+test("Codex 会话查找达到准备总时限时不恢复会话或发送正文", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-codex-resume-deadline-"));
+  try {
+    const log = join(root, "requests.log");
+    let promptAttempted = false;
+    await assert.rejects(runTool(codexResumeFixture("stalled", "", log), {
+      ...options, timeoutMs: 1000, unlimitedExecution: true,
+      resume: { sessionId: "existing", requireListed: true },
+      onPromptAttempt: () => { promptAttempted = true; },
+    }), { message: "工具恢复会话超时", stage: "resuming_session", requiresCheck: false });
+    assert.equal(promptAttempted, false);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["initialize", "session/list"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("恢复会话时限制全局分页和单次查询时间", async () => {
   const root = mkdtempSync(join(tmpdir(), "windrose-resume-limit-"));
   try {

@@ -1,4 +1,5 @@
 import type { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { listMemoryDirectories, listMemoryFiles, readMemoryFile, unchangedMemoryFile } from "./fs-store.ts";
 import { projectTaskWorkingState, visibleTaskWorkingState, type ProjectedTaskWorkingState } from "./l1-projector.ts";
 import { memoryMarkdownPath, parseIntentions, parseMemoryMarkdown, parseMemoryRelations } from "./markdown-store.ts";
@@ -266,6 +267,23 @@ export class MemoryIndexer {
     const common = this.readCommon(true);
     if (!identities.length) this.read(undefined, common, false, true);
     else for (const identity of identities) this.read(identity, common, false, true);
+  }
+
+  snapshotReader() {
+    const common = this.readCommon();
+    const projects = new Map<string | undefined, { identity: ProjectIdentity | undefined; memory: ReadMemory }>();
+    return (identity?: ProjectIdentity) => {
+      const saved = projects.get(identity?.key);
+      if (saved) {
+        if (!isDeepStrictEqual(saved.identity?.metadata, identity?.metadata)) {
+          throw new Error("同一次评测中发现不一致的项目记忆身份");
+        }
+        return saved.memory;
+      }
+      const memory = this.read(identity, common);
+      projects.set(identity?.key, { identity, memory });
+      return memory;
+    };
   }
 
   private synchronize(rows: IndexedRow[], scope: string | undefined, deferIndexWrites: boolean) {

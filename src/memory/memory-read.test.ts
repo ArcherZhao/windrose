@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { handoffPromptByteLimit } from "../handoff.ts";
 import { Store, type FreezeContext } from "../server/store.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "./config.ts";
+import { createContextSnapshotCompiler } from "./context-compiler.ts";
 import { indexTempPrefix, isMemoryPrivateFile, readGit } from "./fs-store.ts";
 import { openMemoryIndex } from "./index-db.ts";
 import { MemoryIndexer } from "./indexer.ts";
@@ -900,4 +901,47 @@ test("默认由工具处理 AGENTS.md，按工具显式注入仍受项目身份�
   assert.doesNotMatch(memory.compile(input({ toolId: "hermes" })).compiledPrompt, /原生公约/);
   put("projects/shared~mine/project.meta.json", JSON.stringify({ kind: "shared", memoryKey: "another" }));
   assert.doesNotMatch(memory.compile(input()).compiledPrompt, /原生公约/);
+});
+
+test("离线评测复用语料快照，隔离项目作用域和各目录的 AGENTS.md", t => {
+  const { config, dir, source, identity, project, other, register, put, open, input } =
+    setup(t, false, { injectRepoAgentsMdTools: ["codex"] });
+  const shared = { ...project, id: "shared", cwd: join(dir, "shared") };
+  mkdirSync(shared.cwd);
+  register();
+  register(other.memoryKey);
+  put("system/USER.md", "快照全局规则");
+  const mine = put("projects/shared~mine/facts/memory.md", record("mine", "sample", "快照项目记忆 橙色灯塔"));
+  put("projects/shared~theirs/facts/memory.md", record("theirs", "sample", "另一项目记忆 橙色灯塔"));
+  writeFileSync(join(project.cwd, "AGENTS.md"), "第一个目录公约");
+  writeFileSync(join(shared.cwd, "AGENTS.md"), "第二个目录公约");
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const compile = createContextSnapshotCompiler(config, new MemoryIndexer(db, config.root, source));
+  const assess = (target: typeof project, toolId = "codex") => compile(
+    getProjectIdentity(target, identity.workstationUuid), input({ project: target, toolId, query: "橙色灯塔" }),
+  );
+
+  const first = assess(project);
+  assert.match(first.compiledPrompt, /第一个目录公约/);
+  assert.match(first.compiledPrompt, /快照项目记忆/);
+  writeFileSync(mine, record("mine", "sample", "在线更新记忆 橙色灯塔"));
+  writeFileSync(join(project.cwd, "AGENTS.md"), "在线更新公约");
+  put("system/USER.md", "在线更新全局规则");
+
+  const second = assess(shared);
+  assert.match(second.compiledPrompt, /第二个目录公约/);
+  assert.match(second.compiledPrompt, /快照项目记忆/);
+  assert.doesNotMatch(second.compiledPrompt, /第一个目录公约|在线更新/);
+  const isolated = assess(other, "hermes");
+  assert.match(isolated.compiledPrompt, /另一项目记忆/);
+  assert.match(isolated.compiledPrompt, /快照全局规则/);
+  assert.doesNotMatch(isolated.compiledPrompt, /快照项目记忆|目录公约/);
+  assert.doesNotMatch(assess(project, "hermes").compiledPrompt, /目录公约/);
+  assert.equal(assess(project).compiledPrompt, first.compiledPrompt);
+
+  const online = open().compile(input({ query: "橙色灯塔" }));
+  assert.match(online.compiledPrompt, /在线更新公约/);
+  assert.match(online.compiledPrompt, /在线更新记忆/);
+  assert.match(online.compiledPrompt, /在线更新全局规则/);
 });

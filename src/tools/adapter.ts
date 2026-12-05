@@ -95,6 +95,7 @@ type Execution = {
   needsInteraction: boolean;
   promptAttempted: boolean;
   turnEnded: boolean;
+  preparationDeadlineAt?: number;
   resumeProgress?: ResumeProgress;
   beginPrompt(sessionId: string, cwd: string): void;
   endPrompt(stopReason: string): void;
@@ -287,10 +288,12 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
 
   function armDeadline() {
     clearTimeout(timer);
+    const deadlineAt = performance.now() + options.timeoutMs;
     timer = setTimeout(() => rejectDeadline(new ToolFailure(
       execution.needsInteraction ? "工具需要人工处理" :
         execution.phase === "执行" ? "工具执行超时" : `工具${execution.phase}超时`,
     )), options.timeoutMs);
+    return deadlineAt;
   }
   function requireInteraction() {
     if (!execution.needsInteraction && unlimitedExecution &&
@@ -329,7 +332,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
       return { action: "decline" };
     });
 
-  armDeadline();
+  execution.preparationDeadlineAt = armDeadline();
 
   const execute = async () => {
     if (processHandle.pid !== undefined) options.onSpawn?.(processHandle.pid);

@@ -207,7 +207,9 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   return aliases;
 }
 
-export async function validateListedSession(agent: Agent, execution: SessionQueryState & { resumeProgress?: SessionLookupProgress },
+export async function validateListedSession(agent: Agent, execution: SessionQueryState & {
+  agentName?: string; preparationDeadlineAt?: number; resumeProgress?: SessionLookupProgress;
+},
   cwd: string, previousCwd: string | undefined, resume: { sessionId: string; previouslyDelivered?: boolean }) {
   const progress = execution.resumeProgress;
   // Some adapters accept or create missing IDs rather than rejecting the resume.
@@ -249,7 +251,15 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
     observeLookupTimeout();
   }
   // Verification holds the dispatch slot. The directed probes share one limit and the global fallback has its own.
-  const directed = AbortSignal.timeout(1500);
+  const lookupTimeoutMs = 1500;
+  let directedTimeoutMs = lookupTimeoutMs;
+  if (execution.agentName === "@agentclientprotocol/codex-acp" && execution.preparationDeadlineAt !== undefined) {
+    // Codex's first list request waits for an account check. Leave time for the global lookup and resume.
+    const remainingMs = Math.floor(execution.preparationDeadlineAt - performance.now());
+    const resumeReserveMs = 1500;
+    directedTimeoutMs = Math.max(lookupTimeoutMs, Math.min(5000, remainingMs - lookupTimeoutMs - resumeReserveMs));
+  }
+  const directed = AbortSignal.timeout(directedTimeoutMs);
   let listed = await findListedSession(directed, 16, cwd);
   const prior = activePreviousCwd(cwd, previousCwd);
   if (!listed && prior) listed = await findListedSession(directed, 4, prior);
@@ -259,7 +269,7 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
     listed = scopedSessions(supplemental, matchesDirectory).length > 0;
   }
   if (!listed) {
-    const found = await findListedSession(AbortSignal.timeout(1500), 8);
+    const found = await findListedSession(AbortSignal.timeout(lookupTimeoutMs), 8);
     if (found === undefined) throw new ToolFailure("会话验证超出查找限制");
     if (!found) throw new ToolFailure("会话不在当前项目的会话列表中");
   }
