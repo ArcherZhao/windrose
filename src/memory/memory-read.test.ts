@@ -533,6 +533,29 @@ test("强向量匹配可单独通过召回门限，无关查询保持静默", t 
   assert.equal(retrieveMemory(indexer, items, { ...options, query: "unrelated phonetic timing" })[0].reason, "lowRelevance");
 });
 
+test("技术标签按词边界加分，中文标签可在连续文本中匹配", t => {
+  const { config, project, identity, source, put, register } = setup(t);
+  register();
+  put("projects/shared~mine/facts/tagged.md", record("mine", "tagged", "技术备忘。",
+    'tags: [".NET", "C++", "id", "登录超时"]\n'));
+  using db = new DatabaseSync(":memory:");
+  const indexer = new MemoryIndexer(db, config.root, source);
+  const { items, relations } = indexer.read(getProjectIdentity(project, identity.workstationUuid));
+  t.mock.method(indexer, "ranks", () => ({ lexical: new Map(), vector: new Map(), exact: new Map() }));
+  const options = { project, scope: "project:shared~mine", toolId: "codex", relations, activityPaths: [],
+    now: new Date().toISOString(), threshold: 0.1 };
+  for (const query of ["use (.NET)", "用C++写", "inspect id", "排查登录超时", "socket.networkError 和 .NET"]) {
+    const [match] = retrieveMemory(indexer, items, { ...options, query });
+    assert.equal(match.score, 0.15, query);
+    assert.equal(match.reason, undefined, query);
+  }
+  for (const query of ["socket.networkError", "use .NETCore", "abc++", "C++17", "adjust window width"]) {
+    const [miss] = retrieveMemory(indexer, items, { ...options, query });
+    assert.equal(miss.score, 0.03, query);
+    assert.equal(miss.reason, "lowRelevance", query);
+  }
+});
+
 test("另一项目和同项目失效语料不改变可见范围的 BM25 与冻结上下文", t => {
   const { config, project, other, identity, source, open, input, put, register } = setup(t, false, { tokenBudget: 70 });
   register();

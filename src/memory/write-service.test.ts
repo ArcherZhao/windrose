@@ -11,11 +11,12 @@ import { rekeyWorkstation } from "../../scripts/memory-rekey-workstation.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { RequestError } from "../server/request-error.ts";
 import { Store } from "../server/store.ts";
-import { readMemoryConfig } from "./config.ts";
+import { effectiveMemoryConfig, readMemoryConfig } from "./config.ts";
 import { Dreamer } from "./dreamer.ts";
-import { parseIntentions } from "./markdown-store.ts";
+import { parseIntentions, parseMemoryMarkdown } from "./markdown-store.ts";
 import { getProjectIdentity } from "./project-key.ts";
 import { rootOwner } from "./root-owner.ts";
+import { MemoryService } from "./service.ts";
 import { abandonMemoryWrite, bytesHash, inspectMemoryWrite, requestDigest } from "./write-intent.ts";
 import { MemoryWriteService } from "./write-service.ts";
 
@@ -809,4 +810,65 @@ test("离线重签拒绝服务锁、活动派发和待核对意图，保留证�
   assert.equal(db.prepare("SELECT source_db_uuid FROM archived_memory_write_intents WHERE request_id = 'uncertain'").get()?.source_db_uuid,
     identity.dbUuid);
   assert.equal(store.memoryAssignment(assignment.taskId, assignment.assignmentId)?.workstationUuid, identity.workstationUuid);
+});
+
+test("Dreaming 写时语义扩展清洗并写入中英 paths/entities/tags，批准后可跨语言召回英文记忆", async t => {
+  const { directory, database, root, store, identity, baseOptions, open } = fixture(t);
+  const ref = `wr://${identity.workstationUuid}/result/result-jwt#chars=0-12`;
+  let systemPrompt = "";
+  let sentEvidence: unknown;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const part of req) chunks.push(part);
+    const body = JSON.parse(Buffer.concat(chunks).toString()) as { messages: { role: string; content: string }[] };
+    systemPrompt = body.messages[0]?.content ?? "";
+    sentEvidence = JSON.parse(body.messages[1]?.content ?? "[]");
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      proposals: [{
+        kind: "decision",
+        projectKey: "shared~phase2",
+        title: "JWT Access Token TTL",
+        body: "Keep access token lifetime at 15 minutes and renew cookie on activity.",
+        evidenceRefs: [ref],
+        paths: ["./src/auth/session.ts", "../outside.ts", "/etc/passwd", "https://example.com/a", "src\\win.ts", "src/auth/session.ts"],
+        entities: ["JWT", "jwt", "a", "bad\nline", "会话", "session cookie"],
+        tags: ["鉴权", "登录超时", "登录超时", "x", "auth timeout", "id"],
+      }],
+    }) } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const port = (server.address() as { port: number }).port;
+  const writer = open({
+    dreaming: { ...baseOptions.dreaming, enabled: true, baseUrl: `http://127.0.0.1:${port}/v1` },
+    evidence: () => [{
+      projectKey: "shared~phase2", text: "Updated token expiry", ref, revision: 9,
+      files: ["src/auth/session.ts", "../secret.env"],
+    }],
+  });
+  assert.equal(writer.execute(actor, "dream-expand", "/api/memory/dream", {}).status, 202);
+  const deadline = Date.now() + 4_000;
+  while (!writer.overview().dreaming.lastRunAt && Date.now() < deadline) await sleep(10);
+  assert.match(systemPrompt, /paths,entities,tags/);
+  assert.deepEqual((sentEvidence as { files?: string[] }[])[0]?.files, ["src/auth/session.ts"]);
+
+  const proposal = writer.inbox().items[0];
+  assert.ok(proposal);
+  const parsed = parseMemoryMarkdown(proposal.path, proposal.content);
+  assert.deepEqual(parsed.paths, ["src/auth/session.ts"]);
+  assert.deepEqual(parsed.entities, ["JWT", "会话", "session cookie"]);
+  assert.deepEqual(parsed.tags, ["鉴权", "登录超时", "auth timeout", "id"]);
+
+  const approved = writer.execute(actor, "approve-expand", `/api/memory/inbox/${proposal.proposalId}/decide`, {
+    decision: "approve", expectedProposalEtag: proposal.etag, expectedTargetEtag: proposal.expectedTargetEtag,
+  });
+  assert.equal(approved.status, 200);
+
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, directory), database), store);
+  t.after(() => memory.close());
+  const project = { id: "project", cwd: directory, memoryKey: "phase2" };
+  const zhQuery = "帮我查一下为什么登录超时频繁发生";
+  const zhHit = memory.compile({ project, toolId: "codex", mode: "new", prompt: zhQuery, query: zhQuery });
+  assert.ok(zhHit.manifest.included.some(item => item.id === proposal.proposalId));
 });

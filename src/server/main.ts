@@ -340,8 +340,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
           const used = new Set(delivered.map(item => item.projectId));
           const identities = new Map(projects.list().filter(project => !project.archived && used.has(project.id))
             .map(project => [project.id, verifiedProjectIdentity(project)]));
-          return delivered.map(({ revision, projectId, resultId, text, projectIdentity: deliveredProject }) => ({
+          return delivered.map(({ revision, projectId, resultId, text, files, projectIdentity: deliveredProject }) => ({
             revision, text, ref: `wr://${identity.workstationUuid}/result/${resultId}#chars=0-${text.length}`,
+            files,
             projectKey: sameMemoryProjectIdentity(deliveredProject, identities.get(projectId)) ? deliveredProject.key : undefined,
           }));
         },

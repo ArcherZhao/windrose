@@ -270,17 +270,23 @@ export class Store {
 
   memoryDeliveryEvidence(afterRevision: number) {
     const rows = this.db.prepare(`SELECT r.rowid AS revision, r.id AS resultId, t.project_id AS projectId,
-        substr(r.text, 1, 6000) AS text, p.project_key AS key, p.project_metadata AS metadata
+        substr(r.text, 1, 6000) AS text, p.project_key AS key, p.project_metadata AS metadata,
+        m.delivery_evidence AS deliveryEvidence
       FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
       JOIN result_memory_projects p ON p.result_id = r.id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE a.state = 'succeeded' AND length(r.text) > 0 AND r.rowid > max(?, coalesce(
         (SELECT max(last_result_rowid) FROM workstation_evidence_origins), 0)) ORDER BY r.rowid LIMIT 24`)
       .all(afterRevision) as unknown as {
         revision: number; resultId: string; projectId: string; text: string; key: string; metadata: string;
+        deliveryEvidence: string | null;
       }[];
-    return rows.map(({ key, metadata, ...row }) => ({
-      ...row, projectIdentity: { key, metadata: JSON.parse(metadata) as ProjectMetadata },
-    }));
+    return rows.map(({ key, metadata, deliveryEvidence, ...row }) => {
+      const files = deliveryEvidence === null ? [] : ((JSON.parse(deliveryEvidence) as DeliveryEvidence).files ?? []);
+      return {
+        ...row, files, projectIdentity: { key, metadata: JSON.parse(metadata) as ProjectMetadata },
+      };
+    });
   }
 
   memoryResult(resultId: string) {

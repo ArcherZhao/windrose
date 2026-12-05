@@ -20,8 +20,49 @@ type Batch = { schemaVersion: 2; through: number; proposals: DraftProposal[]; ma
 const kinds = new Set(["decision", "pitfall", "fact", "preference"]);
 const evidenceRef = /^wr:\/\/[a-f0-9-]+\/(?:result\/[a-z0-9-]+#chars=\d+-\d+|task\/[a-z0-9-]+\/assignment\/[a-z0-9-]+)$/i;
 const projectKey = /^(?:shared~[a-z0-9._-]{1,64}|git~[a-z0-9._-]+~[a-f0-9]{12}|local~[a-f0-9-]+~[a-f0-9]{16})$/;
+const controlChars = /[\u0000-\u001f\u007f]/u;
+const uriScheme = /^[a-z][a-z\d+.-]*:/iu;
 const evidenceLimit = 24;
 const retryInterval = 60_000;
+const maxHintPaths = 8;
+const maxHintEntities = 8;
+const maxHintTags = 10;
+
+function sanitizePaths(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const output: string[] = [];
+  for (const entry of value) {
+    if (output.length >= maxHintPaths) break;
+    if (typeof entry !== "string") continue;
+    const cleaned = entry.trim().replace(/^\.\//u, "");
+    if (!cleaned || cleaned.length > 240 || controlChars.test(cleaned) || cleaned.includes("\\") ||
+      cleaned.startsWith("/") || uriScheme.test(cleaned)) continue;
+    const segments = cleaned.split("/");
+    if (segments.some(segment => !segment || segment === "." || segment === "..")) continue;
+    if (seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    output.push(cleaned);
+  }
+  return output;
+}
+
+function sanitizeKeywords(value: unknown, limit: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const output: string[] = [];
+  for (const entry of value) {
+    if (output.length >= limit) break;
+    if (typeof entry !== "string" || controlChars.test(entry)) continue;
+    const cleaned = entry.trim().replace(/\s+/gu, " ");
+    if ([...cleaned].length < 2 || cleaned.length > 64) continue;
+    const folded = cleaned.toLowerCase();
+    if (seen.has(folded)) continue;
+    seen.add(folded);
+    output.push(cleaned);
+  }
+  return output;
+}
 
 function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: string): DraftProposal[] {
   if (!value || typeof value !== "object" || !("proposals" in value) || !Array.isArray(value.proposals)) {
@@ -45,10 +86,16 @@ function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: s
     const proposalId = `dream-${id.slice(0, 32)}`;
     const scope = `project:${item.projectKey}`;
     const refs = [...new Set<string>(item.evidenceRefs)];
+    const paths = sanitizePaths((item as Record<string, unknown>).paths);
+    const entities = sanitizeKeywords((item as Record<string, unknown>).entities, maxHintEntities);
+    const tags = sanitizeKeywords((item as Record<string, unknown>).tags, maxHintTags);
     const frontmatter = stringify({
       id: proposalId, kind: item.kind, scope, status: "active",
       superseded_by: null, valid_from: createdAt, valid_until: null,
       confidence: 0.7, trust: "tool_output", evidence_refs: refs,
+      ...(paths.length ? { paths } : {}),
+      ...(entities.length ? { entities } : {}),
+      ...(tags.length ? { tags } : {}),
     });
     output.push({
       requestId: randomUUID(), proposalId, sourceWorkstationUuid: workstationUuid, createdAt, evidenceRefs: refs,
@@ -143,7 +190,10 @@ export class Dreamer {
       const evidence = this.evidence(state.through).filter(row => Number.isSafeInteger(row.revision) &&
         row.revision > state.through).sort((left, right) => left.revision - right.revision).slice(0, evidenceLimit);
       const eligible = evidence.filter(row => row.projectKey && evidenceRef.test(row.ref))
-        .map(row => ({ ...row, text: row.text.slice(0, 4_000) }));
+        .map(({ files, ...row }) => {
+          const safeFiles = sanitizePaths(files);
+          return { ...row, text: row.text.slice(0, 4_000), ...(safeFiles.length ? { files: safeFiles } : {}) };
+        });
       const response = eligible.length ? await this.request(this.config, eligible, this.abort.signal) : { proposals: [] };
       this.abort.signal.throwIfAborted();
       batch = {

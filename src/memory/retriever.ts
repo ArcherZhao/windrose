@@ -37,6 +37,21 @@ function reciprocalRanks(scores: Map<string, number>) {
     .map(([id], rank) => [id, 60 / (61 + rank)]));
 }
 
+const asciiTag = /^[\x20-\x7e]+$/u;
+const asciiWordCharacter = /[a-z0-9_]/u;
+
+function matchesTag(query: string, value: string) {
+  const normalized = value.trim().toLowerCase();
+  if ([...normalized].length < 2) return false;
+  if (!asciiTag.test(normalized)) return query.includes(normalized);
+  for (let index = query.indexOf(normalized); index !== -1; index = query.indexOf(normalized, index + 1)) {
+    const before = query.charAt(index - 1);
+    const after = query.charAt(index + normalized.length);
+    if (!asciiWordCharacter.test(before) && !asciiWordCharacter.test(after)) return true;
+  }
+  return false;
+}
+
 export function retrieveMemory(indexer: MemoryIndexer, items: MemoryItem[], options: RetrievalOptions) {
   const eligible = items.filter(item => !item.staticName && !ineffectiveness(item, options.now) && item.trust !== "external_web");
   const { lexical, vector, exact } = indexer.ranks(eligible, options.query, options.scope);
@@ -51,6 +66,7 @@ export function retrieveMemory(indexer: MemoryIndexer, items: MemoryItem[], opti
   const scoreItem = (item: MemoryItem) => {
     const pathOverlap = item.paths.some(path => paths.includes(path.toLowerCase()));
     const entityOverlap = item.entities.some(matchesEntity);
+    const tagOverlap = item.tags.some(tag => matchesTag(query, tag));
     const oneHop = item.entities.some(entity => related.has(entity.toLowerCase()));
     const triggered = matchesIntention(item, options, paths) || passesSkillTrigger(item, options, paths);
     const similarity = Math.max(vector.get(item.id) ?? 0, 0);
@@ -58,7 +74,7 @@ export function retrieveMemory(indexer: MemoryIndexer, items: MemoryItem[], opti
     const score = (lexical.get(item.id) ?? 0) * 0.45 + (lexicalRanks.get(item.id) ?? 0) * 0.1 +
       vectorScore * 0.18 +
       ((exact.get(item.id) ?? 0) >= 2 ? 0.07 : 0) + (pathOverlap ? 0.38 : 0) +
-      (entityOverlap ? 0.2 : 0) + (oneHop ? 0.37 : 0) +
+      (entityOverlap ? 0.2 : 0) + (tagOverlap ? 0.12 : 0) + (oneHop ? 0.37 : 0) +
       (item.validFrom ? 0.03 * Math.exp(-Math.max(Date.parse(options.now) - Date.parse(item.validFrom), 0) / 2.592e9) : 0) +
       (item.scope === options.scope ? 0.03 : 0);
     if (item.kind === "skill" || item.kind === "intention") return triggered ? Math.max(score, 0.85) : 0;
