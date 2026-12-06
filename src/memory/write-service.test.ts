@@ -759,7 +759,9 @@ test("Dreaming 对本地 OpenAI-compatible 接口执行异步提案，只接纳�
   assert.equal(existsSync(join(root, "system", "USER.md")), false);
   assert.deepEqual(seen, [0]);
   assert.equal(requests, 1);
-  assert.equal((received as { url: string }).url, "/v1/chat/completions");
+  const inference = received as { url: string; payload: { max_tokens: number } };
+  assert.equal(inference.url, "/v1/chat/completions");
+  assert.equal(inference.payload.max_tokens, 8_192);
   assert.equal(db.prepare("SELECT through_revision FROM memory_dream_state").get()?.through_revision, 5);
 });
 
