@@ -106,6 +106,9 @@ test("收件箱只发送证据引用，在点击时才读取来源正文", async
   const row = inbox.getByRole("listitem").first();
   await expect(summary).toContainText("本地项目");
   await expect(summary).toContainText("待审");
+  await expect(summary).toContainText("建议暂缓");
+  await inbox.getByText("审核标准", { exact: true }).click();
+  await expect(inbox.locator(".memory-review-guide dt")).toHaveText(["批准", "修订后批准", "暂缓", "驳回"]);
   await expect(summary.locator("time")).toHaveAttribute("datetime", createdAt);
   await expect(row.getByText(path, { exact: true })).toBeHidden();
   await expect(row.getByText(workstationUuid, { exact: true })).toBeHidden();
@@ -122,7 +125,42 @@ test("收件箱只发送证据引用，在点击时才读取来源正文", async
   await expect(page.getByText(text, { exact: true })).toBeVisible();
   expect(reads).toHaveLength(1);
   await summaries.last().click();
+  await expect(summaries.last()).toContainText("到来源工作机审核");
   await expect(inbox.getByRole("button", { name: "查找来源工作机" })).toBeVisible();
+});
+
+test("折叠列表区分审核状态，刷新后可看出已生成暂缓建议", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const deferred = { status: "ready", recommendation: "defer", reason: "缺少原始证据。", createdAt: "2026-11-28T10:35:00.000Z" };
+  const proposals = [
+    { title: "提案甲", review: undefined, status: "暂无审核建议" },
+    { title: "提案乙", review: { status: "pending" }, status: "待生成审核建议" },
+    { title: "提案丙", review: { status: "unavailable", reason: "审核请求超时。" }, status: "审核建议暂不可用" },
+    { title: "提案丁", review: deferred, status: "审核建议已生成" },
+  ];
+  await page.route(url => url.pathname === "/api/memory/inbox", route => route.fulfill({ json: {
+    items: proposals.map(({ title, review }, index) => ({
+      proposalId: `review-status-${index}`, sourceWorkstationUuid: workstationUuid, title, etag: `version-${index}`,
+      path: `projects/local-test/facts/review-status-${index}.md`, content: `# ${title}\n`, review,
+    })),
+  } }));
+
+  await page.goto(`${origin}/?memory`);
+  await page.getByRole("button", { name: "待审收件箱" }).click();
+  const inbox = page.getByRole("region", { name: "待审收件箱" });
+  for (const { title, status } of proposals) {
+    const summary = inbox.locator(".memory-proposal > summary").filter({ hasText: title });
+    await expect(summary.getByText(status, { exact: true })).toBeVisible();
+    await expect(summary.getByText("建议暂缓", { exact: true })).toBeVisible();
+  }
+
+  proposals[1].review = deferred;
+  await inbox.getByRole("button", { name: "刷新收件箱" }).click();
+  const refreshed = inbox.locator(".memory-proposal > summary").filter({ hasText: "提案乙" });
+  await expect(refreshed.getByText("审核建议已生成", { exact: true })).toBeVisible();
+  await expect(refreshed.getByText("建议暂缓", { exact: true })).toBeVisible();
+  await expect(inbox.locator(".memory-proposal[open]")).toHaveCount(0);
 });
 
 test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async ({ page, request, workstation }) => {
@@ -144,6 +182,11 @@ test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async
   };
   let review: object = { status: "pending" };
   let decisions = 0;
+  const dialogs: string[] = [];
+  page.on("dialog", dialog => {
+    dialogs.push(dialog.message());
+    return dialog.dismiss();
+  });
   await page.route(url => url.pathname === "/api/memory/inbox", route => route.fulfill({ json: { items: [{
     proposalId, sourceWorkstationUuid: workstationUuid, path: "projects/local-test/facts/browser-review.md",
     etag: "proposal-version", expectedTargetEtag: null, content: original, evidenceRefs: [ref], review,
@@ -158,14 +201,52 @@ test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async
   const inbox = page.getByRole("region", { name: "待审收件箱" });
   const refresh = inbox.getByRole("button", { name: "刷新收件箱" });
   const editor = inbox.getByRole("textbox", { name: "提案正文" });
-  await expect(inbox.locator(".memory-proposal > summary")).toContainText("隔离测试适用范围");
-  await expect(inbox.getByText("待生成审核建议", { exact: true })).toBeVisible();
+  const summary = inbox.locator(".memory-proposal > summary");
+  const recommended = inbox.locator("button[data-recommended]");
+  await expect(summary).toContainText("隔离测试适用范围");
+  await expect(summary).toContainText("建议暂缓");
+  await expect(inbox.getByText("待生成审核建议。", { exact: true })).toBeVisible();
   await expect(editor).toHaveValue(original);
+  await expect(recommended).toHaveText("暂缓处理");
+  await recommended.click();
+  await expect(editor).toBeHidden();
+  await expect(summary).toBeFocused();
+  expect(decisions).toBe(0);
+  await summary.click();
 
   review = { status: "unavailable", reason: "审核请求超时。" };
   await refresh.click();
   await expect(inbox.getByText("审核请求超时。")).toBeVisible();
   await expect(inbox.getByRole("button", { name: "批准提案" })).toBeEnabled();
+  await expect(recommended).toHaveText("暂缓处理");
+
+  review = { ...ready, recommendation: "approve", reason: "证据支持提案。", suggestedContent: undefined };
+  await refresh.click();
+  await expect(summary).toContainText("建议批准");
+  await expect(recommended).toHaveText("批准提案");
+  await editor.fill(`${original}\n\n已编辑`);
+  await expect(recommended).toHaveCount(0);
+  await editor.fill(original);
+  await expect(recommended).toHaveText("批准提案");
+
+  review = { ...ready, suggestedContent: undefined };
+  await refresh.click();
+  await expect(recommended).toHaveText("修改正文");
+  await recommended.click();
+  await expect(editor).toBeFocused();
+
+  await test.step("与原提案相同的建议稿仍提供手动修订", async () => {
+    review = { ...ready, reason: "建议稿与原文相同。", suggestedContent: original };
+    await refresh.click();
+    const advice = inbox.getByRole("region", { name: "审核建议" });
+    await expect(advice.getByText("建议稿与原文相同。", { exact: true })).toBeVisible();
+    await expect(advice).toContainText("建议修订");
+    await expect(recommended).toBeVisible();
+    await expect(recommended).toHaveText("修改正文");
+    await recommended.click();
+    await expect(editor).toBeFocused();
+    await expect(editor).toHaveValue(original);
+  });
 
   review = ready;
   await refresh.click();
@@ -176,14 +257,41 @@ test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async
   await expect(advice.getByText("前次隔离验收")).toBeVisible();
   await advice.getByText(ref, { exact: true }).click();
   await expect(advice.getByText("隔离测试的来源原文")).toBeVisible();
-  await advice.getByText("查看建议稿", { exact: true }).click();
+  const preview = advice.getByText("查看建议稿", { exact: true });
+  await expect(recommended).toBeVisible();
+  await expect(recommended).toHaveText("采用建议稿");
+  await preview.click();
   await expect(advice.getByText(suggestedContent, { exact: true })).toBeVisible();
-  await advice.getByRole("button", { name: "采用建议稿" }).click();
+  await preview.click();
+  await recommended.click();
   await expect(editor).toHaveValue(suggestedContent);
   await expect(inbox.getByRole("button", { name: "编辑后批准" })).toBeEnabled();
   await inbox.getByText("查看原提案", { exact: true }).click();
   await expect(inbox.locator("pre").getByText(original, { exact: true })).toBeVisible();
+
+  await test.step("手工草稿仅按明确操作替换，恢复时保留当前草稿", async () => {
+    const manualDraft = `${suggestedContent}\n手工补充。`;
+    await editor.fill(manualDraft);
+    const replace = advice.getByRole("button", { name: "用建议稿替换当前草稿" });
+    const restore = inbox.getByRole("button", { name: "恢复上一稿" });
+    await expect(recommended).toHaveCount(0);
+    await expect(replace).toBeHidden();
+    await preview.click();
+    await expect(editor).toHaveValue(manualDraft);
+    await expect(replace).toBeVisible();
+    await replace.click();
+    await expect(editor).toHaveValue(suggestedContent);
+
+    const newDraft = `${suggestedContent}\n替换后的手工补充。`;
+    await editor.fill(newDraft);
+    await restore.click();
+    await expect(editor).toHaveValue(manualDraft);
+    await restore.click();
+    await expect(editor).toHaveValue(newDraft);
+  });
+
   expect(decisions).toBe(0);
+  expect(dialogs).toHaveLength(0);
 });
 
 test("刷新后短期差异消失，仍可用原引用重试并按原机拒绝回执结清", async ({ page, request, workstation }) => {

@@ -239,12 +239,23 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
 }
 
 const reviewLabels = {
-  pending: "待生成审核建议",
-  unavailable: "审核建议暂不可用",
   approve: "建议批准",
   revise: "建议修订",
   defer: "建议暂缓",
 };
+
+const reviewStatusLabels = {
+  pending: "待生成审核建议",
+  unavailable: "审核建议暂不可用",
+  ready: "审核建议已生成",
+};
+
+const reviewCriteria = [
+  ["批准", "原始证据支持标题和正文，适用范围明确，值得长期复用，且与现有记忆不重复、不冲突。"],
+  ["修订后批准", "有可保留的结论，但表述、因果或适用范围需要修正。核对修订稿后再写入。"],
+  ["暂缓", "证据不足、冲突待核实，或还没有审核建议。保留提案，补齐材料后再审。"],
+  ["驳回", "已确认提案错误、过时或完全重复，且没有值得保留的新信息。"],
+];
 
 const proposalKindLabels = { decision: "决策提案", fact: "事实提案", pitfall: "避坑提案", preference: "偏好提案" };
 const proposalDecisionLabels = { approve: "已批准", reject: "已驳回", abandoned: "已结清" };
@@ -258,15 +269,16 @@ function proposalTitle(item) {
   return line.length <= 120 ? line : `${line.slice(0, 120).toWellFormed()}…`;
 }
 
-function InboxProposalReview({ review, label, access, adopt, pending }) {
-  if (review.status === "unavailable") return <p className="muted" role="status">{review.reason}</p>;
-  if (review.status !== "ready") return null;
-  const comparisons = review.compared ?? review.related;
+function InboxProposalReview({ review, label, access, suggestedDraft, adopt, hasEdits, pending }) {
+  const ready = review?.status === "ready";
+  const reason = review?.reason ?? (review?.status === "pending"
+    ? "待生成审核建议。" : "当前没有审核建议，请先核对原始证据。");
+  const comparisons = ready ? review.compared ?? review.related : [];
   return <section aria-label="审核建议">
     <h3>{label}</h3>
-    <p>{review.reason}</p>
-    <p className="muted"><time dateTime={review.createdAt}>{new Date(review.createdAt).toLocaleString()}</time></p>
-    {review.citations?.length > 0 && <ul className="memory-items">{review.citations.map(({ claim, ref }) =>
+    <p role="status">{reason}</p>
+    {ready && <p className="muted"><time dateTime={review.createdAt}>{new Date(review.createdAt).toLocaleString()}</time></p>}
+    {ready && review.citations?.length > 0 && <ul className="memory-items">{review.citations.map(({ claim, ref }) =>
       <li key={JSON.stringify([claim, ref])}>
         <p>{claim}</p>
         <MemoryEvidence reference={ref} access={access} />
@@ -280,26 +292,38 @@ function InboxProposalReview({ review, label, access, adopt, pending }) {
           <p className="muted">模型指出相关</p>}
       </li>)}</ul>
     </>}
-    {review.compared?.length === 0 && <p className="muted">本轮无对照条目</p>}
-    {review.suggestedContent && <details>
-      <summary>查看建议稿</summary>
-      <TextPages text={review.suggestedContent} />
-      {adopt && <button type="button" className="quiet" disabled={pending}
-        onClick={() => adopt(review.suggestedContent)}>采用建议稿</button>}
-    </details>}
+    {ready && review.compared?.length === 0 && <p className="muted">本轮无对照条目</p>}
+    {suggestedDraft && <div className="memory-review-draft">
+      <details>
+        <summary>查看建议稿</summary>
+        <TextPages text={suggestedDraft} />
+        {adopt && hasEdits && <button type="button" className="quiet" disabled={pending}
+          onClick={adopt}>用建议稿替换当前草稿</button>}
+      </details>
+      {adopt && !hasEdits && <button type="button" className="quiet" data-recommended disabled={pending}
+        onClick={adopt}>采用建议稿</button>}
+    </div>}
   </section>;
 }
 
 function InboxProposal({ item, access, writable, revision, changed, selected }) {
   const isSource = item.sourceWorkstationUuid === access.workstationUuid;
   const [edited, setEdited] = useState(null);
+  const [previousDraft, setPreviousDraft] = useState(null);
   const [source, setSource] = useState(null);
+  const editor = useRef(null);
   const { write, notice, pending } = useMemoryWrite(access, changed);
   const open = selected === item.proposalId;
   const canEdit = isSource && writable && !item.decision;
   const content = edited ?? item.content;
-  const review = isSource && !item.decision ? item.review : null;
-  const reviewLabel = reviewLabels[review?.status === "ready" ? review.recommendation : review?.status];
+  const hasEdits = content !== item.content;
+  const showReview = isSource && !item.decision;
+  const review = showReview ? item.review : null;
+  const recommendation = review?.status === "ready" && Object.hasOwn(reviewLabels, review.recommendation)
+    ? review.recommendation : "defer";
+  const reviewStatus = showReview ? reviewStatusLabels[review?.status] ?? "暂无审核建议" : null;
+  const reviewLabel = showReview ? reviewLabels[recommendation] : !item.decision ? "到来源工作机审核" : null;
+  const suggestedDraft = recommendation === "revise" && review.suggestedContent !== item.content ? review.suggestedContent : undefined;
   const reviewRefs = new Set(review?.status === "ready" ? review.citations?.map(citation => citation.ref) : []);
   const [projectKind, projectLabel] = (item.projectKey ?? item.path.split("/")[1] ?? "").split("~");
   const projectName = item.projectName ?? (projectKind === "local" ? "本地项目" : projectLabel) ?? "未识别项目";
@@ -314,10 +338,26 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
     }
   }
 
+  function focusEditor() {
+    editor.current?.focus();
+  }
+
+  function adoptSuggestedDraft() {
+    if (hasEdits) setPreviousDraft(content);
+    setEdited(suggestedDraft);
+    focusEditor();
+  }
+
+  function restoreDraft() {
+    setEdited(previousDraft);
+    setPreviousDraft(content);
+    focusEditor();
+  }
+
   function decide(decision) {
     if (!window.confirm(decision === "approve" ? "批准提案并写入目标记忆文件？" : "驳回并移除此待审提案？")) return;
     const input = { decision, expectedProposalEtag: item.etag, expectedTargetEtag: item.expectedTargetEtag ?? null };
-    if (decision === "approve" && edited !== null) input.content = content;
+    if (decision === "approve" && hasEdits) input.content = content;
     void write(`/api/memory/inbox/${encodeURIComponent(item.proposalId)}/decide`, input,
       decision === "approve" ? "提案已批准。" : "提案已驳回。");
   }
@@ -333,25 +373,41 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
             {new Date(item.createdAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}
           </time>}
           <span className="memory-proposal-status">{status}</span>
-          {reviewLabel && <span>{reviewLabel}</span>}
+          {reviewStatus && <span>{reviewStatus}</span>}
+          {reviewLabel && <span className="memory-review-label">{reviewLabel}</span>}
         </span>
       </span>
     </summary>
     <div className="memory-editor">
       <p className="muted">目标文件 <code>{item.path}</code><br />
         来源工作机 <code>{item.sourceWorkstationUuid}</code></p>
-      {reviewLabel && <InboxProposalReview review={review} label={reviewLabel} access={access}
-        adopt={canEdit ? setEdited : null} pending={pending} />}
+      {showReview && <InboxProposalReview review={review} label={reviewLabel} access={access} suggestedDraft={suggestedDraft}
+        adopt={canEdit && suggestedDraft && content !== suggestedDraft ? adoptSuggestedDraft : null}
+        hasEdits={hasEdits} pending={pending} />}
       {canEdit
-        ? <label>提案正文<textarea rows={12} value={content} disabled={pending} onChange={event => setEdited(event.currentTarget.value)} /></label>
+        ? <label>提案正文<textarea ref={editor} rows={12} value={content} disabled={pending}
+          onChange={event => setEdited(event.currentTarget.value)} /></label>
         : <TextPages key={`${item.etag}:${revision}`} text={item.content ?? ""} />}
-      {canEdit && edited !== null && edited !== item.content && <details>
+      {canEdit && hasEdits && <details>
         <summary>查看原提案</summary>
         <TextPages text={item.content ?? ""} />
       </details>}
       {item.evidenceRefs?.filter(ref => !reviewRefs.has(ref)).map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
+      {canEdit && hasEdits && review?.status === "ready" && <p className="muted">审核建议针对原提案，批准前请核对当前草稿。</p>}
       {canEdit && <div className="actions">
-        <button type="button" disabled={pending} onClick={() => decide("approve")}>{edited === null ? "批准提案" : "编辑后批准"}</button>
+        {recommendation === "revise" && !suggestedDraft && !hasEdits &&
+          <button type="button" className="quiet" data-recommended disabled={pending}
+            onClick={focusEditor}>修改正文</button>}
+        {previousDraft !== null && content !== previousDraft &&
+          <button type="button" className="quiet" disabled={pending} onClick={restoreDraft}>恢复上一稿</button>}
+        <button type="button" className="quiet" data-recommended={recommendation === "approve" && !hasEdits ? true : undefined}
+          disabled={pending} onClick={() => decide("approve")}>{hasEdits ? "编辑后批准" : "批准提案"}</button>
+        <button type="button" className="quiet" data-recommended={recommendation === "defer" ? true : undefined}
+          disabled={pending} onClick={event => {
+            const proposal = event.currentTarget.closest("details");
+            proposal.open = false;
+            proposal.querySelector("summary").focus();
+          }}>暂缓处理</button>
         <button type="button" className="quiet" disabled={pending} onClick={() => decide("reject")}>驳回提案</button>
       </div>}
       {!isSource && !item.decision && (source?.entry ?
@@ -375,6 +431,13 @@ function MemoryInbox({ access, writable, revision, inboxCount, changed, selected
   const ordered = (selected && !decision ? [...items, selected] : [...items]).sort((a, b) =>
     Number(Boolean(a.decision)) - Number(Boolean(b.decision)) || (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
   return <section aria-label="待审收件箱">
+    <details className="memory-review-guide">
+      <summary>审核标准</summary>
+      <dl>{reviewCriteria.map(([action, criterion]) => <React.Fragment key={action}>
+        <dt>{action}</dt><dd>{criterion}</dd>
+      </React.Fragment>)}</dl>
+      <p className="muted">涉及决策或偏好时，查原始决策记录或本人确认。</p>
+    </details>
     <button type="button" className="quiet" onClick={changed}>刷新收件箱</button>
     <LoadState result={inbox} onRetry={changed} />
     {inbox?.data && !items.length && !selectedProposal && <p className="muted">暂无待审提案。</p>}

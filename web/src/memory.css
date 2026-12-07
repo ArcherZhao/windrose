@@ -67,6 +67,25 @@
   text-decoration: underline;
 }
 
+.memory-review-guide { margin-block-end: 0.65rem; }
+.memory-review-guide summary,
+.memory-review-draft summary { cursor: pointer; }
+.memory-review-guide dt { font-weight: 650; }
+.memory-review-guide dd { margin: 0 0 0.55rem; }
+.memory-review-label { color: var(--accent); font-weight: 650; }
+.memory-review-draft { display: grid; gap: 0.5rem; justify-items: start; }
+.memory-review-draft > details { width: 100%; min-width: 0; }
+
+.memory-proposal button[data-recommended] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.memory-proposal button[data-recommended]:not(:disabled):hover {
+  background: color-mix(in srgb, var(--accent) 85%, white);
+}
+
 .memory-inbox-list {
   display: grid;
   gap: 0.5rem;
