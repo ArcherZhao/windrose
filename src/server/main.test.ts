@@ -151,6 +151,125 @@ async function readState(service: Pick<Awaited<ReturnType<typeof launch>>, "requ
   assert.fail(`任务 ${task} 的派发 ${index} 未到达 ${state}，最后状态 ${observed?.state}，错误 ${observed?.error ?? "无"}`);
 }
 
+test("旧库升级后可创建、归档、恢复和删除任务，保留命令回执", async t => {
+  const config = await fixture(t);
+  {
+    using db = new DatabaseSync(config.databasePath);
+    db.exec(`CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL, created_at TEXT NOT NULL
+    );
+    INSERT INTO tasks VALUES ('old', 'test', '旧任务', '2026-10-12T12:00:00.000Z');`);
+  }
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onSession?.("archive-test-native");
+    options.onReady?.();
+    return { text: "已交付", sessionId: "archive-test-native" };
+  } });
+  try {
+    const old = await (await service.request("/api/tasks/old")).json();
+    assert.equal(old.lifecycle, "active");
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "生命周期测试",
+    }, "lifecycle-create");
+    assert.equal(created.status, 201);
+    const { taskId, assignmentId } = await created.json();
+    const path = `/api/tasks/${taskId}`;
+    await readState(service, taskId, 0, "succeeded");
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    assert.equal(bootstrap.capabilities.taskLifecycle, true);
+    assert.equal(bootstrap.tasks.find((entry: { taskId: string }) => entry.taskId === taskId).canArchive, true);
+    const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+    const version = (await (await service.request(path)).json()).version;
+    const change = (action: string, key = action) => service.request(path + "/lifecycle", { action }, key, binding);
+    const boundPath = "/api/workstations/" + bootstrap.workstationUuid + path + "/lifecycle";
+    const history = async (lifecycle?: string) => (await (await service.request("/api/task-history/search",
+      { query: "生命周期测试", lifecycle }, "lifecycle-search")).json()).items;
+    const previewPath = "/api/sessions/preview?projectId=test&toolId=one&sessionId=archive-test-native";
+    assert.equal((await (await service.request(previewPath)).json()).preview.taskId, taskId);
+    assert.equal((await service.request(boundPath.replace(bootstrap.workstationUuid, "99999999-9999-4999-8999-999999999999"),
+      { action: "archive" }, "wrong-lifecycle-target")).status, 409);
+    assert.equal((await change("delete", "early-delete")).status, 409);
+    assert.equal((await change("archive")).status, 200);
+    assert.deepEqual(await (await service.request(boundPath, { action: "archive" }, "archive")).json(),
+      { taskId, lifecycle: "archived" });
+    const archived = await (await service.request(path)).json();
+    assert.equal(archived.lifecycle, "archived");
+    assert.notEqual(archived.version, version);
+    assert.equal(archived.assignments[0].result.text, "已交付");
+    assert.equal((await history()).length, 0);
+    assert.equal((await history("archived"))[0].taskId, taskId);
+    const getOverview = async () => (await (await service.request("/api/overview")).json()).sections;
+    assert.equal((await getOverview()).delivered.items.some((entry: { taskId: string }) => entry.taskId === taskId), false);
+    assert.equal((await service.request(path + "/assignments", {
+      toolId: "one", instruction: "不可继续",
+    }, "archive-enqueue")).status, 409);
+    const recentDispatch = await service.request(path + "/assignments/recent", {
+      toolId: "one", instruction: "归档后不可默认续聊", expectedTaskVersion: version, resumeFromAssignmentId: assignmentId,
+    }, "archive-recent");
+    assert.equal(recentDispatch.status, 409);
+    assert.equal((await recentDispatch.json()).errorCode, "TASK_ARCHIVED");
+    assert.equal((await service.request(path + `/assignments/${assignmentId}/verdict`, { verdict: "accepted" },
+      "archive-verdict", binding)).status, 409);
+    assert.equal((await change("unarchive")).status, 200);
+    assert.equal((await history())[0].taskId, taskId);
+    assert.equal((await getOverview()).delivered.items.some((entry: { taskId: string }) => entry.taskId === taskId), true);
+    assert.equal((await change("archive", "archive-again")).status, 200);
+    assert.equal((await change("delete")).status, 200);
+    assert.deepEqual(await (await change("delete")).json(), { taskId, lifecycle: "deleted" });
+    for (const suffix of ["", "/status", `?view=bodies&ids=${assignmentId}`]) {
+      assert.equal((await service.request(path + suffix)).status, 404);
+    }
+    const deletedDispatch = await service.request(path + "/assignments/recent", {
+      toolId: "one", instruction: "删除后不可默认续聊", expectedTaskVersion: version, resumeFromAssignmentId: assignmentId,
+    }, "deleted-recent");
+    assert.equal(deletedDispatch.status, 404);
+    assert.equal((await deletedDispatch.json()).errorCode, "TASK_NOT_FOUND");
+    assert.equal((await service.request("/api/commands/deleted-recent")).status, 404);
+    assert.deepEqual(await (await service.request(previewPath)).json(), { preview: null });
+    assert.equal((await history("archived")).length, 0);
+    const { activity, recent } = await (await service.request("/api/tools/one/status?projectId=test")).json();
+    assert.equal(activity.succeeded, 1);
+    assert.ok(recent.every((entry: { taskId: string }) => entry.taskId !== taskId));
+  } finally {
+    await service.close();
+  }
+});
+
+test("归档与新派发并发时，仅受理其中一个写入", async t => {
+  const config = await fixture(t);
+  const execution = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onSession?.("concurrent-archive");
+    options.onReady?.();
+    if (options.prompt.includes("并发派发")) await execution.promise;
+    return { text: "已交付", sessionId: "concurrent-archive" };
+  } });
+  try {
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "测试归档",
+    }, "create-archive-race");
+    assert.equal(created.status, 201);
+    const { taskId } = await created.json();
+    await readState(service, taskId, 0, "succeeded");
+    const path = `/api/tasks/${taskId}`;
+    const [archive, enqueue] = await Promise.all([
+      service.request(path + "/lifecycle", { action: "archive" }, "archive-race"),
+      service.request(path + "/assignments", { toolId: "one", instruction: "并发派发" }, "enqueue-race"),
+    ]);
+    if (archive.status === 200) {
+      assert.equal(enqueue.status, 409);
+      assert.equal((await enqueue.json()).errorCode, "TASK_ARCHIVED");
+    } else {
+      assert.equal(archive.status, 409);
+      assert.equal((await archive.json()).errorCode, "TASK_BUSY");
+      assert.equal(enqueue.status, 201);
+    }
+  } finally {
+    execution.resolve();
+    await service.close();
+  }
+});
+
 test("新交付重开后仍保留消息边界，分段无效时保留正式原文", async t => {
   const config = await fixture(t);
   const text = "甲🙂乙";
@@ -352,7 +471,7 @@ test("命令回执去重、同会话串行、指定已有答复交接", async t 
     assert.equal(latestFinishedAt, handoff.finishedAt);
     assert.deepEqual(fields, {
       taskId, projectId: "test", objective: "原始任务", latestAssignmentId: handoff.assignmentId,
-      latestToolId: "two", latestState: "succeeded", latestCancelledAt: null,
+      latestToolId: "two", latestState: "succeeded", latestCancelledAt: null, canArchive: true,
     });
   } finally {
     await service.close();

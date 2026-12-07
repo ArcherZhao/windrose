@@ -98,6 +98,9 @@ export function createTaskEventStreams() {
     publish(taskId: string, event: unknown, { terminal = false } = {}) {
       for (const subscription of subscriptions.get(taskId) ?? []) subscription.offer(event, terminal);
     },
+    disconnect(taskId: string) {
+      for (const subscription of subscriptions.get(taskId) ?? []) subscription.close();
+    },
     close() {
       closed = true;
       for (const peers of subscriptions.values()) for (const subscription of peers) subscription.close();

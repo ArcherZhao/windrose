@@ -18,6 +18,7 @@ type Cursor = { createdAt: string; taskId: string };
 type Kind = "objective" | "instruction" | "error" | "result";
 export type HistoryQuery = {
   query: string;
+  lifecycle?: "active" | "archived";
   projectId?: string;
   toolId?: string;
   status?: string;
@@ -56,8 +57,9 @@ function optionalString(value: unknown, limit: number): value is string | null |
 }
 
 export function readHistoryQuery(input: Record<string, unknown>): HistoryQuery | null {
-  const { query, projectId, toolId, status, createdFrom, createdBefore, cursor } = input;
+  const { query, lifecycle, projectId, toolId, status, createdFrom, createdBefore, cursor } = input;
   if (typeof query !== "string" || query.length > 512 * 1024 ||
+      (lifecycle !== undefined && lifecycle !== "active" && lifecycle !== "archived") ||
       !optionalString(projectId, 128) || !optionalString(toolId, 128) ||
       (status != null && (typeof status !== "string" || !states.has(status))) ||
       (createdFrom != null && (typeof createdFrom !== "string" || !canonicalDate(createdFrom))) ||
@@ -78,7 +80,7 @@ export function readHistoryQuery(input: Record<string, unknown>): HistoryQuery |
     }
   }
   return {
-    query: keyword, projectId: projectId ?? undefined, toolId: toolId ?? undefined,
+    query: keyword, lifecycle, projectId: projectId ?? undefined, toolId: toolId ?? undefined,
     status: status ?? undefined, createdFrom: createdFrom ?? undefined,
     createdBefore: createdBefore ?? undefined, cursor: position,
   };
@@ -179,9 +181,9 @@ function fallbackSnippet(text: string, at: number, matchLength: number) {
 }
 
 export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPage {
-  const { query, projectId, toolId, status, createdFrom, createdBefore, cursor } = input;
-  const clauses: string[] = [];
-  const params: Record<string, SQLInputValue> = {};
+  const { query, lifecycle = "active", projectId, toolId, status, createdFrom, createdBefore, cursor } = input;
+  const clauses = ["t.lifecycle = $lifecycle"];
+  const params: Record<string, SQLInputValue> = { $lifecycle: lifecycle };
   if (projectId !== undefined) {
     clauses.push("t.project_id = $projectId");
     params.$projectId = projectId;
@@ -218,7 +220,6 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
     ))`);
     params.$query = query;
   }
-  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   db.exec("BEGIN");
   try {
     const summaries = db.prepare(`
@@ -227,7 +228,7 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
         latest.cancelled_at AS latestCancelledAt
       FROM tasks t
       LEFT JOIN assignments latest ON latest.rowid = ${taskStatusAssignment}
-      ${where}
+      WHERE ${clauses.join(" AND ")}
       ORDER BY t.created_at DESC, t.id DESC LIMIT ${pageSize + 1}
     `).all(params) as (Omit<Summary, "objective"> & { objective: Uint8Array })[];
     const last = summaries[pageSize - 1];

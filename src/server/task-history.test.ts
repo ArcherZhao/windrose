@@ -23,7 +23,7 @@ test("磁盘历史直接检索已有记录与后续提交，按最新派发和�
   });
   const writer = new DatabaseSync(databasePath);
   try {
-    const task = writer.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)");
+    const task = writer.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)");
     const assign = writer.prepare(`INSERT INTO assignments
       (id, task_id, tool_id, instruction, state, error, cancelled_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
     writer.exec("BEGIN");
@@ -178,7 +178,7 @@ test("长结果只在任务命中判断和片段定位各折叠一次", async ()
   const db = new DatabaseSync(path);
   try {
     const raw = "x".repeat(3 * 1024 * 1024) + "Tail_标记";
-    db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)").run("example", "project", "任务", date);
+    db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)").run("example", "project", "任务", date);
     db.prepare("INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, ?, ?, ?)")
       .run("assignment", "example", "codex", "过程", "succeeded");
     db.prepare("INSERT INTO results VALUES (?, ?, ?)").run("result", "assignment", raw);

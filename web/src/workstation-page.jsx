@@ -5,6 +5,7 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { dismissError, notifyError } from "./components/ui/toast.jsx";
+import { ArchivedTasks } from "./archived-tasks.jsx";
 import { instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback } from "./dispatch-feedback.jsx";
@@ -34,6 +35,12 @@ import { useResultSelection } from "./result-selection.js";
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 const preferencesPath = /^\/api\/tools\/([^/]+)\/preferences$/;
 const cancellationPath = /^\/api\/assignments\/[^/]+\/(?:cancel|stop)$/;
+const taskLifecyclePath = /^\/api\/tasks\/([^/]+)\/lifecycle$/;
+const taskLifecycleActions = {
+  archive: { label: "归档任务", lifecycle: "archived" },
+  unarchive: { label: "恢复任务", lifecycle: "active" },
+  delete: { label: "删除任务", lifecycle: "deleted" },
+};
 const clipboardFailure = "无法写入剪贴板，请检查浏览器权限后重试。";
 let latestCopyAttempt = 0;
 
@@ -78,7 +85,7 @@ function isDispatchCommand(command) {
 
 function canCheckPendingReceipt(command) {
   return Boolean(command) && !canRestoreCommand(command) && (isDispatchCommand(command) || preferencesPath.test(command.path) ||
-    cancellationPath.test(command.path) || reviewMutation(command.path));
+    cancellationPath.test(command.path) || reviewMutation(command.path) || taskLifecyclePath.test(command.path));
 }
 
 function referenceRecoveryNeedsContextReview(command) {
@@ -235,6 +242,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const evidenceTrigger = useRef(null);
   const evidenceHeading = useRef(null);
   const [historyOpen, setHistoryOpen] = useState(historyFromLocation);
+  const [archiveOpen, setArchiveOpen] = useState(false);
   const [projectManagerOpen, setProjectManagerOpen] = useState(false);
   const [pending, setPending] = useState(pendingCommands);
   const [checkingReceiptKey, setCheckingReceiptKey] = useState(null);
@@ -283,6 +291,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const scrolledTaskId = useRef(null);
   const pendingAnchor = useRef(null);
   const task = !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
+  const taskArchived = task?.lifecycle === "archived";
   const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
   const taskRecovery = dispatchRecoveries.get(taskDraftKey);
   const chosenSessionMode = taskRecovery?.sessionMode ?? client.dispatchChoices.get(taskId)?.sessionMode ?? "recent";
@@ -298,7 +307,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       availableResumeTools.has(item.toolId);
   }
   const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
-  const latestSessionIndex = automatic && project && !project.archived && !project.directoryUnavailable
+  const latestSessionIndex = automatic && !taskArchived && project && !project.archived && !project.directoryUnavailable
     ? task.assignments.findLastIndex(canResumeAutomatically) : -1;
   const latestSession = latestSessionIndex >= 0 ? task.assignments[latestSessionIndex] : undefined;
   const autoSession = latestSession && pinnedSource
@@ -434,7 +443,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     feedbackStore.publish(new Map(), true);
     setQueueOpen(false);
     setHistoryOpen(false);
+    setArchiveOpen(false);
     setProjectManagerOpen(false);
+  }, [feedbackStore]);
+
+  const clearMissingTask = useCallback((id, message) => {
+    if (currentTaskId.current !== id) return;
+    setTask(null);
+    setHistoryBodies(current => current.size ? new Map() : current);
+    setHistoryRequests(current => current.size ? new Set() : current);
+    setEvidenceAssignment(null);
+    pendingFeedback.current = null;
+    feedbackStore.publish(new Map(), true);
+    setTaskError({ taskId: id, message, missing: true });
   }, [feedbackStore]);
 
   useEffect(() => {
@@ -572,11 +593,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
     }
     const stopPolling = pollWhileVisible(async (read, signal) => {
+      const detailRevision = taskDetailRevision.current;
+      const superseded = () => signal.aborted || currentTaskId.current !== taskId || detailRevision !== taskDetailRevision.current;
       try {
-        const detailRevision = taskDetailRevision.current;
         if (version === undefined || detailRevision !== readDetailRevision) {
           const data = await readDetail(read);
-          if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
+          if (superseded() || document.hidden) return 2500;
           const running = data.assignments.some(item => liveStates.has(item.state));
           feedback = keepRunning(feedback, data.assignments);
           publishDetail(data, feedback);
@@ -599,11 +621,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         if (revisions.length) query.set("liveRevisions", JSON.stringify(Object.fromEntries(revisions)));
         query.set("liveParts", JSON.stringify(Object.fromEntries(partsRevisions)));
         const status = await read(`${path}/status?${query}`);
-        if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
+        if (superseded() || document.hidden) return 2500;
         let next = streaming ? feedback : reconcileTaskDispatchFeedback(feedback, taskId, status.liveAssignments);
         if (status.version !== version || status.resumeRevision !== resumeRevision) {
           const data = await readDetail(read);
-          if (signal.aborted || currentTaskId.current !== taskId || document.hidden) return 2500;
+          if (superseded() || document.hidden) return 2500;
           next = keepRunning(streaming ? feedback : next, data.assignments);
           // Publish the snapshot after the new persisted cards commit, so a terminal result
           // replaces the preview without briefly clearing the active card's body.
@@ -618,7 +640,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         setTaskError(null);
         return streaming ? 12000 : next.size ? 1000 : active ? 2500 : 12000;
       } catch (error) {
-        if (signal.aborted || currentTaskId.current !== taskId) return;
+        if (superseded()) return;
         if ([...feedback.values()].some(entry => !entry.stale)) {
           feedback = new Map([...feedback].map(([id, entry]) => [id, entry.stale ? entry : { ...entry, stale: true }]));
           publishFeedback(feedback);
@@ -627,6 +649,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           clearWorkstationReads();
           if (isLoginError(error)) setNeedsLogin(true);
           else setConnectionError(error);
+        } else if (error.status === 404 && error.fromApi && error.errorCode === "TASK_NOT_FOUND") {
+          clearMissingTask(taskId, error.message);
+          streamController?.abort();
+          clearTimeout(streamRetryTimer);
+          streamUnavailable = true;
+          return;
         } else setTaskError({ taskId, message: error.message });
         return error.status === 404 && (!workstation.targetBinding || error.fromApi) ? undefined : 4500;
       }
@@ -642,7 +670,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       window.removeEventListener("online", streamTask);
       stopPolling();
     };
-  }, [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearWorkstationReads, feedbackStore, visible,
+  }, [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearMissingTask, clearWorkstationReads, feedbackStore, visible,
     bootstrap?.taskEvents, bootstrap?.taskDetailCompact]);
 
   useEffect(() => {
@@ -775,6 +803,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       const showMemory = memoryFromLocation();
       const searchHistory = historyFromLocation();
       setHistoryOpen(searchHistory);
+      setArchiveOpen(false);
       setProjectManagerOpen(false);
       selectTask(id, showTools, showMemory);
       if ((event.type === "windrose-launch" || event.type === "windrose-route") && !id && !showTools && !showMemory && !searchHistory &&
@@ -976,6 +1005,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       const anchorId = sourceResultId ? `result-${sourceResultId}` : resumeFromAssignmentId ? `assignment-${resumeFromAssignmentId}` : undefined;
       const original = id ? await api(taskDetailPath(id, bootstrap?.taskDetailCompact === true, anchorId), undefined, targetInstanceId) : null;
       if (!originStillOpen(origin)) return;
+      if (original?.lifecycle === "archived") {
+        setMessage("原任务已归档。恢复任务后可取回派发草稿，也可复制原指令。");
+        return;
+      }
+      if (original?.lifecycle === "active" && id === currentTaskId.current) {
+        setTask({ data: original, forkRefreshRequest });
+        invalidateTaskDetail();
+      }
       const resultSource = sourceResultId && original?.assignments.find(item => item.result?.resultId === sourceResultId);
       let selectedText = resultSource?.result?.text;
       if (sourceRange && resultSource?.bodiesLoaded === false) {
@@ -1093,6 +1130,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         !canCheckPendingReceipt(findPending(command.key)));
     }
     const cancellation = cancellationPath.test(command.path);
+    const lifecycle = taskLifecyclePath.exec(command.path);
     const structuredDispatch = dispatch && Boolean(command.input?.instructionParts);
     const contextCommand = isContextCommand(command);
     const reviewAction = reviewMutation(command.path);
@@ -1106,6 +1144,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     let legacyTargetUnverified = false;
     let reviewError;
     const report = cancellation ? setCancelMessage : text => {
+      if (lifecycle) {
+        if (!automatic) notifyError(text);
+        return;
+      }
       if (fresh && reviewAction && originStillOpen(origin)) reviewError = { message: text };
       else setMessage(text, { pendingKey: recent || automatic ? command.key : undefined });
     };
@@ -1198,7 +1240,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           clearContextRecovery(command);
         }
         try {
-          const writePath = dispatch || reviewAction ? boundWorkstationPath(command.path, boundUuid) : command.path;
+          const writePath = dispatch || reviewAction || lifecycle ? boundWorkstationPath(command.path, boundUuid) : command.path;
           receipt = await api(writePath, {
             method: "POST",
             headers: { "Content-Type": composerDispatch ? composerSettingsMediaType
@@ -1207,6 +1249,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             body: JSON.stringify(command.input),
           }, targetInstanceId);
         } catch (error) {
+          if (error.fromApi && error.errorCode === "TASK_NOT_FOUND") throw error;
           if (composerDispatch && error.status === 415) {
             composerSettingsUnavailable = true;
           } else if (structuredDispatch && error.status === 415) {
@@ -1254,6 +1297,20 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         return;
       }
       if (typeof receipt.taskId !== "string") throw new Error("回执缺少任务标识");
+      if (lifecycle) {
+        const expectedLifecycle = taskLifecycleActions[command.input?.action]?.lifecycle;
+        if (!expectedLifecycle || receipt.taskId !== lifecycle[1] || receipt.lifecycle !== expectedLifecycle) {
+          throw new Error("无法确认任务操作回执");
+        }
+        removePending(command.key);
+        if (receipt.lifecycle === "deleted") clearMissingTask(receipt.taskId, "找不到任务");
+        if (automatic) refreshAfterAutomaticReceipts.current = true;
+        else {
+          setReload(value => value + 1);
+          onWorkstationUpdate();
+        }
+        return;
+      }
       if (cancellation) {
         removePending(command.key);
         if (automatic) refreshAfterAutomaticReceipts.current = true;
@@ -1343,6 +1400,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       } else if (!checkingReceipt && dispatch && error.errorCode === "FILE_REFERENCE_BINDING_CHANGED") {
         updatePendingRecovery(command, "rejected");
         report(`${error.message}。请取回草稿并重新选择项目文件。`);
+      } else if (!checkingReceipt && dispatch && error.fromApi && error.status === 409 && error.errorCode === "TASK_ARCHIVED") {
+        updatePendingRecovery(command, "rejected");
+        if (currentTaskId.current && dispatchPath(command).startsWith(`/api/tasks/${encodeURIComponent(currentTaskId.current)}/`)) {
+          invalidateTaskDetail();
+        }
+        report(`${error.message}。工作机未受理，恢复任务后可取回派发草稿。`);
+      } else if (!checkingReceipt && dispatch && error.fromApi && error.status === 404 && error.errorCode === "TASK_NOT_FOUND") {
+        updatePendingRecovery(command, "rejected");
+        if (currentTaskId.current && dispatchPath(command).startsWith(`/api/tasks/${encodeURIComponent(currentTaskId.current)}/`)) {
+          clearMissingTask(currentTaskId.current, error.message);
+        }
+        report(`${error.message}。工作机未受理，可复制原指令。`);
       } else if (recent && !checkingReceipt && error.status === 503 && error.errorCode === "AUTO_RESUME_UNVERIFIED") {
         report("暂时无法确认会话恢复能力。原请求仍待核对，可稍后重试。");
       } else if (recent && !checkingReceipt && [400, 404, 409, 422].includes(error.status)) {
@@ -1424,6 +1493,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         report("当前工作机或中继不支持分叉派发。可取回草稿后改用带交接新开。");
       } else if (!checkingReceipt && !dispatch && error.fromApi && [400, 404, 409, 413, 415, 422].includes(error.status)) {
         removePending(command.key);
+        if (lifecycle && [404, 409].includes(error.status)) setReload(value => value + 1);
         if (cancellation && error.status === 409) refreshAfterCancel(command.cancelTaskId);
         if (preferences) reportPreferenceFailure(error.message, preferences[1], command.input.projectId, origin);
         else report(error.message);
@@ -1536,11 +1606,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (getBindingError() || busy || commands.some(blocksDispatch)) return;
     const preferences = preferencesPath.exec(path);
     const reviewAction = reviewMutation(path);
-    if ((preferences || cancelTaskId || reviewAction) && commands.some(command => !canRestoreCommand(command) &&
+    const lifecycle = taskLifecyclePath.test(path);
+    if ((preferences || cancelTaskId || reviewAction || lifecycle) && commands.some(command => !canRestoreCommand(command) &&
         command.path === path && (!preferences || command.input?.projectId === input.projectId))) {
       const message = "同一操作的原请求仍待核对，请在卡片中重试原请求。";
       if (reviewAction) return { message };
-      if (cancelTaskId) setCancelMessage(message);
+      if (lifecycle) notifyError(message);
+      else if (cancelTaskId) setCancelMessage(message);
       else reportPreferenceFailure(message, preferences[1], input.projectId, dispatchOrigin());
       return;
     }
@@ -1554,9 +1626,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const contextCommand = isContextCommand({ path, input });
     const structuredDispatch = Boolean(input.instructionParts);
     const expectedWorkstation = snapshot ? snapshot.expectedWorkstationUuid : bootstrap?.workstationUuid;
-    if ((contextCommand || structuredDispatch || reviewAction || reviewableDispatch(path)) && !expectedWorkstation) {
+    if ((contextCommand || structuredDispatch || reviewAction || lifecycle || reviewableDispatch(path)) && !expectedWorkstation) {
       if (reviewAction) return { message: "暂时无法确认工作机身份，请稍后重试。" };
-      setMessage("暂时无法确认工作机身份，请稍后重试。");
+      if (lifecycle) notifyError("暂时无法确认工作机身份，请稍后重试。");
+      else setMessage("暂时无法确认工作机身份，请稍后重试。");
       return;
     }
     const finishWrite = beginWrite();
@@ -1664,7 +1737,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     } catch {
       const failure = "浏览器无法暂存请求。请允许本地存储后重试。";
       if (reviewAction) return { message: failure };
-      if (cancelTaskId) setCancelMessage(failure);
+      if (lifecycle) notifyError(failure);
+      else if (cancelTaskId) setCancelMessage(failure);
       else if (preferences) reportPreferenceFailure(failure, preferences[1], input.projectId, origin);
       else setMessage(failure);
     } finally {
@@ -1679,6 +1753,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   function stopAssignment(assignmentId, affectedTaskId) {
     void submit(stopPath(assignmentId), {}, "停止执行", undefined, affectedTaskId);
+  }
+
+  function changeTaskLifecycle(entry, action) {
+    return submit(`/api/tasks/${encodeURIComponent(entry.taskId)}/lifecycle`, { action }, taskLifecycleActions[action].label);
   }
 
   const canCompileContext = contextCapability(bootstrap);
@@ -1714,12 +1792,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? () => setProjectManagerOpen(true) : undefined;
+  const taskLifecycleAvailable = bootstrap?.capabilities?.taskLifecycle === true;
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
   const toolNames = useMemo(() => new Map(tools.map(tool => [tool.id, tool.name])), [tools]);
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
-  const currentSummary = bootstrap?.tasks.find(entry => entry.taskId === taskId);
+  const currentSummary = taskError?.taskId === taskId && taskError.missing
+    ? undefined : bootstrap?.tasks.find(entry => entry.taskId === taskId);
   const projectId = task?.projectId ?? currentSummary?.projectId;
   const projectDispatchUnavailable = projects.some(project => project.id === projectId &&
     (project.archived || project.directoryUnavailable));
@@ -1771,8 +1851,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const selectedSourceLoading = Boolean(chosenResult && !selectedResult);
   const resumeFrom = assignmentsById.get(dispatchSource?.assignmentId);
   const forkFrom = assignmentsById.get(dispatchSource?.forkFromAssignmentId);
-  const sidebarPending = sidebarOpen ? pending.filter(command => command.cancelTaskId) : [];
-  const workspacePending = sidebarOpen ? pending.filter(command => !command.cancelTaskId) : pending;
+  const archivePending = archiveOpen ? pending.filter(command => taskLifecyclePath.test(command.path)) : [];
+  const sidebarPending = pending.filter(command => (sidebarOpen && command.cancelTaskId) ||
+    (!archiveOpen && taskLifecyclePath.test(command.path)));
+  const workspacePending = pending.filter(command => !sidebarPending.includes(command) && !archivePending.includes(command));
   const preferencesFailure = toolsPage && dispatchNotice?.preferences && {
     ...dispatchNotice.preferences, text: dispatchNotice.text,
   };
@@ -1868,7 +1950,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }).catch(() => {});
     return () => { active = false; };
   }, [mayRestoreFailedDraft, taskId, taskDraftKey, dispatchDraftJournal, connectionBlocked]);
-  const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && bootstrap && (!taskId || task) &&
+  const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && !taskArchived && bootstrap && (!taskId || task) &&
     (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
       mayRestoreFailedDraft && savedFailedDraft === taskId));
   useLayoutEffect(() => {
@@ -2006,7 +2088,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       if (range) chooseSource({ resultId: id, range });
     }}
     onResume={id => chooseSource({ assignmentId: id })}
-    busy={disableForms} onSubmit={submit} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
+    busy={disableForms || taskArchived} onSubmit={submit} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}
     approvalConnection={!connectionBlocked} approvalsAvailable={bootstrap?.toolApprovals === true}
     requestedApproval={selectedAnchor === `assignment-${item.assignmentId}` ? selectedApproval : null}
@@ -2034,6 +2116,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
+        onOpenArchive={taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
+        onArchiveTask={taskLifecycleAvailable ? entry => void changeTaskLifecycle(entry, "archive") : undefined}
+        archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
         onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
@@ -2080,6 +2165,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               <span className="workspace-target-tag" title={targetLabel}>{targetLabel}</span>
             </div>}
             <div className="workspace-meta">
+              {taskArchived && <span className="muted">已归档</span>}
+              {taskLifecycleAvailable && task?.lifecycle === "active" && !currentSummary &&
+                <button type="button" className="quiet" disabled={disableForms || task.canArchive === false}
+                  onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>}
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
@@ -2185,6 +2274,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
         onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}
+      <ArchivedTasks open={archiveOpen && taskLifecycleAvailable} onClose={() => setArchiveOpen(false)}
+        request={api} revision={reload} projectNames={projectNames} taskHref={taskLink} busy={disableForms}
+        onNavigate={(event, id) => {
+          followTaskLink(event, id);
+          if (event.defaultPrevented) setArchiveOpen(false);
+        }}
+        onChange={changeTaskLifecycle}
+        feedback={<PendingCommands commands={archivePending} disabled={busy || accessLost} checkingKey={checkingReceiptKey}
+          onSend={send} onDiscardPending={discardPendingRecovery} />} />
       <TaskHistory open={historyOpen && !accessLost} onClose={closeTaskHistory} request={api} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />

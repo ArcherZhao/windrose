@@ -25,6 +25,8 @@ export { RequestError } from "./request-error.ts";
 export { readOverviewQuery } from "./storage/workspace-queries.ts";
 
 type Task = { taskId: string; projectId: string; objective: string; createdAt: string };
+type TaskLifecycle = "active" | "archived" | "deleted";
+export type TaskLifecycleAction = "archive" | "unarchive" | "delete";
 type Assignment = {
   assignmentId: string;
   taskId: string;
@@ -169,6 +171,12 @@ export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectI
 }
 
 const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_at AS createdAt";
+const taskIsBusy = `EXISTS (
+  SELECT 1 FROM assignments WHERE task_id = t.id AND state IN (${activeAssignmentStates})
+) OR EXISTS (
+  SELECT 1 FROM assignments a JOIN assignment_review_plans p ON p.source_assignment_id = a.id
+  WHERE a.task_id = t.id AND p.status = 'pending_enqueue'
+)`;
 const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
   a.started_at AS startedAt, a.cancelled_at AS cancelledAt, a.resolution, r.id AS resultId`;
 const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileReferenceInput, a.error,
@@ -263,12 +271,13 @@ export class Store {
 
   memoryTaskRevisions() {
     return this.db.prepare(`SELECT t.id AS taskId, coalesce(v.revision, 0) AS revision
-      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id`).all() as { taskId: string; revision: number }[];
+      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id
+      WHERE t.lifecycle <> 'deleted'`).all() as { taskId: string; revision: number }[];
   }
 
   memoryTaskRevision(taskId: string) {
     const row = this.db.prepare(`SELECT coalesce(v.revision, 0) AS revision FROM tasks t
-      LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ?`).get(taskId);
+      LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ? AND t.lifecycle <> 'deleted'`).get(taskId);
     return row ? Number(row.revision) : null;
   }
 
@@ -276,7 +285,7 @@ export class Store {
     const ownTransaction = !this.db.isTransaction;
     if (ownTransaction) this.db.exec("BEGIN");
     try {
-      const task = this.db.prepare(`SELECT ${TASK_FIELDS} FROM tasks WHERE id = ?`).get(taskId) as Task | undefined;
+      const task = this.db.prepare(`SELECT ${TASK_FIELDS} FROM tasks WHERE id = ? AND lifecycle <> 'deleted'`).get(taskId) as Task | undefined;
       if (!task) return null;
       const rows = this.db.prepare(`SELECT a.id AS assignmentId, a.tool_id AS toolId, a.state, a.instruction, a.error,
         a.cancelled_at AS cancelledAt, a.resolution, a.started_at AS startedAt, m.finished_at AS finishedAt,
@@ -314,7 +323,7 @@ export class Store {
       FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
       JOIN result_memory_projects p ON p.result_id = r.id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE a.state = 'succeeded' AND length(r.text) > 0 AND r.rowid > max(?, coalesce(
+      WHERE t.lifecycle <> 'deleted' AND a.state = 'succeeded' AND length(r.text) > 0 AND r.rowid > max(?, coalesce(
         (SELECT max(last_result_rowid) FROM workstation_evidence_origins), 0)) ORDER BY r.rowid LIMIT 24`)
       .all(afterRevision) as unknown as {
         revision: number; resultId: string; projectId: string; text: string; key: string; metadata: string;
@@ -335,7 +344,7 @@ export class Store {
           ORDER BY last_result_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
       FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
       LEFT JOIN result_memory_projects p ON p.result_id = r.id
-      WHERE r.id = ? AND a.state = 'succeeded'`).get(resultId) as {
+      WHERE r.id = ? AND t.lifecycle <> 'deleted' AND a.state = 'succeeded'`).get(resultId) as {
         text: string; assignmentId: string; taskId: string; workstationUuid: string;
         projectId: string; projectKey: string | null; projectMetadata: string | null;
       } | undefined;
@@ -345,8 +354,8 @@ export class Store {
     return this.db.prepare(`SELECT a.instruction, a.state, a.error, r.text AS resultText,
         coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_assignment_rowid >= a.rowid
           ORDER BY last_assignment_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
-      FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-      WHERE a.task_id = ? AND a.id = ?`).get(taskId, assignmentId) as
+      FROM assignments a JOIN tasks t ON t.id = a.task_id LEFT JOIN results r ON r.assignment_id = a.id
+      WHERE a.task_id = ? AND a.id = ? AND t.lifecycle <> 'deleted'`).get(taskId, assignmentId) as
       { instruction: string; state: string; error: string | null; resultText: string | null; workstationUuid: string } | undefined;
   }
 
@@ -435,18 +444,20 @@ export class Store {
   searchHistory(query: HistoryQuery) { return searchHistory(this.db, query); }
 
   recentTasks() {
-    return this.db.prepare(`
+    const rows = this.db.prepare(`
       SELECT t.id AS taskId, t.project_id AS projectId, substr(t.objective, 1, 160) AS objective,
         t.created_at AS createdAt, a.id AS latestAssignmentId, a.tool_id AS latestToolId, a.state AS latestState,
-        a.cancelled_at AS latestCancelledAt, m.finished_at AS latestFinishedAt
+        a.cancelled_at AS latestCancelledAt, m.finished_at AS latestFinishedAt, NOT (${taskIsBusy}) AS canArchive
       FROM tasks t
       LEFT JOIN assignments a ON a.rowid = ${taskStatusAssignment}
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE t.lifecycle = 'active'
       ORDER BY t.rowid DESC LIMIT 50
     `).all() as (Task & {
       latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
-      latestCancelledAt: string | null; latestFinishedAt: string | null;
+      latestCancelledAt: string | null; latestFinishedAt: string | null; canArchive: number;
     })[];
+    return rows.map(row => ({ ...row, canArchive: Boolean(row.canArchive) }));
   }
 
   queueSummary() { return this.workspaceQueries.queueSummary(); }
@@ -493,7 +504,7 @@ export class Store {
       FROM assignments a JOIN tasks t ON t.id = a.task_id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       LEFT JOIN assignment_options o ON o.assignment_id = a.id
-      WHERE a.tool_id = ? ${condition}
+      WHERE a.tool_id = ? AND t.lifecycle = 'active' ${condition}
       ORDER BY a.rowid DESC LIMIT 20
     `).all(...params).map(({ telemetry, sessionOptions, ...row }) => ({
       ...row,
@@ -534,9 +545,38 @@ export class Store {
   }
 
   task(taskId: string) {
-    const row = this.db.prepare(`SELECT ${TASK_FIELDS} FROM tasks WHERE id = ?`).get(taskId);
-    if (!row) throw new RequestError(404, "找不到任务");
-    return row as Task;
+    const row = this.db.prepare(`SELECT ${TASK_FIELDS}, lifecycle FROM tasks WHERE id = ? AND lifecycle <> 'deleted'`).get(taskId);
+    if (!row) throw new RequestError(404, "找不到任务", "TASK_NOT_FOUND");
+    return row as Task & { lifecycle: "active" | "archived" };
+  }
+
+  private taskCanArchive(taskId: string) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM tasks t WHERE t.id = ? AND NOT (${taskIsBusy})`).get(taskId));
+  }
+
+  changeTaskLifecycle(taskId: string, action: TaskLifecycleAction): { taskId: string; lifecycle: TaskLifecycle } {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.changeTaskLifecycle(taskId, action));
+    const { lifecycle } = this.task(taskId);
+    if (action === "archive") {
+      if (lifecycle !== "active") throw new RequestError(409, "任务已归档", "TASK_ARCHIVED");
+      if (!this.taskCanArchive(taskId)) {
+        throw new RequestError(409, "任务有未结束的派发或待入队审稿，请处理后再归档", "TASK_BUSY");
+      }
+    } else if (lifecycle !== "archived") {
+      throw new RequestError(409, "此操作仅适用于已归档任务", "TASK_NOT_ARCHIVED");
+    }
+    const next: TaskLifecycle = action === "archive" ? "archived" : action === "delete" ? "deleted" : "active";
+    this.db.prepare("UPDATE tasks SET lifecycle = ? WHERE id = ?").run(next, taskId);
+    if (next === "deleted") this.push.discardTask(taskId);
+    this.db.prepare(`INSERT INTO task_revisions (task_id, revision) VALUES (?, 1)
+      ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1`).run(taskId);
+    return { taskId, lifecycle: next };
+  }
+
+  writableTask(taskId: string) {
+    const task = this.task(taskId);
+    if (task.lifecycle === "archived") throw new RequestError(409, "任务已归档，请恢复后再操作", "TASK_ARCHIVED");
+    return task;
   }
 
   private readTaskBodies(taskId: string, ids: string[], explicit: boolean) {
@@ -676,13 +716,15 @@ export class Store {
       }
       const bodies = includeBodies ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
       return {
-        ...task, version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
+        ...task, canArchive: task.lifecycle === "active" && this.taskCanArchive(taskId),
+        version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewPlanJson, reviewJson, verdictJson, ...item }, index) => {
-          const recovery = forkAccess?.toolId === item.toolId && (item.state === "failed" || item.state === "interrupted")
+          const recovery = task.lifecycle === "active" && forkAccess?.toolId === item.toolId &&
+            (item.state === "failed" || item.state === "interrupted")
             ? this.forkRecovery(taskId, item.toolId, item.assignmentId, forkAccess) : undefined;
           const status = recovery?.attempt
             ? recovery.attempt.branchSessionId ? "created" as const : !recovery.active ? "unknown" as const : undefined
@@ -696,7 +738,7 @@ export class Store {
             ...(body?.instructionParts ? { instructionParts: body.instructionParts, fileReferenceBinding: body.fileReferenceBinding }
               : parseFileReferenceInput(fileReferenceInput)),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
-            canResume: !reviewJson && canResumeSession(item, sessionScope, resumeAccess),
+            canResume: task.lifecycle === "active" && !reviewJson && canResumeSession(item, sessionScope, resumeAccess),
             ...(reviewPlanJson ? { reviewPlan: JSON.parse(reviewPlanJson) } : {}),
             ...(reviewJson ? { review: JSON.parse(reviewJson) } : {}),
             ...(verdictJson ? { verdict: JSON.parse(verdictJson) } : {}),
@@ -740,9 +782,9 @@ export class Store {
     const row = this.db.prepare(`
       SELECT t.project_id AS projectId, coalesce(v.revision, 0) AS revision,
         EXISTS(SELECT 1 FROM assignments WHERE task_id = t.id AND state IN (${activeAssignmentStates})) AS active
-      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ?
+      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ? AND t.lifecycle <> 'deleted'
     `).get(taskId);
-    if (!row) throw new RequestError(404, "找不到任务");
+    if (!row) throw new RequestError(404, "找不到任务", "TASK_NOT_FOUND");
     return { projectId: String(row.projectId), version: taskVersionToken(taskId, Number(row.revision)), active: Boolean(row.active) };
   }
 
@@ -791,20 +833,22 @@ export class Store {
 
   material(taskId: string, assignmentId: string) {
     return this.db.prepare(`SELECT material_text AS text, material_source_result_id AS sourceResultId
-      FROM assignments WHERE task_id = ? AND id = ?
+      FROM assignments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.task_id = ? AND a.id = ? AND t.lifecycle <> 'deleted'
         AND material_text IS NOT NULL AND material_source_result_id IS NOT NULL
     `).get(taskId, assignmentId) as HandoffMaterial | undefined;
   }
 
   sourceAssignment(taskId: string, resultId: string) {
     return this.db.prepare(`SELECT a.id AS assignmentId, m.delivery_evidence AS deliveryEvidence
-      FROM results r JOIN assignments a ON a.id = r.assignment_id
+      FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE a.task_id = ? AND r.id = ? AND a.state = 'succeeded'
+      WHERE a.task_id = ? AND r.id = ? AND t.lifecycle <> 'deleted' AND a.state = 'succeeded'
     `).get(taskId, resultId) as { assignmentId: string; deliveryEvidence: string | null } | undefined;
   }
 
   reviewSource(taskId: string, sourceAssignmentId: string) {
+    this.writableTask(taskId);
     const row = this.db.prepare(`SELECT a.id AS sourceAssignmentId, a.tool_id AS toolId, a.state,
       a.instruction AS sourceInstruction, t.id AS taskId, t.project_id AS projectId, t.objective,
       r.id AS sourceResultId, r.text, m.delivery_evidence AS deliveryEvidence, ar.assignment_id AS reviewId
@@ -885,6 +929,7 @@ export class Store {
 
   saveVerdict(taskId: string, assignmentId: string, verdict: AssignmentVerdict, reasonTags: string[] = [],
     note?: string, reasonOnly = false) {
+    this.writableTask(taskId);
     const row = this.db.prepare(`SELECT a.state, ar.source_assignment_id AS sourceAssignmentId FROM assignments a
       LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id WHERE a.id = ? AND a.task_id = ?`).get(assignmentId, taskId) as
       { state: string; sourceAssignmentId: string | null } | undefined;
@@ -950,7 +995,8 @@ export class Store {
       FROM assignment_sessions s JOIN assignments a ON s.assignment_id = a.id
       JOIN tasks t ON t.id = a.task_id JOIN results r ON r.assignment_id = a.id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (?, ?) AND s.session_id = ? AND a.state = 'succeeded'
+      WHERE t.project_id = ? AND t.lifecycle <> 'deleted' AND a.tool_id = ? AND s.scope IN (?, ?)
+        AND s.session_id = ? AND a.state = 'succeeded'
       ORDER BY COALESCE(m.finished_at, a.started_at) DESC, a.rowid DESC LIMIT 1
     `).get((limit + 1) * 4, projectId, toolId, scope, previousScope ?? null, sessionId) as
       { bytes: Uint8Array; taskId: string; assignmentId: string; finishedAt: string | null } | undefined;
@@ -1044,7 +1090,7 @@ export class Store {
       this.createTask(projectId, toolId, instruction, resume, settings, defaultTimeoutMs, imageId, collectDiffs, freezeContext,
         autoReview, fileReferenceInput, clientSubmittedAt));
     const taskId = randomUUID();
-    this.db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)")
+    this.db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)")
       .run(taskId, projectId, instruction, new Date().toISOString());
     return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
       { collectDiffs, freezeContext, newTask: true, autoReview, fileReferenceInput, clientSubmittedAt });
@@ -1053,7 +1099,7 @@ export class Store {
   previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
     resume: ResumeTarget | undefined, settings: DispatchSettings | undefined, sourceRange: SourceRange | undefined,
     options: EnqueueOptions & { freezeContext: FreezeContext }) {
-    const details = typeof task === "string" ? this.task(task) :
+    const details = typeof task === "string" ? this.writableTask(task) :
       { taskId: "", projectId: task.projectId, objective: instruction, createdAt: "" };
     return this.prepareDispatch(details, toolId, instruction, sourceResultId, resume, settings, sourceRange,
       { ...options, newTask: typeof task !== "string" }).compiled!;
@@ -1146,7 +1192,7 @@ export class Store {
     sourceRange?: SourceRange, options?: EnqueueOptions) {
     if (options?.autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
       this.enqueue(taskId, toolId, instruction, sourceResultId, resume, settings, defaultTimeoutMs, imageId, sourceRange, options));
-    const task = this.task(taskId);
+    const task = this.writableTask(taskId);
     const { projectId } = task;
     const { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled } =
       this.prepareDispatch(task, toolId, instruction, sourceResultId, resume, settings, sourceRange, options);
@@ -1273,7 +1319,9 @@ export class Store {
         c.manifest, c.prompt_attempted_at AS promptAttemptedAt, c.delivered_at AS deliveredAt,
         a.state, a.cancelled_at AS cancelledAt, m.failure_stage AS failureStage
       FROM assignment_contexts c JOIN assignments a ON a.id = c.assignment_id
-      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id WHERE a.task_id = ? AND a.id = ?`)
+      JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.task_id = ? AND a.id = ? AND t.lifecycle <> 'deleted'`)
       .get(taskId, assignmentId) as { compiledPrompt: string; previewDigest: string; manifest: string; promptAttemptedAt: string | null;
         deliveredAt: string | null; state: string; cancelledAt: string | null; failureStage: string | null } | undefined;
     if (!row) return;
@@ -1618,7 +1666,8 @@ export class Store {
   }
 
   hasAssignment(id: string) {
-    return Boolean(this.db.prepare("SELECT 1 FROM assignments WHERE id = ?").get(id));
+    return Boolean(this.db.prepare(`SELECT 1 FROM assignments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(id));
   }
 
   cancelQueued(id: string) {
@@ -1633,14 +1682,16 @@ export class Store {
       this.releaseImage(id);
       return { taskId: updated.taskId, assignmentId: id, cancelledAt };
     }
-    const row = this.db.prepare("SELECT task_id AS taskId, cancelled_at AS cancelledAt FROM assignments WHERE id = ?").get(id);
+    const row = this.db.prepare(`SELECT a.task_id AS taskId, a.cancelled_at AS cancelledAt
+      FROM assignments a JOIN tasks t ON t.id = a.task_id WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(id);
     if (!row) throw new RequestError(404, "找不到派发");
     if (row.cancelledAt) return { taskId: row.taskId, assignmentId: id, cancelledAt: row.cancelledAt };
     throw new RequestError(409, "派发已离开队列，无法取消排队");
   }
 
   resolve(id: string, note: string) {
-    const row = this.db.prepare("SELECT task_id AS taskId, state, pid FROM assignments WHERE id = ?").get(id);
+    const row = this.db.prepare(`SELECT a.task_id AS taskId, a.state, a.pid
+      FROM assignments a JOIN tasks t ON t.id = a.task_id WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(id);
     if (!row) throw new RequestError(404, "找不到派发");
     if (row.state !== "needs_check") throw new RequestError(409, "仅可处理待核对派发");
     if (typeof row.pid === "number") {

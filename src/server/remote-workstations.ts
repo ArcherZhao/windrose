@@ -8,7 +8,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { RequestError } from "./request-error.ts";
-import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath } from "./request-input.ts";
+import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath, taskLifecyclePath } from "./request-input.ts";
 import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewPath, memoryMutationPaths,
   memoryReadPaths, newContextPath } from "./routes/memory.ts";
 
@@ -41,6 +41,7 @@ const workspaceRoutes = {
     "/api/tasks/:id/assignments/:assignmentId/material",
     "/api/tasks/:id/results/:resultId/material-candidates", assignmentContextPath, ...memoryReadPaths],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
+    taskLifecyclePath, boundWorkstationPath(taskLifecyclePath),
     "/api/assignments/:id/cancel", "/api/assignments/:id/stop", "/api/assignments/:id/resolve",
     "/api/push/subscriptions", "/api/push/subscriptions/revoke", "/api/project-management/projects",
     "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths],

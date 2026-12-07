@@ -1,4 +1,5 @@
 import React, { useContext, useEffect, useRef, useState } from "react";
+import Archive from "lucide-react/icons/archive";
 import Brain from "lucide-react/icons/brain";
 import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
@@ -7,6 +8,7 @@ import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import Wrench from "lucide-react/icons/wrench";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
+import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
 import { WorkspaceContext } from "./workspace-context.js";
 import { followLink, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
@@ -114,9 +116,13 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
-  onQueueToggle, overviewQueuedCount }) {
+  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
+  const [openArchiveTask, setOpenArchiveTask] = useState(null);
+  useEffect(() => {
+    if (!open) setOpenArchiveTask(null);
+  }, [open]);
   const groups = new Map();
   for (const entry of bootstrap?.tasks ?? []) {
     const project = projectNames.get(entry.projectId) ?? entry.projectId;
@@ -127,7 +133,10 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   }
 
   return (
-    <aside className={`sidebar${open ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
+    <aside className={`sidebar${open ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏"
+      onClickCapture={event => {
+        if (openArchiveTask && !event.target.closest("[data-archive-open]")) setOpenArchiveTask(null);
+      }}>
       <div className="sidebar-header">
         <a href={overviewLink} className="brand" onClick={event => followLink(event, onOpenOverview)}>
           <span className="brand-mark" aria-hidden="true" />Windrose
@@ -161,6 +170,9 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
           disabled={!onOpenHistory} onClick={onOpenHistory}>
           <History size={16} aria-hidden="true" />{historyTitle}
         </button>
+        {onOpenArchive && <button type="button" className="tools-nav" aria-haspopup="dialog" onClick={onOpenArchive}>
+          <Archive size={16} aria-hidden="true" />已归档任务
+        </button>}
         {taskFilter}
       </div>
       <div className="sidebar-scroll">
@@ -180,15 +192,22 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
             {entries.map(entry => {
               const status = { taskId: entry.taskId, assignmentId: entry.latestAssignmentId,
                 state: entry.latestCancelledAt ? "cancelled" : entry.latestState, updatedAt: entry.latestFinishedAt };
-              return <a href={taskLink(entry.taskId)} className="task-link" key={entry.taskId}
-                onClick={event => onNavigate(event, entry.taskId, false, "", status)}
-                aria-current={entry.taskId === taskId ? "page" : undefined} title={entry.objective}>
+              return <TaskListRow key={entry.taskId} href={taskLink(entry.taskId)} title={entry.objective}
+                onNavigate={event => onNavigate(event, entry.taskId, false, "", status)}
+                onArchive={onArchiveTask && (() => {
+                  setOpenArchiveTask(null);
+                  onArchiveTask(entry);
+                })}
+                canArchive={entry.canArchive} busy={archiveBusy}
+                open={openArchiveTask === entry.taskId}
+                onOpenChange={expanded => setOpenArchiveTask(expanded ? entry.taskId : null)}
+                current={entry.taskId === taskId}>
                 <span className="task-link-title">{entry.objective}</span>
                 {entry.latestToolId && <small className="task-link-tool">
                   {toolNames.get(entry.latestToolId) ?? entry.latestToolId}
                 </small>}
                 <TaskStatusIndicator store={taskStatuses} status={status} />
-              </a>;
+              </TaskListRow>;
             })}
           </section>)}
         </nav>}

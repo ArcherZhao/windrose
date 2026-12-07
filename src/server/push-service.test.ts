@@ -255,6 +255,29 @@ test("推送事件保存在状态事务，停机后续发且失效端点自动�
   } finally { await second.close(); }
 });
 
+test("删除归档任务清除待重试通知，保留其他任务的通知", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  store.push.subscribe(readPushSubscription(device("订阅")));
+  const removed = store.createTask("p", "t", "待删除任务");
+  store.claim();
+  store.fail(removed.assignmentId, "error", false);
+  const event = store.push.nextDelivery(Date.now())!;
+  const retryAt = Date.now() + 1_000;
+  store.push.retry(event.eventId, event.subscriptionId, retryAt);
+  store.changeTaskLifecycle(removed.taskId, "archive");
+  assert.equal(store.push.nextDelivery(retryAt)?.taskId, removed.taskId);
+
+  const retained = store.createTask("p", "t", "保留通知");
+  store.claim();
+  store.fail(retained.assignmentId, "error", false);
+  store.changeTaskLifecycle(removed.taskId, "delete");
+  const remaining = store.push.nextDelivery(retryAt)!;
+  assert.equal(remaining.taskId, retained.taskId);
+  store.push.finish(remaining.eventId, remaining.subscriptionId);
+  assert.equal(store.push.nextDelivery(retryAt), undefined);
+});
+
 test("推送重试到期停止，设备换钥时之前事件不发给新订阅", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
   const store = new Store(":memory:");

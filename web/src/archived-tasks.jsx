@@ -1,0 +1,91 @@
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+
+export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback }) {
+  const dialog = useRef(null);
+  const closeButton = useRef(null);
+  const list = useRef(null);
+  const previousRequest = useRef(Promise.resolve());
+  const titleId = useId();
+  const [cursors, setCursors] = useState([undefined]);
+  const [view, setView] = useState({ status: "loading" });
+  const [retry, setRetry] = useState(0);
+  const cursor = cursors.at(-1);
+
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!open) {
+      if (element.open) element.close();
+      return;
+    }
+    element.showModal();
+    closeButton.current.focus();
+    return () => element.close();
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    if (list.current.contains(document.activeElement)) closeButton.current.focus();
+    setView({ status: "loading" });
+    // The history worker processes one search at a time.
+    previousRequest.current = previousRequest.current.then(async () => {
+      if (!current) return;
+      try {
+        const page = await request("/api/task-history/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: "", lifecycle: "archived", cursor }),
+        });
+        if (!current) return;
+        if (!Array.isArray(page.items)) throw new Error("工作机未返回归档任务。");
+        if (!page.items.length && cursor !== undefined) {
+          setCursors(values => values.slice(0, -1));
+          return;
+        }
+        list.current.scrollTop = 0;
+        setView({ status: "ready", page });
+      } catch (error) {
+        if (current) setView({ status: "error", message: error.message });
+      }
+    });
+    return () => { current = false; };
+  }, [open, request, cursor, revision, retry]);
+
+  const page = view.status === "ready" ? view.page : null;
+  return <dialog ref={dialog} className="task-history archived-tasks" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); onClose(); }}>
+    <header className="task-history-header">
+      <h2 id={titleId}>已归档任务</h2>
+      <button ref={closeButton} type="button" className="quiet" onClick={onClose}>关闭归档列表</button>
+    </header>
+    <div className="task-history-results" ref={list}>
+      {view.status === "loading" && <p role="status">正在读取已归档任务…</p>}
+      {view.status === "error" && <div className="notice" role="alert">
+        <p>{view.message}</p>
+        <button type="button" className="quiet" onClick={() => setRetry(value => value + 1)}>重试</button>
+      </div>}
+      {page && (page.items.length ? <ul aria-label="已归档任务列表">
+        {page.items.map(item => <li key={item.taskId} className="task-history-item archived-task">
+          <div className="archived-task-title">
+            <a href={taskHref(item.taskId)} onClick={event => onNavigate(event, item.taskId)}>{item.objective || "未命名任务"}</a>
+            <p className="muted">{projectNames.get(item.projectId) ?? item.projectId}</p>
+          </div>
+          <div className="archived-task-actions">
+            <button type="button" className="quiet" disabled={busy} onClick={() => onChange(item, "unarchive")}>恢复</button>
+            <button type="button" className="quiet archived-task-delete" disabled={busy} onClick={() => {
+              if (window.confirm(`删除「${item.objective || "未命名任务"}」？删除后无法在 Windrose 恢复。`)) onChange(item, "delete");
+            }}>删除</button>
+          </div>
+        </li>)}
+      </ul> : <p role="status">暂无已归档任务。</p>)}
+    </div>
+    {feedback && <div className="archived-task-feedback">{feedback}</div>}
+    <footer className="task-history-pagination">
+      <button type="button" className="quiet" disabled={cursors.length === 1 || view.status === "loading"}
+        onClick={() => setCursors(values => values.slice(0, -1))}>上一页</button>
+      <span className="muted">第 {cursors.length} 页</span>
+      <button type="button" className="quiet" disabled={!page?.nextCursor}
+        onClick={() => setCursors(values => [...values, page.nextCursor])}>下一页</button>
+    </footer>
+  </dialog>;
+}

@@ -136,7 +136,12 @@ export function initializeSchema(db: DatabaseSync) {
   `);
   writeTransaction(db, () => {
     initializeMemoryWrites(db);
+    if (!db.prepare("PRAGMA table_info(tasks)").all().some(column => column.name === "lifecycle")) {
+      db.exec(`ALTER TABLE tasks ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'active'
+        CHECK (lifecycle IN ('active', 'archived', 'deleted'))`);
+    }
     db.exec(`
+      CREATE INDEX IF NOT EXISTS tasks_archived_created_id ON tasks(created_at, id) WHERE lifecycle = 'archived';
       CREATE TABLE IF NOT EXISTS workstation_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         workstation_uuid TEXT NOT NULL, db_uuid TEXT NOT NULL

@@ -43,6 +43,24 @@ function sourceTask(store: Store) {
     undefined, { toolId: "deepseek", modelId: "review-model", reasoningEffort: "high" });
 }
 
+test("任务仍有待核对派发或待入队审稿时拒绝归档", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const original = sourceTask(store);
+  const check = store.createTask("project", "codex", "待核对任务");
+  const db = store.memoryWriteDatabase();
+  db.prepare("UPDATE assignments SET state = 'needs_check' WHERE id = ?").run(check.assignmentId);
+  assert.throws(() => store.changeTaskLifecycle(check.taskId, "archive"), { errorCode: "TASK_BUSY" });
+  assert.equal(store.recentTasks().find(item => item.taskId === check.taskId)?.canArchive, false);
+
+  store.succeed(original.assignmentId, "已交付，等待审稿");
+  assert.equal(store.taskStatus(original.taskId).active, false);
+  assert.equal(store.taskDetail(original.taskId).canArchive, false);
+  assert.throws(() => store.changeTaskLifecycle(original.taskId, "archive"), { errorCode: "TASK_BUSY" });
+  store.failReviewPlan(original.assignmentId, "审稿工具不可用");
+  assert.equal(store.changeTaskLifecycle(original.taskId, "archive").lifecycle, "archived");
+});
+
 function subscribe(store: Store) {
   store.push.subscribe({ endpoint: "https://example.com", label: "browser", keys: { p256dh: "key", auth: "auth" } });
 }

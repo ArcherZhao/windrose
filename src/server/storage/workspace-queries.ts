@@ -214,6 +214,7 @@ export class WorkspaceQueries {
         FROM candidates c JOIN assignments a ON a.rowid = c.ordinal JOIN tasks t ON t.id = a.task_id
         LEFT JOIN results r ON r.assignment_id = a.id
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+        WHERE t.lifecycle = 'active'
       )
       SELECT * FROM ordered
       WHERE $priority IS NULL OR priority > $priority
@@ -253,7 +254,8 @@ export class WorkspaceQueries {
       CROSS JOIN assignments a ON a.id = d.assignment_id
       CROSS JOIN tasks t ON t.id = d.task_id
       CROSS JOIN results r ON r.assignment_id = a.id
-      WHERE NOT EXISTS (SELECT 1 FROM assignments o WHERE o.state IN ('starting', 'running', 'needs_check')
+      WHERE t.lifecycle = 'active'
+        AND NOT EXISTS (SELECT 1 FROM assignments o WHERE o.state IN ('starting', 'running', 'needs_check')
         AND o.task_id = d.task_id)
         AND NOT EXISTS (SELECT 1 FROM assignments q WHERE q.task_id = d.task_id AND q.state = 'queued')
         AND NOT EXISTS (SELECT 1 FROM assignments failure WHERE failure.state = 'failed'

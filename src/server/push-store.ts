@@ -159,6 +159,10 @@ export class PushStore {
     this.db.prepare("DELETE FROM push_subscriptions WHERE id = ?").run(id);
   }
 
+  discardTask(taskId: string) {
+    this.db.prepare("DELETE FROM push_events WHERE assignment_id IN (SELECT id FROM assignments WHERE task_id = ?)").run(taskId);
+  }
+
   hasEvents() {
     return this.db.prepare("SELECT 1 FROM push_events LIMIT 1").get() !== undefined;
   }

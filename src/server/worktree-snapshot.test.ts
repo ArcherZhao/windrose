@@ -358,7 +358,7 @@ test("旧库原有交付保留，审稿与裁决侧表变更推进任务 revisio
     DROP TABLE assignment_review_plans;
     DROP TABLE assignment_reviews;
     DROP TABLE assignment_verdicts;
-    INSERT INTO tasks VALUES ('task', 'project', '目标', 'now');
+    INSERT INTO tasks (id, project_id, objective, created_at) VALUES ('task', 'project', '目标', 'now');
     INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES ('source', 'task', 'codex', '实现', 'succeeded');
     INSERT INTO results VALUES ('result', 'source', '已交付');
   `);

@@ -15,9 +15,11 @@
 | GET /api/tools/{id}/status | 提供 projectId 可查看当前项目的派发状态、历史和项目默认配置。工具原生探测结果可复用 60 秒，附带采集时间。手动刷新传 refresh=1。指标附来源，区分读取成功、未提供入口、无数据与失败。 |
 | POST /api/tools/{id}/preferences | projectId 与可选 modelId、reasoningEffort、timeoutMs。timeoutMs 控制会话准备时限。替换该项目工具的 Windrose 默认配置。与派发一样保存幂等回执。 |
 | POST /api/tasks | projectId、toolId、instruction，可选 sessionId 用于继续所选会话。首条指令保存为原始目标。在同一事务内创建任务、排队派发和回执，提交后返回 201、taskId、assignmentId。 |
+| POST /api/tasks/{id}/lifecycle | action 为 `archive`、`unarchive` 或 `delete`。沿用工作机绑定和幂等回执，成功返回 taskId 和 lifecycle。 |
 | POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
 | POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。分叉来源限同任务、同工具和同一配置作用域的恢复失败派发。工作机使用该派发记录的原会话，支持时创建分支。已保存的分支可用于重试。受理返回 201。 |
 | GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
+| POST /api/task-history/search | 按工作机检索并分页。默认查询未归档任务。传入 `lifecycle: "archived"` 查询归档任务，可用空关键字浏览。 |
 | GET /api/tasks/{id}/status | 返回 `version`、`resumeRevision`、`active` 与执行中的 `liveAssignments`。新版客户端传 `liveParts`，其值为派发 ID 到已缓存 `partsRevision` 的 JSON 对象，首次传 `{}`。响应仅在部件版本变化时发 `parts`。旧客户端收到 `preview`，可用 `liveRevisions` 省略未变化的预览。详情版本或续接能力变化时重读详情。 |
 | GET /api/tasks/{id}/events | 可选的任务级 SSE 订阅，传送同一任务内并行派发的实时快照与有界终态过程。断开订阅不停止执行。 |
 | GET /api/commands/{requestId} | 以当前登录身份查询已提交回执；查询不到时，客户端可用原请求标识和原内容重新提交。 |
@@ -25,6 +27,8 @@
 | POST /api/assignments/{id}/resolve | 操作者提交核对说明并确认旧执行已停止。满足条件后，派发记为 interrupted，释放该会话。 |
 
 任务级 SSE 默认关闭。在工作机配置设置 `"taskEvents": true` 后可试用。远端入口需要允许该路由并逐帧转发。旧入口或连续连接失败时界面自动回到轮询。可用 URL 参数 `live=poll` 强制使用轮询。正式交付与停机状态仍以工作机记录为准。
+
+窄屏工作机侧栏向左滑动任务行，再点「归档」。宽屏从行尾操作菜单归档。超出侧栏最近任务范围时，从任务详情归档。归档后可通过旧链接只读查看，在侧栏「已归档任务」中恢复或确认删除。排队、启动、运行、待核对的派发或待入队的自动审稿会阻止归档。删除后，任务详情及关联正文在 Windrose 中不可访问。数据库保留记录，原生工具会话、项目文件及已发布记忆各自保留。
 
 派发结束时保存可供回看的工具活动和可见预览，随任务正文返回 `processFeedback`。预览匹配正式结果时，文本片段通过 UTF-16 偏移引用同轮正文。过程默认折叠，点击「过程消息」可展开。刷新或事后打开任务时也可查看已保存的过程。此前未保存过程的旧记录无法回看。
 

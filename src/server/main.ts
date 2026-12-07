@@ -43,7 +43,7 @@ import { createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjec
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
 import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
-  text } from "./request-input.ts";
+  taskLifecyclePath, text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, resolveResultEvidence, type AssignmentRouteMode } from "./routes/memory.ts";
@@ -597,6 +597,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
           taskEvents.publish(protectedKey, taskEventSnapshot(taskId, terminal, true), end);
         }
       } catch (error) {
+        if (error instanceof RequestError && error.errorCode === "TASK_NOT_FOUND") {
+          taskEvents?.disconnect(taskId);
+          taskEvents?.disconnect(protectedKey);
+          return;
+        }
         app.log.warn({ err: error, taskId }, "无法读取任务实时快照");
       }
     }
@@ -752,7 +757,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       try {
         return action();
       } catch (error) {
-        if (error instanceof RequestError && !error.errorCode && (error.status === 400 || error.status === 404)) {
+        if (error instanceof RequestError && (error.status === 400 || error.status === 404) && !error.errorCode) {
           throw new RequestError(error.status, error.message, "DISPATCH_REJECTED");
         }
         throw error;
@@ -860,7 +865,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, ...(memory ? {
+      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } } : {}),
@@ -1056,6 +1061,22 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
     return reply.code(receipt.status).send(receipt.body);
   });
+
+  for (const path of [taskLifecyclePath, boundWorkstationPath(taskLifecyclePath)]) {
+    app.post<{ Params: { id: string } }>(path, (request, reply) => {
+      requireTrustedRead(request);
+      const id = text(request.params.id, "任务 ID", 128);
+      const input = body(request);
+      const { action } = input;
+      if (Object.keys(input).length !== 1 || (action !== "archive" && action !== "unarchive" && action !== "delete")) {
+        throw new RequestError(400, "请选择归档、恢复或删除任务");
+      }
+      const receipt = write(request, taskLifecyclePath.replace(":id", encodeURIComponent(id)), { action }, () => ({
+        status: 200, body: store.changeTaskLifecycle(id, action),
+      }));
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
 
   app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string } }>(
     "/api/tasks/:id/status", async (request, reply) => {
@@ -1429,7 +1450,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const requestId = preview ? undefined : text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       // Replays need no tool access. The transaction still verifies the receipt digest.
       if ((!requestId || !store.receipt(actor, requestId)) && store.taskVersion(id) === expectedTaskVersion) {
-        const projectId = store.task(id).projectId;
+        const projectId = store.writableTask(id).projectId;
         let access = taskResumeAccess(projectId);
         let selectedUnverified = false;
         const candidate = config.tools.find(tool => tool.id === toolId);
@@ -1469,7 +1490,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       }
     }
     const action = () => {
-      const project = projectForFileReferences(store.task(id).projectId, fileReferenceInput?.fileReferenceBinding);
+      const project = projectForFileReferences(store.writableTask(id).projectId, fileReferenceInput?.fileReferenceBinding);
       if (expectedTaskVersion) {
         const changed = store.taskVersion(id) !== expectedTaskVersion;
         if (!changed && recentUnverified) throw new RequestError(503, "暂时无法确认会话恢复能力，请稍后重试", "AUTO_RESUME_UNVERIFIED");
