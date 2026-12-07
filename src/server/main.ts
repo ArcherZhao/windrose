@@ -572,6 +572,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   app.addHook("onRequest", async (request, reply) => {
+    reply.header("Content-Security-Policy", "frame-ancestors 'none'");
     const throughRemote = remoteRequests.has(request.raw);
     const route = request.routeOptions.url;
     const localWorkstation = isLocalWorkstationRoute(route);

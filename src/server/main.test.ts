@@ -3080,7 +3080,11 @@ test("本机与远程共用队列，且远程代理鉴权独立于请求头", as
   const requestLocal = requests(local);
   const requestRemote = remoteRequests(remote.port, tls.cert);
   try {
-    assert.equal((await requestLocal("/")).status, 200);
+    for (const path of ["/", "/index.html"]) {
+      const localPage = await requestLocal(path);
+      assert.equal(localPage.status, 200);
+      assert.equal(localPage.headers.get("content-security-policy"), "frame-ancestors 'none'");
+    }
     assert.deepEqual(await (await requestLocal("/api/health")).json(), { status: "ready" });
     const localPush = await (await requestLocal("/api/push")).json();
     assert.equal(typeof localPush.publicKey, "string");
@@ -3113,6 +3117,7 @@ test("本机与远程共用队列，且远程代理鉴权独立于请求头", as
     assert.deepEqual(await (await requestRemote("/api/health", undefined, undefined, headers)).json(), { status: "ready" });
     const page = await requestRemote("/", undefined, undefined, headers);
     assert.equal(page.status, 200);
+    assert.equal(page.headers.get("content-security-policy"), "frame-ancestors 'none'");
     assert.equal(await page.text(), "Windrose 测试");
     const task = { projectId: "test", toolId: "one", instruction: "验证" };
     assert.equal((await requestRemote("/api/tasks", task, "one", headers)).status, 403);
@@ -3391,6 +3396,9 @@ test("本机远端目录只返回必要字段，使用自己的 bundle 且静态
   const service = await launch(config);
   t.after(() => service.close());
   const { html, headers } = await readWorkspaceBinding(service.host);
+  const workstationPage = await fetch(service.host + "/w/pc/", { method: "HEAD" });
+  assert.equal(workstationPage.status, 200);
+  assert.equal(workstationPage.headers.get("content-security-policy"), "frame-ancestors 'none'");
   const spare = (await readWorkspaceBinding(service.host, "spare")).headers;
   assert.notEqual(headers["X-Windrose-Target-Binding"], spare["X-Windrose-Target-Binding"]);
   const directory = await service.request("/api/remote-workstations");
