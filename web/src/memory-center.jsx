@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
+import ChevronRight from "lucide-react/icons/chevron-right";
 import { isValidSourceRange } from "../../src/handoff.ts";
 import { MemoryEvidence } from "./context-inspector.jsx";
 import { TextPages } from "./handoff-preview.jsx";
@@ -245,6 +246,18 @@ const reviewLabels = {
   defer: "建议暂缓",
 };
 
+const proposalKindLabels = { decision: "决策提案", fact: "事实提案", pitfall: "避坑提案", preference: "偏好提案" };
+const proposalDecisionLabels = { approve: "已批准", reject: "已驳回", abandoned: "已结清" };
+
+function proposalTitle(item) {
+  const fileSlug = item.path.split("/").at(-1)?.slice(0, -3);
+  if (item.title && item.title !== fileSlug) return item.title;
+  const body = (item.content ?? "").replace(/^\uFEFF?---[ \t]*\r?\n(?:[^\n]*\n)*?---[ \t]*(?:\r?\n|$)/u, "").trim();
+  const line = /^#\s+(.+?)\s*$/mu.exec(body)?.[1] ?? body.split(/\r?\n/u, 1)[0];
+  if (!line) return proposalKindLabels[item.kind] ?? "记忆提案";
+  return line.length <= 120 ? line : `${line.slice(0, 120).toWellFormed()}…`;
+}
+
 function InboxProposalReview({ review, label, access, adopt, pending }) {
   if (review.status === "unavailable") return <p className="muted" role="status">{review.reason}</p>;
   if (review.status !== "ready") return null;
@@ -288,6 +301,9 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
   const review = isSource && !item.decision ? item.review : null;
   const reviewLabel = reviewLabels[review?.status === "ready" ? review.recommendation : review?.status];
   const reviewRefs = new Set(review?.status === "ready" ? review.citations?.map(citation => citation.ref) : []);
+  const [projectKind, projectLabel] = (item.projectKey ?? item.path.split("/")[1] ?? "").split("~");
+  const projectName = item.projectName ?? (projectKind === "local" ? "本地项目" : projectLabel) ?? "未识别项目";
+  const status = item.decision ? proposalDecisionLabels[item.decision] ?? "已处理" : "待审";
   async function locateSource() {
     setSource({ pending: true });
     try {
@@ -306,12 +322,24 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
       decision === "approve" ? "提案已批准。" : "提案已驳回。");
   }
 
-  return <details open={open || undefined}>
-    <summary>{item.path} · {item.decision ? "已处理" : "待审"}{reviewLabel && <> · <span>{reviewLabel}</span></>}</summary>
+  return <details className="memory-proposal" open={open || undefined}>
+    <summary>
+      <ChevronRight className="memory-proposal-chevron" size={16} aria-hidden="true" />
+      <span className="memory-proposal-summary">
+        <strong>{proposalTitle(item)}</strong>
+        <span className="memory-proposal-meta">
+          <span>{projectName}</span>
+          {item.createdAt && <time dateTime={item.createdAt}>
+            {new Date(item.createdAt).toLocaleString("zh-CN", { dateStyle: "medium", timeStyle: "short" })}
+          </time>}
+          <span className="memory-proposal-status">{status}</span>
+          {reviewLabel && <span>{reviewLabel}</span>}
+        </span>
+      </span>
+    </summary>
     <div className="memory-editor">
-      <p className="muted">来源工作机 <code>{item.sourceWorkstationUuid}</code>
-        {item.createdAt && <> · <time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time></>}</p>
-      {item.decision && <p role="status">已处理 · {({ approve: "已批准", reject: "已驳回", abandoned: "已结清" })[item.decision] ?? item.decision}</p>}
+      <p className="muted">目标文件 <code>{item.path}</code><br />
+        来源工作机 <code>{item.sourceWorkstationUuid}</code></p>
       {reviewLabel && <InboxProposalReview review={review} label={reviewLabel} access={access}
         adopt={canEdit ? setEdited : null} pending={pending} />}
       {canEdit
@@ -344,6 +372,8 @@ function MemoryInbox({ access, writable, revision, inboxCount, changed, selected
     ? `/api/memory/inbox?${new URLSearchParams({ proposalId: selectedProposal })}` : null, revision);
   const selected = (decided?.data?.proposals ?? decided?.data?.items)?.find(item => item.proposalId === selectedProposal);
   const decision = decided?.data?.decision ?? selected?.decision;
+  const ordered = (selected && !decision ? [...items, selected] : [...items]).sort((a, b) =>
+    Number(Boolean(a.decision)) - Number(Boolean(b.decision)) || (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
   return <section aria-label="待审收件箱">
     <button type="button" className="quiet" onClick={changed}>刷新收件箱</button>
     <LoadState result={inbox} onRetry={changed} />
@@ -352,8 +382,9 @@ function MemoryInbox({ access, writable, revision, inboxCount, changed, selected
       : decision ? <p role="status">该提案已处理。</p>
         : !decided?.data ? <p role="status">正在核对提案状态…</p>
           : !selected ? <p role="status">当前工作机无此待审提案。</p> : null)}
-    {(selected && !decision ? [...items, selected] : items).map(item => <InboxProposal key={`${item.proposalId}:${item.etag}`} item={item}
-      access={access} writable={writable} revision={revision} changed={changed} selected={selectedProposal} />)}
+    {ordered.length > 0 && <ul className="memory-inbox-list">{ordered.map(item => <li key={`${item.proposalId}:${item.etag}`}>
+      <InboxProposal item={item} access={access} writable={writable} revision={revision} changed={changed} selected={selectedProposal} />
+    </li>)}</ul>}
   </section>;
 }
 

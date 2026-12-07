@@ -67,6 +67,35 @@
   text-decoration: underline;
 }
 
+.memory-inbox-list {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.65rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.memory-proposal {
+  border: 1px solid var(--border);
+  border-radius: 0.65rem;
+}
+
+.memory-proposal > summary {
+  display: flex;
+  align-items: start;
+  gap: 0.45rem;
+  padding: 0.7rem;
+  cursor: pointer;
+}
+
+.memory-proposal > summary::-webkit-details-marker { display: none; }
+.memory-proposal-chevron { flex: none; margin-top: 0.2rem; }
+.memory-proposal[open] .memory-proposal-chevron { transform: rotate(90deg); }
+.memory-proposal-summary { display: grid; gap: 0.2rem; min-width: 0; }
+.memory-proposal-meta { display: flex; flex-wrap: wrap; gap: 0.2rem 0.65rem; color: var(--muted); font-size: 0.85rem; }
+.memory-proposal-status { color: var(--text); font-weight: 650; }
+.memory-proposal > .memory-editor { padding: 0 0.7rem 0.7rem; }
+
 .memory-editor label {
   display: grid;
   gap: 0.3rem;

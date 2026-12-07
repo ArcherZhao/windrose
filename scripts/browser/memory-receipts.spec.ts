@@ -1,4 +1,5 @@
 import { expect } from "@playwright/test";
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { projectId, test } from "./fixtures.ts";
@@ -59,30 +60,69 @@ test("收件箱只发送证据引用，在点击时才读取来源正文", async
   const { resultId, text } = detail.assignments[0].result;
   const ref = `wr://${workstationUuid}/result/${resultId}#chars=0-${text.length}`;
   const proposalId = "browser-evidence";
+  const createdAt = "2026-11-28T10:30:00.000Z";
   const path = `projects/${projectKey}/facts/${proposalId}.md`;
   const inboxPath = join(memoryRoot, "inbox");
   await mkdir(inboxPath, { recursive: true });
   await writeFile(join(inboxPath, `${proposalId}.json`), JSON.stringify({ proposalId,
-    sourceWorkstationUuid: workstationUuid, path, createdAt: new Date().toISOString(), expectedTargetEtag: null,
-    content: `---\nid: ${proposalId}\nkind: fact\ntrust: tool_output\nevidence_refs: ["${ref}"]\n---\n待审事实。\n`,
+    sourceWorkstationUuid: workstationUuid, path, createdAt, expectedTargetEtag: null,
+    content: `---\nid: ${proposalId}\nkind: fact\ntrust: tool_output\nevidence_refs: ["${ref}"]\n---\n# 证据核对流程\n\n待审事实。\n`,
+    evidenceRefs: [ref],
+  }));
+  const sharedKey = "shared-project-name-" + "x".repeat(44);
+  const olderTitle = "较早的提案：" + "long-proposal-title-".repeat(5);
+  await writeFile(join(inboxPath, "aaa-older.json"), JSON.stringify({ proposalId: "aaa-older",
+    sourceWorkstationUuid: workstationUuid, path: `projects/shared~${sharedKey}/facts/aaa-older.md`,
+    createdAt: "2026-11-27T10:30:00.000Z", expectedTargetEtag: null,
+    content: `---\nid: aaa-older\nkind: fact\ntrust: tool_output\nevidence_refs: ["${ref}"]\n---\n# ${olderTitle}\n`,
+    evidenceRefs: [ref],
+  }));
+  await writeFile(join(inboxPath, "synced.json"), JSON.stringify({ proposalId: "synced",
+    sourceWorkstationUuid: randomUUID(), path: `projects/shared~${sharedKey}/facts/synced.md`,
+    projectName: "生成时的项目名称", createdAt: "2026-11-26T10:30:00.000Z", expectedTargetEtag: null,
+    content: `---\nid: synced\nkind: fact\ntrust: tool_output\nevidence_refs: ["${ref}"]\n---\n# 同步来的提案\n`,
     evidenceRefs: [ref],
   }));
   const response = await request.get(`${origin}/api/memory/inbox`);
   expect(response.ok()).toBe(true);
-  const [proposal] = (await response.json()).items;
+  const proposal = (await response.json()).items.find(item => item.proposalId === proposalId);
   expect(proposal).toHaveProperty("evidenceRefs", [ref]);
   expect(proposal).not.toHaveProperty("evidence");
   const reads: string[] = [];
   page.on("request", event => {
     if (new URL(event.url()).pathname === "/api/memory/evidence") reads.push(event.url());
   });
-  await page.goto(`${origin}/?memory&proposal=${proposalId}`);
-  const reference = page.getByText(ref, { exact: true });
-  await expect(reference).toHaveCount(1);
+  await page.setViewportSize({ width: 320, height: 800 });
+  await page.goto(`${origin}/?memory`);
+  await page.getByRole("button", { name: "待审收件箱" }).click();
+  const inbox = page.getByRole("region", { name: "待审收件箱" });
+  const summaries = inbox.locator(".memory-proposal > summary");
+  await expect(summaries).toHaveText([/证据核对流程/, /较早的提案/, /同步来的提案/]);
+  await expect(summaries.nth(1)).toContainText(sharedKey);
+  expect(await summaries.nth(1).evaluate(node => node.scrollWidth)).toBeLessThanOrEqual(
+    await summaries.nth(1).evaluate(node => node.clientWidth));
+  await expect(summaries.last()).toContainText("生成时的项目名称");
+  const summary = summaries.first();
+  const row = inbox.getByRole("listitem").first();
+  await expect(summary).toContainText("本地项目");
+  await expect(summary).toContainText("待审");
+  await expect(summary.locator("time")).toHaveAttribute("datetime", createdAt);
+  await expect(row.getByText(path, { exact: true })).toBeHidden();
+  await expect(row.getByText(workstationUuid, { exact: true })).toBeHidden();
+  await expect(row.getByRole("textbox", { name: "提案正文" })).toBeHidden();
+  const reference = row.getByText(ref, { exact: true });
+  await expect(reference).toBeHidden();
+  await summary.click();
+  await expect(row.getByText(path, { exact: true })).toBeVisible();
+  await expect(row.getByText(workstationUuid, { exact: true })).toBeVisible();
+  await expect(row.getByRole("textbox", { name: "提案正文" })).toBeVisible();
+  await expect(reference).toBeVisible();
   expect(reads).toHaveLength(0);
   await reference.click();
   await expect(page.getByText(text, { exact: true })).toBeVisible();
   expect(reads).toHaveLength(1);
+  await summaries.last().click();
+  await expect(inbox.getByRole("button", { name: "查找来源工作机" })).toBeVisible();
 });
 
 test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async ({ page, request, workstation }) => {
@@ -90,7 +130,7 @@ test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async
   const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
   const proposalId = "browser-review";
   const ref = `wr://${workstationUuid}/result/result-id#chars=0-16`;
-  const original = "原稿把隔离测试写成生产结论。";
+  const original = "---\nid: browser-review\n---\n# 隔离测试适用范围\n\n原稿把隔离测试写成生产结论。";
   const suggestedContent = "隔离测试的结论只适用于该轮测试条件。";
   const ready = {
     status: "ready", recommendation: "revise", reason: "补充测试范围。", createdAt: "2026-11-28T10:35:00.000Z",
@@ -118,6 +158,7 @@ test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async
   const inbox = page.getByRole("region", { name: "待审收件箱" });
   const refresh = inbox.getByRole("button", { name: "刷新收件箱" });
   const editor = inbox.getByRole("textbox", { name: "提案正文" });
+  await expect(inbox.locator(".memory-proposal > summary")).toContainText("隔离测试适用范围");
   await expect(inbox.getByText("待生成审核建议", { exact: true })).toBeVisible();
   await expect(editor).toHaveValue(original);
 
@@ -141,7 +182,7 @@ test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async
   await expect(editor).toHaveValue(suggestedContent);
   await expect(inbox.getByRole("button", { name: "编辑后批准" })).toBeEnabled();
   await inbox.getByText("查看原提案", { exact: true }).click();
-  await expect(inbox.getByText(original, { exact: true })).toBeVisible();
+  await expect(inbox.locator("pre").getByText(original, { exact: true })).toBeVisible();
   expect(decisions).toBe(0);
 });
 

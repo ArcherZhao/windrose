@@ -411,13 +411,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
           const delivered = store.memoryDeliveryEvidence(afterRevision);
           if (!delivered.length) return [];
           const used = new Set(delivered.map(item => item.projectId));
-          const identities = new Map(projects.list().filter(project => !project.archived && used.has(project.id))
-            .map(project => [project.id, verifiedProjectIdentity(project)]));
-          return delivered.map(({ revision, projectId, resultId, text, files, projectIdentity: deliveredProject }) => ({
-            revision, text, ref: `wr://${identity.workstationUuid}/result/${resultId}#chars=0-${text.length}`,
-            files,
-            projectKey: sameMemoryProjectIdentity(deliveredProject, identities.get(projectId)) ? deliveredProject.key : undefined,
-          }));
+          const candidates = new Map(projects.list().filter(project => !project.archived && used.has(project.id))
+            .map(project => [project.id, { name: project.name, identity: verifiedProjectIdentity(project) }]));
+          return delivered.map(({ revision, projectId, resultId, text, files, projectIdentity: deliveredProject }) => {
+            const candidate = candidates.get(projectId);
+            return { revision, text, ref: `wr://${identity.workstationUuid}/result/${resultId}#chars=0-${text.length}`, files,
+              ...(candidate && sameMemoryProjectIdentity(deliveredProject, candidate.identity)
+                ? { projectKey: deliveredProject.key, projectName: candidate.name } : {}),
+            };
+          });
         },
         onError: error => app.log.warn({ err: error }, "记忆复盘未完成"),
       });

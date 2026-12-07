@@ -765,6 +765,24 @@ test("Dreaming 对本地 OpenAI-compatible 接口执行异步提案，只接纳�
   assert.equal(db.prepare("SELECT through_revision FROM memory_dream_state").get()?.through_revision, 5);
 });
 
+test("同一提案引用不同项目名时只保留已核对的项目键", async t => {
+  const { identity, baseOptions, open, project } = fixture(t);
+  const refs = ["one", "two"].map(id => `wr://${identity.workstationUuid}/result/${id}#chars=0-2`);
+  const writer = open({ dreaming: { ...baseOptions.dreaming, enabled: true },
+    evidence: () => refs.map((ref, index) => ({ ref, projectKey: project.key,
+      projectName: `项目名称 ${index + 1}`, revision: index + 1, text: "交付" })),
+    requestDream: async () => ({ proposals: [{ projectKey: project.key, evidenceRefs: refs,
+      kind: "fact", title: "共同提案", body: "该结论由两次交付支持。" }] }),
+  });
+  assert.equal(writer.execute(actor, "dream-names", "/api/memory/dream", {}).status, 202);
+  const deadline = Date.now() + 2_000;
+  while (!writer.overview().dreaming.lastRunAt && Date.now() < deadline) await sleep(10);
+  const [proposal] = writer.inbox().items;
+  assert.equal(proposal.projectKey, project.key);
+  assert.deepEqual(proposal.evidenceRefs, refs);
+  assert.equal(proposal.projectName, undefined);
+});
+
 test("轮询间完成的派发重置 Dreaming 的连续空闲时间", async t => {
   const { db, identity, baseOptions } = fixture(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 5) });

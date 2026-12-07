@@ -5646,19 +5646,22 @@ test("本机中继向不识别绑定入口的旧服务原样转发路径，不�
   } finally { await local.close(); }
 });
 
-test("Dreaming 仅使用交付时与当前一致的项目身份，旧原文仍可读", { timeout: 8_000 }, async t => {
+test("Dreaming 核对交付身份，收件箱保留生成时的项目名，旧原文仍可读", { timeout: 8_000 }, async t => {
   const config = await fixture(t);
   const cwd = config.projects[0].cwd;
   const git = (...args: string[]) => promisify(execFile)("git", ["-C", cwd, ...args]);
   await git("init", "-q");
   await git("remote", "add", "origin", "https://code.example.test/team/old.git");
-  const observed = Promise.withResolvers<{ projectKey: string; text: string }[]>();
+  const observed = Promise.withResolvers<{ projectKey: string; text: string; ref: string }[]>();
   const provider = await gatewayFixture(t, async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
     const { messages } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    observed.resolve(JSON.parse(messages[1].content));
-    gatewayJson(response, 200, { choices: [{ message: { content: '{"proposals":[]}' } }] });
+    const evidence = JSON.parse(messages[1].content);
+    observed.resolve(evidence);
+    const proposals = evidence.map(({ projectKey, ref }) => ({ projectKey, evidenceRefs: [ref], kind: "fact",
+      title: "项目名称快照", body: "实际交付范围。" }));
+    gatewayJson(response, 200, { choices: [{ message: { content: JSON.stringify({ proposals }) } }] });
   });
   config.memory = { root: join(cwd, "memory"), dreaming: {
     enabled: true, idleMinutes: 60, provider: "openai-compatible", baseUrl: provider + "/v1",
@@ -5672,6 +5675,7 @@ test("Dreaming 仅使用交付时与当前一致的项目身份，旧原文仍�
     options.onPromptAttempt?.(options.cwd);
     return { text: options.prompt + "已交付" };
   } });
+  let proposalId: string;
   try {
     const perform = async (instruction: string, key: string) => {
       const accepted = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction }, key);
@@ -5703,6 +5707,7 @@ test("Dreaming 仅使用交付时与当前一致的项目身份，旧原文仍�
     const accepted = await service.request("/api/memory/dream", {}, "frozen-identity-dream");
     assert.equal(accepted.status, 202);
     const evidence = await observed.promise;
+    assert.ok(evidence.every(row => !Object.hasOwn(row, "projectName")));
     assert.deepEqual(evidence.map(({ projectKey, text }) => ({ projectKey, text })), [
       { projectKey: scope.projectKey, text: current.item.result.text },
     ]);
@@ -5710,7 +5715,23 @@ test("Dreaming 仅使用交付时与当前一致的项目身份，旧原文仍�
     const oldContent = await (await service.request(`/api/tasks/${old.taskId}`)).json();
     assert.equal(legacyContent.assignments[0].result.text, "保留旧版交付原文");
     assert.equal(oldContent.assignments[0].result.text, old.item.result.text);
+    let proposal;
+    const deadline = Date.now() + 2_000;
+    while (!proposal && Date.now() < deadline) {
+      [proposal] = (await (await service.request("/api/memory/inbox")).json()).items;
+      if (!proposal) await delay(15);
+    }
+    assert.equal(proposal?.projectName, "Test");
+    proposalId = proposal.proposalId;
   } finally { await service.close(); }
+
+  await git("remote", "set-url", "origin", "https://code.example.test/team/replaced.git");
+  config.projects[0].name = "同 ID 的替代仓库";
+  const restarted = await launch(config);
+  try {
+    const { items } = await (await restarted.request(`/api/memory/inbox?proposalId=${proposalId}`)).json();
+    assert.equal(items[0]?.projectName, "Test");
+  } finally { await restarted.close(); }
 });
 
 for (const [scenario, label] of [

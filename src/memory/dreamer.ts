@@ -8,6 +8,7 @@ import { bytesHash } from "./write-intent.ts";
 
 export type DreamProposal = {
   proposalId: string;
+  projectName?: string;
   sourceWorkstationUuid: string;
   path: string;
   content: string;
@@ -15,6 +16,7 @@ export type DreamProposal = {
   expectedTargetEtag: string | null;
   createdAt: string;
 };
+export type DreamSourceEvidence = DreamEvidence & { projectName?: string };
 type DraftProposal = Omit<DreamProposal, "expectedTargetEtag"> & { requestId: string };
 type Batch = { schemaVersion: 2 | 3; through: number; proposals: DraftProposal[]; manual: boolean };
 
@@ -79,7 +81,7 @@ function sanitizeKeywords(value: unknown, limit: number): string[] {
   return output;
 }
 
-function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: string): DraftProposal[] {
+function proposals(value: unknown, evidence: DreamSourceEvidence[], workstationUuid: string): DraftProposal[] {
   if (!value || typeof value !== "object" || !("proposals" in value) || !Array.isArray(value.proposals)) {
     throw new Error("Dreaming 模型响应缺少 proposals");
   }
@@ -101,6 +103,8 @@ function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: s
     const proposalId = `dream-${id.slice(0, 32)}`;
     const scope = `project:${item.projectKey}`;
     const refs = [...new Set<string>(item.evidenceRefs)];
+    const names = new Set(refs.map(ref => allowed.get(ref)?.projectName));
+    const [projectName] = names;
     const evidencePaths = new Set(refs.flatMap(ref => allowed.get(ref)?.files ?? []));
     const paths = sanitizePaths((item as Record<string, unknown>).paths, evidencePaths);
     const entities = sanitizeKeywords((item as Record<string, unknown>).entities, maxHintEntities);
@@ -115,6 +119,7 @@ function proposals(value: unknown, evidence: DreamEvidence[], workstationUuid: s
     });
     output.push({
       requestId: randomUUID(), proposalId, sourceWorkstationUuid: workstationUuid, createdAt, evidenceRefs: refs,
+      ...(names.size === 1 && projectName ? { projectName } : {}),
       path: `projects/${item.projectKey}/${item.kind === "decision" ? "decisions" : "facts"}/${proposalId}.md`,
       content: `---\n${frontmatter}---\n# ${item.title.trim()}\n\n${item.body.trim()}\n`,
     });
@@ -128,7 +133,7 @@ export class Dreamer {
   private readonly config: DreamConfig;
   private readonly workstationUuid: string;
   private readonly isIdle: () => boolean;
-  private readonly evidence: (after: number) => DreamEvidence[];
+  private readonly evidence: (after: number) => DreamSourceEvidence[];
   private readonly publish: (proposal: DraftProposal) => void;
   private readonly onError: (error: unknown) => void;
   private readonly request: typeof requestDream;
@@ -140,7 +145,7 @@ export class Dreamer {
 
   constructor(options: {
     db: DatabaseSync; config: DreamConfig; workstationUuid: string;
-    isIdle: () => boolean; evidence: (after: number) => DreamEvidence[];
+    isIdle: () => boolean; evidence: (after: number) => DreamSourceEvidence[];
     publish: (proposal: DraftProposal) => void; onError: (error: unknown) => void; request?: typeof requestDream;
     review?: (signal: AbortSignal) => Promise<void>;
   }) {
@@ -227,7 +232,8 @@ export class Dreamer {
           const safeFiles = sanitizePaths(files);
           return { ...row, text: row.text.slice(0, 4_000), ...(safeFiles.length ? { files: safeFiles } : {}) };
         });
-      const response = eligible.length ? await this.request(this.config, eligible, this.abort.signal) : { proposals: [] };
+      const response = eligible.length ? await this.request(this.config,
+        eligible.map(({ projectName: _projectName, ...row }) => row), this.abort.signal) : { proposals: [] };
       this.abort.signal.throwIfAborted();
       batch = {
         schemaVersion: 3,

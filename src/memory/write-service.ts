@@ -5,8 +5,8 @@ import { stringify } from "yaml";
 import { RequestError } from "../server/request-error.ts";
 import type { DreamingConfig } from "./config.ts";
 import { reviewDreamProposal, type DreamReview } from "./dream-review.ts";
-import { Dreamer, dreamRetryInterval, type DreamProposal } from "./dreamer.ts";
-import { isRetryableDreamingError, type DreamEvidence, type requestDream } from "./dreamer-runner.ts";
+import { Dreamer, dreamRetryInterval, type DreamProposal, type DreamSourceEvidence } from "./dreamer.ts";
+import { isRetryableDreamingError, type requestDream } from "./dreamer-runner.ts";
 import { listMemoryDirectories, listMemoryFiles, memoryPath, memoryReadByteLimit, readMemoryFile, readMemoryMarkdownHeader } from "./fs-store.ts";
 import { projectRegistrationConflicts } from "./legacy-migration.ts";
 import { intentionsPath as intentPath, memoryFileCanChangeScope, memoryMarkdownPath, parseIntention, parseIntentions,
@@ -27,7 +27,7 @@ type WriteOptions = {
   readOnly: boolean;
   dreaming: DreamingConfig;
   isIdle: () => boolean;
-  evidence: (after: number) => DreamEvidence[];
+  evidence: (after: number) => DreamSourceEvidence[];
   project: (key: string) => ProjectIdentity | undefined;
   legacyMigrationProject?: (projectId: string) => ProjectIdentity | undefined;
   onError?: (error: unknown) => void;
@@ -95,6 +95,8 @@ function inboxRecord(root: string, id: string) {
   }
   return {
     proposalId: id, path: proposal.path, content: proposal.content,
+    title: item.title, kind: item.kind, projectKey: item.scope.slice(8),
+    ...(typeof proposal.projectName === "string" && proposal.projectName.trim() ? { projectName: proposal.projectName } : {}),
     sourceWorkstationUuid: proposal.sourceWorkstationUuid, evidenceRefs: proposal.evidenceRefs,
     expectedTargetEtag: proposal.expectedTargetEtag, createdAt: proposal.createdAt, etag: file.etag,
   };
@@ -320,8 +322,7 @@ export class MemoryWriteService {
     const records = this.inboxRecords(true);
     const decisions = this.decisions(records);
     for (const item of records) {
-      const key = memoryMarkdownPath(item.path)?.projectKey;
-      const project = key && projects.get(key);
+      const project = projects.get(item.projectKey);
       if (!project || item.sourceWorkstationUuid !== this.options.identity.workstationUuid || decisions.has(item.proposalId)) continue;
       const saved = this.savedReview(item);
       if (saved && (saved.status !== "pending" || Date.now() < saved.retryAt)) continue;
@@ -370,8 +371,7 @@ export class MemoryWriteService {
       ? new Set(this.options.review.projects().map(project => project.key)) : undefined;
     return { items: records.map(item => {
       const decision = decisions.get(item.proposalId);
-      const key = memoryMarkdownPath(item.path)?.projectKey;
-      const enabled = !decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && key && reviewKeys?.has(key);
+      const enabled = !decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && reviewKeys?.has(item.projectKey);
       if (!enabled) return { ...item, decision };
       const saved = this.savedReview(item);
       return { ...item, decision, review: saved && saved.status !== "pending" ? saved : { status: "pending" as const } };
