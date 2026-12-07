@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSyn
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as settle, setTimeout as sleep } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
 import { rekeyWorkstation } from "../../scripts/memory-rekey-workstation.ts";
 import { acquireProcessLock } from "../process-lock.ts";
@@ -783,6 +783,141 @@ test("轮询间完成的派发重置 Dreaming 的连续空闲时间", async t =>
   assert.equal(scans, 1);
   await dream.close();
 });
+
+test("提取期间完成的派发会重新计算审核前的连续空闲时间", async t => {
+  const { db, identity, baseOptions, project } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 5) });
+  const extraction = Promise.withResolvers<unknown>();
+  let reviews = 0;
+  const dream = new Dreamer({ db, workstationUuid: identity.workstationUuid,
+    config: { ...baseOptions.dreaming, enabled: true, idleMinutes: 1 }, isIdle: () => true,
+    evidence: after => after ? [] : [{
+      ref: `wr://${identity.workstationUuid}/result/result-id#chars=0-7`, text: "任务结果", revision: 1, projectKey: project.key,
+    }], request: () => extraction.promise, publish: () => {}, onError: assert.fail,
+    review: async () => { reviews++; } });
+  dream.wake();
+  t.mock.timers.tick(60_000);
+  dream.wake();
+  assert.equal(dream.overview().running, true);
+  t.mock.timers.tick(1_000);
+  dream.noteDispatchActivity();
+  dream.wake();
+  extraction.resolve({ proposals: [] });
+  await settle();
+  assert.equal(reviews, 0);
+  t.mock.timers.tick(60_000);
+  dream.wake();
+  await settle();
+  assert.equal(reviews, 1);
+  await dream.close();
+});
+
+test("审核占用原有执行槽，完成后不额外延迟已排队的手动提取", async t => {
+  const { db, identity, baseOptions } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 5) });
+  const reviewStarted = Promise.withResolvers<void>();
+  const reviewRelease = Promise.withResolvers<void>();
+  let scans = 0;
+  const dream = new Dreamer({ db, workstationUuid: identity.workstationUuid,
+    config: { ...baseOptions.dreaming, enabled: true, idleMinutes: 1 }, isIdle: () => true,
+    evidence: () => { scans++; return []; }, publish: () => {}, onError: assert.fail,
+    review: async () => { reviewStarted.resolve(); await reviewRelease.promise; } });
+  dream.wake();
+  t.mock.timers.tick(60_000);
+  dream.wake();
+  await reviewStarted.promise;
+  dream.requestRun();
+  dream.noteDispatchActivity();
+  t.mock.timers.tick(60_000);
+  dream.wake();
+  assert.equal(scans, 1);
+  reviewRelease.resolve();
+  await settle();
+  dream.wake();
+  assert.equal(scans, 2);
+  await dream.close();
+});
+
+for (const { recovers, newExtractionFails, outcome } of [
+  { recovers: true, newExtractionFails: false, outcome: "恢复后保存建议" },
+  { recovers: false, newExtractionFails: false, outcome: "仍失败则保留不可用状态" },
+  { recovers: true, newExtractionFails: true, outcome: "下一批提取失败时仍能保存旧提案建议" },
+]) {
+  test(`Dreaming 审核遇到 HTTP 503 仅重试一次，${outcome}`,
+    { timeout: 5_000 }, async t => {
+      const { db, identity, baseOptions, project, open } = fixture(t);
+      const ref = `wr://${identity.workstationUuid}/result/result-id#chars=0-7`;
+      const firstDelivery = { projectKey: project.key, text: "端点验证成功", ref, revision: 1 };
+      const secondDelivery = { ...firstDelivery, ref: ref.replace("/result-id", "/next-result"), revision: 2 };
+      const extractionErrors: unknown[] = [];
+      let newDelivery = false;
+      let reviews = 0;
+      const server = createServer((req, res) => {
+        req.resume();
+        reviews++;
+        if (reviews === 1 || !recovers) {
+          res.writeHead(503).end();
+          return;
+        }
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+          recommendation: "approve", reason: "原始交付支持提案。",
+          citations: [{ claim: "端点验证成功", evidence: 1 }],
+        }) } }] }));
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+      t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+      const port = (server.address() as { port: number }).port;
+      const options: Partial<ConstructorParameters<typeof MemoryWriteService>[0]> = {
+        dreaming: { ...baseOptions.dreaming, enabled: true, idleMinutes: 0.001, baseUrl: `http://127.0.0.1:${port}/v1` },
+        evidence: after => (newDelivery ? [firstDelivery, secondDelivery] : [firstDelivery])
+          .filter(delivery => delivery.revision > after),
+        requestDream: async (_config, evidence) => evidence[0].revision === 2 ? {} : ({
+          proposals: [{ kind: "fact", projectKey: project.key, title: "端点验证", body: "端点验证成功。", evidenceRefs: [ref] }],
+        }),
+        onError: error => extractionErrors.push(error),
+        review: { projects: () => [project], evidence: () => "端点验证成功", candidates: () => [] },
+      };
+      let writer = open(options);
+      const waitForDream = async () => {
+        while (writer.overview().dreaming.running) await sleep(5, undefined, { signal: t.signal });
+      };
+      writer.start();
+      t.mock.timers.tick(1_000);
+      await waitForDream();
+      const [proposal] = writer.inbox().items;
+      assert.equal(reviews, 1);
+      assert.deepEqual(proposal.review, { status: "pending" });
+
+      await writer.close();
+      writer = open(options);
+      writer.start();
+      t.mock.timers.tick(59_000);
+      await waitForDream();
+      assert.equal(reviews, 1);
+      assert.deepEqual(writer.inbox(proposal.proposalId).items[0].review, { status: "pending" });
+      newDelivery = newExtractionFails;
+      t.mock.timers.tick(60_000);
+      await waitForDream();
+      const [updated] = writer.inbox(proposal.proposalId).items;
+      assert.equal(reviews, 2);
+      assert.equal(updated.etag, proposal.etag);
+      assert.equal(updated.review?.status, recovers ? "ready" : "unavailable");
+      if (updated.review?.status === "ready") {
+        assert.equal(updated.review.recommendation, "approve");
+        assert.deepEqual(updated.review.citations, [{ claim: "端点验证成功", ref }]);
+      }
+      t.mock.timers.tick(60_000);
+      await waitForDream();
+      assert.equal(reviews, 2);
+      assert.deepEqual(writer.inbox(proposal.proposalId).items[0].review, updated.review);
+      assert.deepEqual(extractionErrors.map(error => (error as Error).message),
+        newExtractionFails ? ["Dreaming 模型响应缺少 proposals", "Dreaming 模型响应缺少 proposals"] : []);
+      assert.equal(db.prepare("SELECT through_revision FROM memory_dream_state WHERE singleton = 1")
+        .get()?.through_revision, 1);
+    });
+}
 
 test("离线重签拒绝服务锁、活动派发和待核对意图，保留证据边界并归档命令键", t => {
   const { database, db, store, identity, open } = fixture(t);

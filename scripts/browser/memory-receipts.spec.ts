@@ -85,6 +85,66 @@ test("收件箱只发送证据引用，在点击时才读取来源正文", async
   expect(reads).toHaveLength(1);
 });
 
+test("收件箱刷新审核建议，采用建议稿时只填入编辑框", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const proposalId = "browser-review";
+  const ref = `wr://${workstationUuid}/result/result-id#chars=0-16`;
+  const original = "原稿把隔离测试写成生产结论。";
+  const suggestedContent = "隔离测试的结论只适用于该轮测试条件。";
+  const ready = {
+    status: "ready", recommendation: "revise", reason: "补充测试范围。", createdAt: "2026-11-28T10:35:00.000Z",
+    citations: [{ claim: "结果来自隔离测试。", ref }],
+    related: [],
+    compared: [{
+      id: "previous-baseline", title: "前次隔离验收", path: "projects/local-test/facts/previous-baseline.md",
+      etag: "comparison-version",
+    }],
+    suggestedContent,
+  };
+  let review: object = { status: "pending" };
+  let decisions = 0;
+  await page.route(url => url.pathname === "/api/memory/inbox", route => route.fulfill({ json: { items: [{
+    proposalId, sourceWorkstationUuid: workstationUuid, path: "projects/local-test/facts/browser-review.md",
+    etag: "proposal-version", expectedTargetEtag: null, content: original, evidenceRefs: [ref], review,
+  }] } }));
+  await page.route("**/api/memory/evidence?*", route => route.fulfill({ json: { ref, text: "隔离测试的来源原文" } }));
+  await page.route("**/api/memory/inbox/*/decide", route => {
+    decisions++;
+    return route.fulfill({ json: {} });
+  });
+
+  await page.goto(`${origin}/?memory&proposal=${proposalId}`);
+  const inbox = page.getByRole("region", { name: "待审收件箱" });
+  const refresh = inbox.getByRole("button", { name: "刷新收件箱" });
+  const editor = inbox.getByRole("textbox", { name: "提案正文" });
+  await expect(inbox.getByText("待生成审核建议", { exact: true })).toBeVisible();
+  await expect(editor).toHaveValue(original);
+
+  review = { status: "unavailable", reason: "审核请求超时。" };
+  await refresh.click();
+  await expect(inbox.getByText("审核请求超时。")).toBeVisible();
+  await expect(inbox.getByRole("button", { name: "批准提案" })).toBeEnabled();
+
+  review = ready;
+  await refresh.click();
+  const advice = inbox.getByRole("region", { name: "审核建议" });
+  await expect(advice.getByText("建议修订", { exact: true })).toBeVisible();
+  await expect(advice.locator("time")).toHaveAttribute("datetime", ready.createdAt);
+  await expect(advice.getByRole("heading", { name: "对照条目" })).toBeVisible();
+  await expect(advice.getByText("前次隔离验收")).toBeVisible();
+  await advice.getByText(ref, { exact: true }).click();
+  await expect(advice.getByText("隔离测试的来源原文")).toBeVisible();
+  await advice.getByText("查看建议稿", { exact: true }).click();
+  await expect(advice.getByText(suggestedContent, { exact: true })).toBeVisible();
+  await advice.getByRole("button", { name: "采用建议稿" }).click();
+  await expect(editor).toHaveValue(suggestedContent);
+  await expect(inbox.getByRole("button", { name: "编辑后批准" })).toBeEnabled();
+  await inbox.getByText("查看原提案", { exact: true }).click();
+  await expect(inbox.getByText(original, { exact: true })).toBeVisible();
+  expect(decisions).toBe(0);
+});
+
 test("刷新后短期差异消失，仍可用原引用重试并按原机拒绝回执结清", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "短期差异引用");

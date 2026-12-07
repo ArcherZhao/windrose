@@ -326,11 +326,16 @@ export class Store {
   }
 
   memoryResult(resultId: string) {
-    return this.db.prepare(`SELECT r.text, a.id AS assignmentId, a.task_id AS taskId,
+    return this.db.prepare(`SELECT r.text, a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
+        p.project_key AS projectKey, p.project_metadata AS projectMetadata,
         coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_result_rowid >= r.rowid
           ORDER BY last_result_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
-      FROM results r JOIN assignments a ON a.id = r.assignment_id WHERE r.id = ? AND a.state = 'succeeded'`).get(resultId) as
-      { text: string; assignmentId: string; taskId: string; workstationUuid: string } | undefined;
+      FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN result_memory_projects p ON p.result_id = r.id
+      WHERE r.id = ? AND a.state = 'succeeded'`).get(resultId) as {
+        text: string; assignmentId: string; taskId: string; workstationUuid: string;
+        projectId: string; projectKey: string | null; projectMetadata: string | null;
+      } | undefined;
   }
 
   memoryAssignment(taskId: string, assignmentId: string) {

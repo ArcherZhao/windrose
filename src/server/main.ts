@@ -13,7 +13,7 @@ import { isMemoryPrivateFile } from "../memory/fs-store.ts";
 import { MemoryIndexRefresh } from "../memory/indexer.ts";
 import { checkProjectIdentity, getProjectIdentity, isUuid4 } from "../memory/project-key.ts";
 import { MemoryService } from "../memory/service.ts";
-import type { CompiledContext, ContextOptions, ProjectIdentity } from "../memory/types.ts";
+import type { CompiledContext, ContextOptions, ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
 import { MemoryWriteService } from "../memory/write-service.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { instructionPartsMediaType, projectFilePaths, sameFileReferenceBinding, type FileReferenceBinding } from "../instruction-parts.ts";
@@ -45,7 +45,7 @@ import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath,
   text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
-  registerMemoryRoutes, type AssignmentRouteMode } from "./routes/memory.ts";
+  registerMemoryRoutes, resolveResultEvidence, type AssignmentRouteMode } from "./routes/memory.ts";
 import { newReviewablePath, readAutoReview, registerReviewRoutes, requireReviewBinding } from "./routes/review.ts";
 import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
@@ -372,6 +372,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     memoryProjectIdentity = effectiveMemory.enabled ? verifiedProjectIdentity : projectIdentity;
     if (effectiveMemory.enabled) {
+      const reviewIds = new Set(effectiveMemory.dreaming.reviewProjectIds);
       memory = new MemoryService(effectiveMemory, store, {
         privatePaths: [...databaseFiles, ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
         projects: () => projects.list().filter(project => !project.archived),
@@ -389,6 +390,23 @@ export function createApp(inputConfig: ServiceConfig, options: {
           }
         },
         legacyMigrationProject: id => projectIdentity(projects.requireActive(id)),
+        review: reviewIds.size ? {
+          projects: () => projects.list().filter(project => !project.archived && reviewIds.has(project.id))
+            .flatMap(project => verifiedProjectIdentity(project) ?? []),
+          evidence: (ref, project) => {
+            const resolved = resolveResultEvidence(store, ref);
+            if (!resolved) return;
+            const { evidence, range } = resolved;
+            if (!evidence.projectKey || !evidence.projectMetadata || !reviewIds.has(evidence.projectId)) return;
+            const source = projects.list().find(item => item.id === evidence.projectId && !item.archived);
+            const delivered = { key: evidence.projectKey, metadata: JSON.parse(evidence.projectMetadata) as ProjectMetadata };
+            if (source && sameMemoryProjectIdentity(delivered, project) &&
+              sameMemoryProjectIdentity(delivered, verifiedProjectIdentity(source))) {
+              return evidence.text.slice(range.start, Math.min(range.end, range.start + 4_000)).toWellFormed();
+            }
+          },
+          candidates: (project, proposal) => memory!.reviewCandidates(project, proposal),
+        } : undefined,
         evidence: afterRevision => {
           const delivered = store.memoryDeliveryEvidence(afterRevision);
           if (!delivered.length) return [];

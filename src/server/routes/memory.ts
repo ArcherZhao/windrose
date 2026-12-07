@@ -45,6 +45,14 @@ export function readContextOptions(value: Record<string, unknown>, versioned: bo
   return { enabled, pinIds: ids(pinIds, "pinIds"), excludeIds: ids(excludeIds, "excludeIds"), previewDigest } as ContextOptions;
 }
 
+export function resolveResultEvidence(store: Store, ref: string) {
+  const result = /^wr:\/\/([^/]+)\/result\/([^/#]+)#chars=(\d+)-(\d+)$/.exec(ref);
+  if (!result || !isUuid4(result[1])) return;
+  const evidence = store.memoryResult(result[2]);
+  const range = { start: Number(result[3]), end: Number(result[4]) };
+  if (evidence?.workstationUuid === result[1] && isValidSourceRange(evidence.text, range)) return { evidence, range };
+}
+
 export function readEvidence(store: Store, ref: string) {
   const task = /^wr:\/\/([^/]+)\/task\/([^/]+)\/assignment\/([^/#]+)$/.exec(ref);
   if (task && isUuid4(task[1])) {
@@ -55,14 +63,11 @@ export function readEvidence(store: Store, ref: string) {
         text: [instruction, state, error, resultText?.slice(0, 32_000).toWellFormed()].filter(Boolean).join("\n\n") };
     }
   }
-  const result = /^wr:\/\/([^/]+)\/result\/([^/#]+)#chars=(\d+)-(\d+)$/.exec(ref);
-  if (result && isUuid4(result[1])) {
-    const evidence = store.memoryResult(result[2]);
-    const range = { start: Number(result[3]), end: Number(result[4]) };
-    if (evidence?.workstationUuid === result[1] && isValidSourceRange(evidence.text, range)) {
-      return { ref, taskId: evidence.taskId, assignmentId: evidence.assignmentId,
-        text: evidence.text.slice(range.start, Math.min(range.end, range.start + 32_000)).toWellFormed() };
-    }
+  const resolved = resolveResultEvidence(store, ref);
+  if (resolved) {
+    const { evidence, range } = resolved;
+    return { ref, taskId: evidence.taskId, assignmentId: evidence.assignmentId,
+      text: evidence.text.slice(range.start, Math.min(range.end, range.start + 32_000)).toWellFormed() };
   }
 }
 

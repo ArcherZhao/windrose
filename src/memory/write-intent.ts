@@ -72,6 +72,11 @@ export function initializeMemoryWrites(db: DatabaseSync) {
       requested INTEGER NOT NULL DEFAULT 0,
       last_run_at TEXT, batch TEXT
     );
+    CREATE TABLE IF NOT EXISTS memory_dream_reviews (
+      source_workstation_uuid TEXT NOT NULL, proposal_id TEXT NOT NULL, proposal_etag TEXT NOT NULL,
+      model TEXT NOT NULL, result TEXT NOT NULL,
+      PRIMARY KEY (source_workstation_uuid, proposal_id, proposal_etag)
+    );
     INSERT OR IGNORE INTO memory_dream_state (singleton) VALUES (1);
   `);
 }

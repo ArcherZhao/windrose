@@ -4,8 +4,9 @@ import type { DatabaseSync } from "node:sqlite";
 import { stringify } from "yaml";
 import { RequestError } from "../server/request-error.ts";
 import type { DreamingConfig } from "./config.ts";
-import { Dreamer, type DreamProposal } from "./dreamer.ts";
-import type { DreamEvidence, requestDream } from "./dreamer-runner.ts";
+import { reviewDreamProposal, type DreamReview } from "./dream-review.ts";
+import { Dreamer, dreamRetryInterval, type DreamProposal } from "./dreamer.ts";
+import { isRetryableDreamingError, type DreamEvidence, type requestDream } from "./dreamer-runner.ts";
 import { listMemoryDirectories, listMemoryFiles, memoryPath, memoryReadByteLimit, readMemoryFile, readMemoryMarkdownHeader } from "./fs-store.ts";
 import { projectRegistrationConflicts } from "./legacy-migration.ts";
 import { intentionsPath as intentPath, memoryFileCanChangeScope, memoryMarkdownPath, parseIntention, parseIntentions,
@@ -31,8 +32,14 @@ type WriteOptions = {
   legacyMigrationProject?: (projectId: string) => ProjectIdentity | undefined;
   onError?: (error: unknown) => void;
   requestDream?: typeof requestDream;
+  review?: {
+    projects: () => ProjectIdentity[];
+    evidence: (ref: string, project: ProjectIdentity) => string | undefined;
+    candidates: (project: ProjectIdentity, proposal: MemoryItem) => MemoryItem[];
+  };
 };
 type Input = Record<string, unknown>;
+type StoredReview = DreamReview | { status: "pending"; retryAt: number };
 const ownerActor = "owner";
 const proposalName = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const maximumContent = 256 * 1024;
@@ -188,6 +195,7 @@ export class MemoryWriteService {
       publish: proposal => this.publish(proposal),
       onError: error => options.onError?.(error),
       request: options.requestDream,
+      review: options.review && (signal => this.reviewOne(signal)),
     });
   }
 
@@ -297,6 +305,54 @@ export class MemoryWriteService {
     return new Map(rows.map(row => [String(row.id), String(row.decision)]));
   }
 
+  private savedReview(item: NonNullable<ReturnType<typeof inboxRecord>>): StoredReview | undefined {
+    const row = this.options.db.prepare(`SELECT result FROM memory_dream_reviews
+      WHERE source_workstation_uuid = ? AND proposal_id = ? AND proposal_etag = ?`)
+      .get(item.sourceWorkstationUuid, item.proposalId, item.etag);
+    return row ? JSON.parse(String(row.result)) as StoredReview : undefined;
+  }
+
+  private async reviewOne(signal: AbortSignal) {
+    const review = this.options.review;
+    if (!review || !this.writable) return;
+    const projects = new Map(review.projects().map(project => [project.key, project]));
+    if (!projects.size) return;
+    const records = this.inboxRecords(true);
+    const decisions = this.decisions(records);
+    for (const item of records) {
+      const key = memoryMarkdownPath(item.path)?.projectKey;
+      const project = key && projects.get(key);
+      if (!project || item.sourceWorkstationUuid !== this.options.identity.workstationUuid || decisions.has(item.proposalId)) continue;
+      const saved = this.savedReview(item);
+      if (saved && (saved.status !== "pending" || Date.now() < saved.retryAt)) continue;
+      let result: StoredReview;
+      try {
+        const proposal = approvedContent(item.path, item.content);
+        const evidence = item.evidenceRefs.flatMap(ref => {
+          const text = review.evidence(ref, project);
+          return text === undefined ? [] : [{ ref, text }];
+        });
+        const candidates = review.candidates(project, proposal);
+        result = await reviewDreamProposal(this.options.dreaming, proposal, evidence, candidates, signal);
+      } catch (error) {
+        if (signal.aborted) return;
+        result = !saved && isRetryableDreamingError(error)
+          ? { status: "pending", retryAt: Date.now() + dreamRetryInterval }
+          : { status: "unavailable", reason: "无法读取审核材料，或模型未返回有效建议。" };
+      }
+      if (!signal.aborted && this.writable && !this.decision(item.proposalId) &&
+        inboxRecord(this.options.root, item.proposalId)?.etag === item.etag) {
+        this.options.db.prepare(`INSERT INTO memory_dream_reviews
+          (source_workstation_uuid, proposal_id, proposal_etag, model, result) VALUES (?, ?, ?, ?, ?)
+          ON CONFLICT(source_workstation_uuid, proposal_id, proposal_etag) DO UPDATE SET
+            model = excluded.model, result = excluded.result
+          WHERE json_extract(memory_dream_reviews.result, '$.status') = 'pending'`)
+          .run(item.sourceWorkstationUuid, item.proposalId, item.etag, this.options.dreaming.model, JSON.stringify(result));
+      }
+      return;
+    }
+  }
+
   inboxCount() {
     const records = this.inboxRecords(true);
     return records.length - this.decisions(records).size;
@@ -310,7 +366,16 @@ export class MemoryWriteService {
       records = item ? [item] : [];
     }
     const decisions = this.decisions(records);
-    return { items: records.map(item => ({ ...item, decision: decisions.get(item.proposalId) })) };
+    const reviewKeys = this.options.review && this.options.dreaming.enabled && this.writable
+      ? new Set(this.options.review.projects().map(project => project.key)) : undefined;
+    return { items: records.map(item => {
+      const decision = decisions.get(item.proposalId);
+      const key = memoryMarkdownPath(item.path)?.projectKey;
+      const enabled = !decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && key && reviewKeys?.has(key);
+      if (!enabled) return { ...item, decision };
+      const saved = this.savedReview(item);
+      return { ...item, decision, review: saved && saved.status !== "pending" ? saved : { status: "pending" as const } };
+    }) };
   }
 
   private checkProject(root: string, key: string, requireExisting: boolean) {

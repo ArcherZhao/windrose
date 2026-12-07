@@ -38,7 +38,7 @@ const projectKey = /^(?:shared~[a-z0-9._-]{1,64}|git~[a-z0-9._-]+~[a-f0-9]{12}|l
 const controlChars = /[\u0000-\u001f\u007f]/u;
 const uriScheme = /^[a-z][a-z\d+.-]*:/iu;
 const evidenceLimit = 24;
-const retryInterval = 60_000;
+export const dreamRetryInterval = 60_000;
 const maxHintPaths = 8;
 const maxHintEntities = 8;
 const maxHintTags = 10;
@@ -132,6 +132,7 @@ export class Dreamer {
   private readonly publish: (proposal: DraftProposal) => void;
   private readonly onError: (error: unknown) => void;
   private readonly request: typeof requestDream;
+  private readonly review?: (signal: AbortSignal) => Promise<void>;
   private running?: Promise<void>;
   private timer?: ReturnType<typeof setInterval>;
   private idleSince?: number;
@@ -141,6 +142,7 @@ export class Dreamer {
     db: DatabaseSync; config: DreamConfig; workstationUuid: string;
     isIdle: () => boolean; evidence: (after: number) => DreamEvidence[];
     publish: (proposal: DraftProposal) => void; onError: (error: unknown) => void; request?: typeof requestDream;
+    review?: (signal: AbortSignal) => Promise<void>;
   }) {
     this.db = options.db;
     this.config = options.config;
@@ -150,6 +152,7 @@ export class Dreamer {
     this.publish = options.publish;
     this.onError = options.onError;
     this.request = options.request ?? requestDream;
+    this.review = options.review;
   }
 
   private state() {
@@ -178,6 +181,10 @@ export class Dreamer {
     this.idleSince = undefined;
   }
 
+  private hasBeenIdle(now: number) {
+    return this.idleSince !== undefined && now - this.idleSince >= this.config.idleMinutes * 60_000;
+  }
+
   wake() {
     if (this.abort.signal.aborted || !this.config.enabled) return;
     try {
@@ -185,16 +192,23 @@ export class Dreamer {
       this.idleSince = this.isIdle() ? this.idleSince ?? now : undefined;
       if (this.running || now < this.nextAttempt) return;
       const persisted = this.state();
-      const idle = this.idleSince !== undefined && now - this.idleSince >= this.config.idleMinutes * 60_000;
-      if (!persisted.batch && !persisted.requested && !idle) return;
-      this.running = this.run(persisted).catch(error => {
+      if (!persisted.batch && !persisted.requested && !this.hasBeenIdle(now)) return;
+      const reportError = (error: unknown) => {
         if (!this.abort.signal.aborted) this.onError(error);
-      }).finally(() => {
-        this.nextAttempt = Date.now() + retryInterval;
+      };
+      // A failed extraction stays queued while already published proposals can still be reviewed.
+      this.running = this.run(persisted).catch(reportError).finally(() => {
+        this.nextAttempt = Date.now() + dreamRetryInterval;
+      }).then(async () => {
+        if (this.review && this.hasBeenIdle(Date.now()) && this.isIdle()) {
+          this.abort.signal.throwIfAborted();
+          await this.review(this.abort.signal);
+        }
+      }).catch(reportError).finally(() => {
         this.running = undefined;
       });
     } catch (error) {
-      this.nextAttempt = Date.now() + retryInterval;
+      this.nextAttempt = Date.now() + dreamRetryInterval;
       this.onError(error);
     }
   }

@@ -237,13 +237,57 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
   </section>;
 }
 
+const reviewLabels = {
+  pending: "待生成审核建议",
+  unavailable: "审核建议暂不可用",
+  approve: "建议批准",
+  revise: "建议修订",
+  defer: "建议暂缓",
+};
+
+function InboxProposalReview({ review, label, access, adopt, pending }) {
+  if (review.status === "unavailable") return <p className="muted" role="status">{review.reason}</p>;
+  if (review.status !== "ready") return null;
+  const comparisons = review.compared ?? review.related;
+  return <section aria-label="审核建议">
+    <h3>{label}</h3>
+    <p>{review.reason}</p>
+    <p className="muted"><time dateTime={review.createdAt}>{new Date(review.createdAt).toLocaleString()}</time></p>
+    {review.citations?.length > 0 && <ul className="memory-items">{review.citations.map(({ claim, ref }) =>
+      <li key={JSON.stringify([claim, ref])}>
+        <p>{claim}</p>
+        <MemoryEvidence reference={ref} access={access} />
+      </li>)}</ul>}
+    {comparisons?.length > 0 && <>
+      <h4>对照条目</h4>
+      <ul className="memory-items">{comparisons.map(({ id, title, path }) => <li key={`${path}:${id}`}>
+        <strong>{title}</strong><br />
+        <code>{path}</code>
+        {review.compared && review.related?.some(item => item.id === id && item.path === path) &&
+          <p className="muted">模型指出相关</p>}
+      </li>)}</ul>
+    </>}
+    {review.compared?.length === 0 && <p className="muted">本轮无对照条目</p>}
+    {review.suggestedContent && <details>
+      <summary>查看建议稿</summary>
+      <TextPages text={review.suggestedContent} />
+      {adopt && <button type="button" className="quiet" disabled={pending}
+        onClick={() => adopt(review.suggestedContent)}>采用建议稿</button>}
+    </details>}
+  </section>;
+}
+
 function InboxProposal({ item, access, writable, revision, changed, selected }) {
   const isSource = item.sourceWorkstationUuid === access.workstationUuid;
   const [edited, setEdited] = useState(null);
   const [source, setSource] = useState(null);
   const { write, notice, pending } = useMemoryWrite(access, changed);
   const open = selected === item.proposalId;
+  const canEdit = isSource && writable && !item.decision;
   const content = edited ?? item.content;
+  const review = isSource && !item.decision ? item.review : null;
+  const reviewLabel = reviewLabels[review?.status === "ready" ? review.recommendation : review?.status];
+  const reviewRefs = new Set(review?.status === "ready" ? review.citations?.map(citation => citation.ref) : []);
   async function locateSource() {
     setSource({ pending: true });
     try {
@@ -263,16 +307,22 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
   }
 
   return <details open={open || undefined}>
-    <summary>{item.path} · {item.decision ? "已处理" : "待审"}</summary>
+    <summary>{item.path} · {item.decision ? "已处理" : "待审"}{reviewLabel && <> · <span>{reviewLabel}</span></>}</summary>
     <div className="memory-editor">
       <p className="muted">来源工作机 <code>{item.sourceWorkstationUuid}</code>
         {item.createdAt && <> · <time dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time></>}</p>
       {item.decision && <p role="status">已处理 · {({ approve: "已批准", reject: "已驳回", abandoned: "已结清" })[item.decision] ?? item.decision}</p>}
-      {isSource && writable && !item.decision
+      {reviewLabel && <InboxProposalReview review={review} label={reviewLabel} access={access}
+        adopt={canEdit ? setEdited : null} pending={pending} />}
+      {canEdit
         ? <label>提案正文<textarea rows={12} value={content} disabled={pending} onChange={event => setEdited(event.currentTarget.value)} /></label>
         : <TextPages key={`${item.etag}:${revision}`} text={item.content ?? ""} />}
-      {item.evidenceRefs?.map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
-      {isSource && writable && !item.decision && <div className="actions">
+      {canEdit && edited !== null && edited !== item.content && <details>
+        <summary>查看原提案</summary>
+        <TextPages text={item.content ?? ""} />
+      </details>}
+      {item.evidenceRefs?.filter(ref => !reviewRefs.has(ref)).map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
+      {canEdit && <div className="actions">
         <button type="button" disabled={pending} onClick={() => decide("approve")}>{edited === null ? "批准提案" : "编辑后批准"}</button>
         <button type="button" className="quiet" disabled={pending} onClick={() => decide("reject")}>驳回提案</button>
       </div>}

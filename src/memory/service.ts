@@ -1,12 +1,13 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { compileContext } from "./context-compiler.ts";
 import type { EffectiveMemoryConfig } from "./config.ts";
+import { sameReviewContent } from "./dream-review.ts";
 import { readMemoryGit } from "./fs-store.ts";
 import { openMemoryIndex } from "./index-db.ts";
 import { MemoryIndexer } from "./indexer.ts";
-import { intentionsPath, memoryMarkdownPath, parseIntentions, parseMemoryMarkdown } from "./markdown-store.ts";
+import { ineffectiveness, intentionsPath, memoryMarkdownPath, parseIntentions, parseMemoryMarkdown } from "./markdown-store.ts";
 import { getProjectIdentity, matchingProjectMetadata } from "./project-key.ts";
-import type { CompileContextInput, MemoryProject, MemoryScope, MemorySource, ProjectMetadata } from "./types.ts";
+import type { CompileContextInput, MemoryItem, MemoryProject, MemoryScope, MemorySource, ProjectIdentity, ProjectMetadata } from "./types.ts";
 
 export class MemoryService {
   private readonly index: ReturnType<typeof openMemoryIndex>;
@@ -57,6 +58,19 @@ export class MemoryService {
       .some(value => value.toLocaleLowerCase().includes(filter)))
       .map(({ body: _body, content: _content, ...summary }) => summary);
     return { items: summaries, warnings, ...(identity ? { projectKey: identity.key } : {}) };
+  }
+
+  reviewCandidates(identity: ProjectIdentity, proposal: MemoryItem) {
+    const now = new Date().toISOString();
+    const { items } = this.indexer.read(identity);
+    const related = items.filter(item => item.scope === proposal.scope &&
+      memoryMarkdownPath(item.path)?.kind === "record" && !ineffectiveness(item, now));
+    const duplicate = related.find(item => sameReviewContent(item, proposal));
+    if (duplicate) return [duplicate];
+    if (!related.length) return related;
+    const { lexical, vector } = this.indexer.ranks(related, proposal.body, proposal.scope);
+    const score = (item: MemoryItem) => (lexical.get(item.id) ?? 0) + (vector.get(item.id) ?? 0);
+    return related.sort((left, right) => score(right) - score(left)).slice(0, 4);
   }
 
   git() {

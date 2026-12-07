@@ -5713,6 +5713,144 @@ test("Dreaming 仅使用交付时与当前一致的项目身份，旧原文仍�
   } finally { await service.close(); }
 });
 
+for (const [scenario, label] of [
+  ["success", "来源工作机空闲时为已入箱的 Dreaming 提案生成建议，仍由人工批准"],
+  ["forged", "Dreaming 审核拒绝伪造引用，提案仍可人工批准"],
+  ["late", "人工先批准后丢弃迟到的 Dreaming 审核建议"],
+]) test(label, { timeout: 8_000 }, async t => {
+  const config = await fixture(t);
+  const cwd = config.projects[0].cwd;
+  const requests: string[] = [];
+  const reviewStarted = Promise.withResolvers<void>();
+  const reviewRelease = Promise.withResolvers<void>();
+  const provider = await gatewayFixture(t, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const evidence = JSON.parse(messages[1].content);
+    if (Array.isArray(evidence)) {
+      if (!evidence.length) return gatewayJson(response, 200, { choices: [{ message: { content: '{"proposals":[]}' } }] });
+      requests.push("extract");
+      const [{ ref, projectKey }] = evidence;
+      return gatewayJson(response, 200, { choices: [{ message: { content: JSON.stringify({
+        proposals: [{ projectKey, evidenceRefs: [ref], kind: "fact", title: "端点测试", body: "该任务完成了端点验证。" }],
+      }) } }] });
+    }
+    requests.push("review");
+    if (scenario === "late") {
+      reviewStarted.resolve();
+      await reviewRelease.promise;
+    }
+    gatewayJson(response, 200, { choices: [{ message: { content: JSON.stringify({
+      recommendation: "revise", reason: "明确限定本轮测试范围",
+      citations: [{ claim: "端点验证成功", evidence: scenario === "forged" ? 2 : 1 }], related: [],
+      revision: { title: "本轮端点验收", body: "本轮测试验证了端点。" },
+    }) } }] });
+  });
+  config.memory = { root: join(cwd, "memory"), dreaming: {
+    enabled: true, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"],
+  } };
+  let service = await launch(config, { execute: async (_tool, options) => {
+    options.onPromptAttempt?.(options.cwd);
+    return { text: "端点验证成功，范围为本轮测试。" };
+  } });
+  try {
+    const dispatched = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "验证端点" }, "review-dream-delivery");
+    assert.equal(dispatched.status, 201);
+    const { taskId } = await dispatched.json();
+    await readState(service, taskId, 0, "succeeded");
+    const getInbox = async () => (await (await service.request("/api/memory/inbox")).json()).items;
+    const approve = proposal => service.request(`/api/memory/inbox/${proposal.proposalId}/decide`, {
+      decision: "approve", expectedProposalEtag: proposal.etag, expectedTargetEtag: proposal.expectedTargetEtag,
+      ...(proposal.review?.suggestedContent ? { content: proposal.review.suggestedContent } : {}),
+    }, "review-dream-approve");
+    if (scenario === "late") {
+      await reviewStarted.promise;
+      const [proposal] = await getInbox();
+      assert.equal(proposal.review.status, "pending");
+      assert.equal((await approve(proposal)).status, 200);
+      reviewRelease.resolve();
+      const running = async () => (await (await service.request("/api/memory/overview")).json()).dreaming.running;
+      const deadline = Date.now() + 2_000;
+      while (await running() && Date.now() < deadline) await delay(15);
+      assert.equal(await running(), false);
+      assert.deepEqual(await getInbox(), []);
+      const db = new DatabaseSync(config.databasePath, { readOnly: true });
+      try { assert.equal(db.prepare("SELECT count(*) AS n FROM memory_dream_reviews").get()?.n, 0); }
+      finally { db.close(); }
+      return;
+    }
+    const deadline = Date.now() + 4_000;
+    let proposal = (await getInbox())[0];
+    while ((!proposal?.review || proposal.review.status === "pending") && Date.now() < deadline) {
+      await delay(15);
+      proposal = (await getInbox())[0];
+    }
+    assert.equal(proposal?.review?.status, scenario === "forged" ? "unavailable" : "ready");
+    if (scenario === "success") {
+      assert.equal(proposal.review.recommendation, "revise");
+      assert.deepEqual(proposal.review.citations, [{ claim: "端点验证成功", ref: proposal.evidenceRefs[0] }]);
+      assert.match(proposal.review.suggestedContent, /# 本轮端点验收/);
+    }
+    assert.equal(proposal.decision, undefined);
+    const before = await (await service.request("/api/memory/items?projectId=test")).json();
+    assert.deepEqual(before.items, []);
+    await service.close();
+    service = await launch(config);
+    assert.deepEqual((await getInbox())[0]?.review, proposal.review);
+    const approved = await approve(proposal);
+    assert.equal(approved.status, 200);
+    assert.deepEqual(await getInbox(), []);
+    assert.deepEqual(requests, ["extract", "review"]);
+  } finally { reviewRelease.resolve(); await service.close(); }
+});
+
+test("共享记忆键的其他项目交付不会进入已启用项目的 Dreaming 审核请求", { timeout: 8_000 }, async t => {
+  const config = await fixture(t);
+  const cwd = config.projects[0].cwd;
+  const otherCwd = join(cwd, "different-project");
+  await mkdir(otherCwd);
+  config.projects[0].memoryKey = "review-sharing";
+  config.projects.push({ id: "other", name: "Other", cwd: otherCwd, memoryKey: "review-sharing" });
+  let reviewed = false;
+  const provider = await gatewayFixture(t, async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const evidence = JSON.parse(messages[1].content);
+    if (!Array.isArray(evidence)) {
+      reviewed = true;
+      return gatewayJson(response, 500, {});
+    }
+    const row = evidence.find((item: { text: string }) => item.text.includes("未启用项目"));
+    return gatewayJson(response, 200, { choices: [{ message: { content: JSON.stringify({
+      proposals: row ? [{ projectKey: row.projectKey, evidenceRefs: [row.ref], kind: "fact",
+        title: "只由未启用项目支持", body: "本项引用未启用项目的交付。" }] : [],
+    }) } }] });
+  });
+  config.memory = { root: join(cwd, "memory"), dreaming: {
+    enabled: true, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"],
+  } };
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onPromptAttempt?.(options.cwd);
+    return { text: "这是未启用项目的交付。" };
+  } });
+  try {
+    const response = await service.request("/api/tasks", { projectId: "other", toolId: "one", instruction: "等待入箱" }, "unlisted-project-delivery");
+    assert.equal(response.status, 201);
+    await readState(service, (await response.json()).taskId, 0, "succeeded");
+    const read = async () => (await (await service.request("/api/memory/inbox")).json()).items[0];
+    const deadline = Date.now() + 4_000;
+    let proposal = await read();
+    while ((!proposal?.review || proposal.review.status === "pending") && Date.now() < deadline) {
+      await delay(15);
+      proposal = await read();
+    }
+    assert.equal(proposal?.review?.recommendation, "defer");
+    assert.equal(reviewed, false);
+  } finally { await service.close(); }
+});
+
 test("记忆正文搜索返回轻量清单，既有大文件按需可读", async t => {
   const config = await fixture(t);
   const root = join(dirname(config.databasePath), "memory");
