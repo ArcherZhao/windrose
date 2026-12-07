@@ -1,4 +1,5 @@
 export const instructionPartsMediaType = "application/vnd.windrose.instruction-parts+json";
+export const composerSettingsMediaType = "application/vnd.windrose.composer-settings+json";
 export const instructionPartLimit = 129;
 export const projectFileReferenceLimit = 32;
 

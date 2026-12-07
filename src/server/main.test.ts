@@ -15,6 +15,7 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { crc32 } from "node:zlib";
+import { composerSettingsMediaType, instructionPartsMediaType } from "../instruction-parts.ts";
 import { loadRemoteCertificate, loadRemoteConfig, remoteHealthProof } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { createApp, loadConfig, type ServiceConfig } from "./main.ts";
@@ -1352,6 +1353,66 @@ test("模型与推理强度随派发保存并参与回执幂等校验", async t 
     assert.equal(effort.modelId, null);
     assert.equal(effort.reasoningEffort, "max");
     assert.deepEqual(JSON.parse(effort.result.text), { reasoningEffort: "max" });
+  } finally {
+    await service.close();
+  }
+});
+
+test("输入框按项目和工具读取最近实际投递的设置，派发固定已知选项", async t => {
+  const config = await fixture(t);
+  const calls: (unknown | undefined)[] = [];
+  const service = await launch(config, { execute: async (_tool, options) => {
+    calls.push(options.settings);
+    if (options.prompt === "未发送") throw new Error("正文发送前失败");
+    if (options.prompt === "缺少档位") options.onPromptSent?.({ modelId: "beta", source: "ACP" });
+    else options.onPromptSent?.({ modelId: "alpha", reasoningEffort: "high", fastMode: "off", source: "ACP" });
+    return { text: "完成" };
+  } });
+  const defaults = "/api/composer-defaults?projectId=test&toolId=one";
+  const composerHeaders = { "Content-Type": composerSettingsMediaType };
+  async function send(key: string, instruction: string, settings: object, state = "succeeded") {
+    const response = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction, ...settings },
+      key, composerHeaders);
+    assert.equal(response.status, 201);
+    return readState(service, (await response.json()).taskId, 0, state);
+  }
+  try {
+    assert.equal((await (await service.request("/api/bootstrap")).json()).capabilities.composerSettings, true);
+    assert.deepEqual(await (await service.request(defaults)).json(), { settings: {}, source: "tool" });
+    assert.equal((await service.request("/api/tools/one/preferences", {
+      projectId: "test", modelId: "other", reasoningEffort: "low", timeoutMs: 3000,
+    }, "preferences")).status, 200);
+    assert.deepEqual(await (await service.request(defaults)).json(), {
+      settings: { modelId: "other", reasoningEffort: "low" }, source: "project",
+    });
+    await writeFile(join(config.projects[0]!.cwd, "compose.txt"), "文件内容");
+    const { fileReferenceBinding } = await (await service.request("/api/projects/test/files")).json();
+    const fileOptions = { instructionParts: [{ type: "text", text: "读 " }, { type: "project_file", path: "compose.txt" }],
+      fileReferenceBinding };
+    const plain = { projectId: "test", toolId: "one", instruction: "读 compose.txt" };
+    const flagged = { ...plain, ...fileOptions, composerSettings: true };
+    assert.equal((await service.request("/api/tasks", flagged, "plain-media")).status, 415);
+    assert.equal((await service.request("/api/tasks", flagged, "references-media", {
+      "Content-Type": instructionPartsMediaType,
+    })).status, 415);
+    assert.equal((await service.request("/api/tasks", plain, "missing-flag", composerHeaders)).status, 415);
+    const sent = await send("sent", plain.instruction, {
+      ...fileOptions, composerSettings: true, modelId: "alpha", sessionOptions: { "fast-mode": "off" },
+    });
+    assert.equal(sent.composerSettings, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), {
+      composerSettings: true, modelId: "alpha", sessionOptions: { "fast-mode": "off" },
+    });
+    const expected = { settings: { modelId: "alpha", reasoningEffort: "high", fastMode: "off" }, source: "recent" };
+    assert.deepEqual(await (await service.request(defaults)).json(), expected);
+    assert.deepEqual(await (await service.request(defaults.replace("toolId=one", "toolId=two"))).json(), {
+      settings: {}, source: "tool",
+    });
+    await send("unsent", "未发送", { composerSettings: true, modelId: "other", reasoningEffort: "low" }, "failed");
+    assert.deepEqual(await (await service.request(defaults)).json(), expected);
+    await send("partial", "缺少档位", { composerSettings: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.at(-1))), { composerSettings: true });
+    assert.deepEqual(await (await service.request(defaults)).json(), { settings: { modelId: "beta" }, source: "recent" });
   } finally {
     await service.close();
   }
@@ -4490,8 +4551,7 @@ test("本机中继对默认续聊、分叉、材料与会话预览路由校验�
   ]);
 });
 
-test("本机中继保留结构化指令的媒体类型和旧工作机返回的拒绝", async t => {
-  const mediaType = "application/vnd.windrose.instruction-parts+json";
+test("本机中继保留结构化指令和输入框派发的媒体类型及旧工作机拒绝", async t => {
   const received: { type: string | undefined; body: unknown }[] = [];
   const gateway = await gatewayFixture(t, async (request, response) => {
     const chunks: Buffer[] = [];
@@ -4505,12 +4565,18 @@ test("本机中继保留结构化指令的媒体类型和旧工作机返回的�
   const { headers } = await readWorkspaceBinding(local.host);
   const input = { toolId: "one", projectId: "test", instruction: "读 README.md",
     instructionParts: [{ type: "text", text: "读 " }, { type: "project_file", path: "README.md" }] };
-  const response = await local.request("/w/pc/api/tasks", input, "structured-input", {
-    ...headers, origin: local.host, "Content-Type": mediaType,
-  });
-  assert.equal(response.status, 415);
-  assert.equal(response.headers.get("x-windrose-response-source"), "workstation");
-  assert.deepEqual(received, [{ type: mediaType, body: input }]);
+  const commands = [
+    { type: instructionPartsMediaType, body: input },
+    { type: composerSettingsMediaType, body: { ...input, composerSettings: true } },
+  ];
+  for (const command of commands) {
+    const response = await local.request("/w/pc/api/tasks", command.body, command.type, {
+      ...headers, origin: local.host, "Content-Type": command.type,
+    });
+    assert.equal(response.status, 415);
+    assert.equal(response.headers.get("x-windrose-response-source"), "workstation");
+  }
+  assert.deepEqual(received, commands);
 });
 
 test("状态接口只展示当前派发的有界预览，同版本省略文字，终态清除预览", async t => {

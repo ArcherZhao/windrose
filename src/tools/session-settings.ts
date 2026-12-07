@@ -1,6 +1,7 @@
 import type { NewSessionResponse, SessionConfigOption } from "@agentclientprotocol/sdk";
 
 export interface DispatchSettings {
+  composerSettings?: true;
   modelId?: string;
   reasoningEffort?: string;
   sessionOptions?: Record<string, string>;

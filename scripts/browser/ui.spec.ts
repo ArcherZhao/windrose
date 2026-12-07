@@ -855,13 +855,13 @@ for (const width of [320, 390, 768, 1280]) {
       expect(configuredToolbar.height).toBeLessThanOrEqual(106);
       expect(configuredToolbar.shortest).toBeGreaterThanOrEqual(44);
       await expect(model).toHaveText(/H ·\s*测试模型/);
-      await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型");
+      await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型 · 快速模式 开启");
       await page.setViewportSize({ width: 1280, height: 800 });
       const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
       await sidebar.getByRole("link", { name: "工具", exact: true }).click();
       await expect(page).toHaveURL(`${origin}/?tools`);
       await sidebar.getByRole("link", { name: /^浮层布局测试/ }).click();
-      await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型");
+      await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型 · 快速模式 开启");
       await expect(disableFast).toBeVisible();
       await page.setViewportSize({ width, height: 800 });
       await sessionMode(page).selectOption("new");

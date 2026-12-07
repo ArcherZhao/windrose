@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
+import { composerSettingsMediaType } from "../../src/instruction-parts.ts";
 import { projectId, toolId, test } from "./fixtures.ts";
 import { addRound, createDeliveredTask, input, isBoundRequest, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
 
@@ -959,7 +960,7 @@ test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档
   const toolbar = page.locator(".composer-toolbar");
   const model = toolbar.getByRole("button", { name: /^模型与推理/ });
   await expect(model).toHaveText(/XH ·\s*当前测试模型/);
-  await expect(model).toHaveAccessibleName("模型与推理 · 推理 极高 · 当前测试模型");
+  await expect(model).toHaveAccessibleName("模型与推理 · 推理 极高 · 当前测试模型 · 快速模式 开启");
   await expect(toolbar.getByRole("button", { name: "关闭快速模式", pressed: true })).toBeVisible();
 
   await model.click();
@@ -968,6 +969,15 @@ test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档
   await expect(current).toBeChecked();
   await expect(current.locator("..", { hasText: "当前 · XH" })).toBeVisible();
   await expect(reasoning.getByRole("radio", { name: "中", exact: true }).locator("..")).toHaveText("M");
+
+  await page.getByRole("button", { name: "关闭模型设置" }).click();
+  await input(page).fill("保持会话设置");
+  const submitted = page.waitForRequest(candidate => candidate.method() === "POST" &&
+    isBoundRequest(candidate.url(), `/api/tasks/${taskId}/assignments/recent`));
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  expect((await submitted).postDataJSON()).toMatchObject({
+    composerSettings: true, modelId: "observed", reasoningEffort: "xhigh", sessionOptions: { "fast-mode": "on" },
+  });
 });
 
 test("自选模型目录不改变默认模型标签，桌面操作栏显示派发模式", async ({ page, workstation }) => {
@@ -1008,4 +1018,168 @@ test("自选模型目录不改变默认模型标签，桌面操作栏显示派�
   await model.selectOption("");
   await expect(defaultOption).toHaveText("默认 · 项目默认模型");
   await expect(trigger).toContainText("项目默认模型");
+});
+
+
+test("等待默认设置和目录时可立即提交，未显示的值不随请求发送", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  const defaults = Promise.withResolvers<void>();
+  const catalog = Promise.withResolvers<void>();
+  let readingDefaults = false;
+  await page.route("**/api/composer-defaults?**", async route => {
+    readingDefaults = true;
+    await defaults.promise;
+    await route.fulfill({ json: { source: "recent", settings: { modelId: "delayed", fastMode: "on" } } });
+  });
+  await page.route("**/api/tool-options?**", async route => {
+    await catalog.promise;
+    await route.fulfill({ json: { model: null, reasoning: null, extras: [] } });
+  });
+  try {
+    await page.goto(`${origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    await expect.poll(() => readingDefaults).toBe(true);
+    await input(page).fill("设置未加载时发送");
+    await expect(send(page)).toBeEnabled();
+    const response = page.waitForResponse(candidate => candidate.request().method() === "POST" &&
+      isBoundRequest(candidate.url(), "/api/tasks"));
+    await send(page).click();
+    const submitted = await response;
+    expect(submitted.status()).toBe(201);
+    const payload = submitted.request().postDataJSON();
+    expect(payload).toMatchObject({ instruction: "设置未加载时发送", composerSettings: true });
+    expect(payload).not.toHaveProperty("modelId");
+    expect(payload).not.toHaveProperty("reasoningEffort");
+    expect(payload).not.toHaveProperty("sessionOptions");
+  } finally {
+    defaults.resolve();
+    catalog.resolve();
+  }
+});
+
+test("最近使用的模型和已关闭快速模式独立于目录探测，并随派发提交", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: {
+    source: "recent", settings: { modelId: "last-used", reasoningEffort: "high", fastMode: "off" },
+  } }));
+  await page.route("**/api/tool-options?**", route => route.fulfill({ status: 503, json: { error: "目录暂不可用" } }));
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  await expect(page.getByRole("button", { name: /模型与推理 · 推理 high · last-used · 速度 普通/ })).toBeVisible();
+  await input(page).fill("沿用上次设置");
+  const response = page.waitForResponse(candidate => candidate.request().method() === "POST" &&
+    isBoundRequest(candidate.url(), "/api/tasks"));
+  await send(page).click();
+  const submitted = await response;
+  expect(submitted.status()).toBe(201);
+  expect(submitted.request().postDataJSON()).toMatchObject({
+    composerSettings: true, modelId: "last-used", reasoningEffort: "high", sessionOptions: { "fast-mode": "off" },
+  });
+});
+
+test("最近使用的快速模式已不可用时可改用工具当前设置", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: {
+    source: "recent", settings: { modelId: "single", reasoningEffort: "high", fastMode: "off" },
+  } }));
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "single", choices: [{ value: "single", label: "唯一模型" }] },
+    reasoning: { currentValue: "high", choices: [{ value: "high", label: "高" }] },
+    extras: [],
+  } }));
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const options = page.getByRole("button", { name: "派发选项" });
+  await options.click();
+  await page.getByRole("checkbox", { name: "保留派发设置" }).check();
+  await page.keyboard.press("Escape");
+  const model = page.getByRole("button", { name: /模型与推理 · 推理 高 · 唯一模型 · 速度 普通/ });
+  await model.click();
+  await page.getByRole("button", { name: "使用工具当前设置" }).click();
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  await expect(trigger).toContainText("工具当前设置");
+  await page.getByRole("button", { name: "关闭模型设置" }).click();
+  await options.click();
+  const saved = page.locator(".pwa-draft-version").filter({ hasText: "派发设置草稿" });
+  await expect(saved).toBeVisible();
+  await page.reload();
+  await options.click();
+  await saved.getByRole("button", { name: "恢复", exact: true }).click();
+  await expect(trigger).toContainText("工具当前设置");
+  await input(page).fill("快速档移除后继续发送");
+  const response = page.waitForResponse(candidate => candidate.request().method() === "POST" &&
+    isBoundRequest(candidate.url(), "/api/tasks"));
+  await send(page).click();
+  const submitted = await response;
+  expect(submitted.status()).toBe(201);
+  const payload = submitted.request().postDataJSON();
+  expect(payload).toMatchObject({ composerSettings: true });
+  expect(payload).not.toHaveProperty("modelId");
+  expect(payload).not.toHaveProperty("reasoningEffort");
+  expect(payload).not.toHaveProperty("sessionOptions");
+});
+
+defaultToolTest("取回失败派发时恢复本轮设置，换工具后按新工具解析", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const created = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID(), "Content-Type": composerSettingsMediaType },
+    data: { projectId, toolId, instruction: "固定材料复审失败", composerSettings: true, modelId: "original",
+      reasoningEffort: "high", sessionOptions: { "fast-mode": "off" } },
+  });
+  expect(created.status()).toBe(201);
+  const { taskId } = await created.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))[0].state).toBe("failed");
+
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+  await page.route("**/api/tool-options?**", route => {
+    const query = new URL(route.request().url()).searchParams;
+    const models = query.get("toolId") === "hermes" ? { alternate: "新工具模型" }
+      : { original: "原派发模型", draft: "草稿模型" };
+    const choices = Object.entries(models).map(([value, label]) => ({ value, label }));
+    return route.fulfill({ json: {
+      model: { currentValue: query.get("modelId") ?? choices[0].value, choices },
+      reasoning: { currentValue: "low", choices: [{ value: "low", label: "低" }, { value: "high", label: "高" }] },
+      extras: [],
+    } });
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const restore = page.getByRole("button", { name: "取回派发草稿" });
+  await restore.click();
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  await trigger.click();
+  await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("draft");
+  await page.getByRole("button", { name: "关闭模型设置" }).click();
+  await expect(trigger).toContainText("草稿模型");
+
+  await restore.click();
+  await expect(trigger).toContainText("原派发模型");
+  await expect(trigger).toHaveAccessibleName("模型与推理 · 推理 高 · 原派发模型 · 速度 普通");
+  const picker = page.getByRole("combobox", { name: "执行工具", exact: true });
+  await picker.click();
+  await page.getByRole("option", { name: "接手工具", exact: true }).click();
+  await expect(trigger).toContainText("新工具模型");
+  await expect(trigger).toHaveAccessibleName("模型与推理 · 推理 低 · 新工具模型");
+});
+
+test("快速模式档位已读到但当前值未知时明确显示由工具决定", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: {
+    source: "recent", settings: { modelId: "single" },
+  } }));
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "single", choices: [{ value: "single", label: "唯一模型" }] },
+    extras: [{ id: "fast-mode", currentValue: "on", choices: [
+      { value: "off", label: "普通" }, { value: "on", label: "快速" },
+    ] }],
+  } }));
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  await trigger.click();
+  const speed = page.getByRole("combobox", { name: "速度档", exact: true });
+  await expect(speed).toHaveValue("");
+  await expect(speed.getByRole("option", { name: "由工具决定" })).toBeAttached();
+  await expect(page.getByRole("button", { name: "开启快速模式" })).toHaveCount(0);
+  await speed.selectOption("off");
+  await expect(trigger).toHaveAccessibleName(/快速模式 关闭/);
 });

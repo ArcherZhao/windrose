@@ -358,9 +358,9 @@ export function createDispatchRuntime({
           }
           store.recordPromptAttempt(assignmentId, proof ?? null);
         },
-        onPromptSent: () => {
+        onPromptSent: observed => {
           try {
-            store.recordPromptSent(assignmentId);
+            store.recordPromptSent(assignmentId, observed);
             notify();
           } catch (error) {
             log.warn({ err: error, assignmentId }, "无法记录指令发送时间");

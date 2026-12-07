@@ -96,6 +96,7 @@ export function initializeSchema(db: DatabaseSync) {
       reasoning_effort TEXT,
       timeout_ms INTEGER,
       session_options TEXT,
+      composer_settings INTEGER NOT NULL DEFAULT 0,
       collect_diffs INTEGER NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS assignment_metrics (
@@ -112,6 +113,12 @@ export function initializeSchema(db: DatabaseSync) {
       model_id TEXT,
       reasoning_effort TEXT,
       timeout_ms INTEGER,
+      PRIMARY KEY (project_id, tool_id)
+    );
+    CREATE TABLE IF NOT EXISTS recent_composer_settings (
+      project_id TEXT NOT NULL,
+      tool_id TEXT NOT NULL,
+      settings TEXT NOT NULL,
       PRIMARY KEY (project_id, tool_id)
     );
     ${createProjectRegistrations}
@@ -265,6 +272,9 @@ export function initializeSchema(db: DatabaseSync) {
     }
     if (!columns.some(column => column.name === "collect_diffs")) {
       db.exec("ALTER TABLE assignment_options ADD COLUMN collect_diffs INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.some(column => column.name === "composer_settings")) {
+      db.exec("ALTER TABLE assignment_options ADD COLUMN composer_settings INTEGER NOT NULL DEFAULT 0");
     }
     const assignments = db.prepare("PRAGMA table_info(assignments)").all();
     if (!assignments.some(column => column.name === "client_submitted_at")) {

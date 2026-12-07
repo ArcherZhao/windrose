@@ -18,7 +18,7 @@ import { canRecoverAssignment, liveStates, statusNames } from "./task-status.js"
 import { ToolCenter } from "./tool-center.jsx";
 import { overviewAccessLost as isWorkstationAccessLost } from "./workspace-overview.js";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
-import { instructionPartsMediaType } from "../../src/instruction-parts.ts";
+import { composerSettingsMediaType, instructionPartsMediaType } from "../../src/instruction-parts.ts";
 import { contextCapability, contextReplay, dispatchPath, expectedWorkstationHeader, isContextCommand } from "./memory-client.js";
 import { canRestoreCommand } from "./pending-commands.js";
 import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
@@ -108,6 +108,11 @@ function sameDispatchSource(left, right) {
     left?.forkFromAssignmentId === right?.forkFromAssignmentId &&
     left?.range?.start === right?.range?.start && left?.range?.end === right?.range?.end &&
     Boolean(left?.unknownRange) === Boolean(right?.unknownRange);
+}
+
+function modelRecoveryTarget({ workstationUuid, toolId, sessionMode, sessionId, source }) {
+  return { workstationUuid, toolId, sessionMode, sessionId,
+    assignmentId: source?.assignmentId, forkFromAssignmentId: source?.forkFromAssignmentId, resultId: source?.resultId };
 }
 
 function PendingCommands({ commands, focusable, disabled, copyWhenDisabled, canRetryReview, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
@@ -878,15 +883,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (isForkCommand(command) && source?.forkFromAssignmentId) {
       setForkRefreshRequest({ taskId: id, assignmentId: source.forkFromAssignmentId });
     }
+    const sessionMode = isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new";
     setDispatchRecoveries(current => new Map(current).set(key, {
       key: crypto.randomUUID(), input: command.input, source, toolId: command.input.toolId, handoff,
+      ...(command.input.composerSettings && { modelTarget: modelRecoveryTarget({
+        workstationUuid: command.workstationUuid ?? bootstrap?.workstationUuid,
+        toolId: command.input.toolId, sessionMode, sessionId: command.input.sessionId ?? command.targetSessionId, source,
+      }) }),
       requireImage: Boolean(command.input.imageId || command.hadImage),
       legacyContextDispatch: command.contextRecovery === "downgraded",
       ...(command.contextRecovery === "downgraded" ? { legacyWorkstationUuid: bootstrap?.workstationUuid ?? null } : {}),
       requiresContextReview: referenceRecoveryNeedsContextReview(command) ||
         ["review-context-downgraded", "preview-stale", "identity-changed"].includes(command.contextRecovery),
-      sessionMode: isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new",
-      sessionId: "",
+      sessionMode, sessionId: "",
     }));
     if (!id) setRecoveryProject({ id: projectId });
     if (switchingTask) focusTaskComposer.current = true;
@@ -916,11 +925,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const source = fork ? { forkFromAssignmentId: item.assignmentId }
       : handoff && !keepHandoffSource ? latestResult && { resultId: latestResult.resultId }
       : originalSource;
-    const { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions } = item;
-    void recoverDispatch({ input: { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions,
+    const { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings } = item;
+    void recoverDispatch({ input: { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings,
       ...(item.hasMaterial && source?.resultId === item.sourceResultId
         ? { material: { reuseFromAssignmentId: item.assignmentId } } : {}),
-      reselectSession: !mode && item.resumed && !item.resumeFromAssignmentId }, hadImage: Boolean(item.image) },
+      reselectSession: !mode && item.resumed && !item.resumeFromAssignmentId },
+      targetSessionId: mode ? undefined : item.targetSessionId, hadImage: Boolean(item.image) },
     task.taskId, task.projectId, source, { fromFailed: true, handoff });
   }
 
@@ -1049,6 +1059,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     let reviewRouteMissing = false;
     let contextIdentityUnknown = false;
     let referencesUnavailable = false;
+    const composerDispatch = dispatch && command.input?.composerSettings === true;
+    let composerSettingsUnavailable = false;
     const waitingForImage = fresh && command.input?.imageId ? {
       url: origin.url, visit: origin.visit, message: "截图已上传，正在等待派发受理…",
     } : null;
@@ -1094,6 +1106,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             (boundUuid !== null && (!contextCommand || (!boundUuid && contextCapability(target))));
           checkingReceipt = true;
         }
+        if (composerDispatch && target.capabilities?.composerSettings !== true) {
+          composerSettingsUnavailable = true;
+          checkingReceipt = true;
+        }
         if (structuredDispatch && target.capabilities?.projectFileReferences !== true) {
           referencesUnavailable = true;
           checkingReceipt = true;
@@ -1115,12 +1131,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         try {
           receipt = await api(boundWorkstationPath(command.path, boundUuid), {
             method: "POST",
-            headers: { "Content-Type": structuredDispatch ? instructionPartsMediaType : "application/json",
+            headers: { "Content-Type": composerDispatch ? composerSettingsMediaType
+              : structuredDispatch ? instructionPartsMediaType : "application/json",
               "Idempotency-Key": command.key, ...workstationHeader },
             body: JSON.stringify(command.input),
           }, targetInstanceId);
         } catch (error) {
-          if (structuredDispatch && error.status === 415) {
+          if (composerDispatch && error.status === 415) {
+            composerSettingsUnavailable = true;
+          } else if (structuredDispatch && error.status === 415) {
             referencesUnavailable = true;
           } else {
             const routeMissing = error.status === 404 && error.errorCode !== "DISPATCH_REJECTED";
@@ -1272,6 +1291,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           markContextRecovery(command, "references-downgraded");
           setReload(value => value + 1);
           report("工作机当前不支持结构化文件引用。可取回草稿，将引用转为路径文字后重新提交。");
+        } else if (composerSettingsUnavailable) {
+          updatePendingRecovery(command, "rejected");
+          setReload(value => value + 1);
+          report("工作机当前无法核对会话设置。原请求未入库，可取回草稿并重新提交。");
         } else if (command.materialTextMissing) {
           updatePendingRecovery(command, "noReceipt");
           report("工作机暂未找到原回执。可继续核对，或确认原派发可能已受理后取回草稿并重新选材。");
@@ -1655,6 +1678,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
       <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
         feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
+        composerSettings={bootstrap?.capabilities?.composerSettings === true}
         selectedResult={selectedResult} sourceRange={dispatchSource?.range}
         useWholeResult={() => chooseSource({ resultId: selectedResult.resultId })}
         resumeFrom={resumeFrom} forkFrom={forkFrom} clearSource={() => chooseSource(null)}
@@ -1680,6 +1704,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           const { source, toolId, sessionMode, sessionId, requireImage, ...settings } = dispatch;
           setDispatchRecoveries(current => new Map(current).set(key, {
             key: crypto.randomUUID(), input: settings, toolId, sessionMode, sessionId, source, requireImage,
+            ...(settings.skipDefaults && { modelTarget: modelRecoveryTarget({
+              workstationUuid: bootstrap?.workstationUuid, toolId, sessionMode, sessionId, source,
+            }) }),
             structured: true,
           }));
         }}

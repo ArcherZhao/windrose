@@ -196,7 +196,7 @@ export function DispatchForm({
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
-  feedbackStore, canReadSessionTelemetry, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
+  feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
   canReferenceProjectFiles: fileReferenceCapability,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
@@ -448,9 +448,16 @@ export function DispatchForm({
   const recentAnchor = (recentSessionId && task?.assignments.find(item =>
     item.toolId === toolId && item.sessionId === recentSessionId && item.canResume !== false))
     || awaitingRecent || (automaticResume ? entry : null);
+  const modelTarget = recovered?.modelTarget;
+  const modelRecovery = modelTarget
+    ? modelTarget.workstationUuid === workstationUuid && modelTarget.toolId === toolId && modelTarget.sessionMode === sessionMode &&
+      (!modelTarget.sessionId || !targetSessionId || modelTarget.sessionId === targetSessionId) &&
+      modelTarget.assignmentId === dispatchSource?.assignmentId && modelTarget.forkFromAssignmentId === dispatchSource?.forkFromAssignmentId &&
+      modelTarget.resultId === dispatchSource?.resultId ? recovered : null
+    : recovered?.structured || forkRequested ? recovered : null;
   const modelScope = JSON.stringify([
-    projectId, toolId, recentAnchor ? "最近会话" : action, recentAnchor?.assignmentId ?? targetSessionId,
-    selectedResult?.resultId, forkRequested ? recovered?.key : "",
+    workstationUuid, projectId, toolId, recentAnchor ? "最近会话" : action, recentAnchor?.assignmentId ?? targetSessionId,
+    selectedResult?.resultId, modelRecovery?.key,
   ]);
   const modelBlocked = Boolean(modelValidation?.scope === modelScope && modelValidation.message);
   const overlayScope = JSON.stringify([modelScope, modelRevision, draftRestoreGenerations.current.get(draftKey), workstationUuid]);
@@ -574,12 +581,13 @@ export function DispatchForm({
     const settings = {
       projectId, toolId, sessionMode, sessionId, source,
       modelId: model?.modelId, reasoningEffort: model?.reasoningEffort, sessionOptions: model?.sessionOptions,
+      skipDefaults: model?.skipDefaults || undefined,
       autoReview: reviewOverride ?? undefined, collectDiffs, requireImage: Boolean(recoveryNeedsImage || draft?.image),
       material: Object.values(savedMaterial).some(Boolean) ? savedMaterial : undefined,
     };
     if (draft?.instruction || (!task && selectedProject !== preferredProject) || choice.tool !== preferredTool ||
         (recovered?.toolId && recovered.toolId !== preferredTool) || sessionMode !== defaultSessionMode || sessionId ||
-        (!automaticResume && source) || settings.modelId || settings.reasoningEffort ||
+        (!automaticResume && source) || settings.modelId || settings.reasoningEffort || settings.skipDefaults ||
         Object.values(settings.sessionOptions ?? {}).some(Boolean) || settings.collectDiffs ||
         settings.requireImage || settings.material || settings.autoReview) return settings;
   }
@@ -609,10 +617,10 @@ export function DispatchForm({
         <option value="existing">选择会话</option>
       </select>
     </label>}
-    {projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision + ":" + (recovered?.structured ? recovered.key : "")} scope={modelScope}
+    {projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
       draftKey={draftKey} projectId={projectId} toolId={toolId}
-      initialSettings={forkRequested || recovered?.structured ? recovered?.input : undefined}
-      resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
+      initialSettings={modelRecovery?.input}
+      composerSettings={composerSettings} resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
       editorAnchor={editorAnchor} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
       pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
       statusHost={modelStatusHost} contextHost={contextHost}
@@ -811,7 +819,7 @@ export function DispatchForm({
     // Older saved drafts may contain CRLF. Match the editor's line endings.
     const instruction = draftInstruction.replace(/\r\n?/gu, "\n");
     return serializeContextRequest(dispatchRequest({ instruction, instructionParts: draftInstructionParts, fileReferenceBinding }, previewSessionId, previewModel));
-  }, [canCompileContext, autoReview, reviewBlocked, draftInstruction, draftInstructionParts, fileReferenceBinding, referenceBlocked, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
+  }, [canCompileContext, composerSettings, autoReview, reviewBlocked, draftInstruction, draftInstructionParts, fileReferenceBinding, referenceBlocked, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
     missingRecentSession, materialBlocked, toolId, projectId, task?.taskId, task?.objective, task?.version,
     selectedResult?.resultId, selectedResult?.text, sourceRange?.start, sourceRange?.end, materialPayload, material.formatted,
     collectDiffs, entry?.assignmentId, automaticResume, forkRequested, dispatchSource?.forkFromAssignmentId,
@@ -877,6 +885,7 @@ export function DispatchForm({
     }
     const sessionOptions = Object.fromEntries(Object.entries(settings?.sessionOptions ?? {}).filter(([, value]) => value));
     if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
+    if (composerSettings) fields.composerSettings = true;
     const actionPath = automaticResume ? "/recent"
       : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
     const base = task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks";
@@ -900,7 +909,11 @@ export function DispatchForm({
   }
 
   function serializeContextRequest(request) {
-    return request?.fields ? JSON.stringify({ target: request.target, input: request.fields }) : null;
+    if (!request?.fields) return null;
+    if (!request.fields.composerSettings) return JSON.stringify({ target: request.target, input: request.fields });
+    // Model settings are frozen at send time and do not change the compiled context.
+    const { modelId, reasoningEffort, expectedSessionModelId, sessionOptions, ...input } = request.fields;
+    return JSON.stringify({ target: request.target, input });
   }
 
   function openInspector() {
@@ -950,7 +963,7 @@ export function DispatchForm({
         return;
       }
       if (canCompileContext && matchingConfirmation) {
-        if (matchingConfirmation.request !== JSON.stringify({ target, input: fields })) {
+        if (matchingConfirmation.request !== serializeContextRequest(request)) {
           openInspector();
           return;
         }

@@ -81,7 +81,7 @@ export interface ToolOptions extends SessionOptions {
   onSession?(sessionId: string): void;
   onReady?(): void;
   onPromptAttempt?(cwd?: string): void;
-  onPromptSent?(): void;
+  onPromptSent?(settings?: ToolTelemetry["sessionSettings"]): void;
   onPromptTerminal?(stopReason: string): void;
   onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
   onStage?(stage: ToolStage): void;
@@ -699,20 +699,25 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   messageBoundaries?: MessageBoundary[];
 }> {
   const telemetry: ToolTelemetry = {};
+  let promptSettings: ToolTelemetry["sessionSettings"];
   let imageSettingsApplied = false;
-  return withAgent(tool, options, async (agent, capabilities, execution) => {
+  const onPromptSent = options.onPromptSent;
+  const transportOptions = onPromptSent ? { ...options, onPromptSent: () => onPromptSent(promptSettings) } : options;
+  return withAgent(tool, transportOptions, async (agent, capabilities, execution) => {
     function observeSettings(current: SessionSetup, initial = false) {
       const previousModel = telemetry.sessionSettings?.modelId;
       const model = sessionSelector(current, "model")?.currentValue ??
         (execution.unconfirmedLegacyModel ? undefined : current.models?.currentModelId);
       const reasoning = sessionSelector(current, "thought_level")?.currentValue ?? execution.confirmedHermesReasoning;
       const speed = current.configOptions?.find(option => option.id === "fast-mode" && option.type === "select");
-      observeSessionSettings(telemetry, model, reasoning, speed?.type === "select" ? speed.currentValue : undefined);
+      const fastMode = speed?.type === "select" ? speed.currentValue : undefined;
+      observeSessionSettings(telemetry, model, reasoning, fastMode);
       const observedModel = telemetry.sessionSettings?.modelId;
       if ((!initial && observedModel !== previousModel) || (initial && options.resume && !observedModel)) {
         delete telemetry.context;
         telemetry.contextInvalidated = true;
       }
+      return { model, reasoning, fastMode };
     }
     if (options.image && capabilities.promptCapabilities?.image !== true) {
       throw new ToolFailure("当前工具连接未声明支持图片输入，请移除截图或选择其他工具");
@@ -738,43 +743,57 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.resumeProgress = undefined;
     if (sessionIdIsValid(setup.sessionId)) options.onSession?.(setup.sessionId);
-    observeSettings(setup, true);
+    const requested = options.settings;
+    let actual = observeSettings(setup, true);
     // Restoring or forking an existing session can take time. Recheck before its first settings write.
     let pendingSettingsCheck = options.resume ? verifyReferences : undefined;
     const beforeSettingsChange = pendingSettingsCheck && (() => {
       pendingSettingsCheck?.();
       pendingSettingsCheck = undefined;
     });
-    if (options.settings?.modelId) {
+    if (requested?.modelId && (!requested.composerSettings || requested.modelId !== actual.model)) {
       execution.phase = "设置模型";
-      setup = await setSessionModel(agent, setup, execution, options.settings.modelId, () => {
+      setup = await setSessionModel(agent, setup, execution, requested.modelId, () => {
         beforeSettingsChange?.();
         // A failed response does not guarantee the native session kept its previous model.
         delete telemetry.sessionSettings;
         telemetry.contextInvalidated = true;
       });
-      observeSettings(setup);
+      actual = observeSettings(setup);
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
-    if (options.settings?.reasoningEffort) {
+    if (requested?.reasoningEffort && (!requested.composerSettings || requested.reasoningEffort !== actual.reasoning)) {
       execution.phase = "设置推理强度";
-      setup = await setSessionReasoning(agent, setup, execution, options.settings.reasoningEffort, beforeSettingsChange);
-      observeSettings(setup);
+      setup = await setSessionReasoning(agent, setup, execution, requested.reasoningEffort, beforeSettingsChange);
+      actual = observeSettings(setup);
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     for (const [id, value] of Object.entries(options.settings?.sessionOptions ?? {})) {
       execution.phase = "设置会话选项";
       const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
+      if (requested?.composerSettings && id === "fast-mode" && selector?.currentValue === value) continue;
       if (!Object.hasOwn(sessionOptionLabels, id) || selector?.type !== "select" ||
           !optionFromSelector(selector).choices.some(choice => choice.value === value)) {
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
       setup = await setSessionOption(agent, setup, selector, value, beforeSettingsChange);
-      observeSettings(setup);
+      actual = observeSettings(setup);
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+    }
+    if (requested?.composerSettings) {
+      const checks = [
+        ["模型", requested.modelId, actual.model],
+        ["推理强度", requested.reasoningEffort, actual.reasoning],
+        ["快速模式", requested.sessionOptions?.["fast-mode"], actual.fastMode],
+      ];
+      for (const [label, expected, observed] of checks) {
+        if (expected !== undefined && expected !== observed) {
+          throw new ToolFailure(`工具未确认本轮${label}，请重新选择后发送`, false, "configuring_session");
+        }
+      }
     }
     const blocks: ContentBlock[] = fileReferences
       ? fileReferencePromptBlocks(options.cwd, referenceSessionRoot, options.prompt, fileReferences)
@@ -799,6 +818,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     options.onReady?.();
     options.onStage?.("running");
     execution.phase = "执行";
+    promptSettings = telemetry.sessionSettings;
     execution.beginPrompt(session.sessionId, cwd);
     const startedAt = performance.now();
     const boundaries: MessageBoundary[] = [];

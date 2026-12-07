@@ -523,6 +523,14 @@ export class Store {
     return preferences;
   }
 
+  composerDefaults(projectId: string, toolId: string) {
+    const recent = this.db.prepare(`SELECT settings FROM recent_composer_settings
+      WHERE project_id = ? AND tool_id = ?`).get(projectId, toolId);
+    if (recent) return { settings: JSON.parse(String(recent.settings)), source: "recent" };
+    const { modelId, reasoningEffort } = this.toolPreferences(projectId, toolId);
+    return { settings: { modelId, reasoningEffort }, source: modelId || reasoningEffort ? "project" : "tool" };
+  }
+
   task(taskId: string) {
     const row = this.db.prepare(`SELECT ${TASK_FIELDS} FROM tasks WHERE id = ?`).get(taskId);
     if (!row) throw new RequestError(404, "找不到任务");
@@ -604,6 +612,7 @@ export class Store {
             AND f.branch_session_id IS NULL AS sessionTargetUnconfirmed,
           s.requested_session_id IS NOT NULL AS resumed,
           o.model_id AS modelId, o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions,
+          o.composer_settings AS composerSettings,
           o.timeout_ms AS timeoutMs, a.client_submitted_at AS clientSubmittedAt, a.prompt_sent_at AS promptSentAt,
           m.finished_at AS finishedAt, m.telemetry,
           ${compact ? "NULL" : "m.delivery_evidence"} AS deliveryEvidence,
@@ -642,7 +651,7 @@ export class Store {
         targetSessionId: string | null; conversationSessionId: string | null;
         resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
-        modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null;
+        modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null; composerSettings: 0 | 1 | null;
         timeoutMs: number | null; clientSubmittedAt: string | null; promptSentAt: string | null;
         finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
@@ -666,7 +675,7 @@ export class Store {
       return {
         ...task, version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
-          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, deliveryEvidence,
+          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewPlanJson, reviewJson, verdictJson, ...item }, index) => {
@@ -693,6 +702,7 @@ export class Store {
             telemetry: telemetry === null ? null : JSON.parse(telemetry) as ToolTelemetry,
             deliveryEvidence: body ? body.deliveryEvidence : deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
             sessionOptions: sessionOptions === null ? null : JSON.parse(sessionOptions) as Record<string, string>,
+            ...(composerSettings ? { composerSettings: true } : {}),
             result: body ? body.result : assignmentResult(resultId, resultText, resultMessageBoundaries),
             image: imageName === null ? null : { name: imageName, mimeType: imageMimeType, byteLength: imageByteLength },
             ...(hasMaterial ? { hasMaterial: true } : {}),
@@ -1157,18 +1167,20 @@ export class Store {
         requestedSessionId, forkRootId ? null : resume.resumeFromAssignmentId, forkRootId, forkDeliveredFromId);
     }
     const defaults = options?.review ? undefined : this.toolPreferences(projectId, toolId);
-    const modelId = settings?.modelId ?? (resume ? undefined : defaults?.modelId);
+    const composerSettings = settings?.composerSettings === true;
+    const modelId = settings?.modelId ?? (resume || composerSettings ? undefined : defaults?.modelId);
     const reasoningEffort = settings?.reasoningEffort ??
-      (!resume && modelId === defaults?.modelId ? defaults?.reasoningEffort : undefined);
+      (!resume && !composerSettings && modelId === defaults?.modelId ? defaults?.reasoningEffort : undefined);
     const timeoutMs = defaults?.timeoutMs ?? defaultTimeoutMs;
-    if (modelId || reasoningEffort || timeoutMs || settings?.sessionOptions || options?.collectDiffs || options?.review) {
+    if (modelId || reasoningEffort || timeoutMs || settings?.sessionOptions || composerSettings || options?.collectDiffs || options?.review) {
       this.db.prepare(`
-        INSERT INTO assignment_options (assignment_id, model_id, reasoning_effort, timeout_ms, session_options, collect_diffs)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO assignment_options (assignment_id, model_id, reasoning_effort, timeout_ms, session_options, collect_diffs, composer_settings)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(
         assignmentId, modelId ?? null, reasoningEffort ?? null, timeoutMs ?? null,
         settings?.sessionOptions ? JSON.stringify(settings.sessionOptions) : null,
         options?.collectDiffs ? 1 : 0,
+        composerSettings ? 1 : 0,
       );
     }
     const plan = options?.autoReview;
@@ -1270,17 +1282,18 @@ export class Store {
   assignmentSettings(id: string): AssignmentOptions | undefined {
     const row = this.db.prepare(`
       SELECT model_id AS modelId, reasoning_effort AS reasoningEffort, timeout_ms AS timeoutMs,
-        session_options AS sessionOptions, collect_diffs AS collectDiffs
+        session_options AS sessionOptions, collect_diffs AS collectDiffs, composer_settings AS composerSettings
       FROM assignment_options WHERE assignment_id = ?
     `).get(id) as {
       modelId: string | null; reasoningEffort: string | null; timeoutMs: number | null; sessionOptions: string | null;
-      collectDiffs: 0 | 1;
+      collectDiffs: 0 | 1; composerSettings: 0 | 1;
     } | undefined;
     return row && {
       modelId: row.modelId ?? undefined, reasoningEffort: row.reasoningEffort ?? undefined,
       timeoutMs: row.timeoutMs ?? undefined,
       sessionOptions: row.sessionOptions === null ? undefined : JSON.parse(row.sessionOptions),
       ...(row.collectDiffs ? { collectDiffs: true } : {}),
+      ...(row.composerSettings ? { composerSettings: true } : {}),
     };
   }
 
@@ -1469,9 +1482,19 @@ export class Store {
     });
   }
 
-  recordPromptSent(id: string) {
-    this.db.prepare("UPDATE assignments SET prompt_sent_at = ? WHERE id = ? AND prompt_sent_at IS NULL")
-      .run(new Date().toISOString(), id);
+  recordPromptSent(id: string, observed?: ToolTelemetry["sessionSettings"]) {
+    writeTransaction(this.db, () => {
+      const sent = this.db.prepare("UPDATE assignments SET prompt_sent_at = ? WHERE id = ? AND prompt_sent_at IS NULL")
+        .run(new Date().toISOString(), id);
+      if (!sent.changes || observed?.source !== "ACP") return;
+      const { modelId, reasoningEffort, fastMode } = observed;
+      if (!modelId && !reasoningEffort && !fastMode) return;
+      this.db.prepare(`INSERT INTO recent_composer_settings (project_id, tool_id, settings)
+        SELECT t.project_id, a.tool_id, ? FROM assignments a JOIN tasks t ON t.id = a.task_id
+        WHERE a.id = ? AND ${ordinaryAssignment}
+        ON CONFLICT (project_id, tool_id) DO UPDATE SET settings = excluded.settings`)
+        .run(JSON.stringify({ modelId, reasoningEffort, fastMode }), id);
+    });
   }
 
   prompt(assignment: PromptInput, objective: string) {

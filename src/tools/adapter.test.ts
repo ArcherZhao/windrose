@@ -921,7 +921,7 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
         options: [{ group: "provider", name: "Provider", options: choices(["quick", "think"]) }] },
       { id: "thinking", name:"Thinking", category: "thought_level", type: "select", currentValue: reasoning,
         options: choices(model === "quick" ? ["low"] : ["high", "max"]) },
-      ...(mode === "telemetry" ? [
+      ...(mode === "telemetry" || mode === "speed-resets-effort" ? [
         { id:"fast-mode", name:"Fast", type:"select", currentValue:fast, options:choices(["off","on"]) },
         { id:"mode", name:"权限", type:"select", currentValue:"normal", options:choices(["normal","full"]) },
       ] : []),
@@ -961,7 +961,10 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
           if (params.configId === "provider_model") {
             model = params.value;
             reasoning = model === "quick" ? "low" : "high";
-          } else if (params.configId === "fast-mode") fast = params.value;
+          } else if (params.configId === "fast-mode") {
+            fast = params.value;
+            if (mode === "speed-resets-effort") reasoning = "high";
+          }
           else reasoning = params.value;
         }
         message("配置确认，不属于正文");
@@ -1164,6 +1167,33 @@ test("Hermes 同会话模型与推理控制不进入任务结果", async () => {
   await assert.rejects(runTool(settingsTool("hermes-deferred"), {
     ...options, settings: { modelId: "demo:think" },
   }), /Hermes 未确认已应用所选模型/);
+});
+
+test("输入框派发在最后一次写入后核对具体选项，并在真正发送时报告快照", async t => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-composer-settings-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const log = join(directory, "calls");
+  const settings = { composerSettings: true as const, modelId: "think", reasoningEffort: "max",
+    sessionOptions: { "fast-mode": "on" } };
+  const sent: (ToolTelemetry["sessionSettings"] | undefined)[] = [];
+  await assert.rejects(runTool(settingsTool("speed-resets-effort", log), {
+    ...options, settings, onPromptSent: applied => sent.push(applied),
+  }), /推理强度/);
+  await assert.rejects(runTool(settingsTool("legacy", log), {
+    ...options, settings: { composerSettings: true, modelId: "demo:think" },
+  }), /模型/);
+  assert.doesNotMatch(readFileSync(log, "utf8"), /session\/prompt/);
+  assert.deepEqual(sent, []);
+  await runTool(settingsTool("speed-resets-effort"), {
+    ...options, settings: { ...settings, reasoningEffort: "high" }, onPromptSent: applied => sent.push(applied),
+  });
+  await runTool(settingsTool("native"), {
+    ...options, settings: { composerSettings: true }, onPromptSent: applied => sent.push(applied),
+  });
+  assert.deepEqual(sent, [
+    { source: "ACP", modelId: "think", reasoningEffort: "high", fastMode: "on" },
+    { source: "ACP", modelId: "quick", reasoningEffort: "low" },
+  ]);
 });
 
 test("旧版接口未确认的模型切换和疑似凭据的设置不会被记录", async () => {

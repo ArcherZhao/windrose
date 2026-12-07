@@ -10,6 +10,7 @@
 | GET /api/queue/needs-check | 使用上一批的 `nextCursor` 获取下一批待核对派发。 |
 | GET /api/queue/session | 按 `toolId`、`sessionId` 查询指定会话的占用状态。 |
 | GET /api/sessions | 需提供 projectId 和 toolId，可附 cursor。返回当前项目目录中该工具列出的会话，含 sessionId、可用的标题和更新时间，以及可选的 nextCursor。 |
+| GET /api/composer-defaults | 需提供 projectId 和 toolId。返回 `settings` 及来源 `recent`、`project` 或 `tool`，读取时不启动工具。 |
 | GET /api/tool-options | 需提供 projectId 和 toolId，可附 modelId。返回当前工具的 `model` 和所选模型的 `reasoning`，每项含 `currentValue` 和 `choices`，无法提供时为 `null`。 |
 | GET /api/tools/{id}/status | 提供 projectId 可查看当前项目的派发状态、历史和项目默认配置。工具原生探测结果可复用 60 秒，附带采集时间。手动刷新传 refresh=1。指标附来源，区分读取成功、未提供入口、无数据与失败。 |
 | POST /api/tools/{id}/preferences | projectId 与可选 modelId、reasoningEffort、timeoutMs。timeoutMs 控制会话准备时限。替换该项目工具的 Windrose 默认配置。与派发一样保存幂等回执。 |
@@ -39,7 +40,9 @@
 
 两类派发命令均可附 `modelId` 和 `reasoningEffort`。工作机随派发保存适用的选项，在实际会话中先应用模型，再按该模型可用的选项应用推理强度，然后发送正文。设置失败时保留原因。续聊未指定设定时，沿用原会话配置。任务详情返回派发保存的选项。
 
-工具中心保存的默认值在入队时固化到派发。模型和推理强度默认值仅用于新开会话和结果交接。显式选择其他模型时，使用该模型自带的默认强度，除非派发同时指定强度。工具公布的快速档和协作模式可通过 `sessionOptions` 显式指定。工作机在投递正文前核验可选值。
+支持 `capabilities.composerSettings` 的工作机优先读取该项目和工具最近一次普通派发投递正文时确认的设置。没有记录时读取工具中心保存的初始值。Web 派发使用 `application/vnd.windrose.composer-settings+json` 并附 `composerSettings: true`，将本轮显示的具体设置固化到派发。未指定的项由实际会话决定。工作机应用设置后、发送正文前核对具体值，无法确认时保留派发和原因。续聊默认值取自目标会话。工具公布的快速档和协作模式可通过 `sessionOptions` 指定。
+
+未附 `composerSettings` 的派发按原接口解析默认值。工具中心保存的模型和推理强度用于新开会话和结果交接。显式选择其他模型时，使用该模型自带的默认强度，除非派发同时指定强度。
 
 派发统计只汇集 Windrose 记录。上下文占用保存最后一个有效快照。轮次用量与 Hermes 会话累计用量保留各自口径，界面可同时展示首段输出时间、工具调用数和适配器报告的会话费用。账单、账号状态、提供商额度和 Hermes 原生历史从对应工具单独读取。账户与原生配置管理的覆盖详情见[工具能力清单](tool-capability-inventory.md)。
 

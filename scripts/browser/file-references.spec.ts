@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, type Page } from "@playwright/test";
-import { instructionPartLimit, instructionPartsMediaType, projectFileReferenceLimit } from "../../src/instruction-parts.ts";
+import { composerSettingsMediaType, instructionPartLimit, instructionPartsMediaType, projectFileReferenceLimit } from "../../src/instruction-parts.ts";
 import { projectId, test } from "./fixtures.ts";
 import { input, isBoundRequest, send } from "./helpers.ts";
 
@@ -59,7 +59,7 @@ test("行内文件引用可整体删除和撤销，恢复草稿后仍按结构�
   await send(page).click();
   const response = await submission;
   expect(response.status()).toBe(201);
-  expect(response.request().headers()["content-type"]).toBe(instructionPartsMediaType);
+  expect(response.request().headers()["content-type"]).toBe(composerSettingsMediaType);
   expect(response.request().postDataJSON()).toMatchObject({ instruction, instructionParts, fileReferenceBinding });
   const { taskId } = await response.json();
   const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
@@ -272,12 +272,13 @@ test("旧工作机拒绝结构化请求后保留文件引用，用户可明确�
     if (!downgraded) return route.fulfill({ response });
     const json = await response.json();
     delete json.capabilities.projectFileReferences;
+    delete json.capabilities.composerSettings;
     return route.fulfill({ response, json });
   });
   await page.route("**/api/tasks", async route => {
     const mediaType = route.request().headers()["content-type"];
     mediaTypes.push(mediaType);
-    if (mediaType === instructionPartsMediaType) {
+    if (mediaType === composerSettingsMediaType) {
       downgraded = true;
       return route.fulfill({ status: 415, json: { error: "需要 application/json 请求" } });
     }
@@ -291,14 +292,14 @@ test("旧工作机拒绝结构化请求后保留文件引用，用户可明确�
   await pending.getByRole("button", { name: "取回派发草稿" }).click();
   await expect(fileToken(page)).toHaveText(path);
   await expect(send(page)).toBeDisabled();
-  expect(mediaTypes).toEqual([instructionPartsMediaType]);
+  expect(mediaTypes).toEqual([composerSettingsMediaType]);
 
   await page.getByRole("button", { name: "将文件引用转为路径文字" }).click();
   await expect(fileToken(page)).toHaveCount(0);
   await expect(input(page)).toHaveText(instruction);
   await send(page).click();
   await expect(page).toHaveURL(/\?task=/);
-  expect(mediaTypes).toEqual([instructionPartsMediaType, "application/json"]);
+  expect(mediaTypes).toEqual([composerSettingsMediaType, "application/json"]);
   await page.unrouteAll({ behavior: "wait" });
 });
 

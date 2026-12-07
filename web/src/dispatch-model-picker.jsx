@@ -139,7 +139,35 @@ function FastModeButton({ enabled, disabled, detail, onClick }) {
   </button>;
 }
 
-export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
+function useNewSessionDefaults({ api, projectId, toolId, enabled }) {
+  const [defaults, setDefaults] = useState(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let request;
+    const query = new URLSearchParams({ projectId, toolId });
+    const refresh = () => {
+      if (document.hidden || request) return;
+      const controller = new AbortController();
+      request = controller;
+      api(`/api/composer-defaults?${query}`, { signal: controller.signal }).then(data => {
+        if (!controller.signal.aborted) setDefaults(data);
+      }, () => {
+        if (!controller.signal.aborted) setDefaults(previous => previous ?? { unavailable: true });
+      }).finally(() => { request = undefined; });
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      request?.abort();
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [api, projectId, toolId, enabled]);
+  return enabled ? defaults : null;
+}
+
+export function ModelPicker({ projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
   feedbackStore, task, sessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
@@ -150,11 +178,16 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   const [reasoningEffort, setReasoningEffort] = useState(choice?.reasoningEffort ?? initialSettings?.reasoningEffort ?? "");
   const [extraValues, setExtraValues] = useState(choice?.extraValues ?? initialSettings?.sessionOptions ?? {});
   const [retry, retryCatalog] = useState(0);
+  const [skipDefaults, setSkipDefaults] = useState(() => composerSettings &&
+    (choice?.skipDefaults ?? (initialSettings?.skipDefaults === true || initialSettings?.composerSettings === true)));
   const { settings, usage, checkingSession, sessionBusy, guardedModelId, refreshSession } = useComposerTelemetry({ feedbackStore, task, toolId, sessionId,
     pendingAssignmentId, projectId, canReadSessionTelemetry, pollWhileVisible, subscribe });
-  const catalogModelId = modelId || (resuming ? settings?.modelId : null);
+  const defaults = useNewSessionDefaults({ api, projectId, toolId, enabled: composerSettings && !resuming && !skipDefaults });
+  const baseline = skipDefaults ? undefined : resuming ? settings : defaults?.settings;
+  const baselineModelId = composerSettings ? baseline?.modelId : resuming ? settings?.modelId : undefined;
+  const catalogModelId = modelId || baselineModelId;
   const query = new URLSearchParams({ projectId, toolId });
-  if (!resuming) query.set("useProjectDefaults", "1");
+  if (!resuming && !composerSettings) query.set("useProjectDefaults", "1");
   const baseCatalogQuery = query.toString();
   if (catalogModelId) query.set("modelId", catalogModelId);
   const catalogQuery = query.toString();
@@ -169,9 +202,10 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   const needsModel = resuming && !catalogModelId;
   const chosenExtras = useMemo(() => Object.entries(extraValues).filter(([, value]) => value), [extraValues]);
   const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
-  const validatingInheritedSettings = resuming && !modelId && explicitSettings;
+  const validatingInheritedSettings = !composerSettings && resuming && !modelId && explicitSettings;
   const expectedSessionModelId = validatingInheritedSettings ? guardedModelId : undefined;
-  const waitingToPrefetch = checkingSession && !modelId && !open;
+  const loadingDefaults = composerSettings && !resuming && !defaults && !skipDefaults;
+  const waitingToPrefetch = (checkingSession || loadingDefaults) && !modelId && !open;
   const selectionLabels = useMemo(() => {
     const saved = modelChoices.get(draftKey);
     const previous = saved?.scope === scope ? saved : null;
@@ -191,16 +225,16 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   }, [modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras]);
 
   useLayoutEffect(() => {
-    if (modelId || reasoningEffort || chosenExtras.length) {
-      modelChoices.set(draftKey, { scope, modelId, reasoningEffort, extraValues, labels: selectionLabels });
+    if (modelId || reasoningEffort || chosenExtras.length || skipDefaults) {
+      modelChoices.set(draftKey, { scope, modelId, reasoningEffort, extraValues, skipDefaults, labels: selectionLabels });
     } else {
       modelChoices.delete(draftKey);
     }
-  }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues, chosenExtras, selectionLabels]);
+  }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues, chosenExtras, skipDefaults, selectionLabels]);
 
   useLayoutEffect(() => {
-    onDraftSettings?.({ scope, modelId, reasoningEffort, expectedSessionModelId, sessionOptions: extraValues });
-  }, [onDraftSettings, scope, modelId, reasoningEffort, expectedSessionModelId, extraValues]);
+    onDraftSettings?.({ scope, modelId, reasoningEffort, expectedSessionModelId, sessionOptions: extraValues, skipDefaults });
+  }, [onDraftSettings, scope, modelId, reasoningEffort, expectedSessionModelId, extraValues, skipDefaults]);
 
   useEffect(() => {
     if (busy || waitingToPrefetch) return;
@@ -244,21 +278,32 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   }, [api, modelCatalogs, baseCatalogQuery, catalogQuery, open, busy, explicitSettings, retry, waitingToPrefetch, catalogGeneration]);
 
   function chooseModel(value) {
+    setSkipDefaults(false);
     setModelId(value);
     setReasoningEffort("");
-    setExtraValues(previous => previous["fast-mode"] ? { "fast-mode": previous["fast-mode"] } : {});
+    setExtraValues(previous => !composerSettings && previous["fast-mode"] ? { "fast-mode": previous["fast-mode"] } : {});
   }
 
   const defaultLabel = resuming ? "当前" : "默认";
   const changingSessionModel = resuming && modelId && modelId !== settings?.modelId;
-  const observedModel = resuming ? settings?.modelId : catalog?.model?.currentValue;
-  const observedReasoning = resuming && !changingSessionModel ? settings?.reasoningEffort
-    : catalog?.projectReasoningEffort || reasoning?.currentValue;
+  const changingModel = Boolean(modelId && modelId !== baselineModelId);
+  const useCatalogDefaults = !skipDefaults &&
+    (changingModel || (!resuming && (defaults?.source === "project" || defaults?.source === "tool")));
+  const observedModel = composerSettings
+    ? baselineModelId ?? (!resuming && !modelId && useCatalogDefaults ? catalog?.model?.currentValue : undefined)
+    : resuming ? settings?.modelId : catalog?.model?.currentValue;
+  const observedReasoning = composerSettings
+    ? ((!changingModel ? baseline?.reasoningEffort : undefined) ?? (useCatalogDefaults ? reasoning?.currentValue : undefined))
+    : resuming && !changingSessionModel ? settings?.reasoningEffort : catalog?.projectReasoningEffort || reasoning?.currentValue;
   const speed = extras.find(item => item.id === "fast-mode");
   const explicitSpeed = extraValues["fast-mode"];
-  const speedValue = explicitSpeed || (resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue);
+  const observedSpeed = composerSettings
+    ? ((!changingModel ? baseline?.fastMode : undefined) ?? (useCatalogDefaults ? speed?.currentValue : undefined))
+    : resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue;
+  const speedValue = explicitSpeed || observedSpeed;
   const binarySpeed = speed?.choices.length === 2 && optionAllows(speed, "on") && optionAllows(speed, "off");
-  const canSwitchSpeed = Boolean(!needsModel && binarySpeed);
+  const useSpeedToggle = binarySpeed && (!composerSettings || speedValue === "on" || speedValue === "off");
+  const canSwitchSpeed = Boolean(!needsModel && useSpeedToggle);
   const fastEnabled = speedValue === "on" && (binarySpeed || !catalog);
   const invalidModel = Boolean(modelId && catalog && !optionAllows(catalog.model, modelId));
   const invalidReasoning = Boolean(reasoningEffort && catalog && !optionAllows(reasoning, reasoningEffort));
@@ -267,7 +312,7 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   const invalidSettings = invalidModel || invalidReasoning || invalidExtras.length > 0;
   const unconfirmedInheritedModel = validatingInheritedSettings && !checkingSession &&
     (!guardedModelId || guardedModelId !== settings?.modelId);
-  const validation = !explicitSettings ? "" : validatingInheritedSettings && sessionBusy
+  const validation = composerSettings || !explicitSettings ? "" : validatingInheritedSettings && sessionBusy
     ? "请等当前会话派发结束，再发送自选档位。"
     : unconfirmedInheritedModel ? "无法确认当前会话模型。请核对会话、选择模型或恢复沿用。"
     : !catalog || (checkingSession && !modelId)
@@ -277,18 +322,26 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
   useLayoutEffect(() => {
     onValidation({ scope, message: validation });
   }, [onValidation, scope, validation]);
-  const missingValue = catalog ? "工具未上报" : loading ? "读取中" : "未识别";
+  const usingToolSettings = skipDefaults && !explicitSettings;
+  const missingValue = usingToolSettings ? "由工具决定"
+    : !modelId && (loadingDefaults || defaults?.unavailable) ? defaults?.unavailable ? "默认设置未读到" : "读取中"
+      : catalog ? "工具未上报" : loading ? "读取中" : "未识别";
   const observedModelLabel = optionLabel(models, observedModel) || observedModel;
   const defaultModelLabel = [defaultLabel, (resuming || !modelId) && observedModelLabel].filter(Boolean).join(" · ");
   const observedReasoningLabel = optionLabel(reasoning, observedReasoning) || observedReasoning;
-  const modelLabel = modelId ? selectionLabels.model ?? modelId : observedModelLabel || (resuming ? "当前模型" : "默认模型");
+  const modelLabel = usingToolSettings ? "工具当前设置"
+    : modelId ? selectionLabels.model ?? modelId : observedModelLabel || (resuming ? "当前模型" : "默认模型");
   const reasoningValue = reasoningEffort || observedReasoning;
   const reasoningLabel = reasoningEffort ? selectionLabels.reasoning ?? reasoningEffort : observedReasoningLabel;
   const reasoningShort = shortReasoning(reasoningValue, reasoningLabel);
   const customSpeedLabel = speed && !binarySpeed && speedValue ? optionLabel(speed, speedValue) ?? speedValue : null;
   const dispatchOptionLabels = [customSpeedLabel && `速度 ${customSpeedLabel}`,
+    composerSettings && !speed && speedValue && `速度 ${speedValue === "on" ? "快速" : speedValue === "off" ? "普通" : speedValue}`,
     ...chosenExtras.filter(([id]) => id !== "fast-mode").map(([id]) => selectionLabels.extras[id])].filter(Boolean);
-  const label = ["模型与推理", `推理 ${reasoningLabel || missingValue}`, modelLabel, ...dispatchOptionLabels].join(" · ");
+  const fastModeSummary = composerSettings && binarySpeed
+    ? `快速模式 ${speedValue === "on" ? "开启" : speedValue === "off" ? "关闭" : speedValue || missingValue}` : null;
+  const label = ["模型与推理", `推理 ${reasoningLabel || missingValue}`, modelLabel, fastModeSummary, ...dispatchOptionLabels]
+    .filter(Boolean).join(" · ");
   const speedDetail = canSwitchSpeed
     ? optionLabel(speed, speedValue) || (!speedValue ? "工具未上报" : undefined)
     : (speedValue || speed || catalog) ? "未识别" : missingValue;
@@ -297,12 +350,22 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
     setOverlay(null);
     if (restoreFocus) trigger.current?.focus({ preventScroll: true });
   }
+  function pinModelForOption() {
+    const optionModel = observedModel ?? (!resuming ? catalog?.model?.currentValue : undefined);
+    if (composerSettings && !modelId && optionModel) setModelId(optionModel);
+  }
   function changeFastMode(enabled) {
+    pinModelForOption();
     setExtraValues(previous => ({ ...previous, "fast-mode": enabled ? "on" : "off" }));
     close(true);
   }
+  function toggleToolSettings() {
+    chooseModel("");
+    setSkipDefaults(!usingToolSettings);
+  }
   function resetUnavailableSettings() {
     if (!catalog || invalidModel || needsModel || unconfirmedInheritedModel) {
+      setSkipDefaults(false);
       setModelId("");
       setReasoningEffort("");
       setExtraValues({});
@@ -311,6 +374,12 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
     if (invalidReasoning) setReasoningEffort("");
     setExtraValues(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !invalidExtras.includes(id))));
   }
+
+  const dispatchModel = modelId || (composerSettings ? observedModel : undefined);
+  const dispatchEffort = reasoningEffort || (composerSettings ? observedReasoning : undefined);
+  const dispatchExtras = composerSettings && !explicitSpeed && observedSpeed
+    ? [...chosenExtras, ["fast-mode", observedSpeed]] : chosenExtras;
+  const canChangeDefaults = composerSettings && (usingToolSettings || dispatchModel || dispatchEffort || dispatchExtras.length > 0);
 
   return <div className="model-picker">
     <button ref={trigger} type="button" className="model-picker-toggle" aria-expanded={open}
@@ -328,16 +397,16 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
       onClick={() => changeFastMode(false)} />}
     {statusHost && validation && createPortal(<span role="status">{validation}</span>, statusHost)}
     {contextHost && context && createPortal(<ComposerContextProgress context={context} />, contextHost)}
-    {modelId && <input type="hidden" name="modelId" value={modelId} />}
-    {reasoningEffort && <input type="hidden" name="reasoningEffort" value={reasoningEffort} />}
+    {dispatchModel && <input type="hidden" name="modelId" value={dispatchModel} />}
+    {dispatchEffort && <input type="hidden" name="reasoningEffort" value={dispatchEffort} />}
     {expectedSessionModelId && <input type="hidden" name="expectedSessionModelId" value={expectedSessionModelId} />}
-    {chosenExtras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
+    {dispatchExtras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
     {open && <ComposerPopover anchor={trigger} aboveAnchor={editorAnchor} id={panelId} label="模型与推理设置" kind="model"
       className="model-picker-panel" onClose={close}>
       <div className="model-panel-header">
         <strong>模型与推理</strong>
         <div className="model-panel-actions">
-          {!fastEnabled && binarySpeed && <FastModeButton enabled={false} disabled={busy || !canSwitchSpeed} detail={speedDetail}
+          {!fastEnabled && useSpeedToggle && <FastModeButton enabled={false} disabled={busy || !canSwitchSpeed} detail={speedDetail}
             onClick={() => changeFastMode(true)} />}
           <button type="button" className="quiet composer-popover-close" aria-label="关闭模型设置"
             onClick={() => close(true)}>关闭</button>
@@ -347,16 +416,24 @@ export function ModelPicker({ projectId, toolId, resuming, busy, draftKey, scope
         {models && <ConfigurationSelect label="模型" option={models} value={modelId} disabled={busy}
           defaultLabel={defaultModelLabel} onChange={chooseModel} />}
         {reasoning && <ReasoningOptions option={reasoning} value={reasoningEffort} disabled={busy}
-          needsModel={needsModel} onChange={setReasoningEffort} observedValue={observedReasoning}
+          needsModel={needsModel} onChange={value => { if (value) pinModelForOption(); setReasoningEffort(value); }}
+          observedValue={observedReasoning}
           defaultLabel={changingSessionModel ? "默认" : defaultLabel} />}
-        {extras.filter(item => item.id !== "fast-mode" || !binarySpeed).map(item => <ConfigurationSelect key={item.id}
+        {extras.filter(item => item.id !== "fast-mode" || !useSpeedToggle).map(item => <ConfigurationSelect key={item.id}
           label={extraOptionLabels[item.id] ?? item.label} option={item}
-          value={extraValues[item.id] ?? ""} defaultLabel={defaultLabel} disabled={busy || needsModel}
-          onChange={value => setExtraValues(previous => ({ ...previous, [item.id]: value }))} />)}
+          value={extraValues[item.id] ?? ""}
+          defaultLabel={item.id === "fast-mode" && composerSettings
+            ? observedSpeed ? `${defaultLabel} · ${optionLabel(item, observedSpeed) ?? observedSpeed}` : "由工具决定"
+            : defaultLabel}
+          disabled={busy || needsModel}
+          onChange={value => { if (value) pinModelForOption(); setExtraValues(previous => ({ ...previous, [item.id]: value })); }} />)}
       </div>}
       {unconfirmedInheritedModel && sessionId && canReadSessionTelemetry &&
         <button type="button" className="quiet" disabled={busy} onClick={refreshSession}>重新核对会话</button>}
-      {(invalidSettings || (validation && (entry?.error || needsModel || unconfirmedInheritedModel))) && <button type="button" className="quiet" disabled={busy}
+      {canChangeDefaults && <button type="button" className="quiet" disabled={busy} onClick={toggleToolSettings}>
+        {usingToolSettings ? "恢复继承设置" : "使用工具当前设置"}
+      </button>}
+      {(!composerSettings && (invalidSettings || (validation && (entry?.error || needsModel || unconfirmedInheritedModel)))) && <button type="button" className="quiet" disabled={busy}
         onClick={resetUnavailableSettings}>恢复可用设置</button>}
       {loading ? <p className="muted" role="status">正在读取可用选项…</p> : entry?.error ? <div className="model-picker-error">
         <p className="muted" role="alert">{entry.error.message || "读取工具选项失败"}</p>

@@ -16,7 +16,8 @@ import { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions, ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
 import { MemoryWriteService } from "../memory/write-service.ts";
 import { acquireProcessLock } from "../process-lock.ts";
-import { instructionPartsMediaType, projectFilePaths, sameFileReferenceBinding, type FileReferenceBinding } from "../instruction-parts.ts";
+import { composerSettingsMediaType, instructionPartsMediaType, projectFilePaths, sameFileReferenceBinding,
+  type FileReferenceBinding } from "../instruction-parts.ts";
 import { FileReferenceBindingChanged, identifyFileReferenceDirectory, ProjectFileReferenceError, readInstructionParts, resolveProjectFileReferences,
   type FileReferenceInput } from "../project-file-references.ts";
 import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
@@ -209,6 +210,20 @@ function readPreferences(input: Record<string, unknown>): ToolPreferences {
   return { modelId, reasoningEffort, timeoutMs: timeoutMs as number | undefined };
 }
 
+function mediaType(request: FastifyRequest) {
+  return request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+}
+
+function readDispatchSettings(request: FastifyRequest, input: Record<string, unknown>, preview: boolean): DispatchSettings {
+  if (Object.hasOwn(input, "composerSettings") && input.composerSettings !== true) {
+    throw new RequestError(400, "无效的 composerSettings");
+  }
+  if (!preview && (input.composerSettings === true) !== (mediaType(request) === composerSettingsMediaType)) {
+    throw new RequestError(415, "输入框派发需要匹配的设置协议", "COMPOSER_SETTINGS_MEDIA_TYPE_REQUIRED");
+  }
+  return { ...readSettings(input), ...(input.composerSettings === true ? { composerSettings: true } : {}) };
+}
+
 function available(tool: Tool) {
   const { command } = tool;
   const candidates = command.includes("/") ? [command] : (tool.env?.PATH ?? process.env.PATH ?? "").split(":")
@@ -331,7 +346,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     bodyLimit: 512 * 1024,
     serverFactory: dev && (handler => dev.createServer(handler, isPrivateWorkstationFile)),
   });
-  app.addContentTypeParser(instructionPartsMediaType, { parseAs: "string" }, app.getDefaultJsonParser("error", "error"));
+  app.addContentTypeParser([instructionPartsMediaType, composerSettingsMediaType],
+    { parseAs: "string" }, app.getDefaultJsonParser("error", "error"));
   const remoteRequests = new WeakSet<IncomingMessage>();
   let remoteListener: ReturnType<typeof createHttpsServer> | undefined;
   if (remote) {
@@ -656,7 +672,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (isImageUploadRoute(route)) {
         if (!isInputImageMimeType(contentType)) throw new RequestError(415, "仅支持 PNG 或 JPEG 截图");
       } else if (!/^application\/json(?:\s*;|$)/i.test(contentType ?? "") &&
-        contentType?.split(";", 1)[0]?.trim().toLowerCase() !== instructionPartsMediaType) {
+        ![instructionPartsMediaType, composerSettingsMediaType].includes(mediaType(request) ?? "")) {
         throw new RequestError(415, "需要 application/json 请求");
       }
     }
@@ -844,7 +860,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, projectFileReferences: true, ...(memory ? {
+      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } } : {}),
@@ -1213,6 +1229,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   });
 
+  app.get<{ Querystring: Record<string, unknown> }>("/api/composer-defaults", async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    requireTrustedRead(request);
+    const project = projects.requireActive(text(request.query.projectId, "projectId", 128));
+    const tool = requireTool(text(request.query.toolId, "toolId", 128));
+    return store.composerDefaults(project.id, tool.id);
+  });
+
   app.get<{ Querystring: Record<string, unknown> }>("/api/tool-options", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
@@ -1327,7 +1351,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(400, "新任务可以选择已有会话，派发记录与结果来源限当前任务");
     }
     const session = sessionId ? { sessionId } : {};
-    const settings = readSettings(value);
+    const settings = readDispatchSettings(request, value, Boolean(preview));
     const action = () => {
       const project = projectForFileReferences(projectId, fileReferenceInput?.fileReferenceBinding, true);
       const tool = requireTool(toolId);
@@ -1397,7 +1421,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const material = mode === "material" ? readHandoffMaterial(value.material) : undefined;
     const session = sessionId ? { sessionId } : resumeFromAssignmentId ? { resumeFromAssignmentId }
       : forkFromAssignmentId ? { forkFromAssignmentId } : {};
-    const settings = readSettings(value);
+    const settings = readDispatchSettings(request, value, Boolean(preview));
     const target = assignmentPath(id, mode) + dispatchSuffix(variant);
     let recentScopes: ReturnType<typeof sessionScopes> | undefined;
     let recentUnverified = false;
