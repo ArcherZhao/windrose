@@ -304,7 +304,8 @@ memoryReviewTest("自动审稿和上下文同时降级时分别确认，取回�
   await send(page).click();
   const response = await posted;
   expect(response.status()).toBe(201);
-  expect(response.request().postDataJSON()).toEqual({ projectId, toolId: "fixture", instruction: "保留双降级草稿" });
+  expect(response.request().postDataJSON()).toEqual({ projectId, toolId: "fixture", instruction: "保留双降级草稿",
+    clientSubmittedAt: expect.any(String) });
   expect(posts).toBe(1);
 });
 

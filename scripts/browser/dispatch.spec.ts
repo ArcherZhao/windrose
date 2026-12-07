@@ -465,20 +465,24 @@ for (const failure of [
     const taskId = await createDeliveredTask(origin, request, "验证默认续聊 pending-session");
     const path = `/api/tasks/${taskId}/assignments/recent`;
     const original = Promise.withResolvers<{ key: string; body: object }>();
+    const submittedAt = "2026-12-07T04:03:02.000Z";
     let posts = 0;
-    await page.route(url => isBoundRequest(url, path), route => {
+    await page.route(url => isBoundRequest(url, path), async route => {
       if (++posts === 1) {
         original.resolve({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
         return route.abort("timedout");
       }
+      expect(route.request().postDataJSON()).toEqual((await original.promise).body);
       return route.fulfill(failure);
     });
 
     await page.goto(`${origin}/?task=${taskId}`);
     await input(page).fill("核对迟到的续聊回执");
+    await page.clock.setFixedTime(new Date(submittedAt));
     await page.getByRole("button", { name: "发送消息", exact: true }).click();
     const pending = page.getByRole("region", { name: "待核对提交" });
     await expect(pending).toContainText("受理状态未知");
+    await page.clock.setFixedTime(new Date("2026-12-07T04:04:05.000Z"));
     await pending.getByRole("button", { name: "重试原请求" }).click();
     await expect(page.getByRole("alert")).toContainText("原请求仍待核对");
     if (failure.status === 503) await expect(page.getByRole("alert")).toContainText("暂时无法确认会话恢复能力");
@@ -486,12 +490,15 @@ for (const failure of [
     await expect(page.locator("#dispatch .send-button")).toBeDisabled();
 
     const delayed = await original.promise;
+    expect(delayed.body).toHaveProperty("clientSubmittedAt", submittedAt);
     const accepted = await request.post(origin + path, { headers: { "Idempotency-Key": delayed.key }, data: delayed.body });
     expect(accepted.status()).toBe(201);
     await pending.getByRole("button", { name: "核对回执" }).click();
     await expect(pending).toHaveCount(0);
     await expect(input(page)).toHaveText("");
-    expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
+    const rows = await taskAssignments(origin, request, taskId);
+    expect(rows).toHaveLength(2);
+    expect(rows.at(-1).clientSubmittedAt).toBe(submittedAt);
   });
 }
 

@@ -31,8 +31,8 @@ function resultParts(result) {
   return result.messageBoundaries.map(({ id, start, end }) => ({ type: "text", id, start, text: result.text.slice(start, end) }));
 }
 
-function deliveredParts(parts, messages) {
-  const delivered = [];
+function deliveredTimeline(parts, messages, showActivities) {
+  const timeline = showActivities ? [] : null;
   let observedEnd = 0;
   let messageIndex = 0;
   for (const part of parts) {
@@ -40,16 +40,16 @@ function deliveredParts(parts, messages) {
       const previous = messages[messageIndex - 1];
       // A single Markdown document cannot be split at an activity without changing its meaning.
       if (previous && observedEnd < previous.start + previous.text.length) return null;
-      delivered.push(part);
+      timeline?.push(part);
     } else if (part.type === "text") {
       observedEnd += part.text.length;
-      // Anchor each complete message at its first observed text, even if activities split its preview.
       while (messageIndex < messages.length && messages[messageIndex].start < observedEnd) {
-        delivered.push(messages[messageIndex++]);
+        timeline?.push(messages[messageIndex]);
+        messageIndex++;
       }
     }
   }
-  return [...delivered, ...messages.slice(messageIndex)];
+  return timeline ? [...timeline, ...messages.slice(messageIndex)] : messages;
 }
 
 function renderMessageParts(parts, streaming) {
@@ -80,26 +80,35 @@ function ResultSource({ result, renderText, defaultOpen }) {
 
 export function DispatchMessages({ store, taskId, assignmentId, live, result, sourceMatch, renderSourceText }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  const [processOpen, setProcessOpen] = useState(false);
   const preview = feedback?.preview;
-  let parts = feedback?.parts ?? (preview ? [{ type: "text", id: "legacy", text: preview }] : []);
+  const parts = feedback?.parts ?? (preview ? [{ type: "text", id: "legacy", text: preview }] : []);
   const observed = result && parts.filter(part => part.type === "text").map(part => part.text).join("");
   const messages = result && resultParts(result);
-  const delivered = result?.text.startsWith(observed) && deliveredParts(parts, messages);
+  const delivered = result?.text.startsWith(observed) ? deliveredTimeline(parts, messages, processOpen) : null;
   const showSeparateResult = Boolean(result && !delivered);
-  if (delivered) parts = delivered;
-
-  if (!parts.length && !feedback?.stale && !feedback?.activity) return null;
-  const resultAnchor = result ? `result-${result.resultId}` : undefined;
-  return <div className="dispatch-messages" id={showSeparateResult ? undefined : resultAnchor}>
-    {!feedback?.parts && (live || result) && <ToolActivity activity={feedback?.activity} recent />}
-    {renderMessageParts(parts, live)}
+  const recentActivity = !feedback?.parts && feedback?.activity;
+  const processNotes = recentActivity || feedback?.activitiesTruncated || feedback?.truncated && !result;
+  const hasProcess = (delivered ? parts.some(part => part.type === "data-activity") : parts.length > 0) || processNotes;
+  const process = (live || processOpen) && (!delivered || processNotes) && <>
+    {recentActivity && <ToolActivity activity={recentActivity} recent />}
+    {!delivered && renderMessageParts(parts, live)}
     {!result && feedback?.truncated && <p className="muted">预览已截断，完成后查看完整结果。</p>}
     {feedback?.activitiesTruncated && <p className="muted">工具活动已截断。</p>}
+  </>;
+  if (!result && !hasProcess && !(live && feedback?.stale)) return null;
+  const resultAnchor = result ? `result-${result.resultId}` : undefined;
+  return <div className="dispatch-messages" id={showSeparateResult ? undefined : resultAnchor}>
+    {hasProcess && (live ? process : <details className="message-process"
+      onToggle={event => setProcessOpen(event.currentTarget.open)}>
+      <summary>过程消息</summary>
+      {process && <div className="dispatch-messages">{process}</div>}
+    </details>)}
     {live && feedback?.stale && <p className="muted" role="status">连接中断，当前内容可能滞后。</p>}
-    {showSeparateResult && <div className="dispatch-messages" id={resultAnchor}>
+    {result && (showSeparateResult ? <div className="dispatch-messages" id={resultAnchor}>
       <p className="muted">正式结果</p>
       {renderMessageParts(messages, false)}
-    </div>}
+    </div> : renderMessageParts(delivered, false))}
     {result && <ResultSource key={sourceMatch} result={result} renderText={renderSourceText} defaultOpen={Boolean(sourceMatch)} />}
   </div>;
 }

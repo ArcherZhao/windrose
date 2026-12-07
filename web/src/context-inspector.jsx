@@ -191,7 +191,7 @@ export function ContextHistory({ api, taskId, assignmentId, state, access }) {
   }, [open, state]);
   const data = result?.data;
   return <details className="memory-history" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>本轮上下文{data && ` · ${sendLabels[data.sendStatus] ?? sendLabels.unknown}`}</summary>
+    <summary>查看冻结正文{data && ` · ${sendLabels[data.sendStatus] ?? sendLabels.unknown}`}</summary>
     {open && (!result ? <p role="status">正在读取冻结正文…</p>
       : result.error ? <div><p role="alert">{result.error.message}</p>
         <button type="button" className="quiet" onClick={() => setRetry(value => value + 1)}>重新读取</button></div>

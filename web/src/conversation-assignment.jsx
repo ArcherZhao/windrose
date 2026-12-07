@@ -1,6 +1,7 @@
 import React, { useContext, useRef } from "react";
 import ArrowRight from "lucide-react/icons/arrow-right";
 import ClipboardCheck from "lucide-react/icons/clipboard-check";
+import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
 import Quote from "lucide-react/icons/quote";
 import { Bubble, Message, MessageContent } from "./ai-elements.jsx";
@@ -11,7 +12,6 @@ import { MessageFooter } from "./components/ui/message.tsx";
 import { DispatchApproval, DispatchFailureStage, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
-import { ContextHistory } from "./context-inspector.jsx";
 import { CopyHandoffMaterial, HandoffHistory } from "./handoff-preview.jsx";
 import { ManualReview, ReviewHeader, ReviewPlan, VerdictControls } from "./review-controls.jsx";
 import { ReplyAction } from "./message-actions.jsx";
@@ -34,9 +34,23 @@ function highlightMatch(text, query) {
   return <>{text.slice(0, index)}<mark>{text.slice(index, end)}</mark>{text.slice(end)}</>;
 }
 
+const messageTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium", hour12: false });
+
+function Timestamp({ label, value }) {
+  return <span>{label} <time dateTime={value}>{messageTime.format(new Date(value))}</time></span>;
+}
+
+function executionDuration(ms) {
+  const seconds = Math.floor(ms / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  if (seconds < 60) return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 1 }).format(ms / 1000) + " 秒";
+  return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
+}
+
 export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, canQuote, onQuote, selectionFor, onResume, onSubmit, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, cancellingPath, cancelDisabled, dispatchUnavailable,
-  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, memoryAccess,
+  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate,
   reviewEnabled, reviewDefaults, reviewTools, reviewSource, reviewSubmit, reviseFromReview }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
@@ -45,6 +59,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
   const statusBadge = <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} />;
   const quoteRange = useRef(null);
   const succeeded = item.state === "succeeded";
+  const elapsed = Date.parse(item.finishedAt) - Date.parse(item.startedAt);
   const showUsage = !item.cancelledAt && (item.telemetry || ["succeeded", "failed", "interrupted"].includes(item.state));
   const usage = showUsage && <MessageUsage><UsageSummary telemetry={item.telemetry} /></MessageUsage>;
   const replyActions = menu => <MessageFooter className="reply-toolbar" role="group" aria-label="回复操作">
@@ -81,6 +96,11 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
         <MessageContent className="message-user">
           <Bubble align="end" variant="muted" className="instruction">{highlightMatch(item.instruction, query)}</Bubble>
           {item.image && <p className="assignment-image muted">截图 · {item.image.name} · {imageSize(item.image.byteLength)}</p>}
+          <MessageFooter className="message-meta message-sent muted">
+            {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
+            {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
+            {item.instruction && <ReplyAction icon={Copy} label="复制本轮指令" onClick={() => onCopyText(item.instruction)} />}
+          </MessageFooter>
         </MessageContent>
       </Message>}
       <Message><MessageContent className="agent-turn">
@@ -99,8 +119,6 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             {" · "}{item.sourceRange ? "所选片段" : item.sourceRange === null ? "整段结果" : "当前版本无法核对范围"}</p>
           {item.sourceRange && typeof source.text === "string" && <HandoffHistory text={source.text} range={item.sourceRange} />}
         </>}
-        {memoryAccess && item.hasContext && <ContextHistory api={api} taskId={taskId}
-          assignmentId={item.assignmentId} state={item.state} access={memoryAccess} />}
         {item.hasMaterial && <FrozenMaterialHistory api={api} taskId={taskId} assignmentId={item.assignmentId}
           sourceLabel={materialSourceLabel} />}
         {forkSource ? <p className="muted">分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></p>
@@ -130,7 +148,6 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             {!item.resumeConflict && forkAction}
             {!item.forkFromAssignmentId && <button type="button" className="quiet"
               disabled={busy || dispatchUnavailable} onClick={() => onRestoreFailed(item)}>取回派发草稿</button>}
-            <button type="button" className="quiet" onClick={() => onCopyText(item.instruction)}>复制本轮指令</button>
           </MessageFooter>
         </>}
         {item.resolution && <p className="muted">核对备注 {item.resolution}</p>}
@@ -171,8 +188,6 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             }, "人工核对");
           }}>
             <p className="muted">本轮执行结果未知。请在工作机核对旧执行。核对完成前，受影响的派发将继续等待。</p>
-            {item.startedAt && <p className="muted">启动时间 <time dateTime={item.startedAt}>
-              {new Date(item.startedAt).toLocaleString()}</time></p>}
             {item.pid && <p className="muted">工作机记录的进程 PID {item.pid}</p>}
             {item.executionCheckpoint && <>
               {item.executionCheckpoint.stage && item.executionCheckpoint.stage !== item.failureStage &&
@@ -195,6 +210,13 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
           </form>
         )}
         {!item.result && usage}
+        {!item.result && item.hasContext &&
+          <ReplyAction icon={ClipboardCheck} label="交付核对" aria-expanded={evidenceOpen} onClick={onOpenEvidence} />}
+        {(item.startedAt || item.finishedAt) && <MessageFooter className="message-meta message-execution muted">
+          {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
+          {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
+          {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
+        </MessageFooter>}
       </MessageContent></Message>
       </div>
     </article>

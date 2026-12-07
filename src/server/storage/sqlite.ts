@@ -36,7 +36,8 @@ export function initializeSchema(db: DatabaseSync) {
       state TEXT NOT NULL CHECK (state IN (
         'queued', 'starting', 'running', 'succeeded', 'failed', 'needs_check', 'interrupted'
       )),
-      error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT, execution_session_id TEXT
+      error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT, execution_session_id TEXT,
+      client_submitted_at TEXT, prompt_sent_at TEXT
     );
     CREATE TABLE IF NOT EXISTS results (
       id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id),
@@ -266,6 +267,12 @@ export function initializeSchema(db: DatabaseSync) {
       db.exec("ALTER TABLE assignment_options ADD COLUMN collect_diffs INTEGER NOT NULL DEFAULT 0");
     }
     const assignments = db.prepare("PRAGMA table_info(assignments)").all();
+    if (!assignments.some(column => column.name === "client_submitted_at")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN client_submitted_at TEXT");
+    }
+    if (!assignments.some(column => column.name === "prompt_sent_at")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN prompt_sent_at TEXT");
+    }
     if (!assignments.some(column => column.name === "execution_session_id")) {
       db.exec("ALTER TABLE assignments ADD COLUMN execution_session_id TEXT");
     }

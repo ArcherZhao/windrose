@@ -83,6 +83,12 @@ function readCollectDiffs(value: unknown, toolId: string) {
   throw new RequestError(400, "仅支持为 Codex 派发启用差异片段采集");
 }
 
+function readClientSubmittedAt(value: unknown) {
+  if (typeof value !== "string" || value.length !== 24) return;
+  const timestamp = Date.parse(value);
+  if (Number.isFinite(timestamp) && new Date(timestamp).toISOString() === value) return value;
+}
+
 const invalidReferenceBindingMessage = "缺少有效的文件引用来源，请重新选择文件";
 
 function readDispatchInstruction(value: Record<string, unknown>): { instruction: string; fileReferenceInput?: FileReferenceInput } {
@@ -1333,7 +1339,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
           undefined, { freezeContext: freezeContext! }), preview, fileReferences) };
       return { status: 201,
         body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
-          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview), fileReferences) };
+          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview), fileReferences,
+          readClientSubmittedAt(value.clientSubmittedAt)) };
     };
     if (preview) return action();
     return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant), {
@@ -1457,6 +1464,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
           collectDiffs, material, freezeContext, fileReferenceInput: fileReferences,
+          clientSubmittedAt: readClientSubmittedAt(value.clientSubmittedAt),
           autoReview: autoReview && reviews.resolveSelection(project.id, toolId, autoReview),
         }),
       };

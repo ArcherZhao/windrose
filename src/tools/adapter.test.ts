@@ -1184,15 +1184,30 @@ test("collects visible answer chunks and reports startup", async () => {
     onSpawn: pid => lifecycle.push(pid),
     onReady: () => lifecycle.push("ready"),
     onStage: stage => lifecycle.push(stage),
+    onPromptAttempt: () => lifecycle.push("attempt"),
+    onPromptSent: () => lifecycle.push("sent"),
     onVisibleText: text => lifecycle.push(text),
   });
   assert.equal(result.text, "Hello world");
   assert.equal(typeof lifecycle[0], "number");
-  assert.deepEqual(lifecycle.slice(1), ["creating_session", "ready", "running", "Hello", " world", "finishing"]);
+  assert.deepEqual(lifecycle.slice(1), ["creating_session", "ready", "running", "attempt", "sent", "Hello", " world", "finishing"]);
 });
 
 test("does not publish a truncated answer", async () => {
   await assert.rejects(runTool(fakeTool("truncated"), options), /max_tokens/);
+});
+
+test("发送前检查拒绝指令时不记录实际发送", async () => {
+  const events: string[] = [];
+  await assert.rejects(runTool(fakeTool("normal"), {
+    ...options,
+    onPromptAttempt: () => {
+      events.push("attempt");
+      throw new Error("指令未通过发送前检查");
+    },
+    onPromptSent: () => events.push("sent"),
+  }));
+  assert.deepEqual(events, ["attempt"]);
 });
 
 test("结束轮次后空正文记作收尾失败，不要求核对执行终态", async () => {

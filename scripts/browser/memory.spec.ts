@@ -238,10 +238,15 @@ test("确认原文后绑定预览摘要，外部修改提示重确认，交付�
   await send(page).click();
   expect((await accepted).request().postDataJSON().context.previewDigest).toMatch(/^[a-f0-9]{64}$/);
   await expect.poll(() => receivedPrompts.at(-1)).toContain("始终核对原始证据。");
-  await expect(page.locator(".assignment")).toContainText("测试结果 1");
-  await page.getByText("本轮上下文", { exact: true }).click();
-  await expect(page.getByText("本轮上下文 · 已确认交付", { exact: true })).toBeVisible();
-  await expect(page.locator(".memory-history").getByText("始终核对原始证据。", { exact: false })).toBeVisible();
+  const assignment = page.locator(".assignment");
+  await expect(assignment).toContainText("测试结果 1");
+  await expect(page.getByText("本轮上下文", { exact: true })).toHaveCount(0);
+  await expect(assignment.getByText("查看冻结正文", { exact: true })).toHaveCount(0);
+  await assignment.getByRole("button", { name: "交付核对", exact: true }).click();
+  const audit = page.getByRole("complementary", { name: "交付核对" });
+  await audit.getByText("查看冻结正文", { exact: true }).click();
+  await expect(audit.getByText("查看冻结正文 · 已确认交付", { exact: true })).toBeVisible();
+  await expect(audit.locator(".memory-history").getByText("始终核对原始证据。", { exact: false })).toBeVisible();
 });
 
 for (const received of [false, true]) {

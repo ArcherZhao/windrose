@@ -21,6 +21,7 @@ const markdownHeader = `# Markdown 标题\n\n访问 [测试网站](https://examp
 export const markdownPreview = markdownHeader + "**粗体**\n\n- 条目\n\n```js\nconst answer = 42;";
 export const markdownResult = `${markdownPreview}\n\`\`\`\n\n## 正式交付`;
 export const interleavedMarkdownPrompt = "同一 Markdown 回复中穿插工具活动";
+export const betweenRepliesPrompt = "两条正式回复之间显示工具活动";
 export const repeatedFootnotePrompt = "两条回复使用同名脚注";
 const firstTimelineParts = ["先检查入口。", "再核对返回值。", "独立说明。"];
 
@@ -132,6 +133,7 @@ export const test = base.extend<{
         }
         if (options.prompt === activityOnlyPrompt || options.prompt === activityAfterTextPrompt) {
           options.onReady?.();
+          options.onPromptSent?.();
           if (options.prompt === activityAfterTextPrompt) options.onVisibleText?.("准备。");
           options.onActivity?.({ id: "activity-only", kind: "read", status: "completed", at: new Date().toISOString() });
           await sessionDelivery.promise;
@@ -164,6 +166,19 @@ export const test = base.extend<{
           options.onVisibleText?.(markdownPreview.slice(codeSplit), "markdown");
           await sessionDelivery.promise;
           return { text: markdownResult, messageBoundaries: [{ id: "acp:markdown", start: 0, end: markdownResult.length }] };
+        }
+        if (options.prompt === betweenRepliesPrompt) {
+          const first = "第一条正式回复。";
+          const second = "第二条正式回复。";
+          options.onReady?.();
+          options.onVisibleText?.(first, "reply-a");
+          options.onActivity?.({ id: "between", kind: "read", status: "completed", at: new Date().toISOString() });
+          options.onVisibleText?.(second, "reply-b");
+          await sessionDelivery.promise;
+          return { text: first + second, messageBoundaries: [
+            { id: "reply-a", start: 0, end: first.length },
+            { id: "reply-b", start: first.length, end: first.length + second.length },
+          ] };
         }
         if (options.prompt === repeatedFootnotePrompt) {
           const first = "第一条回复[^1]。\n\n[^1]: 第一条脚注。";

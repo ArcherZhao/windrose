@@ -177,7 +177,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
   newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch }) {
-  const { Assignment, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
+  const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery, markContextRecovery,
     drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds, beginWrite, getWriting, subscribeWriting, subscribe,
@@ -1339,6 +1339,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
     const finishWrite = beginWrite();
     if (!finishWrite) return;
+    if (snapshot && isDispatchCommand({ path, input })) input = { ...input, clientSubmittedAt: new Date().toISOString() };
     const origin = dispatchOrigin();
     const targetInstanceId = workstation.instanceId;
     setBusy(true);
@@ -1754,7 +1755,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     busy={disableForms} onSubmit={submit} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}
     approvalConnection={!connectionBlocked} approvalsAvailable={bootstrap?.toolApprovals === true}
-    memoryAccess={!accessLost ? memoryAccess : undefined}
     requestedApproval={selectedAnchor === `assignment-${item.assignmentId}` ? selectedApproval : null}
     onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
     onCancel={cancelAssignment}
@@ -1933,8 +1933,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <div><h2 ref={evidenceHeading} tabIndex={-1}>交付核对</h2><p className="muted">{openEvidence.label}</p></div>
           <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
         </div>
-        <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
-          onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />
+        {(openEvidence.item.result || !openEvidence.item.hasContext) && <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
+          onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />}
+        {openEvidence.item.hasContext && !accessLost && <ContextHistory key={openEvidence.item.assignmentId}
+          api={api} taskId={taskId} assignmentId={openEvidence.item.assignmentId} state={openEvidence.item.state} access={memoryAccess} />}
         {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
       </aside>}
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}

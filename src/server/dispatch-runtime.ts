@@ -358,6 +358,14 @@ export function createDispatchRuntime({
           }
           store.recordPromptAttempt(assignmentId, proof ?? null);
         },
+        onPromptSent: () => {
+          try {
+            store.recordPromptSent(assignmentId);
+            notify();
+          } catch (error) {
+            log.warn({ err: error, assignmentId }, "无法记录指令发送时间");
+          }
+        },
         onPromptTerminal: stopReason => {
           current.approval?.settle("cancel");
           recordCheckpoint({ stage: "finishing", stopReason });

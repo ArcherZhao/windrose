@@ -1,11 +1,11 @@
 import { execFile, spawn } from "node:child_process";
 import { addAbortListener } from "node:events";
 import { realpathSync } from "node:fs";
-import { Readable, Writable } from "node:stream";
+import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type ContentBlock } from "@agentclientprotocol/sdk";
+import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock } from "@agentclientprotocol/sdk";
 import { projectInstruction } from "../instruction-parts.ts";
 import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
@@ -81,6 +81,7 @@ export interface ToolOptions extends SessionOptions {
   onSession?(sessionId: string): void;
   onReady?(): void;
   onPromptAttempt?(cwd?: string): void;
+  onPromptSent?(): void;
   onPromptTerminal?(stopReason: string): void;
   onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
   onStage?(stage: ToolStage): void;
@@ -219,7 +220,7 @@ async function stopGroup(pid: number | undefined): Promise<void> {
 }
 
 async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
-  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptTerminal" | "onApproval">, operation: (
+  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" | "onPromptTerminal" | "onApproval">, operation: (
   agent: Agent, capabilities: AgentCapabilities, execution: Execution,
 ) => Promise<T>): Promise<T> {
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
@@ -341,10 +342,37 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
 
   const execute = async () => {
     if (processHandle.pid !== undefined) options.onSpawn?.(processHandle.pid);
-    connection = app.connect(ndJsonStream(
-      Writable.toWeb(processHandle.stdin),
+    const stream = ndJsonStream(
+      new WritableStream<Uint8Array>({
+        start(controller) {
+          processHandle.stdin.on("error", error => controller.error(error));
+        },
+        write(chunk) {
+          return new Promise<void>((resolve, reject) => {
+            processHandle.stdin.write(chunk, error => error ? reject(error) : resolve());
+          });
+        },
+      }),
       Readable.toWeb(processHandle.stdout),
-    ));
+    );
+    const onPromptSent = options.onPromptSent;
+    connection = app.connect(onPromptSent ? {
+      readable: stream.readable,
+      writable: new WritableStream<AnyMessage>({
+        async write(message) {
+          const isTurnPrompt = promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
+          const writer = stream.writable.getWriter();
+          try {
+            await writer.write(message);
+            if (isTurnPrompt) onPromptSent();
+          } finally {
+            writer.releaseLock();
+          }
+        },
+        close: () => stream.writable.close(),
+        abort: reason => stream.writable.abort(reason),
+      }),
+    } : stream);
     const { agent } = connection;
     const initialized = await agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,

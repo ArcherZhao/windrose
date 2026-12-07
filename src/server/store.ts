@@ -154,6 +154,7 @@ type ReviewPlanRow = {
 type EnqueueOptions = {
   collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
   autoReview?: ReviewSelection; review?: true; fileReferenceInput?: FileReferenceInput;
+  clientSubmittedAt?: string;
 };
 
 export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectIdentity | undefined) {
@@ -603,7 +604,8 @@ export class Store {
             AND f.branch_session_id IS NULL AS sessionTargetUnconfirmed,
           s.requested_session_id IS NOT NULL AS resumed,
           o.model_id AS modelId, o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions,
-          o.timeout_ms AS timeoutMs, m.finished_at AS finishedAt, m.telemetry,
+          o.timeout_ms AS timeoutMs, a.client_submitted_at AS clientSubmittedAt, a.prompt_sent_at AS promptSentAt,
+          m.finished_at AS finishedAt, m.telemetry,
           ${compact ? "NULL" : "m.delivery_evidence"} AS deliveryEvidence,
           m.failure_stage AS failureStage, m.resume_conflict AS resumeConflict,
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
@@ -641,7 +643,8 @@ export class Store {
         resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null;
-        timeoutMs: number | null; finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
+        timeoutMs: number | null; clientSubmittedAt: string | null; promptSentAt: string | null;
+        finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
         imageName: string | null; imageMimeType: ImageSummary["mimeType"] | null; imageByteLength: number | null;
         hasMaterial: 0 | 1; hasContext: 0 | 1;
@@ -1021,15 +1024,15 @@ export class Store {
 
   createTask(projectId: string, toolId: string, instruction: string, resume?: ResumeTarget,
     settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext,
-    autoReview?: ReviewSelection, fileReferenceInput?: FileReferenceInput) {
+    autoReview?: ReviewSelection, fileReferenceInput?: FileReferenceInput, clientSubmittedAt?: string) {
     if (autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
       this.createTask(projectId, toolId, instruction, resume, settings, defaultTimeoutMs, imageId, collectDiffs, freezeContext,
-        autoReview, fileReferenceInput));
+        autoReview, fileReferenceInput, clientSubmittedAt));
     const taskId = randomUUID();
     this.db.prepare("INSERT INTO tasks VALUES (?, ?, ?, ?)")
       .run(taskId, projectId, instruction, new Date().toISOString());
     return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
-      { collectDiffs, freezeContext, newTask: true, autoReview, fileReferenceInput });
+      { collectDiffs, freezeContext, newTask: true, autoReview, fileReferenceInput, clientSubmittedAt });
   }
 
   previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
@@ -1135,11 +1138,11 @@ export class Store {
     const assignmentId = randomUUID();
     this.db.prepare(`
       INSERT INTO assignments (id, task_id, tool_id, instruction, file_reference_input, source_result_id, source_start, source_end,
-        material_text, material_source_result_id, state)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
+        material_text, material_source_result_id, state, client_submitted_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
     `).run(assignmentId, taskId, toolId, instruction, options?.fileReferenceInput ? JSON.stringify(options.fileReferenceInput) : null,
       sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null,
-      material?.text ?? null, material?.sourceResultId ?? null);
+      material?.text ?? null, material?.sourceResultId ?? null, options?.clientSubmittedAt ?? null);
     if (compiled) this.db.prepare(`INSERT INTO assignment_contexts
       (assignment_id, compiled_prompt, preview_digest, manifest, project_identity)
       VALUES (?, ?, ?, ?, ?)`).run(assignmentId, compiled.compiledPrompt, compiled.previewDigest, JSON.stringify(compiled.manifest),
@@ -1464,6 +1467,11 @@ export class Store {
           AND EXISTS (SELECT 1 FROM assignments WHERE id = ? AND state IN ('starting', 'running'))`)
         .run(new Date().toISOString(), id, id);
     });
+  }
+
+  recordPromptSent(id: string) {
+    this.db.prepare("UPDATE assignments SET prompt_sent_at = ? WHERE id = ? AND prompt_sent_at IS NULL")
+      .run(new Date().toISOString(), id);
   }
 
   prompt(assignment: PromptInput, objective: string) {

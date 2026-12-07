@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
-import { activityAfterTextPrompt, activityOnlyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
+import { activityAfterTextPrompt, activityOnlyPrompt, betweenRepliesPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
 import { createDeliveredTask, input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
 
@@ -88,6 +88,7 @@ timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后�
   const assignment = page.locator(`#assignment-${assignmentId}`);
   const activities = assignment.locator("[data-activity-id]");
   await expect(activities).toHaveText([/读取已完成/, /编辑已完成/]);
+  await expect(activities.first()).toBeVisible();
   workstation.releaseDelivery();
   const markdown = assignment.locator('[id^="result-"] .message-markdown');
   const verifyMarkdown = async () => {
@@ -97,10 +98,44 @@ timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后�
     await expect(markdown.locator("pre code")).toContainText("const answer = 42;");
   };
   await verifyMarkdown();
+  const process = assignment.getByText("过程消息", { exact: true });
+  await expect(process).toBeVisible();
+  await expect(activities.first()).toBeHidden();
+  await process.click();
   await expect(activities).toHaveText([/读取已完成/, /编辑已完成/]);
-  await expect(assignment).toContainText(/读取已完成.*编辑已完成.*正式结果/s);
+  await expect(activities.first()).toBeVisible();
+  await process.click();
+  await expect(activities.first()).toBeHidden();
+  await expect(assignment.locator(".message-execution")).toContainText(/开始于.*结束于.*总耗时/s);
   await page.reload();
   await verifyMarkdown();
+});
+
+timelineTest("展开过程时工具活动仍在两条正式回复之间", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: betweenRepliesPrompt },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId, assignmentId } = await response.json();
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(`#assignment-${assignmentId}`);
+  const activity = assignment.locator("[data-activity-id]");
+  await expect(activity).toBeVisible();
+  workstation.releaseDelivery();
+  const process = assignment.getByText("过程消息", { exact: true });
+  const messages = assignment.locator("[data-message-part]");
+  await expect(process).toBeVisible();
+  await expect(activity).toHaveCount(0);
+  await expect(messages).toHaveText(["第一条正式回复。", "第二条正式回复。"]);
+  const first = await messages.first().elementHandle();
+  await process.click();
+  await expect(assignment.locator("[data-message-part], [data-activity-id]"))
+    .toHaveText(["第一条正式回复。", /读取已完成/, "第二条正式回复。"]);
+  await process.click();
+  await expect(activity).toHaveCount(0);
+  expect(await first?.evaluate(node => node.isConnected)).toBe(true);
 });
 
 test("同名 Markdown 脚注和返链只在各自回复内跳转", async ({ page, request, workstation }) => {
@@ -262,7 +297,7 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
     const { origin } = workstation;
     const response = await request.post(`${origin}/api/tasks`, {
       headers: { "Idempotency-Key": randomUUID() },
-      data: { projectId, toolId, instruction: prompt },
+      data: { projectId, toolId, instruction: prompt, clientSubmittedAt: "2026-01-01T12:00:00.000Z" },
     });
     expect(response.status()).toBe(201);
     const { taskId, assignmentId } = await response.json();
@@ -271,6 +306,11 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
       return url.pathname === `/api/tasks/${taskId}/status` && url.searchParams.has("liveParts") && response.ok();
     });
     const markdownScripts: string[] = [];
+    if (prompt === activityOnlyPrompt) {
+      await page.addInitScript(() => {
+        navigator.clipboard.writeText = async text => sessionStorage.setItem("copiedInstruction", text);
+      });
+    }
     page.on("request", request => {
       if (markdownScriptPath.test(new URL(request.url()).pathname)) markdownScripts.push(request.url());
     });
@@ -290,22 +330,37 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
     const messages = assignment.locator(".message-markdown");
     if (prompt === activityOnlyPrompt) {
       await expect(messages).toHaveText(["正式回复已交付。"]);
-      await expect(assignment).toContainText(/读取已完成.*正式回复已交付。/s);
       expect(markdownScripts).toHaveLength(1);
+      const sent = assignment.locator(".message-sent");
+      await expect(sent).toContainText(/发起于.*发出于/s);
+      const saved = (await taskAssignments(origin, request, taskId)).find(item => item.assignmentId === assignmentId);
+      await expect(sent.locator("time").first()).toHaveAttribute("datetime", "2026-01-01T12:00:00.000Z");
+      await expect(sent.locator("time").last()).toHaveAttribute("datetime", saved.promptSentAt);
+      await sent.getByRole("button", { name: "复制本轮指令" }).click();
+      expect(await page.evaluate(() => sessionStorage.getItem("copiedInstruction"))).toBe(prompt);
     } else if (prompt === activityAfterTextPrompt) {
-      await expect(messages).toHaveText(["准备。", "准备。正式回复已交付。"]);
-      await expect(assignment).toContainText(/准备。.*读取已完成.*正式回复已交付。/s);
+      await expect(messages).toHaveText(["准备。正式回复已交付。"]);
       const delivered = assignment.locator('[id^="result-"] .message-markdown');
-      await expect(delivered).toHaveText("准备。正式回复已交付。");
-      await page.reload();
       await expect(delivered).toHaveText("准备。正式回复已交付。");
     } else {
       await expect(messages).toHaveText([longReplyText, nextReplyText]);
       await page.reload();
       await expect(messages).toHaveText([longReplyText, nextReplyText]);
     }
+    if (prompt !== longReplyPrompt) {
+      const activity = assignment.locator("[data-activity-id]");
+      await expect(activity).toHaveCount(0);
+      await assignment.getByText("过程消息", { exact: true }).click();
+      await expect(activity).toBeVisible();
+      await expect(assignment).toContainText(prompt === activityOnlyPrompt ? /读取已完成.*正式回复已交付。/s
+        : /准备。.*读取已完成.*正式回复已交付。/s);
+    }
     await expect(assignment.getByText("查看正式原文", { exact: true })).toBeVisible();
     await expect(assignment.locator("pre.result")).toHaveCount(0);
+    if (prompt === activityAfterTextPrompt) {
+      await page.reload();
+      await expect(assignment.locator('[id^="result-"] .message-markdown')).toHaveText("准备。正式回复已交付。");
+    }
   });
 }
 
@@ -513,7 +568,8 @@ forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只�
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   const pending = page.getByRole("region", { name: "待核对提交" });
   await expect(pending).toContainText("受理状态未知");
-  expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId });
+  expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId,
+    clientSubmittedAt: expect.any(String) });
   const lookup = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
   await pending.getByRole("button", { name: "重试原请求" }).click();
   expect(await (await lookup).json()).toEqual(receipt);
@@ -542,7 +598,7 @@ forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ p
   const sending = page.waitForRequest(request => isBoundRequest(request.url(), forkPath) && request.method() === "POST");
   await page.getByRole("button", { name: "发送到分支", exact: true }).click();
   expect((await sending).postDataJSON()).toEqual({
-    toolId: "codex", instruction: "在原分支重新尝试", forkFromAssignmentId: failedBranchId,
+    toolId: "codex", instruction: "在原分支重新尝试", forkFromAssignmentId: failedBranchId, clientSubmittedAt: expect.any(String),
   });
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
 });
@@ -625,6 +681,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   await restored.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   expect((await sending).postDataJSON()).toEqual({
     toolId: "codex", instruction: "工作机恢复后保留已编辑的指令", forkFromAssignmentId: assignmentId, modelId: "kept-model",
+    clientSubmittedAt: expect.any(String),
   });
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
   expect(ordinaryPosts).toBe(0);

@@ -2242,7 +2242,8 @@ test("选择项目会话建立任务，重启后可从已交付派发继续", as
     ...tool, args: ["--input-type=module", "-e", fakeTool, nativeSession, nativeToken],
   }));
   const sessions = "/api/sessions?projectId=test&toolId=one";
-  const payload = { projectId: "test", toolId: "one", instruction: "使用已存在的上下文", sessionId: nativeSession };
+  const payload = { projectId: "test", toolId: "one", instruction: "使用已存在的上下文", sessionId: nativeSession,
+    clientSubmittedAt: "2026-10-21T07:30:00.123Z" };
   const firstService = await launch(config);
   let first;
   try {
@@ -2269,31 +2270,42 @@ test("选择项目会话建立任务，重启后可从已交付派发继续", as
     assert.equal(item.resumeFromAssignmentId, null);
     assert.equal(item.resumed, true);
     assert.equal(item.result.text, "继续 使用已存在的上下文");
+    assert.equal(item.clientSubmittedAt, payload.clientSubmittedAt);
+    assert.ok(Date.parse(item.startedAt) <= Date.parse(item.promptSentAt));
+    assert.ok(Date.parse(item.promptSentAt) <= Date.parse(item.finishedAt));
+    const compact = await (await firstService.request(`/api/tasks/${first.taskId}?view=compact&bodies=none`)).json();
+    assert.equal(compact.assignments[0].clientSubmittedAt, payload.clientSubmittedAt);
+    assert.equal(compact.assignments[0].promptSentAt, item.promptSentAt);
   } finally {
     await firstService.close();
   }
 
   const service = await launch(config);
   try {
-    assert.deepEqual(await (await service.request("/api/tasks", payload, "external")).json(), first);
+    const replay = { ...payload, clientSubmittedAt: "2026-10-21T07:31:00.123Z" };
+    assert.deepEqual(await (await service.request("/api/tasks", replay, "external")).json(), first);
+    assert.equal((await readState(service, first.taskId, 0, "succeeded")).clientSubmittedAt, payload.clientSubmittedAt);
     assert.equal((await service.request("/api/tasks", { ...payload, sessionId: "other" }, "external")).status, 409);
     const path = `/api/tasks/${first.taskId}/assignments`;
     const shortcut = { toolId: "one", instruction: "下一轮", resumeFromAssignmentId: first.assignmentId };
     assert.equal((await service.request(path, { ...shortcut, toolId: "two" }, "wrong-tool")).status, 400);
     assert.equal((await service.request(path, { ...shortcut, sessionId: nativeSession }, "both")).status, 400);
-    const queuedShortcut = await service.request(path, shortcut, "shortcut");
+    const queuedShortcut = await service.request(path, { ...shortcut, clientSubmittedAt: "2026-02-30T00:00:00.000Z" }, "shortcut");
     assert.equal(queuedShortcut.status, 201);
     const continued = await readState(service, first.taskId, 1, "succeeded");
     assert.equal(continued.sessionId, nativeSession);
     assert.equal(continued.resumeFromAssignmentId, first.assignmentId);
     assert.equal(continued.resumed, true);
     assert.equal(continued.result.text, "继续 下一轮");
+    assert.equal(continued.clientSubmittedAt, null);
     assert.equal((await service.request(path, {
       toolId: "one", instruction: "选择项目外会话", sessionId: "other",
     }, "wrong-directory")).status, 201);
     const failed = await readState(service, first.taskId, 2, "failed");
     assert.equal(failed.sessionId, null);
     assert.equal(failed.result, null);
+    assert.equal(failed.clientSubmittedAt, null);
+    assert.equal(failed.promptSentAt, null);
     assert.match(failed.error, /会话不在当前项目/);
     assert.equal((await service.request(path, {
       toolId: "two", instruction: "另开一轮", sourceResultId: continued.result.resultId,
@@ -2799,6 +2811,8 @@ test("旧库任务与幂等回执可读取，未记录会话的旧派发不能�
   const db = new DatabaseSync(config.databasePath);
   try {
     db.exec(`DROP TABLE assignment_sessions;
+      ALTER TABLE assignments DROP COLUMN client_submitted_at;
+      ALTER TABLE assignments DROP COLUMN prompt_sent_at;
       ALTER TABLE assignments DROP COLUMN source_start;
       ALTER TABLE assignments DROP COLUMN source_end;
       ALTER TABLE assignment_options DROP COLUMN timeout_ms;
@@ -2815,6 +2829,8 @@ test("旧库任务与幂等回执可读取，未记录会话的旧派发不能�
     assert.equal(prior.sessionId, null);
     assert.equal(prior.resumed, false);
     assert.equal(prior.finishedAt, null);
+    assert.equal(prior.clientSubmittedAt, null);
+    assert.equal(prior.promptSentAt, null);
     assert.equal(prior.telemetry, null);
     assert.equal((await readState(service, first.taskId, 1, "succeeded")).sourceRange, null);
     const path = `/api/tasks/${first.taskId}/assignments`;
@@ -4530,7 +4546,13 @@ test("状态接口只展示当前派发的有界预览，同版本省略文字�
     assert.equal((await status(first.taskId)).liveAssignments[0].stage, "resuming_session");
     options.onReady?.();
     options.onStage?.("running");
+    const beforeSend = await status(first.taskId);
+    options.onPromptSent?.();
     const revision = await status(first.taskId);
+    assert.notEqual(revision.version, beforeSend.version);
+    const runningDetail = await (await service.request(`/api/tasks/${first.taskId}?view=compact&bodies=none`)).json();
+    assert.equal(runningDetail.version, revision.version);
+    assert.ok(Number.isFinite(Date.parse(runningDetail.assignments[0].promptSentAt)));
     const prefix = "x".repeat(24 * 1024 - 5);
     options.onVisibleText?.(prefix + "\ud83d");
     assert.equal((await status(first.taskId)).liveAssignments[0].preview, prefix);
@@ -5129,11 +5151,13 @@ trust: user_explicit
     };
     const submit = async (target: string, input: { context: object } & Record<string, unknown>, key: string, index: number) => {
       const snapshot = await preview(target, input);
-      const payload = { ...input, context: { ...input.context, previewDigest: snapshot.previewDigest } };
+      const clientSubmittedAt = "2026-10-21T07:30:00.123Z";
+      const payload = { ...input, clientSubmittedAt, context: { ...input.context, previewDigest: snapshot.previewDigest } };
       const response = await service.request(target, payload, key);
       const value = await response.json();
       assert.equal(response.status, 201, JSON.stringify(value));
       const assignment = await readState(service, value.taskId, index, "succeeded");
+      assert.equal(assignment.clientSubmittedAt, clientSubmittedAt);
       const audit = await (await service.request(`/api/tasks/${value.taskId}/assignments/${value.assignmentId}/context`)).json();
       assert.equal(audit.compiledPrompt, snapshot.compiledPrompt);
       assert.equal(seen.at(-1), snapshot.compiledPrompt);
@@ -5192,6 +5216,57 @@ trust: user_explicit
     const active = db.prepare(`SELECT a.id FROM assignments a JOIN assignment_contexts c ON c.assignment_id = a.id
       WHERE a.state IN ('queued', 'starting', 'running', 'needs_check')`).all();
     assert.deepEqual(active, []);
+  } finally { await service.close(); }
+});
+
+test("ACP 关闭 stdin 后仍响应初始化，正文写失败保持发送时间为空且工作机可继续派发", async t => {
+  const config = await fixture(t);
+  const fakeTool = `
+    import { closeSync, readSync } from "node:fs";
+    const reply = (id, result) => send({ id, result });
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    const broken = process.argv[1] === "one";
+    // Read the real fd directly. Node's process.stdin can keep a duplicate open.
+    const byte = Buffer.alloc(1);
+    let line = "";
+    while (readSync(0, byte)) {
+      if (byte[0] !== 10) {
+        line += String.fromCharCode(byte[0]);
+        continue;
+      }
+      const { id, method } = JSON.parse(line);
+      line = "";
+      if (method === "initialize") reply(id, { protocolVersion: 1, agentCapabilities: {} });
+      if (method === "session/new") {
+        if (broken) closeSync(0);
+        reply(id, { sessionId: "test-session" });
+        if (broken) {
+          setInterval(() => {}, 1_000);
+          break;
+        }
+      }
+      if (method === "session/prompt") {
+        send({ method: "session/update", params: { sessionId: "test-session", update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "交付" },
+        } } });
+        reply(id, { stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = config.tools.map(tool => ({ ...tool, args: ["--input-type=module", "-e", fakeTool, tool.id] }));
+  const service = await launch(config);
+  try {
+    const post = (toolId: string) => service.request("/api/tasks", { projectId: "test", toolId, instruction: "派发" }, toolId);
+    const rejected = await post("one");
+    assert.equal(rejected.status, 201);
+    const { taskId } = await rejected.json();
+    const broken = await readState(service, taskId, 0, "needs_check");
+    assert.match(broken.error, /ACP 通信失败/);
+    assert.equal(broken.promptSentAt, null);
+    const accepted = await post("two");
+    assert.equal(accepted.status, 201);
+    const good = await readState(service, (await accepted.json()).taskId, 0, "succeeded");
+    assert.ok(Number.isFinite(Date.parse(good.promptSentAt)));
   } finally { await service.close(); }
 });
 
