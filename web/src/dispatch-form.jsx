@@ -1,9 +1,11 @@
 import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@base-ui/react/select";
 import ArrowUp from "lucide-react/icons/arrow-up";
+import CircleOff from "lucide-react/icons/circle-off";
 import Clock from "lucide-react/icons/clock";
 import Ellipsis from "lucide-react/icons/ellipsis";
 import Eye from "lucide-react/icons/eye";
+import Layers from "lucide-react/icons/layers";
 import LoaderCircle from "lucide-react/icons/loader-circle";
 import Terminal from "lucide-react/icons/terminal";
 import Type from "lucide-react/icons/type";
@@ -818,6 +820,8 @@ export function DispatchForm({
   const contextResult = useContextPreview(api, inspectorOpen || enabled !== false ? contextRequest : null,
     `${contextRevision}:${workstationUuid}`,
     { full: inspectorOpen, workstationUuid });
+  const contextLabel = contextCapsule(contextResult?.data?.summary ?? contextResult?.data?.manifest, enabled !== false);
+  const ContextIcon = enabled === false ? CircleOff : Layers;
   const review = confirmedContext?.key === reviewKey ? confirmedContext
     : drafts.current.get(draftKey)?.contextReview ?? readContextReview(reviewKey);
   const matchingConfirmation = confirmedContext?.scope === contextScope &&
@@ -1012,21 +1016,30 @@ export function DispatchForm({
       </p>}
       {missingInstruction === draftKey && <InlineNotice>请输入派发指令。</InlineNotice>}
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
-      {!task && <div className="dispatch-targets">
-        {targetControl}
-        <div className="dispatch-target-fields">
-          <label className="composer-control"><span>项目</span>
-            <select required value={project && !project.archived ? selectedProject : ""}
-              title={project && !project.archived ? project.name : undefined} onChange={event => chooseProject(event.target.value)}>
-              <option value="" disabled={!unassignedDraft}>{unassignedDraft ? "未选项目的草稿" : "请选择项目"}</option>
-              {activeProjects.map(project => <option key={project.id} value={project.id} disabled={project.directoryUnavailable}>
-                {project.name}{project.directoryUnavailable ? ` · ${project.needsDirectoryConfirmation ? "待确认目录" : "目录不可用"}` : ""}
-              </option>)}
-            </select>
-          </label>
+      <div className="dispatch-targets">
+        {!task && targetControl}
+        <div className="dispatch-target-fields" role="group" aria-label="派发工具栏">
+          {!task && <select className="composer-project-picker" aria-label="项目" required
+            value={project && !project.archived ? selectedProject : ""}
+            title={project && !project.archived ? project.name : undefined} onChange={event => chooseProject(event.target.value)}>
+            <option value="" disabled={!unassignedDraft}>{unassignedDraft ? "未选项目的草稿" : "请选择项目"}</option>
+            {activeProjects.map(project => <option key={project.id} value={project.id} disabled={project.directoryUnavailable}>
+              {project.name}{project.directoryUnavailable ? ` · ${project.needsDirectoryConfirmation ? "待确认目录" : "目录不可用"}` : ""}
+            </option>)}
+          </select>}
           {picker}
+          {independentReview && <AutoReviewControl defaults={reviewDefaults} tools={tools} executor={toolId}
+            value={autoReview} onToggle={enabled => changeAutoReview(enabled ? {} : null)}
+            onChange={changeAutoReview} disabled={busy || !availableTools.length} />}
+          {canCompileContext && <button ref={contextTrigger} type="button" className="quiet memory-capsule"
+            title={contextLabel} aria-description={contextLabel}
+            aria-label="打开上下文透视" aria-haspopup="dialog" disabled={busy} onClick={openInspector}>
+            <ContextIcon className="dispatch-compact-icon" size={18} aria-hidden="true" />
+            <span className="dispatch-control-label">{contextLabel}</span>
+          </button>}
+          {dispatchOptions}
         </div>
-      </div>}
+      </div>
       <ComposerInput api={api} drafts={drafts} draftKey={draftKey} hasDraftImageRoom={hasDraftImageRoom}
         activeOverlay={activeOverlay} setOverlay={setOverlay} overlayScope={overlayScope}
         inputRef={inputRef} editorAnchor={editorAnchor} imageConnection={imageConnection} onDraftPresenceChange={rememberDraftChoice}
@@ -1043,16 +1056,7 @@ export function DispatchForm({
         projectId={projectAvailable ? projectId : null} busy={busy} imageCapability={imageCapability} uploadingImage={uploadingImage === draftKey}
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
         placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
-        contextControls={<>{task && picker}{sessionControls}
-          {independentReview && <AutoReviewControl defaults={reviewDefaults} tools={tools} executor={toolId}
-            value={autoReview} onToggle={enabled => changeAutoReview(enabled ? {} : null)}
-            onChange={changeAutoReview} disabled={busy || !availableTools.length} />}
-          {dispatchOptions}
-          {canCompileContext && <button ref={contextTrigger} type="button" className="quiet memory-capsule"
-            aria-label="打开上下文透视" aria-haspopup="dialog" disabled={busy} onClick={openInspector}>
-            {contextCapsule(contextResult?.data?.summary ?? contextResult?.data?.manifest, enabled !== false)}
-          </button>}
-        </>}
+        contextControls={sessionControls}
         target={!entry && !forkRequested && targetSessionId ? `目标会话 ${targetSessionId}` : null}
         footer={(imageBlocked, hasImage) => <div className="composer-submit">
           {recoveryNeedsImage && !busy && !imageBlocked && !hasImage &&

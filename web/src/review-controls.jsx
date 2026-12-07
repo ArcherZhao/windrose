@@ -1,6 +1,7 @@
 import React, { useId, useRef, useState } from "react";
 import ScanSearch from "lucide-react/icons/scan-search";
 import Settings2 from "lucide-react/icons/settings-2";
+import TriangleAlert from "lucide-react/icons/triangle-alert";
 import { settingLimit } from "../../src/tools/session-settings.ts";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
@@ -50,16 +51,24 @@ export function AutoReviewControl({ defaults, tools, executor, value, onToggle, 
   const trigger = useRef(null);
   const critic = tools.find(tool => tool.id === value?.toolId);
   const effort = value?.reasoningEffort?.trim() || reviewSettingDefaults(defaults, value).reasoningEffort;
+  const settingsLabel = `审稿 · ${critic?.name ?? value?.toolId}${effort ? ` (${effort})` : ""}`;
+  const sameTool = Boolean(value?.toolId && value.toolId === executor);
+  const ReviewIcon = sameTool ? TriangleAlert : Settings2;
   return <>
-    <label className="quiet review-toggle">
-      <input type="checkbox" checked={Boolean(value)} disabled={disabled} onChange={event => onToggle(event.target.checked)} />
-      自动审稿
+    <label className="quiet review-toggle" title="自动审稿">
+      <input type="checkbox" aria-label="自动审稿" checked={Boolean(value)} disabled={disabled}
+        onChange={event => onToggle(event.target.checked)} />
+      <ScanSearch className="dispatch-compact-icon" size={18} aria-hidden="true" />
+      <span className="dispatch-control-label">自动审稿</span>
     </label>
     {value && <div className="review-options">
-      <button ref={trigger} type="button" className="quiet" aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
-        审稿 · {critic?.name ?? value.toolId}{effort && ` (${effort})`}
+      <button ref={trigger} type="button" className="quiet" aria-label={settingsLabel} title={settingsLabel}
+        aria-description={sameTool ? "与执行工具相同" : undefined}
+        aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
+        <ReviewIcon className="dispatch-compact-icon" size={18} aria-hidden="true" />
+        <span className="dispatch-control-label">{settingsLabel}</span>
       </button>
-      {value.toolId && value.toolId === executor && !open && <small>与执行工具相同</small>}
+      {sameTool && !open && <small className="dispatch-control-label">与执行工具相同</small>}
       {open && <ComposerPopover anchor={trigger} id={id} label="自动审稿设置" kind="model"
         onClose={restoreFocus => {
           setOpen(false);

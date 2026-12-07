@@ -77,6 +77,9 @@ test("派发入口展示快捷键，拒绝派发保留草稿，剪贴板失败�
   await page.getByRole("button", { name: "派发选项", exact: true }).focus();
   await page.keyboard.press("Tab");
   await expect(page.getByRole("button", { name: "派发选项", exact: true })).toHaveAttribute("aria-expanded", "false");
+  await expect(input(page)).toBeFocused();
+  await page.getByRole("button", { name: /^模型与推理/ }).focus();
+  await page.keyboard.press("Tab");
   await expect(send(page)).toBeFocused();
   await expect(tooltip).toBeVisible();
   await expect(send(page)).toHaveAccessibleDescription(/Enter.*Ctrl\+Enter 换行/);
@@ -727,7 +730,7 @@ for (const width of [320, 390, 768, 1280]) {
     expect(toolbar.rows).toBe(toolbar.panelWidth > 350 ? 1 : 2);
     expect(toolbar.height).toBeLessThanOrEqual(toolbar.panelWidth > 350 ? 57 : 106);
     expect(toolbar.shortest).toBeGreaterThanOrEqual(width <= 390 ? 44 : 34);
-    const toolPicker = page.locator(".composer-toolbar").getByRole("combobox", { name: "执行工具", exact: true });
+    const toolPicker = page.getByRole("group", { name: "派发工具栏" }).getByRole("combobox", { name: "执行工具", exact: true });
     const toolPickerSize = width <= 390 ? 44 : 34;
     await expect(toolPicker).toHaveCSS("width", `${toolPickerSize}px`);
     await expect(toolPicker).toHaveCSS("height", `${toolPickerSize}px`);

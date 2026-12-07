@@ -957,7 +957,7 @@ select, .resolve input:not([type="checkbox"]) {
 .dispatch-form > .muted { padding: 0 11px 7px; }
 
 @media (pointer: coarse) {
-  .quiet, .task-link, .sidebar-actions > :is(a, button), .dispatch-target-fields .composer-control select {
+  .quiet, .task-link, .sidebar-actions > :is(a, button) {
     min-height: 40px;
   }
   .composer { --composer-control-height: 44px; }
@@ -1246,17 +1246,23 @@ select, .resolve input:not([type="checkbox"]) {
   min-width: 0;
   padding: 10px 11px 7px;
 }
-.dispatch-target-fields { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.dispatch-target-fields > .composer-control {
-  display: flex;
-  align-items: center;
-  gap: 5px;
+.dispatch-target-fields { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.composer-project-picker {
+  field-sizing: content;
   min-width: 0;
-  color: var(--muted);
+  max-width: 16rem;
+  min-height: var(--composer-control-height);
   font-size: .88rem;
-  white-space: nowrap;
+  text-overflow: ellipsis;
 }
-.dispatch-target-fields .composer-control select { field-sizing: content; min-width: 0; max-width: 16rem; text-overflow: ellipsis; }
+.dispatch-target-fields > .composer-icon-button {
+  flex: none;
+  width: var(--composer-control-height);
+  min-height: var(--composer-control-height);
+  padding: 0;
+  border-color: transparent;
+  border-radius: 50%;
+}
 .target-picker label { display: grid; gap: 5px; color: var(--muted); font-size: .88rem; }
 .workstation-picker { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-size: .88rem; }
 .workstation-picker .workstation-button-strip { flex-wrap: wrap; }
@@ -1343,8 +1349,54 @@ select, .resolve input:not([type="checkbox"]) {
   white-space: nowrap;
 }
 .review-toggle input { margin: 0; }
-.composer-settings > .review-options { flex-wrap: nowrap; }
-.composer-settings > .review-options > button { min-height: var(--composer-control-height); }
+.dispatch-target-fields > .review-options { flex-wrap: nowrap; min-width: 0; }
+.dispatch-target-fields :is(.review-options > button, .memory-capsule) {
+  min-width: 0;
+  min-height: var(--composer-control-height);
+}
+.dispatch-target-fields .memory-capsule { max-width: 20rem; }
+.dispatch-target-fields :is(.review-options, .memory-capsule) .dispatch-control-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dispatch-compact-icon { display: none; }
+
+/* Compact the review controls first to leave room for the project and context summary. */
+@container (max-width: 820px) {
+  .dispatch-target-fields :is(.review-toggle, .review-options) .dispatch-control-label { display: none; }
+  .dispatch-target-fields :is(.review-toggle, .review-options) .dispatch-compact-icon { display: block; }
+  .dispatch-target-fields > .review-options { flex: none; }
+  .dispatch-target-fields .memory-capsule { flex: none; }
+  .dispatch-target-fields :is(.review-toggle, .review-options > button) {
+    width: var(--composer-control-height);
+    padding: 0;
+  }
+  .dispatch-target-fields .review-toggle { position: relative; }
+  .dispatch-target-fields .review-toggle input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: inherit;
+  }
+  .dispatch-target-fields .review-toggle:has(input:checked) { color: var(--accent); }
+  .dispatch-target-fields .review-toggle:has(input:focus-visible) { outline: 2px solid var(--accent); }
+}
+@container (max-width: 560px) {
+  .dispatch-targets { padding-inline: 4px; }
+  .dispatch-target-fields .memory-capsule {
+    width: var(--composer-control-height);
+    padding: 0;
+  }
+  .dispatch-target-fields .memory-capsule .dispatch-control-label { display: none; }
+  .dispatch-target-fields .memory-capsule .dispatch-compact-icon { display: block; }
+}
+@container (max-width: 330px) {
+  .dispatch-target-fields { gap: 1px; }
+  .composer-project-picker { padding-inline: 3px; }
+}
 .review-fields { min-width: 0; margin: 0; border: 0; padding: 0; }
 .review-fields label { display: grid; gap: .2rem; font-size: .85rem; }
 .review-fields input, .review-fields select { width: auto; max-width: min(13rem, 100%); }

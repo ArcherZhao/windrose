@@ -26,6 +26,60 @@ test.describe("自动审稿叠加上下文", () => {
   });
 });
 
+const touchLayoutTest = test.extend({ hasTouch: true, workstationMode: "memory" });
+
+touchLayoutTest("新任务输入框上方的触屏工具栏单行排布并显示状态", async ({ page, workstation }) => {
+  await page.goto(`${workstation.origin}/?new`);
+  await input(page).fill("检查派发栏状态与布局");
+  const targets = page.getByRole("group", { name: "派发工具栏" });
+  const project = targets.getByRole("combobox", { name: "项目", exact: true });
+  const tool = targets.getByRole("combobox", { name: "执行工具", exact: true });
+  const automatic = targets.getByRole("checkbox", { name: "自动审稿" });
+  const context = targets.getByRole("button", { name: "打开上下文透视", exact: true });
+  const options = targets.getByRole("button", { name: "派发选项", exact: true });
+  await expect(targets.getByText("项目", { exact: true })).toHaveCount(0);
+  await automatic.check();
+  const reviewSettings = targets.getByRole("button", { name: /^审稿 · / });
+  await expect(context).toHaveText(/上下文 · 静态/);
+  for (const width of [280, 320, 390, 560, 700, 900, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const controls = await Promise.all([project, tool, automatic, reviewSettings, context, options].map(control => control.boundingBox()));
+    const toolbar = (await targets.boundingBox())!;
+    const editor = (await input(page).boundingBox())!;
+    let right = toolbar.x;
+    for (const rect of controls) {
+      expect(rect!.y + rect!.height / 2, `${width}px 控件位于同一行`).toBeCloseTo(toolbar.y + toolbar.height / 2, 0);
+      expect(rect!.x, `${width}px 控件互不重叠`).toBeGreaterThanOrEqual(right);
+      right = rect!.x + rect!.width;
+      expect(right, `${width}px 控件位于工具栏内`).toBeLessThanOrEqual(toolbar.x + toolbar.width);
+      expect(rect!.y + rect!.height).toBeLessThanOrEqual(editor.y);
+    }
+    if (width === 700) {
+      const summary = context.getByText(/上下文 · 静态/);
+      await expect(summary).toBeVisible();
+      const { scrollWidth, clientWidth } = await summary.evaluate(node => ({
+        scrollWidth: node.scrollWidth, clientWidth: node.clientWidth,
+      }));
+      expect(scrollWidth).toBeLessThanOrEqual(clientWidth);
+    }
+  }
+  await page.setViewportSize({ width: 320, height: 800 });
+  await expect(reviewSettings).toHaveAccessibleDescription("与执行工具相同");
+  await expect(reviewSettings.locator(".lucide-triangle-alert")).toBeVisible();
+  await reviewSettings.tap();
+  await expect(page.getByText("当前与执行工具相同，建议切换异构工具以增强独立性。")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await options.tap();
+  await expect(page.getByRole("checkbox", { name: "保留文本草稿" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await context.tap();
+  const inspector = page.getByRole("dialog", { name: "上下文透视" });
+  await inspector.getByRole("checkbox", { name: "本次装配记忆" }).uncheck();
+  await inspector.getByRole("button", { name: "关闭透视" }).tap();
+  await expect(context).toHaveAccessibleDescription("上下文 · 已关闭");
+  await expect(context.locator(".lucide-circle-off")).toBeVisible();
+});
+
 reviewTest("自动审稿走版本化派发，裁决和理由刷新后保留，可续聊原会话", async ({ page, workstation, request }) => {
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();

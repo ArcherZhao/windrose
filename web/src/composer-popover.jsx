@@ -47,7 +47,7 @@ export function ComposerPopover({ anchor, aboveAnchor, children, className = "",
     initialFocus?.current?.focus({ preventScroll: true });
     const resizeObserver = new ResizeObserver(queuePosition);
     resizeObserver.observe(trigger);
-    const toolbar = trigger.closest(".composer-toolbar");
+    const toolbar = trigger.closest(".dispatch-target-fields, .composer-toolbar");
     if (toolbar) resizeObserver.observe(toolbar);
     if (aboveAnchor?.current) resizeObserver.observe(aboveAnchor.current);
     queuePosition();
