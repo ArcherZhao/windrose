@@ -26,6 +26,7 @@ import { HandoffPreview } from "./handoff-preview.jsx";
 import { ContextInspector, contextCapsule } from "./context-inspector.jsx";
 import { rememberContextReview, readContextReview, useContextPreview } from "./memory-client.js";
 import { shortcutAria, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
+import { dispatchImageDigest, dispatchMaterialDigest } from "./pending-dispatch-identity.js";
 import { PwaImport } from "./pwa-controls.jsx";
 import { keepDispatchDrafts, keepTextDrafts, setKeepDispatchDrafts, setKeepTextDrafts } from "./pwa-drafts.js";
 import { liveStates, statusNames } from "./task-status.js";
@@ -39,6 +40,24 @@ const toolIcons = new Map([
   ["deepseek", deepseekIcon],
   ["hermes", hermesIcon],
 ]);
+
+function useDispatchDigest(source, digest) {
+  const [result, setResult] = useState(null);
+  useEffect(() => {
+    if (!source) {
+      setResult(null);
+      return;
+    }
+    let active = true;
+    void digest(source).then(value => {
+      if (active) setResult({ source, value });
+    }, () => {
+      if (active) setResult({ source, error: true });
+    });
+    return () => { active = false; };
+  }, [source, digest]);
+  return result?.source === source ? result : null;
+}
 
 function ToolIcon({ tool }) {
   const icon = toolIcons.get(tool?.id);
@@ -197,7 +216,7 @@ export function DispatchForm({
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
   feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
-  canReferenceProjectFiles: fileReferenceCapability,
+  canReferenceProjectFiles: fileReferenceCapability, isPendingInstruction,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
   const editorAnchor = useRef(null);
@@ -440,10 +459,6 @@ export function DispatchForm({
   const sendState = submitting ? "submitting" : occupied ?? "ready";
   const SendIcon = submitting ? LoaderCircle : occupied ? Clock : ArrowUp;
   const sendHintId = useId();
-  const sendHint = submitting ? "正在提交" : [
-    occupied && statusNames[occupied], sendLabel, shortcutLabel(shortcuts.dispatch), `${shortcutLabel(shortcuts.controlNewline)} 换行`,
-  ]
-    .filter(Boolean).join(" · ");
   const recentSessionId = awaitingRecent?.targetSessionId ?? (automaticResume ? entry?.sessionId : null);
   const recentAnchor = (recentSessionId && task?.assignments.find(item =>
     item.toolId === toolId && item.sessionId === recentSessionId && item.canResume !== false))
@@ -814,6 +829,16 @@ export function DispatchForm({
   const previewModel = draftModel?.scope === modelScope ? draftModel : undefined;
   const materialChoice = material.payload ? material.choice : null;
   const materialPayload = useMemo(() => material.payload, [materialChoice, material.formatted]);
+  const imageFile = draftContent?.image?.file;
+  const materialHash = useDispatchDigest(materialPayload, dispatchMaterialDigest);
+  const imageHash = useDispatchDigest(imageFile, dispatchImageDigest);
+  const identityPreparing = Boolean((materialPayload && !materialHash) || (imageFile && !imageHash));
+  const identityError = materialHash?.error || imageHash?.error;
+  const dispatchIdentity = {
+    ...(telemetrySessionId ? { sessionId: telemetrySessionId } : {}),
+    ...(materialHash?.value ? { materialDigest: materialHash.value } : {}),
+    ...(imageHash?.value ? { imageDigest: imageHash.value } : {}),
+  };
   const contextRequest = useMemo(() => {
     if (!canCompileContext) return null;
     // Older saved drafts may contain CRLF. Match the editor's line endings.
@@ -859,26 +884,36 @@ export function DispatchForm({
     return canReferenceProjectFiles && binding?.workstationUuid === workstationUuid && binding.projectId === projectId;
   }
 
-  function dispatchRequest({ instruction, instructionParts, fileReferenceBinding }, selectedSessionId, settings) {
-    if (!projectAvailable || !toolAvailable || reviewBlocked || missingSource || missingRecentSession || materialBlocked || !instruction?.trim() ||
-      (instructionParts && (instructionParts.length > instructionPartLimit || !referenceTargetMatches(fileReferenceBinding)))) return null;
-    const fields = { toolId, instruction, ...(instructionParts ? { instructionParts, fileReferenceBinding } : {}) };
+  function dispatchSelection(selectedSessionId) {
+    if (pickingSession && (!sessionId || sessionId !== selectedSessionId)) return null;
+    const fields = { toolId };
     if (!task) fields.projectId = projectId;
     if (selectedResult) fields.sourceResultId = selectedResult.resultId;
     if (selectedResult && sourceRange) fields.sourceRange = sourceRange;
-    if (selectedResult && materialPayload) {
+    if (selectedResult && materialPayload) fields.material = materialPayload;
+    if (entry) fields.resumeFromAssignmentId = entry.assignmentId;
+    if (forkRequested) fields.forkFromAssignmentId = dispatchSource.forkFromAssignmentId;
+    if (pickingSession) fields.sessionId = sessionId;
+    const actionPath = automaticResume ? "/recent"
+      : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
+    const base = task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks";
+    return { target: base + (autoReview ? "/reviewable" : canCompileContext ? "/context" : ""), fields };
+  }
+
+  function dispatchRequest({ instruction, instructionParts, fileReferenceBinding }, selectedSessionId, settings) {
+    if (!projectAvailable || !toolAvailable || reviewBlocked || missingSource || missingRecentSession || materialBlocked || !instruction?.trim() ||
+      (instructionParts && (instructionParts.length > instructionPartLimit || !referenceTargetMatches(fileReferenceBinding)))) return null;
+    const selection = dispatchSelection(selectedSessionId);
+    if (!selection) return null;
+    const { target, fields } = selection;
+    if (fields.material) {
       const body = formatHandoffPrompt(task.objective, handoffSourceText(selectedResult.text, sourceRange), instruction, material.formatted);
       if (new TextEncoder().encode(body).length > handoffPromptByteLimit) return { materialTooLarge: true };
-      fields.material = materialPayload;
     }
+    fields.instruction = instruction;
+    if (instructionParts) Object.assign(fields, { instructionParts, fileReferenceBinding });
     if (collectDiffs) fields.collectDiffs = true;
-    if (entry) fields.resumeFromAssignmentId = entry.assignmentId;
     if (automaticResume) fields.expectedTaskVersion = task.version;
-    if (forkRequested) fields.forkFromAssignmentId = dispatchSource.forkFromAssignmentId;
-    if (pickingSession) {
-      if (!sessionId || sessionId !== selectedSessionId) return null;
-      fields.sessionId = sessionId;
-    }
     for (const field of ["modelId", "reasoningEffort", "expectedSessionModelId"]) {
       const value = settings?.[field];
       if (value) fields[field] = value;
@@ -886,15 +921,12 @@ export function DispatchForm({
     const sessionOptions = Object.fromEntries(Object.entries(settings?.sessionOptions ?? {}).filter(([, value]) => value));
     if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
     if (composerSettings) fields.composerSettings = true;
-    const actionPath = automaticResume ? "/recent"
-      : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
-    const base = task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks";
     if (canCompileContext) fields.context = { enabled, pinIds, excludeIds };
     if (autoReview) {
       fields.autoReview = { ...autoReview, modelId: autoReview.modelId?.trim() || undefined,
         reasoningEffort: autoReview.reasoningEffort?.trim() || undefined };
     }
-    return { target: base + (autoReview ? "/reviewable" : canCompileContext ? "/context" : ""), fields };
+    return { target, fields };
   }
 
   function readDispatch(element) {
@@ -939,13 +971,29 @@ export function DispatchForm({
     setInspectorOpen(false);
   }, [contextScope, canCompileContext, workstationUuid]);
 
+  function matchesPendingDraft(draft) {
+    if (!isPendingInstruction || !draft?.instruction) return false;
+    const selection = dispatchSelection(sessionId);
+    if (!selection) return false;
+    const { instruction, instructionParts, fileReferenceBinding, image } = draft;
+    const fields = { ...selection.fields, instruction, instructionParts, fileReferenceBinding };
+    return isPendingInstruction(draftKey, selection.target, fields, image, dispatchIdentity);
+  }
+
+  const pendingInstruction = matchesPendingDraft(draftContent);
+  const sendHint = submitting ? "正在提交" : identityPreparing ? "正在核对截图或交接材料"
+    : pendingInstruction ? "这条原指令仍待核对，请使用卡片中的重试原请求" : [
+    occupied && statusNames[occupied], sendLabel, shortcutLabel(shortcuts.dispatch), `${shortcutLabel(shortcuts.controlNewline)} 换行`,
+  ].filter(Boolean).join(" · ");
+
   return (
     <TooltipProvider delay={450}><form ref={formRef} className="dispatch-form" onSubmit={async event => {
       event.preventDefault();
       const draft = drafts.current.get(draftKey);
-      if (preview || inspectorOpen || busy || needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
+      if (preview || inspectorOpen || busy || identityPreparing || identityError || draft?.image?.file !== imageFile ||
+        needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
         (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked || modelBlocked || referenceBlocked ||
-        (draft?.image && imageCapability === false)) return;
+        (draft?.image && imageCapability === false) || matchesPendingDraft(draft)) return;
       if (!inputRef.current?.read().instruction.trim()) {
         setMissingInstruction(draftKey);
         inputRef.current?.focus({ preventScroll: true });
@@ -978,7 +1026,7 @@ export function DispatchForm({
           consentMatches ? legacyContextConsent.workstationUuid : recoveredLegacyConsent ? recovered.legacyWorkstationUuid : workstationUuid);
         const result = await onSubmit(target, fields, action, {
           key: draftKey, revision: snapshot.revision, image: snapshot.image, projectId,
-          contextReview: snapshot.contextReview,
+          contextReview: snapshot.contextReview, dispatchIdentity,
           expectedWorkstationUuid,
           ...(keepDispatchDrafts() ? { dispatch: draftSettings(snapshot) } : {}),
         });
@@ -1029,6 +1077,7 @@ export function DispatchForm({
       </p>}
       {missingInstruction === draftKey && <InlineNotice>请输入派发指令。</InlineNotice>}
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
+      {identityError && <InlineNotice>无法核对截图或交接材料。请移除后重新添加。</InlineNotice>}
       <div className="dispatch-targets">
         {!task && targetControl}
         <div className="dispatch-target-fields" role="group" aria-label="派发工具栏">
@@ -1060,7 +1109,8 @@ export function DispatchForm({
         onTextDraftChange={draft => {
           if (draft?.instruction?.trim()) setMissingInstruction(null);
           if ((canCompileContext && (draft?.instruction ?? "") !== draftInstruction) || draft?.instructionParts !== draftInstructionParts ||
-            !sameFileReferenceBinding(draft?.fileReferenceBinding, fileReferenceBinding)) {
+            !sameFileReferenceBinding(draft?.fileReferenceBinding, fileReferenceBinding) || draft?.image?.file !== imageFile ||
+            pendingInstruction !== matchesPendingDraft(draft)) {
             refreshDraftInstruction(value => value + 1);
           }
           return saveDrafts(draft);
@@ -1085,7 +1135,7 @@ export function DispatchForm({
             <TooltipTrigger data-slot="button" render={<InputGroupButton type="submit" variant="default" size="icon-sm"
               className="send-button composer-icon-button" aria-label={sendLabel} aria-busy={submitting || undefined}
               aria-describedby={sendHintId} aria-keyshortcuts={shortcutAria(shortcuts.dispatch, shortcuts.forceDispatch)} data-state={sendState}
-              disabled={submitting || busy || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
+              disabled={submitting || busy || identityPreparing || identityError || pendingInstruction || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
                 (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked || reviewBlocked || referenceBlocked} />}>
               <SendIcon size={18} aria-hidden="true" />
             </TooltipTrigger>

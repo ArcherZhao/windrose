@@ -12,7 +12,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
   const drafts = { current: new Map() };
   const draftJournal = createDraftJournal(workstation);
   const dispatchDraftJournal = createDraftJournal(workstation, { structured: true });
-  const { affectsStorageEvent } = store;
+  const { hasStored: hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult } = store;
   let submittedRecent = null;
   let writing = false;
   let writeEpoch = 0;
@@ -33,6 +33,10 @@ export function createWorkspaceClient(workstation, allDrafts) {
     return commands;
   }
 
+  function findPending(key) {
+    return store.get(key) ?? (submittedRecent?.key === key ? submittedRecent : undefined);
+  }
+
   function savePending(command, { retainInTab = false } = {}) {
     store.save(command, { keepMaterialText: keepTextDrafts() });
     if (retainInTab) submittedRecent = command;
@@ -42,6 +46,12 @@ export function createWorkspaceClient(workstation, allDrafts) {
   function removePending(key) {
     store.remove(key);
     if (submittedRecent?.key === key) submittedRecent = null;
+    events.dispatchEvent(new Event("pending"));
+  }
+
+  function markReceiptMissing(key) {
+    store.markReceiptMissing(key);
+    if (submittedRecent?.key === key) submittedRecent = { ...submittedRecent, receiptMissing: true };
     events.dispatchEvent(new Event("pending"));
   }
 
@@ -56,17 +66,31 @@ export function createWorkspaceClient(workstation, allDrafts) {
     };
   }
 
+  function setRecovery(key, field, value) {
+    store.setRecovery(key, field, value);
+    if (submittedRecent?.key === key) {
+      submittedRecent = { ...submittedRecent };
+      if (value === undefined) delete submittedRecent[field];
+      else submittedRecent[field] = value;
+    }
+    events.dispatchEvent(new Event("pending"));
+  }
+
   function updatePendingRecovery(command, imageRecovery) {
-    const current = pendingCommands().find(item => item.key === command.key);
-    if (!current || canRestoreCommand(current)) return;
-    savePending({ ...current, imageRecovery });
+    const current = findPending(command.key);
+    if (current && !canRestoreCommand(current)) setRecovery(command.key, "imageRecovery", imageRecovery);
   }
 
   function markContextRecovery(command, contextRecovery) {
-    const current = pendingCommands().find(item => item.key === command.key);
-    if (current && !canRestoreCommand(current)) {
-      savePending({ ...current, contextRecovery }, { retainInTab: submittedRecent?.key === current.key });
-    }
+    const current = findPending(command.key);
+    if (current && !canRestoreCommand(current)) setRecovery(command.key, "contextRecovery", contextRecovery);
+  }
+
+  function clearContextRecovery(command) {
+    const current = findPending(command.key);
+    if (current?.contextRecovery !== "review-action-downgraded") return false;
+    setRecovery(command.key, "contextRecovery", undefined);
+    return true;
   }
 
   let targetBindingError = null;
@@ -170,8 +194,9 @@ export function createWorkspaceClient(workstation, allDrafts) {
   }
 
   return {
-    workstation, api, pollWhileVisible, taskStatuses: taskStatusStore(workstation),
-    pendingCommands, savePending, removePending, affectsStorageEvent, updatePendingRecovery, markContextRecovery, getBindingError, isLoginError,
+    workstation, api, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
+    pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
+    updatePendingRecovery, markContextRecovery, clearContextRecovery, markReceiptMissing, getBindingError, isLoginError,
     subscribe, beginWrite, getWriting: () => writing, getWriteEpoch: () => writeEpoch,
     subscribeBinding: listener => subscribe("binding", listener),
     subscribeWriting: listener => subscribe("write", listener),

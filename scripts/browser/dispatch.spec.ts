@@ -371,17 +371,19 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   const latest = await addRound(origin, request, taskId, { instruction: "等待会话交付", sessionId: "session-b" }, "running");
   const posted = page.waitForResponse(response => response.request().method() === "POST" &&
     response.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
+  const lookup = page.waitForResponse(response => response.request().method() === "GET" &&
+    new URL(response.url()).pathname.includes("/api/commands/"));
   await resume.click();
   const conflict = await posted;
   expect(conflict.status()).toBe(409);
   expect((await conflict.json()).errorCode).toBe("AUTO_RESUME_STALE");
-  await expect(page.getByRole("alert")).toContainText("原请求仍待核对");
+  const originalKey = conflict.request().headers()["idempotency-key"];
+  const missingReceipt = await lookup;
+  expect(missingReceipt.url()).toMatch(new RegExp(`/api/commands/${originalKey}$`));
+  expect((await missingReceipt.json()).errorCode).toBe("COMMAND_RECEIPT_MISSING");
   await expect(input(page)).toHaveText("这条草稿需要先核对目标");
   const pending = page.getByRole("region", { name: "待核对提交" });
-  await expect(pending).toContainText("受理状态未知");
-  await pending.getByRole("button", { name: "核对回执", exact: true }).click();
-  await expect(page.getByRole("alert")).toContainText("暂未找到回执");
-  await expect(pending).toContainText("受理状态未知");
+  await expect(pending).toContainText("暂未找到回执");
   await Promise.all([
     page.waitForEvent("dialog").then(dialog => dialog.accept()),
     pending.getByRole("button", { name: "结束核对", exact: true }).click(),
@@ -465,12 +467,14 @@ for (const failure of [
     const { origin } = workstation;
     const taskId = await createDeliveredTask(origin, request, "验证默认续聊 pending-session");
     const path = `/api/tasks/${taskId}/assignments/recent`;
-    const original = Promise.withResolvers<{ key: string; body: object }>();
+    const original = Promise.withResolvers<{ key: string; body: object; mediaType: string }>();
     const submittedAt = "2026-12-07T04:03:02.000Z";
     let posts = 0;
     await page.route(url => isBoundRequest(url, path), async route => {
       if (++posts === 1) {
-        original.resolve({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
+        const submission = route.request();
+        original.resolve({ key: submission.headers()["idempotency-key"], body: submission.postDataJSON(),
+          mediaType: submission.headers()["content-type"] });
         return route.abort("timedout");
       }
       expect(route.request().postDataJSON()).toEqual((await original.promise).body);
@@ -482,17 +486,19 @@ for (const failure of [
     await page.clock.setFixedTime(new Date(submittedAt));
     await page.getByRole("button", { name: "发送消息", exact: true }).click();
     const pending = page.getByRole("region", { name: "待核对提交" });
-    await expect(pending).toContainText("受理状态未知");
+    await expect(pending).toContainText("暂未找到回执");
     await page.clock.setFixedTime(new Date("2026-12-07T04:04:05.000Z"));
     await pending.getByRole("button", { name: "重试原请求" }).click();
     await expect(page.getByRole("alert")).toContainText("原请求仍待核对");
     if (failure.status === 503) await expect(page.getByRole("alert")).toContainText("暂时无法确认会话恢复能力");
-    await expect(pending).toContainText("受理状态未知");
+    await expect(pending).toContainText("原指令已保留");
     await expect(page.locator("#dispatch .send-button")).toBeDisabled();
 
     const delayed = await original.promise;
     expect(delayed.body).toHaveProperty("clientSubmittedAt", submittedAt);
-    const accepted = await request.post(origin + path, { headers: { "Idempotency-Key": delayed.key }, data: delayed.body });
+    const accepted = await request.post(origin + path, {
+      headers: { "Idempotency-Key": delayed.key, "Content-Type": delayed.mediaType }, data: delayed.body,
+    });
     expect(accepted.status()).toBe(201);
     await pending.getByRole("button", { name: "核对回执" }).click();
     await expect(pending).toHaveCount(0);
@@ -540,18 +546,12 @@ for (const outcome of ["回执丢失", "首发拒绝前收到回执", "首发拒
       expect(await retried.promise).toEqual({ key, status: 201 });
       if (outcome === "首发拒绝前收到回执") await expect(secondPending).toHaveCount(0);
 
-      releaseFirst.resolve();
-      const firstPending = page.getByRole("region", { name: "待核对提交" });
-      await expect(page.getByRole("alert")).toContainText("原请求仍待核对");
-      releaseRetry.resolve();
-      if (outcome === "回执丢失") await expect(secondPending).toContainText("受理状态未知");
-      else await expect(secondPending).toHaveCount(0);
-      await expect(firstPending).toContainText("受理状态未知");
       await expect(input(page)).toHaveText("两个标签页共用同一次派发");
-      await expect(page.locator("#dispatch .send-button")).toBeDisabled();
-
-      await firstPending.getByRole("button", { name: "核对回执", exact: true }).click();
-      await expect(firstPending).toHaveCount(0);
+      const lookup = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
+      releaseFirst.resolve();
+      releaseRetry.resolve();
+      expect((await lookup).status()).toBe(200);
+      await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
       await expect(secondPending).toHaveCount(0);
       await expect(input(page)).toHaveText("");
       expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
@@ -628,7 +628,7 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   await expect(assignment.getByText("查看正式原文", { exact: true })).toHaveCount(0);
 });
 
-test("工作机已提交但回执丢失时，核对只读取原回执", async ({ page, request, workstation }) => {
+test("工作机已提交但回执丢失时，自动核对只读取原回执", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   let posts = 0;
   let receipt: { taskId: string; assignmentId: string } | undefined;
@@ -642,19 +642,52 @@ test("工作机已提交但回执丢失时，核对只读取原回执", async ({
   });
 
   await page.goto(`${origin}/?new`);
-  await submit(page, "服务已受理但浏览器丢失回执");
-  const pending = page.getByRole("region", { name: "待核对提交" });
-  await expect(pending).toContainText("受理状态未知");
   const lookup = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
-  await pending.getByRole("button", { name: "核对回执" }).click();
+  await submit(page, "服务已受理但浏览器丢失回执");
   expect(await (await lookup).json()).toEqual(receipt);
+  await expect(page).toHaveURL(`${origin}/?new`);
+  await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
+  await page.getByRole("link", { name: "查看已受理任务" }).click();
   await expect(page).toHaveURL(`${origin}/?task=${receipt?.taskId}`);
   await expect(page.getByRole("heading", { name: "服务已受理但浏览器丢失回执" })).toBeVisible();
-  await expect(pending).toHaveCount(0);
   await expect.poll(() => workstation.executions).toBe(1);
   expect(posts).toBe(1);
   const { tasks } = await (await request.get(`${origin}/api/bootstrap`)).json();
   expect(tasks.map((task: { taskId: string }) => task.taskId)).toEqual([receipt?.taskId]);
+});
+
+test("旧续聊暂未找到回执时，相同指令可明确改发新会话", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 same-text-new-session");
+  const [first] = await taskAssignments(origin, request, taskId);
+  const assignmentPath = `/api/tasks/${taskId}/assignments`;
+  let oldSubmissions = 0;
+  await page.route(url => isBoundRequest(url, `${assignmentPath}/recent`), route => {
+    oldSubmissions++;
+    return route.abort("connectionreset");
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const original = "继续核对结果";
+  await input(page).fill(original);
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  await expect(page.getByRole("region", { name: "待核对提交" })).toContainText("暂未找到回执");
+  const submitMessage = page.locator("#dispatch .send-button");
+  await expect(submitMessage).toBeDisabled();
+
+  await page.locator(`#assignment-${first.assignmentId}`).getByRole("button", { name: "继续此会话", exact: true }).click();
+  await expect(submitMessage).toBeDisabled();
+  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+  await expect(input(page)).toHaveText(original);
+  const posted = page.waitForResponse(response => response.request().method() === "POST" &&
+    isBoundRequest(response.url(), assignmentPath));
+  await submitMessage.click();
+  const response = await posted;
+  expect(response.status()).toBe(201);
+  const body = response.request().postDataJSON();
+  expect(body.instruction).toBe(original);
+  expect(body).not.toHaveProperty("resumeFromAssignmentId");
+  expect(body).not.toHaveProperty("sessionId");
+  expect(oldSubmissions).toBe(1);
 });
 
 test("明确未受理时，可以取回草稿且不产生任务", async ({ page, request, workstation }) => {

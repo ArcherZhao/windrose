@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { pendingCommandStore } from "./pending-commands.js";
+import { createWorkspaceClient } from "./workspace-client.js";
 import { workstationScope } from "./workstation-scope.js";
 
 function browserStorage(entries = []) {
@@ -12,6 +13,15 @@ function browserStorage(entries = []) {
     setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key),
   };
+}
+
+function installBrowserStorage(t, storage) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, "localStorage", descriptor);
+    else delete globalThis.localStorage;
+  });
 }
 
 test("旧待核对派单保留原幂等键、输入和状态，确认后从两种键下清除", () => {
@@ -158,4 +168,49 @@ test("显式保留文本草稿时，刷新后仍能按原键恢复手动材料�
     input: { sourceResultId: "r", material: { text: "允许保留的片段" } } };
   pendingCommandStore(scope, storage).save(command, { keepMaterialText: true });
   assert.deepEqual(pendingCommandStore(scope, storage).list(), [command]);
+});
+
+for (const [method, field, value] of [
+  ["markContextRecovery", "contextRecovery", "references-downgraded"],
+  ["updatePendingRecovery", "imageRecovery", "rejected"],
+]) {
+  test(`另一标签页删除命令后，迟到的 ${field} 仅影响首发标签页的本地记录`, t => {
+    const storage = browserStorage();
+    installBrowserStorage(t, storage);
+    const scope = workstationScope("/");
+    const origin = createWorkspaceClient(scope);
+    const observer = createWorkspaceClient(scope);
+    const command = { key: "late", path: "/api/tasks/task/assignments/recent", input: { instruction: "原指令" } };
+    origin.savePending(command, { retainInTab: true });
+    assert.deepEqual(observer.pendingCommands(), [command]);
+    observer.removePending(command.key);
+
+    origin[method](command, value);
+    observer[method](command, value);
+    assert.deepEqual(origin.pendingCommands(), [{ ...command, [field]: value }]);
+    assert.deepEqual(observer.pendingCommands(), []);
+    assert.equal(storage.getItem("windrose.pending.late"), null);
+  });
+}
+
+test("共享恢复状态兼容旧键、原有内联标记和仅在当前标签保存的手动材料", t => {
+  const legacy = { key: "legacy", path: "/api/tasks/task/assignments/reviewable",
+    contextRecovery: "review-action-downgraded", input: { instruction: "审稿" } };
+  const storage = browserStorage([["tessera.pending.legacy", JSON.stringify(legacy)]]);
+  installBrowserStorage(t, storage);
+  const scope = workstationScope("/");
+  const origin = createWorkspaceClient(scope);
+  const observer = createWorkspaceClient(scope);
+  assert.equal(origin.clearContextRecovery(legacy), true);
+  assert.equal(observer.pendingCommands()[0].contextRecovery, undefined);
+  assert.equal(storage.getItem("tessera.pending.legacy"), JSON.stringify(legacy));
+  assert.equal(storage.getItem("windrose.pending.legacy"), null);
+  assert.equal(origin.clearContextRecovery(legacy), false);
+
+  const command = { key: "material", path: "/api/tasks/task/assignments/material", input: { material: { text: "仅原页留存" } } };
+  origin.savePending(command);
+  observer.markContextRecovery(command, "identity-changed");
+  assert.equal(origin.pendingCommands().find(item => item.key === command.key).input.material.text, "仅原页留存");
+  assert.equal(observer.pendingCommands().find(item => item.key === command.key).contextRecovery, "identity-changed");
+  assert.doesNotMatch(storage.getItem("windrose.pending.material"), /仅原页留存/);
 });

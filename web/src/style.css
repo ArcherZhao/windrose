@@ -603,6 +603,18 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   padding: 6px var(--content-gutter) 12px;
   background: var(--surface);
 }
+.dispatch-feedback {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.task-workspace .composer-dock > .dispatch-feedback {
+  width: min(100%, calc(var(--content-width) - 2 * var(--content-gutter)));
+  max-height: min(30dvh, 16rem);
+  overflow-y: auto;
+  margin-inline: auto;
+}
+.dispatch-feedback + .composer { margin-block-start: 6px; }
 .composer {
   --composer-control-height: 34px;
   width: min(100%, calc(var(--content-width) - 2 * var(--content-gutter)));

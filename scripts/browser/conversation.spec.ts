@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
+import { createDeliveredTask, input, isBoundRequest, send, sessionMode, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
 const switchToolTest = test.extend({ workstationMode: "switch-tool" });
@@ -611,7 +611,7 @@ async function startLockedForkTask(origin: string, request: APIRequestContext): 
   return initialResponse.json();
 }
 
-forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只核对原请求", async ({ page, request, workstation }) => {
+forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时自动核对原请求", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, assignmentId } = await startLockedForkTask(origin, request);
   let posts = 0;
@@ -639,15 +639,12 @@ forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时只�
   await expect(input(page)).toHaveText("在原会话核对失败原因");
   expect(posts).toBe(0);
   await input(page).fill("在分支核对失败原因");
-  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
-  const pending = page.getByRole("region", { name: "待核对提交" });
-  await expect(pending).toContainText("受理状态未知");
-  expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId,
-    clientSubmittedAt: expect.any(String) });
   const lookup = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
-  await pending.getByRole("button", { name: "重试原请求" }).click();
+  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   expect(await (await lookup).json()).toEqual(receipt);
-  await expect(pending).toHaveCount(0);
+  expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId,
+    clientSubmittedAt: expect.any(String), composerSettings: true });
+  await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
   expect(posts).toBe(1);
 });
@@ -675,6 +672,60 @@ forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ p
     toolId: "codex", instruction: "在原分支重新尝试", forkFromAssignmentId: failedBranchId, clientSubmittedAt: expect.any(String),
   });
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
+});
+
+forkTest("已建立分支从真实会话列表复选，同一指令仍只受理一次", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  const path = `/api/tasks/${taskId}/assignments`;
+  const forkPath = `${path}/fork`;
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.locator(`#assignment-${assignmentId}`).getByRole("button", { name: "复制历史并继续", exact: true }).click();
+  await input(page).fill("分支首次指令被拒绝");
+  const created = page.waitForResponse(response => isBoundRequest(response.url(), forkPath) && response.status() === 201);
+  await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
+  const { assignmentId: failed } = await (await created).json();
+  await page.locator(`#assignment-${failed}`).getByRole("button", { name: "继续已建立的分支", exact: true }).click();
+
+  const command = Promise.withResolvers<{ url: string; contentType: string; key: string; body: string }>();
+  const writes: string[] = [];
+  page.on("request", req => {
+    if (req.method() === "POST" && [path, forkPath].some(candidate => isBoundRequest(req.url(), candidate))) {
+      writes.push(req.headers()["idempotency-key"]);
+    }
+  });
+  await page.route(url => isBoundRequest(url, forkPath), async route => {
+    const req = route.request();
+    command.resolve({ url: req.url(), contentType: req.headers()["content-type"], key: req.headers()["idempotency-key"], body: req.postData()! });
+    await route.abort("connectionreset");
+  });
+  const instruction = "分支上的原指令";
+  await input(page).fill(instruction);
+  await page.getByRole("button", { name: "发送到分支", exact: true }).click();
+  const original = await command.promise;
+  const pending = page.getByRole("region", { name: "待核对提交" });
+  await expect(pending).toContainText("暂未找到回执");
+  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+  await sessionMode(page).selectOption("existing");
+  const sessions = page.getByRole("combobox", { name: "已有会话", exact: true });
+  await sessions.selectOption("original-session");
+  const dispatch = page.locator("#dispatch .send-button");
+  await expect(dispatch).toBeEnabled();
+  await sessions.selectOption("forked-session");
+  await expect(input(page)).toHaveText(instruction);
+  await expect(dispatch).toBeDisabled();
+  await page.locator(".dispatch-form").evaluate((form: HTMLFormElement) => form.requestSubmit());
+  expect(writes).toEqual([original.key]);
+
+  const accepted = await request.post(original.url, {
+    headers: { "Idempotency-Key": original.key, "Content-Type": original.contentType }, data: original.body,
+  });
+  expect(accepted.status()).toBe(201);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(pending).toHaveCount(0);
+  const matching = (await taskAssignments(origin, request, taskId)).filter(row => row.instruction === instruction);
+  expect(matching).toHaveLength(1);
+  expect(writes).toEqual([original.key]);
 });
 
 forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉草稿", async ({ page, request, workstation }) => {
@@ -714,11 +765,11 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   await page.getByRole("button", { name: "关闭模型设置" }).click();
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   const pending = page.getByRole("region", { name: "待核对提交" });
-  await expect(pending).toContainText("受理状态未知");
+  await expect(pending).toContainText("暂未找到回执");
 
   await pending.getByRole("button", { name: "重试原请求" }).click();
   await expect(page.getByRole("alert")).toContainText("暂未找到回执");
-  await expect(pending).toContainText("受理状态未知");
+  await expect(pending).toContainText("原指令已保留");
   await expect(page.getByRole("region", { name: "待恢复派发" })).toHaveCount(0);
   expect(forkKeys).toHaveLength(2);
   expect(forkKeys[1]).toBe(forkKeys[0]);
@@ -755,7 +806,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   await restored.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   expect((await sending).postDataJSON()).toEqual({
     toolId: "codex", instruction: "工作机恢复后保留已编辑的指令", forkFromAssignmentId: assignmentId, modelId: "kept-model",
-    clientSubmittedAt: expect.any(String),
+    clientSubmittedAt: expect.any(String), composerSettings: true,
   });
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
   expect(ordinaryPosts).toBe(0);
@@ -895,40 +946,40 @@ test("关闭草稿保留时，刷新只核对材料派发回执", async ({ page,
   expect(submissions).toBe(1);
 });
 
-test("材料派发晚于首次回执查询到达时，仍能核对原提交", async ({ page, request, workstation }) => {
+test("材料派发晚于首次回执查询到达时，仍能自动核对原提交", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "迟到的材料回执");
   let submissions = 0;
-  let original: { url: string; key: string; body: string | null } | undefined;
+  let original: { url: string; key: string; body: string | null; mediaType: string } | undefined;
   await page.route("**/assignments/material", route => {
     const submission = route.request();
     submissions++;
-    original = { url: submission.url(), key: submission.headers()["idempotency-key"], body: submission.postData() };
+    original = { url: submission.url(), key: submission.headers()["idempotency-key"], body: submission.postData(),
+      mediaType: submission.headers()["content-type"] };
     return route.abort("connectionreset");
   });
   await openMaterialHandoff(origin, page, taskId);
   await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("原材料");
   await input(page).fill("核对迟到的派发");
+  const missing = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${original?.key}`));
   await page.getByRole("button", { name: "提交交接" }).click();
   await expect.poll(() => submissions).toBe(1);
+  expect((await missing).status()).toBe(404);
+  const pending = page.getByRole("region", { name: "待核对提交" });
+  await expect(pending).toContainText("暂未找到回执");
   await page.reload();
 
-  const pending = page.getByRole("region", { name: "待核对提交" });
   const key = original!.key;
-  const lookup = () => page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${key}`));
-  const missing = lookup();
-  await pending.getByRole("button", { name: "核对回执" }).click();
-  expect((await missing).status()).toBe(404);
   await expect(pending).toContainText("暂未找到回执");
   await expect(page.getByRole("region", { name: "待恢复派发" })).toHaveCount(0);
 
   // Let the original submission arrive after the first query, with its original key and body.
+  const found = page.waitForResponse(response => response.status() === 200 && isBoundRequest(response.url(), `/api/commands/${key}`));
   const accepted = await request.post(original!.url, {
-    headers: { "Idempotency-Key": key, "Content-Type": "application/json" }, data: original!.body!,
+    headers: { "Idempotency-Key": key, "Content-Type": original!.mediaType }, data: original!.body!,
   });
   expect(accepted.status()).toBe(201);
-  const found = lookup();
-  await pending.getByRole("button", { name: "核对回执" }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
   expect(await (await found).json()).toEqual(await accepted.json());
   await expect(pending).toHaveCount(0);
   await expect.poll(() => workstation.executions).toBe(2);

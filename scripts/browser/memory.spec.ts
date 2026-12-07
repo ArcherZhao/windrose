@@ -63,7 +63,9 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
 
   test("同一旧机重试普通派发沿用原键，迟到的原请求只执行一次", async ({ page, request, workstation }) => {
     const { origin } = workstation;
-    let original: { key: string; input: unknown } | undefined;
+    let original: { key: string; input: unknown; mediaType: string } | undefined;
+    let allowLateRequest = false;
+    let receiptReads = 0;
     const retries: string[] = [];
     await page.route("**/api/bootstrap", async route => {
       const response = await route.fetch();
@@ -77,15 +79,16 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
         retries.push(key);
         return route.continue();
       }
-      original = { key, input: route.request().postDataJSON() };
+      original = { key, input: route.request().postDataJSON(), mediaType: route.request().headers()["content-type"] };
       return route.abort("connectionreset");
     });
     await page.route("**/api/commands/*", async route => {
+      receiptReads++;
       const receipt = await route.fetch();
-      if (original && route.request().url().endsWith(`/api/commands/${original.key}`)) {
+      if (allowLateRequest && original && route.request().url().endsWith(`/api/commands/${original.key}`)) {
         expect(receipt.status()).toBe(404);
         const late = await request.post(`${origin}/api/tasks`, {
-          headers: { "Idempotency-Key": original.key }, data: original.input,
+          headers: { "Idempotency-Key": original.key, "Content-Type": original.mediaType }, data: original.input,
         });
         expect(late.status()).toBe(201);
       }
@@ -97,7 +100,11 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     await input(page).fill(instruction);
     await send(page).click();
     const pending = page.getByRole("region", { name: "待核对提交" });
-    await pending.getByRole("button", { name: "重试原请求" }).click();
+    const retry = pending.getByRole("button", { name: "重试原请求" });
+    await expect.poll(() => receiptReads).toBe(1);
+    await expect(retry).toBeEnabled();
+    allowLateRequest = true;
+    await retry.click();
     await expect(page.getByRole("heading", { name: instruction, exact: true })).toBeVisible();
     await expect(pending).toHaveCount(0);
     expect(retries).toEqual([original?.key]);
@@ -142,9 +149,8 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
       }, { requestKey, existingRecord });
 
       newWorkstation = true;
-      await page.reload();
       const lookup = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/commands/${requestKey}`));
-      await pending.getByRole("button", { name: "重试原请求" }).click();
+      await page.reload();
       expect((await lookup).status()).toBe(404);
       const recovery = page.getByRole("region", { name: "待恢复派发" });
       await expect(recovery).toBeVisible();
@@ -274,19 +280,23 @@ for (const received of [false, true]) {
       return route.continue();
     });
     await page.route("**/api/commands/*", route => {
+      if (!downgrade) return route.fulfill({ status: 503 });
       if (route.request().url().endsWith(key)) receiptReads++;
       return route.continue();
     });
     const instruction = received ? "原上下文已执行" : "工作机降级仍保留原草稿";
     await page.goto(`${origin}/?new`);
     await input(page).fill(instruction);
+    const initialLookup = page.waitForResponse(response => response.url().endsWith(`/api/commands/${key}`) &&
+      response.status() === 503);
     await send(page).click();
     const pending = page.getByRole("region", { name: "待核对提交" });
-    await expect(pending).toBeVisible();
+    await initialLookup;
+    await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
     downgrade = true;
     await page.reload();
-    await pending.getByRole("button", { name: "重试原请求" }).click();
     if (received) {
+      await page.getByRole("link", { name: "查看已受理任务" }).click();
       await expect(page.getByRole("heading", { name: instruction, exact: true })).toBeVisible();
       await expect(pending).toHaveCount(0);
       await expect.poll(() => workstation.executions).toBe(1);
@@ -302,6 +312,7 @@ for (const received of [false, true]) {
     expect(receiptReads).toBe(1);
     expect(contextPosts).toBe(1);
     expect(legacyPosts).toBe(0);
+    await page.unrouteAll({ behavior: "wait" });
   });
 }
 
@@ -367,17 +378,20 @@ test("绑定的工作机 UUID 变化，待确认请求停止重放", async ({ pa
     return route.abort("connectionreset");
   });
   await page.route("**/api/commands/*", route => {
+    if (!newUuid) return route.fulfill({ status: 503 });
     reads++;
     return route.continue();
   });
   await page.goto(`${origin}/?new`);
   await input(page).fill("目标更换后保留待确认派发");
+  const unavailable = page.waitForResponse(response => new URL(response.url()).pathname.includes("/api/commands/") &&
+    response.status() === 503);
   await send(page).click();
   const pending = page.getByRole("region", { name: "待核对提交" });
-  await expect(pending).toBeVisible();
+  await unavailable;
+  await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
   newUuid = randomUUID();
   await page.reload();
-  await pending.getByRole("button", { name: "重试原请求" }).click();
   await expect(page.getByRole("region", { name: "待恢复派发" })).toContainText("工作机身份已变化");
   expect(posts).toBe(1);
   expect(reads).toBe(0);

@@ -304,8 +304,10 @@ memoryReviewTest("自动审稿和上下文同时降级时分别确认，取回�
   await send(page).click();
   const response = await posted;
   expect(response.status()).toBe(201);
-  expect(response.request().postDataJSON()).toEqual({ projectId, toolId: "fixture", instruction: "保留双降级草稿",
-    clientSubmittedAt: expect.any(String) });
+  const body = response.request().postDataJSON();
+  expect(body).toMatchObject({ projectId, toolId: "fixture", instruction: "保留双降级草稿", clientSubmittedAt: expect.any(String) });
+  expect(body).not.toHaveProperty("context");
+  expect(body).not.toHaveProperty("autoReview");
   expect(posts).toBe(1);
 });
 
@@ -348,15 +350,14 @@ reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支�
   downgraded = false;
   await page.reload();
   await expect(retry).toBeEnabled();
+  const recovered = page.waitForResponse(response => response.status() === 200 &&
+    isBoundRequest(response.url(), `/api/commands/${attempts[0].key}`));
   await retry.click();
   await expect.poll(() => reviewStatus).toBe(201);
   expect(attempts).toHaveLength(2);
   expect(attempts[1]).toEqual(attempts[0]);
-  await page.reload();
-  const check = page.getByRole("button", { name: "核对回执" });
-  await expect(check).toBeEnabled();
-  await check.click();
-  await expect(check).toHaveCount(0);
+  await recovered;
+  await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
   expect(attempts).toHaveLength(2);
   const rows = await taskAssignments(origin, request, taskId);
   expect(rows.filter(row => row.review)).toHaveLength(1);
