@@ -618,6 +618,14 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   await expect(input(page)).toHaveText("保留下一轮草稿");
   await expect(send(page)).toHaveAttribute("data-state", "ready");
   expect((await taskAssignments(origin, request, taskId)).map(item => item.state)).toEqual(["interrupted", "running"]);
+
+  await page.reload();
+  await expect(assignment.getByText("已手动停止执行", { exact: true })).toBeVisible();
+  const partialReply = assignment.getByText("首条派发的实时输出", { exact: true });
+  await expect(partialReply).toHaveCount(0);
+  await assignment.getByText("过程消息", { exact: true }).click();
+  await expect(partialReply).toBeVisible();
+  await expect(assignment.getByText("查看正式原文", { exact: true })).toHaveCount(0);
 });
 
 test("工作机已提交但回执丢失时，核对只读取原回执", async ({ page, request, workstation }) => {

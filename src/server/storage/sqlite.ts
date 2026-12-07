@@ -104,6 +104,7 @@ export function initializeSchema(db: DatabaseSync) {
       finished_at TEXT,
       telemetry TEXT,
       delivery_evidence TEXT,
+      process_feedback TEXT,
       failure_stage TEXT,
       resume_conflict INTEGER NOT NULL DEFAULT 0
     );
@@ -245,6 +246,9 @@ export function initializeSchema(db: DatabaseSync) {
     const metrics = db.prepare("PRAGMA table_info(assignment_metrics)").all();
     if (!metrics.some(column => column.name === "delivery_evidence")) {
       db.exec("ALTER TABLE assignment_metrics ADD COLUMN delivery_evidence TEXT");
+    }
+    if (!metrics.some(column => column.name === "process_feedback")) {
+      db.exec("ALTER TABLE assignment_metrics ADD COLUMN process_feedback TEXT");
     }
     if (!metrics.some(column => column.name === "failure_stage")) {
       db.exec("ALTER TABLE assignment_metrics ADD COLUMN failure_stage TEXT");

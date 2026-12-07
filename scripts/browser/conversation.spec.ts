@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
-import { activityAfterTextPrompt, activityOnlyPrompt, betweenRepliesPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
+import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
 import { createDeliveredTask, input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
 
@@ -51,6 +51,7 @@ timelineTest("实时预览和正式结果渲染 Markdown，原文选段保留标
   await expect(assignment.getByRole("heading", { name: "正式交付" })).toBeVisible();
   await page.reload();
   await expect(assignment.getByRole("heading", { name: "正式交付" })).toBeVisible();
+  await expect(assignment.getByText("过程消息", { exact: true })).toHaveCount(0);
   await expect(assignment.locator("pre code")).toContainText("const answer = 42;");
   await expect(website).toHaveCSS("display", "inline");
   await expect(showImage).toBeVisible();
@@ -109,6 +110,79 @@ timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后�
   await expect(assignment.locator(".message-execution")).toContainText(/开始于.*结束于.*总耗时/s);
   await page.reload();
   await verifyMarkdown();
+  await expect(process).toBeVisible();
+  await expect(activities).toHaveCount(0);
+  await process.click();
+  await expect(activities).toHaveText([/读取已完成/, /编辑已完成/]);
+  await verifyMarkdown();
+});
+
+test("首次打开已完成的任务也能展开过程消息", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  workstation.releaseDelivery();
+  const taskId = await createDeliveredTask(origin, request, activityOnlyPrompt);
+  await page.goto(`${origin}/?task=${taskId}&live=poll`);
+
+  const assignment = page.locator(".assignment");
+  const process = assignment.locator(".message-process");
+  const summary = process.locator("summary");
+  const activity = assignment.locator("[data-activity-id]");
+  await expect(assignment.getByText("正式回复已交付。", { exact: true })).toBeVisible();
+  await expect(summary).toHaveText("过程消息");
+  await expect(process).not.toHaveAttribute("open", "");
+  await expect(activity).toHaveCount(0);
+  await summary.click();
+  await expect(activity).toBeVisible();
+  await expect(activity).toHaveText(/读取已完成/);
+  await summary.click();
+  await expect(activity).toHaveCount(0);
+});
+
+test("失败后展开截断预览时提示本轮已截断", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: failedLongReplyPrompt },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId, assignmentId } = await response.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))[0].state).toBe("failed");
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(`#assignment-${assignmentId}`);
+  await expect(assignment.getByText("模拟回复中断", { exact: true })).toBeVisible();
+  await assignment.getByText("过程消息", { exact: true }).click();
+  await expect(assignment.getByText("本轮预览已截断。", { exact: true })).toBeVisible();
+  await expect(assignment.getByText("查看正式原文", { exact: true })).toHaveCount(0);
+});
+
+test("成功后展开被工具活动打断的长预览时提示截断", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, interleavedLongReplyPrompt);
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(".assignment");
+  const process = assignment.locator(".message-process");
+  await expect(assignment.getByText("正式交付结束。", { exact: true })).toBeVisible();
+  await expect(process.getByText("本轮预览已截断。", { exact: true })).toHaveCount(0);
+  await process.locator("summary").click();
+  await expect(process.getByText("准备。", { exact: true })).toBeVisible();
+  await expect(process.locator("[data-activity-id]")).toHaveText(/读取已完成/);
+  await expect(process.getByText("本轮预览已截断。", { exact: true })).toBeVisible();
+  await expect(assignment.getByText("正式交付结束。", { exact: true })).toBeVisible();
+});
+
+test("截断后的活动单独展示，保留完整正式回复顺序", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, activityAfterTruncationPrompt);
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(".assignment");
+  const process = assignment.locator(".message-process");
+  await expect(assignment.getByText(nextReplyText, { exact: true })).toBeVisible();
+  await process.locator("summary").click();
+  await expect(process.locator("[data-activity-id]")).toHaveText(/读取已完成/);
+  await expect(process.getByText("本轮预览已截断。", { exact: true })).toBeVisible();
+  const result = assignment.locator('[id^="result-"]');
+  await expect(result.locator("[data-activity-id]")).toHaveCount(0);
+  await expect(result.locator("[data-message-part]").last()).toHaveText(nextReplyText);
 });
 
 timelineTest("展开过程时工具活动仍在两条正式回复之间", async ({ page, request, workstation }) => {

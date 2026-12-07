@@ -189,6 +189,102 @@ test("新交付重开后仍保留消息边界，分段无效时保留正式原�
   }
 });
 
+test("服务重开后，任务详情和按需正文保留结束派发的过程反馈", async t => {
+  const config = await fixture(t);
+  const activity = { id: "read", kind: "read", status: "completed", at: "2026-12-07T03:00:00.000Z" } as const;
+  const { id, ...activityData } = activity;
+  const activityPart = { type: "data-activity", id: `tool:acp:${id}`, data: activityData };
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    if (options.prompt === "有过程") {
+      options.onActivity?.(activity);
+      options.onActivitiesTruncated?.();
+    }
+    if (options.prompt.endsWith("失败")) {
+      options.onVisibleText?.("部分文字", "preview");
+      throw new Error("ACP 断开");
+    }
+    if (options.prompt.endsWith("预览不匹配")) {
+      options.onVisibleText?.("未交付预览", "unmatched");
+      return { text: "正式回复" };
+    }
+    options.onVisibleText?.("正式回复", "reply");
+    return { text: "正式回复" };
+  } });
+  let taskId: string;
+  let assignmentId: string;
+  try {
+    ({ taskId, assignmentId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "有过程",
+    }, "delivered-with-process")).json());
+    await readState(service, taskId, 0, "succeeded");
+    const turns = [[1, "纯正文", "succeeded"], [2, "失败", "failed"], [3, "预览不匹配", "succeeded"]] as const;
+    for (const [index, instruction, state] of turns) {
+      const response = await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction }, `turn-${index}`);
+      assert.equal(response.status, 201);
+      await readState(service, taskId, index, state);
+    }
+  } finally {
+    await service.close();
+  }
+  const reopened = await launch(config);
+  try {
+    const path = `/api/tasks/${taskId!}`;
+    const expected = { parts: [activityPart,
+      { type: "result-text", id: "text:1", start: 0, end: "正式回复".length }], activitiesTruncated: true };
+    for (const query of ["", "?view=compact"]) {
+      const { assignments } = await (await reopened.request(path + query)).json();
+      assert.deepEqual(assignments[0].processFeedback, expected);
+      assert.equal(assignments[0].result.text, "正式回复");
+      assert.equal(assignments[1].processFeedback, undefined);
+      assert.deepEqual(assignments[2].processFeedback, { parts: [
+        { type: "text", id: "text:0", messageId: "acp:preview", text: "部分文字" },
+      ] });
+      assert.deepEqual(assignments[3].processFeedback, { parts: [
+        { type: "text", id: "text:0", messageId: "acp:unmatched", text: "未交付预览" },
+      ] });
+    }
+    const { assignments } = await (await reopened.request(`${path}?view=compact&bodies=none`)).json();
+    assert.equal(assignments[0].processFeedback, undefined);
+    const { bodies } = await (await reopened.request(`${path}?view=bodies&ids=${assignmentId!}`)).json();
+    assert.deepEqual(bodies[0].processFeedback, expected);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("紧凑详情同时包含大结果和工具活动，已匹配预览按 UTF-16 偏移引用原文", async t => {
+  const config = await fixture(t);
+  const first = "甲🙂";
+  const tail = "x".repeat(240 * 1024 - Buffer.byteLength(first));
+  const activity = { kind: "read", status: "completed", at: "2026-12-07T03:00:00.000Z" } as const;
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    options.onVisibleText?.(first, "first");
+    options.onActivity?.({ id: "read", ...activity });
+    options.onVisibleText?.(tail, "tail");
+    return { text: first + tail };
+  } });
+  try {
+    const response = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "大结果" },
+      "large-result-with-process");
+    assert.equal(response.status, 201);
+    const { taskId } = await response.json();
+    await readState(service, taskId, 0, "succeeded");
+    const { assignments: [turn] } = await (await service.request(`/api/tasks/${taskId}?view=compact`)).json();
+    assert.equal(turn.bodiesLoaded, true);
+    assert.equal(turn.result.text, first + tail);
+    assert.deepEqual(turn.processFeedback, { truncated: true, parts: [
+      { type: "result-text", id: "text:0", start: 0, end: first.length },
+      { type: "data-activity", id: "tool:acp:read", data: activity },
+      { type: "result-text", id: "text:2", start: first.length,
+        end: first.length + 24 * 1024 - Buffer.byteLength(first) },
+    ] });
+  } finally {
+    await service.close();
+  }
+});
+
 test("命令回执去重、同会话串行、指定已有答复交接", async t => {
   const config = await fixture(t);
   let running = 0;
@@ -5104,7 +5200,8 @@ test("交付证据随答复持久化，旧库可升级且状态轮询不带摘�
   initial.close();
   const oldDb = new DatabaseSync(config.databasePath);
   try {
-    oldDb.exec("ALTER TABLE assignment_metrics DROP COLUMN delivery_evidence");
+    oldDb.exec(`ALTER TABLE assignment_metrics DROP COLUMN delivery_evidence;
+      ALTER TABLE assignment_metrics DROP COLUMN process_feedback`);
   } finally {
     oldDb.close();
   }
@@ -5140,7 +5237,9 @@ test("交付证据随答复持久化，旧库可升级且状态轮询不带摘�
   const expected = { files: ["summary.txt"], tests: [{ label: "node --test", status: "completed", exitCode: 0 }], truncated: false };
   let created;
   try {
-    assert.equal((await readState(service, prior.taskId, 0, "succeeded")).deliveryEvidence, null);
+    const oldAssignment = await readState(service, prior.taskId, 0, "succeeded");
+    assert.equal(oldAssignment.deliveryEvidence, null);
+    assert.equal(oldAssignment.processFeedback, undefined);
     const request = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "写入并测试" }, "evidence");
     assert.equal(request.status, 201);
     created = await request.json();
@@ -5153,7 +5252,7 @@ test("交付证据随答复持久化，旧库可升级且状态轮询不带摘�
     assert.deepEqual((await readState(service, created.taskId, 1, "succeeded")).deliveryEvidence, expected);
     assert.doesNotMatch(await (await service.request(`/api/tasks/${created.taskId}`)).text(), /PRIVATE_|historical\.txt/);
     for (const path of ["/api/bootstrap", `/api/tasks/${created.taskId}/status`]) {
-      assert.doesNotMatch(await (await service.request(path)).text(), /deliveryEvidence|summary\.txt/);
+      assert.doesNotMatch(await (await service.request(path)).text(), /deliveryEvidence|processFeedback|summary\.txt/);
     }
   } finally {
     await service.close();

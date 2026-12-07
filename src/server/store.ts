@@ -12,6 +12,7 @@ import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidenc
 import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
+import type { ProcessFeedback } from "./dispatch-runtime.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
 import { RequestError } from "./request-error.ts";
@@ -68,6 +69,7 @@ type ResultProjection = Omit<Result, "text"> & { text?: string };
 type BodyRow = {
   assignmentId: string; instruction: string; error: string | null; resultId: string | null;
   resultText: string | null; resultMessageBoundaries: string | null; deliveryEvidence: string | null; fileReferenceInput: string | null;
+  processFeedbackJson: string | null;
 };
 function parseFileReferenceInput(value?: string | null): FileReferenceInput | undefined {
   if (!value) return;
@@ -170,7 +172,7 @@ const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_a
 const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
   a.started_at AS startedAt, a.cancelled_at AS cancelledAt, a.resolution, r.id AS resultId`;
 const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileReferenceInput, a.error,
-  r.text AS resultText, b.boundaries AS resultMessageBoundaries`;
+  r.text AS resultText, b.boundaries AS resultMessageBoundaries, m.process_feedback AS processFeedbackJson`;
 const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
   LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
 const ordinaryAssignment = "NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id = a.id)";
@@ -539,12 +541,12 @@ export class Store {
 
   private readTaskBodies(taskId: string, ids: string[], explicit: boolean) {
     const bodies = new Map<string, Partial<FileReferenceInput> & { assignmentId: string; instruction: string; error: string | null;
-      result: Result | null; deliveryEvidence: DeliveryEvidence | null }>();
+      result: Result | null; deliveryEvidence: DeliveryEvidence | null; processFeedback?: ProcessFeedback }>();
     if (!ids.length) return bodies;
     const sizes = this.db.prepare(`SELECT a.id AS id,
         octet_length(a.instruction) + coalesce(octet_length(a.file_reference_input), 0) + coalesce(octet_length(a.error), 0) +
         coalesce(octet_length(r.text), 0) + coalesce(octet_length(b.boundaries), 0) +
-        coalesce(octet_length(m.delivery_evidence), 0) AS bytes
+        coalesce(octet_length(m.delivery_evidence), 0) + coalesce(octet_length(m.process_feedback), 0) AS bytes
       FROM assignments a ${assignmentBodyJoins}
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE a.task_id = ? AND a.id IN (${ids.map(() => "?").join(",")})`)
@@ -564,11 +566,12 @@ export class Store {
         if (explicit) break;
         continue;
       }
-      const { assignmentId, instruction, fileReferenceInput, error, resultId, resultText, resultMessageBoundaries, deliveryEvidence } =
-        read.get(taskId, id) as BodyRow;
+      const { assignmentId, instruction, fileReferenceInput, error, resultId, resultText, resultMessageBoundaries, deliveryEvidence,
+        processFeedbackJson } = read.get(taskId, id) as BodyRow;
       const body = { assignmentId, instruction, error, result: assignmentResult(resultId, resultText, resultMessageBoundaries),
         ...parseFileReferenceInput(fileReferenceInput),
-        deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence };
+        deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
+        ...(processFeedbackJson ? { processFeedback: JSON.parse(processFeedbackJson) as ProcessFeedback } : {}) };
       const encodedSize = bytes > remaining ? bytes : Buffer.byteLength(JSON.stringify(body)) + 1;
       if (encodedSize > remaining && !firstExplicit) {
         if (explicit) break;
@@ -675,7 +678,7 @@ export class Store {
       return {
         ...task, version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
-          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence,
+          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewPlanJson, reviewJson, verdictJson, ...item }, index) => {
@@ -685,6 +688,7 @@ export class Store {
             ? recovery.attempt.branchSessionId ? "created" as const : !recovery.active ? "unknown" as const : undefined
             : undefined;
           const body = bodies?.get(item.assignmentId);
+          const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           return {
             ...item, ...(hasContext ? { hasContext: true } : {}),
             ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
@@ -701,6 +705,7 @@ export class Store {
             resumed: Boolean(resumed),
             telemetry: telemetry === null ? null : JSON.parse(telemetry) as ToolTelemetry,
             deliveryEvidence: body ? body.deliveryEvidence : deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
+            ...(processFeedback ? { processFeedback } : {}),
             sessionOptions: sessionOptions === null ? null : JSON.parse(sessionOptions) as Record<string, string>,
             ...(composerSettings ? { composerSettings: true } : {}),
             result: body ? body.result : assignmentResult(resultId, resultText, resultMessageBoundaries),
@@ -1524,17 +1529,17 @@ export class Store {
   }
 
   private finishMetrics(id: string, finishedAt: string | null, telemetry?: ToolTelemetry,
-    deliveryEvidence?: DeliveryEvidence, failureStage?: ToolFailureStage, resumeConflict = false) {
-    if (!finishedAt && !telemetry && !failureStage) return;
-    this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, finished_at, telemetry, delivery_evidence, failure_stage, resume_conflict)
-      VALUES (?, ?, ?, ?, ?, ?)`)
+    deliveryEvidence?: DeliveryEvidence, failureStage?: ToolFailureStage, resumeConflict = false, processFeedback?: ProcessFeedback) {
+    if (!finishedAt && !telemetry && !failureStage && !processFeedback) return;
+    this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, finished_at, telemetry, delivery_evidence, failure_stage, resume_conflict,
+      process_feedback) VALUES (?, ?, ?, ?, ?, ?, ?)`)
       .run(id, finishedAt, telemetry ? JSON.stringify(telemetry) : null, deliveryEvidence ? JSON.stringify(deliveryEvidence) : null,
-        failureStage ?? null, resumeConflict ? 1 : 0);
+        failureStage ?? null, resumeConflict ? 1 : 0, processFeedback ? JSON.stringify(processFeedback) : null);
   }
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
     deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates,
-    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion) {
+    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion, processFeedback?: ProcessFeedback) {
     return writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       const resultId = randomUUID();
@@ -1562,7 +1567,7 @@ export class Store {
         `).run(id, session.scope, session.id);
       }
       const deliveredAt = new Date().toISOString();
-      this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence);
+      this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence, undefined, false, processFeedback);
       this.recordReviewCompletion(id, review);
       const plan = this.db.prepare(`UPDATE assignment_review_plans SET status = 'pending_enqueue', updated_at = ?
         WHERE source_assignment_id = ? AND status = 'armed'`).run(deliveredAt, id);
@@ -1577,10 +1582,10 @@ export class Store {
 
   fail(id: string, error: string, unconfirmed: boolean, telemetry?: ToolTelemetry, failureStage?: ToolFailureStage,
     completedState: "failed" | "interrupted" = "failed", resumeConflict = false, projectIdentity?: ProjectIdentity | null,
-    review?: ReviewCompletion) {
+    review?: ReviewCompletion, processFeedback?: ProcessFeedback) {
     writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
-      this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict);
+      this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict, processFeedback);
       this.recordReviewCompletion(id, review);
       this.skipReviewPlan(id);
       this.db.prepare("UPDATE assignments SET state = ?, error = ? WHERE id = ?")

@@ -31,6 +31,9 @@ type ExecutionMemoryProject = { projectId: string; identity: ProjectIdentity; cw
 type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
 
+type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
+export type ProcessFeedback = { parts: ProcessPart[]; truncated?: true; activitiesTruncated?: true };
+
 export type LiveDispatch = {
   taskId: string;
   assignmentId: string;
@@ -119,6 +122,23 @@ function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivit
     live.activitiesTruncated = true;
   }
   live.revision++;
+}
+
+function completedProcessFeedback({ parts, preview, truncated, activitiesTruncated }: LiveDispatch,
+  deliveredText?: string): ProcessFeedback | undefined {
+  const hasActivities = activitiesTruncated || parts.some(part => part.type === "data-activity");
+  const matchesResult = deliveredText?.startsWith(preview);
+  const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
+  if (!hasActivities && !hasUndeliveredText) return;
+  // Keep activity positions without storing a second copy of the result prefix.
+  let offset = 0;
+  const processParts = matchesResult ? parts.map<ProcessPart>(part => {
+    if (part.type !== "text") return part;
+    const start = offset;
+    offset += part.text.length;
+    return { type: "result-text", id: part.id, start, end: offset };
+  }) : parts;
+  return { parts: processParts, ...(truncated ? { truncated: true } : {}), ...(activitiesTruncated ? { activitiesTruncated } : {}) };
 }
 
 export type LiveProjection = "legacy" | "parts";
@@ -435,7 +455,8 @@ export function createDispatchRuntime({
       const outcome = await reviewOutcome();
       await retryBusy(() => {
         store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-          stopped ? "interrupted" : "failed", resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null, outcome);
+          stopped ? "interrupted" : "failed", resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null, outcome,
+          completedProcessFeedback(current));
         live.delete(assignmentId);
       });
       notifyTaskEvent(assignment.taskId, current);
@@ -451,7 +472,7 @@ export function createDispatchRuntime({
     const pendingReview = await retryBusy(() => {
       const pendingReview = store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
         collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
-        config.memory?.enabled !== false, outcome);
+        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text));
       live.delete(assignmentId);
       return pendingReview;
     });

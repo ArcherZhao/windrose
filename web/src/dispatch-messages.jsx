@@ -31,7 +31,9 @@ function resultParts(result) {
   return result.messageBoundaries.map(({ id, start, end }) => ({ type: "text", id, start, text: result.text.slice(start, end) }));
 }
 
-function deliveredTimeline(parts, messages, showActivities) {
+function deliveredTimeline(parts, messages, showActivities, truncated) {
+  // A trailing activity may follow text that did not fit in the preview.
+  if (truncated && parts.at(-1)?.type === "data-activity") return null;
   const timeline = showActivities ? [] : null;
   let observedEnd = 0;
   let messageIndex = 0;
@@ -41,8 +43,8 @@ function deliveredTimeline(parts, messages, showActivities) {
       // A single Markdown document cannot be split at an activity without changing its meaning.
       if (previous && observedEnd < previous.start + previous.text.length) return null;
       timeline?.push(part);
-    } else if (part.type === "text") {
-      observedEnd += part.text.length;
+    } else if (part.type === "text" || part.type === "result-text") {
+      observedEnd = part.type === "result-text" ? part.end : observedEnd + part.text.length;
       while (messageIndex < messages.length && messages[messageIndex].start < observedEnd) {
         timeline?.push(messages[messageIndex]);
         messageIndex++;
@@ -52,15 +54,18 @@ function deliveredTimeline(parts, messages, showActivities) {
   return timeline ? [...timeline, ...messages.slice(messageIndex)] : messages;
 }
 
-function renderMessageParts(parts, streaming) {
+function renderMessageParts(parts, streaming, resultText) {
   return parts.map(part => {
     if (part.type === "data-activity") return <div key={`activity-${part.id}`} data-activity-id={part.id}>
       <ToolActivity activity={part.data} />
     </div>;
-    if (part.type !== "text") return null;
+    let text;
+    if (part.type === "text") text = part.text;
+    else if (part.type === "result-text") text = resultText.slice(part.start, part.end);
+    else return null;
     return <div className="message-markdown" data-message-part={part.id} key={`text-${part.id}`}>
-      <Suspense fallback={<PlainMessage text={part.text} />}>
-        <DispatchMarkdown text={part.text} streaming={streaming} />
+      <Suspense fallback={<PlainMessage text={text} />}>
+        <DispatchMarkdown text={text} streaming={streaming} />
       </Suspense>
     </div>;
   });
@@ -78,22 +83,27 @@ function ResultSource({ result, renderText, defaultOpen }) {
   </details>;
 }
 
-export function DispatchMessages({ store, taskId, assignmentId, live, result, sourceMatch, renderSourceText }) {
-  const feedback = useDispatchFeedback(store, taskId, assignmentId);
+export function DispatchMessages({ store, taskId, assignmentId, live, processFeedback, result, sourceMatch, renderSourceText }) {
+  const liveFeedback = useDispatchFeedback(store, taskId, assignmentId);
+  const feedback = live ? liveFeedback : processFeedback ?? liveFeedback;
   const [processOpen, setProcessOpen] = useState(false);
   const preview = feedback?.preview;
   const parts = feedback?.parts ?? (preview ? [{ type: "text", id: "legacy", text: preview }] : []);
-  const observed = result && parts.filter(part => part.type === "text").map(part => part.text).join("");
   const messages = result && resultParts(result);
-  const delivered = result?.text.startsWith(observed) ? deliveredTimeline(parts, messages, processOpen) : null;
+  const matchesResult = result && (parts.some(part => part.type === "result-text") ||
+    result.text.startsWith(parts.filter(part => part.type === "text").map(part => part.text).join("")));
+  const delivered = matchesResult ? deliveredTimeline(parts, messages, processOpen, feedback?.truncated) : null;
   const showSeparateResult = Boolean(result && !delivered);
   const recentActivity = !feedback?.parts && feedback?.activity;
-  const processNotes = recentActivity || feedback?.activitiesTruncated || feedback?.truncated && !result;
+  const previewTruncated = !delivered && feedback?.truncated;
+  const processNotes = recentActivity || feedback?.activitiesTruncated || previewTruncated;
   const hasProcess = (delivered ? parts.some(part => part.type === "data-activity") : parts.length > 0) || processNotes;
   const process = (live || processOpen) && (!delivered || processNotes) && <>
     {recentActivity && <ToolActivity activity={recentActivity} recent />}
-    {!delivered && renderMessageParts(parts, live)}
-    {!result && feedback?.truncated && <p className="muted">预览已截断，完成后查看完整结果。</p>}
+    {!delivered && renderMessageParts(parts, live, result?.text)}
+    {previewTruncated && <p className="muted">
+      {live ? "预览已截断，完成后查看完整结果。" : "本轮预览已截断。"}
+    </p>}
     {feedback?.activitiesTruncated && <p className="muted">工具活动已截断。</p>}
   </>;
   if (!result && !hasProcess && !(live && feedback?.stale)) return null;

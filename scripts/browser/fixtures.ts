@@ -13,6 +13,9 @@ export const toolId = "fixture";
 export const activityOnlyPrompt = "只看到工具活动后交付";
 export const activityAfterTextPrompt = "补齐回复时保留工具活动顺序";
 export const longReplyPrompt = "长回复原位交付";
+export const failedLongReplyPrompt = "长回复中断";
+export const interleavedLongReplyPrompt = "工具活动穿插长回复";
+export const activityAfterTruncationPrompt = "截断后收到工具活动";
 export const longReplyText = `检查结果。${"甲".repeat(9000)}`;
 export const nextReplyText = "第二条正式回复。";
 export const markdownReplyPrompt = "实时渲染 Markdown 回复";
@@ -139,13 +142,34 @@ export const test = base.extend<{
           await sessionDelivery.promise;
           return { text: options.prompt === activityAfterTextPrompt ? "准备。正式回复已交付。" : "正式回复已交付。" };
         }
-        if (options.prompt === longReplyPrompt) {
+        if (options.prompt === longReplyPrompt || options.prompt === failedLongReplyPrompt) {
           options.onReady?.();
           options.onVisibleText?.(longReplyText, "long-reply");
+          if (options.prompt === failedLongReplyPrompt) throw new Error("模拟回复中断");
           await sessionDelivery.promise;
           return { text: longReplyText + nextReplyText, messageBoundaries: [
             { id: "acp:long-reply", start: 0, end: longReplyText.length },
             { id: "acp:next-reply", start: longReplyText.length, end: longReplyText.length + nextReplyText.length },
+          ] };
+        }
+        if (options.prompt === interleavedLongReplyPrompt) {
+          const start = "准备。";
+          const end = "\n\n正式交付结束。";
+          options.onReady?.();
+          options.onVisibleText?.(start, "long-reply");
+          options.onActivity?.({ id: "read", kind: "read", status: "completed", at: new Date().toISOString() });
+          options.onVisibleText?.(longReplyText + end, "long-reply");
+          return { text: start + longReplyText + end };
+        }
+        if (options.prompt === activityAfterTruncationPrompt) {
+          const first = "甲".repeat(8192);
+          options.onReady?.();
+          options.onVisibleText?.(first, "first");
+          options.onVisibleText?.(nextReplyText, "second");
+          options.onActivity?.({ id: "read", kind: "read", status: "completed", at: new Date().toISOString() });
+          return { text: first + nextReplyText, messageBoundaries: [
+            { id: "acp:first", start: 0, end: first.length },
+            { id: "acp:second", start: first.length, end: first.length + nextReplyText.length },
           ] };
         }
         if (options.prompt === markdownReplyPrompt) {

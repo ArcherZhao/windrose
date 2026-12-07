@@ -130,7 +130,8 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             .filter(Boolean).join(" · ")}
         </p>}
         <DispatchMessages store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          live={showLive} result={item.result} sourceMatch={matchIndex(item.result?.text, query) >= 0 ? query : ""}
+          live={showLive} processFeedback={item.processFeedback} result={item.result}
+          sourceMatch={matchIndex(item.result?.text, query) >= 0 ? query : ""}
           renderSourceText={text => highlightMatch(text, query)} />
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
