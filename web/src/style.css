@@ -482,7 +482,17 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   background: var(--panel);
   box-shadow: 0 8px 24px #0006;
 }
-.conversation-latest { position: sticky; inset-block-end: 8px; justify-self: center; z-index: 1; }
+.conversation-latest {
+  position: sticky;
+  inset-block-end: 8px;
+  justify-self: center;
+  z-index: 1;
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  border-radius: 50%;
+}
+@media (pointer: coarse) { .conversation-latest { width: 44px; height: 44px; } }
 .conversation-latest[data-active="false"] { visibility: hidden; }
 .assignment mark { border-radius: 2px; background: #4e416b; color: var(--text); }
 .dispatch-stage { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }

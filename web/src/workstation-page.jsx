@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import ArrowDown from "lucide-react/icons/arrow-down";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
@@ -1901,7 +1902,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 </>}
               </MessageScroller.Item>)}
               </MessageScroller.Content>
-              <MessageScroller.Button className="quiet conversation-latest">回到最新消息</MessageScroller.Button>
+              <MessageScroller.Button className="quiet conversation-latest" aria-label="回到最新消息" title="回到最新消息">
+                <ArrowDown size={18} aria-hidden="true" />
+              </MessageScroller.Button>
             </section> : taskId ? !taskError && !accessLost &&
               <p className="muted task-loading" role="status">正在读取任务…</p>
               : !bootstrap && !connectionBlocked && !connectionError &&
