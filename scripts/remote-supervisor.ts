@@ -176,12 +176,18 @@ export async function stopInstalledTunnelSupervisor(paths: Paths, pairingId: str
     const label = `com.windrose.tunnel.${id}`;
     const service = `gui/${owner}/${label}`;
     const path = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
-    const content = await owned(path, "darwin").catch(() => undefined);
+    const content = await owned(path, "darwin");
     if (!content) return;
     const running = await command("launchctl", ["print", service]);
-    if (running.ok && launchdUsesFile(running.stdout, path) &&
-        !(await command("launchctl", ["bootout", service])).ok) {
-      throw new Error("无法关闭本次登记的 launchd 隧道");
+    if (!running.ok) {
+      if (running.exitCode !== 113 || !running.stderr.includes(`Could not find service "${label}"`)) {
+        throw new Error("无法核对本次登记的 launchd 隧道");
+      }
+    } else {
+      if (!/^\s*path = .+$/m.test(running.stdout)) throw new Error("无法核对本次登记的 launchd 配置");
+      if (launchdUsesFile(running.stdout, path) && !(await command("launchctl", ["bootout", service])).ok) {
+        throw new Error("无法关闭本次登记的 launchd 隧道");
+      }
     }
     if (await privateFile(path, true) === content) await rm(path, { force: true });
     return;
@@ -189,14 +195,17 @@ export async function stopInstalledTunnelSupervisor(paths: Paths, pairingId: str
   if (process.platform === "linux") {
     const unit = `windrose-tunnel-${id}.service`;
     const path = systemdUnitPath(unit);
-    const content = await owned(path, "linux").catch(() => undefined);
+    const content = await owned(path, "linux");
     if (!content) return;
-    const [enabled, active, fragment] = await Promise.all([
-      command("systemctl", ["--user", "is-enabled", unit]),
-      command("systemctl", ["--user", "is-active", unit]),
-      command("systemctl", ["--user", "show", "--property=FragmentPath", "--value", unit]),
-    ]);
-    if ((enabled.ok || active.ok) && fragment.ok && fragment.stdout.trim() === path &&
+    const running = await command("systemctl", ["--user", "show", "--property=LoadState,ActiveState,FragmentPath", unit]);
+    const loadState = /^LoadState=(.+)$/m.exec(running.stdout)?.[1];
+    const activeState = /^ActiveState=(.+)$/m.exec(running.stdout)?.[1];
+    const fragment = /^FragmentPath=([^\n]*)$/m.exec(running.stdout)?.[1];
+    const absent = loadState === "not-found" && activeState === "inactive" && fragment === "";
+    if (!running.ok || !absent && (loadState !== "loaded" || !activeState || !fragment || !isAbsolute(fragment))) {
+      throw new Error("无法核对本次登记的 systemd 隧道");
+    }
+    if (fragment === path &&
         !(await command("systemctl", ["--user", "disable", "--now", unit])).ok) {
       throw new Error("无法关闭本次登记的 systemd 隧道");
     }

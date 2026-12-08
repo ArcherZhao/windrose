@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { hasPairingProfile } from "../../scripts/remote-pairing.ts";
+import { managedProfileOwner } from "../../scripts/remote-pairing.ts";
 import { pairingFingerprint, readPairingRevocation, readPaths } from "../../scripts/remote-runtime.ts";
 import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { loadRemoteConfig } from "../remote-config.ts";
@@ -39,27 +39,34 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
   const useManagedProfile = remotePath === undefined || remotePath === managedProfile;
   const configuredRemote = config.publicOrigin !== undefined || config.remotePort !== undefined ||
     ["WINDROSE_PROXY_SECRET", "WINDROSE_TLS_CERT", "WINDROSE_TLS_KEY"].some(name => process.env[name] !== undefined);
+  const managedPaths = useManagedProfile ? readPaths() : undefined;
+  let remote: ReturnType<typeof loadRemoteConfig>;
+  let remoteFailure: string | undefined;
+  try {
+    remote = loadRemoteConfig(remotePath ?? managedProfile, remotePath === undefined);
+  } catch {
+    remoteFailure = "远程配置文件缺失、权限不符或内容无效";
+  }
+  const ownership = managedPaths ? await managedProfileOwner(managedPaths, remote) : "cli";
+  if (ownership === "unknown") remoteFailure ??= "无法核对托管配置的网页绑定归属";
   let remoteProfileLoaded = false;
   let proxySecret = process.env.WINDROSE_PROXY_SECRET;
+  let revoked = false;
   try {
-    const remote = loadRemoteConfig(remotePath ?? managedProfile,
-      remotePath === undefined);
-    const revoked = remote && useManagedProfile && await readPairingRevocation(readPaths(), pairingFingerprint(remote));
-    if (remote && !revoked) {
-      config.publicOrigin = remote.publicOrigin;
-      config.remotePort = remote.remotePort;
-      proxySecret = remote.proxySecret;
-      remoteProfileLoaded = true;
-    } else if (revoked) {
-      delete config.publicOrigin;
-      delete config.remotePort;
-      proxySecret = undefined;
-    }
+    revoked = Boolean(remote && managedPaths && await readPairingRevocation(managedPaths, pairingFingerprint(remote)));
   } catch {
+    remoteFailure ??= "无法核对托管配置的停用记录";
+  }
+  if (remoteFailure || revoked) {
     delete config.publicOrigin;
     delete config.remotePort;
     proxySecret = undefined;
-    warnRemoteDisabled("远程配置文件缺失、权限不符或内容无效");
+    if (remoteFailure) warnRemoteDisabled(remoteFailure);
+  } else if (remote) {
+    config.publicOrigin = remote.publicOrigin;
+    config.remotePort = remote.remotePort;
+    proxySecret = remote.proxySecret;
+    remoteProfileLoaded = true;
   }
   const certPath = process.env.WINDROSE_TLS_CERT;
   const keyPath = process.env.WINDROSE_TLS_KEY;
@@ -70,8 +77,9 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
       certPath: resolve(materialDirectory, "workstation.crt"),
       keyPath: resolve(materialDirectory, "workstation.key"),
     } : undefined;
-  const pairingPaths = useManagedProfile && !configuredRemote ? readPaths() : undefined;
-  const resumePairing = Boolean(pairingPaths && await hasPairingProfile(pairingPaths));
+  const resumePairing = ownership === "pairing";
+  const pairingPaths = resumePairing || !configuredRemote ? managedPaths : undefined;
+  const manageCliTunnel = useManagedProfile && ownership === "cli";
   const app = createApp(config, {
     proxySecret,
     remoteTls,
@@ -81,9 +89,9 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
     onFatal: () => { process.exitCode = 1; },
     onAvailable: remoteListening => {
       console.log(`Windrose http://127.0.0.1:${config.port}`);
-      if (useManagedProfile && !resumePairing && (!remoteProfileLoaded || !remoteListening)) stopManagedTunnel(stateDirectory);
+      if (manageCliTunnel && (!remoteProfileLoaded || !remoteListening)) stopManagedTunnel(stateDirectory);
     },
-    onRemoteDisabled: useManagedProfile ? () => stopManagedTunnel(stateDirectory) : undefined,
+    onRemoteDisabled: manageCliTunnel ? () => stopManagedTunnel(stateDirectory) : undefined,
   });
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.once(signal, () => void app.close());

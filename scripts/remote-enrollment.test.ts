@@ -67,15 +67,28 @@ test("撤回仅停止本次申请的守护并移除登录自启", async t => {
   const legacy = makePath(legacyId);
   const log = join(home, "stop-log");
   const fragment = join(home, "fragment");
+  const mode = join(home, "manager-mode");
   await writeFile(fragment, unit);
+  await writeFile(mode, "loaded");
   await stub("launchctl", `case "$1" in
     print-disabled|bootstrap) exit 0 ;;
-    print) printf '  path = %s\\n' "$(cat "${fragment}")" ;;
+    print)
+      case "$(cat "${mode}")" in
+        unavailable) echo 'Failed to query service' >&2; exit 1 ;;
+        absent) printf 'Could not find service "%s" in domain for user gui: 501\\n' "${'$'}{2##*/}" >&2; exit 113 ;;
+        *) printf '  path = %s\\n' "$(cat "${fragment}")" ;;
+      esac ;;
     bootout) touch "${log}" ;;
     *) exit 1 ;;
   esac`);
   await stub("systemctl", `case "$2:$3" in
     show:--property=FragmentPath) cat "${fragment}" ;;
+    show:--property=LoadState,ActiveState,FragmentPath)
+      case "$(cat "${mode}")" in
+        unavailable) echo 'Failed to connect to bus' >&2; exit 1 ;;
+        absent) printf 'LoadState=not-found\\nActiveState=inactive\\nFragmentPath=\\n' ;;
+        *) printf 'LoadState=loaded\\nActiveState=active\\nFragmentPath=%s\\n' "$(cat "${fragment}")" ;;
+      esac ;;
     disable:--now) touch "${log}" ;;
   esac`);
   const module = new URL("./remote-supervisor.ts", import.meta.url).href;
@@ -95,10 +108,28 @@ test("撤回仅停止本次申请的守护并移除登录自启", async t => {
   await stat(unit);
   await writeFile(unit, content);
 
+  await writeFile(mode, "unavailable");
+  run(`try {
+    await stopInstalledTunnelSupervisor(paths, "${pairingId}");
+    process.exitCode = 33;
+  } catch (error) {
+    if (!/无法核对/.test(error.message)) process.exitCode = 34;
+  }`);
+  assert.equal(await readFile(unit, "utf8"), content);
+  await assert.rejects(stat(log), { code: "ENOENT" });
+
+  await writeFile(mode, "loaded");
   run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
   await stat(log);
   await assert.rejects(stat(unit), { code: "ENOENT" });
   assert.equal(await readFile(legacy, "utf8"), "由另一个流程管理");
+
+  await rm(log);
+  await writeFile(unit, content, { mode: 0o600 });
+  await writeFile(mode, "absent");
+  run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
+  await assert.rejects(stat(unit), { code: "ENOENT" });
+  await assert.rejects(stat(log), { code: "ENOENT" });
 });
 
 async function identity(cli: Awaited<ReturnType<typeof fixture>>["cli"], args?: string[]) {

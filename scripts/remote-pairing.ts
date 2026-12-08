@@ -133,20 +133,19 @@ function readPairing(value: string): Pairing {
   return state;
 }
 
-export async function hasPairingProfile(paths: Paths) {
+export async function managedProfileOwner(paths: Paths, profile: Parameters<typeof pairingFingerprint>[0] | undefined) {
   const filename = join(paths.dir, "pairing.json");
-  if (!await optionalLstat(filename)) return false;
   try {
+    if (!await optionalLstat(filename)) return "cli";
     await ensureState(paths, false);
     const contents = await privateFile(filename);
-    if (!contents) return false;
-    const pairing = readPairing(contents);
-    const enrollment = pairing.enrollment;
-    if (!enrollment || (pairing.state !== "pending-tunnel" && pairing.state !== "ready" && pairing.state !== "cancelling")) return false;
-    const profile = readProfile(paths, enrollment, true);
-    return profile?.proxySecret === enrollment.proxySecret && profile.remotePort === pairing.port;
+    const { id, port, enrollment, state } = readPairing(contents!);
+    if (state === "expired" || state === "cancelled") return "cli";
+    if (!enrollment) return state === "pending-tunnel" ? "unknown" : "cli";
+    if (profile && enrollmentFingerprint({ id, port, enrollment }) !== pairingFingerprint(profile)) return "cli";
+    return state === "pending-tunnel" || state === "ready" || state === "cancelling" ? "pairing" : "unknown";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
@@ -256,11 +255,17 @@ export function createRemotePairing(options: RemotePairingOptions) {
       if (!await optionalLstat(filename)) return;
       await ensureState(paths, false);
       const contents = await privateFile(filename);
-      if (contents) state = readPairing(contents);
-      if (state?.enrollment) revocation = await readPairingRevocation(paths,
-        enrollmentFingerprint({ id: state.id, port: state.port, enrollment: state.enrollment }));
+      const saved = readPairing(contents!);
+      const marker = saved.enrollment && await readPairingRevocation(paths,
+        enrollmentFingerprint({ id: saved.id, port: saved.port, enrollment: saved.enrollment }));
+      state = saved;
+      revocation = marker;
       revocationPersisted = Boolean(revocation);
-    })();
+      if (state.state !== "cancelled" && state.state !== "expired") schedule();
+    })().catch(error => {
+      loaded = undefined;
+      throw error;
+    });
   }
 
   async function save(next: Pairing) {
@@ -511,7 +516,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
 
   return {
     open() {
-      void load().then(() => schedule(), () => { retrying = true; });
+      void load().catch(() => { retrying = true; });
     },
     get: getStatus,
     async start(input: unknown) {

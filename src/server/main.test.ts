@@ -20,6 +20,7 @@ import { composerSettingsMediaType, instructionPartsMediaType } from "../instruc
 import { loadRemoteCertificate, loadRemoteConfig, remoteHealthProof } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { createApp, loadConfig, type ServiceConfig } from "./main.ts";
+import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { Store } from "./store.ts";
 import { UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
 import { pairingFingerprint, pairingRevocationFile } from "../../scripts/remote-runtime.ts";
@@ -4398,7 +4399,7 @@ test("旧默认配置保留数据库路径，适用于从未迁移配置的工�
   }
 });
 
-test("重启后待发布网页绑定继续核对，已过期的旧申请不遮挡 CLI 绑定", async t => {
+test("重启后只有明确归属的 CLI 绑定可直接监听，无法核对网页绑定时本机继续启动", async t => {
   const config = await fixture(t);
   const tls = await tlsFixture(config.projects[0].cwd);
   const local = await reservePort();
@@ -4417,28 +4418,73 @@ test("重启后待发布网页绑定继续核对，已过期的旧申请不遮�
   const enrollment = { host: "workstation.invalid", sshPort: 22, publicOrigin: profile.publicOrigin,
     relayUser: "windrose-ws-1234567890ab", relayPort: 14318, proxySecret: profile.proxySecret, hostKey };
   const readRemote = remoteRequests(remote.port, tls.cert);
-  for (const phase of ["pending-tunnel", "expired", "revoked"]) {
-    await writeFile(join(state, "pairing.json"), JSON.stringify({ id: "c".repeat(32), name: "测试",
-      origin: profile.publicOrigin, secret: "d".repeat(64), confirmation: "e".repeat(64), port: profile.remotePort,
-      state: phase === "revoked" ? "ready" : phase, instanceId: "ws-1234567890ab", enrollment }), { mode: 0o600 });
+  for (const phase of ["pending-tunnel", "pending-explicit-port", "pending-explicit-tls", "expired", "different", "corrupt", "revoked"]) {
+    const candidate = phase === "different" ? { ...enrollment, publicOrigin: "https://other-workstation.invalid" } : enrollment;
+    await writeFile(join(state, "pairing.json"), phase === "corrupt" ? "{" : JSON.stringify({ id: "c".repeat(32), name: "测试",
+      origin: candidate.publicOrigin, secret: "d".repeat(64), confirmation: "e".repeat(64), port: profile.remotePort,
+      state: phase.startsWith("pending") ? "pending-tunnel" : phase === "expired" ? "expired" : "ready",
+      instanceId: "ws-1234567890ab", enrollment: candidate }), { mode: 0o600 });
     if (phase === "revoked") {
       await link(join(state, "pairing.json"), join(state, "old-pairing-alias"));
       const fingerprint = pairingFingerprint(profile);
       await writeFile(pairingRevocationFile({ dir: state, config: "", profile: "", binding: "" }, fingerprint),
         JSON.stringify({ id: "c".repeat(32), fingerprint, phase: "cancelled" }), { mode: 0o600 });
     }
-    const service = await startWorkstationProcess(config);
+    const service = await startWorkstationProcess(phase === "pending-explicit-port" ? { ...config, remotePort: remote.port } : config,
+      phase === "pending-explicit-tls" ? { WINDROSE_TLS_CERT: tls.certPath, WINDROSE_TLS_KEY: tls.keyPath } : {});
     try {
       await service.started;
       const localRequest = requests(`http://127.0.0.1:${config.port}`);
       assert.equal((await localRequest("/api/health")).status, 200);
       const readHealth = () => readRemote("/api/health", undefined, undefined, { "x-windrose-proxy-secret": profile.proxySecret });
-      if (phase !== "expired") await assert.rejects(readHealth(), { code: "ECONNREFUSED" });
+      if (phase !== "expired" && phase !== "different") await assert.rejects(readHealth(), { code: "ECONNREFUSED" });
       else assert.equal((await readHealth()).status, 200);
     } finally {
       await service.close();
     }
   }
+});
+
+test("本机绑定状态首次读取失败后，GET 恢复并继续后台核对原申请", async t => {
+  const config = await fixture(t);
+  const base = config.projects[0].cwd;
+  const dir = join(base, "var/remote");
+  const paths = { dir, config: join(base, "config.json"), profile: join(dir, "workstation.json"),
+    binding: join(dir, "connection.json") };
+  const id = "a".repeat(32);
+  const secret = "b".repeat(64);
+  const origin = "https://workstation.invalid";
+  const port = 4318;
+  const hostKey = "ssh-ed25519 " + Buffer.concat([Buffer.from("0000000b7373682d6564323535313900000020", "hex"),
+    randomBytes(32)]).toString("base64");
+  const enrollment = { host: "workstation.invalid", sshPort: 22, publicOrigin: origin,
+    relayUser: "windrose-ws-1234567890ab", relayPort: 14318, proxySecret: "c".repeat(64), hostKey };
+  const fingerprint = pairingFingerprint({ ...enrollment, remotePort: port });
+  const marker = pairingRevocationFile(paths, fingerprint);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, "pairing.json"), JSON.stringify({ id, name: "测试", origin, secret, port, confirmation: "d".repeat(64),
+    state: "pending-tunnel", enrollment }), { mode: 0o600 });
+  await writeFile(marker, "{", { mode: 0o600 });
+  const replies: unknown[] = [];
+  const service = await launch(config, {
+    pairingPaths: paths,
+    registerPairing(app, options) {
+      registerRemotePairing(app, { ...options, transport: async (origin, operation, credential, payload) => {
+        replies.push({ origin, operation, credential, payload });
+        throw new Error("模拟 ECS 暂不可达");
+      } });
+    },
+  });
+  try {
+    assert.equal((await service.request("/api/remote-pairing")).status, 503);
+    assert.deepEqual(replies, []);
+    await rm(marker);
+    const restored = await service.request("/api/remote-pairing");
+    assert.equal(restored.status, 200);
+    assert.equal((await restored.json()).state, "pending-tunnel");
+    for (let attempt = 0; replies.length === 0 && attempt < 50; attempt++) await delay(20);
+    assert.deepEqual(replies, [{ origin, operation: "status", credential: secret, payload: { id } }]);
+  } finally { await service.close(); }
 });
 
 test("工作机支持向导 TLS 文件及显式 TLS 环境变量", async t => {
@@ -4484,7 +4530,7 @@ test("工作机支持向导 TLS 文件及显式 TLS 环境变量", async t => {
 });
 
 test("CLI 的远程配置不可用时本机仍可启动和派单", async t => {
-  for (const scenario of ["覆盖文件损坏", "显式文件缺失", "手动来源无效", "手动密钥缺失", "证书缺失",
+  for (const scenario of ["覆盖文件损坏", "状态目录不是目录", "显式文件缺失", "手动来源无效", "手动密钥缺失", "证书缺失",
     "仅设置一个 TLS 路径", "私钥权限过宽", "证书和私钥不匹配", "证书主机名错误", "证书过期", "远程端口已占用"]) {
     await t.test(scenario, async t => {
       const config = await fixture(t);
@@ -4505,6 +4551,13 @@ test("CLI 的远程配置不可用时本机仍可启动和派单", async t => {
       if (scenario === "覆盖文件损坏") {
         await mkdir(state, { recursive: true });
         await writeFile(join(state, "workstation.json"), "{ invalid", { mode: 0o600 });
+      } else if (scenario === "状态目录不是目录") {
+        await writeFile(join(dirname(config.databasePath), "var"), "无目录");
+        delete config.publicOrigin;
+        delete config.remotePort;
+        delete remoteEnv.WINDROSE_PROXY_SECRET;
+        delete remoteEnv.WINDROSE_TLS_CERT;
+        delete remoteEnv.WINDROSE_TLS_KEY;
       } else if (scenario === "显式文件缺失") {
         remoteEnv.WINDROSE_REMOTE_CONFIG = join(state, "missing.json");
       } else if (scenario === "手动来源无效") {
@@ -4539,10 +4592,10 @@ test("CLI 的远程配置不可用时本机仍可启动和派单", async t => {
         }, "local-after-remote-failure", { origin });
         assert.equal(receipt.status, 201, await receipt.text());
         if (scenario === "远程端口已占用") await remote.close();
-        await assert.rejects(remoteRequests(config.remotePort, tls.cert)("/api/health", undefined, undefined, {
+        await assert.rejects(remoteRequests(remote.port, tls.cert)("/api/health", undefined, undefined, {
           "x-windrose-proxy-secret": "a".repeat(64),
         }), { code: "ECONNREFUSED" });
-        await assert.rejects(requests(`http://127.0.0.1:${config.remotePort}`)("/api/health"));
+        await assert.rejects(requests(`http://127.0.0.1:${remote.port}`)("/api/health"));
       } finally {
         await service.close();
       }
