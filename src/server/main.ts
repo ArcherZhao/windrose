@@ -62,6 +62,7 @@ export { loadConfig, type ServiceConfig } from "./service-config.ts";
 
 const candidateSweepMs = 60 * 60_000;
 const memoryReconcileMs = 60_000;
+const taskSidebarLimit = 50;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type ToolStatusSnapshot = { checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number };
 type HandshakeSnapshot = {
@@ -1048,6 +1049,18 @@ export function createApp(inputConfig: ServiceConfig, options: {
       tasks: store.recentTasks(),
       queue,
     };
+  });
+
+  app.get<{ Querystring: Record<string, unknown> }>("/api/tasks/sidebar", { exposeHeadRoute: false }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    requireTrustedRead(request);
+    const { ids } = request.query;
+    if (typeof ids !== "string" || ids.length > taskSidebarLimit * 37 - 1) {
+      throw new RequestError(400, "无效的侧栏任务 ID");
+    }
+    const taskIds = ids.split(",");
+    if (taskIds.some(id => !uuidPattern.test(id))) throw new RequestError(400, "无效的侧栏任务 ID");
+    return { workstationUuid: store.memoryIdentity().workstationUuid, ...store.sidebarTasks(taskIds) };
   });
 
   app.get<{ Querystring: Record<string, unknown> }>("/api/queue/needs-check", { exposeHeadRoute: false }, async (request, reply) => {

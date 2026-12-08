@@ -1,15 +1,23 @@
 import React, { useRef } from "react";
+import Archive from "lucide-react/icons/archive";
 import Ellipsis from "lucide-react/icons/ellipsis";
+import Pin from "lucide-react/icons/pin";
+import PinOff from "lucide-react/icons/pin-off";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 
-export function TaskListRow({ href, title, current, onNavigate, onArchive, canArchive, busy, open, onOpenChange, children, taskLink }) {
+export function TaskListRow({ href, title, current, onNavigate, onArchive, canArchive, busy, open, onOpenChange,
+  children, taskLink, pinId, pinned, onTogglePin }) {
   const gesture = useRef(null);
   const suppressClick = useRef(false);
   const disabled = busy || canArchive === false;
+  const archiveLabel = canArchive === false ? "归档（有待处理项）" : "归档";
+  const pinLabel = pinned ? "取消置顶" : "置顶";
+  const PinIcon = pinned ? PinOff : Pin;
 
   function start(event) {
     suppressClick.current = false;
-    if (!event.isPrimary || event.button !== 0 || !window.matchMedia("(max-width: 760px)").matches) return;
+    if (!onArchive || !event.isPrimary || event.button !== 0 ||
+        !window.matchMedia("(max-width: 760px)").matches) return;
     gesture.current = { id: event.pointerId, x: event.clientX, y: event.clientY, axis: null };
   }
 
@@ -37,8 +45,9 @@ export function TaskListRow({ href, title, current, onNavigate, onArchive, canAr
 
   const link = taskLink ?? <a href={href} className="task-link" onClick={onNavigate}
     aria-current={current ? "page" : undefined} title={title}>{children}</a>;
-  if (!onArchive) return link;
-  return <div className="task-list-row" data-archive-open={open || undefined}
+  if (!onArchive && !onTogglePin) return link;
+  return <div className="task-list-row" data-sidebar-actions={onTogglePin ? "" : undefined}
+    data-archive-open={open || undefined}
     onKeyDown={event => {
       if (event.key === "Escape" && open) {
         event.stopPropagation();
@@ -60,18 +69,27 @@ export function TaskListRow({ href, title, current, onNavigate, onArchive, canAr
       }}>
       {link}
     </div>
-    <button type="button" className="task-list-row-archive" disabled={disabled} onClick={onArchive}
+    {onTogglePin && <div className="task-list-row-actions">
+      <button type="button" id={pinId} className="quiet" aria-label={pinLabel} title={pinLabel} onClick={onTogglePin}>
+        <PinIcon size={15} aria-hidden="true" />
+      </button>
+      {onArchive && <button type="button" className="quiet" disabled={disabled} onClick={onArchive}
+        aria-label={archiveLabel} title={archiveLabel}>
+        <Archive size={15} aria-hidden="true" />
+      </button>}
+    </div>}
+    {onArchive && <button type="button" className="task-list-row-archive" disabled={disabled} onClick={onArchive}
       aria-label={canArchive === false ? "归档（有待处理派发）" : "归档"}>
       归档{canArchive === false && <small>有待处理项</small>}
-    </button>
+    </button>}
     <DropdownMenu modal={false}>
-      <DropdownMenuTrigger type="button" className="task-list-row-menu quiet" aria-label="任务操作">
+      <DropdownMenuTrigger type="button" id={pinId ? `${pinId}.menu` : undefined}
+        className="task-list-row-menu quiet" aria-label="任务操作">
         <Ellipsis size={16} aria-hidden="true" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuItem disabled={disabled} onClick={onArchive}>
-          {canArchive === false ? "归档（有待处理项）" : "归档"}
-        </DropdownMenuItem>
+        {onTogglePin && <DropdownMenuItem onClick={onTogglePin}>{pinLabel}</DropdownMenuItem>}
+        {onArchive && <DropdownMenuItem disabled={disabled} onClick={onArchive}>{archiveLabel}</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
   </div>;

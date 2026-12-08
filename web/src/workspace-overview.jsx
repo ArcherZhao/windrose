@@ -7,6 +7,7 @@ import {
   overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage,
 } from "./workspace-overview.js";
 import { TaskListRow } from "./task-list-row.jsx";
+import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import "./workspace-overview.css";
 
 const allSections = overviewSections.map(([key]) => key);
@@ -119,13 +120,19 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes, 
       const requested = [...worker.requests];
       const wanted = new Map(active ? depths.current.get(key) : undefined);
       let delay = 12000;
-      const read = path => readQueue(() => {
+      const read = path => readQueue(async () => {
         if (document.hidden || needsRefresh(key, previous, startedWith)) {
           throw new DOMException("总览读取已过时", "AbortError");
         }
-        return workstation.request(path, {
+        const order = nextSidebarRequest();
+        const data = await workstation.request(path, {
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
         });
+        if (!data?.sections) return data;
+        const sections = Object.fromEntries(Object.entries(data.sections).map(([section, page]) => [
+          section, Array.isArray(page?.items) ? { ...page, items: stampSidebarTasks(page.items, order) } : page,
+        ]));
+        return { ...data, sections };
       }, controller.signal);
       try {
         const observedAt = performance.now();
@@ -437,7 +444,7 @@ export function WorkspaceOverview({
   const title = useRef(null);
   const focusReturned = useRef(null);
   const latestReachability = useRef(new Map());
-  const latestSnapshots = useRef(new Map());
+  const latestSnapshots = useRef({});
   const lastSearchFocus = useRef(0);
   const snapshotId = useId();
   const filtersId = useId();
@@ -491,14 +498,18 @@ export function WorkspaceOverview({
       latestReachability.current = next;
       onReachabilityChange?.(next);
     }
-    const snapshots = new Map(workstations.flatMap(({ key }) => {
+    const snapshots = new Map();
+    const paused = new Map();
+    for (const { key } of workstations) {
       const current = status.get(key);
-      return readable(current) ? [[key, current.snapshot]] : [];
-    }));
+      if (readable(current)) snapshots.set(key, current.snapshot);
+      else if (current?.snapshot && !current.accessLost) paused.set(key, current.snapshot);
+    }
     const old = latestSnapshots.current;
-    if (snapshots.size !== old.size || [...snapshots].some(([key, snapshot]) => old.get(key) !== snapshot)) {
-      latestSnapshots.current = snapshots;
-      onSnapshotsChange?.(snapshots);
+    const differs = (next, previous) => next.size !== previous?.size || [...next].some(([key, snapshot]) => previous.get(key) !== snapshot);
+    if (differs(snapshots, old.snapshots) || differs(paused, old.paused)) {
+      latestSnapshots.current = { snapshots, paused };
+      onSnapshotsChange?.(snapshots, paused);
     }
   }, [workstations, status, active, chooserActive, onReachabilityChange, onSnapshotsChange]);
 

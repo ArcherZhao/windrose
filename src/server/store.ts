@@ -438,20 +438,43 @@ export class Store {
   searchHistory(query: HistoryQuery) { return searchHistory(this.db, query); }
 
   recentTasks() {
-    const rows = this.db.prepare(`
-      SELECT t.id AS taskId, t.project_id AS projectId, substr(t.objective, 1, 160) AS objective,
-        t.created_at AS createdAt, a.id AS latestAssignmentId, a.tool_id AS latestToolId, a.state AS latestState,
-        a.cancelled_at AS latestCancelledAt, m.finished_at AS latestFinishedAt, NOT (${taskIsBusy}) AS canArchive
+    return this.sidebarTaskRows().map(({ lifecycle: _lifecycle, canArchive, ...task }) => ({
+      ...task, canArchive: Boolean(canArchive),
+    }));
+  }
+
+  sidebarTasks(taskIds: readonly string[]) {
+    const tasks = [];
+    const archivedTaskIds: string[] = [];
+    const deletedTaskIds: string[] = [];
+    const taskRevisions: Record<string, number> = Object.create(null);
+    for (const { lifecycle, canArchive, ...task } of this.sidebarTaskRows(taskIds)) {
+      taskRevisions[task.taskId] = task.taskRevision;
+      if (lifecycle === "archived") archivedTaskIds.push(task.taskId);
+      else if (lifecycle === "deleted") deletedTaskIds.push(task.taskId);
+      else tasks.push({ ...task, canArchive: Boolean(canArchive) });
+    }
+    return { tasks, archivedTaskIds, deletedTaskIds, taskRevisions };
+  }
+
+  private sidebarTaskRows(taskIds?: readonly string[]) {
+    const scope = taskIds ? `t.id IN (${taskIds.map(() => "?").join(", ")})` : "t.lifecycle = 'active'";
+    return this.db.prepare(`
+      SELECT t.id AS taskId, t.lifecycle, t.project_id AS projectId, substr(t.objective, 1, 160) AS objective,
+        t.created_at AS createdAt, coalesce(v.revision, 0) AS taskRevision,
+        a.id AS latestAssignmentId, a.tool_id AS latestToolId, a.state AS latestState,
+        a.cancelled_at AS latestCancelledAt, m.finished_at AS latestFinishedAt,
+        CASE WHEN t.lifecycle = 'active' THEN NOT (${taskIsBusy}) ELSE 0 END AS canArchive
       FROM tasks t
-      LEFT JOIN assignments a ON a.rowid = ${taskStatusAssignment}
+      LEFT JOIN task_revisions v ON v.task_id = t.id
+      LEFT JOIN assignments a ON t.lifecycle = 'active' AND a.rowid = ${taskStatusAssignment}
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE t.lifecycle = 'active'
-      ORDER BY t.rowid DESC LIMIT 50
-    `).all() as (Task & {
-      latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
+      WHERE ${scope}
+      ORDER BY t.rowid DESC ${taskIds ? "" : "LIMIT 50"}
+    `).all(...(taskIds ?? [])) as (Task & {
+      lifecycle: TaskLifecycle; taskRevision: number; latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
       latestCancelledAt: string | null; latestFinishedAt: string | null; canArchive: number;
     })[];
-    return rows.map(row => ({ ...row, canArchive: Boolean(row.canArchive) }));
   }
 
   queueSummary() { return this.workspaceQueries.queueSummary(); }
@@ -548,7 +571,7 @@ export class Store {
     return Boolean(this.db.prepare(`SELECT 1 FROM tasks t WHERE t.id = ? AND NOT (${taskIsBusy})`).get(taskId));
   }
 
-  changeTaskLifecycle(taskId: string, action: TaskLifecycleAction): { taskId: string; lifecycle: TaskLifecycle } {
+  changeTaskLifecycle(taskId: string, action: TaskLifecycleAction): { taskId: string; lifecycle: TaskLifecycle; taskRevision: number } {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.changeTaskLifecycle(taskId, action));
     const { lifecycle } = this.task(taskId);
     if (action === "archive") {
@@ -562,9 +585,10 @@ export class Store {
     const next: TaskLifecycle = action === "archive" ? "archived" : action === "delete" ? "deleted" : "active";
     this.db.prepare("UPDATE tasks SET lifecycle = ? WHERE id = ?").run(next, taskId);
     if (next === "deleted") this.push.discardTask(taskId);
-    this.db.prepare(`INSERT INTO task_revisions (task_id, revision) VALUES (?, 1)
-      ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1`).run(taskId);
-    return { taskId, lifecycle: next };
+    const { revision } = this.db.prepare(`INSERT INTO task_revisions (task_id, revision) VALUES (?, 1)
+      ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1
+      RETURNING revision`).get(taskId) as { revision: number };
+    return { taskId, lifecycle: next, taskRevision: revision };
   }
 
   writableTask(taskId: string) {

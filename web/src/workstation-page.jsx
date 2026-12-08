@@ -25,10 +25,12 @@ import { blocksDispatch, canRestoreCommand } from "./pending-commands.js";
 import { matchesDispatchContent, matchesPendingDispatch } from "./pending-dispatch-identity.js";
 import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
 import { PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-controls.jsx";
+import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
+import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
-import { taskLifecycleActions, taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
+import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewableDispatch, reviewMutation } from "./review-client.js";
 import { useResultSelection } from "./result-selection.js";
@@ -198,7 +200,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, overviewArchiveTrigger, onTaskLifecycleChange, historyQueue, lifecycleRevisions }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, taskPins, overviewArchiveTrigger, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
@@ -206,6 +208,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds, beginWrite, getWriting, subscribeWriting, subscribe,
     getUploadingImage, setUploadingImage, subscribeUpload } = client;
   const { homePath, taskLink, toolsLink, memoryLink, newTaskLink } = workstation;
+  const workstationKey = workstation.storageKey("");
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -266,6 +269,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, [accessLost, client, setBlockedHistoryClient]);
   const bootstrap = accessLost ? null : bootstrapSnapshot;
   const bootstrapReady = bootstrap !== null;
+  const pinnedSummaries = usePinnedTaskSummaries({
+    targets: visible && bootstrap ? [{
+      key: workstationKey, uuid: bootstrap.workstationUuid, read: client.readSidebarTasks,
+      snapshot: bootstrap, recentTasks: bootstrap.tasks, lifecycleEvent: taskLifecycleEvents.get(bootstrap.workstationUuid),
+      paused: Boolean(connectionError),
+    }] : [],
+    taskPins,
+    lifecycle: sidebarLifecycle,
+  }).get(workstationKey);
   const [reload, setReload] = useState(0);
   const [queueReload, setQueueReload] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
@@ -466,10 +478,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (connectionBlocked || (overviewActive && overviewAccessLost)) return;
     return pollWhileVisible(async (read, signal) => {
       try {
+        const order = nextSidebarRequest();
         const data = await read("/api/bootstrap");
         if (signal.aborted) return;
         client.taskStatuses.observe(data.queue?.snapshotAt);
-        setBootstrap(data);
+        setBootstrap({ ...data, tasks: stampSidebarTasks(data.tasks ?? [], order) });
         setConnectionError(null);
         if (followOverviewQueue) setOverviewQueueReady(true);
         if (!visible && !followOverviewQueue) return;
@@ -1300,7 +1313,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         validateTaskLifecycleReceipt(command, receipt);
         removePending(command.key);
         if (receipt.lifecycle === "deleted") clearMissingTask(receipt.taskId, "找不到任务");
-        onTaskLifecycleChange(command.workstationUuid);
+        onTaskLifecycleChange(command.workstationUuid, receipt);
         if (automatic) refreshAfterAutomaticReceipts.current = true;
         else setReload(value => value + 1);
         return;
@@ -1749,7 +1762,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     void submit(stopPath(assignmentId), {}, "停止执行", undefined, affectedTaskId);
   }
 
-  function changeTaskLifecycle(entry, action) {
+  function changeTaskLifecycle(entry, action, onConfirmed) {
+    if (action === "archive" && !confirmTaskArchive(entry.objective)) return;
+    onConfirmed?.();
     return submit(`/api/tasks/${encodeURIComponent(entry.taskId)}/lifecycle`, { action }, taskLifecycleActions[action].label);
   }
 
@@ -2110,18 +2125,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} taskId={taskId}
         onOpenMemory={canOpenMemory ? openMemory : undefined} inboxCount={inboxCount}
         projectNames={projectNames} toolNames={toolNames}
-        bootstrap={bootstrap} connection={connection}
+        bootstrap={bootstrap} connection={connection} pinnedSummaries={visible ? pinnedSummaries : undefined}
+        sidebarFacts={sidebarLifecycle.getFacts(bootstrap?.workstationUuid)}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
         onOpenArchive={!overviewActive && taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
         overviewArchiveTrigger={overviewArchiveTrigger}
-        onArchiveTask={taskLifecycleAvailable ? entry => void changeTaskLifecycle(entry, "archive") : undefined}
+        onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
         onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
         commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
         historyTitle={historyTitle}
-        pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch}
+        pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins}
         queueOpen={queueOpen} onQueueToggle={setQueueOpen}
         overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
         onCancel={cancelAssignment} cancellingPath={cancellingPath}

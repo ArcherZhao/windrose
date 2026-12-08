@@ -180,6 +180,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .sidebar-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 8px; }
 .sidebar-scroll > .tools-nav { margin-bottom: 5px; }
 .task-group + .task-group { margin-top: 8px; }
+.sidebar-pinned-tasks + .sidebar-machine-group { margin-top: 8px; }
 .group-heading {
   display: flex;
   align-items: center;
@@ -199,6 +200,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   border-radius: 2px;
   opacity: .8;
 }
+.sidebar-pinned-tasks > .group-heading::before { content: none; }
 .sidebar-scroll nav > .muted { margin: 7px 8px; }
 .remote-workstations { margin: 2px 0 5px; }
 .remote-workstations summary { cursor: pointer; }
@@ -266,7 +268,34 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   min-height: 30px;
   padding: 0;
 }
-.task-list-row-archive { display: none; }
+.task-list-row-actions, .task-list-row-archive { display: none; }
+@media (min-width: 761px) and (hover: hover) and (pointer: fine) {
+  .task-list-row[data-sidebar-actions] { position: relative; }
+  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible)) .task-link {
+    padding-inline-end: 58px;
+  }
+  .task-list-row[data-sidebar-actions] .task-list-row-menu { display: none; }
+  .task-list-row-actions {
+    position: absolute;
+    inset: 0 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding-inline-end: 2px;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .task-list-row:is(:hover, :has(:focus-visible)) .task-list-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .task-list-row-actions .quiet {
+    width: 26px;
+    min-height: 26px;
+    padding: 0;
+    border-color: transparent;
+  }
+}
 .task-link-tool {
   max-width: 36%;
   overflow: hidden;

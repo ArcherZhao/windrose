@@ -181,6 +181,7 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     await readState(service, taskId, 0, "succeeded");
     const bootstrap = await (await service.request("/api/bootstrap")).json();
     assert.equal(bootstrap.capabilities.taskLifecycle, true);
+    assert.equal(bootstrap.tasks.find((entry: { taskId: string }) => entry.taskId === "old").taskRevision, 0);
     assert.equal(bootstrap.tasks.find((entry: { taskId: string }) => entry.taskId === taskId).canArchive, true);
     const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
     const version = (await (await service.request(path)).json()).version;
@@ -193,9 +194,13 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     assert.equal((await service.request(boundPath.replace(bootstrap.workstationUuid, "99999999-9999-4999-8999-999999999999"),
       { action: "archive" }, "wrong-lifecycle-target")).status, 409);
     assert.equal((await change("delete", "early-delete")).status, 409);
-    assert.equal((await change("archive")).status, 200);
-    assert.deepEqual(await (await service.request(boundPath, { action: "archive" }, "archive")).json(),
-      { taskId, lifecycle: "archived" });
+    const initialArchive = await change("archive");
+    assert.equal(initialArchive.status, 200);
+    const archiveReceipt = await initialArchive.json();
+    assert.equal(archiveReceipt.taskId, taskId);
+    assert.equal(archiveReceipt.lifecycle, "archived");
+    assert.ok(Number.isSafeInteger(archiveReceipt.taskRevision));
+    assert.deepEqual(await (await service.request(boundPath, { action: "archive" }, "archive")).json(), archiveReceipt);
     const archived = await (await service.request(path)).json();
     assert.equal(archived.lifecycle, "archived");
     assert.notEqual(archived.version, version);
@@ -218,12 +223,16 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     assert.equal((await recentDispatch.json()).errorCode, "TASK_ARCHIVED");
     assert.equal((await service.request(path + `/assignments/${assignmentId}/verdict`, { verdict: "accepted" },
       "archive-verdict", binding)).status, 409);
-    assert.equal((await change("unarchive")).status, 200);
+    const restored = await change("unarchive");
+    assert.equal(restored.status, 200);
+    assert.deepEqual(await restored.json(), { taskId, lifecycle: "active", taskRevision: archiveReceipt.taskRevision + 1 });
+    assert.deepEqual(await (await service.request("/api/commands/archive", undefined, undefined, binding)).json(), archiveReceipt);
     assert.equal((await history())[0].taskId, taskId);
     assert.equal((await getOverview()).delivered.items.some((entry: { taskId: string }) => entry.taskId === taskId), true);
     assert.equal((await change("archive", "archive-again")).status, 200);
     assert.equal((await change("delete")).status, 200);
-    assert.deepEqual(await (await change("delete")).json(), { taskId, lifecycle: "deleted" });
+    assert.deepEqual(await (await change("delete")).json(),
+      { taskId, lifecycle: "deleted", taskRevision: archiveReceipt.taskRevision + 3 });
     for (const suffix of ["", "/status", `?view=bodies&ids=${assignmentId}`]) {
       assert.equal((await service.request(path + suffix)).status, 404);
     }
@@ -239,6 +248,101 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     assert.equal(activity.succeeded, 1);
     assert.ok(recent.every((entry: { taskId: string }) => entry.taskId !== taskId));
   } finally {
+    await service.close();
+  }
+});
+
+test("侧栏摘要读取超出最近任务的指定 ID，并遵循任务生命周期与读取边界", async t => {
+  const config = await fixture(t);
+  const finish = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    await finish.promise;
+    return { text: "已交付" };
+  } });
+  try {
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "早于最近窗口的任务",
+    }, "sidebar-create");
+    assert.equal(created.status, 201);
+    const { taskId } = await created.json();
+    await readState(service, taskId, 0, "running");
+    const { workstationUuid, tasks } = await (await service.request("/api/bootstrap")).json();
+    assert.equal(tasks[0].taskId, taskId);
+    assert.equal(tasks[0].canArchive, false);
+    const runningRevision = tasks[0].taskRevision;
+    assert.ok(Number.isSafeInteger(runningRevision) && runningRevision > 0);
+    const overview = async () => (await (await service.request("/api/overview")).json()).sections;
+    assert.equal((await overview()).active.items.find((entry: { taskId: string }) => entry.taskId === taskId)
+      .taskRevision, runningRevision);
+    const binding = { "x-windrose-expected-workstation": workstationUuid };
+    const missing = randomUUID();
+    const summaryPath = "/api/tasks/sidebar";
+    const summary = (ids: string[], headers = binding) =>
+      service.request(summaryPath + "?" + new URLSearchParams({ ids: ids.join(",") }), undefined, undefined, headers);
+    const reader = async (ids = [taskId]) => {
+      const response = await summary(ids);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get("cache-control"), "no-store");
+      const data = await response.json();
+      assert.equal(data.workstationUuid, workstationUuid);
+      const { tasks, archivedTaskIds, deletedTaskIds, taskRevisions } = data;
+      return { tasks, archivedTaskIds, deletedTaskIds, taskRevisions };
+    };
+    const newer = Array.from({ length: 50 }, () => randomUUID());
+    {
+      using db = new DatabaseSync(config.databasePath);
+      const insert = db.prepare("INSERT INTO tasks(id, project_id, objective, created_at) VALUES (?, 'test', ?, ?)");
+      newer.forEach((id, index) => insert.run(id, `新任务 ${index}`, new Date().toISOString()));
+    }
+    const recent = (await (await service.request("/api/bootstrap")).json()).tasks;
+    assert.equal(recent.length, 50);
+    assert.ok(recent.every((entry: { taskId: string }) => entry.taskId !== taskId));
+    assert.deepEqual(await reader([missing, taskId, taskId]), {
+      tasks: [tasks[0]], archivedTaskIds: [], deletedTaskIds: [], taskRevisions: { [taskId]: runningRevision },
+    });
+    assert.equal((await reader(newer)).tasks.length, 50);
+    for (const path of [summaryPath, summaryPath + "?ids=", summaryPath + "?ids=invalid",
+      summaryPath + `?ids=${taskId}&ids=${taskId}`]) {
+      assert.equal((await service.request(path)).status, 400);
+    }
+    assert.equal((await summary([...newer, taskId])).status, 400);
+    assert.equal((await summary([taskId], { ...binding, "x-windrose-expected-workstation": missing })).status, 409);
+    const originRejected = await service.request(summaryPath + `?ids=${taskId}`, undefined, undefined,
+      { ...binding, "sec-fetch-site": "cross-site" });
+    assert.equal(originRejected.status, 403);
+
+    finish.resolve();
+    await readState(service, taskId, 0, "succeeded");
+    const [delivered] = (await reader()).tasks;
+    assert.equal(delivered.canArchive, true);
+    assert.equal(delivered.latestState, "succeeded");
+    assert.ok(delivered.taskRevision > runningRevision);
+    assert.equal((await overview()).delivered.items.find((entry: { taskId: string }) => entry.taskId === taskId)
+      .taskRevision, delivered.taskRevision);
+    const change = (action: string, key = action) =>
+      service.request(`/api/tasks/${taskId}/lifecycle`, { action }, key, binding);
+    assert.equal((await change("archive")).status, 200);
+    assert.deepEqual(await reader([missing, taskId, taskId]), {
+      tasks: [], archivedTaskIds: [taskId], deletedTaskIds: [], taskRevisions: { [taskId]: delivered.taskRevision + 1 },
+    });
+    assert.equal((await change("unarchive")).status, 200);
+    assert.deepEqual(await reader(), {
+      tasks: [{ ...delivered, taskRevision: delivered.taskRevision + 2 }],
+      archivedTaskIds: [], deletedTaskIds: [], taskRevisions: { [taskId]: delivered.taskRevision + 2 },
+    });
+    assert.equal((await change("archive", "archive-again")).status, 200);
+    assert.equal((await change("delete")).status, 200);
+    const [archivedId, activeId] = newer;
+    assert.equal((await service.request(`/api/tasks/${archivedId}/lifecycle`, { action: "archive" },
+      "archive-newer", binding)).status, 200);
+    const mixed = await reader([taskId, missing, archivedId, activeId, taskId]);
+    assert.deepEqual(mixed.tasks.map((entry: { taskId: string }) => entry.taskId), [activeId]);
+    assert.deepEqual(mixed.archivedTaskIds, [archivedId]);
+    assert.deepEqual(mixed.deletedTaskIds, [taskId]);
+    assert.deepEqual(mixed.taskRevisions, { [activeId]: 0, [archivedId]: 1, [taskId]: delivered.taskRevision + 4 });
+  } finally {
+    finish.resolve();
     await service.close();
   }
 });
@@ -474,8 +578,9 @@ test("命令回执去重、同会话串行、指定已有答复交接", async t 
     assert.equal(tasks.length, 2);
     const summary = tasks.find((task: { taskId: string }) => task.taskId === taskId);
     assert.ok(summary);
-    const { createdAt, latestFinishedAt, ...fields } = summary;
+    const { createdAt, latestFinishedAt, taskRevision, ...fields } = summary;
     assert.ok(Number.isFinite(Date.parse(createdAt)));
+    assert.ok(Number.isSafeInteger(taskRevision) && taskRevision > 0);
     assert.equal(latestFinishedAt, handoff.finishedAt);
     assert.deepEqual(fields, {
       taskId, projectId: "test", objective: "原始任务", latestAssignmentId: handoff.assignmentId,
@@ -4873,7 +4978,8 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
   assert.equal(attention.items[1].canArchive, true);
   assert.equal(attention.items[1].updatedAt, date(14));
   assert.equal(attention.nextCursor, null);
-  const firstQueued = active.items[0];
+  const { taskRevision: queuedRevision, ...firstQueued } = active.items[0];
+  assert.ok(Number.isSafeInteger(queuedRevision) && queuedRevision > 0);
   assert.deepEqual(firstQueued, {
     taskId: "queued-0", assignmentId: "queued-0", projectId: "test", projectName: "Test",
     toolId: "one", toolName: "one", objective: "🙂".repeat(160), state: "queued", updatedAt: date(0),
@@ -6406,15 +6512,19 @@ test("本机远端中继向目标转发 UUID 核验头及错误码", async t => 
     const path = "/w/pc/api/tasks/context";
     const get = await local.request("/w/pc/api/commands/existing", undefined, undefined, targetHeaders);
     const post = await local.request(path, { context: {} }, "matching", { ...targetHeaders, origin: local.host });
+    const taskIds = [randomUUID(), randomUUID()];
+    const sidebarPath = "/w/pc/api/tasks/sidebar?" + new URLSearchParams({ ids: taskIds.join(",") });
+    const sidebar = await local.request(sidebarPath, undefined, undefined, targetHeaders);
     const writeReceiptPath = `/w/pc/api/memory/write-receipts?requestId=existing&digest=${digest}`;
     const abandonPath = "/w/pc/api/memory/write-receipts/abandon";
     const writeReceipt = await local.request(writeReceiptPath, undefined, undefined, targetHeaders);
     const abandon = await local.request(abandonPath, { requestId: "existing", digest }, "abandon", { ...targetHeaders, origin: local.host });
-    for (const response of [get, post, writeReceipt, abandon]) {
+    for (const response of [get, post, sidebar, writeReceipt, abandon]) {
       assert.equal(response.status, 409);
       assert.equal((await response.json()).errorCode, "WORKSTATION_IDENTITY_CHANGED");
     }
-    assert.deepEqual(received, [["/w/pc/api/commands/existing", uuid], [path, uuid], [writeReceiptPath, uuid], [abandonPath, uuid]]);
+    assert.deepEqual(received, [["/w/pc/api/commands/existing", uuid], [path, uuid], [sidebarPath, uuid],
+      [writeReceiptPath, uuid], [abandonPath, uuid]]);
     assert.deepEqual(abandonInput, { requestId: "existing", digest });
   } finally { await local.close(); }
 });

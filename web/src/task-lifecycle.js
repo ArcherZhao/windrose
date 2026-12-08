@@ -9,6 +9,13 @@ export const taskLifecycleActions = {
   delete: { label: "删除任务", lifecycle: "deleted" },
 };
 
+export function confirmTaskArchive(objective) {
+  const title = typeof objective === "string" ? objective.replace(/\s+/g, " ").trim() : "";
+  const characters = Array.from(title || "未命名任务");
+  const summary = characters.length > 36 ? `${characters.slice(0, 35).join("")}…` : characters.join("");
+  return window.confirm(`确认归档任务？\n可在「已归档任务」中恢复。\n\n任务「${summary}」`);
+}
+
 export function validateTaskLifecycleReceipt(command, receipt) {
   const taskId = taskLifecyclePath.exec(command.path)?.[1];
   const lifecycle = taskLifecycleActions[command.input?.action]?.lifecycle;

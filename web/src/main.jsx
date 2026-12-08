@@ -7,12 +7,15 @@ import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { notifyError } from "./components/ui/toast.jsx";
-import { changeOverviewTaskLifecycle } from "./task-lifecycle.js";
+import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
 import { instructionLimit } from "./composer-draft.js";
 import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
+import { PinnedSidebarTasks, useSidebarTaskPins } from "./sidebar-task-pins.jsx";
+import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
+import { compareSidebarObservations, mergeSidebarRows, nextSidebarRequest, sidebarObservation } from "./sidebar-task-order.js";
 import { WorkspaceOverview } from "./workspace-overview.jsx";
 import { createHistoryRequestQueue } from "./workspace-overview.js";
 import "./registry.css";
@@ -27,20 +30,51 @@ import { chooseWorkstationLink, documentUrl, followLink, historyFromLocation, hi
   workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
 
-function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask, taskSearch, archiveRow }) {
+const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
+
+function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask, taskSearch, archiveRow, taskPins }) {
+  const pinnedRows = new Map();
   const groups = workstations.map(workstation => {
-    const sections = snapshots.get(workstation.key)?.sections;
-    if (!sections) return null;
+    const snapshot = snapshots.get(workstation.key);
+    if (!snapshot) return null;
+    const { projects: projectList, tools } = snapshot;
+    const summaries = pinnedSummaries.get(workstation.key);
+    const pinned = summaries?.uuid === snapshot.workstationUuid ? summaries : undefined;
+    const cached = [...(pinned?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstation.key, id));
+    const rows = mergeSidebarRows(sidebarRecentTasks(snapshot), cached, getLifecycleFacts(snapshot.workstationUuid));
     const projects = new Map();
-    const seen = new Set();
-    for (const section of ["attention", "active", "delivered"]) {
-      for (const item of sections[section]?.items ?? []) {
-        if (seen.has(item.taskId)) continue;
-        seen.add(item.taskId);
-        const project = item.projectName ?? item.projectId;
-        if (!matchesSidebarTask(taskSearch, item.objective, project, item.toolName ?? item.toolId)) continue;
-        if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, items: [] });
-        projects.get(item.projectId).items.push(item);
+    for (const { entry, stale, statusPending } of rows.values()) {
+      const item = entry.assignmentId !== undefined ? { ...entry, pinnedSummaryStale: stale } : {
+        ...entry,
+        projectName: projectList?.find(project => project.id === entry.projectId)?.name,
+        toolId: entry.latestToolId,
+        toolName: tools?.find(tool => tool.id === entry.latestToolId)?.name ?? entry.latestToolId,
+        assignmentId: entry.latestAssignmentId,
+        state: entry.latestCancelledAt ? "cancelled" : entry.latestState,
+        updatedAt: entry.latestFinishedAt,
+        pinnedSummaryStale: stale,
+      };
+      const project = item.projectName ?? item.projectId;
+      const tool = statusPending ? "" : item.toolName ?? item.toolId;
+      if (!matchesSidebarTask(taskSearch, item.objective, project, tool)) continue;
+      const pin = taskPins.row(workstation.key, item.taskId);
+      const anchor = statusPending ? "" : item.resultId ? `result-${item.resultId}`
+        : item.assignmentId ? `assignment-${item.assignmentId}` : "";
+      const label = pin.pinned ? `${item.objective} · ${project} · ${workstation.name}` : item.objective;
+      const title = stale ? `${label} · 状态待刷新` : label;
+      const actions = archiveRow("sidebar", workstation, item);
+      const row = <TaskListRow key={pin.pinId} title={title} {...actions} {...pin}
+        canArchive={statusPending ? undefined : actions.canArchive}
+        href={taskHref(workstation.key, item.taskId, anchor)}
+        onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
+        <span className="task-link-title">{item.objective}</span>
+        {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
+        {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
+      </TaskListRow>;
+      if (pin.pinned) pinnedRows.set(pin.pinId, row);
+      else {
+        if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, rows: [] });
+        projects.get(item.projectId).rows.push(row);
       }
     }
     if (!projects.size) return null;
@@ -48,21 +82,13 @@ function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask,
       <h2 className="sidebar-machine-heading">{workstation.name}</h2>
       {[...projects].map(([id, project]) => <section key={id} className="task-group">
         <h3 className="group-heading">{project.name}</h3>
-        {project.items.map(item => {
-          const anchor = item.resultId ? `result-${item.resultId}` : `assignment-${item.assignmentId}`;
-          return <TaskListRow key={item.taskId} title={item.objective} {...archiveRow("sidebar", workstation, item)}
-            href={taskHref(workstation.key, item.taskId, anchor)}
-            onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, item))}>
-            <span className="task-link-title">{item.objective}</span>
-            {item.toolName && <small className="task-link-tool">{item.toolName}</small>}
-            <TaskStatusIndicator store={workstation.taskStatuses} status={item} />
-          </TaskListRow>;
-        })}
+        {project.rows}
       </section>)}
     </section>;
   });
   return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
-    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && <p className="muted">没有匹配的任务</p>}
+    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && !pinnedRows.size && <p className="muted">没有匹配的任务</p>}
+    <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
     {groups}
   </nav>;
 }
@@ -134,13 +160,17 @@ export function Workspace() {
   const newTaskLinkRef = useRef(null);
   const historyButtonRef = useRef(null);
   const [sidebarFilter, setSidebarFilter] = useState("");
+  const taskPins = useSidebarTaskPins();
+  const [taskLifecycleEvents, setTaskLifecycleEvents] = useState(() => new Map());
+  const sidebarFacts = useRef(new Map());
+  const [, setSidebarFacts] = useState(sidebarFacts.current);
   const [overviewSource, setOverviewSource] = useState(null);
   const [searchFocus, focusSearch] = useState(() => Number(initial.gateway && historyFromLocation()));
   const [overviewRefreshes, setOverviewRefreshes] = useState(() => new Map());
   const [historyQueue] = useState(() => createHistoryRequestQueue());
   const [overviewSelection, setOverviewSelection] = useState(null);
   const [reachability, setReachability] = useState(() => new Map());
-  const [snapshots, setSnapshots] = useState(() => new Map());
+  const [{ snapshots, paused }, setOverviewSnapshots] = useState(() => ({ snapshots: new Map(), paused: new Map() }));
   const [openArchiveRow, setOpenArchiveRow] = useState(null);
   const [archiveMachine, setArchiveMachine] = useState(null);
   const [archiveWrite, setArchiveWrite] = useState(false);
@@ -390,8 +420,8 @@ export function Workspace() {
     const add = entry => {
       const { workstation, name } = entry;
       const key = workstation.storageKey("");
-      const { api, taskStatuses } = clientFor(workstation);
-      entries.set(key, { ...entry, key, name: name ?? workstation.instanceId ?? "本机工作台", request: api, taskStatuses });
+      const { api, taskStatuses, readSidebarTasks } = clientFor(workstation);
+      entries.set(key, { ...entry, key, name: name ?? workstation.instanceId ?? "本机工作台", request: api, readSidebarTasks, taskStatuses });
     };
     if (localEntry) add(localEntry);
     const activeWorkstation = target?.client.workstation;
@@ -409,10 +439,9 @@ export function Workspace() {
       [...statuses].every(([key, value]) => previous.get(key) === value) ? previous : statuses);
   }
 
-  function onSnapshotsChange(next) {
+  function onSnapshotsChange(next, paused) {
     for (const [key, snapshot] of next) clients.get(key)?.taskStatuses.observe(snapshot.snapshotAt);
-    setSnapshots(previous => previous.size === next.size &&
-      [...next].every(([key, snapshot]) => previous.get(key) === snapshot) ? previous : next);
+    setOverviewSnapshots({ snapshots: next, paused });
   }
 
   function lifecycleSnapshot(key) {
@@ -431,7 +460,50 @@ export function Workspace() {
     setArchiveRevisions(current => new Map(current).set(key, (current.get(key) ?? 0) + 1));
   }
 
-  function taskLifecycleChanged(key, workstationUuid) {
+  const sidebarLifecycle = {
+    getFacts(uuid) {
+      const facts = sidebarFacts.current.get(uuid);
+      const deleted = taskPins.deletedByUuid.get(uuid);
+      if (!deleted?.size) return facts;
+      const merged = new Map(facts);
+      for (const id of deleted) {
+        if (merged.get(id)?.lifecycle !== "deleted") merged.set(id, sidebarObservation("deleted"));
+      }
+      return merged;
+    },
+    record: (key, uuid, observations) => {
+      const facts = new Map(sidebarFacts.current.get(uuid));
+      const deleted = [];
+      let changed = false;
+      for (const [id, observation] of observations) {
+        if (observation.lifecycle === "deleted") deleted.push(id);
+        if (compareSidebarObservations(observation, facts.get(id)) <= 0) continue;
+        const { lifecycle, revision, order } = observation;
+        facts.set(id, sidebarObservation(lifecycle, revision, order));
+        changed = true;
+      }
+      if (changed) {
+        sidebarFacts.current = new Map(sidebarFacts.current).set(uuid, facts);
+        setSidebarFacts(sidebarFacts.current);
+      }
+      if (deleted.length) {
+        const persisted = taskPins.rememberDeleted(uuid, deleted);
+        if (!persisted.length) return;
+        taskPins.removeDeleted(key, persisted);
+        for (const [otherKey, snapshot] of [...snapshots, ...paused]) {
+          if (otherKey !== key && snapshot.workstationUuid === uuid) taskPins.removeDeleted(otherKey, persisted);
+        }
+      }
+    },
+  };
+
+  function taskLifecycleChanged(key, workstationUuid, receipt) {
+    if (workstationUuid && receipt) {
+      sidebarLifecycle.record(key, workstationUuid, [[receipt.taskId,
+        sidebarObservation(receipt.lifecycle, receipt.taskRevision, nextSidebarRequest()),
+      ]]);
+      setTaskLifecycleEvents(current => new Map(current).set(workstationUuid, receipt));
+    }
     setLifecycleRevisions(current => {
       const next = new Map(current).set(key, (current.get(key) ?? 0) + 1);
       if (workstationUuid) next.set(workstationUuid, (current.get(workstationUuid) ?? 0) + 1);
@@ -453,7 +525,7 @@ export function Workspace() {
     try {
       const receipt = await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand);
       destination.taskLifecycleChanged(receipt);
-      taskLifecycleChanged(workstation.key, workstationUuid);
+      taskLifecycleChanged(workstation.key, workstationUuid, receipt);
     } catch (error) {
       const failure = { workstation, item, action, workstationUuid, message: error.message, retryCommand: error.command };
       setArchiveFailure(failure);
@@ -475,10 +547,11 @@ export function Workspace() {
     const row = JSON.stringify([surface, workstation.key, item.taskId]);
     return {
       canArchive: item.canArchive,
-      busy: archiveWrite,
+      busy: archiveWrite || item.pinnedSummaryStale,
       open: openArchiveRow === row,
       onOpenChange: expanded => setOpenArchiveRow(expanded ? row : null),
       onArchive: () => {
+        if (!confirmTaskArchive(item.objective)) return;
         setOpenArchiveRow(null);
         void changeLifecycle(workstation, item, "archive", snapshot.workstationUuid);
       },
@@ -647,6 +720,19 @@ export function Workspace() {
   const entry = client && workstations.find(item => item.key === client.workstation.storageKey(""));
   const showOverview = view === "overview";
   const showPicker = view === "choose";
+  const pinnedSummaries = usePinnedTaskSummaries({
+    targets: showOverview ? workstations.flatMap(workstation => {
+      const snapshot = snapshots.get(workstation.key) ?? paused.get(workstation.key);
+      if (!snapshot) return [];
+      return [{
+        key: workstation.key, uuid: snapshot.workstationUuid, read: workstation.readSidebarTasks,
+        snapshot, recentTasks: sidebarRecentTasks(snapshot), lifecycleEvent: taskLifecycleEvents.get(snapshot.workstationUuid),
+        overview: true, paused: paused.has(workstation.key),
+      }];
+    }) : [],
+    taskPins,
+    lifecycle: sidebarLifecycle,
+  });
   const archiveMachines = showOverview ? workstations.filter(machine => lifecycleSnapshot(machine.key)) : [];
   const archiveTarget = archiveMachines.find(machine => machine.key === archiveMachine?.key &&
     lifecycleSnapshot(machine.key).workstationUuid === archiveMachine.workstationUuid);
@@ -679,8 +765,8 @@ export function Workspace() {
       placeholder="筛选最近任务" />
   </label>;
   const overviewTasks = showOverview
-    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} taskHref={taskHref}
-        onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveRow={archiveRow} />
+    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} pinnedSummaries={pinnedSummaries} taskHref={taskHref}
+        onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveRow={archiveRow} taskPins={taskPins} getLifecycleFacts={sidebarLifecycle.getFacts} />
     : null;
   const currentEntry = client && { workstation: client.workstation, name: entry?.name ?? target.name };
   const pendingSource = overviewSource ?? target;
@@ -714,15 +800,15 @@ export function Workspace() {
       onOpenOverview={openOverview} onSearchOverview={searchOverview} newTaskHref={newTaskHref}
       onNewTask={projectId => openNewTask(newTaskEntry, { projectId: showOverview ? undefined : projectId })}
       onNavigateWorkstation={url => switchTo(currentEntry, url)}
-      onRouteChange={onRouteChange} onTaskLifecycleChange={workstationUuid => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid)}
+      onRouteChange={onRouteChange} onTaskLifecycleChange={(workstationUuid, receipt) => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid, receipt)}
       onWorkstationUpdate={() => refreshOverview(client.workstation.storageKey(""))}
-      historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions}
+      historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions} taskLifecycleEvents={taskLifecycleEvents} sidebarLifecycle={sidebarLifecycle}
       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
       overviewArchiveTrigger={overviewArchiveTrigger}
-      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} />
+      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
         <span className="brand-mark" aria-hidden="true" />Windrose</a></div>

@@ -10,6 +10,8 @@ import Wrench from "lucide-react/icons/wrench";
 import { RemotePairing } from "./remote-pairing.jsx";
 import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
+import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
+import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
 import { WorkspaceContext } from "./workspace-context.js";
@@ -122,7 +124,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
-  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy, overviewArchiveTrigger }) {
+  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy, overviewArchiveTrigger, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
@@ -130,12 +132,36 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
     if (!open) setOpenArchiveTask(null);
   }, [open]);
   const groups = new Map();
-  for (const entry of bootstrap?.tasks ?? []) {
+  const pinnedRows = new Map();
+  const workstationKey = workstation.storageKey("");
+  const summaries = pinnedSummaries?.uuid === bootstrap?.workstationUuid ? pinnedSummaries : undefined;
+  const cached = [...(summaries?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstationKey, id));
+  const recent = mergeSidebarRows(bootstrap?.tasks ?? [], cached, sidebarFacts);
+  for (const { entry, stale, statusPending } of overviewTasks ? [] : recent.values()) {
     const project = projectNames.get(entry.projectId) ?? entry.projectId;
-    const tool = toolNames.get(entry.latestToolId) ?? entry.latestToolId ?? "";
+    const tool = statusPending ? "" : toolNames.get(entry.latestToolId) ?? entry.latestToolId ?? "";
     if (!matchesSidebarTask(taskSearch, entry.objective, project, tool)) continue;
-    if (!groups.has(entry.projectId)) groups.set(entry.projectId, []);
-    groups.get(entry.projectId).push(entry);
+    const pin = taskPins.row(workstationKey, entry.taskId);
+    const label = pin.pinned ? `${entry.objective} · ${project}` : entry.objective;
+    const title = stale ? `${label} · 状态待刷新` : label;
+    const status = statusPending ? undefined : { taskId: entry.taskId, assignmentId: entry.latestAssignmentId,
+      state: entry.latestCancelledAt ? "cancelled" : entry.latestState, updatedAt: entry.latestFinishedAt };
+    const row = <TaskListRow key={pin.pinId} href={taskLink(entry.taskId)} title={title} {...pin}
+      onNavigate={event => onNavigate(event, entry.taskId, false, "", status)}
+      onArchive={onArchiveTask && (() => onArchiveTask(entry, () => setOpenArchiveTask(null)))}
+      canArchive={statusPending ? undefined : entry.canArchive} busy={archiveBusy || stale}
+      open={openArchiveTask === entry.taskId}
+      onOpenChange={expanded => setOpenArchiveTask(expanded ? entry.taskId : null)}
+      current={entry.taskId === taskId}>
+      <span className="task-link-title">{entry.objective}</span>
+      {tool && <small className="task-link-tool">{tool}</small>}
+      {status && <TaskStatusIndicator store={taskStatuses} status={status} />}
+    </TaskListRow>;
+    if (pin.pinned) pinnedRows.set(pin.pinId, row);
+    else {
+      if (!groups.has(entry.projectId)) groups.set(entry.projectId, []);
+      groups.get(entry.projectId).push(row);
+    }
   }
 
   return (
@@ -191,31 +217,13 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">
-          {bootstrap && !groups.size && <p className="muted sidebar-empty">
+          {bootstrap && !groups.size && !pinnedRows.size && <p className="muted sidebar-empty">
             {taskSearch ? "没有匹配的任务" : "暂无任务"}
           </p>}
-          {[...groups].map(([id, entries]) => <section className="task-group" key={id}>
+          <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
+          {[...groups].map(([id, rows]) => <section className="task-group" key={id}>
             <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small></h2>
-            {entries.map(entry => {
-              const status = { taskId: entry.taskId, assignmentId: entry.latestAssignmentId,
-                state: entry.latestCancelledAt ? "cancelled" : entry.latestState, updatedAt: entry.latestFinishedAt };
-              return <TaskListRow key={entry.taskId} href={taskLink(entry.taskId)} title={entry.objective}
-                onNavigate={event => onNavigate(event, entry.taskId, false, "", status)}
-                onArchive={onArchiveTask && (() => {
-                  setOpenArchiveTask(null);
-                  onArchiveTask(entry);
-                })}
-                canArchive={entry.canArchive} busy={archiveBusy}
-                open={openArchiveTask === entry.taskId}
-                onOpenChange={expanded => setOpenArchiveTask(expanded ? entry.taskId : null)}
-                current={entry.taskId === taskId}>
-                <span className="task-link-title">{entry.objective}</span>
-                {entry.latestToolId && <small className="task-link-tool">
-                  {toolNames.get(entry.latestToolId) ?? entry.latestToolId}
-                </small>}
-                <TaskStatusIndicator store={taskStatuses} status={status} />
-              </TaskListRow>;
-            })}
+            {rows}
           </section>)}
         </nav>}
       </div>

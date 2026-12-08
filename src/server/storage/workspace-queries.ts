@@ -32,10 +32,10 @@ type OverviewCursor = { priority: number; time: string; order: number };
 export type OverviewQuery = { section?: OverviewSection; cursor?: OverviewCursor };
 type OverviewItem = QueueOccupancy & {
   assignmentId: string; taskId: string; toolId: string; state: string; projectId: string; objective: string;
-  updatedAt: string; resultId?: string; queuePosition?: number; canArchive: boolean;
+  updatedAt: string; resultId?: string; queuePosition?: number; canArchive: boolean; taskRevision: number;
 };
 type OverviewPage = { items: OverviewItem[]; nextCursor: string | null };
-type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | "canArchive" | keyof QueueOccupancy> & {
+type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | "canArchive" | "taskRevision" | keyof QueueOccupancy> & {
   resultId: string | null; queuePosition: number | null;
   priority: number; sortTime: string; sortOrder: number;
 };
@@ -243,14 +243,17 @@ export class WorkspaceQueries {
     }) as OverviewRow[];
     const last = rows.length > overviewPageSize ? rows[overviewPageSize - 1] : undefined;
     const page = rows.slice(0, overviewPageSize);
-    const activeTasks = new Set((this.db.prepare(`
-      SELECT ids.value AS taskId FROM json_each(?) ids WHERE ${hasActiveAssignment("ids.value")}
-    `).all(JSON.stringify(page.map(row => row.taskId))) as { taskId: string }[]).map(row => row.taskId));
+    const taskMetadata = this.db.prepare(`
+      SELECT ids.value AS taskId, coalesce(v.revision, 0) AS taskRevision, ${hasActiveAssignment("ids.value")} AS active
+      FROM json_each(?) ids LEFT JOIN task_revisions v ON v.task_id = ids.value
+    `).all(JSON.stringify(page.map(row => row.taskId))) as { taskId: string; taskRevision: number; active: number }[];
+    const metadataByTask = new Map(taskMetadata.map(row => [row.taskId, row]));
     const blockers = this.queuedOccupancy(page.filter(row => row.queuePosition !== null).map(row => row.assignmentId));
     return {
       items: page.map(row => {
         const { priority, sortTime, sortOrder, resultId, queuePosition, ...item } = row;
-        return { ...item, canArchive: !activeTasks.has(item.taskId) && !pendingReviews.has(item.taskId),
+        const metadata = metadataByTask.get(item.taskId)!;
+        return { ...item, taskRevision: metadata.taskRevision, canArchive: !metadata.active && !pendingReviews.has(item.taskId),
           ...(resultId && { resultId }),
           ...(queuePosition !== null && { queuePosition }),
           ...blockers.get(item.assignmentId),

@@ -103,7 +103,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
     return error.status === 401 && (!workstation.targetBinding || error.errorCode === "ECS_AUTH_REQUIRED");
   }
 
-  async function api(path, options, targetInstanceId) {
+  async function api(path, options, targetInstanceId, { shareCooldown = true } = {}) {
     if (targetBindingError) throw targetBindingError;
     const timeout = AbortSignal.timeout(15000);
     const request = workstation.apiRequest(path, {
@@ -118,7 +118,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
       const now = Date.now();
       const retry = /^\d+$/.test(header ?? "") ? now + 1000 * Number(header) : Date.parse(header);
       const cooldown = Number.isFinite(retry) ? Math.min(retry, now + 2147483647) : now + 4500;
-      pollAfter = Math.max(pollAfter, cooldown);
+      if (shareCooldown) pollAfter = Math.max(pollAfter, cooldown);
       retryAfter = cooldown;
     }
     const data = await response.json().catch(() => null);
@@ -195,6 +195,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
 
   return {
     workstation, api, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
+    readSidebarTasks: (path, options) => api(path, options, workstation.instanceId, { shareCooldown: false }),
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
     updatePendingRecovery, markContextRecovery, clearContextRecovery, markReceiptMissing, getBindingError, isLoginError,
     subscribe, beginWrite, getWriting: () => writing, getWriteEpoch: () => writeEpoch,
