@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { discoverToolDirectories } from "../../tools/adapter.ts";
-import { projectDirectoryPresentation, type ProjectCatalog } from "../project-management.ts";
+import { projectDirectoryPresentation, readAdditionalDirectoryPaths, type ProjectCatalog } from "../project-management.ts";
 import { RequestError } from "../request-error.ts";
 import { body, text } from "../request-input.ts";
 import type { ServiceConfig, Tool } from "../service-config.ts";
@@ -10,20 +10,38 @@ export const projectManagementPath = "/api/project-management";
 
 type Receipt = ReturnType<Store["command"]>;
 
-export function registerProjectManagementRoutes(app: FastifyInstance, { projects, requireTool, config, discoveryCwd, write }: {
+export function registerProjectManagementRoutes(app: FastifyInstance, { projects, requireTool, config, discoveryCwd, write, replay }: {
   projects: ProjectCatalog;
   requireTool: (toolId: string) => Tool;
   config: Pick<ServiceConfig, "timeoutMs">;
   discoveryCwd: string;
   write: (request: FastifyRequest, target: string, input: object, action: () => Receipt) => Receipt;
+  replay: (request: FastifyRequest, target: string, input: object) => Receipt | undefined;
 }) {
   const directoryProbes = new Map<string, ReturnType<typeof discoverToolDirectories>>();
 
+  async function writePrepared(request: FastifyRequest, target: string, input: object, status: number,
+    prepare: () => Promise<() => string>) {
+    const prior = replay(request, target, input);
+    if (prior) return prior;
+    let commit;
+    try {
+      commit = await prepare();
+    } catch (error) {
+      // Another attempt with the same key may have committed while validation was waiting on disk.
+      const prior = replay(request, target, input);
+      if (prior) return prior;
+      throw error;
+    }
+    return write(request, target, input, () => ({ status, body: { projectId: commit() } }));
+  }
+
   app.get(projectManagementPath, async () => ({
+    additionalDirectoriesSupported: true,
     projects: projects.list().map(project => {
-      const { id, name, archived, source } = project;
+      const { id, name, archived, source, additionalDirectories } = project;
       return { id, name, ...projectDirectoryPresentation(project),
-        ...(archived ? { archived } : {}), source };
+        ...(additionalDirectories?.length ? { additionalDirectories } : {}), ...(archived ? { archived } : {}), source };
     }),
   }));
 
@@ -31,10 +49,12 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     const input = body(request);
     const cwd = text(input.cwd, "项目目录", 4096);
     const name = input.name === undefined ? undefined : text(input.name, "项目名称", 256).trim();
-    if (Object.keys(input).some(key => key !== "cwd" && key !== "name")) throw new RequestError(400, "未知的项目字段");
-    const receipt = write(request, projectManagementPath + "/projects", { cwd, name }, () => ({
-      status: 201, body: { projectId: projects.add(cwd, name) },
-    }));
+    if (Object.keys(input).some(key => !["cwd", "name", "additionalDirectories"].includes(key))) {
+      throw new RequestError(400, "未知的项目字段");
+    }
+    const additionalDirectories = input.additionalDirectories === undefined ? undefined : readAdditionalDirectoryPaths(input.additionalDirectories);
+    const receipt = await writePrepared(request, projectManagementPath + "/projects", { cwd, name, additionalDirectories },
+      201, () => projects.prepareAdd(cwd, name, additionalDirectories ?? []));
     return reply.code(receipt.status).send(receipt.body);
   });
 
@@ -42,8 +62,15 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     const id = text(request.params.id, "项目 ID", 128);
     const input = body(request);
     const keys = Object.keys(input);
-    if (keys.length !== 1 || !["name", "archived", "confirmDirectory"].includes(keys[0]!)) {
-      throw new RequestError(400, "请选择改名、归档、恢复或确认目录");
+    if (keys.length !== 1 || !["name", "archived", "confirmDirectory", "additionalDirectories"].includes(keys[0]!)) {
+      throw new RequestError(400, "请选择改名、修改额外目录、归档、恢复或确认目录");
+    }
+    const target = projectManagementPath + "/projects/" + encodeURIComponent(id);
+    if (keys[0] === "additionalDirectories") {
+      const additionalDirectories = readAdditionalDirectoryPaths(input.additionalDirectories);
+      const receipt = await writePrepared(request, target, { additionalDirectories }, 200,
+        () => projects.prepareAdditionalDirectoriesUpdate(id, additionalDirectories));
+      return reply.code(receipt.status).send(receipt.body);
     }
     let change;
     if (keys[0] === "name") change = { name: text(input.name, "项目名称", 256).trim() };
@@ -51,7 +78,7 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     else if (typeof input.confirmDirectory === "string" && /^[a-f0-9]{64}$/.test(input.confirmDirectory)) {
       change = { confirmDirectory: input.confirmDirectory };
     } else throw new RequestError(400, "无效的项目操作");
-    const receipt = write(request, projectManagementPath + "/projects/" + encodeURIComponent(id), change, () => ({
+    const receipt = write(request, target, change, () => ({
       status: 200, body: { projectId: projects.update(id, change) },
     }));
     return reply.code(receipt.status).send(receipt.body);

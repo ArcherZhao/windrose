@@ -1315,10 +1315,13 @@ select, .resolve input:not([type="checkbox"]) {
   padding: 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface);
 }
 .project-manager label { display: grid; gap: 4px; }
-.project-manager input {
+.project-manager input, .project-manager textarea {
   width: 100%; padding: 6px 9px; border: 1px solid var(--border);
   border-radius: 6px; color: var(--text); background: var(--panel);
 }
+.project-manager textarea { resize: vertical; }
+.project-additional-directories { margin: 4px 0 0; padding-inline-start: 20px; color: var(--muted); }
+.project-directory-editor { display: grid; gap: 8px; margin-top: 8px; }
 .project-list, .project-directories { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
 .project-list-item, .project-directories li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .project-list-item > div:first-child, .project-directories li > div { min-width: 0; overflow-wrap: anywhere; }

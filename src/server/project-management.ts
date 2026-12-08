@@ -1,11 +1,66 @@
 import { createHash, randomUUID } from "node:crypto";
-import { basename } from "node:path";
-import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "../tools/working-directory.ts";
+import { basename, isAbsolute, parse, resolve } from "node:path";
+import { ToolFailure } from "../tools/tool-failure.ts";
+import { directoryIdentity, directoryIdentityAsync, identifyProjectDirectory, identifyProjectDirectoryAsync,
+  isDirectDirectoryCaseVariant, isDirectDirectoryCaseVariantAsync } from "../tools/working-directory.ts";
 import { RequestError } from "./request-error.ts";
-import type { ProjectRegistration, Store } from "./store.ts";
+import type { ProjectDirectoryBinding, ProjectRegistration, Store } from "./store.ts";
 
-export type Project = { id: string; name: string; cwd: string; previousCwd?: string; previousId?: string; memoryKey?: string };
-type RegisteredProject = Project & { archived?: true; source: "config" | "managed"; directoryIdentity?: string };
+export type Project = {
+  id: string; name: string; cwd: string; additionalDirectories?: string[];
+  previousCwd?: string; previousId?: string; memoryKey?: string;
+};
+type RegisteredProject = Project & {
+  archived?: true; source: "config" | "managed"; directoryIdentity?: string;
+  additionalDirectoryBindings?: ProjectDirectoryBinding[];
+};
+type ObservedDirectory = NonNullable<ReturnType<typeof identifyProjectDirectory>>;
+const directoryReadConcurrency = 8;
+const additionalDirectoriesChanged = "项目额外目录配置已变化，请重试";
+
+export function readAdditionalDirectoryPaths(value: unknown, configRoot?: string): string[] {
+  if (!Array.isArray(value)) {
+    throw new RequestError(400, "额外目录必须是路径数组");
+  }
+  return value.map(entry => {
+    if (typeof entry !== "string" || !entry.trim() || entry.length > 4096 || /[\u0000-\u001f\u007f]/u.test(entry) ||
+        (configRoot === undefined && !isAbsolute(entry))) {
+      throw new RequestError(400, "额外目录路径无效。请填写工作机上的绝对路径");
+    }
+    const path = configRoot === undefined ? entry : resolve(configRoot, entry);
+    if (resolve(path) === parse(path).root) throw new RequestError(400, "额外目录不能使用文件系统根目录");
+    return path;
+  });
+}
+
+async function bindAdditionalDirectories(primaryIdentity: string | undefined, paths: readonly string[],
+  existing?: readonly ProjectDirectoryBinding[]) {
+  const identities = new Set([primaryIdentity]);
+  const bindings = new Map(existing?.map(binding => [binding.cwd, binding]));
+  const checked: ProjectDirectoryBinding[] = [];
+  for (let start = 0; start < paths.length; start += directoryReadConcurrency) {
+    const batch = await Promise.all(paths.slice(start, start + directoryReadConcurrency).map(async path => {
+      const directory = await identifyProjectDirectoryAsync(path);
+      const binding = bindings.get(path) ?? (directory && bindings.get(directory.cwd));
+      if (!directory || (binding && (binding.identity !== registrationIdentity(directory) ||
+        (binding.cwd !== directory.cwd && !await isDirectDirectoryCaseVariantAsync(binding.cwd, directory.cwd, directory.identity))))) {
+        throw new RequestError(400, `额外目录不可用或已变化：${path}`, "PROJECT_ADDITIONAL_DIRECTORY_UNAVAILABLE");
+      }
+      return { path, directory };
+    }));
+    for (const { path, directory } of batch) {
+      if (identities.has(directory.identity)) throw new RequestError(400, `额外目录与主目录或另一额外目录重复：${path}`);
+      identities.add(directory.identity);
+      checked.push({ cwd: directory.cwd, identity: registrationIdentity(directory) });
+    }
+  }
+  return checked;
+}
+
+export function projectDirectorySettings(project?: RegisteredProject) {
+  return project && JSON.stringify([project.cwd, project.directoryIdentity, project.archived,
+    project.additionalDirectoryBindings ?? project.additionalDirectories]);
+}
 
 function observeManagedDirectory(project: RegisteredProject) {
   const directory = identifyProjectDirectory(project.cwd);
@@ -14,8 +69,13 @@ function observeManagedDirectory(project: RegisteredProject) {
   return directory;
 }
 
-function registrationIdentity(directory: NonNullable<ReturnType<typeof identifyProjectDirectory>>) {
+function registrationIdentity(directory: ObservedDirectory) {
   return directory.directoryGeneration ? directory.identity + ":" + directory.directoryGeneration : directory.identity;
+}
+
+export function projectDirectoryBinding(path: string): ProjectDirectoryBinding | undefined {
+  const directory = identifyProjectDirectory(path, { allowFilesystemRoot: true });
+  if (directory) return { cwd: directory.cwd, identity: registrationIdentity(directory) };
 }
 
 function directoryStillRegistered(project: RegisteredProject) {
@@ -86,6 +146,10 @@ export function registeredProjects(config: Project[], registrations: ProjectRegi
     if (row.cwd === null || row.name === null) continue;
     projects.push({
       id: row.id, name: row.name, cwd: row.cwd, source: "managed",
+      ...(row.additionalDirectoryBindings?.length ? {
+        additionalDirectories: row.additionalDirectoryBindings.map(directory => directory.cwd),
+        additionalDirectoryBindings: row.additionalDirectoryBindings,
+      } : {}),
       ...(row.archived ? { archived: true } : {}),
       ...(row.directoryIdentity ? { directoryIdentity: row.directoryIdentity } : {}),
     });
@@ -146,15 +210,57 @@ export class ProjectCatalog {
     return requireActiveProject(this.list(), id, allowPreviousId);
   }
 
+  async additionalDirectoriesForSession(id: string, expectedSettings?: string) {
+    const project = this.find(id);
+    if (!project || project.archived || (project.source === "managed" && !project.directoryIdentity)) {
+      throw new ToolFailure("项目目录配置不可用，请重新选择项目");
+    }
+    const settings = projectDirectorySettings(project);
+    if (expectedSettings !== undefined && settings !== expectedSettings) throw new ToolFailure(additionalDirectoriesChanged);
+    const assertCurrent = () => {
+      if (projectDirectorySettings(this.find(id)) !== settings) throw new ToolFailure(additionalDirectoriesChanged);
+    };
+    const paths = project.additionalDirectories ?? [];
+    if (!paths.length) return { directories: [], bindings: [], assertCurrent };
+    let bindings;
+    try {
+      bindings = await bindAdditionalDirectories(await directoryIdentityAsync(project.cwd), paths,
+        project.additionalDirectoryBindings);
+    } catch (error) {
+      assertCurrent();
+      if (error instanceof RequestError) throw new ToolFailure(error.message);
+      throw error;
+    }
+    assertCurrent();
+    return { directories: bindings.map(directory => directory.cwd), bindings, assertCurrent };
+  }
+
+  private find(id: string) {
+    const configured = this.config.find(project => project.id === id);
+    const registration = this.store.projectRegistration(id);
+    return registeredProjects(configured ? [configured] : [], registration ? [registration] : [])[0];
+  }
+
   defaultProject() {
     const projects = this.list();
     return projects.find(project => !project.archived && directoryStillRegistered(project) &&
       !managedReservationConflict(project, projects) && !activeCrossSourceConflict(project, projects));
   }
 
-  add(cwdInput: string, name?: string) {
+  async prepareAdd(cwdInput: string, name: string | undefined, paths: readonly string[]) {
+    if (!paths.length) return () => this.add(cwdInput, name, []);
+    const directory = await identifyProjectDirectoryAsync(cwdInput);
+    if (!directory) throw new RequestError(400, "请选择可访问的绝对目录，不能使用文件系统根目录");
+    const bindings = await bindAdditionalDirectories(directory.identity, paths);
+    return () => this.add(cwdInput, name, bindings, directory);
+  }
+
+  private add(cwdInput: string, name: string | undefined, bindings: ProjectDirectoryBinding[], prepared?: ObservedDirectory) {
     const directory = identifyProjectDirectory(cwdInput);
     if (!directory) throw new RequestError(400, "请选择可访问的绝对目录，不能使用文件系统根目录");
+    if (prepared && (prepared.cwd !== directory.cwd || registrationIdentity(prepared) !== registrationIdentity(directory))) {
+      throw new RequestError(409, "项目主目录已变化，请核对后重试", "PROJECT_DIRECTORY_CONFIRMATION_STALE");
+    }
     const { cwd, identity } = directory;
     const projects = this.list();
     const reserved = reservedDirectory(cwd, identity, projects);
@@ -166,8 +272,24 @@ export class ProjectCatalog {
     // Reserve configured IDs and aliases separately from generated IDs.
     let id: string;
     do { id = randomUUID(); } while (this.reservedIds.has(id) || projects.some(project => project.id === id));
-    this.store.addProjectRegistration(id, name ?? basename(cwd), cwd, registrationIdentity(directory));
+    this.store.addProjectRegistration(id, name ?? basename(cwd), cwd, registrationIdentity(directory), bindings);
     return id;
+  }
+
+  async prepareAdditionalDirectoriesUpdate(id: string, paths: readonly string[]) {
+    const project = this.find(id);
+    if (!project) throw new RequestError(404, "未找到要修改的项目");
+    if (project.source === "config") throw new RequestError(400, "请在工作机配置中修改此项目的额外目录");
+    const settings = projectDirectorySettings(project);
+    const bindings = paths.length ? await bindAdditionalDirectories(await directoryIdentityAsync(project.cwd), paths,
+      project.additionalDirectoryBindings) : [];
+    return () => {
+      if (projectDirectorySettings(this.find(id)) !== settings) {
+        throw new RequestError(409, additionalDirectoriesChanged, "PROJECT_ADDITIONAL_DIRECTORIES_CHANGED");
+      }
+      this.store.setProjectAdditionalDirectories(id, bindings);
+      return id;
+    };
   }
 
   update(id: string, change: { name: string } | { archived: boolean } | { confirmDirectory: string }) {

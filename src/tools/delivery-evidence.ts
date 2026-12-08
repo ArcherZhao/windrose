@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { handoffMaterialByteLimit } from "../handoff.ts";
+import { workspaceFileLocation, workspacePathLabel } from "./workspace-paths.ts";
 
 type TerminalStatus = "completed" | "failed";
 type TestEvidence = { label: string; status: TerminalStatus; exitCode?: number };
@@ -43,16 +44,20 @@ function testLabel(value: unknown, codex: boolean) {
   return testCommands.has(label) ? label : undefined;
 }
 
-function projectPath(root: string, value: unknown) {
-  if (typeof value !== "string" || !value || value.length > root.length + 241 ||
-    /[\p{Cc}\\]/u.test(value) || /^[a-z][a-z\d+.-]*:/iu.test(value)) return;
-  const path = relative(root, resolve(root, value));
-  if (path && path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path) && path.length <= 240) {
-    return path.split(sep).join("/");
+function projectPath(primaryRoot: string, roots: ReadonlySet<string>, maxLength: number, value: unknown) {
+  if (typeof value !== "string" || !value || value.length > maxLength ||
+      /[\p{Cc}\\]/u.test(value) || /^[a-z][a-z\d+.-]*:/iu.test(value)) return;
+  const location = workspaceFileLocation(resolve(primaryRoot, value), roots);
+  if (location && location.relativePath.length <= 240) {
+    return workspacePathLabel(location.root, location.relativePath, primaryRoot);
   }
 }
 
-export function createDeliveryEvidence(root: string, agentName?: string, collectDiffs = false) {
+export function createDeliveryEvidence(root: string, agentName?: string, collectDiffs = false, additionalDirectories: readonly string[] = []) {
+  const primaryRoot = resolve(root);
+  const roots = new Set([primaryRoot, ...additionalDirectories.map(directory => resolve(directory))]);
+  let maxPathLength = primaryRoot.length + 241;
+  for (const path of roots) maxPathLength = Math.max(maxPathLength, path.length + 241);
   const calls = new Map<string, Call>();
   const codex = agentName === "@agentclientprotocol/codex-acp";
   const retainDiffs = collectDiffs && codex;
@@ -116,7 +121,7 @@ export function createDeliveryEvidence(root: string, agentName?: string, collect
           const block = content[index];
           if (block.type !== "diff") continue;
           paths ??= new Set();
-          const path = projectPath(root, block.path);
+          const path = projectPath(primaryRoot, roots, maxPathLength, block.path);
           if (!path) {
             if (retainDiffs) fragmentsTruncated = true;
             continue;

@@ -11,6 +11,7 @@ const createProjectRegistrations = `
     cwd TEXT,
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     directory_identity TEXT,
+    additional_directories TEXT,
     CHECK (cwd IS NULL OR name IS NOT NULL)
   );
 `;
@@ -178,6 +179,7 @@ export function initializeSchema(db: DatabaseSync) {
         evidence_kind TEXT NOT NULL CHECK (evidence_kind IN ('git', 'tool_reported', 'text_only')),
         diff_truncated INTEGER NOT NULL DEFAULT 0 CHECK (diff_truncated IN (0, 1)),
         changed_files TEXT,
+        workspace TEXT,
         pre_worktree_fingerprint TEXT,
         post_worktree_fingerprint TEXT,
         worktree_mutated INTEGER NOT NULL DEFAULT 0 CHECK (worktree_mutated IN (0, 1)),
@@ -247,6 +249,10 @@ export function initializeSchema(db: DatabaseSync) {
             ON CONFLICT(task_id) DO UPDATE SET revision = task_revisions.revision + 1;
           END`);
       }
+    }
+    const reviews = db.prepare("PRAGMA table_info(assignment_reviews)").all();
+    if (!reviews.some(column => column.name === "workspace")) {
+      db.exec("ALTER TABLE assignment_reviews ADD COLUMN workspace TEXT");
     }
     const metrics = db.prepare("PRAGMA table_info(assignment_metrics)").all();
     if (!metrics.some(column => column.name === "delivery_evidence")) {
@@ -328,6 +334,8 @@ export function initializeSchema(db: DatabaseSync) {
           SELECT rowid, id, name, cwd, archived FROM old_project_registrations ORDER BY rowid;
         DROP TABLE old_project_registrations;
       `);
+    } else if (!registrations.some(column => column.name === "additional_directories")) {
+      db.exec("ALTER TABLE project_registrations ADD COLUMN additional_directories TEXT");
     }
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'overview_record_delivery_by_completion'").get()) {
       // Results and metrics are written before the successful state, in the same transaction.

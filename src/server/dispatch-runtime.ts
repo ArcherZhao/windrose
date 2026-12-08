@@ -10,12 +10,13 @@ import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { createDispatchApproval } from "./dispatch-approvals.ts";
 import { sessionScopes } from "./dispatch-session.ts";
-import type { Project, ProjectCatalog } from "./project-management.ts";
+import { projectDirectoryBinding, type Project, type ProjectCatalog } from "./project-management.ts";
 import type { createPushService } from "./push-service.ts";
 import { parseReviewVerdict } from "./review-verdict-parser.ts";
 import type { createReviewService } from "./review-service.ts";
 import type { ServiceConfig } from "./service-config.ts";
-import { captureWorktreeFingerprint, changedFingerprintPaths, type PrivatePathCheck } from "./worktree-snapshot.ts";
+import { captureWorktreeFingerprint, changedFingerprintPaths, worktreeFingerprintChanged,
+  type PrivatePathCheck, type WorktreeFingerprint } from "./worktree-snapshot.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
 import { forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
 
@@ -25,6 +26,7 @@ const maxConcurrentExecutions = 4;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
   "configuring_session", "running", "finishing"];
 const contextIdentityChanged = "冻结的项目上下文归属已变更或无法核验，请重新预览后派发。";
+const reviewWorkspaceChanged = "审稿的工作目录已变化，请重新发起审稿";
 
 type ExecutionMemoryProject = { projectId: string; identity: ProjectIdentity; cwd: string };
 
@@ -255,12 +257,24 @@ export function createDispatchRuntime({
     let resumeConflict = false;
     let reviewing = false;
     let fingerprintCwd: string | undefined;
-    let preFingerprint: Awaited<ReturnType<typeof captureWorktreeFingerprint>> = null;
+    let reviewDirectories: readonly string[] | undefined;
+    let verifyReviewWorkspace: (() => Promise<void>) | undefined;
+    let preFingerprint: WorktreeFingerprint | null = null;
     async function reviewOutcome(text?: string) {
       if (!reviewing) return undefined;
-      const post = fingerprintCwd && preFingerprint ? await captureWorktreeFingerprint(fingerprintCwd, isPrivateReviewPath) : null;
+      let post: WorktreeFingerprint | null = null;
+      if (fingerprintCwd && preFingerprint) {
+        try {
+          await verifyReviewWorkspace?.();
+          post = await captureWorktreeFingerprint(fingerprintCwd, isPrivateReviewPath, reviewDirectories);
+          await verifyReviewWorkspace?.();
+        } catch {
+          // If a directory changed while reviewing, its current files are outside the frozen workspace.
+          post = null;
+        }
+      }
       return {
-        postFingerprint: post?.hash,
+        postFingerprint: preFingerprint && post && !worktreeFingerprintChanged(preFingerprint, post) ? preFingerprint.hash : post?.hash,
         mutatedPaths: preFingerprint && post ? changedFingerprintPaths(preFingerprint, post) : undefined,
         parsedVerdict: text === undefined ? undefined : parseReviewVerdict(text),
       };
@@ -274,9 +288,23 @@ export function createDispatchRuntime({
       }
     }
     try {
-      reviewing = store.isReview(assignmentId);
+      const reviewWorkspace = store.reviewWorkspace(assignmentId);
+      reviewing = reviewWorkspace !== undefined;
+      reviewDirectories = reviewWorkspace?.additional.map(({ cwd }) => cwd);
       const task = store.task(assignment.taskId);
       const project = projects.requireActive(task.projectId);
+      const checkReviewPrimary = () => {
+        if (reviewWorkspace && JSON.stringify(projectDirectoryBinding(project.cwd)) !== JSON.stringify(reviewWorkspace.primary)) {
+          throw new ToolFailure(reviewWorkspaceChanged);
+        }
+      };
+      const readAdditionalDirectories = async () => {
+        const current = await projects.additionalDirectoriesForSession(project.id);
+        if (reviewWorkspace && JSON.stringify(current.bindings) !== JSON.stringify(reviewWorkspace.additional)) {
+          throw new ToolFailure(reviewWorkspaceChanged);
+        }
+        return current;
+      };
       const tool = config.tools.find(tool => tool.id === assignment.toolId);
       if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
       if (tool.id === "codex" && config.codexGracefulStop === true && execute === runTool) {
@@ -336,8 +364,13 @@ export function createDispatchRuntime({
         store.recordAssignmentMemoryProject(assignmentId, projectIdentity);
       }
       if (reviewing) {
+        verifyReviewWorkspace = async () => {
+          if (reviewDirectories?.length) (await readAdditionalDirectories()).assertCurrent();
+          checkReviewPrimary();
+        };
+        await verifyReviewWorkspace();
         fingerprintCwd = project.cwd;
-        preFingerprint = await captureWorktreeFingerprint(fingerprintCwd, isPrivateReviewPath);
+        preFingerprint = await captureWorktreeFingerprint(fingerprintCwd, isPrivateReviewPath, reviewDirectories);
         if (preFingerprint) await retryBusy(() => store.recordReviewStart(assignmentId, preFingerprint!.hash));
         stopController.signal.throwIfAborted();
         if (current.stopRequested) throw new DOMException("已手动停止执行", "AbortError");
@@ -345,6 +378,13 @@ export function createDispatchRuntime({
       const wrappedInstruction = Boolean(context?.includedCount && (context.mode === "new" || context.mode === "handoff"));
       result = await execute(tool, {
         cwd: project.cwd, previousCwd: project.previousCwd,
+        additionalDirectories: readAdditionalDirectories,
+        ...(reviewing && { onSessionWorkspace: (directories: readonly string[]) => {
+          checkReviewPrimary();
+          if (JSON.stringify(directories) !== JSON.stringify(reviewDirectories ?? [])) {
+            throw new ToolFailure(reviewWorkspaceChanged);
+          }
+        } }),
         prompt: context?.compiledPrompt ?? (resume ? assignment.instruction : store.prompt(assignment, task.objective)),
         resume,
         ...(fork ? { fork } : {}),

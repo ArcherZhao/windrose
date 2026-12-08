@@ -430,6 +430,93 @@ test("列出项目匹配会话、保留分页，并验证所选会话的目录",
   }
 });
 
+function workspaceTool(sessionCapabilities: object, loadSession = false) {
+  const script = `
+    import { createInterface } from "node:readline";
+    const send = fields => console.log(JSON.stringify({jsonrpc: "2.0", ...fields}));
+    let setup;
+    let sessionId;
+    for await (const line of createInterface({input: process.stdin})) {
+      const {id, method, params} = JSON.parse(line);
+      const reply = result => send({id, result});
+      if (method === "initialize") {
+        reply({protocolVersion: 1, agentCapabilities: ${JSON.stringify({ sessionCapabilities, loadSession })}});
+      }
+      if (["session/new", "session/resume", "session/load", "session/fork"].includes(method)) {
+        setup = {method, params};
+        sessionId = method === "session/fork" ? "forked" : params.sessionId ?? "new";
+        if (method === "session/new") {
+          reply({sessionId, models: {currentModelId: "fixture", availableModels: [
+            {modelId: "fixture", name: JSON.stringify(setup)},
+          ]}});
+        } else {
+          reply(method === "session/fork" ? {sessionId} : {});
+        }
+      }
+      if (method === "session/prompt") {
+        send({method: "session/update", params: {sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: {type: "text", text: JSON.stringify(setup)},
+        }}});
+        reply({stopReason: "end_turn"});
+      }
+    }
+  `;
+  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+}
+
+test("ACP 会话携带主目录和声明支持的完整额外目录列表", async () => {
+  const cwd = realpathSync(options.cwd);
+  const additionalDirectories = [join(dirname(cwd), "shared"), join(dirname(cwd), "docs")];
+  const resume = { sessionId: "prior", requireListed: false };
+  for (const method of ["new", "resume", "load", "fork"] as const) {
+    const events: string[] = [];
+    const fork = { onRequest: () => { events.push("fork"); }, onCreated() {} };
+    const capabilities = {
+      additionalDirectories: {},
+      ...(method === "resume" || method === "fork" ? { resume: {} } : {}),
+      ...(method === "fork" ? { fork: {} } : {}),
+    };
+    const result = await runTool(workspaceTool(capabilities, method === "load"), {
+      ...options,
+      additionalDirectories: async () => {
+        events.push("directories");
+        return { directories: additionalDirectories, assertCurrent: () => { events.push("check"); } };
+      },
+      ...(method === "new" ? {} : { resume }),
+      ...(method === "fork" ? { fork } : {}),
+    });
+    assert.deepEqual(events, method === "fork" ? ["directories", "check", "fork"] : ["directories", "check"]);
+    assert.deepEqual(JSON.parse(result.text), {
+      method: `session/${method}`,
+      params: { cwd, mcpServers: [], additionalDirectories, ...(method === "new" ? {} : { sessionId: "prior" }) },
+    });
+  }
+});
+
+test("ACP 附加目录为空或能力未声明时省略请求字段", async () => {
+  const cwd = realpathSync(options.cwd);
+  const unsupported = await runTool(workspaceTool({ resume: {} }), {
+    ...options, additionalDirectories: () => { throw new Error("Agent 未声明额外目录能力"); },
+    resume: { sessionId: "prior", requireListed: false },
+  });
+  assert.deepEqual(JSON.parse(unsupported.text), {
+    method: "session/resume", params: { sessionId: "prior", cwd, mcpServers: [] },
+  });
+  const empty = await runTool(workspaceTool({ additionalDirectories: {} }), { ...options, additionalDirectories: [] });
+  assert.deepEqual(JSON.parse(empty.text), { method: "session/new", params: { cwd, mcpServers: [] } });
+});
+
+test("ACP 模型设置探测使用项目额外目录", async () => {
+  const cwd = realpathSync(options.cwd);
+  const additionalDirectories = [join(dirname(cwd), "shared")];
+  const settings = await readToolSettings(workspaceTool({ additionalDirectories: {} }), {
+    ...options, cwd, additionalDirectories,
+  });
+  const model = settings.model?.choices[0];
+  assert.ok(model);
+  assert.deepEqual(JSON.parse(model.label), { method: "session/new", params: { cwd, mcpServers: [], additionalDirectories } });
+});
+
 test("仅显式旧目录或仍同属原项目的已交付派发可恢复符号链接会话", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "windrose-linked-project-")));
   try {

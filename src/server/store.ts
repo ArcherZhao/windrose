@@ -119,12 +119,26 @@ function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
 type Receipt = { status: number; body: Record<string, unknown> };
 type ImageSummary = { name: string; mimeType: InputImageMimeType; byteLength: number };
 export type ToolPreferences = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & { timeoutMs?: number };
+export type ProjectDirectoryBinding = { cwd: string; identity: string };
+export type ReviewWorkspace = { primary: ProjectDirectoryBinding; additional: ProjectDirectoryBinding[] };
 export type ProjectRegistration = {
   id: string; name: string | null; cwd: string | null; archived: number; directoryIdentity: string | null;
+  additionalDirectoryBindings?: ProjectDirectoryBinding[];
 };
+type ProjectRegistrationRow = Pick<ProjectRegistration, "id" | "name" | "cwd" | "archived"> & {
+  directory_identity: string | null; additional_directories?: string | null;
+};
+
+function projectRegistrationFromRow({ id, name, cwd, archived, directory_identity, additional_directories }: ProjectRegistrationRow): ProjectRegistration {
+  return {
+    id, name, cwd, archived, directoryIdentity: directory_identity,
+    ...(additional_directories ? { additionalDirectoryBindings: JSON.parse(additional_directories) as ProjectDirectoryBinding[] } : {}),
+  };
+}
+
 export function readProjectRegistrations(db: DatabaseSync) {
-  return db.prepare(`SELECT id, name, cwd, archived, directory_identity AS directoryIdentity
-    FROM project_registrations ORDER BY rowid`).all() as ProjectRegistration[];
+  const rows = db.prepare("SELECT * FROM project_registrations ORDER BY rowid").all() as ProjectRegistrationRow[];
+  return rows.map(projectRegistrationFromRow);
 }
 type AssignmentOptions = DispatchSettings & { timeoutMs?: number; collectDiffs?: boolean };
 export type HandoffMaterialSelection = {
@@ -149,7 +163,7 @@ type ReviewSource = Pick<Task, "taskId" | "projectId" | "objective"> & {
 type ReviewDraft = {
   toolId: string; settings?: DispatchSettings; timeoutMs?: number; instruction: string; compiled: CompiledContext;
   triggerKind: "manual" | "auto"; evidenceKind: "git" | "tool_reported" | "text_only";
-  diffTruncated: boolean; changedFiles: string[];
+  diffTruncated: boolean; changedFiles: string[]; workspace?: ReviewWorkspace;
 };
 type ReviewPlanRow = {
   sourceAssignmentId: string; taskId: string; toolId: string; modelId: string | null;
@@ -357,9 +371,19 @@ export class Store {
     return readProjectRegistrations(this.db);
   }
 
-  addProjectRegistration(id: string, name: string, cwd: string, directoryIdentity: string) {
-    this.db.prepare("INSERT INTO project_registrations (id, name, cwd, directory_identity) VALUES (?, ?, ?, ?)")
-      .run(id, name, cwd, directoryIdentity);
+  projectRegistration(id: string) {
+    const row = this.db.prepare("SELECT * FROM project_registrations WHERE id = ?").get(id) as ProjectRegistrationRow | undefined;
+    return row && projectRegistrationFromRow(row);
+  }
+
+  addProjectRegistration(id: string, name: string, cwd: string, directoryIdentity: string, directories: ProjectDirectoryBinding[] = []) {
+    this.db.prepare(`INSERT INTO project_registrations (id, name, cwd, directory_identity, additional_directories)
+      VALUES (?, ?, ?, ?, ?)`).run(id, name, cwd, directoryIdentity, directories.length ? JSON.stringify(directories) : null);
+  }
+
+  setProjectAdditionalDirectories(id: string, directories: ProjectDirectoryBinding[]) {
+    this.db.prepare("UPDATE project_registrations SET additional_directories = ? WHERE id = ? AND cwd IS NOT NULL")
+      .run(directories.length ? JSON.stringify(directories) : null, id);
   }
 
   confirmProjectDirectory(id: string, directoryIdentity: string) {
@@ -905,9 +929,11 @@ export class Store {
       const { assignmentId } = this.enqueue(taskId, draft.toolId, draft.instruction, sourceResultId, undefined,
         draft.settings, draft.timeoutMs, undefined, undefined, { freezeContext: () => draft.compiled, review: true });
       this.db.prepare(`INSERT INTO assignment_reviews
-        (assignment_id, source_assignment_id, source_result_id, trigger_kind, evidence_kind, diff_truncated, changed_files)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(assignmentId, sourceAssignmentId, sourceResultId, draft.triggerKind,
-        draft.evidenceKind, Number(draft.diffTruncated), JSON.stringify(draft.changedFiles));
+        (assignment_id, source_assignment_id, source_result_id, trigger_kind, evidence_kind, diff_truncated, changed_files,
+          workspace)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(assignmentId, sourceAssignmentId, sourceResultId, draft.triggerKind,
+        draft.evidenceKind, Number(draft.diffTruncated), JSON.stringify(draft.changedFiles),
+        draft.workspace ? JSON.stringify(draft.workspace) : null);
       if (draft.triggerKind === "auto") {
         this.db.prepare(`UPDATE assignment_review_plans SET status = 'enqueued', review_assignment_id = ?, updated_at = ?
           WHERE source_assignment_id = ?`).run(assignmentId, new Date().toISOString(), sourceAssignmentId);
@@ -927,8 +953,10 @@ export class Store {
     });
   }
 
-  isReview(id: string) {
-    return Boolean(this.db.prepare("SELECT 1 FROM assignment_reviews WHERE assignment_id = ?").get(id));
+  reviewWorkspace(id: string): ReviewWorkspace | null | undefined {
+    const review = this.db.prepare("SELECT workspace FROM assignment_reviews WHERE assignment_id = ?").get(id) as
+      { workspace: string | null } | undefined;
+    if (review) return review.workspace ? JSON.parse(review.workspace) as ReviewWorkspace : null;
   }
 
   recordReviewStart(id: string, fingerprint: string) {

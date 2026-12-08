@@ -5,7 +5,8 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock } from "@agentclientprotocol/sdk";
+import { client, methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock,
+  type NewSessionRequest } from "@agentclientprotocol/sdk";
 import { projectInstruction } from "../instruction-parts.ts";
 import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
@@ -51,6 +52,8 @@ export { activePreviousCwd } from "./session-discovery.ts";
 export type { ToolActivity } from "./tool-activity.ts";
 
 type SessionOptions = ProcessOptions & { previousCwd?: string };
+type AdditionalDirectories = { directories: readonly string[]; assertCurrent: () => void };
+type SessionWorkspaceOptions = { additionalDirectories?: readonly string[] | (() => Promise<AdditionalDirectories>) };
 
 export type ResumeFailureDiagnostic = Omit<SessionLookupProgress, "methodStartedAt"> & {
   elapsedMs: number;
@@ -67,8 +70,9 @@ export type ResumeFailureDiagnostic = Omit<SessionLookupProgress, "methodStarted
 type ResumeProgress = SessionLookupProgress & { startedAt: number };
 type PromptFileReferences = FileReferenceInput & { instructionSuffix: string };
 
-export interface ToolOptions extends SessionOptions {
+export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   prompt: string;
+  onSessionWorkspace?: (additionalDirectories: readonly string[]) => void;
   unlimitedExecution?: boolean;
   signal?: AbortSignal;
   gracefulStopSignal?: AbortSignal;
@@ -476,6 +480,27 @@ export function listToolSessions(tool: ToolCommand, options: SessionOptions & { 
   });
 }
 
+async function sessionWorkspace(cwd: string, capabilities: AgentCapabilities, options: SessionWorkspaceOptions) {
+  const params: NewSessionRequest = { cwd, mcpServers: [] };
+  const configured = capabilities.sessionCapabilities?.additionalDirectories ? options.additionalDirectories : undefined;
+  if (typeof configured === "function") {
+    const { directories, assertCurrent } = await configured();
+    if (directories.length) params.additionalDirectories = [...directories];
+    return { params, assertCurrent };
+  }
+  if (configured?.length) params.additionalDirectories = [...configured];
+  return { params };
+}
+
+function beforeSessionRequest(workspace: Awaited<ReturnType<typeof sessionWorkspace>>, execution: Execution, options?: ToolOptions) {
+  if (execution.finishing || options?.signal?.aborted || options?.gracefulStopSignal?.aborted) {
+    throw new ToolAbortError("工具执行已中止");
+  }
+  if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+  options?.onSessionWorkspace?.(workspace.params.additionalDirectories ?? []);
+  workspace.assertCurrent?.();
+}
+
 async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, options: ToolOptions, execution: Execution, cwd: string,
   beforeRestore?: () => void) {
   const resume = options.resume!;
@@ -489,9 +514,10 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   } else if (resume.requireListed) {
     throw new ToolFailure("工具不支持验证所选会话");
   }
-  if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+  const workspace = await sessionWorkspace(cwd, capabilities, options);
   beforeRestore?.();
-  const params = { sessionId: resume.sessionId, cwd, mcpServers: [] };
+  beforeSessionRequest(workspace, execution, options);
+  const params = { ...workspace.params, sessionId: resume.sessionId };
   if (options.fork) {
     if (execution.finishing || options.signal?.aborted) throw new ToolAbortError("工具执行已中止");
     if (progress) {
@@ -508,7 +534,7 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
       throw new ToolFailure("工具未确认创建独立的分叉会话");
     }
     options.fork.onCreated(response.sessionId);
-    return response as SessionSetup;
+    return { setup: response as SessionSetup, additionalDirectories: params.additionalDirectories };
   }
   if (progress) {
     progress.method = sessionCapabilities?.resume ? "session/resume" : "session/load";
@@ -524,7 +550,7 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   if (reportedId !== undefined && reportedId !== resume.sessionId) {
     throw new ToolFailure("工具恢复了不同的会话");
   }
-  return { ...response, sessionId: resume.sessionId };
+  return { setup: { ...response, sessionId: resume.sessionId }, additionalDirectories: params.additionalDirectories };
 }
 
 async function setSessionOption(agent: Agent, setup: SessionSetup, selector: Selector, value: string, beforeChange?: () => void) {
@@ -620,10 +646,12 @@ async function setSessionReasoning(agent: Agent, setup: SessionSetup, execution:
   throw new ToolFailure("所选推理强度在当前会话模型中不可用");
 }
 
-export function readToolSettings(tool: ToolCommand, options: ProcessOptions & { modelId?: string }) {
+export function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & { modelId?: string }) {
   return withProbeStorage(tool, options.cwd, entry => withAgent(entry, options, async (agent, capabilities, execution) => {
     execution.phase = "读取模型选项";
-    const initial = await agent.request(methods.agent.session.new, { cwd: options.cwd, mcpServers: [] });
+    const workspace = await sessionWorkspace(options.cwd, capabilities, options);
+    beforeSessionRequest(workspace, execution);
+    const initial = await agent.request(methods.agent.session.new, workspace.params);
     try {
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       const setup = options.modelId ? await setSessionModel(agent, initial, execution, options.modelId) : initial;
@@ -654,6 +682,7 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions) {
     protocolVersion: PROTOCOL_VERSION,
     authMethods: execution.authMethods ?? 0,
     sessionList: Boolean(capabilities.sessionCapabilities?.list),
+    ...(capabilities.sessionCapabilities?.additionalDirectories ? { additionalDirectories: true } : {}),
     sessionResume: Boolean(capabilities.sessionCapabilities?.resume || capabilities.loadSession),
     sessionClose: Boolean(capabilities.sessionCapabilities?.close),
     sessionFork: Boolean(capabilities.sessionCapabilities?.fork),
@@ -737,10 +766,17 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const { fileReferences } = options;
     const referenceSessionRoot = fileReferences ? realpathSync.native(cwd) : cwd;
     const verifyReferences = fileReferences && (() => requirePromptFiles(options.cwd, referenceSessionRoot, fileReferences));
-    if (!options.resume) verifyReferences?.();
-    let setup = options.resume
-      ? await resumeToolSession(agent, capabilities, options, execution, cwd, verifyReferences)
-      : await agent.request(methods.agent.session.new, { cwd, mcpServers: [] });
+    let setup: SessionSetup;
+    let additionalDirectories: readonly string[] | undefined;
+    if (options.resume) {
+      ({ setup, additionalDirectories } = await resumeToolSession(agent, capabilities, options, execution, cwd, verifyReferences));
+    } else {
+      const workspace = await sessionWorkspace(cwd, capabilities, options);
+      verifyReferences?.();
+      beforeSessionRequest(workspace, execution, options);
+      setup = await agent.request(methods.agent.session.new, workspace.params);
+      additionalDirectories = workspace.params.additionalDirectories;
+    }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.resumeProgress = undefined;
@@ -812,7 +848,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     }
     // Attach after restoration and configuration so their output cannot enter this turn.
     using session = agent.attachSession(setup);
-    const evidence = createDeliveryEvidence(cwd, execution.agentName, options.collectDiffs);
+    const evidence = createDeliveryEvidence(cwd, execution.agentName, options.collectDiffs, additionalDirectories);
     const latestActivity = options.onActivity ? trackToolActivity(options.onActivitiesTruncated) : undefined;
     if (telemetry.sessionSettings || telemetry.contextInvalidated) {
       options.onLiveTelemetry?.({ sessionSettings: telemetry.sessionSettings, contextInvalidated: telemetry.contextInvalidated });

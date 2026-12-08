@@ -7,11 +7,12 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
+import { workspacePathLabel } from "../tools/workspace-paths.ts";
 import { buildReviewPrompt } from "./review-prompt.ts";
 import { parseReviewVerdict } from "./review-verdict-parser.ts";
 import { loadConfig } from "./service-config.ts";
 import { initializeSchema } from "./storage/sqlite.ts";
-import { captureReviewEvidence, captureWorktreeFingerprint, changedFingerprintPaths } from "./worktree-snapshot.ts";
+import { captureReviewEvidence, captureWorktreeFingerprint, changedFingerprintPaths, worktreeFingerprintChanged } from "./worktree-snapshot.ts";
 
 function setup(t: TestContext, useGit = true) {
   const cwd = mkdtempSync(join(tmpdir(), "windrose-review-"));
@@ -104,6 +105,122 @@ test("工作区指纹定位未跟踪文件同长度写入和暂存区变动", as
   const edited = await captureWorktreeFingerprint(cwd);
   assert.ok(edited);
   assert.deepEqual(changedFingerprintPaths(staged, edited), ["tracked.txt"]);
+});
+
+test("主仓干净时审稿仍采集额外仓的 Git diff，并区分两个仓的同名改动", async t => {
+  const main = setup(t);
+  const shared = setup(t);
+  for (const repo of [main, shared]) {
+    repo.put("same.txt", "seed\n");
+    repo.git("add", ".");
+    repo.commit();
+  }
+  const extra = [shared.cwd];
+  const before = await captureWorktreeFingerprint(main.cwd, undefined, extra);
+  assert.ok(before);
+  shared.put("same.txt", "extra change\n");
+  const first = await captureReviewEvidence(main.cwd, "结果", undefined, null, undefined, undefined, extra);
+  assert.equal(first.evidenceKind, "git");
+  assert.equal(first.changedFiles.length, 1);
+  const [sharedFile] = first.changedFiles;
+  assert.match(sharedFile, /\/same\.txt$/u);
+  assert.match(first.diff, /\+extra change/u);
+  assert.doesNotMatch(JSON.stringify(first), /无未提交改动/u);
+  assert.ok(!JSON.stringify(first).includes(realpathSync(shared.cwd)));
+  const afterShared = await captureWorktreeFingerprint(main.cwd, undefined, extra);
+  assert.ok(afterShared);
+  assert.notEqual(afterShared.hash, before.hash);
+  assert.deepEqual(changedFingerprintPaths(before, afterShared), [sharedFile]);
+
+  main.put("same.txt", "primary change\n");
+  const both = await captureReviewEvidence(main.cwd, "结果", undefined, null, 4096, undefined, extra);
+  assert.deepEqual(both.changedFiles, ["same.txt", sharedFile]);
+  assert.match(both.diff, /\+primary change/u);
+  assert.match(both.diff, /\+extra change/u);
+  assert.ok(both.diff.includes(sharedFile));
+  const afterBoth = await captureWorktreeFingerprint(main.cwd, undefined, extra);
+  assert.ok(afterBoth);
+  assert.deepEqual(changedFingerprintPaths(before, afterBoth), ["same.txt", sharedFile]);
+});
+
+test("同仓父子目录各自只占用所属文件的审稿路径额度", async t => {
+  const { cwd, git, put, commit } = setup(t);
+  const primary = realpathSync(cwd);
+  const child = join(primary, "child");
+  mkdirSync(child);
+  const files = Array.from({ length: 256 }, (_, index) => `file-${String(index).padStart(3, "0")}.txt`);
+  for (const file of files) put(`child/${file}`, "seed\n");
+  git("add", ".");
+  commit();
+  for (const file of files) put(`child/${file}`, "updated child text\n");
+  const expected = files.map(file => workspacePathLabel(child, file, primary));
+  const childOnly = await captureReviewEvidence(cwd, "结果", undefined, null, 98304, undefined, [child]);
+  assert.deepEqual(childOnly.changedFiles, expected);
+  assert.match(childOnly.diff, /\+updated child text/u);
+  assert.doesNotMatch(childOnly.summary, /路径列表最多/u);
+
+  put("zzz-root.txt", "new primary file\n");
+  const both = await captureReviewEvidence(cwd, "结果", undefined, null, 98304, undefined, [child]);
+  assert.deepEqual(both.changedFiles, ["zzz-root.txt", ...expected.slice(0, 255)]);
+  assert.match(both.diff, /new primary file/u);
+  assert.equal(both.diffTruncated, true);
+});
+
+test("审稿共享多根差异预算，非 Git 根的工具片段仍按授权归属和私有路径过滤", async t => {
+  const main = setup(t);
+  const shared = setup(t, false);
+  const outside = setup(t, false);
+  const mainRoot = realpathSync(main.cwd);
+  const sharedRoot = realpathSync(shared.cwd);
+  const pathLabel = (name: string) => workspacePathLabel(sharedRoot, name, mainRoot);
+  const visible = pathLabel("same.txt");
+  const hidden = pathLabel("private.txt");
+  const removed = workspacePathLabel(realpathSync(outside.cwd), "same.txt", mainRoot);
+  main.put("same.txt", "old primary\n");
+  main.git("add", ".");
+  main.commit();
+  main.put("same.txt", "primary change\n");
+  const isPrivate = async (path: string) => path === join(sharedRoot, "private.txt");
+  const report = { candidates: [
+    { id: "1", path: visible, text: "visible extra fragment\n".repeat(500) },
+    { id: "2", path: hidden, text: "private extra fragment" },
+    { id: "3", path: removed, text: "removed root fragment" },
+  ], truncated: false };
+  const evidence = await captureReviewEvidence(mainRoot, "结果", report, {
+    files: [visible, hidden, removed], tests: [], truncated: false,
+  }, 4096, isPrivate, [sharedRoot]);
+  assert.equal(evidence.evidenceKind, "git");
+  assert.deepEqual(evidence.changedFiles, ["same.txt", visible]);
+  assert.deepEqual(evidence.deliveryEvidence?.files, [visible]);
+  assert.match(evidence.diff, /\+primary change/u);
+  assert.doesNotMatch(evidence.diff, /visible extra fragment/u);
+  assert.match(evidence.toolReportedDiff!, /visible extra fragment/u);
+  assert.doesNotMatch(JSON.stringify(evidence), /private extra fragment|removed root fragment/u);
+  assert.equal(evidence.diffTruncated, true);
+  assert.ok(Buffer.byteLength(evidence.diff) + Buffer.byteLength(evidence.toolReportedDiff!) <= 4096);
+});
+
+test("一个额外仓暂时没有 Git 指纹时，仍比较已核验的主仓", async t => {
+  const main = setup(t);
+  const shared = setup(t);
+  for (const repo of [main, shared]) {
+    repo.put("tracked.txt", "seed\n");
+    repo.git("add", ".");
+    repo.commit();
+  }
+  const roots = [realpathSync(shared.cwd)];
+  const before = await captureWorktreeFingerprint(main.cwd, undefined, roots);
+  assert.ok(before);
+  rmSync(join(shared.cwd, ".git"), { recursive: true });
+  const partial = await captureWorktreeFingerprint(main.cwd, undefined, roots);
+  assert.ok(partial);
+  assert.equal(worktreeFingerprintChanged(before, partial), false);
+  assert.deepEqual(changedFingerprintPaths(before, partial), []);
+  main.put("tracked.txt", "modified\n");
+  const modified = await captureWorktreeFingerprint(main.cwd, undefined, roots);
+  assert.ok(modified);
+  assert.equal(worktreeFingerprintChanged(before, modified), true);
+  assert.deepEqual(changedFingerprintPaths(before, modified), ["tracked.txt"]);
 });
 
 test("中文新文件在 8 KiB 的 UTF-8 边界保留完整行", async t => {

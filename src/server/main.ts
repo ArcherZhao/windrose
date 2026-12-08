@@ -31,7 +31,7 @@ import { readProviderStatus, type StatusSection } from "../tools/status-provider
 import type { ApprovalDecision } from "../tools/approval.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
-import { projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
+import { projectDirectorySettings, projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
 import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
@@ -67,6 +67,7 @@ const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type ToolStatusSnapshot = { checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number };
 type HandshakeSnapshot = {
   section: StatusSection; imagePrompt?: boolean; sessionList?: boolean; sessionFork?: boolean; sessionResume?: boolean;
+  additionalDirectories?: boolean;
 };
 const toolStatusTtlMs = 60_000;
 type ToolSettingsSnapshot = Awaited<ReturnType<typeof readToolSettings>>;
@@ -509,6 +510,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   let memorySweep: NodeJS.Timeout | undefined;
   const reviews = createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable: available,
     isPrivatePath: isPrivateWorkstationFile,
+    supportsAdditionalDirectories: async (tool, project) => {
+      const snapshot = await toolHandshake(tool, project.cwd, project.id);
+      if (snapshot.section.state !== "available") throw new RequestError(422, "无法确认审稿工具的额外目录能力，请重试");
+      return snapshot.additionalDirectories === true;
+    },
     onMemoryError: error => app.log.warn({ err: error }, "无法编译审稿记忆上下文"),
   });
   const dispatch = createDispatchRuntime({
@@ -540,7 +546,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const now = Date.now();
       const snapshot: HandshakeSnapshot = {
         imagePrompt: result.imagePrompt, sessionFork: result.sessionFork, sessionResume: result.sessionResume,
-        sessionList: result.sessionList,
+        sessionList: result.sessionList, additionalDirectories: result.additionalDirectories,
         section: { ...handshake, state: "available", checkedAt: new Date(now).toISOString(), metrics: [
           ...(result.version ? [{ label: "适配器版本", value: result.version }] : []),
           { label: "ACP 版本", value: String(result.protocolVersion) },
@@ -1112,7 +1118,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
       ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });
 
-  registerProjectManagementRoutes(app, { projects, requireTool, config, discoveryCwd, write });
+  registerProjectManagementRoutes(app, { projects, requireTool, config, discoveryCwd, write,
+    replay: (request, target, input) => store.commandReplay(actor, text(request.headers["idempotency-key"], "Idempotency-Key", 128),
+      target, input),
+  });
 
   app.get<{ Params: { id: string }; Querystring: Record<string, unknown> }>(
     "/api/projects/:id/files", async (request, reply) => {
@@ -1432,7 +1441,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const projectReasoningEffort = model === defaults?.modelId ? defaults?.reasoningEffort : undefined;
     const response = (snapshot: ToolSettingsSnapshot) => projectReasoningEffort === undefined
       ? snapshot : { ...snapshot, projectReasoningEffort };
-    const key = JSON.stringify([project.id, project.cwd, tool.id, model]);
+    const directorySettings = projectDirectorySettings(project);
+    const key = JSON.stringify([project.id, tool.id, model, directorySettings]);
     const cached = settingsSnapshots.get(key);
     const now = Date.now();
     if (cached && now - cached.checkedAt < toolSettingsTtlMs) return response(cached.snapshot);
@@ -1443,6 +1453,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
       probe = readToolSettings(tool, {
         cwd: project.cwd, modelId: model, timeoutMs: Math.min(config.timeoutMs, 8000),
+        additionalDirectories: () => projects.additionalDirectoriesForSession(project.id, directorySettings),
       }).then(snapshot => {
         cacheToolSnapshot(settingsSnapshots, key, { checkedAt: Date.now(), snapshot });
         return snapshot;

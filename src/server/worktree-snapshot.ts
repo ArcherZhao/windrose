@@ -4,17 +4,19 @@ import { constants, type Stats } from "node:fs";
 import { lstat, open, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidence.ts";
+import { workspaceFileLocation, workspacePathLabel, workspacePathLocation, workspacePathPrefix } from "../tools/workspace-paths.ts";
 import { defaultReviewDiffByteLimit } from "./service-config.ts";
 
 const pathLimit = 256;
 const metadataLimit = 1024 * 1024;
 const filePrefixLimit = 8192;
 const fingerprintByteLimit = 128 * 1024 * 1024;
+const gitTimeoutMs = 3000;
 const lockfiles = new Set(["pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
   "bun.lock", "bun.lockb", "Cargo.lock", "uv.lock", "poetry.lock", "composer.lock", "Gemfile.lock"]);
 
 type GitOutput = { bytes: Buffer; truncated: boolean; succeeded: boolean; exitCode?: number };
-type Worktree = { root: string; prefix: string; filters: string[]; externalFilters: Set<string>; head: string | null };
+type Worktree = { root: string; prefix: string; filters: string[]; externalFilters: Set<string>; head: string | null; deadline?: number };
 type ChangedPath = { status: string; path: string };
 export type PrivatePathCheck = (filename: string, metadata?: Stats, memoryHardLinks?: Map<number, Set<number>>) => Promise<boolean>;
 export type ReviewEvidence = {
@@ -22,13 +24,17 @@ export type ReviewEvidence = {
   diffTruncated: boolean;
   changedFiles: string[];
   diff: string;
+  toolReportedDiff?: string;
   sourceResult: string;
   deliveryEvidence?: DeliveryEvidence;
   summary: string;
 };
-export type WorktreeFingerprint = { hash: string; paths: Record<string, string> };
+type RootFingerprint = { hash: string; paths: Record<string, string> };
+export type WorktreeFingerprint = RootFingerprint & { roots?: ReadonlyMap<string, RootFingerprint> };
 
-function git(cwd: string, args: string[], limit: number, config: string[] = []): Promise<GitOutput> {
+function git(cwd: string, args: string[], limit: number, config: string[] = [], deadline = Infinity): Promise<GitOutput> {
+  const timeout = Math.min(gitTimeoutMs, deadline - Date.now());
+  if (timeout <= 0) return Promise.resolve({ bytes: Buffer.alloc(0), truncated: false, succeeded: false });
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
   return new Promise(resolveOutput => {
     const child = spawn("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -44,7 +50,7 @@ function git(cwd: string, args: string[], limit: number, config: string[] = []):
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill("SIGKILL");
-    }, 3000);
+    }, timeout);
     child.stdout.on("data", (chunk: Buffer) => {
       if (truncated) return;
       const take = chunk.subarray(0, limit - size);
@@ -67,17 +73,17 @@ function git(cwd: string, args: string[], limit: number, config: string[] = []):
   });
 }
 
-async function readWorktree(cwd: string): Promise<Worktree | null> {
+async function readWorktree(cwd: string, deadline?: number): Promise<Worktree | null> {
   const root = await realpath(cwd);
-  const top = await git(root, ["rev-parse", "--show-toplevel"], metadataLimit);
+  const top = await git(root, ["rev-parse", "--show-toplevel"], metadataLimit, [], deadline);
   if (!top.succeeded) return null;
   const repo = await realpath(top.bytes.toString("utf8").replace(/\r?\n$/u, ""));
   const subtree = relative(repo, root);
   if (subtree === ".." || subtree.startsWith(`..${sep}`) || isAbsolute(subtree)) return null;
   const prefix = subtree ? subtree.split(sep).join("/") + "/" : "";
   const [revision, configured] = await Promise.all([
-    git(root, ["rev-parse", "--verify", "HEAD"], 128),
-    git(root, ["config", "-z", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"], metadataLimit),
+    git(root, ["rev-parse", "--verify", "HEAD"], 128, [], deadline),
+    git(root, ["config", "-z", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"], metadataLimit, [], deadline),
   ]);
   // git config exits 1 when there are no matching keys.
   if (!configured.succeeded && configured.exitCode !== 1) return null;
@@ -93,12 +99,12 @@ async function readWorktree(cwd: string): Promise<Worktree | null> {
     if (driver && newline >= 0 && entry.slice(newline + 1)) externalFilters.add(driver);
   }
   const head = revision.succeeded ? revision.bytes.toString("utf8").trim() : null;
-  return { root, prefix, filters, externalFilters, head };
+  return { root, prefix, filters, externalFilters, head, deadline };
 }
 
-async function readStatus({ root, prefix, filters }: Worktree) {
+async function readStatus({ root, prefix, filters, deadline }: Worktree) {
   const result = await git(root, ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=dirty", "--", "."],
-    metadataLimit, filters);
+    metadataLimit, filters, deadline);
   if (!result.succeeded && !result.truncated) return null;
   const entries = result.bytes.toString("utf8").split("\0");
   entries.pop();
@@ -125,7 +131,7 @@ function lockfile(path: string) {
 async function externalFilterPaths(tree: Worktree, changes: ChangedPath[]) {
   const paths = changes.filter(({ status }) => status !== "??").map(({ path }) => path);
   if (!tree.externalFilters.size || !paths.length) return new Set<string>();
-  const attributes = await git(tree.root, ["check-attr", "-z", "filter", "--", ...paths], metadataLimit, tree.filters);
+  const attributes = await git(tree.root, ["check-attr", "-z", "filter", "--", ...paths], metadataLimit, tree.filters, tree.deadline);
   if (!attributes.succeeded) return new Set(paths);
   const fields = attributes.bytes.toString("utf8").split("\0");
   return new Set(paths.filter((_, index) => tree.externalFilters.has(fields[index * 3 + 2])));
@@ -146,7 +152,7 @@ async function lockfileStats(tree: Worktree, changes: ChangedPath[], unverified:
   for (const [ref, selected] of diffSelections(tree, paths, unverified)) {
     if (!selected.length) continue;
     const result = await git(tree.root, ["diff", ...(ref ? [ref] : []), "--numstat", "-z", ...readOnlyDiffOptions,
-      "--", ...selected.map(({ path }) => exactGitPath(path))], metadataLimit, tree.filters);
+      "--", ...selected.map(({ path }) => exactGitPath(path))], metadataLimit, tree.filters, tree.deadline);
     if (!result.succeeded) continue;
     for (const line of result.bytes.toString("utf8").split("\0")) {
       const row = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/u.exec(line);
@@ -166,6 +172,10 @@ function safePrefix(bytes: Buffer, truncated: boolean) {
   return newline === -1 ? "" : bytes.subarray(0, newline + 1).toString("utf8");
 }
 
+function deadlineReached(deadline?: number) {
+  return deadline !== undefined && Date.now() >= deadline;
+}
+
 async function safeFilename(root: string, path: string) {
   const local = projectRelativePath(root, path);
   if (!local) return null;
@@ -180,12 +190,11 @@ function projectRelativePath(root: string, path: string) {
   return local.split(sep).join("/");
 }
 
-function reviewPathFilter(projectCwd: string, isPrivatePath?: PrivatePathCheck) {
+function reviewPathFilter(projectCwd: string, isPrivatePath?: PrivatePathCheck, memoryHardLinks = new Map<number, Set<number>>()) {
   const root = resolve(projectCwd);
   const realRoot = realpath(root).catch(() => root);
   const checked = new Map<string, Promise<boolean>>();
   const omitted = new Set<string>();
-  const memoryHardLinks = new Map<number, Set<number>>();
   const permitted = async (local: string, canonicalRoot: string) => {
     if (!isPrivatePath) return true;
     try {
@@ -208,18 +217,55 @@ function reviewPathFilter(projectCwd: string, isPrivatePath?: PrivatePathCheck) 
       omitted.add(local ?? path);
       return false;
     },
-    summary() {
-      return omitted.size ? `已省略 ${omitted.size} 个私有或无法核验的文件。` : "";
-    },
+    get omittedCount() { return omitted.size; },
   };
 }
 
-async function publicEntries<T>(entries: T[], path: (entry: T) => string, allowed: (path: string) => Promise<boolean>) {
-  const allowedEntries: T[] = [];
-  for (const entry of entries) {
-    if (await allowed(path(entry))) allowedEntries.push(entry);
-  }
-  return allowedEntries;
+async function reviewWorkspace(projectCwd: string, additionalDirectories: readonly string[], isPrivatePath?: PrivatePathCheck) {
+  const primary = await realpath(projectCwd).catch(() => resolve(projectCwd));
+  const extras = additionalDirectories.map(path => resolve(path));
+  const roots = new Set([primary, ...extras]);
+  const multiRoot = roots.size > 1;
+  const memoryHardLinks = new Map<number, Set<number>>();
+  const filters = new Map<string, ReturnType<typeof reviewPathFilter>>();
+  const filter = (root: string) => {
+    let current = filters.get(root);
+    if (!current) {
+      current = reviewPathFilter(root === primary ? projectCwd : root, isPrivatePath, memoryHardLinks);
+      filters.set(root, current);
+    }
+    return current;
+  };
+  const unlocated = new Set<string>();
+  return {
+    primary, roots, multiRoot,
+    label: (root: string, path: string) => workspacePathLabel(root, path, primary),
+    owns(root: string, path: string) {
+      // Overlapping roots report a file once, under its most specific workspace directory.
+      const owner = multiRoot ? workspaceFileLocation(resolve(root, path), roots) : undefined;
+      return !owner || owner.root === root;
+    },
+    allows: (root: string, path: string) => filter(root).allowed(path),
+    async verifyReportedPath(value: string) {
+      let location = !multiRoot && !value.startsWith("@workspace/")
+        ? { root: primary, relativePath: value } : workspacePathLocation(primary, extras, value);
+      if (!location && isAbsolute(value)) {
+        const local = projectRelativePath(resolve(projectCwd), value);
+        if (local) location = workspacePathLocation(primary, extras, resolve(primary, local));
+      }
+      if (!location) {
+        unlocated.add(value);
+        return;
+      }
+      const { root, relativePath } = location;
+      if (!(await filter(root).allowed(relativePath))) return;
+      return { root, path: multiRoot ? workspacePathLabel(root, relativePath, primary) : value };
+    },
+    omittedSummary() {
+      const count = [...filters.values()].reduce((sum, entry) => sum + entry.omittedCount, unlocated.size);
+      return count ? `已省略 ${count} 个私有或无法核验的文件。` : "";
+    },
+  };
 }
 
 async function untrackedPrefix(root: string, path: string, limit: number) {
@@ -246,90 +292,159 @@ async function untrackedPrefix(root: string, path: string, limit: number) {
   }
 }
 
-export async function captureReviewEvidence(projectCwd: string, sourceResult: string, diffCandidates: DiffCandidates | undefined,
-  deliveryEvidence: DeliveryEvidence | null | undefined, diffByteLimit = defaultReviewDiffByteLimit,
-  isPrivatePath?: PrivatePathCheck): Promise<ReviewEvidence> {
-  const { allowed, summary: omitted } = reviewPathFilter(projectCwd, isPrivatePath);
-  const base = { sourceResult, ...(deliveryEvidence ? {
-    deliveryEvidence: { ...deliveryEvidence, files: await publicEntries(deliveryEvidence.files, path => path, allowed) },
-  } : {}) };
+type ReviewWorkspace = Awaited<ReturnType<typeof reviewWorkspace>>;
+
+async function captureGitEvidence(root: string, workspace: ReviewWorkspace, pathBudget: number, diffByteLimit: number, deadline?: number) {
   try {
-    const tree = await readWorktree(projectCwd);
+    const tree = await readWorktree(root, deadline);
     const status = tree && await readStatus(tree);
-    if (tree && status) {
-      const changes = await publicEntries(status.changes.slice(0, pathLimit), change => change.path, allowed);
-      const changedFiles = [...new Set(changes.map(change => change.path))];
-      let diff = "";
-      let remaining = diffByteLimit;
-      const filteredPaths = await externalFilterPaths(tree, changes);
-      const unverified = new Set(changes.filter(({ status, path }) => status[1] !== " " && filteredPaths.has(path))
-        .map(({ path }) => path));
-      let diffTruncated = status.truncated || status.changes.length > pathLimit || unverified.size > 0;
-      const add = (bytes: Buffer, truncated: boolean) => {
-        const clipped = truncated || bytes.length > remaining;
-        const prefix = safePrefix(bytes.subarray(0, remaining), clipped);
-        diff += prefix;
-        remaining -= Buffer.byteLength(prefix);
-        diffTruncated ||= clipped;
-      };
-      const tracked = changes.filter(change => change.status !== "??" && !lockfile(change.path));
-      const selections = diffSelections(tree, tracked, filteredPaths);
-      for (const [ref, selected] of selections) {
-        if (!selected.length) continue;
-        const result = await git(tree.root, ["diff", ...(ref ? [ref] : []), "--unified=3", "--no-color", ...readOnlyDiffOptions,
-          "--", ...selected.map(change => exactGitPath(change.path))], remaining, tree.filters);
-        if (!result.succeeded && !result.truncated) throw new Error("Git 当前无法读取差异");
-        add(result.bytes, result.truncated);
-        if (result.truncated) break;
+    if (!tree || !status) return null;
+    const label = (path: string) => workspace.label(root, path);
+    let considered = 0;
+    let pathsTruncated = status.truncated;
+    const changes: ChangedPath[] = [];
+    for (const change of status.changes) {
+      if (deadlineReached(deadline)) break;
+      if (!workspace.owns(root, change.path)) continue;
+      if (considered === pathBudget) {
+        pathsTruncated = true;
+        break;
       }
-      for (const { status, path } of changes) {
-        if (status !== "??" || lockfile(path)) continue;
-        const header = Buffer.from(`\n[新文件] ${JSON.stringify(path)}\n`);
-        if (remaining <= header.length) {
-          diffTruncated = true;
-          break;
-        }
-        const content = await untrackedPrefix(tree.root, path, remaining - header.length);
-        if (content) add(Buffer.concat([header, content.bytes]), content.truncated);
-      }
-      const stats = await lockfileStats(tree, changes, filteredPaths);
-      const summary = changedFiles.length || diffTruncated || omitted()
-        ? ["工作区变更摘要（状态、路径与锁文件统计）",
-          ...changes.map(({ status, path }) => [status, JSON.stringify(path), stats.get(path),
-            unverified.has(path) ? "工作区差异依赖外部 Git 过滤器，无法核验" : ""].filter(Boolean).join(" ")),
-          ...(status.truncated || status.changes.length > pathLimit ? [`路径列表最多展示 ${pathLimit} 项。`] : []),
-          omitted()].filter(Boolean).join("\n")
-        : "当前 Git 工作区无未提交改动（审稿聚焦于方案/正文与上下文）。";
-      return { ...base, evidenceKind: "git", diffTruncated, changedFiles, diff, summary };
+      considered++;
+      if (await workspace.allows(root, change.path)) changes.push(change);
     }
+    const changedFiles = changes.map(change => label(change.path));
+    let diff = "";
+    let remaining = diffByteLimit;
+    const filteredPaths = await externalFilterPaths(tree, changes);
+    const unverified = new Set(changes.filter(({ status, path }) => status[1] !== " " && filteredPaths.has(path))
+      .map(({ path }) => path));
+    let diffTruncated = pathsTruncated || unverified.size > 0 || deadlineReached(deadline);
+    const add = (bytes: Buffer, truncated: boolean) => {
+      const clipped = truncated || bytes.length > remaining;
+      const prefix = safePrefix(bytes.subarray(0, remaining), clipped);
+      diff += prefix;
+      remaining -= Buffer.byteLength(prefix);
+      diffTruncated ||= clipped;
+    };
+    const tracked = changes.filter(change => change.status !== "??" && !lockfile(change.path));
+    const prefixes = root === workspace.primary ? [] : [
+      `--src-prefix=a/${workspacePathPrefix(root)}`, `--dst-prefix=b/${workspacePathPrefix(root)}`,
+    ];
+    for (const [ref, selected] of diffSelections(tree, tracked, filteredPaths)) {
+      if (!selected.length) continue;
+      if (!remaining || deadlineReached(deadline)) {
+        diffTruncated = true;
+        break;
+      }
+      const result = await git(tree.root, ["diff", ...(ref ? [ref] : []), "--unified=3", "--no-color", ...readOnlyDiffOptions,
+        ...prefixes, "--", ...selected.map(change => exactGitPath(change.path))], remaining, tree.filters, deadline);
+      if (!result.succeeded && !result.truncated && deadline === undefined) return null;
+      add(result.bytes, result.truncated || !result.succeeded);
+      if (!result.succeeded) break;
+    }
+    for (const { status, path } of changes) {
+      if (status !== "??" || lockfile(path)) continue;
+      const header = Buffer.from(`\n[新文件] ${JSON.stringify(label(path))}\n`);
+      if (remaining <= header.length || deadlineReached(deadline)) {
+        diffTruncated = true;
+        break;
+      }
+      const content = await untrackedPrefix(tree.root, path, remaining - header.length);
+      if (content) add(Buffer.concat([header, content.bytes]), content.truncated);
+    }
+    const stats = await lockfileStats(tree, changes, filteredPaths);
+    const summary = changes.map(({ status, path }) => [status, JSON.stringify(label(path)), stats.get(path),
+      unverified.has(path) ? "工作区差异依赖外部 Git 过滤器，无法核验" : ""].filter(Boolean).join(" "));
+    return { changedFiles, diff, diffTruncated, considered, pathsTruncated, summary };
   } catch {
-    // Git and worktree availability should not prevent a text-only review.
+    // An unavailable Git worktree can use tool-reported evidence.
+    return null;
   }
-  const candidates = await publicEntries(diffCandidates?.candidates ?? [], candidate => candidate.path, allowed);
-  if (candidates.length) {
-    const bytes = Buffer.from(candidates.map(({ path, text }) => `${JSON.stringify(path)}\n${text}\n`).join("\n"));
-    const clipped = bytes.length > diffByteLimit;
-    return { ...base, evidenceKind: "tool_reported", diffTruncated: clipped || Boolean(diffCandidates?.truncated),
-      changedFiles: [...new Set(candidates.map(({ path }) => path))], summary: omitted(),
-      diff: safePrefix(bytes.subarray(0, diffByteLimit), clipped) };
-  }
-  return { ...base, evidenceKind: "text_only", diffTruncated: false, changedFiles: [], diff: "", summary: omitted() };
 }
 
-async function checkedOutGitlink(filename: string) {
-  const top = await git(filename, ["rev-parse", "--show-toplevel"], metadataLimit);
+export async function captureReviewEvidence(projectCwd: string, sourceResult: string, diffCandidates: DiffCandidates | undefined,
+  deliveryEvidence: DeliveryEvidence | null | undefined, diffByteLimit = defaultReviewDiffByteLimit,
+  isPrivatePath?: PrivatePathCheck, additionalDirectories: readonly string[] = []): Promise<ReviewEvidence> {
+  const workspace = await reviewWorkspace(projectCwd, additionalDirectories, isPrivatePath);
+  const deadline = workspace.multiRoot ? Date.now() + gitTimeoutMs : undefined;
+  const files: string[] = [];
+  for (const path of deliveryEvidence?.files ?? []) {
+    const location = await workspace.verifyReportedPath(path);
+    if (location) files.push(location.path);
+  }
+  const base = { sourceResult, ...(deliveryEvidence ? { deliveryEvidence: { ...deliveryEvidence, files } } : {}) };
+  const gitRoots = new Set<string>();
+  const changedFiles = new Set<string>();
+  const rows: string[] = [];
+  let diff = "";
+  let diffTruncated = false;
+  let pathsTruncated = false;
+  let pathBudget = pathLimit;
+  for (const root of workspace.roots) {
+    if (deadlineReached(deadline)) break;
+    const separator = diff && !diff.endsWith("\n") ? "\n" : "";
+    const remaining = Math.max(0, diffByteLimit - Buffer.byteLength(diff) - separator.length);
+    const evidence = await captureGitEvidence(root, workspace, pathBudget, remaining, deadline);
+    if (!evidence) continue;
+    gitRoots.add(root);
+    for (const path of evidence.changedFiles) changedFiles.add(path);
+    if (evidence.diff) diff += separator + evidence.diff;
+    diffTruncated ||= evidence.diffTruncated;
+    pathsTruncated ||= evidence.pathsTruncated;
+    pathBudget -= evidence.considered;
+    rows.push(...evidence.summary);
+  }
+
+  const reported: string[] = [];
+  if (gitRoots.size < workspace.roots.size) {
+    for (const { path, text } of diffCandidates?.candidates ?? []) {
+      const location = await workspace.verifyReportedPath(path);
+      if (!location || gitRoots.has(location.root)) continue;
+      if (!changedFiles.has(location.path) && changedFiles.size >= pathLimit) {
+        pathsTruncated = true;
+        continue;
+      }
+      changedFiles.add(location.path);
+      reported.push(`${JSON.stringify(location.path)}\n${text}\n`);
+    }
+  }
+  const remaining = diffByteLimit - Buffer.byteLength(diff);
+  const reportedBytes = Buffer.from(reported.join("\n"));
+  const reportedClipped = reportedBytes.length > remaining;
+  const reportedDiff = safePrefix(reportedBytes.subarray(0, remaining), reportedClipped);
+  const unavailable = workspace.multiRoot ? workspace.roots.size - gitRoots.size : 0;
+  diffTruncated ||= pathsTruncated || reportedClipped || Boolean(reported.length && diffCandidates?.truncated) ||
+    Boolean(unavailable && deadlineReached(deadline));
+  const omitted = workspace.omittedSummary();
+
+  if (gitRoots.size) {
+    const summary = rows.length || diffTruncated || omitted || unavailable
+      ? ["工作区变更摘要（状态、路径与锁文件统计）", ...rows,
+        pathsTruncated ? `路径列表最多展示 ${pathLimit} 项。` : "",
+        unavailable ? `${unavailable} 个工作目录的 Git 改动无法核验。` : "", omitted].filter(Boolean).join("\n")
+      : "当前 Git 工作区无未提交改动（审稿聚焦于方案/正文与上下文）。";
+    return { ...base, evidenceKind: "git", diffTruncated, changedFiles: [...changedFiles], diff, summary,
+      ...(reportedDiff ? { toolReportedDiff: reportedDiff } : {}) };
+  }
+  return { ...base, evidenceKind: reported.length ? "tool_reported" : "text_only", diffTruncated,
+    changedFiles: [...changedFiles], diff: reportedDiff, summary: omitted };
+}
+
+async function checkedOutGitlink(filename: string, deadline: number) {
+  const top = await git(filename, ["rev-parse", "--show-toplevel"], metadataLimit, [], deadline);
   if (!top.succeeded || await realpath(top.bytes.toString("utf8").replace(/\r?\n$/u, "")) !== filename) return null;
-  const revision = await git(filename, ["rev-parse", "--verify", "HEAD"], 128);
+  const revision = await git(filename, ["rev-parse", "--verify", "HEAD"], 128, [], deadline);
   return revision.succeeded ? revision.bytes.toString("utf8").trim() : null;
 }
 
-async function fileFingerprint(root: string, change: ChangedPath, consume: (size: number) => void) {
+async function fileFingerprint(root: string, change: ChangedPath, consume: (size: number) => void, deadline: number) {
   try {
     const filename = await safeFilename(root, change.path);
     if (!filename) return null;
     const stat = await lstat(filename, { bigint: true });
     if (stat.isSymbolicLink()) return ["symlink", await readlink(filename)];
-    if (stat.isDirectory()) return ["directory", await checkedOutGitlink(filename)];
+    if (stat.isDirectory()) return ["directory", await checkedOutGitlink(filename, deadline)];
     if (!stat.isFile()) return ["special", stat.mode.toString()];
     const file = await open(filename, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -355,18 +470,19 @@ async function fileFingerprint(root: string, change: ChangedPath, consume: (size
 async function projectRevision(tree: Worktree) {
   if (!tree.head || !tree.prefix) return tree.head;
   // A commit elsewhere in the repository leaves this project's tree unchanged.
-  const scoped = await git(tree.root, ["rev-parse", "--verify", `${tree.head}:${tree.prefix.slice(0, -1)}`], 128);
+  const scoped = await git(tree.root, ["rev-parse", "--verify", `${tree.head}:${tree.prefix.slice(0, -1)}`], 128, [], tree.deadline);
   return scoped.succeeded ? scoped.bytes.toString("utf8").trim() : null;
 }
 
-export async function captureWorktreeFingerprint(projectCwd: string, isPrivatePath?: PrivatePathCheck): Promise<WorktreeFingerprint | null> {
+async function captureRootFingerprint(root: string, workspace: ReviewWorkspace, budget: { consumed: number; deadline?: number }):
+  Promise<RootFingerprint | null> {
   try {
-    const tree = await readWorktree(projectCwd);
+    const tree = await readWorktree(root, budget.deadline);
     if (!tree) return null;
     const [status, staged, revision] = await Promise.all([
       readStatus(tree),
       git(tree.root, ["diff", "--cached", "--raw", "-z", "--no-abbrev", "--no-renames",
-        ...readOnlyDiffOptions, "--", "."], metadataLimit, tree.filters),
+        ...readOnlyDiffOptions, "--", "."], metadataLimit, tree.filters, budget.deadline),
       projectRevision(tree),
     ]);
     if (!status || status.truncated || !staged.succeeded) return null;
@@ -374,17 +490,17 @@ export async function captureWorktreeFingerprint(projectCwd: string, isPrivatePa
     const stagedPaths = new Map<string, string>();
     for (let i = 0; i + 1 < records.length; i += 2) stagedPaths.set(records[i + 1], records[i]);
     const paths: Record<string, string> = Object.create(null);
-    const { allowed } = reviewPathFilter(projectCwd, isPrivatePath);
-    const deadline = Date.now() + 3000;
-    let consumed = 0;
+    const deadline = budget.deadline ?? Date.now() + gitTimeoutMs;
     for (const change of status.changes) {
-      if (!(await allowed(change.path))) continue;
+      if (Date.now() >= deadline) return null;
+      if (!workspace.owns(root, change.path) || !(await workspace.allows(root, change.path))) continue;
       const file = await fileFingerprint(tree.root, change, size => {
-        consumed += size;
-        if (consumed > fingerprintByteLimit || Date.now() > deadline) throw new Error("工作区指纹超出预算");
-      });
+        budget.consumed += size;
+        if (budget.consumed > fingerprintByteLimit || Date.now() >= deadline) throw new Error("工作区指纹超出预算");
+      }, deadline);
       if (Date.now() > deadline) return null;
-      paths[change.path] = createHash("sha256").update(JSON.stringify([change.status, stagedPaths.get(change.path), file])).digest("hex");
+      paths[workspace.label(root, change.path)] = createHash("sha256")
+        .update(JSON.stringify([change.status, stagedPaths.get(change.path), file])).digest("hex");
     }
     const hash = createHash("sha256").update(JSON.stringify([revision, Object.entries(paths)])).digest("hex");
     return { hash, paths };
@@ -393,7 +509,41 @@ export async function captureWorktreeFingerprint(projectCwd: string, isPrivatePa
   }
 }
 
+export async function captureWorktreeFingerprint(projectCwd: string, isPrivatePath?: PrivatePathCheck,
+  additionalDirectories: readonly string[] = []): Promise<WorktreeFingerprint | null> {
+  const workspace = await reviewWorkspace(projectCwd, additionalDirectories, isPrivatePath);
+  const budget = { consumed: 0, deadline: workspace.multiRoot ? Date.now() + gitTimeoutMs : undefined };
+  if (!workspace.multiRoot) return captureRootFingerprint(workspace.primary, workspace, budget);
+  const roots = new Map<string, RootFingerprint>();
+  const paths: Record<string, string> = Object.create(null);
+  for (const root of workspace.roots) {
+    if (deadlineReached(budget.deadline)) break;
+    const fingerprint = await captureRootFingerprint(root, workspace, budget);
+    if (!fingerprint) continue;
+    roots.set(root, fingerprint);
+    Object.assign(paths, fingerprint.paths);
+  }
+  if (!roots.size) return null;
+  const hash = createHash("sha256").update(JSON.stringify([...roots].map(([root, fingerprint]) => [root, fingerprint.hash]))).digest("hex");
+  return { hash, paths, roots };
+}
+
+function comparableFingerprints(before: WorktreeFingerprint, after: WorktreeFingerprint): [RootFingerprint, RootFingerprint][] {
+  if (!before.roots || !after.roots) return [[before, after]];
+  const pairs: [RootFingerprint, RootFingerprint][] = [];
+  for (const [root, previous] of before.roots) {
+    const current = after.roots.get(root);
+    if (current) pairs.push([previous, current]);
+  }
+  return pairs;
+}
+
+export function worktreeFingerprintChanged(before: WorktreeFingerprint, after: WorktreeFingerprint) {
+  return comparableFingerprints(before, after).some(([previous, current]) => previous.hash !== current.hash);
+}
+
 export function changedFingerprintPaths(before: WorktreeFingerprint, after: WorktreeFingerprint) {
-  return [...new Set([...Object.keys(before.paths), ...Object.keys(after.paths)])]
-    .filter(path => before.paths[path] !== after.paths[path]).slice(0, pathLimit);
+  return comparableFingerprints(before, after).flatMap(([previous, current]) =>
+    [...new Set([...Object.keys(previous.paths), ...Object.keys(current.paths)])]
+      .filter(path => previous.paths[path] !== current.paths[path])).slice(0, pathLimit);
 }

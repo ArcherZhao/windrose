@@ -105,6 +105,8 @@ pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --
 
 Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当前电脑安装的 `hermes-acp`。SQLite 默认写入 `var/windrose.sqlite`。实际配置、任务数据库和工具凭据由每台工作机单独管理。
 
+每个项目保留一个主工作目录 `cwd`。配置项目可附加 `"additionalDirectories": ["../shared", "../docs"]`，相对路径以配置文件所在目录为基准。网页登记的项目可在「项目管理」添加或编辑额外目录，每行填一个工作机上的绝对路径。支持额外目录的 ACP 工具会在新建和恢复会话时收到完整列表。
+
 示例配置也包含 DeepSeek Harness 与 Antigravity。安装、授权和验证方法见[额外工具接入](docs/extra-tools.md)。
 
 ## 从 Tessera 升级

@@ -2,6 +2,17 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { checkProjectMutation, projectDirectoryCandidates, saveProject } from "./project-manager.js";
 
+function directoryPaths(value) {
+  return value.split(/\r?\n/).filter(line => line.trim());
+}
+
+function AdditionalDirectoriesInput({ value, onChange, disabled }) {
+  return <label>额外目录
+    <textarea value={value} onChange={event => onChange(event.target.value)} rows={3}
+      placeholder="每行填写一个工作机上的绝对路径" disabled={disabled} />
+  </label>;
+}
+
 export function ProjectManager({ request, mutations, tools, workstationName, onClose, onSaved }) {
   const dialog = useRef(null);
   const directory = useRef(null);
@@ -18,13 +29,16 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
   const [adding, setAdding] = useState(false);
   const [cwd, setCwd] = useState("");
   const [name, setName] = useState("");
+  const [additionalDirectoriesText, setAdditionalDirectoriesText] = useState("");
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState("");
+  const [directoriesEditor, setDirectoriesEditor] = useState(null);
   const [scans, setScans] = useState(() => new Map());
   const [scanning, setScanning] = useState(null);
   const busy = saving || checking !== null;
   const availableTools = tools.filter(tool => tool.available);
   const projects = view?.projects ?? [];
+  const additionalDirectoriesSupported = view?.additionalDirectoriesSupported === true;
   const refreshing = !readError && view?.revision !== reload;
   const candidates = projectDirectoryCandidates(scans, projects);
   const toolNames = new Map(tools.map(tool => [tool.id, tool.name]));
@@ -46,7 +60,8 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
     request("/api/project-management", {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     }).then(data => {
-      if (!controller.signal.aborted) setView({ projects: data.projects, revision: reload });
+      if (!controller.signal.aborted) setView({ projects: data.projects, revision: reload,
+        additionalDirectoriesSupported: data.additionalDirectoriesSupported });
     }).catch(error => {
       if (!controller.signal.aborted) setReadError(error.message);
     });
@@ -137,6 +152,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
 
   function openAdd() {
     setEditingId(null);
+    setDirectoriesEditor(null);
     setProjectError(null);
     setAdding(true);
   }
@@ -173,12 +189,16 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
       {adding && <section className="project-editor" aria-label="添加项目">
         <form onSubmit={event => {
           event.preventDefault();
-          void save(null, { cwd, ...(name.trim() ? { name: name.trim() } : {}) }, "添加项目", "已添加项目。", {
+          const paths = directoryPaths(additionalDirectoriesText);
+          void save(null, { cwd, ...(name.trim() ? { name: name.trim() } : {}),
+            ...(additionalDirectoriesSupported && paths.length ? { additionalDirectories: paths } : {}),
+          }, "添加项目", "已添加项目。", {
             form: "add",
             afterSave: () => {
               setAdding(false);
               setCwd("");
               setName("");
+              setAdditionalDirectoriesText("");
             },
           });
         }}>
@@ -190,6 +210,8 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
             <input value={name} onChange={event => setName(event.target.value)}
               placeholder="留空时使用目录名" maxLength={256} disabled={busy} />
           </label>
+          {additionalDirectoriesSupported && <AdditionalDirectoriesInput value={additionalDirectoriesText}
+            onChange={setAdditionalDirectoriesText} disabled={busy} />}
           {projectError?.form === "add" && <InlineNotice>{projectError.message}</InlineNotice>}
           <div className="project-manager-actions">
             <button type="submit" disabled={busy || !cwd.trim()}>保存项目</button>
@@ -235,6 +257,9 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                 <div>
                   <p><strong>{project.name}</strong>{project.archived && <span className="muted"> · 已归档</span>}</p>
                   <code>{project.cwd}</code>
+                  {project.additionalDirectories?.length > 0 && <ul className="project-additional-directories" aria-label="额外目录">
+                    {project.additionalDirectories.map(path => <li key={path}><code>{path}</code></li>)}
+                  </ul>}
                   {project.directoryConfirmationToken && <p className="muted">再次派发前，请确认这里仍是原项目目录。</p>}
                   {project.directoryUnavailable && !project.directoryConfirmationToken &&
                     <p className="muted">原目录已移动、不可访问或被替换。</p>}
@@ -248,10 +273,18 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                     }}>确认原目录</button>}
                   <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
                     setAdding(false);
+                    setDirectoriesEditor(null);
                     setProjectError(null);
                     setEditingId(project.id);
                     setEditName(project.name);
                   }}>改名</button>
+                  {additionalDirectoriesSupported && project.source === "managed" && <button type="button" className="quiet"
+                    disabled={busy || directoriesEditor?.projectId === project.id} onClick={() => {
+                      setAdding(false);
+                      setEditingId(null);
+                      setProjectError(null);
+                      setDirectoriesEditor({ projectId: project.id, text: (project.additionalDirectories ?? []).join("\n") });
+                    }}>编辑额外目录</button>}
                   <button type="button" className="quiet" disabled={busy || (project.archived &&
                     Boolean(project.directoryUnavailable || project.directoryConfirmationToken))}
                     onClick={() => void save(project.id, { archived: !project.archived },
@@ -272,6 +305,22 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                   setProjectError(null);
                 }}>取消</button>
                 {projectError?.form === "rename" && <InlineNotice>{projectError.message}</InlineNotice>}
+              </form>}
+              {directoriesEditor?.projectId === project.id && <form className="project-directory-editor" onSubmit={event => {
+                event.preventDefault();
+                void save(project.id, { additionalDirectories: directoryPaths(directoriesEditor.text) },
+                  "修改额外目录", "已更新额外目录。", { form: "directories", afterSave: () => setDirectoriesEditor(null) });
+              }}>
+                <AdditionalDirectoriesInput value={directoriesEditor.text} disabled={busy}
+                  onChange={text => setDirectoriesEditor({ projectId: project.id, text })} />
+                {projectError?.form === "directories" && <InlineNotice>{projectError.message}</InlineNotice>}
+                <div className="project-manager-actions">
+                  <button type="submit" disabled={busy}>保存额外目录</button>
+                  <button type="button" className="quiet" disabled={busy} onClick={() => {
+                    setDirectoriesEditor(null);
+                    setProjectError(null);
+                  }}>取消</button>
+                </div>
               </form>}
             </li>)}
           </ul>}

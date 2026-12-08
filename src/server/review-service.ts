@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions } from "../memory/types.ts";
 import { selectReviewTool } from "../review-tool-selection.ts";
-import type { ProjectCatalog } from "./project-management.ts";
+import { projectDirectoryBinding, projectDirectorySettings, type Project, type ProjectCatalog } from "./project-management.ts";
 import { RequestError } from "./request-error.ts";
 import { buildReviewPrompt } from "./review-prompt.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
@@ -12,9 +12,11 @@ import { captureReviewEvidence, type PrivatePathCheck } from "./worktree-snapsho
 type ReviewSource = ReturnType<Store["reviewSource"]>;
 type Options = Omit<ReviewSelection, "toolId"> & { toolId?: string };
 
-export function createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable, isPrivatePath, onMemoryError }: {
+export function createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable, isPrivatePath,
+  supportsAdditionalDirectories, onMemoryError }: {
   config: ServiceConfig; store: Store; projects: ProjectCatalog; getMemory: (requireIndex?: boolean) => MemoryService | undefined;
   requireTool: (toolId: string) => Tool; toolAvailable: (tool: Tool) => boolean;
+  supportsAdditionalDirectories: (tool: Tool, project: Project) => Promise<boolean>;
   isPrivatePath: PrivatePathCheck; onMemoryError: (error: unknown) => void;
 }) {
   const review = config.review;
@@ -50,9 +52,17 @@ export function createReviewService({ config, store, projects, getMemory, requir
     // Reject explicit context while the index is unavailable, before collecting review evidence.
     if (triggerKind === "manual" && context) getMemory(true);
     const project = projects.requireActive(source.projectId);
-    requireTool(selected.toolId);
+    const tool = requireTool(selected.toolId);
+    const directorySettings = projectDirectorySettings(project);
+    const primary = projectDirectoryBinding(project.cwd);
+    if (!primary) throw new RequestError(400, "项目目录不可用");
+    const additional = project.additionalDirectories?.length && await supportsAdditionalDirectories(tool, project)
+      ? await projects.additionalDirectoriesForSession(project.id, directorySettings).catch(error => {
+        throw new RequestError(422, error instanceof Error ? error.message : "无法核对审稿额外目录");
+      }) : undefined;
+    const workspace = { primary, additional: additional?.bindings ?? [] };
     const evidence = await captureReviewEvidence(project.cwd, source.text, source.diffCandidates, source.deliveryEvidence,
-      review?.diffByteLimit, isPrivatePath);
+      review?.diffByteLimit, isPrivatePath, additional?.directories);
     const goal = source.sourceInstruction === source.objective ? source.objective :
       `任务目标\n${source.objective}\n\n本轮派发指令\n${source.sourceInstruction}`;
     const prompt = buildReviewPrompt(selected.toolId, goal, evidence, focus);
@@ -85,14 +95,15 @@ export function createReviewService({ config, store, projects, getMemory, requir
     }
     const frozen = compiled;
     return () => {
-      if (projects.requireActive(source.projectId).cwd !== project.cwd) {
+      if (projectDirectorySettings(projects.requireActive(source.projectId)) !== directorySettings ||
+          JSON.stringify(projectDirectoryBinding(project.cwd)) !== JSON.stringify(primary)) {
         throw new RequestError(409, "项目目录已变化，请重新采集审稿证据");
       }
       requireTool(selected.toolId);
       return store.enqueueReview(source, {
         toolId: selected.toolId, settings: selected, timeoutMs: store.toolPreferences(project.id, selected.toolId).timeoutMs ?? config.timeoutMs,
         instruction: focus ?? "独立审稿", compiled: frozen, triggerKind, evidenceKind: evidence.evidenceKind,
-        diffTruncated: evidence.diffTruncated, changedFiles: evidence.changedFiles,
+        diffTruncated: evidence.diffTruncated, changedFiles: evidence.changedFiles, workspace,
       });
     };
   }

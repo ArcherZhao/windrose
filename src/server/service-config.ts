@@ -4,7 +4,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { readMemoryConfig, type MemoryConfig } from "../memory/config.ts";
 import { validateMemoryKey } from "../memory/project-key.ts";
 import { text } from "./request-input.ts";
-import type { Project } from "./project-management.ts";
+import { readAdditionalDirectoryPaths, type Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
 import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
@@ -143,6 +143,9 @@ export function loadConfig(filename: string): ServiceConfig {
     id: text(project.id, "project.id", 128),
     name: text(project.name, "project.name", 256),
     cwd: resolve(root, text(project.cwd, "project.cwd")),
+    ...(project.additionalDirectories === undefined ? {} : {
+      additionalDirectories: readAdditionalDirectoryPaths(project.additionalDirectories, root),
+    }),
     ...(project.previousCwd === undefined ? {} : { previousCwd: previousProjectPath(project.previousCwd) }),
     ...(project.previousId === undefined ? {} : { previousId: text(project.previousId, "project.previousId", 128) }),
     ...(project.memoryKey === undefined ? {} : { memoryKey: validateMemoryKey(project.memoryKey) }),

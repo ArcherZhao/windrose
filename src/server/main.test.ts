@@ -1939,6 +1939,155 @@ test("会话列表合并相同探测，切换工具时可并行读取", async t 
 const projectManagement = "/api/project-management";
 const projectRegistrations = projectManagement + "/projects";
 
+test("项目额外目录持久化，新建和历史续聊发送当前完整目录", async t => {
+  const fixtureConfig = await fixture(t);
+  const root = fixtureConfig.projects[0]!.cwd;
+  const cwd = join(root, "managed");
+  const shared = join(root, "shared");
+  const docs = join(root, "docs");
+  const alias = join(root, "shared-alias");
+  const wire = join(root, "acp.jsonl");
+  const handshakeGate = join(root, "handshake-gate");
+  const handshakeReady = join(root, "handshake-ready");
+  const filename = join(root, "workstation.json");
+  await Promise.all([cwd, shared, docs].map(path => mkdir(path)));
+  await symlink(shared, alias);
+  const agent = String.raw`
+    import { appendFileSync, existsSync, writeFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    import { setTimeout as wait } from "node:timers/promises";
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") {
+        const [gate, ready, profile] = process.argv.slice(2);
+        if (existsSync(gate)) {
+          writeFileSync(ready, "waiting");
+          while (existsSync(gate)) await wait(10);
+        }
+        reply({ protocolVersion: 1, agentCapabilities: {
+          sessionCapabilities: { resume: {}, ...(profile === "legacy" ? {} : { additionalDirectories: {} }) },
+        } });
+      }
+      if (method === "session/new" || method === "session/resume") {
+        appendFileSync(process.argv[1], JSON.stringify({ method, params, processCwd: process.cwd() }) + "\n");
+        reply(method === "session/new" ? { sessionId: "local" } : {});
+      }
+      if (method === "session/prompt") {
+        send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "已执行" },
+        } } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  const args = ["--input-type=module", "-e", agent, wire, handshakeGate, handshakeReady];
+  await writeFile(filename, JSON.stringify({ ...fixtureConfig, port: 4317,
+    projects: [{ id: "test", name: "配置项目", cwd: ".", additionalDirectories: ["docs"] }],
+    tools: [{ ...tools[0], args }, { ...tools[1], args: [...args, "legacy"] }],
+  }));
+  const config = loadConfig(filename);
+  assert.deepEqual(config.projects[0]?.additionalDirectories, [docs]);
+  const sessionRequests = async () => (await readFile(wire, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+
+  {
+    using db = new DatabaseSync(config.databasePath);
+    db.exec(`CREATE TABLE project_registrations (
+      id TEXT PRIMARY KEY, name TEXT, cwd TEXT, archived INTEGER NOT NULL DEFAULT 0, directory_identity TEXT
+    );
+    INSERT INTO project_registrations (id, name) VALUES ('test', '旧库保留名称');`);
+  }
+
+  let projectId: string;
+  let task: { taskId: string; assignmentId: string };
+  const first = await launch(config);
+  try {
+    const origin = { origin: first.host };
+    for (const [index, additionalDirectories] of [cwd, ["shared"], [cwd], [shared, alias]].entries()) {
+      const invalid = await first.request(projectRegistrations, { cwd, additionalDirectories }, `invalid-${index}`, origin);
+      assert.equal(invalid.status, 400);
+    }
+    const created = await first.request(projectRegistrations, { cwd, additionalDirectories: [alias] }, "multi-project", origin);
+    assert.equal(created.status, 201);
+    ({ projectId } = await created.json());
+    const response = await first.request("/api/tasks", { projectId, toolId: "one", instruction: "新开" }, "multi-new");
+    assert.equal(response.status, 201);
+    task = await response.json();
+    await readState(first, task.taskId, 0, "succeeded");
+  } finally { await first.close(); }
+
+  const second = await launch(config);
+  try {
+    const origin = { origin: second.host };
+    const catalog = await (await second.request(projectManagement)).json();
+    assert.equal(catalog.additionalDirectoriesSupported, true);
+    assert.equal(catalog.projects[0]?.name, "旧库保留名称");
+    assert.deepEqual(catalog.projects.map(({ cwd, additionalDirectories }) => [cwd, additionalDirectories]),
+      [[root, [docs]], [cwd, [shared]]]);
+    const editPath = `${projectRegistrations}/${projectId!}`;
+    assert.equal((await second.request(editPath, { additionalDirectories: [docs, shared] }, "multi-edit", origin)).status, 200);
+    const response = await second.request(`/api/tasks/${task!.taskId}/assignments`, {
+      toolId: "one", resumeFromAssignmentId: task!.assignmentId, instruction: "继续",
+    }, "multi-resume");
+    assert.equal(response.status, 201);
+    await readState(second, task!.taskId, 1, "succeeded");
+    assert.deepEqual(await sessionRequests(), [
+      { method: "session/new", processCwd: cwd, params: { cwd, mcpServers: [], additionalDirectories: [shared] } },
+      { method: "session/resume", processCwd: cwd, params: { cwd, mcpServers: [], sessionId: "local", additionalDirectories: [docs, shared] } },
+    ]);
+    await rename(shared, join(root, "old-shared"));
+    await mkdir(shared);
+    const send = async (toolId: string) => {
+      const response = await second.request("/api/tasks", { projectId, toolId, instruction: "额外目录被替换" }, toolId + "-replaced");
+      assert.equal(response.status, 201);
+      return (await response.json()).taskId;
+    };
+    const failed = await readState(second, await send("one"), 0, "failed");
+    assert.match(failed.error, /额外目录不可用或已变化/);
+    await readState(second, await send("two"), 0, "succeeded");
+    assert.deepEqual((await sessionRequests()).slice(2), [{ method: "session/new", processCwd: cwd, params: { cwd, mcpServers: [] } }]);
+    assert.equal((await second.request(editPath, { additionalDirectories: [] }, "multi-clear", origin)).status, 200);
+    const updated = await (await second.request(projectManagement)).json();
+    assert.equal(updated.projects.find(project => project.id === projectId).additionalDirectories, undefined);
+    const cleared = await second.request(`/api/tasks/${task!.taskId}/assignments`, {
+      toolId: "one", resumeFromAssignmentId: task!.assignmentId, instruction: "清空后继续",
+    }, "multi-resume-cleared");
+    assert.equal(cleared.status, 201);
+    await readState(second, task!.taskId, 2, "succeeded");
+    assert.deepEqual((await sessionRequests()).at(-1), {
+      method: "session/resume", processCwd: cwd, params: { cwd, mcpServers: [], sessionId: "local" },
+    });
+    const editDuringHandshake = async (dispatch: () => Promise<Response>, paths: string[], key: string) => {
+      await writeFile(handshakeGate, "hold");
+      try {
+        const dispatched = await dispatch();
+        assert.equal(dispatched.status, 201);
+        for (let attempt = 0; attempt < 80; attempt++) {
+          if (await stat(handshakeReady).catch(() => undefined)) break;
+          await delay(20);
+        }
+        assert.ok(await stat(handshakeReady));
+        assert.equal((await second.request(editPath, { additionalDirectories: paths }, key, origin)).status, 200);
+        return await dispatched.json();
+      } finally {
+        await rm(handshakeGate, { force: true });
+        await rm(handshakeReady, { force: true });
+      }
+    };
+    await editDuringHandshake(() => second.request(`/api/tasks/${task!.taskId}/assignments`, {
+      toolId: "one", resumeFromAssignmentId: task!.assignmentId, instruction: "握手期间添加目录",
+    }, "resume-while-editing"), [docs], "add-during-handshake");
+    await readState(second, task!.taskId, 3, "succeeded");
+    assert.deepEqual((await sessionRequests()).at(-1)?.params.additionalDirectories, [docs]);
+    const late = await editDuringHandshake(() => second.request("/api/tasks", {
+      projectId, toolId: "one", instruction: "握手期间移除目录",
+    }, "new-while-editing"), [], "clear-during-handshake");
+    await readState(second, late.taskId, 0, "succeeded");
+    assert.deepEqual((await sessionRequests()).at(-1), { method: "session/new", processCwd: cwd, params: { cwd, mcpServers: [] } });
+  } finally { await second.close(); }
+});
+
 test("项目登记保留配置 ID，目录去重，改名与归档重启后仍生效", async t => {
   const config = await fixture(t);
   const root = config.projects[0]!.cwd;
@@ -6831,6 +6980,123 @@ test("记忆正文搜索返回轻量清单，既有大文件按需可读", async
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { path: file, content, etag: result.items[0].etag });
   } finally { await service.close(); }
+});
+
+test("ACP 审稿与交接均覆盖本轮授权的额外 Git 仓", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const [cwd, shared] = [join(root, "main"), join(root, "shared")];
+  const git = promisify(execFile);
+  async function initRepo(directory: string, text: string) {
+    await mkdir(directory);
+    await writeFile(join(directory, "example.txt"), text);
+    await git("git", ["init", "-q"], { cwd: directory });
+    await git("git", ["add", "example.txt"], { cwd: directory });
+    await git("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "initial"], { cwd: directory });
+  }
+  for (const directory of [cwd, shared]) await initRepo(directory, "基线\n");
+  config.projects = [];
+  const handshakeGate = join(root, "review-handshake-gate");
+  const handshakeReady = join(root, "review-handshake-ready");
+  const agent = String.raw`
+    import { existsSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    import { createInterface } from "node:readline";
+    import { setTimeout as wait } from "node:timers/promises";
+    const [mode, gate, ready] = process.argv.slice(1);
+    let directories;
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") {
+        if (mode === "review" && existsSync(gate)) {
+          writeFileSync(ready, "waiting");
+          while (existsSync(gate)) await wait(10);
+        }
+        reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "fixture" },
+          agentCapabilities: { sessionCapabilities: mode === "legacy-review" ? {} : { additionalDirectories: {} } } });
+      }
+      if (method === "session/new") {
+        directories = params.additionalDirectories;
+        reply({ sessionId: "fixture" });
+      }
+      if (method === "session/prompt") {
+        const update = update => send({ method: "session/update", params: { sessionId: params.sessionId, update } });
+        if (mode === "deliver") {
+          const path = join(directories[0], "example.txt");
+          writeFileSync(path, "额外仓的交付修改\n");
+          update({ sessionUpdate: "tool_call", toolCallId: "edit", title: "Edit", kind: "edit", status: "completed",
+            content: [{ type: "diff", path, oldText: "基线\n", newText: "额外仓的交付修改\n" }] });
+        } else if (mode === "review") {
+          writeFileSync(join(directories[0], "example.txt"), "额外仓的审稿写入\n");
+        } else if (directories?.length) {
+          throw new Error("旧 Agent 收到了额外目录");
+        }
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: mode === "deliver" ? "已交付" : "## 结论\n**PASS**" } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  config.tools = [["codex", "deliver"], ["reviewer", "review"], ["legacy", "legacy-review"]].map(([id, mode]) => ({
+    id, name: id, command: process.execPath, args: ["--input-type=module", "-e", agent, mode, handshakeGate, handshakeReady],
+  }));
+  const service = await launch(config);
+  try {
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+    const origin = { origin: service.host };
+    const registered = await service.request(projectRegistrations, { cwd, additionalDirectories: [shared] }, "register-review", origin);
+    assert.equal(registered.status, 201);
+    const { projectId } = await registered.json();
+    const created = await service.request("/api/tasks/reviewable", {
+      projectId, toolId: "codex", instruction: "修改额外仓", collectDiffs: true, autoReview: { toolId: "reviewer" },
+    }, "multi-review", binding);
+    assert.equal(created.status, 201);
+    const { taskId, assignmentId } = await created.json();
+    const detailPath = `/api/tasks/${taskId}`;
+    const delivered = await readState(service, taskId, 0, "succeeded");
+    const file = delivered.deliveryEvidence.files[0];
+    assert.match(file, /^@workspace\/shared-[a-f0-9]{12}\/example\.txt$/u);
+    const handoff = await (await service.request(`${detailPath}/results/${delivered.result.resultId}/material-candidates`)).json();
+    assert.deepEqual(handoff.candidates.map(candidate => candidate.path), [file]);
+    const reviewed = await readState(service, taskId, 1, "succeeded");
+    assert.equal(reviewed.review.worktreeMutated, true);
+    assert.deepEqual(reviewed.review.mutatedFiles, [file]);
+    const reviewContext = (id: string) => service.request(`${detailPath}/assignments/${id}/context`).then(response => response.json());
+    const snapshot = await reviewContext(reviewed.assignmentId);
+    assert.match(snapshot.compiledPrompt, /额外仓的交付修改/u);
+    assert.equal(snapshot.compiledPrompt.includes(shared), false);
+    const legacy = await service.request(`${detailPath}/assignments/${assignmentId}/review`, { toolId: "legacy" }, "old-review", binding);
+    assert.equal(legacy.status, 201);
+    const legacyReview = await readState(service, taskId, 2, "succeeded");
+    const legacySnapshot = await reviewContext(legacyReview.assignmentId);
+    assert.equal(legacySnapshot.compiledPrompt.includes(file), false);
+    assert.doesNotMatch(legacySnapshot.compiledPrompt, /额外仓的交付修改|额外仓的审稿写入/u);
+    await writeFile(handshakeGate, "hold");
+    const queued = await service.request(`${detailPath}/assignments/${assignmentId}/review`, { toolId: "reviewer" }, "rebound-review", binding);
+    assert.equal(queued.status, 201);
+    for (let attempt = 0; attempt < 80; attempt++) {
+      if (await stat(handshakeReady).catch(() => undefined)) break;
+      await delay(20);
+    }
+    assert.ok(await stat(handshakeReady));
+    const updatePath = `${projectRegistrations}/${projectId}`;
+    assert.equal((await service.request(updatePath, { additionalDirectories: [] }, "remove-old-shared", origin)).status, 200);
+    await rename(shared, join(root, "old-shared"));
+    await initRepo(shared, "新目录\n");
+    await writeFile(join(shared, "new-workspace-only.txt"), "新仓文件\n");
+    assert.equal((await service.request(updatePath, { additionalDirectories: [shared] }, "bind-new-shared", origin)).status, 200);
+    await rm(handshakeGate);
+    const refused = await readState(service, taskId, 3, "failed");
+    assert.match(refused.error, /审稿的工作目录已变化/u);
+    assert.equal(refused.review.worktreeMutated, false);
+    assert.deepEqual(refused.review.mutatedFiles ?? [], []);
+    assert.equal(await readFile(join(shared, "example.txt"), "utf8"), "新目录\n");
+  } finally {
+    await rm(handshakeGate, { force: true });
+    await service.close();
+  }
 });
 
 test("自动审稿版本化受理，审稿执行时原会话仍可续聊，冻结证据和裁决可回读", async t => {

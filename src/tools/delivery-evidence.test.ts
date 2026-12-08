@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { SessionUpdate } from "@agentclientprotocol/sdk";
 import { createDeliveryEvidence } from "./delivery-evidence.ts";
+import { workspacePathLocation } from "./workspace-paths.ts";
 
 test("Codex ACP 2.9.0 真实编辑样本只在启用且完成后保留，重复路径片段维持顺序", () => {
   const fixture = JSON.parse(readFileSync(new URL("./testdata/codex-acp-2.9.0-edit.json", import.meta.url), "utf8"));
@@ -147,4 +148,49 @@ test("显式更新替换旧命令、结构化输出和差异候选", () => {
     tests: [{ label: "node --test", status: "completed" }, { label: "pytest", status: "completed", exitCode: 2 }],
     truncated: false,
   });
+});
+
+const codex = "@agentclientprotocol/codex-acp";
+const cwd = "/checkout/main";
+
+function recordEdit(evidence: ReturnType<typeof createDeliveryEvidence>, path: string, status: "completed" | "failed" = "completed") {
+  evidence.observe({ sessionUpdate: "tool_call", toolCallId: path, title: "修改文件", kind: "edit", status,
+    content: [{ type: "diff", path, oldText: "old", newText: "new" }] });
+}
+
+test("交付文件和差异区分主目录与同名额外目录，只保留本轮目录内的完成编辑", () => {
+  const evidence = createDeliveryEvidence(cwd, codex, true, ["/checkout/first/shared", "/checkout/second/shared"]);
+  for (const path of ["src/file.ts", "/checkout/first/shared/src/file.ts", "/checkout/second/shared/src/file.ts",
+    "/checkout/first/shared-old/src/file.ts", "/checkout/second/shared/../secret.ts"]) recordEdit(evidence, path);
+  recordEdit(evidence, "/checkout/first/shared/src/failed.ts", "failed");
+
+  const files = ["src/file.ts", "@workspace/shared-287542ccd0cd/src/file.ts", "@workspace/shared-1eb3ba65297f/src/file.ts"];
+  assert.deepEqual(evidence.finish().files, files);
+  assert.deepEqual(evidence.finishDiffCandidates()?.candidates.map(({ path, text }) => ({ path, text })),
+    files.map(path => ({ path, text: "修改前\nold\n\n修改后\nnew" })));
+});
+
+test("主目录中形似标签的路径也能在单目录项目中正确还原", () => {
+  const path = "@workspace/nested-d14e434b0d05/src/file.ts";
+  const single = createDeliveryEvidence(cwd, codex, true);
+  recordEdit(single, path);
+  assert.deepEqual(single.finish().files, [`./${path}`]);
+  assert.deepEqual(workspacePathLocation(cwd, [], single.finish().files[0]!), { root: cwd, relativePath: path });
+
+  const multiple = createDeliveryEvidence(cwd, codex, true, ["/checkout/main/nested"]);
+  recordEdit(multiple, path);
+  recordEdit(multiple, "nested/src/file.ts");
+  assert.deepEqual(multiple.finish().files, [`./${path}`, path]);
+});
+
+test("审稿将标签还原到实际授权目录，拒绝已移除目录和越界路径", () => {
+  const shared = "/checkout/first/shared";
+  const label = "@workspace/shared-287542ccd0cd/src/file.ts";
+  assert.deepEqual(workspacePathLocation(cwd, [shared], label), { root: shared, relativePath: "src/file.ts" });
+  assert.deepEqual(workspacePathLocation(cwd, [shared], `./${label}`), { root: cwd, relativePath: label });
+  const ordinary = "@workspace/src/file.ts";
+  assert.deepEqual(workspacePathLocation(cwd, [], ordinary), { root: cwd, relativePath: ordinary });
+  assert.equal(workspacePathLocation(cwd, [], label), undefined);
+  assert.equal(workspacePathLocation(cwd, [shared], "@workspace/shared-287542ccd0cd/../private.ts"), undefined);
+  assert.equal(workspacePathLocation(cwd, [shared], "/checkout/first/private.ts"), undefined);
 });

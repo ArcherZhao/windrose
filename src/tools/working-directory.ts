@@ -1,22 +1,26 @@
-import { accessSync, constants, lstatSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, lstatSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { access, lstat, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, parse, resolve } from "node:path";
 
-function readDirectoryIdentity(value: string) {
-  try {
-    const metadata = statSync(value, { bigint: true });
-    if (metadata.isDirectory()) {
-      return {
-        identity: `${metadata.dev}:${metadata.ino}`,
-        directoryGeneration: metadata.birthtimeNs > 0n ? metadata.birthtimeNs.toString() : undefined,
-      };
-    }
-  } catch {
-    return;
+function directoryIdentityFromStat(metadata: BigIntStats) {
+  if (metadata.isDirectory()) {
+    return {
+      identity: `${metadata.dev}:${metadata.ino}`,
+      directoryGeneration: metadata.birthtimeNs > 0n ? metadata.birthtimeNs.toString() : undefined,
+    };
   }
+}
+
+function readDirectoryIdentity(value: string) {
+  try { return directoryIdentityFromStat(statSync(value, { bigint: true })); } catch { return; }
 }
 
 export function directoryIdentity(value: string) {
   return readDirectoryIdentity(value)?.identity;
+}
+
+export async function directoryIdentityAsync(value: string) {
+  try { return directoryIdentityFromStat(await stat(value, { bigint: true }))?.identity; } catch { return; }
 }
 
 function validProjectPath(value: unknown): value is string {
@@ -38,12 +42,39 @@ export function identifyProjectDirectory(value: unknown, { allowFilesystemRoot =
   }
 }
 
+export async function identifyProjectDirectoryAsync(value: unknown, { allowFilesystemRoot = false } = {}) {
+  if (!validProjectPath(value)) return;
+  try {
+    const cwd = await realpath(value);
+    if (!validProjectPath(cwd) || (!allowFilesystemRoot && cwd === parse(cwd).root)) return;
+    const identity = directoryIdentityFromStat(await stat(cwd, { bigint: true }));
+    if (!identity) return;
+    await access(cwd, constants.R_OK | constants.X_OK);
+    return { cwd, ...identity };
+  } catch {
+    return;
+  }
+}
+
 export function isDirectDirectoryCaseVariant(directory: string, canonical: string, identity: string) {
   if (directory.toLowerCase() !== canonical.toLowerCase() || resolve(directory) !== directory ||
       directoryIdentity(directory) !== identity) return false;
   try {
     for (let current = directory; current !== parse(current).root; current = dirname(current)) {
       if (!lstatSync(current).isDirectory()) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function isDirectDirectoryCaseVariantAsync(directory: string, canonical: string, identity: string) {
+  if (directory.toLowerCase() !== canonical.toLowerCase() || resolve(directory) !== directory ||
+      await directoryIdentityAsync(directory) !== identity) return false;
+  try {
+    for (let current = directory; current !== parse(current).root; current = dirname(current)) {
+      if (!(await lstat(current)).isDirectory()) return false;
     }
     return true;
   } catch {

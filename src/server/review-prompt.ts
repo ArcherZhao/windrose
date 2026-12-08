@@ -35,6 +35,9 @@ export function buildReviewPrompt(toolId: string, goal: string, evidence: Review
   } else if (evidence.summary) {
     target.push(section("evidence_summary", "证据摘要", evidence.summary));
   }
+  if (evidence.toolReportedDiff) {
+    target.push(section("tool_reported_diff", "上游工具自报差异（仅供参考）", evidence.toolReportedDiff));
+  }
   if (evidence.deliveryEvidence) {
     target.push(section("delivery_evidence", "已有文件与测试证据", JSON.stringify(evidence.deliveryEvidence, null, 2)));
   }

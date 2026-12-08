@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
@@ -371,6 +373,37 @@ test("保存项目和名称失败时提示留在各自表单", async ({ page, wo
   await rename.getByRole("button", { name: "保存名称", exact: true }).click();
   await expect(rename.getByRole("alert")).toHaveText("不能使用这个名称");
   await expect(rename.getByRole("textbox", { name: "新名称" })).toHaveValue("新项目名");
+});
+
+test("在项目管理中登记、编辑和清空额外目录", async ({ page, workstation }) => {
+  const root = await realpath(dirname(workstation.databasePath));
+  const [cwd, shared, docs] = ["managed", "shared with spaces", "docs"].map(name => join(root, name));
+  await Promise.all([cwd, shared, docs].map(path => mkdir(path)));
+  await page.goto(`${workstation.origin}/?new`);
+  await page.getByRole("button", { name: "项目管理", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "项目管理", exact: true });
+  await dialog.getByRole("button", { name: "添加项目", exact: true }).click();
+  const add = dialog.getByRole("region", { name: "添加项目", exact: true });
+  await add.getByRole("textbox", { name: "工作目录" }).fill(cwd);
+  await add.getByRole("textbox", { name: "项目名称" }).fill("多目录项目");
+  await add.getByRole("textbox", { name: "额外目录" }).fill(`${shared}\n\n${docs}`);
+  await add.getByRole("button", { name: "保存项目", exact: true }).click();
+
+  const row = dialog.locator(".project-list > li").filter({ hasText: "多目录项目" });
+  const directories = row.getByRole("list", { name: "额外目录" });
+  await expect(directories.getByRole("listitem")).toHaveText([shared, docs]);
+  await row.getByRole("button", { name: "编辑额外目录" }).click();
+  const editor = row.getByRole("textbox", { name: "额外目录" });
+  await expect(editor).toHaveValue(`${shared}\n${docs}`);
+  await editor.fill(docs);
+  await row.getByRole("button", { name: "保存额外目录" }).click();
+  await expect(directories.getByRole("listitem")).toHaveText([docs]);
+
+  await row.getByRole("button", { name: "编辑额外目录" }).click();
+  await editor.fill("");
+  await row.getByRole("button", { name: "保存额外目录" }).click();
+  await expect(directories).toHaveCount(0);
+  await expect(row.getByText(cwd, { exact: true })).toBeVisible();
 });
 
 test("iOS 主屏幕模式为页头和抽屉留出顶部空间", async ({ page, request, workstation }) => {
