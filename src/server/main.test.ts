@@ -4419,13 +4419,14 @@ test("重启后只有明确归属的 CLI 绑定可直接监听，无法核对网
     relayUser: "windrose-ws-1234567890ab", relayPort: 14318, proxySecret: profile.proxySecret, hostKey };
   const readRemote = remoteRequests(remote.port, tls.cert);
   for (const phase of ["pending-tunnel", "pending-explicit-port", "pending-explicit-tls", "expired", "different", "corrupt",
-    "corrupt-explicit-port", "revoked"]) {
+    "corrupt-explicit-port", "cancelling-explicit-port", "revoked"]) {
     const candidate = phase === "different" ? { ...enrollment, publicOrigin: "https://other-workstation.invalid" } : enrollment;
     const pairingFile = join(state, "pairing.json");
+    const cancelling = phase === "cancelling-explicit-port";
     const pairing = JSON.stringify({ id: "c".repeat(32), name: "测试",
       origin: candidate.publicOrigin, secret: "d".repeat(64), confirmation: "e".repeat(64), port: profile.remotePort,
-      state: phase.startsWith("pending") ? "pending-tunnel" : phase === "expired" ? "expired" : "ready",
-      instanceId: "ws-1234567890ab", enrollment: candidate });
+      state: cancelling ? "cancelling" : phase.startsWith("pending") ? "pending-tunnel" : phase === "expired" ? "expired" : "ready",
+      instanceId: cancelling ? undefined : "ws-1234567890ab", enrollment: cancelling ? undefined : candidate });
     await writeFile(pairingFile, phase.startsWith("corrupt") ? "{" : pairing, { mode: 0o600 });
     if (phase === "revoked") {
       await link(join(state, "pairing.json"), join(state, "old-pairing-alias"));
@@ -4440,8 +4441,13 @@ test("重启后只有明确归属的 CLI 绑定可直接监听，无法核对网
       const localRequest = requests(`http://127.0.0.1:${config.port}`);
       assert.equal((await localRequest("/api/health")).status, 200);
       const readHealth = () => readRemote("/api/health", undefined, undefined, { "x-windrose-proxy-secret": profile.proxySecret });
-      if (phase !== "expired" && phase !== "different") await assert.rejects(readHealth(), { code: "ECONNREFUSED" });
-      else assert.equal((await readHealth()).status, 200);
+      if (phase === "expired" || phase === "different" || cancelling) assert.equal((await readHealth()).status, 200);
+      else await assert.rejects(readHealth(), { code: "ECONNREFUSED" });
+      if (cancelling) {
+        const response = await localRequest("/api/remote-pairing");
+        assert.equal(response.status, 200);
+        assert.deepEqual(await response.json(), { state: "cancelling", origin: profile.publicOrigin, committed: false });
+      }
       if (phase === "corrupt-explicit-port") {
         assert.equal((await localRequest("/api/remote-pairing")).status, 503);
         await writeFile(pairingFile, pairing, { mode: 0o600 });

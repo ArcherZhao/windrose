@@ -133,19 +133,24 @@ function readPairing(value: string): Pairing {
   return state;
 }
 
-export async function managedProfileOwner(paths: Paths, profile: Parameters<typeof pairingFingerprint>[0] | undefined) {
+export async function inspectManagedPairing(
+  paths: Paths,
+  profile: Parameters<typeof pairingFingerprint>[0] | undefined,
+): Promise<{ owner: "cli" | "pairing" | "unknown"; cancelUnimported: boolean }> {
   const filename = join(paths.dir, "pairing.json");
+  const cli = { owner: "cli", cancelUnimported: false } as const;
   try {
-    if (!await optionalLstat(filename)) return "cli";
+    if (!await optionalLstat(filename)) return cli;
     await ensureState(paths, false);
     const contents = await privateFile(filename);
     const { id, port, enrollment, state } = readPairing(contents!);
-    if (state === "expired" || state === "cancelled") return "cli";
-    if (!enrollment) return state === "pending-tunnel" ? "unknown" : "cli";
-    if (profile && enrollmentFingerprint({ id, port, enrollment }) !== pairingFingerprint(profile)) return "cli";
-    return state === "pending-tunnel" || state === "ready" || state === "cancelling" ? "pairing" : "unknown";
+    if (state === "expired" || state === "cancelled") return cli;
+    if (!enrollment) return { owner: state === "pending-tunnel" ? "unknown" : "cli", cancelUnimported: state === "cancelling" };
+    if (profile && enrollmentFingerprint({ id, port, enrollment }) !== pairingFingerprint(profile)) return cli;
+    const owner = state === "pending-tunnel" || state === "ready" || state === "cancelling" ? "pairing" : "unknown";
+    return { owner, cancelUnimported: false };
   } catch {
-    return "unknown";
+    return { owner: "unknown", cancelUnimported: false };
   }
 }
 

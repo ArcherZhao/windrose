@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { managedProfileOwner } from "../../scripts/remote-pairing.ts";
+import { inspectManagedPairing } from "../../scripts/remote-pairing.ts";
 import { pairingFingerprint, readPairingRevocation, readPaths } from "../../scripts/remote-runtime.ts";
 import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { loadRemoteConfig } from "../remote-config.ts";
@@ -47,7 +47,8 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
   } catch {
     remoteFailure = "远程配置文件缺失、权限不符或内容无效";
   }
-  const ownership = managedPaths ? await managedProfileOwner(managedPaths, remote) : "cli";
+  const { owner: ownership, cancelUnimported } = managedPaths ? await inspectManagedPairing(managedPaths, remote)
+    : { owner: "cli", cancelUnimported: false };
   if (ownership === "unknown") remoteFailure ??= "无法核对托管配置的网页绑定归属";
   let remoteProfileLoaded = false;
   let proxySecret = process.env.WINDROSE_PROXY_SECRET;
@@ -78,7 +79,7 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
       keyPath: resolve(materialDirectory, "workstation.key"),
     } : undefined;
   const resumePairing = ownership !== "cli";
-  const pairingPaths = resumePairing || !configuredRemote ? managedPaths : undefined;
+  const pairingPaths = resumePairing || cancelUnimported || !configuredRemote ? managedPaths : undefined;
   const manageCliTunnel = useManagedProfile && ownership === "cli";
   const app = createApp(config, {
     proxySecret,
