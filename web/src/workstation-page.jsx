@@ -1754,10 +1754,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   const canCompileContext = contextCapability(bootstrap);
+  const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
   const inboxCount = bootstrap?.memory?.inboxCount;
   const memoryAccess = {
     api, workstation, workstationUuid: bootstrap?.workstationUuid,
     writable: bootstrap?.capabilities?.memoryWrites === true,
+    indexProblem: bootstrap?.memory?.indexProblem,
     findWorkstation: async uuid => {
       const candidates = (selectableWorkstations ?? []).filter(entry => entry.key !== workstation.storageKey(""));
       const matches = (await Promise.allSettled(candidates.map(async entry => {
@@ -2106,7 +2108,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     <>
       <PwaTitlebar target={targetLabel} connection={connection.label} />
       <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} taskId={taskId}
-        onOpenMemory={canCompileContext ? openMemory : undefined} inboxCount={inboxCount}
+        onOpenMemory={canOpenMemory ? openMemory : undefined} inboxCount={inboxCount}
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
@@ -2203,7 +2205,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             </div>}
             {taskError?.taskId === taskId && <div className="notice" role="alert">{taskError.message}</div>}
             {(toolsPage || memoryPage) && dispatchFeedback}
-            {memoryPage ? visible && (canCompileContext && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
+            {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)

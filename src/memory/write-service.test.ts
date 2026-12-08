@@ -783,6 +783,28 @@ test("同一提案引用不同项目名时只保留已核对的项目键", async
   assert.equal(proposal.projectName, undefined);
 });
 
+test("暂停 Dreaming 时保留已提交的复盘请求，恢复后只处理一次", async t => {
+  const { db, identity, project, baseOptions, open } = fixture(t);
+  let requests = 0;
+  const writer = open({ dreaming: { ...baseOptions.dreaming, enabled: true },
+    evidence: after => after === 0 ? [{ revision: 1, projectKey: project.key, text: "已交付",
+      ref: `wr://${identity.workstationUuid}/result/previous#chars=0-3` }] : [],
+    requestDream: async () => { requests++; return { proposals: [] }; },
+  });
+  db.exec("UPDATE memory_dream_state SET requested = 1 WHERE singleton = 1");
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  writer.start({ dream: false });
+  t.mock.timers.tick(2_000);
+  await settle();
+  assert.equal(requests, 0);
+  assert.equal(db.prepare("SELECT requested FROM memory_dream_state").get()?.requested, 1);
+  writer.start();
+  writer.start();
+  await settle();
+  assert.equal(requests, 1);
+  assert.equal(db.prepare("SELECT requested FROM memory_dream_state").get()?.requested, 0);
+});
+
 test("轮询间完成的派发重置 Dreaming 的连续空闲时间", async t => {
   const { db, identity, baseOptions } = fixture(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 5) });

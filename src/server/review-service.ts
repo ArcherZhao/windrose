@@ -12,8 +12,8 @@ import { captureReviewEvidence, type PrivatePathCheck } from "./worktree-snapsho
 type ReviewSource = ReturnType<Store["reviewSource"]>;
 type Options = Omit<ReviewSelection, "toolId"> & { toolId?: string };
 
-export function createReviewService({ config, store, projects, memory, requireTool, toolAvailable, isPrivatePath, onMemoryError }: {
-  config: ServiceConfig; store: Store; projects: ProjectCatalog; memory?: MemoryService;
+export function createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable, isPrivatePath, onMemoryError }: {
+  config: ServiceConfig; store: Store; projects: ProjectCatalog; getMemory: (requireIndex?: boolean) => MemoryService | undefined;
   requireTool: (toolId: string) => Tool; toolAvailable: (tool: Tool) => boolean;
   isPrivatePath: PrivatePathCheck; onMemoryError: (error: unknown) => void;
 }) {
@@ -47,6 +47,8 @@ export function createReviewService({ config, store, projects, memory, requireTo
 
   async function prepare(source: ReviewSource, selected: ReviewSelection, triggerKind: "manual" | "auto",
     focus?: string, context?: ContextOptions) {
+    // Reject explicit context while the index is unavailable, before collecting review evidence.
+    if (triggerKind === "manual" && context) getMemory(true);
     const project = projects.requireActive(source.projectId);
     requireTool(selected.toolId);
     const evidence = await captureReviewEvidence(project.cwd, source.text, source.diffCandidates, source.deliveryEvidence,
@@ -57,6 +59,7 @@ export function createReviewService({ config, store, projects, memory, requireTo
     const input = { project, toolId: selected.toolId, mode: "review" as const, prompt, query: [goal, focus].filter(Boolean).join("\n"),
       taskId: source.taskId, reviewChangedPaths: evidence.changedFiles, context };
     let compiled: CompiledContext | undefined;
+    const memory = getMemory(triggerKind === "manual" && context !== undefined);
     if (memory) {
       try { compiled = memory.compile(input); }
       catch (error) {

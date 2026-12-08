@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { isValidSourceRange } from "../../handoff.ts";
+import type { MemoryIndexRecoveryAction } from "../../memory/index-db.ts";
 import { getProjectIdentity, isUuid4 } from "../../memory/project-key.ts";
 import type { MemoryService } from "../../memory/service.ts";
 import type { ContextOptions } from "../../memory/types.ts";
@@ -19,6 +20,7 @@ export const assignmentPath = (id: string, mode: AssignmentRouteMode) =>
   `/api/tasks/${id}/assignments${mode === "normal" ? "" : `/${mode}`}`;
 const memoryReceiptPath = "/api/memory/write-receipts";
 const memoryAbandonPath = `${memoryReceiptPath}/abandon`;
+const memoryIndexRecoveryPath = "/api/memory/index-recovery";
 export const memoryReadPaths = ["/api/memory/overview", "/api/memory/items", "/api/memory/file", "/api/memory/tasks/:taskId/state",
   "/api/memory/inbox", "/api/memory/evidence", memoryReceiptPath] as const;
 const memoryWritePaths = ["/api/memory/items", "/api/memory/items/:id/supersede", "/api/memory/evidence/clip",
@@ -101,17 +103,33 @@ function clip(store: Store, input: Record<string, unknown>) {
     evidenceRefs: [`wr://${result.workstationUuid}/result/${resultId}#chars=${start}-${end}`] };
 }
 
-export function registerMemoryRoutes(app: FastifyInstance, { actor, store, projects, memory, writer, requireTrustedRead,
-  canWriteRemotely, isClosing, write }: {
-  actor: string; store: Store; projects: ProjectCatalog; memory?: MemoryService; writer?: MemoryWriteService;
+export function registerMemoryRoutes(app: FastifyInstance, { actor, store, projects, getMemory, writer, requireTrustedRead,
+  canWriteRemotely, isLocalRequest, memoryIndexProblem, recoverMemoryIndex, isClosing, write }: {
+  actor: string; store: Store; projects: ProjectCatalog; writer?: MemoryWriteService;
+  getMemory: (requireIndex?: boolean) => MemoryService | undefined;
   requireTrustedRead: (request: FastifyRequest) => void; canWriteRemotely: (request: FastifyRequest) => boolean;
+  isLocalRequest: (request: FastifyRequest) => boolean;
+  memoryIndexProblem: (request: FastifyRequest) => { message: string; canRecover: boolean; recoveryId: string;
+    action?: MemoryIndexRecoveryAction } | undefined;
+  recoverMemoryIndex: (recoveryId: string) => void;
   isClosing: () => boolean;
   write: (request: FastifyRequest, target: string, input: object, action: () => { status: number; body: Record<string, unknown> }) =>
     { status: number; body: Record<string, unknown> };
 }) {
   function activeMemory() {
+    const memory = getMemory(true);
     if (!memory) throw new RequestError(404, "工作机未启用记忆", "MEMORY_DISABLED");
     return memory;
+  }
+
+  function requireLocalRecovery(request: FastifyRequest) {
+    if (!isLocalRequest(request)) {
+      throw new RequestError(403, "请在该工作机的本机工作台修复记忆索引", "MEMORY_INDEX_RECOVERY_LOCAL_ONLY");
+    }
+    if (request.headers.origin !== `http://${request.headers.host}`) {
+      throw new RequestError(403, "请求来源不受信任");
+    }
+    if (!isUuid4(request.headers[expectedWorkstationHeader])) throw new RequestError(400, "需要当前工作机 UUID");
   }
 
   function requireReceiptIdentity(request: FastifyRequest, requestId: unknown, digest: unknown) {
@@ -134,6 +152,9 @@ export function registerMemoryRoutes(app: FastifyInstance, { actor, store, proje
   });
   app.get("/api/memory/overview", request => {
     requireTrustedRead(request);
+    const indexProblem = memoryIndexProblem(request);
+    if (indexProblem) return { workstationUuid: store.memoryIdentity().workstationUuid, indexProblem, writable: false,
+      canReindex: indexProblem.canRecover && isLocalRequest(request) };
     return { ...writer?.overview(), workstationUuid: store.memoryIdentity().workstationUuid, git: activeMemory().git(),
       writable: Boolean(writer?.writable && canWriteRemotely(request)), canReindex: canWriteRemotely(request) };
   });
@@ -199,6 +220,19 @@ export function registerMemoryRoutes(app: FastifyInstance, { actor, store, proje
     return abandonMemoryWrite(store.memoryWriteDatabase(), actor, requestId, digest);
   });
 
+  app.post(memoryIndexRecoveryPath, request => {
+    requireTrustedRead(request);
+    requireLocalRecovery(request);
+    if (isClosing()) throw new RequestError(503, "工作机调度不可用");
+    const input = body(request);
+    if (!isUuid4(input.recoveryId) || Object.keys(input).length !== 1) {
+      throw new RequestError(400, "需要有效的索引恢复标识");
+    }
+    // A completed recovery belongs to the index, independently of the main database's write lock.
+    recoverMemoryIndex(input.recoveryId);
+    return { recovered: true };
+  });
+
   for (const path of memoryWritePaths) {
     app.post<{ Params: Record<string, string> }>(path, async (request, reply) => {
       requireTrustedRead(request);
@@ -208,8 +242,13 @@ export function registerMemoryRoutes(app: FastifyInstance, { actor, store, proje
       const target = path.replace(/:([A-Za-z]+)/g, (_, key: string) => encodeURIComponent(request.params[key]));
       const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       if (path === "/api/memory/reindex") {
+        if (memoryIndexProblem(request)) throw new RequestError(409, "索引需要恢复，请打开本机记忆中心",
+          "MEMORY_INDEX_RECOVERY_REQUIRED");
         const prior = store.commandReplay(actor, requestId, target, input);
-        if (prior) return reply.code(prior.status).send(prior.body);
+        if (prior) {
+          if (prior.body.recovered === true) requireLocalRecovery(request);
+          return reply.code(prior.status).send(prior.body);
+        }
         if (Object.keys(input).length) {
           const invalid = write(request, target, input, () => ({ status: 400, body: { error: "重建索引请求需要空 JSON 对象" } }));
           return reply.code(invalid.status).send(invalid.body);

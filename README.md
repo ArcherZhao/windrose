@@ -38,6 +38,8 @@
 
 在 `windrose.local.json` 中设置 `memory.readOnly: true` 可让其他主库读取同一记忆根，`memory.remoteWrites: false` 可从认证远端关闭记忆写入和重建，`memory.enabled: false` 可关闭记忆。Dreaming 默认关闭。启用时配置 `memory.dreaming` 的 `baseUrl`、`model` 和 `apiKeyEnv`。该凭据仅供工作机调用 Dreaming，工具使用各自的凭据。模型会收到待复盘的有界任务结果，提案在来源工作机审批后才进入项目记忆。
 
+派生索引打不开时，工作台仍可使用普通派发，也可以核对已有记忆写入。打开本机「记忆」按提示操作。索引暂时被占用时，释放占用后点击「重试打开索引」。索引损坏时，点击「备份并重建索引」。Windrose 会先核对归属并保存旧索引及日志，再用任务记录和记忆文件重建。任务主库和记忆原文保留。若归属无法确认，可在配置中把 `memory.indexDatabasePath` 指向独立的空路径，再重启生成新索引。旧文件留作核对。
+
 多机同步时，把记忆根独立建为 Git 仓库并使用私有远端。每台工作机使用独立签出，由操作者提交、拉取和推送。Windrose 将设备本地的 `.windrose-local/` 加入 Git 本地忽略项。任务主库、派生索引和覆盖前备份保存在本机。
 
 Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身份时，在 `projects[]` 中配置独立的 `memoryKey`，也可为明确需要共享记忆的项目配置相同的值。缺少归属证明的旧目录留在原处。Dreaming 只使用交付时已记录项目身份且仍能匹配当前项目的结果。

@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { readFile, stat as fileStat } from "node:fs/promises";
@@ -6,11 +6,12 @@ import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { basename, dirname, resolve } from "node:path";
-import { setImmediate as yieldToRequests } from "node:timers/promises";
+import { setImmediate as yieldToRequests, setTimeout as sleep } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { handoffMaterialByteLimit, isSourceRange } from "../handoff.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
+import { isIndexBusy, MemoryIndexOpenError, MemoryIndexVerificationError } from "../memory/index-db.ts";
 import { MemoryIndexRefresh } from "../memory/indexer.ts";
 import { checkProjectIdentity, getProjectIdentity, isUuid4 } from "../memory/project-key.ts";
 import { MemoryService } from "../memory/service.ts";
@@ -382,12 +383,33 @@ export function createApp(inputConfig: ServiceConfig, options: {
   let projects: ProjectCatalog;
   let history: HistoryReader | null;
   let memory: MemoryService | undefined;
+  let indexFailure: { error: MemoryIndexOpenError; id: string } | undefined;
+  let completedRecoveryId: string | undefined;
   let memoryWriter: MemoryWriteService | undefined;
   let memoryProjectIdentity: (project: Project) => ProjectIdentity | undefined;
   let memoryIdle = () => false;
   const vapidSubject = pushSubject(config, configuredRemote?.origin);
   const fallbackVapidSubject = config.pushVapidSubject === undefined ? undefined : vapidSubject;
   const initialVapidSubject = options.resumePairing ? fallbackVapidSubject : vapidSubject;
+  function openMemory(store: Store, recover = false) {
+    return new MemoryService(effectiveMemory, store, {
+      privatePaths: [...databaseFiles, ...remoteFiles, ...(remoteStateDirectory ? [remoteStateDirectory] : []),
+        ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
+      projects: () => projects.list().filter(project => !project.archived),
+      onError: error => app.log.warn({ err: error }, "无法更新任务工作记忆"),
+      recover,
+    });
+  }
+  function noteIndexFailure(error: MemoryIndexOpenError) {
+    indexFailure = { error, id: randomUUID() };
+    console.warn("记忆索引暂不可用，请打开本机记忆中心查看恢复选项。", error);
+  }
+  function getMemory(requireIndex = false) {
+    if (requireIndex && indexFailure) {
+      throw new RequestError(503, "记忆索引暂不可用，请打开记忆中心查看恢复选项", "MEMORY_INDEX_UNAVAILABLE");
+    }
+    return memory;
+  }
   try {
     openedStore = new Store(databasePath, initialVapidSubject !== undefined, options.resumePairing);
     projects = new ProjectCatalog(config.projects, openedStore);
@@ -404,12 +426,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
     memoryProjectIdentity = effectiveMemory.enabled ? verifiedProjectIdentity : projectIdentity;
     if (effectiveMemory.enabled) {
       const reviewIds = new Set(effectiveMemory.dreaming.reviewProjectIds);
-      memory = new MemoryService(effectiveMemory, store, {
-        privatePaths: [...databaseFiles, ...remoteFiles, ...(remoteStateDirectory ? [remoteStateDirectory] : []),
-          ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
-        projects: () => projects.list().filter(project => !project.archived),
-        onError: error => app.log.warn({ err: error }, "无法更新任务工作记忆"),
-      });
+      try { memory = openMemory(store); }
+      catch (error) {
+        if (!(error instanceof MemoryIndexOpenError)) throw error;
+        noteIndexFailure(error);
+      }
       memoryWriter = new MemoryWriteService({
         db: store.memoryWriteDatabase(), root: effectiveMemory.root, backupRoot: effectiveMemory.backupsPath, identity,
         readOnly: effectiveMemory.readOnly || (databasePath === ":memory:" &&
@@ -485,7 +506,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
   let candidateSweep: NodeJS.Timeout | undefined;
   let memorySweep: NodeJS.Timeout | undefined;
-  const reviews = createReviewService({ config, store, projects, memory, requireTool, toolAvailable: available,
+  const reviews = createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable: available,
     isPrivatePath: isPrivateWorkstationFile,
     onMemoryError: error => app.log.warn({ err: error }, "无法编译审稿记忆上下文"),
   });
@@ -499,7 +520,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     },
   });
   const { assignments: live, schedule } = dispatch;
-  memoryIdle = () => recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
+  memoryIdle = () => Boolean(memory) && recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
 
@@ -767,11 +788,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
         return reply.code(413).send({ error: `截图不能超过 ${inputImageByteLimit / 1024} KiB，请裁剪或选择较小文件` });
       }
     }
-    const status = error instanceof RequestError ? error.status : isBusy(error) ? 503 : error.statusCode ?? 500;
-    const relayError = isLocalWorkstationRoute(route) && error instanceof RequestError && error.errorCode;
-    if (status >= 500 && !relayError) app.log.error(error);
+    const status = error instanceof RequestError ? error.status : isBusy(error) || isIndexBusy(error) ? 503 : error.statusCode ?? 500;
+    const publicError = error instanceof RequestError &&
+      (error.errorCode === "MEMORY_INDEX_UNAVAILABLE" || isLocalWorkstationRoute(route) && error.errorCode);
+    if (status >= 500 && !publicError) app.log.error(error);
     return reply.code(status).send({
-      error: status >= 500 && !relayError ? "工作机服务处理失败" : error.message,
+      error: status >= 500 && !publicError ? "工作机服务处理失败" : error.message,
       ...(error instanceof RequestError && error.errorCode ? { errorCode: error.errorCode } : {}),
     });
   });
@@ -792,8 +814,73 @@ export function createApp(inputConfig: ServiceConfig, options: {
   function canApprove(request: FastifyRequest) {
     return approvalEnabled() && remoteRequests.get(request.raw) === activeRemote;
   }
+  function isLocalRequest(request: FastifyRequest) {
+    return !remoteRequests.has(request.raw);
+  }
   function canWriteMemoryRemotely(request: FastifyRequest) {
-    return !remoteRequests.has(request.raw) || memoryConfig.remoteWrites;
+    return isLocalRequest(request) || memoryConfig.remoteWrites;
+  }
+  function memoryIndexProblem(request: FastifyRequest) {
+    if (!indexFailure) return;
+    const { action, canRecover } = indexFailure.error;
+    const message = !canRecover ? "暂时无法安全重建记忆索引。请在本机核对启动日志及 memory.indexDatabasePath。也可将该配置指向新的空路径，再重启工作台。"
+      : !isLocalRequest(request) ? "记忆索引暂不可用。请在该工作机的本机工作台打开记忆中心进行恢复。"
+        : action === "reopen" ? "记忆索引暂时无法打开。处理占用或文件权限后，可在这里重新打开索引。"
+          : "记忆索引暂不可用。可以在这里备份旧索引并重建。";
+    return { message, canRecover, recoveryId: indexFailure.id, ...(action ? { action } : {}) };
+  }
+  function startMemorySweep() {
+    if (!memory || memorySweep) return;
+    memorySweep = setInterval(() => {
+      if (closing) return;
+      void memory?.reconcileInBackground().catch(error => {
+        app.log.warn({ err: error }, "无法更新派生记忆索引");
+      });
+    }, memoryReconcileMs).unref();
+  }
+  function recoverMemoryIndex(recoveryId: string) {
+    if (!indexFailure && completedRecoveryId === recoveryId) return;
+    if (indexFailure?.id !== recoveryId) {
+      throw new RequestError(409, "索引状态已变化，请刷新后重新确认", "MEMORY_INDEX_RECOVERY_STALE");
+    }
+    const blocked = () => new RequestError(409, "无法安全恢复索引，请改用独立的空索引路径后重启工作台",
+      "MEMORY_INDEX_RECOVERY_BLOCKED");
+    const { action } = indexFailure.error;
+    if (!action) throw blocked();
+    let candidate: MemoryService | undefined;
+    try {
+      candidate = openMemory(store, action === "rebuild");
+      if (action === "rebuild") candidate.reindex();
+      else candidate.reconcile();
+    } catch (error) {
+      candidate?.close();
+      console.warn("无法恢复派生记忆索引。", error);
+      if (error instanceof MemoryIndexVerificationError) {
+        indexFailure = { error, id: recoveryId };
+        throw blocked();
+      }
+      if (error instanceof MemoryIndexOpenError && error.action === "rebuild" && action !== "rebuild") {
+        noteIndexFailure(error);
+        throw new RequestError(409, "索引状态已变化，请刷新后重新确认", "MEMORY_INDEX_RECOVERY_STALE");
+      }
+      throw new RequestError(503, "记忆索引恢复未完成，请查看本机启动日志后重试", "MEMORY_INDEX_UNAVAILABLE");
+    }
+    memory = candidate;
+    indexFailure = undefined;
+    completedRecoveryId = recoveryId;
+    memoryWriter?.start();
+    startMemorySweep();
+  }
+
+  async function reconcileMemoryAtStartup() {
+    // Only index-side locks are retryable here. A failure from the authoritative store stays fatal.
+    for (const backoff of [50, 150]) {
+      if (closing) return;
+      try { memory?.reconcile(); return; }
+      catch (error) { if (!(error instanceof MemoryIndexOpenError) || !isIndexBusy(error)) throw error; }
+      await sleep(backoff);
+    }
+    if (!closing) memory?.reconcile();
   }
   function write(request: FastifyRequest, target: string, input: object, action: () => {
     status: number; body: Record<string, unknown>;
@@ -927,7 +1014,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
-      ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } } : {}),
+      ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } }
+        : indexFailure ? { memory: { inboxCount: 0, indexProblem: memoryIndexProblem(request) } } : {}),
       reviewDefaults: reviews.defaults(),
       projectManagement: canManageProjects(request),
       handoffMaterials: true,
@@ -1376,6 +1464,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   function contextFreezer(project: Project, toolId: string, instruction: string, context: ContextOptions,
     preview: boolean, fileReferenceInput?: FileReferenceInput): FreezeContext {
     return draft => {
+      const memory = getMemory(true);
       if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
       let compiled;
       try {
@@ -1601,7 +1690,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   app.post(contextPreviewPath, async request => {
     requireTrustedRead(request);
-    if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
+    if (!getMemory(true)) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
     const { target, input, view = "full" } = body(request);
     if (view !== "full" && view !== "summary") throw new RequestError(400, "无效的上下文预览视图");
     const route = text(target, "target", 256);
@@ -1620,8 +1709,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
     replay: (request, target, input) =>
       store.commandReplay(actor, text(request.headers["idempotency-key"], "Idempotency-Key", 128), target, input),
   });
-  registerMemoryRoutes(app, { actor, store, projects, memory, writer: memoryWriter, requireTrustedRead,
-    canWriteRemotely: canWriteMemoryRemotely, isClosing: () => closing, write });
+  registerMemoryRoutes(app, { actor, store, projects, getMemory, writer: memoryWriter, requireTrustedRead,
+    isLocalRequest, memoryIndexProblem, recoverMemoryIndex, canWriteRemotely: canWriteMemoryRemotely,
+    isClosing: () => closing, write });
 
   app.post<{ Params: { id: string } }>("/api/assignments/:id/cancel", async (request, reply) => {
     const { id } = request.params;
@@ -1698,8 +1788,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
     try {
       await retryBusy(() => { if (!closing) store.recover(); });
       if (!closing) {
-        memory?.reconcile();
-        await memoryWriter?.start();
+        try { await reconcileMemoryAtStartup(); }
+        catch (error) {
+          if (!(error instanceof MemoryIndexOpenError)) throw error;
+          memory?.close();
+          memory = undefined;
+          noteIndexFailure(error);
+        }
+        if (!closing) await memoryWriter?.start({ dream: Boolean(memory) });
       }
       if (!closing) {
         recovered = true;
@@ -1708,12 +1804,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
             app.log.warn({ err: error }, "无法清理到期差异片段");
           });
         }, candidateSweepMs).unref();
-        if (memory) memorySweep = setInterval(() => {
-          if (closing) return;
-          void memory.reconcileInBackground().catch(error => {
-            app.log.warn({ err: error }, "无法更新派生记忆索引");
-          });
-        }, memoryReconcileMs).unref();
+        startMemorySweep();
         push.wake();
         schedule();
         dispatch.scheduleAutoReviews();

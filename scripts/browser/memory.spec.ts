@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect } from "@playwright/test";
@@ -749,6 +749,111 @@ for (const kind of ["记忆摘录", "上下文派发"]) {
     await page.unrouteAll({ behavior: "wait" });
   });
 }
+
+test.describe("派生索引恢复", () => {
+  test.use({ workstationMode: "memory-recovery" });
+
+  test("本机通过记忆页修复带 WAL 的损坏索引，其他已打开页面同步恢复", async ({ page, context, request, workstation }) => {
+    const { origin, memoryRoot } = workstation;
+    const rulesPath = join(memoryRoot, "system", "USER.md");
+    const rules = await readFile(rulesPath);
+    expect((await request.get(`${origin}/api/health`)).ok()).toBe(true);
+    const otherTab = await context.newPage();
+    await otherTab.goto(`${origin}/?memory`);
+    await expect(otherTab.getByRole("button", { name: "备份并重建索引" })).toBeVisible();
+    await page.goto(`${origin}/?memory`);
+    await expect(page.getByRole("heading", { name: "记忆索引暂不可用" })).toBeVisible();
+    await page.getByRole("button", { name: "备份并重建索引" }).click();
+    await expect(page.getByText("索引已重建，记忆搜索已恢复。")).toBeVisible();
+    await expect(page.getByRole("button", { name: "USER.md" })).toBeVisible();
+    const bootstrap = await (await request.get(`${origin}/api/bootstrap`)).json();
+    expect(bootstrap.capabilities.contextCompiler).toBe(true);
+    expect(await readFile(rulesPath)).toEqual(rules);
+    await otherTab.bringToFront();
+    await otherTab.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(otherTab.getByRole("button", { name: "USER.md" })).toBeVisible();
+    await expect(otherTab.getByRole("button", { name: "备份并重建索引" })).toHaveCount(0);
+  });
+
+  test("索引故障期间仍能查原写入回执和结束核对", async ({ page, request, workstation }) => {
+    const { origin } = workstation;
+    const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+    const path = "/api/memory/evidence/clip";
+    const retry = { taskId: "task-id", resultId: "result-id", candidateId: "candidate-id" };
+    const digest = createHash("sha256").update(JSON.stringify(["POST", path, retry])).digest("hex");
+    const pendingKey = `windrose.memory.pending.${workstationUuid}.${digest}`;
+    await page.addInitScript(({ pendingKey, path, retry }) => {
+      localStorage.setItem(pendingKey, JSON.stringify({ path, key: "pending-clip", retry }));
+    }, { pendingKey, path, retry });
+    await page.goto(`${origin}/?memory`);
+    const pending = page.getByRole("region", { name: "待核对记忆写入" });
+    await expect(pending.getByRole("button", { name: "用原引用重试摘录" })).toHaveCount(0);
+    await pending.getByRole("button", { name: "查询原回执" }).click();
+    await expect(pending.getByRole("status")).toContainText("尚无最终回执");
+    page.once("dialog", dialog => dialog.accept());
+    await pending.getByRole("button", { name: "结束核对" }).click();
+    await expect(pending.getByRole("status")).toContainText("原请求未受理，已结束核对");
+    expect(await page.evaluate(key => localStorage.getItem(key), pendingKey)).toBeNull();
+  });
+});
+
+test("引导重建失败后可重试，成功后恢复文件搜索", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  const recoveryId = randomUUID();
+  const indexProblem = { message: "记忆索引损坏。任务仍可使用。", canRecover: true, recoveryId, action: "rebuild" };
+  let broken = false;
+  let failed = true;
+  const attempts: string[] = [];
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route("**/api/bootstrap", async route => {
+    if (!broken) return route.continue();
+    const response = await route.fetch();
+    const { capabilities, memory, ...data } = await response.json();
+    const { contextCompiler, memoryWrites, ...available } = capabilities;
+    await route.fulfill({ response, json: { ...data, capabilities: available, memory: { ...memory, indexProblem } } });
+  });
+  await page.route("**/api/memory/overview", async route => {
+    if (!broken) return route.continue();
+    await route.fulfill({ json: { writable: false, indexProblem, canReindex: true } });
+  });
+  await page.route("**/api/memory/index-recovery", async route => {
+    attempts.push(route.request().postDataJSON().recoveryId);
+    expect(route.request().headers()["idempotency-key"]).toBeUndefined();
+    if (failed) {
+      failed = false;
+      started.resolve();
+      await release.promise;
+      return route.fulfill({ status: 503, json: { error: "请检查索引文件权限后重试。" } });
+    }
+    broken = false;
+    await route.fulfill({ json: { recovered: true } });
+  });
+  try {
+    await page.goto(origin);
+    await page.getByRole("link", { name: "记忆", exact: true }).click();
+    await expect(page.getByRole("button", { name: "USER.md" })).toBeVisible();
+    broken = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    const repair = page.getByRole("button", { name: "备份并重建索引" });
+    await expect(page.getByRole("heading", { name: "记忆索引暂不可用" })).toBeVisible();
+    await expect(repair).toBeEnabled();
+    expect(attempts).toHaveLength(0);
+    await repair.click();
+    await started.promise;
+    await expect(repair).toBeDisabled();
+    release.resolve();
+    await expect(page.getByText("请检查索引文件权限后重试。")).toBeVisible();
+    await repair.click();
+    await expect(page.getByText("索引已重建，记忆搜索已恢复。")).toBeVisible();
+    await expect(page.getByRole("button", { name: "USER.md" })).toBeVisible();
+    expect(attempts).toEqual([recoveryId, recoveryId]);
+    expect(await page.evaluate(() => Object.values(localStorage).some(value => value.includes("/api/memory/index-recovery"))))
+      .toBe(false);
+  } finally {
+    release.resolve();
+  }
+});
 
 test("缺少 Map.groupBy 仍按正文搜索，点击文件时才读取完整正文", async ({ page, workstation }) => {
   const { origin } = workstation;

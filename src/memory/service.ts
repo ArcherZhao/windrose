@@ -22,12 +22,12 @@ export class MemoryService {
   private readonly options: { privatePaths?: string[]; projects?: () => MemoryProject[]; onError?: (error: unknown) => void };
 
   constructor(config: EffectiveMemoryConfig, source: MemorySource, options: {
-    privatePaths?: string[]; projects?: () => MemoryProject[]; onError?: (error: unknown) => void;
+    privatePaths?: string[]; projects?: () => MemoryProject[]; onError?: (error: unknown) => void; recover?: boolean;
   } = {}) {
     this.config = config;
     this.source = source;
     this.options = options;
-    this.index = openMemoryIndex(config, source.memoryIdentity(), options.privatePaths);
+    this.index = openMemoryIndex(config, source.memoryIdentity(), options.privatePaths, { recover: options.recover });
     try {
       this.indexer = new MemoryIndexer(this.index.db, config.root, source);
     } catch (error) {

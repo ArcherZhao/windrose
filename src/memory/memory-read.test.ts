@@ -17,6 +17,7 @@ import { effectiveMemoryConfig, readMemoryConfig } from "./config.ts";
 import { createContextSnapshotCompiler } from "./context-compiler.ts";
 import { indexTempPrefix, isMemoryPrivateFile, readGit } from "./fs-store.ts";
 import { openMemoryIndex } from "./index-db.ts";
+import { corruptMemoryIndexBaseWithWal } from "./index-db.test-fixture.ts";
 import { MemoryIndexer } from "./indexer.ts";
 import { canonicalOrigin, getProjectIdentity } from "./project-key.ts";
 import { retrieveMemory } from "./retriever.ts";
@@ -113,6 +114,60 @@ test("派生索引重建检查文件身份，互斥锁持续到关闭", t => {
   assert.equal(readFileSync(target, "utf8"), "外部文件");
   rmSync(target);
   renameSync(prior, target);
+});
+
+test("派生索引基文件损坏时按 WAL 核对归属，显式恢复备份原文件并验证新基文件", t => {
+  const { config, identity } = setup(t, true);
+  const target = config.indexDatabasePath;
+  openMemoryIndex(config, identity).close();
+  corruptMemoryIndexBaseWithWal(target);
+  const base = readFileSync(target);
+  const wal = readFileSync(target + "-wal");
+  assert.throws(() => openMemoryIndex(config, identity), error => {
+    const failure = error as Error & { canRecover?: boolean; cause?: { errcode?: number } };
+    return failure.canRecover === true && failure.cause?.errcode === 11;
+  });
+  assert.deepEqual(readFileSync(target), base);
+  assert.deepEqual(readFileSync(target + "-wal"), wal);
+  const recovered = openMemoryIndex(config, identity, [], { recover: true });
+  try {
+    assert.ok(recovered.backupName);
+    const backup = join(config.backupsPath, recovered.backupName, "index.sqlite");
+    assert.deepEqual(readFileSync(backup), base);
+    assert.deepEqual(readFileSync(backup + "-wal"), wal);
+    assert.equal(isMemoryPrivateFile([config], backup), true);
+    recovered.validate();
+  } finally { recovered.close(); }
+  openMemoryIndex(config, identity).close();
+});
+
+test("恢复请求拒绝移动或写入外部主库的派生索引，即使 WAL 副本完整", t => {
+  const { config, identity } = setup(t, true);
+  const target = config.indexDatabasePath;
+  openMemoryIndex(config, { ...identity, dbUuid: randomUUID() }).close();
+  corruptMemoryIndexBaseWithWal(target);
+  const base = readFileSync(target);
+  const wal = readFileSync(target + "-wal");
+  assert.throws(() => openMemoryIndex(config, identity, [], { recover: true }), /归属/);
+  assert.deepEqual(readFileSync(target), base);
+  assert.deepEqual(readFileSync(target + "-wal"), wal);
+});
+
+test("派生索引备份目录不可用时保留原索引和 WAL，修正后可重试", t => {
+  const { config, identity } = setup(t, true);
+  const target = config.indexDatabasePath;
+  openMemoryIndex(config, identity).close();
+  corruptMemoryIndexBaseWithWal(target);
+  const base = readFileSync(target);
+  const wal = readFileSync(target + "-wal");
+  writeFileSync(config.backupsPath, "现有文件");
+  assert.throws(() => openMemoryIndex(config, identity, [], { recover: true }));
+  assert.equal(readFileSync(config.backupsPath, "utf8"), "现有文件");
+  assert.deepEqual(readFileSync(target), base);
+  assert.deepEqual(readFileSync(target + "-wal"), wal);
+  rmSync(config.backupsPath);
+  const recovered = openMemoryIndex(config, identity, [], { recover: true });
+  try { assert.ok(recovered.backupName); } finally { recovered.close(); }
 });
 
 test("开发态隔离、静态路径守卫保护记忆根、边车、临时目录和文件别名", t => {

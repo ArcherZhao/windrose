@@ -1,6 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { listMemoryDirectories, listMemoryFiles, readMemoryFile, unchangedMemoryFile } from "./fs-store.ts";
+import { runIndexSql } from "./index-db.ts";
 import { projectTaskWorkingState, visibleTaskWorkingState, type ProjectedTaskWorkingState } from "./l1-projector.ts";
 import { memoryMarkdownPath, parseIntentions, parseMemoryMarkdown, parseMemoryRelations } from "./markdown-store.ts";
 import { checkProjectIdentity } from "./project-key.ts";
@@ -99,8 +100,14 @@ function artifactKey(item: MemoryItem) {
 
 function transaction(db: DatabaseSync, callback: () => void) {
   if (db.isTransaction) { callback(); return; }
-  db.exec("BEGIN IMMEDIATE");
-  try { callback(); db.exec("COMMIT"); } catch (error) { db.exec("ROLLBACK"); throw error; }
+  runIndexSql(() => db.exec("BEGIN IMMEDIATE"));
+  try {
+    callback();
+    runIndexSql(() => db.exec("COMMIT"));
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 export class MemoryIndexRefresh extends Error {
@@ -120,10 +127,10 @@ export class MemoryIndexer {
     this.db = privateDb;
     this.root = root;
     this.source = source;
-    const layout = Number(this.db.prepare("PRAGMA user_version").get()?.user_version);
+    const layout = Number(runIndexSql(() => this.db.prepare("PRAGMA user_version").get())?.user_version);
     if (layout < 2) {
       // Previous FTS records had independently assigned rowids and L1 may have mislabelled revisions.
-      transaction(this.db, () => this.db.exec(`
+      transaction(this.db, () => runIndexSql(() => this.db.exec(`
         DROP TABLE IF EXISTS memory_index_rows;
         ${artifactSchema}
         DELETE FROM memory_fts_code;
@@ -131,14 +138,14 @@ export class MemoryIndexer {
         DELETE FROM task_working_state;
         DELETE FROM indexed_task_revisions;
         PRAGMA user_version = 3;
-      `));
+      `)));
     } else {
-      this.db.exec(artifactSchema);
-      if (layout < 3) transaction(this.db, () => this.db.exec(`
+      runIndexSql(() => this.db.exec(artifactSchema));
+      if (layout < 3) transaction(this.db, () => runIndexSql(() => this.db.exec(`
         DELETE FROM task_working_state;
         DELETE FROM indexed_task_revisions;
         PRAGMA user_version = 3;
-      `));
+      `)));
     }
   }
 
@@ -287,10 +294,10 @@ export class MemoryIndexer {
   }
 
   private synchronize(rows: IndexedRow[], scope: string | undefined, deferIndexWrites: boolean) {
-    const existing = this.db.prepare(`
+    const existing = runIndexSql(() => this.db.prepare(`
       SELECT id AS rowid, key, dev, ino, ctime_ns AS ctimeNs, mtime_ns AS mtimeNs, size, sha256 AS etag
       FROM memory_index_rows WHERE scope IN ('global', ?)
-    `).all(scope ?? "") as { rowid: number; key: string; dev: string; ino: string; ctimeNs: string; mtimeNs: string;
+    `).all(scope ?? "")) as { rowid: number; key: string; dev: string; ino: string; ctimeNs: string; mtimeNs: string;
       size: number; etag: string }[];
     const original = new Map(existing.map(row => [row.key, row]));
     const incoming = new Map(rows.map(row => [row.key, row]));
@@ -301,7 +308,7 @@ export class MemoryIndexer {
         before.mtimeNs !== file.mtimeNs || before.size !== file.size || before.etag !== file.etag;
     });
     if (!removed.length && !changed.length) return;
-    const apply = () => transaction(this.db, () => {
+    const apply = () => transaction(this.db, () => runIndexSql(() => {
       const deleteItem = this.db.prepare("DELETE FROM memory_index_rows WHERE rowid = ?");
       const deleteCode = this.db.prepare("DELETE FROM memory_fts_code WHERE rowid = ?");
       const deleteCjk = this.db.prepare("DELETE FROM memory_fts_cjk WHERE rowid = ?");
@@ -334,7 +341,7 @@ export class MemoryIndexer {
         addCode.run(rowid, key, item.scope, item.title, item.body, paths);
         addCjk.run(rowid, key, item.scope, ...segmented);
       }
-    });
+    }));
     if (deferIndexWrites) throw new MemoryIndexRefresh(apply);
     apply();
   }
@@ -383,24 +390,26 @@ export class MemoryIndexer {
   }
 
   projectTask(taskId: string, revision = this.source.memoryTaskRevision(taskId)) {
-    const indexed = this.db.prepare("SELECT revision FROM indexed_task_revisions WHERE task_id = ?").get(taskId)?.revision ?? null;
+    const indexed = runIndexSql(() => this.db.prepare("SELECT revision FROM indexed_task_revisions WHERE task_id = ?")
+      .get(taskId))?.revision ?? null;
     if (indexed === revision) return;
     const current = revision === null ? null : this.source.memoryTask(taskId);
-    transaction(this.db, () => {
+    const state = current ? projectTaskWorkingState(current, this.source.memoryIdentity().workstationUuid) : undefined;
+    transaction(this.db, () => runIndexSql(() => {
       if (current) {
-        const state = projectTaskWorkingState(current, this.source.memoryIdentity().workstationUuid);
         this.db.prepare("INSERT OR REPLACE INTO task_working_state VALUES (?, ?)").run(taskId, JSON.stringify(state));
         this.db.prepare("INSERT OR REPLACE INTO indexed_task_revisions VALUES (?, ?)").run(taskId, current.revision);
       } else {
         this.db.prepare("DELETE FROM task_working_state WHERE task_id = ?").run(taskId);
         this.db.prepare("DELETE FROM indexed_task_revisions WHERE task_id = ?").run(taskId);
       }
-    });
+    }));
   }
 
   reconcile() {
-    const existing = new Map((this.db.prepare("SELECT task_id AS taskId, revision FROM indexed_task_revisions")
-      .all() as { taskId: string; revision: number }[]).map(row => [row.taskId, row.revision]));
+    const indexed = runIndexSql(() => this.db.prepare("SELECT task_id AS taskId, revision FROM indexed_task_revisions")
+      .all()) as { taskId: string; revision: number }[];
+    const existing = new Map(indexed.map(row => [row.taskId, row.revision]));
     const current = this.source.memoryTaskRevisions();
     for (const { taskId, revision } of current) {
       if (existing.get(taskId) !== revision) this.projectTask(taskId, revision);
@@ -417,13 +426,13 @@ export class MemoryIndexer {
   rebuild(identities: ProjectIdentity[] = []) {
     this.sources.clear();
     transaction(this.db, () => {
-      this.db.exec(`
+      runIndexSql(() => this.db.exec(`
         DELETE FROM memory_fts_code;
         DELETE FROM memory_fts_cjk;
         DELETE FROM memory_index_rows;
         DELETE FROM task_working_state;
         DELETE FROM indexed_task_revisions;
-      `);
+      `));
       this.reconcile();
       this.readProjects(identities);
     });

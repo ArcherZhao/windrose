@@ -3,7 +3,7 @@ import ChevronRight from "lucide-react/icons/chevron-right";
 import { isValidSourceRange } from "../../src/handoff.ts";
 import { MemoryEvidence } from "./context-inspector.jsx";
 import { TextPages } from "./handoff-preview.jsx";
-import { abandonPendingMemoryWrite, checkMemoryWrite, memoryPendingChanged, pendingMemoryWrites, retryPendingMemoryWrite,
+import { abandonPendingMemoryWrite, checkMemoryWrite, expectedWorkstationHeader, memoryPendingChanged, pendingMemoryWrites, retryPendingMemoryWrite,
   useMemoryResource, writeMemory } from "./memory-client.js";
 import "./memory.css";
 
@@ -16,7 +16,7 @@ function LoadState({ result, onRetry }) {
     {onRetry && <button type="button" className="quiet" onClick={onRetry}>重新读取</button>}</div>;
 }
 
-function useMemoryWrite(access, changed) {
+function useMemoryWrite(access, changed, { onFailure, send = writeMemory } = {}) {
   const [notice, setNotice] = useState(null);
   const inFlight = useRef(false);
   async function write(path, body, success) {
@@ -24,12 +24,13 @@ function useMemoryWrite(access, changed) {
     inFlight.current = true;
     setNotice({ pending: true });
     try {
-      const result = await writeMemory(access, path, body);
+      const result = await send(access, path, body);
       setNotice({ text: typeof success === "function" ? success(result) : success });
       changed();
       return result;
     } catch (error) {
       setNotice({ error: error.message });
+      onFailure?.();
       return null;
     } finally {
       inFlight.current = false;
@@ -38,7 +39,15 @@ function useMemoryWrite(access, changed) {
   return { write, notice, pending: notice?.pending === true };
 }
 
-function PendingMemoryWrites({ access, changed }) {
+function requestIndexRecovery(access, path, input) {
+  return access.api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", [expectedWorkstationHeader]: access.workstationUuid },
+    body: JSON.stringify(input),
+  });
+}
+
+function PendingMemoryWrites({ access, changed, canRetry }) {
   const [pending, setPending] = useState(() => pendingMemoryWrites(access));
   const [notice, setNotice] = useState(null);
   const busy = useRef(false);
@@ -93,7 +102,7 @@ function PendingMemoryWrites({ access, changed }) {
       <ul className="memory-items">{pending.map(record => <li className="memory-row" key={record.key}>
         <code>{record.path}</code>
         <button type="button" className="quiet" disabled={notice?.pending} onClick={() => void reconcile(record, "check")}>查询原回执</button>
-        {record.retry ? <button type="button" className="quiet" disabled={notice?.pending}
+        {record.retry && canRetry ? <button type="button" className="quiet" disabled={notice?.pending}
           onClick={() => void reconcile(record, "retry")}>用原引用重试摘录</button> :
           <button type="button" className="quiet" disabled={notice?.pending} onClick={() => {
             if (window.confirm("结束核对？已受理的操作会保留，未受理的原请求将结束。")) void reconcile(record, "abandon");
@@ -652,27 +661,49 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemo
   });
   const { tab, visited } = view;
   const [revision, setRevision] = useState(0);
-  const overview = useMemoryResource(memoryAccess.api, "/api/memory/overview", revision);
+  const startupProblem = memoryAccess.indexProblem;
+  const overviewRevision = JSON.stringify([revision, startupProblem?.recoveryId, startupProblem?.canRecover, startupProblem?.action]);
+  const overview = useMemoryResource(memoryAccess.api, "/api/memory/overview", overviewRevision);
+  const indexProblem = overview?.data ? overview.data.indexProblem : startupProblem;
   const writable = overview?.data?.writable ?? memoryAccess.writable;
   function changed() {
     setRevision(value => value + 1);
     onMemoryChange();
   }
+  const recovery = useMemoryWrite(memoryAccess, changed, { onFailure: changed, send: requestIndexRecovery });
+  const recoveryAttempt = useRef(null);
   return <div className="memory-center">
-    <PendingMemoryWrites access={memoryAccess} changed={changed} />
-    <nav aria-label="记忆中心栏目" className="memory-tabs">
-      {Object.entries(sections).filter(([key]) => key !== "clip" || writable).map(([key, label]) =>
-        <button type="button" className={`quiet${tab === key ? " is-current" : ""}`} aria-pressed={tab === key}
-          key={key} onClick={() => setView({ tab: key, visited: new Set([...visited, key]) })}>{label}</button>)}
-    </nav>
-    {visited.has("files") && <div hidden={tab !== "files"}><MemoryFiles access={memoryAccess} writable={writable}
-      projects={projects} revision={revision} changed={changed} /></div>}
-    {visited.has("inbox") && <div hidden={tab !== "inbox"}><MemoryInbox access={memoryAccess} writable={writable}
-      revision={revision} inboxCount={inboxCount} changed={changed} selectedProposal={selectedProposal} /></div>}
-    {visited.has("task") && <div hidden={tab !== "task"}><MemoryWorkingState access={memoryAccess} tasks={tasks}
-      revision={revision} changed={changed} /></div>}
-    {visited.has("clip") && writable && <div hidden={tab !== "clip"}><MemoryClip access={memoryAccess} tasks={tasks} changed={changed} /></div>}
-    {visited.has("maintenance") && <div hidden={tab !== "maintenance"}><MemoryMaintenance result={overview} access={memoryAccess}
-      writable={writable} changed={changed} /></div>}
+    <PendingMemoryWrites access={memoryAccess} changed={changed} canRetry={!indexProblem} />
+    {indexProblem ? <section aria-labelledby="memory-index-recovery">
+      <h3 id="memory-index-recovery">记忆索引暂不可用</h3>
+      <p role="alert">{indexProblem.message}</p>
+      {overview?.data?.canReindex === true && indexProblem.recoveryId && <>
+        {indexProblem.action === "rebuild" && <p>重建会先保留旧索引和日志，再从任务记录和记忆文件生成新索引。</p>}
+        <button type="button" className="quiet" disabled={recovery.pending}
+          onClick={() => {
+            recoveryAttempt.current = indexProblem.recoveryId;
+            void recovery.write("/api/memory/index-recovery", { recoveryId: indexProblem.recoveryId },
+              indexProblem.action === "rebuild" ? "索引已重建，记忆搜索已恢复。" : "记忆索引已恢复。");
+          }}>{indexProblem.action === "rebuild" ? "备份并重建索引" : "重试打开索引"}</button>
+      </>}
+      <LoadState result={overview} onRetry={changed} />
+      {recoveryAttempt.current === indexProblem.recoveryId && <WriteNotice notice={recovery.notice} />}
+    </section> : <>
+      {recovery.notice?.text && <WriteNotice notice={recovery.notice} />}
+      <nav aria-label="记忆中心栏目" className="memory-tabs">
+        {Object.entries(sections).filter(([key]) => key !== "clip" || writable).map(([key, label]) =>
+          <button type="button" className={`quiet${tab === key ? " is-current" : ""}`} aria-pressed={tab === key}
+            key={key} onClick={() => setView({ tab: key, visited: new Set([...visited, key]) })}>{label}</button>)}
+      </nav>
+      {visited.has("files") && <div hidden={tab !== "files"}><MemoryFiles access={memoryAccess} writable={writable}
+        projects={projects} revision={revision} changed={changed} /></div>}
+      {visited.has("inbox") && <div hidden={tab !== "inbox"}><MemoryInbox access={memoryAccess} writable={writable}
+        revision={revision} inboxCount={inboxCount} changed={changed} selectedProposal={selectedProposal} /></div>}
+      {visited.has("task") && <div hidden={tab !== "task"}><MemoryWorkingState access={memoryAccess} tasks={tasks}
+        revision={revision} changed={changed} /></div>}
+      {visited.has("clip") && writable && <div hidden={tab !== "clip"}><MemoryClip access={memoryAccess} tasks={tasks} changed={changed} /></div>}
+      {visited.has("maintenance") && <div hidden={tab !== "maintenance"}><MemoryMaintenance result={overview} access={memoryAccess}
+        writable={writable} changed={changed} /></div>}
+    </>}
   </div>;
 }

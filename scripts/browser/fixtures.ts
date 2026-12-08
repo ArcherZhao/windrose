@@ -5,7 +5,11 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as base } from "@playwright/test";
 import { build } from "vite";
+import { effectiveMemoryConfig, readMemoryConfig } from "../../src/memory/config.ts";
+import { corruptMemoryIndexBaseWithWal } from "../../src/memory/index-db.test-fixture.ts";
+import { openMemoryIndex } from "../../src/memory/index-db.ts";
 import { createApp } from "../../src/server/main.ts";
+import { Store } from "../../src/server/store.ts";
 
 export const projectId = "browser";
 export const toolId = "fixture";
@@ -62,7 +66,7 @@ const forkFixtureSource = `
   }
 `;
 
-type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "review";
+type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "memory-recovery" | "review";
 type Workstation = {
   origin: string;
   databasePath: string;
@@ -98,14 +102,23 @@ export const test = base.extend<{
     const timelineFixture = workstationMode === "timeline";
     const defaultToolFixture = workstationMode === "default-tool";
     const switchToolFixture = workstationMode === "switch-tool";
+    const memoryRecovery = workstationMode === "memory-recovery";
+    const memory = { enabled: workstationMode === "memory" || memoryRecovery, root: memoryRoot };
     let executions = 0;
     let sessionDelivery = Promise.withResolvers<void>();
     let app: ReturnType<typeof createApp> | undefined;
     try {
-      if (workstationMode === "memory") {
+      if (memory.enabled) {
         const system = join(memoryRoot, "system");
         await mkdir(system, { recursive: true });
         await writeFile(join(system, "USER.md"), "# 私人规则\n\n始终保留原始证据。\n");
+      }
+      if (memoryRecovery) {
+        const effective = effectiveMemoryConfig(readMemoryConfig(memory, directory), databasePath);
+        const store = new Store(databasePath);
+        try { openMemoryIndex(effective, store.memoryIdentity()).close(); }
+        finally { store.close(); }
+        corruptMemoryIndexBaseWithWal(effective.indexDatabasePath);
       }
       if (reviewFixture) execFileSync("git", ["init", "--quiet", directory]);
       app = createApp({
@@ -123,7 +136,7 @@ export const test = base.extend<{
           })) : [])],
         webRoot: browserBuild,
         pushNotifications: false,
-        memory: { enabled: workstationMode === "memory", root: memoryRoot },
+        memory,
         ...(timelineFixture ? { taskEvents: true } : {}),
       }, forkFixture ? undefined : { execute: async (_tool, options) => {
         executions++;

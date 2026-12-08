@@ -214,11 +214,13 @@ export class MemoryWriteService {
     return withRootOwner(this.options.root, this.options.identity, action);
   }
 
-  start() {
-    if (this.options.readOnly || this.recoveryTimer) return;
-    this.recover();
-    this.recoveryTimer = setInterval(() => this.recover(), 30_000).unref();
-    this.dream.start();
+  start({ dream = true }: { dream?: boolean } = {}) {
+    if (this.options.readOnly) return;
+    if (!this.recoveryTimer) {
+      this.recover();
+      this.recoveryTimer = setInterval(() => this.recover(), 30_000).unref();
+    }
+    if (dream) this.dream.start();
   }
 
   private recover() {

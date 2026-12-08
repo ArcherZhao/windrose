@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { utimesSync, writeFileSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, get, request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { tmpdir } from "node:os";
@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { crc32 } from "node:zlib";
 import { composerSettingsMediaType, instructionPartsMediaType } from "../instruction-parts.ts";
+import { corruptMemoryIndexBaseWithWal } from "../memory/index-db.test-fixture.ts";
 import { loadRemoteCertificate, loadRemoteConfig, remoteHealthProof } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { createApp, loadConfig, type ServiceConfig } from "./main.ts";
@@ -5636,6 +5637,223 @@ test("交付证据随答复持久化，旧库可升级且状态轮询不带摘�
   } finally {
     await restarted.close();
   }
+});
+
+test("未知归属的记忆索引不会阻止本机启动或管理普通任务", async t => {
+  const config = await fixture(t);
+  const filename = config.databasePath + ".memory-index.sqlite";
+  config.memory = { enabled: true, root: join(dirname(config.databasePath), "memory"), readOnly: true };
+  using foreign = new DatabaseSync(filename);
+  foreign.exec("CREATE TABLE other_data (value TEXT); INSERT INTO other_data VALUES ('preserve me');");
+  const service = await launch(config, { execute: async () => ({ text: "本机任务完成" }) });
+  try {
+    assert.equal((await service.request("/api/health")).status, 200);
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    assert.ok(bootstrap.memory);
+    assert.equal(bootstrap.capabilities.contextCompiler, undefined);
+    const response = await service.request("/api/memory/overview");
+    assert.equal(response.status, 200);
+    const overview = await response.json();
+    assert.equal(overview.indexProblem.canRecover, false);
+    assert.equal(overview.canReindex, false);
+    assert.doesNotMatch(JSON.stringify(overview), /memory-index\.sqlite|other_data|no such table/);
+    const task = { projectId: "test", toolId: "one", instruction: "正常派发任务" };
+    const context = await service.request("/api/tasks/context", { ...task, context: {} }, "index-unavailable-context");
+    assert.equal(context.status, 503);
+    assert.equal((await context.json()).errorCode, "MEMORY_INDEX_UNAVAILABLE");
+    assert.equal((await service.request("/api/tasks", task, "index-unavailable-normal")).status, 201);
+    const rebuild = await service.request("/api/memory/reindex", {}, "unknown-index", {
+      origin: service.host, "x-windrose-expected-workstation": bootstrap.workstationUuid,
+    });
+    assert.equal(rebuild.status, 409);
+    assert.deepEqual(foreign.prepare("SELECT value FROM other_data").get()?.value, "preserve me");
+  } finally { await service.close(); }
+});
+
+test("派生索引写锁使记忆暂停，本机普通任务继续，释放后可在线恢复", async t => {
+  const config = await fixture(t);
+  const root = join(dirname(config.databasePath), "memory");
+  config.memory = { enabled: true, root, readOnly: true };
+  await mkdir(join(root, "system"), { recursive: true });
+  const rules = join(root, "system", "USER.md");
+  await writeFile(rules, "索引锁释放后的新规则\n");
+  const initial = await launch(config);
+  await initial.close();
+  await writeFile(rules, "修改后重新建立索引的规则\n");
+  using external = new DatabaseSync(config.databasePath + ".memory-index.sqlite");
+  external.exec("BEGIN IMMEDIATE");
+  const service = await launch(config, { execute: async () => ({ text: "索引占用期间的正常任务" }) });
+  try {
+    let health = await service.request("/api/health");
+    for (let i = 0; health.status === 503 && i < 50; i++) {
+      await delay(20);
+      health = await service.request("/api/health");
+    }
+    assert.equal(health.status, 200);
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    const problem = bootstrap.memory.indexProblem;
+    assert.equal(bootstrap.capabilities.contextCompiler, undefined);
+    assert.equal(problem.action, "reopen");
+    assert.equal(problem.canRecover, true);
+    const created = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "普通任务" },
+      "ordinary-task-during-index-lock");
+    assert.equal(created.status, 201);
+    await readState(service, (await created.json()).taskId, 0, "succeeded");
+    const binding = { origin: service.host, "x-windrose-expected-workstation": bootstrap.workstationUuid };
+    const recoverIndex = () => service.request("/api/memory/index-recovery", { recoveryId: problem.recoveryId },
+      "reopen-index-after-lock", binding);
+    assert.equal((await recoverIndex()).status, 503);
+    external.exec("ROLLBACK");
+    const restored = await recoverIndex();
+    assert.equal(restored.status, 200, await restored.clone().text());
+    assert.deepEqual(await restored.json(), { recovered: true });
+    assert.equal((await (await service.request("/api/bootstrap")).json()).capabilities.contextCompiler, true);
+    const context = await service.request("/api/context/preview", { target: "/api/tasks/context",
+      input: { projectId: "test", toolId: "one", instruction: "查看已恢复的上下文", context: {} } });
+    assert.equal(context.status, 200);
+    assert.match((await context.json()).compiledPrompt, /修改后重新建立索引的规则/);
+  } finally { await service.close(); }
+});
+
+test("损坏索引可在本机备份重建，失败后同一请求可重试并在线恢复", async t => {
+  const config = await fixture(t);
+  const base = dirname(config.databasePath);
+  const root = join(base, "memory");
+  config.memory = { enabled: true, root, readOnly: true };
+  await mkdir(join(root, "system"), { recursive: true });
+  await writeFile(join(root, "system", "USER.md"), "记忆索引恢复后可见的个人规则\n");
+  const initial = await launch(config, { execute: async () => ({ text: "恢复之前的任务" }) });
+  let source: { taskId: string; assignmentId: string };
+  try {
+    const created = await initial.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "索引故障前的任务" },
+      "before-index-failure");
+    assert.equal(created.status, 201);
+    source = await created.json();
+    await readState(initial, source.taskId, 0, "succeeded");
+    const maintenance = await initial.request("/api/memory/reindex", {}, "reindex-before-index-failure");
+    assert.equal(maintenance.status, 200);
+    assert.deepEqual(await maintenance.json(), { rebuilt: true });
+  } finally { await initial.close(); }
+
+  const indexPath = config.databasePath + ".memory-index.sqlite";
+  corruptMemoryIndexBaseWithWal(indexPath);
+  const backupRoot = join(base, "memory-backups");
+  await writeFile(backupRoot, "模拟暂不可用的备份目录");
+  const damagedBase = await readFile(indexPath);
+  const damagedWal = await readFile(indexPath + "-wal");
+  const port = await reservePort();
+  await port.close();
+  const tls = await tlsFixture(base);
+  const publicOrigin = "https://memory-recovery.example.test";
+  const remoteSecret = "a".repeat(64);
+  const remote = remoteRequests(port.port, tls.cert);
+  const auth = { "x-windrose-proxy-secret": remoteSecret, origin: publicOrigin, "sec-fetch-site": "same-origin" };
+  const service = await launch({ ...config, publicOrigin, remotePort: port.port }, {
+    proxySecret: remoteSecret, remoteTls: { certPath: tls.certPath, keyPath: tls.keyPath },
+  });
+  try {
+    assert.equal((await service.request(`/api/tasks/${source!.taskId}`)).status, 200);
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    assert.equal(bootstrap.capabilities.contextCompiler, undefined);
+    assert.equal(bootstrap.memory.indexProblem.canRecover, true);
+    assert.equal(bootstrap.memory.indexProblem.action, "rebuild");
+    const overview = async () => (await service.request("/api/memory/overview")).json();
+    assert.equal((await overview()).canReindex, true);
+    const remoteOverview = await remote("/api/memory/overview", undefined, undefined, auth);
+    assert.equal(remoteOverview.status, 200);
+    assert.equal((await remoteOverview.json()).canReindex, false);
+    const key = "index-recovery";
+    const target = "/api/memory/index-recovery";
+    const input = { recoveryId: bootstrap.memory.indexProblem.recoveryId };
+    const binding = { origin: service.host, "x-windrose-expected-workstation": bootstrap.workstationUuid };
+    const legacy = await service.request("/api/memory/reindex", {}, "reindex-before-index-failure", binding);
+    assert.equal(legacy.status, 409);
+    assert.equal((await legacy.json()).errorCode, "MEMORY_INDEX_RECOVERY_REQUIRED");
+    const sameKey = await service.request(target, input, "reindex-before-index-failure", binding);
+    assert.equal(sameKey.status, 503);
+    assert.equal((await sameKey.json()).errorCode, "MEMORY_INDEX_UNAVAILABLE");
+    const stale = await service.request(target, { recoveryId: randomUUID() }, "stale-recovery-id", binding);
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json()).errorCode, "MEMORY_INDEX_RECOVERY_STALE");
+    const review = await service.request(`/api/tasks/${source!.taskId}/assignments/${source!.assignmentId}/review`,
+      { toolId: "two", context: { pinIds: ["requested-memory"] } }, "unavailable-index-review", binding);
+    assert.equal(review.status, 503);
+    assert.equal((await review.json()).errorCode, "MEMORY_INDEX_UNAVAILABLE");
+    assert.equal((await remote(target, input, key, auth)).status, 403);
+    assert.equal((await service.request(target, input, key)).status, 403);
+    assert.equal((await service.request(target, input, key, { ...binding, origin: publicOrigin })).status, 403);
+    assert.equal((await service.request(target, input, key, { origin: service.host })).status, 400);
+    assert.equal((await service.request(target, input, key, {
+      ...binding, "x-windrose-expected-workstation": "11111111-1111-4111-8111-111111111111",
+    })).status, 409);
+    const failed = await service.request(target, input, key, binding);
+    assert.equal(failed.status, 503);
+    assert.equal((await failed.json()).errorCode, "MEMORY_INDEX_UNAVAILABLE");
+    assert.equal((await overview()).canReindex, true);
+    assert.deepEqual(await readFile(indexPath), damagedBase);
+    assert.deepEqual(await readFile(indexPath + "-wal"), damagedWal);
+
+    await rm(backupRoot);
+    {
+      using main = new DatabaseSync(config.databasePath);
+      main.exec("BEGIN IMMEDIATE");
+      try {
+        const rebuilt = await service.request(target, input, key, binding);
+        assert.equal(rebuilt.status, 200, await rebuilt.clone().text());
+        assert.deepEqual(await rebuilt.json(), { recovered: true });
+        const retry = await service.request(target, input, key, binding);
+        assert.equal(retry.status, 200);
+        assert.deepEqual(await retry.json(), { recovered: true });
+        assert.equal(main.prepare("SELECT 1 FROM command_receipts WHERE request_id = ?").get(key), undefined);
+      } finally { main.exec("ROLLBACK"); }
+    }
+    assert.equal((await remote(target, input, key, auth)).status, 403);
+    assert.equal((await readdir(backupRoot)).length, 1);
+    assert.equal((await overview()).indexProblem, undefined);
+    const recovered = await (await service.request("/api/bootstrap")).json();
+    assert.equal(recovered.workstationUuid, bootstrap.workstationUuid);
+    assert.equal(recovered.capabilities.contextCompiler, true);
+    const context = await service.request("/api/context/preview", { target: "/api/tasks/context",
+      input: { projectId: "test", toolId: "one", instruction: "查看恢复后的上下文", context: {} } });
+    assert.equal(context.status, 200);
+    assert.match((await context.json()).compiledPrompt, /记忆索引恢复后可见的个人规则/);
+    assert.equal((await remote("/api/memory/reindex", {}, "healthy-remote-reindex", auth)).status, 200);
+  } finally { await service.close(); }
+});
+
+test("WAL 恢复确认索引归属不匹配后停用恢复入口并保留原数据", async t => {
+  const config = await fixture(t);
+  config.memory = { enabled: true, root: join(dirname(config.databasePath), "memory"), readOnly: true };
+  const initial = await launch(config);
+  await initial.close();
+  const indexPath = config.databasePath + ".memory-index.sqlite";
+  {
+    using index = new DatabaseSync(indexPath);
+    index.prepare("UPDATE windrose_memory_index_meta SET owner_db_uuid = ?").run(randomUUID());
+  }
+  corruptMemoryIndexBaseWithWal(indexPath);
+  const source = await readFile(indexPath);
+  const wal = await readFile(indexPath + "-wal");
+  const service = await launch(config);
+  try {
+    const bootstrap = await (await service.request("/api/bootstrap")).json();
+    const problem = bootstrap.memory.indexProblem;
+    assert.equal(problem.action, "rebuild");
+    const repaired = await service.request("/api/memory/index-recovery", { recoveryId: problem.recoveryId }, "foreign-index", {
+      origin: service.host, "x-windrose-expected-workstation": bootstrap.workstationUuid,
+    });
+    assert.equal(repaired.status, 409);
+    const failure = await repaired.json();
+    assert.equal(failure.errorCode, "MEMORY_INDEX_RECOVERY_BLOCKED");
+    assert.match(failure.error, /空索引路径/);
+    const overview = await (await service.request("/api/memory/overview")).json();
+    assert.equal(overview.canReindex, false);
+    assert.equal(overview.indexProblem.canRecover, false);
+    assert.equal(overview.indexProblem.recoveryId, problem.recoveryId);
+    assert.deepEqual(await readFile(indexPath), source);
+    assert.deepEqual(await readFile(indexPath + "-wal"), wal);
+    assert.equal((await service.request("/api/health")).status, 200);
+  } finally { await service.close(); }
 });
 
 test("六个版本化入口冻结预览原文，续聊及分叉发送固定增量", async t => {
