@@ -4418,19 +4418,22 @@ test("重启后只有明确归属的 CLI 绑定可直接监听，无法核对网
   const enrollment = { host: "workstation.invalid", sshPort: 22, publicOrigin: profile.publicOrigin,
     relayUser: "windrose-ws-1234567890ab", relayPort: 14318, proxySecret: profile.proxySecret, hostKey };
   const readRemote = remoteRequests(remote.port, tls.cert);
-  for (const phase of ["pending-tunnel", "pending-explicit-port", "pending-explicit-tls", "expired", "different", "corrupt", "revoked"]) {
+  for (const phase of ["pending-tunnel", "pending-explicit-port", "pending-explicit-tls", "expired", "different", "corrupt",
+    "corrupt-explicit-port", "revoked"]) {
     const candidate = phase === "different" ? { ...enrollment, publicOrigin: "https://other-workstation.invalid" } : enrollment;
-    await writeFile(join(state, "pairing.json"), phase === "corrupt" ? "{" : JSON.stringify({ id: "c".repeat(32), name: "测试",
+    const pairingFile = join(state, "pairing.json");
+    const pairing = JSON.stringify({ id: "c".repeat(32), name: "测试",
       origin: candidate.publicOrigin, secret: "d".repeat(64), confirmation: "e".repeat(64), port: profile.remotePort,
       state: phase.startsWith("pending") ? "pending-tunnel" : phase === "expired" ? "expired" : "ready",
-      instanceId: "ws-1234567890ab", enrollment: candidate }), { mode: 0o600 });
+      instanceId: "ws-1234567890ab", enrollment: candidate });
+    await writeFile(pairingFile, phase.startsWith("corrupt") ? "{" : pairing, { mode: 0o600 });
     if (phase === "revoked") {
       await link(join(state, "pairing.json"), join(state, "old-pairing-alias"));
       const fingerprint = pairingFingerprint(profile);
       await writeFile(pairingRevocationFile({ dir: state, config: "", profile: "", binding: "" }, fingerprint),
         JSON.stringify({ id: "c".repeat(32), fingerprint, phase: "cancelled" }), { mode: 0o600 });
     }
-    const service = await startWorkstationProcess(phase === "pending-explicit-port" ? { ...config, remotePort: remote.port } : config,
+    const service = await startWorkstationProcess(phase.endsWith("explicit-port") ? { ...config, remotePort: remote.port } : config,
       phase === "pending-explicit-tls" ? { WINDROSE_TLS_CERT: tls.certPath, WINDROSE_TLS_KEY: tls.keyPath } : {});
     try {
       await service.started;
@@ -4439,6 +4442,16 @@ test("重启后只有明确归属的 CLI 绑定可直接监听，无法核对网
       const readHealth = () => readRemote("/api/health", undefined, undefined, { "x-windrose-proxy-secret": profile.proxySecret });
       if (phase !== "expired" && phase !== "different") await assert.rejects(readHealth(), { code: "ECONNREFUSED" });
       else assert.equal((await readHealth()).status, 200);
+      if (phase === "corrupt-explicit-port") {
+        assert.equal((await localRequest("/api/remote-pairing")).status, 503);
+        await writeFile(pairingFile, pairing, { mode: 0o600 });
+        const restored = await localRequest("/api/remote-pairing");
+        assert.equal(restored.status, 200);
+        const { state, workstationUrl } = await restored.json();
+        assert.equal(state, "ready");
+        assert.equal(workstationUrl, profile.publicOrigin + "/w/ws-1234567890ab/");
+        await assert.rejects(readHealth(), { code: "ECONNREFUSED" });
+      }
     } finally {
       await service.close();
     }

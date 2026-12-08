@@ -86,6 +86,34 @@ test("签署申请与恢复复用凭据，浏览器只收到经批准的确认�
   assert.equal(JSON.parse(await readFile(saved, "utf8")).state, "pending-approval");
 });
 
+test("仅恢复模式暂停未导入申请，继续已有取消并拒绝重新绑定", async t => {
+  const calls: { operation: string; credential: string }[] = [];
+  const { paths, reopen } = await fixture(t, async (_origin, operation, credential) => {
+    calls.push({ operation, credential });
+    return { state: "absent" };
+  });
+  const filename = join(paths.dir, "pairing.json");
+  const application = { id: "a".repeat(32), name: "Mac", origin: "https://ecs.example.com", secret: "b".repeat(64),
+    confirmation: "c".repeat(64), port: 4318 };
+  await mkdir(paths.dir, { recursive: true, mode: 0o700 });
+  await writeFile(filename, JSON.stringify({ ...application, state: "pending-approval" }), { mode: 0o600 });
+  const paused = reopen({ recoveryOnly: true });
+  paused.open();
+  assert.equal((await paused.get()).state, "unavailable");
+  await delay(20);
+  assert.deepEqual(calls, []);
+  await paused.close();
+
+  await writeFile(filename, JSON.stringify({ ...application, state: "cancelling" }), { mode: 0o600 });
+  const cancelling = reopen({ recoveryOnly: true });
+  cancelling.open();
+  await until(async () => JSON.parse(await readFile(filename, "utf8")).state, phase => phase === "cancelled");
+  assert.deepEqual(calls, [{ operation: "cancel", credential: application.secret }]);
+  assert.equal((await cancelling.get()).state, "unavailable");
+  await assert.rejects(cancelling.start(application), /当前工作机已有远程配置或无法绑定/);
+  assert.equal(JSON.parse(await readFile(filename, "utf8")).id, application.id);
+});
+
 test("申请响应丢失后续得过期终态，可以重新发起绑定", async t => {
   const calls: string[] = [];
   const transport: PairingRequest = async (_origin, operation, _credential, payload) => {

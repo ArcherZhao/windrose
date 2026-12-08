@@ -77,7 +77,7 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
       certPath: resolve(materialDirectory, "workstation.crt"),
       keyPath: resolve(materialDirectory, "workstation.key"),
     } : undefined;
-  const resumePairing = ownership === "pairing";
+  const resumePairing = ownership !== "cli";
   const pairingPaths = resumePairing || !configuredRemote ? managedPaths : undefined;
   const manageCliTunnel = useManagedProfile && ownership === "cli";
   const app = createApp(config, {
@@ -85,6 +85,7 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
     remoteTls,
     pairingPaths,
     resumePairing,
+    pairingRecoveryOnly: configuredRemote,
     additionalRemoteFiles: remotePath !== undefined ? [remotePath] : undefined,
     onFatal: () => { process.exitCode = 1; },
     onAvailable: remoteListening => {

@@ -222,13 +222,13 @@ function localStatus(state: Pairing | undefined, allowed: boolean, origin: strin
 }
 
 export type RemotePairingOptions = {
-  paths: Paths; origin?: string; isAvailable?: () => boolean;
+  paths: Paths; origin?: string; isAvailable?: () => boolean; recoveryOnly?: boolean;
   activate: (binding: PairingBinding) => Promise<void>; deactivate: (id: string) => Promise<void>; transport?: PairingRequest;
   isListening?: (id: string) => boolean;
 };
 
 export function createRemotePairing(options: RemotePairingOptions) {
-  const { paths, origin, isAvailable, activate, deactivate, isListening, transport = requestPairing } = options;
+  const { paths, origin, isAvailable, recoveryOnly, activate, deactivate, isListening, transport = requestPairing } = options;
   const filename = join(paths.dir, "pairing.json");
   const shutdown = new AbortController();
   let state: Pairing | undefined;
@@ -261,7 +261,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
       state = saved;
       revocation = marker;
       revocationPersisted = Boolean(revocation);
-      if (state.state !== "cancelled" && state.state !== "expired") schedule();
+      schedule();
     })().catch(error => {
       loaded = undefined;
       throw error;
@@ -444,8 +444,13 @@ export function createRemotePairing(options: RemotePairingOptions) {
     throw new Error("ECS 绑定状态无效");
   }
 
+  function canContinue(pairing: Pairing | undefined) {
+    return pairing && pairing.state !== "expired" && pairing.state !== "cancelled" &&
+      (!recoveryOnly || Boolean(pairing.enrollment) || pairing.state === "cancelling");
+  }
+
   function schedule(wait = 0) {
-    if (shutdown.signal.aborted || timer || running || mutation || missing) return;
+    if (!canContinue(state) || shutdown.signal.aborted || timer || running || mutation || missing) return;
     timer = setTimeout(() => {
       timer = undefined;
       if (mutation) return;
@@ -464,7 +469,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
       }).finally(() => {
         currentRequest = undefined;
         running = undefined;
-        if (state && state.state !== "expired" && state.state !== "cancelled") {
+        if (state) {
           schedule(state.enrollment && revocation?.id === state.id ? 6000 :
             state.state === "ready" || state.state === "cancelling" && state.instanceId ? 60_000 : retrying ? 6000 : 2500);
         }
@@ -473,12 +478,13 @@ export function createRemotePairing(options: RemotePairingOptions) {
   }
 
   async function canStart() {
-    return (isAvailable?.() ?? true) && !await optionalLstat(paths.binding) &&
+    return !recoveryOnly && (isAvailable?.() ?? true) && !await optionalLstat(paths.binding) &&
       !await optionalLstat(paths.profile) && !await optionalLstat(join(paths.dir, pinName));
   }
 
   async function getStatus() {
     await load();
+    if (recoveryOnly && !canContinue(state)) return { state: "unavailable", origin: suggestedOrigin };
     const allowed = await canStart();
     return localStatus(state, allowed, suggestedOrigin, retrying, connection, missing && allowed,
       Boolean(state?.enrollment && revocation?.id === state.id), portConflict);

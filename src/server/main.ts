@@ -309,6 +309,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   pairingPaths?: Parameters<typeof registerRemotePairing>[1]["paths"];
   registerPairing?: typeof registerRemotePairing;
   resumePairing?: boolean;
+  pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
   execute?: typeof runTool;
   readHandshake?: typeof readToolHandshake;
@@ -1765,6 +1766,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       paths: pairingPaths,
       origin: config.remoteWorkstations?.origin,
       isAvailable: () => recovered && !closing,
+      recoveryOnly: options.pairingRecoveryOnly,
       isListening: id => Boolean(activeRemote?.pairingId === id && activeRemote.listener.listening),
       activate: async binding => {
         const { profile } = await requireCurrentPairingBinding(pairingPaths, binding);
