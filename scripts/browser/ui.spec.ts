@@ -27,6 +27,19 @@ function denyClipboard(page: Page) {
   });
 }
 
+function installTestLaunchQueue(page: Page) {
+  return page.addInitScript(() => {
+    Object.defineProperty(window, "launchQueue", { value: {
+      setConsumer(launch: (parameters: { targetURL: string }) => Promise<void>) {
+        window.addEventListener("windrose-test-launch", event => {
+          void launch({ targetURL: (event as CustomEvent<string>).detail });
+        });
+        document.documentElement.setAttribute("data-test-launch-ready", "");
+      },
+    } });
+  });
+}
+
 test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ page, workstation }) => {
   const { origin } = workstation;
   await page.goto(`${origin}/?new`);
@@ -245,6 +258,116 @@ test("同批 Toast 都进入播报区，移入模态框后正常消失", async (
   } finally {
     releaseSave.resolve();
   }
+});
+
+test("长归档错误可展开完整内容，阅读时暂停自动关闭", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const title = "归档失败提示测试";
+  const taskId = await createDeliveredTask(origin, request, title);
+  const error = `暂时无法归档。${"工作机仍有待处理交付。".repeat(6)}请先核对原回执。`;
+  await page.clock.install();
+  await page.route(url => url.pathname.endsWith(`/api/tasks/${taskId}/lifecycle`), route =>
+    route.fulfill({ status: 422, json: { error } }));
+  await page.goto(`${origin}/?task=${taskId}`);
+  const row = page.getByRole("complementary", { name: "任务侧栏" }).locator(".task-list-row").filter({ hasText: title });
+  await row.hover();
+  page.once("dialog", dialog => dialog.accept());
+  await row.locator(".task-list-row-actions").getByRole("button", { name: "归档", exact: true }).click();
+  const toast = page.getByRole("region", { name: "操作提示", exact: true }).getByRole("dialog", { name: error, exact: true });
+  const expand = toast.getByRole("button", { name: "查看提示详情", exact: true });
+  await expand.click();
+  const collapse = toast.getByRole("button", { name: "收起提示详情", exact: true });
+  const detailId = await collapse.getAttribute("aria-controls");
+  expect(detailId).toBeTruthy();
+  const details = toast.locator(`[id="${detailId}"]`);
+  await expect(details).toBeVisible();
+  await expect(details).toHaveText(error);
+  await page.mouse.move(0, 0);
+  await input(page).focus();
+  await page.clock.fastForward(6100);
+  await expect(details).toBeVisible();
+
+  await collapse.click();
+  await page.mouse.move(0, 0);
+  await input(page).focus();
+  await page.clock.fastForward(6100);
+  await expect(toast).toHaveCount(0);
+});
+
+test("空浮层不扫描普通节点，启动失败首条提示出现在已打开的模态框", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "浮层布局测试");
+  await installTestLaunchQueue(page);
+  await page.goto(`${origin}/?task=${taskId}`);
+  const viewport = page.getByRole("region", { name: "任务内容", exact: true });
+  await expect(input(page)).toBeVisible();
+  await expect(page.locator("html")).toHaveAttribute("data-test-launch-ready", "");
+
+  const queries = await viewport.evaluate(async element => {
+    const container = document.createElement("div");
+    const original = Element.prototype.querySelector;
+    let scans = 0;
+    element.append(container);
+    await new Promise(requestAnimationFrame);
+    Element.prototype.querySelector = function (selector) {
+      if (selector === "dialog[open]" && this.parentElement === container) scans++;
+      return original.call(this, selector);
+    };
+    try {
+      for (let index = 0; index < 10; index++) container.append(document.createElement("span"));
+      await new Promise(requestAnimationFrame);
+      return scans;
+    } finally {
+      Element.prototype.querySelector = original;
+      container.remove();
+    }
+  });
+  expect(queries).toBe(0);
+
+  const text = "无法打开该任务的工作机，请检查远端连接。";
+  await page.keyboard.press("Control+k");
+  const menu = page.getByRole("dialog", { name: "命令菜单", exact: true });
+  await expect(menu.getByRole("combobox", { name: "搜索命令" })).toBeFocused();
+  await page.evaluate(targetURL => window.dispatchEvent(new CustomEvent("windrose-test-launch", { detail: targetURL })),
+    `${origin}/w/missing-workstation/?task=${taskId}`);
+  await expect(menu.getByRole("region", { name: "操作提示", exact: true }).getByRole("button", { name: text })).toBeVisible();
+  await expect(menu.getByRole("combobox", { name: "搜索命令" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(page.getByRole("region", { name: "操作提示", exact: true }).getByRole("button", { name: text })).toBeVisible();
+  await expect(viewport.getByText(text)).toHaveCount(0);
+});
+
+test("冷启动与后续 PWA 错误在历史弹窗内分别保留和关闭", async ({ page, workstation }) => {
+  const url = `${workstation.origin}/?new&history`;
+  await installTestLaunchQueue(page);
+  await page.goto(`${url}&pwa-notice=share-invalid`);
+  const history = page.getByRole("dialog", { name: "本机历史", exact: true });
+  const notices = history.getByRole("region", { name: "操作提示", exact: true });
+  const notice = (text: string) => notices.locator(".workspace-notice")
+    .filter({ has: page.getByRole("status").filter({ hasText: text }) });
+  const invalid = notice("无法接收分享。可在工作台粘贴文字或选择文件。");
+  const changed = notice("通知的工作机绑定已变化或当前无法核对。请重新选择目标。");
+  const search = history.getByRole("searchbox", { name: "历史关键词" });
+  await expect(invalid).toBeVisible();
+  await expect(page.locator("#windrose-pwa-notice")).toHaveCount(0);
+  await expect(search).toBeFocused();
+
+  await page.evaluate(targetURL => {
+    window.dispatchEvent(new CustomEvent("windrose-test-launch", { detail: targetURL }));
+    window.dispatchEvent(new CustomEvent("windrose-test-launch", { detail: targetURL }));
+  }, `${url}&pwa-notice=target-changed`);
+  await expect(invalid).toBeVisible();
+  await expect(changed).toHaveCount(1);
+  await invalid.getByRole("button", { name: "关闭提示", exact: true }).click();
+  await expect(invalid).toHaveCount(0);
+  await expect(changed).toBeVisible();
+  await expect(search).toBeFocused();
+
+  await changed.getByRole("button", { name: "关闭提示", exact: true }).click();
+  await expect(changed).toHaveCount(0);
+  await expect(history).toBeVisible();
+  await expect(search).toBeFocused();
 });
 
 test("交接材料复制失败后仍可手动复制", async ({ page, request, workstation }) => {
@@ -570,13 +693,46 @@ for (const { label, width, height, keyboardOffset } of [
       await sendMessage.click({ trial: true });
 
       await openPendingNotice(page, "待恢复派发");
-      await pending.getByRole("button", { name: "取回派发草稿" }).click({ trial: true });
+      const restore = pending.getByRole("button", { name: "取回派发草稿" });
+      await restore.click({ trial: true });
       const popup = (await notices.boundingBox())!;
       expect(popup.y).toBeGreaterThanOrEqual(keyboardOffset);
       expect(popup.y + popup.height).toBeLessThan(before!.y);
       expect(popup.x + popup.width).toBeLessThanOrEqual(width);
       await expect(notices).toHaveCSS("overflow-y", "auto");
       expect(await viewport.evaluate(element => element.scrollTop)).toBe(readingPosition);
+
+      await restore.focus();
+      const noticeScroll = await notices.evaluate(element => element.scrollTop);
+      await page.keyboard.press("Control+k");
+      const menu = page.getByRole("dialog", { name: "命令菜单", exact: true });
+      const modalNotices = menu.getByRole("region", { name: "操作提示", exact: true });
+      await expect(modalNotices.getByRole("button", { name: "取回派发草稿" })).toBeVisible();
+      const search = menu.getByRole("combobox", { name: "搜索命令" });
+      await expect(search).toBeFocused();
+      await search.click({ trial: true });
+      await menu.getByRole("option", { name: /键盘快捷键/ }).click({ trial: true, timeout: 5000 });
+      const modalPopup = (await modalNotices.boundingBox())!;
+      expect(modalPopup.y).toBeGreaterThanOrEqual(keyboardOffset);
+      expect(modalPopup.y + modalPopup.height).toBeLessThanOrEqual(keyboardOffset ? keyboardOffset + 490 : height);
+
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
+      await expect(restore).toBeFocused();
+      expect(await notices.evaluate(element => element.scrollTop)).toBe(noticeScroll);
+      expect(await viewport.evaluate(element => element.scrollTop)).toBe(readingPosition);
+
+      if (keyboardOffset) {
+        await page.getByRole("button", { name: "任务列表", exact: true }).click();
+        const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+        await sidebar.getByRole("button", { name: "本机历史", exact: true }).click();
+        const history = page.getByRole("dialog", { name: "本机历史", exact: true });
+        await expect(history.getByRole("region", { name: "待恢复派发", exact: true })).toBeVisible();
+        await history.getByRole("button", { name: "关闭历史", exact: true }).click({ trial: true });
+        await history.getByRole("button", { name: "搜索", exact: true }).click({ trial: true });
+        await history.getByRole("button", { name: "关闭历史", exact: true }).click();
+        await expect(history).toBeHidden();
+      }
     });
   });
 }

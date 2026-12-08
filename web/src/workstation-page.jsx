@@ -219,7 +219,7 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
 }
 
 export function WorkstationPage({ client, name, directory, loadDirectory, onSwitch, localEntry, reopenTarget, pushUrl, isActiveClient, getRouteVisit,
-  importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice,
+  importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice, pwaLaunchFeedback,
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
@@ -1995,7 +1995,25 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const dispatchMessage = message && message.replace(requestTransportError,
     message.includes("请求已暂存") ? "未收到派发回执" : "派发请求失败");
   const cancelNotice = cancelMessage.replace(requestTransportError, "操作请求失败");
+  const showImportNotice = importFiles?.length > 0 && (!bootstrap || toolsPage || memoryPage || (taskId && !task));
+  const contentFailed = workstationContent === false;
+  const hasWorkspaceNotices = Boolean(contentFailed || updateAction || launchNotice || pwaLaunchFeedback || showImportNotice ||
+    bindingError || needsLogin || connectionError || currentTaskError || dispatchMessage ||
+    (!sidebarOpen && cancelNotice) || showAcceptance || workspacePending.length);
   const workspaceNotices = <>
+    {contentFailed && <WorkspaceNotice tone="error" title="工作台内容加载失败。" action={
+      <button type="button" className="quiet" onClick={reloadWorkspace}>重新加载</button>} />}
+    {updateAction && <WorkspaceNotice title="更新可用。" action={
+      <button type="button" className="quiet" disabled={busy || Boolean(uploadingImage)} onClick={reloadWorkspace}>更新并重开</button>} />}
+    {launchNotice && <WorkspaceNotice title={launchNotice.replace(requestTransportError, "工作台操作失败")}>
+      <p>{launchNotice}</p>
+    </WorkspaceNotice>}
+    {pwaLaunchFeedback}
+    {showImportNotice && <WorkspaceNotice title="交接材料待预览" action={
+      <button type="button" className="quiet" onClick={() => navigate(null)}>打开新任务</button>}>
+      <p>请选择项目并打开任务输入页。</p>
+      <button type="button" className="quiet" onClick={() => setImportFiles(null)}>取消导入</button>
+    </WorkspaceNotice>}
     {bindingError ? <WorkspaceNotice tone="error" title="目标工作机连接已变更" action={
       <button type="button" className="quiet" onClick={reopenTarget}>打开当前目标</button>}>
       <p>请恢复原连接后核对旧请求，或打开当前目标。</p>
@@ -2229,21 +2247,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
           </div>
-          <WorkspaceToastAnchor visible={visible}>{workspaceNotices}</WorkspaceToastAnchor>
+          <WorkspaceToastAnchor visible={visible} hasNotices={hasWorkspaceNotices}>{workspaceNotices}</WorkspaceToastAnchor>
         </header>
         {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && !selectedAnchor)} defaultScrollPosition="start">
         <MessageScroller.Root className="workspace-message-root">
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
           <div className={`conversation${toolsPage || memoryPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
-            {updateAction && <div className="notice" role="status">更新可用。
-              <button type="button" className="quiet" disabled={busy || Boolean(uploadingImage)} onClick={reloadWorkspace}>更新并重开</button>
-            </div>}
-            {launchNotice && <div className="notice" role="status">{launchNotice}</div>}
-            {importFiles?.length > 0 && (!bootstrap || toolsPage || memoryPage || (taskId && !task)) &&
-              <div className="notice" role="status">交接材料待预览。请选择项目并打开任务输入页。
-                <button className="quiet" type="button" onClick={() => navigate(null)}>打开新任务</button>
-                <button className="quiet" type="button" onClick={() => setImportFiles(null)}>取消导入</button>
-              </div>}
             {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
@@ -2281,12 +2290,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           </div>
         </MessageScroller.Viewport>
         </MessageScroller.Root>
-        </MessageScroller.Provider> : visible && <div className="workspace-scroll">
+        </MessageScroller.Provider> : visible && !contentFailed && <div className="workspace-scroll">
           <div className="conversation">
-            {workstationContent === false ? <div className="notice" role="alert">工作台内容加载失败。
-              <button type="button" className="quiet" onClick={reloadWorkspace}>重新加载</button>
-              {launchNotice && <p role="status">{launchNotice}</p>}
-            </div> : <p className="muted task-loading" role="status">正在加载工作台…</p>}
+            <p className="muted task-loading" role="status">正在加载工作台…</p>
           </div>
         </div>}
         {taskId && composer}

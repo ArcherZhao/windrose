@@ -7,7 +7,8 @@ export function WorkspaceNotice({ title, tone = "status", action, children }) {
   return <div className="workspace-notice" data-tone={tone}>
     <div className="workspace-notice-line">
       {children
-        ? <button type="button" className="quiet workspace-notice-title" aria-expanded={expanded} aria-controls={detailsId}
+        ? <button type="button" className="quiet workspace-notice-title" aria-label={title}
+            aria-expanded={expanded} aria-controls={detailsId}
             onClick={() => setExpanded(value => !value)}>
             <ChevronDown size={14} aria-hidden="true" />
             <span role={tone === "error" ? "alert" : "status"}>{title}</span>

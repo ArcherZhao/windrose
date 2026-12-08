@@ -6,7 +6,7 @@ import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import { ArchivedTasks } from "./archived-tasks.jsx";
-import { notifyError } from "./components/ui/toast.jsx";
+import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
@@ -29,6 +29,7 @@ import { chooseWorkstationLink, documentUrl, followLink, historyFromLocation, hi
   newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator, uuidPattern, WorkstationPicker,
   workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
+import { WorkspaceNotice } from "./workspace-notice.jsx";
 
 const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
 
@@ -189,6 +190,7 @@ export function Workspace() {
   const [updateAction, setUpdateAction] = useState(null);
   const updating = useRef(false);
   const [launchNotice, setLaunchNotice] = useState("");
+  const [pwaLaunchNotices, setPwaLaunchNotices] = useState(() => new Map());
   const directoryRequest = useRef(null);
 
   function setImportFiles(files) {
@@ -706,7 +708,9 @@ export function Workspace() {
     let stopUpdates;
     void pwaRuntime().then(runtime => {
       if (!runtime || disposed) return;
-      stopLaunch = runtime.consumeLaunch(handleLaunch);
+      stopLaunch = runtime.consumeLaunch(handleLaunch, (key, message) => {
+        setPwaLaunchNotices(current => current.get(key) === message ? current : new Map(current).set(key, message));
+      });
       stopUpdates = runtime.subscribeWorkerUpdates(activateUpdate => setUpdateAction(() => activateUpdate));
     });
     return () => {
@@ -785,6 +789,18 @@ export function Workspace() {
     !showOverview && { id: "overview", label: "返回总览", run: openOverview },
   ].filter(Boolean);
   const commandMenuTrigger = <CommandMenuButton onClick={() => setCommandMenuMode("commands")} />;
+  function dismissPwaLaunchNotice(key) {
+    setPwaLaunchNotices(current => {
+      const next = new Map(current);
+      next.delete(key);
+      return next;
+    });
+  }
+  const pwaLaunchFeedback = pwaLaunchNotices.size > 0 && Array.from(pwaLaunchNotices, ([key, message]) =>
+    <WorkspaceNotice key={key} title={message} action={
+      <button type="button" className="quiet" aria-label="关闭提示" onClick={() => dismissPwaLaunchNotice(key)}>关闭</button>}>
+      <p>{message}</p>
+    </WorkspaceNotice>);
   return <div className="workspace-shell" ref={shell}>
     <SidebarResize />
     {client ? <WorkspaceContext.Provider value={client}>
@@ -792,7 +808,7 @@ export function Workspace() {
       loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry} reopenTarget={reopenTarget}
       pushUrl={pushUrl} isActiveClient={isActiveClient} getRouteVisit={() => routeVisit.current}
       importFiles={importFiles} setImportFiles={setImportFiles}
-      updateAction={updateAction} reloadWorkspace={reloadWorkspace} launchNotice={launchNotice}
+      updateAction={updateAction} reloadWorkspace={reloadWorkspace} launchNotice={launchNotice} pwaLaunchFeedback={pwaLaunchFeedback}
       visible={showWorkstation} workstationContent={workstationContent}
       overviewActive={showOverview} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}
       commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
@@ -875,6 +891,9 @@ export function Workspace() {
         </div>
       </div>
     </main>
+    {(!client || !showWorkstation) && pwaLaunchFeedback && <div className="pwa-launch-toast-anchor">
+      <WorkspaceToastAnchor visible hasNotices>{pwaLaunchFeedback}</WorkspaceToastAnchor>
+    </div>}
     {!client && sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="关闭任务列表"
       tabIndex={-1} onClick={() => setSidebarOpen(false)} />}
     {archiveTarget && <ArchivedTasks key={JSON.stringify(archiveMachine)} open busy={archiveWrite} workstationUuid={archiveMachine.workstationUuid}

@@ -633,11 +633,21 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .toast-error { box-shadow: 0 4px 18px #0005; pointer-events: auto; }
 .toast-content { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .toast-title { font-size: .92rem; font-weight: 500; }
+.toast-details-toggle { display: flex; min-width: 0; align-items: center; gap: 5px; padding: 2px 4px; }
+.toast-details-toggle svg { flex: none; }
+.toast-details-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
 .toast-close { flex: none; min-width: 36px; min-height: 36px; padding: 4px; }
+.toast-host { display: contents; }
 .workspace-toast-anchor {
   position: absolute;
   inset: 100% max(10px, env(safe-area-inset-right)) auto max(10px, env(safe-area-inset-left));
   z-index: 1;
+}
+.pwa-launch-toast-anchor {
+  position: absolute;
+  inset: max(4px, env(safe-area-inset-top)) 0 auto;
+  pointer-events: none;
+  z-index: 60;
 }
 .toast-viewport[data-workspace] {
   width: fit-content;
@@ -652,10 +662,29 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   overflow-y: auto;
   pointer-events: auto;
 }
-.toast-viewport[data-workspace="anchor"] {
+.workspace-toast-anchor > .toast-host > .toast-viewport {
   position: absolute;
   inset: 6px 0 auto auto;
   max-width: min(360px, 100%);
+}
+dialog[open]:has(> .toast-host > .toast-viewport) {
+  position: fixed;
+  inset-block: var(--visual-viewport-top, 0px)
+    max(0px, calc(100dvh - var(--visual-viewport-top, 0px) - var(--workspace-height, 100dvh)));
+  max-height: var(--workspace-height, 100dvh);
+}
+dialog > .toast-host > .toast-viewport {
+  position: sticky;
+  inset: auto 0 0 auto;
+  margin-inline-start: auto;
+  max-width: min(360px, 100%);
+  max-height: min(17rem, calc(var(--workspace-height, 100dvh) * .36));
+  overflow-y: auto;
+}
+:is(.workspace-command-dialog, .task-history, .project-manager) > .toast-host > .toast-viewport {
+  position: static;
+  align-self: end;
+  flex: none;
 }
 .toast-viewport[data-workspace]:not(:has(.workspace-notice, .toast-error)) { visibility: hidden; }
 .workspace-notice-slot { display: contents; }
@@ -674,13 +703,14 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   font-size: inherit;
 }
 .workspace-notice-line { display: flex; align-items: center; gap: 5px; min-height: 30px; }
-.workspace-notice-line > .quiet, .toast-viewport[data-workspace] .toast-close {
+.workspace-notice-line > .quiet, .toast-viewport[data-workspace] :is(.toast-close, .toast-details-toggle) {
   flex-shrink: 0;
   min-height: 28px;
   padding: 2px 5px;
   font-size: inherit;
   white-space: nowrap;
 }
+.toast-viewport[data-workspace] .toast-details-toggle { flex-shrink: 1; }
 .workspace-notice-line > button.workspace-notice-title {
   flex-shrink: 1;
   justify-content: start;
@@ -700,7 +730,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .workspace-pending-notice .pending { padding: 6px 0; border: 0; background: transparent; color: inherit; }
 .workspace-pending-notice .pending-row + .pending-row { border-top: 1px solid var(--line); }
 @media (pointer: coarse) {
-  .workspace-notice-line > .quiet, .toast-viewport[data-workspace] .toast-close,
+  .workspace-notice-line > .quiet, .toast-viewport[data-workspace] :is(.toast-close, .toast-details-toggle),
   .workspace-pending-notice summary { min-height: 44px; }
   .workspace-pending-notice summary { padding-block: 12px; }
 }

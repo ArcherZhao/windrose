@@ -17,12 +17,18 @@ const notices = {
   "target-changed": "通知的工作机绑定已变化或当前无法核对。请重新选择目标。",
 };
 let receiver;
+const pendingNotices = new Set();
 let draining = false;
 let waiting;
 let activateUpdate;
 
 function showNotice(key) {
   if (!Object.hasOwn(notices, key)) return;
+  if (receiver?.notice) {
+    receiver.notice(key, notices[key]);
+    return;
+  }
+  pendingNotices.add(key);
   let status = document.getElementById("windrose-pwa-notice");
   if (!status) {
     status = document.createElement("div");
@@ -34,7 +40,10 @@ function showNotice(key) {
   const close = document.createElement("button");
   close.type = "button";
   close.textContent = "关闭";
-  close.onclick = () => status.remove();
+  close.onclick = () => {
+    pendingNotices.delete(key);
+    status.remove();
+  };
   status.replaceChildren(document.createTextNode(notices[key] + " "), close);
 }
 
@@ -43,7 +52,7 @@ async function drainLaunches() {
   draining = true;
   try {
     while (launchQueue.length && receiver) {
-      try { await receiver(launchQueue.shift()); } catch { showNotice("share-invalid"); }
+      try { await receiver.launch(launchQueue.shift()); } catch { showNotice("share-invalid"); }
     }
   } finally {
     draining = false;
@@ -55,10 +64,16 @@ function queueLaunch(message) {
   void drainLaunches();
 }
 
-export function consumeLaunch(callback) {
-  receiver = callback;
+export function consumeLaunch(launch, notice) {
+  const subscription = { launch, notice };
+  receiver = subscription;
+  if (notice && pendingNotices.size) {
+    document.getElementById("windrose-pwa-notice")?.remove();
+    for (const key of pendingNotices) notice(key, notices[key]);
+    pendingNotices.clear();
+  }
   void drainLaunches();
-  return () => { if (receiver === callback) receiver = undefined; };
+  return () => { if (receiver === subscription) receiver = undefined; };
 }
 
 async function receiveLaunch(raw, files = []) {
