@@ -16,6 +16,7 @@ export function RemotePairing() {
   const [expanded, setExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [loadFailed, setLoadFailed] = useState(false);
   const [reload, setReload] = useState(0);
   const state = data?.state;
   const progressing = (state === "starting" || state === "pending-approval" || state === "pending-tunnel" || state === "cancelling" && !data.committed) && !data.canRestart;
@@ -27,12 +28,15 @@ export function RemotePairing() {
     async function refresh() {
       try {
         const response = await fetch(path, { cache: "no-store", signal: controller.signal });
-        if (response.ok) {
-          const next = await response.json();
-          if (!controller.signal.aborted) setData(next);
+        if (!response.ok && response.status !== 404) throw new Error("无法读取远端绑定状态");
+        const next = response.status === 404 ? { state: "unavailable" } : await response.json();
+        if (!controller.signal.aborted) {
+          setData(next);
+          setLoadFailed(false);
+          if (reload) setReload(0);
         }
       } catch {
-        // The next scheduled read or user action refreshes the state.
+        if (!controller.signal.aborted && !state) setLoadFailed(true);
       } finally {
         if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
       }
@@ -71,7 +75,11 @@ export function RemotePairing() {
     void submit({ origin: fields.get("origin"), name: fields.get("name") });
   }
 
-  if (!state || state === "unavailable") return null;
+  if (state === "unavailable" || (!state && !loadFailed)) return null;
+  if (!state) return <div className="remote-pairing">
+    <p role="alert">暂时无法读取远端绑定状态。</p>
+    <button type="button" className="quiet" onClick={() => setReload(value => value + 1)}>重试</button>
+  </div>;
   const canStart = state === "idle" || state === "cancelled" || state === "expired";
   const currentStatus = state === "ready" ? {
     checking: "已登记，正在核对连接…",
@@ -80,7 +88,8 @@ export function RemotePairing() {
   }[data.connection] : data.committed ? "工作机已发布，请由 ECS 管理员撤销。" : statusText[state];
   return <div className="remote-pairing">
     {currentStatus && <p role="status">{data.canRestart ? "ECS 找不到上次绑定申请。" :
-      data.retrying ? "等待恢复连接，正在重试…" : currentStatus}</p>}
+      data.portConflict ? "工作机连接端口已占用。可释放端口后等待重试，或放弃申请后重新绑定。" :
+        data.retrying ? "等待恢复连接，正在重试…" : currentStatus}</p>}
     {data.canRestart && <button type="button" className="quiet" disabled={submitting}
       onClick={() => void submit({ action: "restart" })}>重新发起绑定</button>}
     {data.canAbandon && <button type="button" className="quiet" disabled={submitting}

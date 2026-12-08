@@ -298,10 +298,13 @@ export async function status(paths: Paths) {
   ].join("\n"));
 }
 
-export async function run(paths: Paths) {
+export async function run(paths: Paths, pairingId?: string) {
   await ensureState(paths, false);
-  const binding = await readBinding(paths);
-  const profile = readProfile(paths, binding);
+  const pairing = pairingId ? await import("./remote-pairing.ts") : undefined;
+  const expected = pairing && await pairing.readPairingTunnelBinding(paths, pairingId!);
+  const current = pairing && expected ? await pairing.requireCurrentPairingBinding(paths, expected) : undefined;
+  const binding = current?.binding ?? await readBinding(paths);
+  const profile = current?.profile ?? readProfile(paths, binding);
   if (profile && await readPairingRevocation(paths, pairingFingerprint(profile))) {
     throw new Error("工作机绑定已撤销");
   }
@@ -312,7 +315,8 @@ export async function run(paths: Paths) {
   const ssh = await findSsh();
   process.chdir(paths.dir);
   await clearStaleControlSocket();
-  if (await readPairingRevocation(paths, pairingFingerprint(profile))) {
+  if (pairing && expected) await pairing.requireCurrentPairingBinding(paths, expected);
+  else if (await readPairingRevocation(paths, pairingFingerprint(profile))) {
     throw new Error("工作机绑定已撤销");
   }
   process.execve(ssh, [ssh, ...tunnelArgs({ ...binding, remotePort: profile.remotePort })], process.env);

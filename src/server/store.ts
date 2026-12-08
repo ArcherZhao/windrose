@@ -212,11 +212,11 @@ export class Store {
   readonly push: PushStore;
   private readonly workspaceQueries: WorkspaceQueries;
 
-  constructor(path: string, pushEnabled = true) {
+  constructor(path: string, pushEnabled = true, preservePushEvents = false) {
     this.db = new DatabaseSync(path);
     initializeSchema(this.db);
     this.workspaceQueries = new WorkspaceQueries(this.db);
-    this.push = new PushStore(this.db, pushEnabled);
+    this.push = new PushStore(this.db, pushEnabled, preservePushEvents);
     this.db.exec("PRAGMA busy_timeout = 50");
     // Reuse these statements so SQLite retains at most one copy of a BLOB binding.
     this.insertImageBlob = this.db.prepare("INSERT INTO input_image_blobs (image_id, data) VALUES (?, ?)");

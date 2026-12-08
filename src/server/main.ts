@@ -386,8 +386,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
   let memoryIdle = () => false;
   const vapidSubject = pushSubject(config, configuredRemote?.origin);
   const fallbackVapidSubject = config.pushVapidSubject === undefined ? undefined : vapidSubject;
+  const initialVapidSubject = options.resumePairing ? fallbackVapidSubject : vapidSubject;
   try {
-    openedStore = new Store(databasePath, vapidSubject !== undefined);
+    openedStore = new Store(databasePath, initialVapidSubject !== undefined, options.resumePairing);
     projects = new ProjectCatalog(config.projects, openedStore);
     const store = openedStore;
     const identity = store.memoryIdentity();
@@ -463,7 +464,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   const store = openedStore;
   const approvalEnabled = () => Boolean(activeRemote?.listener.listening && config.remoteToolApprovals === true);
-  const push = createPushService(store.push, options.resumePairing ? fallbackVapidSubject : vapidSubject, pushTransport,
+  const push = createPushService(store.push, initialVapidSubject, pushTransport,
     false);
   const execute = options.execute ?? runTool;
   const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();
@@ -1766,7 +1767,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       isAvailable: () => recovered && !closing,
       isListening: id => Boolean(activeRemote?.pairingId === id && activeRemote.listener.listening),
       activate: async binding => {
-        const profile = await requireCurrentPairingBinding(pairingPaths, binding);
+        const { profile } = await requireCurrentPairingBinding(pairingPaths, binding);
         const endpoint = remoteEndpoint({ ...config, ...profile }, profile.proxySecret);
         if (!endpoint) throw new Error("工作机远程配置无效");
         await openRemote(endpoint, { certPath: resolve(pairingPaths.dir, "workstation.crt"),

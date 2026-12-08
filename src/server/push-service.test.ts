@@ -35,8 +35,8 @@ async function fixture(t: TestContext) {
   } satisfies ServiceConfig;
 }
 
-async function launch(config: ServiceConfig, sendPush: PushTransport) {
-  const app = createApp(config, { execute: async () => ({ text: "私有任务结果" }), sendPush });
+async function launch(config: ServiceConfig, sendPush: PushTransport, options?: Parameters<typeof createApp>[1]) {
+  const app = createApp(config, { ...options, execute: async () => ({ text: "私有任务结果" }), sendPush });
   const origin = await app.listen({ host: "127.0.0.1", port: 0 });
   return {
     origin,
@@ -209,6 +209,27 @@ test("无效的 VAPID subject 只暂停本机推送，显式关闭仍优先", as
       assert.deepEqual(await (await service.read("/api/push")).json(), { publicKey: null, subscriptions: [] });
     } finally { await service.close(); }
   }
+});
+
+test("网页绑定重启暂停通知时保留旧投递，暂停期间完成的任务不入队", async t => {
+  const config = await fixture(t);
+  const store = new Store(config.databasePath);
+  store.push.subscribe(readPushSubscription(device("待投递设备")));
+  const original = store.createTask("p", "t", "重启前完成");
+  store.claim();
+  store.succeed(original.assignmentId, "已完成");
+  store.close();
+  const service = await launch({ ...config, publicOrigin: "https://example.test", remotePort: 4318 },
+    async () => assert.fail("已暂停期间不应投递"), { resumePairing: true, proxySecret: "a".repeat(64) });
+  try {
+    assert.equal((await (await service.read("/api/push")).json()).publicKey, null);
+    const local = await (await service.post("/api/tasks",
+      { projectId: "p", toolId: "t", instruction: "等待远端核对时完成" }, { "Idempotency-Key": "paused-pairing-push" })).json();
+    await until(async () => (await (await service.read(`/api/tasks/${local.taskId}`)).json()).assignments[0].state === "succeeded");
+    using db = new DatabaseSync(config.databasePath, { readOnly: true });
+    assert.deepEqual(db.prepare("SELECT assignment_id FROM push_events").all().map(row => row.assignment_id), [original.assignmentId]);
+    assert.equal(db.prepare("SELECT count(*) AS count FROM push_deliveries").get()!.count, 1);
+  } finally { await service.close(); }
 });
 
 test("推送事件保存在状态事务，停机后续发且失效端点自动撤销", async t => {

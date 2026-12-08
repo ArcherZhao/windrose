@@ -71,7 +71,7 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
       keyPath: resolve(materialDirectory, "workstation.key"),
     } : undefined;
   const pairingPaths = useManagedProfile && !configuredRemote ? readPaths() : undefined;
-  const resumePairing = Boolean(pairingPaths && remoteProfileLoaded && await hasPairingProfile(pairingPaths).catch(() => false));
+  const resumePairing = Boolean(pairingPaths && await hasPairingProfile(pairingPaths));
   const app = createApp(config, {
     proxySecret,
     remoteTls,

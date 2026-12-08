@@ -22,8 +22,10 @@ function systemdArg(value: string, expandEnvironment = true) {
   return JSON.stringify(expandEnvironment ? escaped.replaceAll("$", "$$") : escaped);
 }
 
-function renderUnit(platform: Platform, id: string, config: string, executable: string, entrypoint: string, escapeExecutable = false) {
+function renderUnit(platform: Platform, id: string, config: string, executable: string, entrypoint: string,
+  pairingId?: string, escapeExecutable = false) {
   const argv = [executable, entrypoint, "run"];
+  if (pairingId) argv.push("--pairing-id", pairingId);
   if (platform === "darwin") return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -58,13 +60,14 @@ function existingExecutable(platform: Platform, content: string, escapeExecutabl
   return escapeExecutable ? decoded?.replaceAll("$$", "$") : decoded;
 }
 
-async function writeUnit(file: string, platform: Platform, id: string, config: string, entrypoint: string, stop: () => Promise<void>) {
-  const content = renderUnit(platform, id, config, process.execPath, entrypoint);
+async function writeUnit(file: string, platform: Platform, id: string, config: string, entrypoint: string,
+  pairingId: string | undefined, stop: () => Promise<void>) {
+  const content = renderUnit(platform, id, config, process.execPath, entrypoint, pairingId);
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
   const existing = await privateFile(file, true);
   if (existing === content) return;
   if (existing !== undefined) {
-    if (!ownedUnit(platform, id, config, entrypoint, existing)) throw new Error("现有隧道服务配置与本次绑定不同");
+    if (!ownedUnit(platform, id, config, entrypoint, existing, pairingId)) throw new Error("现有隧道服务配置与本次绑定不同");
     await stop();
   }
 
@@ -81,12 +84,13 @@ async function writeUnit(file: string, platform: Platform, id: string, config: s
   }
 }
 
-function ownedUnit(platform: Platform, id: string, config: string, entrypoint: string, existing: string) {
+function ownedUnit(platform: Platform, id: string, config: string, entrypoint: string, existing: string, pairingId?: string) {
   return [false, true].some(escapeExecutable => {
     try {
       const executable = existingExecutable(platform, existing, escapeExecutable);
       return executable && isAbsolute(executable) && !controlCharacters.test(executable) &&
-        renderUnit(platform, id, config, executable, entrypoint, escapeExecutable) === existing;
+        (renderUnit(platform, id, config, executable, entrypoint, pairingId, escapeExecutable) === existing ||
+          pairingId && renderUnit(platform, id, config, executable, entrypoint, undefined, escapeExecutable) === existing);
     } catch {
       return false;
     }
@@ -122,7 +126,7 @@ export async function installTunnelSupervisor(paths: Paths, { entrypoint = defau
     const path = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
     const current = pairingId ? await print() : undefined;
     if (current?.ok && !launchdUsesFile(current.stdout, path)) throw new Error("同名 launchd 服务来自其他配置");
-    await writeUnit(path, "darwin", id, paths.config, entrypoint, async () => {
+    await writeUnit(path, "darwin", id, paths.config, entrypoint, pairingId, async () => {
       if ((await print()).ok && !(await manage("launchctl", ["bootout", service])).ok) {
         throw new Error("launchd 未能停止旧隧道，原托管配置仍保留");
       }
@@ -142,7 +146,7 @@ export async function installTunnelSupervisor(paths: Paths, { entrypoint = defau
     const fragment = await manage("systemctl", ["--user", "show", "--property=FragmentPath", "--value", unit]);
     if (fragment.ok && fragment.stdout.trim() && fragment.stdout.trim() !== path) throw new Error("同名 systemd 服务来自其他配置");
   }
-  await writeUnit(path, "linux", id, paths.config, entrypoint, async () => {
+  await writeUnit(path, "linux", id, paths.config, entrypoint, pairingId, async () => {
     if (!(await manage("systemctl", ["--user", "stop", unit])).ok) {
       throw new Error("systemd 未能停止旧隧道，原托管配置仍保留");
     }
@@ -166,7 +170,7 @@ export async function stopInstalledTunnelSupervisor(paths: Paths, pairingId: str
   const id = supervisorId(paths, pairingId);
   async function owned(path: string, platform: Platform) {
     const content = await privateFile(path, true);
-    return content && ownedUnit(platform, id, paths.config, defaultEntrypoint, content) ? content : undefined;
+    return content && ownedUnit(platform, id, paths.config, defaultEntrypoint, content, pairingId) ? content : undefined;
   }
   if (process.platform === "darwin") {
     const label = `com.windrose.tunnel.${id}`;

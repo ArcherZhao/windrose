@@ -1,15 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { link, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test, { type TestContext } from "node:test";
-import { command, pairingFingerprint, readPairingRevocation, run, type Paths } from "./remote-runtime.ts";
+import { command, pairingFingerprint, pairingRevocationFile, readPairingRevocation, run, type Paths } from "./remote-runtime.ts";
 import { createRemotePairing, PairingApplicationMissing, pinnedPairingLookup, publicPairingAddresses,
-  type PairingRequest } from "./remote-pairing.ts";
+  type PairingRequest, type RemotePairingOptions } from "./remote-pairing.ts";
 import { isRemotePrivateFile } from "../src/server/remote-private-files.ts";
 
 async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean) {
@@ -23,16 +23,23 @@ async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean
 
 async function fixture(t: TestContext, transport: PairingRequest) {
   const base = await mkdtemp(join(tmpdir(), "windrose-pair-"));
-  t.after(() => rm(base, { recursive: true, force: true }));
   const dir = join(base, "var", "remote");
   const paths: Paths = { dir, config: join(base, "config.json"), profile: join(dir, "workstation.json"),
     binding: join(dir, "connection.json") };
   await writeFile(paths.config, JSON.stringify({ port: 4317 }));
-  const options = { paths, transport, activate: async () => { throw new Error("禁止启动测试隧道"); },
+  const options: RemotePairingOptions = { paths, transport, activate: async () => { throw new Error("禁止启动测试隧道"); },
     deactivate: async () => {} };
-  const pairing = createRemotePairing(options);
-  t.after(() => pairing.close());
-  return { pairing, options, paths };
+  const instances: ReturnType<typeof createRemotePairing>[] = [];
+  t.after(async () => {
+    await Promise.all(instances.map(pairing => pairing.close()));
+    await rm(base, { recursive: true, force: true });
+  });
+  function reopen(overrides: Partial<RemotePairingOptions> = {}) {
+    const pairing = createRemotePairing({ ...options, ...overrides });
+    instances.push(pairing);
+    return pairing;
+  }
+  return { pairing: reopen(), options, paths, reopen };
 }
 
 test("签署申请与恢复复用凭据，浏览器只收到经批准的确认入口", async t => {
@@ -47,7 +54,7 @@ test("签署申请与恢复复用凭据，浏览器只收到经批准的确认�
     if (operation === "prove") return { state: "pending-approval" };
     return { state: "pending-approval" };
   };
-  const { pairing, options, paths } = await fixture(t, transport);
+  const { pairing, reopen, paths } = await fixture(t, transport);
   assert.deepEqual(await pairing.get(), { state: "idle", origin: undefined });
   await pairing.start({ origin: "ecs.example.com", name: "Mac" });
   const status = await until(pairing.get, value => value.state === "pending-approval");
@@ -71,8 +78,7 @@ test("签署申请与恢复复用凭据，浏览器只收到经批准的确认�
   assert.ok(!JSON.stringify(status).includes(proof.credential));
   await pairing.close();
 
-  const resumed = createRemotePairing(options);
-  t.after(() => resumed.close());
+  const resumed = reopen();
   resumed.open();
   await until(async () => inputs, entries => entries.some(entry => entry.operation === "status"));
   assert.equal(inputs.find(entry => entry.operation === "status")?.credential, proof.credential);
@@ -88,12 +94,11 @@ test("申请响应丢失后续得过期终态，可以重新发起绑定", async
     if (calls.length === 1) throw new Error("首次响应丢失");
     return { state: "expired" };
   };
-  const { pairing, options } = await fixture(t, transport);
+  const { pairing, reopen } = await fixture(t, transport);
   await pairing.start({ origin: "ecs.example.com", name: "Mac" });
   await until(pairing.get, status => status.retrying === true);
   await pairing.close();
-  const resumed = createRemotePairing(options);
-  t.after(() => resumed.close());
+  const resumed = reopen();
   resumed.open();
   await until(resumed.get, status => status.state === "expired");
   assert.equal(calls[0], calls[1]);
@@ -145,11 +150,10 @@ test("临时错误保留已导入配置，确认取消后能续办部分文件�
     if (phase === "missing") throw new PairingApplicationMissing();
     return { state: phase, binding };
   };
-  const { options, paths } = await fixture(t, transport);
-  let pairing = createRemotePairing({
-    ...options, activate: async () => { activated = true; throw new Error("模拟本机监听暂未就绪"); },
+  const { options, reopen, paths } = await fixture(t, transport);
+  let pairing = reopen({
+    activate: async () => { activated = true; throw new Error("模拟本机监听暂未就绪"); },
   });
-  t.after(() => pairing.close());
   await pairing.start({ origin: "ecs.example.com", name: "Mac" });
   await until(async () => activated, Boolean);
   await pairing.close();
@@ -157,7 +161,7 @@ test("临时错误保留已导入配置，确认取消后能续办部分文件�
   await rm(paths.binding);
   phase = "missing";
 
-  pairing = createRemotePairing(options);
+  pairing = reopen();
   pairing.open();
   const pending = await until(pairing.get, status => status.retrying === true);
   assert.equal(pending.canRestart, undefined);
@@ -171,16 +175,32 @@ test("临时错误保留已导入配置，确认取消后能续办部分文件�
   const stateAlias = join(paths.dir, "..", "pairing-alias");
   await link(paths.profile, alias);
   await link(statePath, stateAlias);
+  const profile = JSON.parse(await readFile(paths.profile, "utf8"));
+  const fingerprint = pairingFingerprint(profile);
+  const markerPath = pairingRevocationFile(paths, fingerprint);
   let stopped = false;
-  pairing = createRemotePairing({ ...options, deactivate: async () => { stopped = true; } });
+  pairing = reopen({
+    transport: async (...args) => {
+      // 阻止写入标记，但要先让恢复流程完成磁盘读取。
+      await mkdir(markerPath);
+      return options.transport(...args);
+    },
+    deactivate: async () => { stopped = true; },
+  });
   pairing.open();
   await until(pairing.get, status => status.state === "withdrawn");
+  const repeated = await pairing.start({ origin: "ecs.example.com", name: "Mac" });
+  assert.equal(repeated.state, "withdrawn");
+  assert.equal(repeated.workstationUrl, undefined);
   await until(async () => stopped, Boolean);
+  assert.equal((await stat(markerPath)).isDirectory(), true);
+  assert.deepEqual(JSON.parse(await readFile(paths.profile, "utf8")), profile);
+  assert.equal(JSON.parse(await readFile(statePath, "utf8")).state, "pending-tunnel");
+  await rm(markerPath, { recursive: true });
+  const marker = await until(() => readPairingRevocation(paths, fingerprint), Boolean);
+  assert.equal(marker?.phase, "cancelled");
   assert.equal(await isRemotePrivateFile(alias, paths.dir, []), true);
   assert.equal(await isRemotePrivateFile(stateAlias, paths.dir, []), true);
-  const profile = JSON.parse(await readFile(paths.profile, "utf8"));
-  const marker = await readPairingRevocation(paths, pairingFingerprint(profile));
-  assert.equal(marker?.phase, "cancelled");
   // Restore the partially removed connection file so the standalone tunnel can check the marker.
   const { hostKey: _hostKey, proxySecret: _secret, ...connection } = binding;
   await writeFile(paths.binding, JSON.stringify(connection), { mode: 0o600 });
@@ -189,7 +209,7 @@ test("临时错误保留已导入配置，确认取消后能续办部分文件�
   await rm(alias);
   await rm(stateAlias);
 
-  pairing = createRemotePairing({ ...options, transport: async (...args) => {
+  pairing = reopen({ transport: async (...args) => {
     if (args[1] === "status") throw new Error("离线重启不应核对已经确认的终态");
     return options.transport(...args);
   } });
@@ -231,10 +251,73 @@ test("未导入申请可取消在途请求并更正 ECS 入口", async t => {
   assert.deepEqual(await readFile(join(paths.dir, "tunnel_key")), originalKey);
 });
 
+test("已导入的本机端口被抢占后，用原申请凭据取消并在确认终态后清理", async t => {
+  const binding = {
+    host: "ecs.example.com", publicOrigin: "https://ecs.example.com", sshPort: 22,
+    relayUser: "windrose-ws-123456abcdef", relayPort: 14409, proxySecret: "b".repeat(64), hostKey: "",
+  };
+  const owner = createServer();
+  let original: { id: string; credential: string } | undefined;
+  let phase = "pending-tunnel";
+  let cancelCalls = 0;
+  const cancellation = Promise.withResolvers<void>();
+  t.after(() => { owner.close(); });
+  const { reopen, paths } = await fixture(t, async (_origin, operation, credential, payload, signal) => {
+    if (operation === "start") {
+      original = { id: payload.id, credential };
+      binding.hostKey = payload.publicKey;
+      return { challenge: "a".repeat(64) };
+    }
+    if (operation === "prove") return { state: "pending-approval" };
+    if (operation === "cancel") {
+      assert.deepEqual({ id: payload.id, credential }, original);
+      if (++cancelCalls === 1) {
+        cancellation.resolve();
+        await delay(60_000, undefined, { signal });
+      }
+      return { state: "ready", instanceId: "ws-123456abcdef" };
+    }
+    return { state: phase, binding };
+  });
+  let occupiedPort = 0;
+  let pairing = reopen({ activate: async ({ port }) => {
+    assert.equal(JSON.parse(await readFile(paths.profile, "utf8")).remotePort, port);
+    occupiedPort = port;
+    await once(owner.listen(port, "127.0.0.1"), "listening");
+    const listener = createServer().listen(port, "127.0.0.1");
+    try { await once(listener, "listening"); }
+    finally { listener.close(); }
+  } });
+  await pairing.start({ origin: "ecs.example.com", name: "Mac" });
+  const conflict = await until(pairing.get, state => state.portConflict === true);
+  assert.equal(conflict.state, "pending-tunnel");
+  assert.equal(conflict.canAbandon, true);
+  assert.equal((await pairing.abandon()).state, "cancelling");
+  await cancellation.promise;
+  await pairing.close();
+  await stat(paths.profile);
+
+  pairing = reopen();
+  pairing.open();
+  await until(pairing.get, state => state.state === "cancelling" && state.committed === true);
+  await stat(paths.profile);
+  await pairing.close();
+
+  phase = "cancelled";
+  pairing = reopen();
+  pairing.open();
+  await until(pairing.get, state => state.state === "cancelled");
+  await assert.rejects(stat(paths.profile), { code: "ENOENT" });
+  assert.equal(owner.listening, true);
+  await pairing.start({ origin: "ecs.example.com", name: "Mac" });
+  const next = JSON.parse(await readFile(join(paths.dir, "pairing.json"), "utf8"));
+  assert.notEqual(next.port, occupiedPort);
+});
+
 test("已展示的申请先持久化取消意图，重启后用原领取凭据核对", async t => {
   let phase = "offline";
   const cancels: Array<{ id: string; credential: string }> = [];
-  const { pairing, options, paths } = await fixture(t, async (_origin, operation, credential, payload) => {
+  const { pairing, reopen, paths } = await fixture(t, async (_origin, operation, credential, payload) => {
     if (operation === "start") return { challenge: "a".repeat(64) };
     if (operation === "prove") return { state: "pending-approval" };
     if (operation === "status") return { state: "pending-approval" };
@@ -251,8 +334,7 @@ test("已展示的申请先持久化取消意图，重启后用原领取凭据�
   assert.equal(saved.state, "cancelling");
   assert.deepEqual(cancels[0], { id: saved.id, credential: saved.secret });
   phase = "absent";
-  const restarted = createRemotePairing(options);
-  t.after(() => restarted.close());
+  const restarted = reopen();
   restarted.open();
   await until(restarted.get, status => status.state === "cancelled");
   assert.deepEqual(cancels[1], cancels[0]);
@@ -261,7 +343,7 @@ test("已展示的申请先持久化取消意图，重启后用原领取凭据�
 test("取消碰到已发布成员时保留原申请，直到 ECS 确认正式撤销", async t => {
   let status = "pending-approval";
   const instanceId = "ws-123456abcdef";
-  const { pairing, options, paths } = await fixture(t, async (_origin, operation) => {
+  const { pairing, reopen, paths } = await fixture(t, async (_origin, operation) => {
     if (operation === "start") return { challenge: "a".repeat(64) };
     if (operation === "prove") return { state: "pending-approval" };
     if (operation === "cancel") return { state: "ready", instanceId };
@@ -276,8 +358,7 @@ test("取消碰到已发布成员时保留原申请，直到 ECS 确认正式撤
   assert.equal(saved.instanceId, instanceId);
   assert.equal(saved.state, "cancelling");
   status = "cancelled";
-  const restarted = createRemotePairing(options);
-  t.after(() => restarted.close());
+  const restarted = reopen();
   restarted.open();
   await until(restarted.get, value => value.state === "cancelled");
 });
@@ -343,7 +424,7 @@ test("已发布申请恢复时保留断线配置，认证撤销后重新申请�
   };
   let phase = "pending-tunnel";
   const materials: { publicKey: string; certificate: string }[] = [];
-  const { options, paths } = await fixture(t, async (_origin, operation, _, payload) => {
+  const { reopen, paths } = await fixture(t, async (_origin, operation, _, payload) => {
     if (operation === "start") {
       materials.push({ publicKey: payload.publicKey, certificate: payload.certificate });
       binding.hostKey = payload.publicKey;
@@ -353,7 +434,7 @@ test("已发布申请恢复时保留断线配置，认证撤销后重新申请�
     if (phase === "offline") throw new Error("ECS 不在线");
     return { state: phase, binding, instanceId: "ws-123456abcdef" };
   });
-  let pairing = createRemotePairing(options);
+  let pairing = reopen();
   await pairing.start({ origin: "ecs.example.com", name: "Mac" });
   await until(pairing.get, value => value.state === "pending-tunnel");
   await pairing.close();
@@ -361,16 +442,17 @@ test("已发布申请恢复时保留断线配置，认证撤销后重新申请�
   const saved = JSON.parse(await readFile(filename, "utf8"));
   await writeFile(filename, JSON.stringify({ ...saved, state: "ready", instanceId: "ws-123456abcdef" }));
   phase = "offline";
-  pairing = createRemotePairing(options);
-  t.after(() => pairing.close());
+  let recoveryAttempts = 0;
+  pairing = reopen({ activate: async () => { recoveryAttempts++; throw new Error("不应在离线时恢复监听"); } });
   pairing.open();
   await until(pairing.get, value => value.connection === "unverified");
+  assert.equal(recoveryAttempts, 0);
   await assert.rejects(pairing.abandon(), /无法撤回/);
   await stat(paths.profile);
   await pairing.close();
 
   phase = "cancelled";
-  pairing = createRemotePairing(options);
+  pairing = reopen();
   pairing.open();
   await until(pairing.get, value => value.state === "cancelled");
   await assert.rejects(stat(paths.profile), { code: "ENOENT" });

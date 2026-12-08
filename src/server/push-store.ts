@@ -26,7 +26,7 @@ export class PushStore {
   private readonly db: DatabaseSync;
   private enabled = false;
 
-  constructor(db: DatabaseSync, enabled: boolean) {
+  constructor(db: DatabaseSync, enabled: boolean, preserveEvents = false) {
     this.db = db;
     db.exec(`
       CREATE TABLE IF NOT EXISTS push_identity (
@@ -54,7 +54,7 @@ export class PushStore {
       CREATE INDEX IF NOT EXISTS push_deliveries_subscription ON push_deliveries(subscription_id);
     `);
     if (enabled) this.setEnabled(true);
-    else db.exec("DELETE FROM push_events");
+    else if (!preserveEvents) db.exec("DELETE FROM push_events");
   }
 
   setEnabled(enabled: boolean) {

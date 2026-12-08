@@ -125,7 +125,8 @@ async function ensureTargetPort(port: number, verify?: () => Promise<boolean>) {
     probe.listen(port, "127.0.0.1", () => probe.close(error => error ? reject(error) : resolve(true)));
   });
   if (!available && !await verify?.()) {
-    throw new Error(`工作机端口冲突：远程后端端口 ${port} 已占用，无法确认是本次绑定的 Windrose`);
+    throw Object.assign(new Error(`工作机端口冲突：远程后端端口 ${port} 已占用，无法确认是本次绑定的 Windrose`),
+      { code: "EADDRINUSE" });
   }
 }
 

@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { remoteHealthProof } from "../src/remote-config.ts";
-import { readBinding, readProfile } from "./remote-runtime.ts";
+import { pairingFingerprint, pairingRevocationFile, readBinding, readProfile } from "./remote-runtime.ts";
 
 const entry = fileURLToPath(new URL("./remote.ts", import.meta.url));
 const binding = {
@@ -87,6 +87,7 @@ test("撤回仅停止本次申请的守护并移除登录自启", async t => {
   }
   run(`await installTunnelSupervisor(paths, { pairingId: "${pairingId}" });`);
   const content = await readFile(unit, "utf8");
+  assert.match(content, new RegExp(`--pairing-id.*${pairingId}`));
   await writeFile(legacy, "由另一个流程管理", { mode: 0o600 });
   await writeFile(unit, content + "# 修改过的配置\n");
   run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
@@ -268,4 +269,22 @@ test("后端 TLS 挑战通过后按实际用户隧道状态返回，可写入守
   assert.deepEqual(JSON.parse(unknown.stdout), { state: "ready", managed: false });
   assert.equal(await readFile(unitFile, "utf8"), customized);
   await assert.rejects(stat(log), { code: "ENOENT" });
+
+  const pairingId = "a".repeat(32);
+  const pairing = join(paths.dir, "pairing.json");
+  const state = { id: pairingId, name: "Mac", secret: "b".repeat(64), confirmation: "c".repeat(64),
+    origin: binding.publicOrigin, port: address.port, state: "pending-tunnel", enrollment: JSON.parse(data) };
+  await writeFile(pairing, JSON.stringify(state), { mode: 0o600 });
+  const args = ["--pairing-id", pairingId];
+  const scoped = await cli("run", undefined, args);
+  assert.equal(scoped.code, 0, scoped.stderr);
+  assert.equal((await cli("run", undefined, ["--pairing-id", "d".repeat(32)])).code, 1);
+  await writeFile(paths.binding, JSON.stringify({ ...binding, relayPort: binding.relayPort + 1 }));
+  assert.equal((await cli("run", undefined, args)).code, 1);
+  assert.equal((await cli("run", undefined, [])).code, 0);
+  await writeFile(paths.binding, JSON.stringify(binding));
+  const fingerprint = pairingFingerprint({ publicOrigin: binding.publicOrigin, proxySecret, remotePort: address.port });
+  await writeFile(pairingRevocationFile(paths, fingerprint), JSON.stringify({ id: pairingId, fingerprint, phase: "cancelled" }),
+    { mode: 0o600 });
+  assert.equal((await cli("run", undefined, args)).code, 1);
 });
