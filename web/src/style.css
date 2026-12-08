@@ -508,6 +508,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   height: 40px;
   padding: 0;
   border-radius: 50%;
+  background: color-mix(in srgb, var(--raised) 85%, transparent);
 }
 @media (pointer: coarse) { .conversation-latest { width: 44px; height: 44px; } }
 .conversation-latest[data-active="false"] { visibility: hidden; }
