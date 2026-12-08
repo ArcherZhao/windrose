@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -51,8 +51,54 @@ async function fixture(t: TestContext) {
       child.stdin.end(input);
     });
   }
-  return { home, paths, port, stub, cli };
+  return { home, paths, port, stub, cli, env };
 }
+
+test("撤回仅停止本次申请的守护并移除登录自启", async t => {
+  if (process.platform !== "darwin" && process.platform !== "linux") return t.skip("需要 launchd 或 systemd 配置格式");
+  const { home, paths, stub, env } = await fixture(t);
+  const pairingId = "a".repeat(32);
+  const legacyId = createHash("sha256").update(paths.dir).digest("hex").slice(0, 16);
+  const id = createHash("sha256").update(paths.dir + "\0" + pairingId).digest("hex").slice(0, 16);
+  const makePath = (label: string) => process.platform === "darwin"
+    ? join(home, "Library", "LaunchAgents", `com.windrose.tunnel.${label}.plist`)
+    : join(home, ".config", "systemd", "user", `windrose-tunnel-${label}.service`);
+  const unit = makePath(id);
+  const legacy = makePath(legacyId);
+  const log = join(home, "stop-log");
+  const fragment = join(home, "fragment");
+  await writeFile(fragment, unit);
+  await stub("launchctl", `case "$1" in
+    print-disabled|bootstrap) exit 0 ;;
+    print) printf '  path = %s\\n' "$(cat "${fragment}")" ;;
+    bootout) touch "${log}" ;;
+    *) exit 1 ;;
+  esac`);
+  await stub("systemctl", `case "$2:$3" in
+    show:--property=FragmentPath) cat "${fragment}" ;;
+    disable:--now) touch "${log}" ;;
+  esac`);
+  const module = new URL("./remote-supervisor.ts", import.meta.url).href;
+  function run(operation: string) {
+    return execFileSync(process.execPath, ["--input-type=module", "-e",
+      `import { installTunnelSupervisor, stopInstalledTunnelSupervisor } from ${JSON.stringify(module)};
+      const paths = ${JSON.stringify(paths)};
+      ${operation}`], { env });
+  }
+  run(`await installTunnelSupervisor(paths, { pairingId: "${pairingId}" });`);
+  const content = await readFile(unit, "utf8");
+  await writeFile(legacy, "由另一个流程管理", { mode: 0o600 });
+  await writeFile(unit, content + "# 修改过的配置\n");
+  run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
+  await assert.rejects(stat(log), { code: "ENOENT" });
+  await stat(unit);
+  await writeFile(unit, content);
+
+  run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
+  await stat(log);
+  await assert.rejects(stat(unit), { code: "ENOENT" });
+  assert.equal(await readFile(legacy, "utf8"), "由另一个流程管理");
+});
 
 async function identity(cli: Awaited<ReturnType<typeof fixture>>["cli"], args?: string[]) {
   const prepared = await cli("prepare", undefined, args);

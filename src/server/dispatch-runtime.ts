@@ -171,7 +171,7 @@ export function createDispatchRuntime({
   push: ReturnType<typeof createPushService>;
   execute: typeof runTool;
   log: Pick<FastifyBaseLogger, "warn">;
-  approvalEnabled: boolean;
+  approvalEnabled: boolean | (() => boolean);
   isClosing: () => boolean;
   isRemoteClosing: () => boolean;
   notifyTaskEvent: (taskId: string, terminal?: LiveDispatch) => void;
@@ -390,8 +390,11 @@ export function createDispatchRuntime({
           current.approval?.settle("cancel");
           recordCheckpoint({ stage: "finishing", stopReason });
         },
-        onApproval: !reviewing && approvalEnabled && tool.id === "codex" ? (details, signal) => {
-          if (!accepting || isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted || current.approval) {
+        isApprovalAvailable: typeof approvalEnabled === "function" ? approvalEnabled : undefined,
+        onApproval: !reviewing && approvalEnabled !== false &&
+          tool.id === "codex" ? (details, signal) => {
+          if (!accepting || typeof approvalEnabled === "function" && !approvalEnabled() ||
+              isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted || current.approval) {
             return Promise.resolve("cancel");
           }
           const approval = createDispatchApproval(details, signal, () => {

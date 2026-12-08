@@ -9,6 +9,10 @@ const defaultEntrypoint = fileURLToPath(new URL("./remote.ts", import.meta.url))
 const controlCharacters = /[\u0000-\u001f\u007f]/;
 type Platform = "darwin" | "linux";
 
+function supervisorId(paths: Paths, pairingId?: string) {
+  return createHash("sha256").update(paths.dir + (pairingId ? "\0" + pairingId : "")).digest("hex").slice(0, 16);
+}
+
 function xml(value: string) {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -60,16 +64,7 @@ async function writeUnit(file: string, platform: Platform, id: string, config: s
   const existing = await privateFile(file, true);
   if (existing === content) return;
   if (existing !== undefined) {
-    const known = [false, true].some(escapeExecutable => {
-      try {
-        const executable = existingExecutable(platform, existing, escapeExecutable);
-        return executable && isAbsolute(executable) && !controlCharacters.test(executable) &&
-          renderUnit(platform, id, config, executable, entrypoint, escapeExecutable) === existing;
-      } catch {
-        return false;
-      }
-    });
-    if (!known) throw new Error("现有隧道服务配置与本次绑定不同");
+    if (!ownedUnit(platform, id, config, entrypoint, existing)) throw new Error("现有隧道服务配置与本次绑定不同");
     await stop();
   }
 
@@ -86,11 +81,29 @@ async function writeUnit(file: string, platform: Platform, id: string, config: s
   }
 }
 
-export async function installTunnelSupervisor(paths: Paths, { entrypoint = defaultEntrypoint, signal }: {
+function ownedUnit(platform: Platform, id: string, config: string, entrypoint: string, existing: string) {
+  return [false, true].some(escapeExecutable => {
+    try {
+      const executable = existingExecutable(platform, existing, escapeExecutable);
+      return executable && isAbsolute(executable) && !controlCharacters.test(executable) &&
+        renderUnit(platform, id, config, executable, entrypoint, escapeExecutable) === existing;
+    } catch {
+      return false;
+    }
+  });
+}
+
+function systemdUnitPath(unit: string) {
+  const configHome = process.env.XDG_CONFIG_HOME;
+  return join(configHome && isAbsolute(configHome) ? configHome : join(homedir(), ".config"), "systemd", "user", unit);
+}
+
+export async function installTunnelSupervisor(paths: Paths, { entrypoint = defaultEntrypoint, signal, pairingId }: {
   entrypoint?: string;
   signal?: AbortSignal;
+  pairingId?: string;
 } = {}) {
-  const id = createHash("sha256").update(paths.dir).digest("hex").slice(0, 16);
+  const id = supervisorId(paths, pairingId);
   if ([process.execPath, entrypoint, paths.config].some(value => controlCharacters.test(value))) {
     throw new Error("当前工作机路径包含不支持的控制字符");
   }
@@ -107,6 +120,8 @@ export async function installTunnelSupervisor(paths: Paths, { entrypoint = defau
     if (!(await manage("launchctl", ["print-disabled", domain])).ok) return;
     const print = () => manage("launchctl", ["print", service]);
     const path = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
+    const current = pairingId ? await print() : undefined;
+    if (current?.ok && !launchdUsesFile(current.stdout, path)) throw new Error("同名 launchd 服务来自其他配置");
     await writeUnit(path, "darwin", id, paths.config, entrypoint, async () => {
       if ((await print()).ok && !(await manage("launchctl", ["bootout", service])).ok) {
         throw new Error("launchd 未能停止旧隧道，原托管配置仍保留");
@@ -122,8 +137,11 @@ export async function installTunnelSupervisor(paths: Paths, { entrypoint = defau
   }
   if (process.platform !== "linux" || !(await manage("systemctl", ["--user", "show", "--property=Version", "--value"])).ok) return;
   const unit = `windrose-tunnel-${id}.service`;
-  const configHome = process.env.XDG_CONFIG_HOME;
-  const path = join(configHome && isAbsolute(configHome) ? configHome : join(homedir(), ".config"), "systemd", "user", unit);
+  const path = systemdUnitPath(unit);
+  if (pairingId) {
+    const fragment = await manage("systemctl", ["--user", "show", "--property=FragmentPath", "--value", unit]);
+    if (fragment.ok && fragment.stdout.trim() && fragment.stdout.trim() !== path) throw new Error("同名 systemd 服务来自其他配置");
+  }
   await writeUnit(path, "linux", id, paths.config, entrypoint, async () => {
     if (!(await manage("systemctl", ["--user", "stop", unit])).ok) {
       throw new Error("systemd 未能停止旧隧道，原托管配置仍保留");
@@ -138,4 +156,49 @@ export async function installTunnelSupervisor(paths: Paths, { entrypoint = defau
     const pid = result.stdout.trim();
     return result.ok && /^[1-9]\d*$/.test(pid) ? pid : undefined;
   } };
+}
+
+function launchdUsesFile(output: string, path: string) {
+  return output.split("\n").some(line => line.trim() === "path = " + path);
+}
+
+export async function stopInstalledTunnelSupervisor(paths: Paths, pairingId: string) {
+  const id = supervisorId(paths, pairingId);
+  async function owned(path: string, platform: Platform) {
+    const content = await privateFile(path, true);
+    return content && ownedUnit(platform, id, paths.config, defaultEntrypoint, content) ? content : undefined;
+  }
+  if (process.platform === "darwin") {
+    const label = `com.windrose.tunnel.${id}`;
+    const service = `gui/${owner}/${label}`;
+    const path = join(homedir(), "Library", "LaunchAgents", `${label}.plist`);
+    const content = await owned(path, "darwin").catch(() => undefined);
+    if (!content) return;
+    const running = await command("launchctl", ["print", service]);
+    if (running.ok && launchdUsesFile(running.stdout, path) &&
+        !(await command("launchctl", ["bootout", service])).ok) {
+      throw new Error("无法关闭本次登记的 launchd 隧道");
+    }
+    if (await privateFile(path, true) === content) await rm(path, { force: true });
+    return;
+  }
+  if (process.platform === "linux") {
+    const unit = `windrose-tunnel-${id}.service`;
+    const path = systemdUnitPath(unit);
+    const content = await owned(path, "linux").catch(() => undefined);
+    if (!content) return;
+    const [enabled, active, fragment] = await Promise.all([
+      command("systemctl", ["--user", "is-enabled", unit]),
+      command("systemctl", ["--user", "is-active", unit]),
+      command("systemctl", ["--user", "show", "--property=FragmentPath", "--value", unit]),
+    ]);
+    if ((enabled.ok || active.ok) && fragment.ok && fragment.stdout.trim() === path &&
+        !(await command("systemctl", ["--user", "disable", "--now", unit])).ok) {
+      throw new Error("无法关闭本次登记的 systemd 隧道");
+    }
+    if (await privateFile(path, true) === content) {
+      await rm(path, { force: true });
+      await command("systemctl", ["--user", "daemon-reload"]);
+    }
+  }
 }

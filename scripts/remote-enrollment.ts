@@ -1,5 +1,6 @@
-import { createPrivateKey, generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
-import { link, lstat, mkdtemp, open, rm, writeFile } from "node:fs/promises";
+import { createHash, createPrivateKey, generateKeyPairSync, randomBytes, X509Certificate } from "node:crypto";
+import { constants } from "node:fs";
+import { link, lstat, mkdir, mkdtemp, open, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -18,7 +19,16 @@ const certificateName = "workstation.crt";
 const tlsKeyName = "workstation.key";
 const defaultRemotePort = 4318;
 
-type Enrollment = Binding & { proxySecret: string; hostKey: string };
+export type Enrollment = Binding & { proxySecret: string; hostKey: string };
+export type PairingIdentity = { ssh: string; tls: string };
+const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
+
+export async function requireUnaliasedPairingFile(filename: string) {
+  const info = await optionalLstat(filename);
+  if (info && (!info.isFile() || info.uid !== owner || info.mode & 0o077 || info.nlink !== 1)) {
+    throw new Error("绑定文件权限或硬链接需要人工核对");
+  }
+}
 type EnrollmentResult = { state: "ready"; managed: boolean } | { state: "pending-restart" | "pending-tunnel" };
 
 function ed25519Key(value: string) {
@@ -119,11 +129,13 @@ async function ensureTargetPort(port: number, verify?: () => Promise<boolean>) {
   }
 }
 
-export async function prepareEnrollment(paths: Paths, requestedPort?: number) {
+export async function prepareEnrollment(paths: Paths, requestedPort?: number, { unbound = false } = {}) {
   const localPort = await readLocalPort(paths.config);
   const unlock = await lockEnrollment(paths);
   try {
     const binding = await readBinding(paths, true);
+    const bound = binding || await optionalLstat(join(paths.dir, pinName));
+    if (unbound && (bound || await optionalLstat(paths.profile))) throw new Error("当前工作机已有其他远程配置");
     const profile = binding && readProfile(paths, binding, true);
     if (!binding && await optionalLstat(paths.profile)) throw new Error("已有工作机远程配置缺少对应的绑定");
     const remotePort = remotePortFor(localPort, requestedPort, profile?.remotePort);
@@ -131,7 +143,6 @@ export async function prepareEnrollment(paths: Paths, requestedPort?: number) {
       const certificate = await workstationCertificate(paths, false);
       return await appStatus(remotePort, { ...profile, certificate }) === "可用";
     }));
-    const bound = binding || await optionalLstat(join(paths.dir, pinName));
     const publicKey = await sshPublicKey(paths, !bound);
     const certificate = await workstationCertificate(paths, !bound);
     return { publicKey, certificate: certificate.toString("utf8") };
@@ -148,13 +159,18 @@ async function readEnrollment(input: AsyncIterable<Buffer>): Promise<Enrollment>
     if (size > 4096) throw new Error("工作机登记配置过大");
     chunks.push(chunk);
   }
-  const invalid = "工作机登记配置无效";
   let values: Partial<Enrollment> | null;
   try {
     values = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
   } catch {
-    throw new Error(invalid);
+    throw new Error("工作机登记配置无效");
   }
+  return validateEnrollment(values);
+}
+
+export function validateEnrollment(input: unknown): Enrollment {
+  const invalid = "工作机登记配置无效";
+  const values = input as Partial<Enrollment> | null;
   if (!values || typeof values !== "object" || Array.isArray(values) || Object.keys(values).length !== 7) throw new Error(invalid);
   const { host, sshPort, publicOrigin, relayUser, relayPort, proxySecret, hostKey } = values;
   if (typeof host !== "string" || !validHost(host) || !validPort(sshPort) ||
@@ -189,8 +205,8 @@ async function tunnelState(paths: Paths, binding: Binding, remotePort: number, p
   return { state: "pending-tunnel" };
 }
 
-export async function importEnrollment(paths: Paths, input: AsyncIterable<Buffer> = process.stdin, requestedPort?: number) {
-  const { proxySecret, hostKey, ...binding } = await readEnrollment(input);
+async function saveEnrollment(paths: Paths, { proxySecret, hostKey, ...binding }: Enrollment,
+  requestedPort?: number, beforeWrite?: (alreadyConfigured: boolean) => Promise<void>) {
   const localPort = await readLocalPort(paths.config);
   const unlock = await lockEnrollment(paths);
   try {
@@ -208,11 +224,126 @@ export async function importEnrollment(paths: Paths, input: AsyncIterable<Buffer
     await sshPublicKey(paths, false);
     const certificate = await workstationCertificate(paths, false);
     await ensureTargetPort(remotePort, async () => await appStatus(remotePort, { proxySecret, certificate }) === "可用");
+    await beforeWrite?.(!!existing || !!profile || currentPin !== undefined);
     if (!existing) await writeNew(paths.binding, JSON.stringify(binding) + "\n");
     if (currentPin === undefined) await writeNew(pinPath, pin);
     if (!profile) await writeNew(paths.profile, JSON.stringify({ publicOrigin: binding.publicOrigin, remotePort, proxySecret }) + "\n");
-    return await tunnelState(paths, binding, remotePort, proxySecret, certificate);
+    if (!beforeWrite) return await tunnelState(paths, binding, remotePort, proxySecret, certificate);
   } finally {
     unlock();
   }
+}
+
+export function savePairingEnrollment(paths: Paths, enrollment: Enrollment, port: number,
+  beforeWrite: (alreadyConfigured: boolean) => Promise<void>) {
+  return saveEnrollment(paths, enrollment, port, beforeWrite);
+}
+
+export async function importEnrollment(paths: Paths, input: AsyncIterable<Buffer> = process.stdin, requestedPort?: number) {
+  return (await saveEnrollment(paths, await readEnrollment(input), requestedPort))!;
+}
+
+export async function discardPairingEnrollment(paths: Paths, { proxySecret, hostKey, ...expected }: Enrollment, remotePort: number,
+  deactivate: () => Promise<void>) {
+  const unlock = await lockEnrollment(paths);
+  try {
+    const binding = await readBinding(paths, true);
+    const profile = readProfile(paths, expected, true);
+    const pinPath = join(paths.dir, pinName);
+    const pin = await privateFile(pinPath, true);
+    if ((binding && Object.entries(expected).some(([key, value]) => binding[key as keyof Binding] !== value)) ||
+        (profile && (profile.proxySecret !== proxySecret || profile.remotePort !== remotePort)) ||
+        (pin !== undefined && pin !== `${hostAlias} ${hostKey}\n`)) {
+      throw new Error("本机配置已变化，需要人工核对绑定");
+    }
+    for (const filename of [paths.profile, pinPath, paths.binding]) await requireUnaliasedPairingFile(filename);
+    await deactivate();
+    for (const filename of [paths.profile, pinPath, paths.binding]) await requireUnaliasedPairingFile(filename);
+    await rm(paths.profile, { force: true });
+    await rm(pinPath, { force: true });
+    await rm(paths.binding, { force: true });
+  } finally {
+    unlock();
+  }
+}
+
+export function pairingIdentity(material: { publicKey: string; certificate: string }): PairingIdentity {
+  return { ssh: digest(material.publicKey), tls: digest(material.certificate) };
+}
+
+async function readIdentityCertificate(directory: string) {
+  const input = await open(join(directory, certificateName), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await input.stat();
+    if (!info.isFile() || (info.uid !== owner && info.uid !== 0) || info.mode & 0o022 || !info.size || info.size > 16_384) {
+      throw new Error("工作机证书文件需要人工核对");
+    }
+    // A retired identity can be archived even when its certificate has expired.
+    const certificate = await input.readFile();
+    new X509Certificate(certificate);
+    return certificate;
+  } finally {
+    await input.close();
+  }
+}
+
+export async function readPairingIdentity(paths: Paths) {
+  return pairingIdentity({ publicKey: await sshPublicKey(paths, false),
+    certificate: (await readIdentityCertificate(paths.dir)).toString("utf8") });
+}
+
+export async function archivePairingIdentity(paths: Paths, id: string, expected: PairingIdentity) {
+  if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("工作机申请标识无效");
+  const unlock = await lockEnrollment(paths);
+  try {
+    if (await optionalLstat(paths.binding) || await optionalLstat(paths.profile) || await optionalLstat(join(paths.dir, pinName))) {
+      throw new Error("本机已有其他远程配置");
+    }
+    const archived = join(paths.dir, "retired-" + id);
+    await mkdir(archived, { recursive: true, mode: 0o700 });
+    const archivePaths = { ...paths, dir: archived };
+    await ensureState(archivePaths, false);
+    async function source(name: string) {
+      const current = await optionalLstat(join(paths.dir, name));
+      const previous = await optionalLstat(join(archived, name));
+      if (!!current === !!previous) throw new Error("工作机密钥归属需要人工核对");
+      return previous ? archived : paths.dir;
+    }
+    const sshDir = await source(keyName);
+    const certDir = await source(certificateName);
+    const keyDir = await source(tlsKeyName);
+    const publicKey = await sshPublicKey({ ...paths, dir: sshDir }, false);
+    const cert = await readIdentityCertificate(certDir);
+    const tlsKey = await privateFile(join(keyDir, tlsKeyName));
+    if (!tlsKey || digest(publicKey) !== expected.ssh || digest(cert) !== expected.tls ||
+        !new X509Certificate(cert).checkPrivateKey(createPrivateKey(tlsKey))) {
+      throw new Error("工作机身份已发生变化");
+    }
+    for (const [name, dir] of [[keyName, sshDir], [certificateName, certDir], [tlsKeyName, keyDir]]) {
+      if (dir !== archived) await rename(join(dir, name), join(archived, name));
+    }
+  } finally {
+    unlock();
+  }
+}
+
+export async function choosePairingPort(paths: Paths) {
+  const localPort = await readLocalPort(paths.config);
+  for (const port of [defaultRemotePort, 0]) {
+    if (port === localPort) continue;
+    const bound = await new Promise<number | undefined>((resolve, reject) => {
+      const listener = createServer();
+      listener.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "EADDRINUSE") resolve(undefined);
+        else reject(error);
+      });
+      listener.listen(port, "127.0.0.1", () => {
+        const address = listener.address();
+        const selected = typeof address === "object" && address?.port || undefined;
+        listener.close(error => error ? reject(error) : resolve(selected));
+      });
+    });
+    if (bound && bound !== localPort) return bound;
+  }
+  throw new Error("未找到可用的工作机远程端口");
 }

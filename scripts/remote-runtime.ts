@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { access, lstat, mkdir, open, readFile, stat, unlink } from "node:fs/promises";
 import { Agent, get } from "node:http";
@@ -24,6 +24,26 @@ export type Binding = Endpoint & Relay & { publicOrigin: string };
 export type TunnelBinding = Binding & { remotePort: number };
 export type Paths = { dir: string; config: string; profile: string; binding: string };
 export type RemoteHealth = { proxySecret: string; certificate: Buffer };
+export type PairingRevocation = { id: string; fingerprint: string; phase: "expired" | "cancelled" };
+type ManagedProfile = { publicOrigin: string; remotePort: number; proxySecret: string };
+
+export function pairingFingerprint(profile: ManagedProfile) {
+  return createHash("sha256").update(JSON.stringify([profile.publicOrigin, profile.remotePort, profile.proxySecret])).digest("hex");
+}
+
+export function pairingRevocationFile(paths: Paths, fingerprint: string) {
+  if (!/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error("工作机停用指纹无效");
+  return join(paths.dir, "pairing-revoked-" + fingerprint + ".json");
+}
+
+export async function readPairingRevocation(paths: Paths, fingerprint: string): Promise<PairingRevocation | undefined> {
+  const value = await privateFile(pairingRevocationFile(paths, fingerprint), true);
+  if (value === undefined) return;
+  const record = JSON.parse(value) as PairingRevocation | null;
+  if (!record || !/^[a-f0-9]{32}$/.test(record.id) || record.fingerprint !== fingerprint ||
+      !["expired", "cancelled"].includes(record.phase)) throw new Error("无法验证工作机停用记录");
+  return record;
+}
 type Result = { ok: boolean; exitCode?: number; stdout: string; stderr: string };
 
 export function command(file: string, args: string[], options: { cwd?: string; input?: string; timeout?: number; signal?: AbortSignal } = {}) {
@@ -282,6 +302,9 @@ export async function run(paths: Paths) {
   await ensureState(paths, false);
   const binding = await readBinding(paths);
   const profile = readProfile(paths, binding);
+  if (profile && await readPairingRevocation(paths, pairingFingerprint(profile))) {
+    throw new Error("工作机绑定已撤销");
+  }
   const certificate = profile && loadRemoteCertificate(join(paths.dir, "workstation.crt"));
   if (!profile || !certificate || await appStatus(profile.remotePort, { ...profile, certificate }) !== "可用") {
     throw new Error("工作机远程后端尚未通过就绪验证。请检查端口并启动 Windrose");
@@ -289,6 +312,9 @@ export async function run(paths: Paths) {
   const ssh = await findSsh();
   process.chdir(paths.dir);
   await clearStaleControlSocket();
+  if (await readPairingRevocation(paths, pairingFingerprint(profile))) {
+    throw new Error("工作机绑定已撤销");
+  }
   process.execve(ssh, [ssh, ...tunnelArgs({ ...binding, remotePort: profile.remotePort })], process.env);
 }
 

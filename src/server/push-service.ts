@@ -142,6 +142,7 @@ type ApprovalNotice = {
 export function createPushService(store: PushStore, subject: string | undefined, transport: PushTransport,
   approvalNotifications = false) {
   const shutdown = new AbortController();
+  let deliverySettings = new AbortController();
   const approvals = new Map<string, ApprovalNotice>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
@@ -201,17 +202,18 @@ export function createPushService(store: PushStore, subject: string | undefined,
     catch { return 503; }
   }
 
-  async function drain(subject: string) {
+  async function drain(subject: string, settings: AbortSignal) {
+    const deliverySignal = AbortSignal.any([shutdown.signal, settings]);
     const hasTerminal = store.hasEvents();
     if (hasTerminal) store.prune(Date.now());
-    for (let count = 0; count < 32 && !shutdown.signal.aborted; count++) {
+    for (let count = 0; count < 32 && !deliverySignal.aborted; count++) {
       // Give time-sensitive events a turn while continuing to drain terminal notifications.
       const now = Date.now();
       const terminal = hasTerminal ? store.nextDelivery(now) : undefined;
       const approval = count % 2 === 0 || !terminal ? nextApprovalDelivery(now) : undefined;
       if (approval) {
         const { notice, delivery } = approval;
-        const signal = AbortSignal.any([shutdown.signal, notice.controller.signal]);
+        const signal = AbortSignal.any([deliverySignal, notice.controller.signal]);
         const status = await send(delivery, notice.event, subject, signal);
         if (signal.aborted || !notice.devices.has(delivery.subscriptionId)) continue;
         const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
@@ -224,8 +226,8 @@ export function createPushService(store: PushStore, subject: string | undefined,
       const delivery = terminal;
       if (!delivery) break;
       const { eventId, type, taskId, assignmentId, subscriptionId } = delivery;
-      const status = await send(delivery, { eventId, type, taskId, assignmentId }, subject, shutdown.signal);
-      if (shutdown.signal.aborted) return null;
+      const status = await send(delivery, { eventId, type, taskId, assignmentId }, subject, deliverySignal);
+      if (deliverySignal.aborted) return null;
       const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
       if (status === 404 || status === 410) revokeDevice(subscriptionId);
       else if (retryAfter) store.retry(eventId, subscriptionId, Date.now() + retryAfter);
@@ -244,7 +246,9 @@ export function createPushService(store: PushStore, subject: string | undefined,
       return;
     }
     wakeRequested = false;
-    running = Promise.resolve().then(() => drain(subject)).catch(() => Date.now() + 5000).then(next => {
+    const currentSubject = subject;
+    const settings = deliverySettings.signal;
+    running = Promise.resolve().then(() => drain(currentSubject, settings)).catch(() => Date.now() + 5000).then(next => {
       running = undefined;
       if (shutdown.signal.aborted) return;
       if (wakeRequested) return wake();
@@ -256,6 +260,19 @@ export function createPushService(store: PushStore, subject: string | undefined,
 
   return {
     wake,
+    setOptions(nextSubject: string | undefined, nextApprovalNotifications: boolean) {
+      if (subject === nextSubject && approvalNotifications === nextApprovalNotifications) return;
+      store.setEnabled(nextSubject !== undefined);
+      deliverySettings.abort();
+      deliverySettings = new AbortController();
+      if (!nextApprovalNotifications) {
+        for (const requestId of approvals.keys()) removeApproval(requestId);
+      }
+      subject = nextSubject;
+      approvalNotifications = nextApprovalNotifications;
+      clearTimeout(timer);
+      wake();
+    },
     status() {
       return { publicKey: subject ? identity().publicKey : null, subscriptions: store.subscriptions(),
         ...(subject && approvalNotifications ? { approvalNotifications: true } : {}) };

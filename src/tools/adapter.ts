@@ -84,6 +84,7 @@ export interface ToolOptions extends SessionOptions {
   onPromptSent?(settings?: ToolTelemetry["sessionSettings"]): void;
   onPromptTerminal?(stopReason: string): void;
   onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
+  isApprovalAvailable?(): boolean;
   onStage?(stage: ToolStage): void;
   onVisibleText?(text: string, messageId?: string | null): void;
   onActivity?(activity: ToolActivity): void;
@@ -220,7 +221,8 @@ async function stopGroup(pid: number | undefined): Promise<void> {
 }
 
 async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
-  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" | "onPromptTerminal" | "onApproval">, operation: (
+  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
+  "onPromptTerminal" | "onApproval" | "isApprovalAvailable">, operation: (
   agent: Agent, capabilities: AgentCapabilities, execution: Execution,
 ) => Promise<T>): Promise<T> {
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
@@ -313,7 +315,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
       if (approvalLifetime.signal.aborted || signal?.aborted || waitingApproval || context.signal.aborted) {
         return cancelledApproval;
       }
-      const approval = options.onApproval && promptSessionId &&
+      const approval = options.onApproval && (options.isApprovalAvailable?.() ?? true) && promptSessionId &&
         isSupportedCodex(execution.agentName, execution.agentVersion)
         ? readCommandApproval(context.params, promptSessionId) : undefined;
       if (!approval || !options.onApproval) {

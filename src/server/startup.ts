@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { hasPairingProfile } from "../../scripts/remote-pairing.ts";
+import { pairingFingerprint, readPairingRevocation, readPaths } from "../../scripts/remote-runtime.ts";
 import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { loadRemoteConfig } from "../remote-config.ts";
 import { loadConfig } from "./service-config.ts";
@@ -35,16 +37,23 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
   const stateDirectory = resolve(dirname(resolve(configPath)), "var/remote");
   const managedProfile = resolve(stateDirectory, "workstation.json");
   const useManagedProfile = remotePath === undefined || remotePath === managedProfile;
+  const configuredRemote = config.publicOrigin !== undefined || config.remotePort !== undefined ||
+    ["WINDROSE_PROXY_SECRET", "WINDROSE_TLS_CERT", "WINDROSE_TLS_KEY"].some(name => process.env[name] !== undefined);
   let remoteProfileLoaded = false;
   let proxySecret = process.env.WINDROSE_PROXY_SECRET;
   try {
     const remote = loadRemoteConfig(remotePath ?? managedProfile,
       remotePath === undefined);
-    if (remote) {
+    const revoked = remote && useManagedProfile && await readPairingRevocation(readPaths(), pairingFingerprint(remote));
+    if (remote && !revoked) {
       config.publicOrigin = remote.publicOrigin;
       config.remotePort = remote.remotePort;
       proxySecret = remote.proxySecret;
       remoteProfileLoaded = true;
+    } else if (revoked) {
+      delete config.publicOrigin;
+      delete config.remotePort;
+      proxySecret = undefined;
     }
   } catch {
     delete config.publicOrigin;
@@ -61,13 +70,18 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
       certPath: resolve(materialDirectory, "workstation.crt"),
       keyPath: resolve(materialDirectory, "workstation.key"),
     } : undefined;
+  const pairingPaths = useManagedProfile && !configuredRemote ? readPaths() : undefined;
+  const resumePairing = Boolean(pairingPaths && remoteProfileLoaded && await hasPairingProfile(pairingPaths).catch(() => false));
   const app = createApp(config, {
     proxySecret,
     remoteTls,
+    pairingPaths,
+    resumePairing,
+    additionalRemoteFiles: remotePath !== undefined ? [remotePath] : undefined,
     onFatal: () => { process.exitCode = 1; },
     onAvailable: remoteListening => {
       console.log(`Windrose http://127.0.0.1:${config.port}`);
-      if (useManagedProfile && (!remoteProfileLoaded || !remoteListening)) stopManagedTunnel(stateDirectory);
+      if (useManagedProfile && !resumePairing && (!remoteProfileLoaded || !remoteListening)) stopManagedTunnel(stateDirectory);
     },
     onRemoteDisabled: useManagedProfile ? () => stopManagedTunnel(stateDirectory) : undefined,
   });

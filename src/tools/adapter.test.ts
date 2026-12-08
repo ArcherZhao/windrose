@@ -115,7 +115,7 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
 
 const options = { cwd: process.cwd(), prompt: "Say hello\n\nKeep it short.", timeoutMs: 2_000 };
 
-function codexApprovalFixture(mode: "allow" | "unknown-range" | "stop" | "finish-on-stop") {
+function codexApprovalFixture(mode: "allow" | "disabled" | "unknown-range" | "stop" | "finish-on-stop") {
   const script = `
     import { createInterface } from "node:readline";
     const mode = ${JSON.stringify(mode)};
@@ -145,7 +145,7 @@ function codexApprovalFixture(mode: "allow" | "unknown-range" | "stop" | "finish
       if (mode === "stop" && permissionCancelled && turnCancelled) {
         send({ id: prompt, result: { stopReason: "cancelled" } });
       } else if ((mode === "finish-on-stop" && permissionCancelled && turnCancelled) ||
-          ((mode === "allow" || mode === "unknown-range") && request.id === "permit")) {
+          ((mode === "allow" || mode === "disabled" || mode === "unknown-range") && request.id === "permit")) {
         send({ method: "session/update", params: { sessionId: "session", update: {
           sessionUpdate: "agent_message_chunk", content: { type: "text", text: "受控结果" },
         } } });
@@ -171,6 +171,24 @@ test("锁定 Codex ACP 原样校验许可请求，允许一次后同轮完成", 
   await assert.rejects(runTool(codexApprovalFixture("unknown-range"), {
     ...options, unlimitedExecution: true,
     onApproval: async () => { throw new Error("未知字段不应通过审批筛选"); },
+  }), /需要人工处理/);
+});
+
+test("在途 Codex 轮次按许可请求到达时的远端能力处理", async () => {
+  let available = false;
+  let approvals = 0;
+  const result = await runTool(codexApprovalFixture("allow"), {
+    ...options, unlimitedExecution: true,
+    onPromptSent: () => { available = true; },
+    isApprovalAvailable: () => available,
+    onApproval: async () => { approvals++; return "allow"; },
+  });
+  assert.equal(result.text, "受控结果");
+  assert.equal(approvals, 1);
+
+  await assert.rejects(runTool(codexApprovalFixture("disabled"), {
+    ...options, unlimitedExecution: true, isApprovalAvailable: () => false,
+    onApproval: async () => { assert.fail("未启用的审批不能交给远端"); },
   }), /需要人工处理/);
 });
 
