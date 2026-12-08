@@ -1,10 +1,10 @@
+import { expectedWorkstationHeader } from "./memory-client.js";
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
-export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback }) {
+export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback, workstationPicker, workstationUuid, historyQueue }) {
   const dialog = useRef(null);
   const closeButton = useRef(null);
   const list = useRef(null);
-  const previousRequest = useRef(Promise.resolve());
   const titleId = useId();
   const [cursors, setCursors] = useState([undefined]);
   const [view, setView] = useState({ status: "loading" });
@@ -27,16 +27,15 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
     let current = true;
     if (list.current.contains(document.activeElement)) closeButton.current.focus();
     setView({ status: "loading" });
-    // The history worker processes one search at a time.
-    previousRequest.current = previousRequest.current.then(async () => {
-      if (!current) return;
+    async function load() {
       try {
-        const page = await request("/api/task-history/search", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query: "", lifecycle: "archived", cursor }),
-        });
-        if (!current) return;
+        const page = await historyQueue(workstationUuid, titleId, () => current
+          ? request("/api/task-history/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", [expectedWorkstationHeader]: workstationUuid },
+            body: JSON.stringify({ query: "", lifecycle: "archived", cursor }),
+          }) : undefined);
+        if (!current || page === undefined) return;
         if (!Array.isArray(page.items)) throw new Error("工作机未返回归档任务。");
         if (!page.items.length && cursor !== undefined) {
           setCursors(values => values.slice(0, -1));
@@ -47,9 +46,10 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
       } catch (error) {
         if (current) setView({ status: "error", message: error.message });
       }
-    });
+    }
+    void load();
     return () => { current = false; };
-  }, [open, request, cursor, revision, retry]);
+  }, [open, request, cursor, revision, retry, workstationUuid, historyQueue]);
 
   const page = view.status === "ready" ? view.page : null;
   return <dialog ref={dialog} className="task-history archived-tasks" aria-labelledby={titleId}
@@ -59,6 +59,7 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
       <button ref={closeButton} type="button" className="quiet" onClick={onClose}>关闭归档列表</button>
     </header>
     <div className="task-history-results" ref={list}>
+      {workstationPicker}
       {view.status === "loading" && <p role="status">正在读取已归档任务…</p>}
       {view.status === "error" && <div className="notice" role="alert">
         <p>{view.message}</p>

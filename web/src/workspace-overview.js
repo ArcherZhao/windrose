@@ -193,31 +193,36 @@ export function createOverviewReadQueue({ spacing = 400, concurrency = 4 } = {})
   });
 }
 
-// An aborted browser wait may leave the workstation's single history reader occupied.
-// Finish the running request, and retain only the latest waiting request for each workstation.
+// The history reader accepts one request per workstation. Coalesce stale requests
+// from the same view while preserving queued work from other views.
 export function createHistoryRequestQueue() {
   const workers = new Map();
-  return (key, run) => new Promise((resolve, reject) => {
+  return (workstation, view, run) => new Promise((resolve, reject) => {
     const job = { run, resolve, reject };
-    const worker = workers.get(key);
+    const worker = workers.get(workstation);
     if (worker) {
-      worker.next?.resolve(undefined);
-      worker.next = job;
+      worker.waiting.get(view)?.resolve(undefined);
+      worker.waiting.set(view, job);
       return;
     }
-    const current = { next: null };
-    workers.set(key, current);
-    async function pump(first) {
-      for (let pending = first; pending; pending = current.next) {
-        current.next = null;
+    const waiting = new Map();
+    workers.set(workstation, { waiting });
+    async function pump() {
+      let current = job;
+      while (current) {
         try {
-          pending.resolve(await pending.run());
+          current.resolve(await current.run());
         } catch (error) {
-          pending.reject(error);
+          current.reject(error);
         }
+        const next = waiting.entries().next().value;
+        if (!next) break;
+        const [nextView, nextJob] = next;
+        waiting.delete(nextView);
+        current = nextJob;
       }
-      workers.delete(key);
+      workers.delete(workstation);
     }
-    void pump(job);
+    void pump();
   });
 }

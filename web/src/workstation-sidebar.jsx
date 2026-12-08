@@ -116,7 +116,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
-  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy }) {
+  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy, overviewArchiveTrigger }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
@@ -173,6 +173,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         {onOpenArchive && <button type="button" className="tools-nav" aria-haspopup="dialog" onClick={onOpenArchive}>
           <Archive size={16} aria-hidden="true" />已归档任务
         </button>}
+        {overviewArchiveTrigger}
         {taskFilter}
       </div>
       <div className="sidebar-scroll">

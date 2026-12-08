@@ -220,6 +220,9 @@ export function createWorkspaceClient(workstation, allDrafts) {
     modelChoices: new Map(),
     modelCatalogs,
     dispatchRecoveries: new Map(),
+    taskLifecycleChanged(receipt) {
+      events.dispatchEvent(new CustomEvent("task-lifecycle", { detail: receipt }));
+    },
     draftCleared(key) {
       events.dispatchEvent(new CustomEvent("draft-cleared", { detail: key }));
     },

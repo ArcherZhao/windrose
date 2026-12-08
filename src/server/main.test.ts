@@ -183,7 +183,7 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     const change = (action: string, key = action) => service.request(path + "/lifecycle", { action }, key, binding);
     const boundPath = "/api/workstations/" + bootstrap.workstationUuid + path + "/lifecycle";
     const history = async (lifecycle?: string) => (await (await service.request("/api/task-history/search",
-      { query: "生命周期测试", lifecycle }, "lifecycle-search")).json()).items;
+      { query: "生命周期测试", lifecycle }, "lifecycle-search", binding)).json()).items;
     const previewPath = "/api/sessions/preview?projectId=test&toolId=one&sessionId=archive-test-native";
     assert.equal((await (await service.request(previewPath)).json()).preview.taskId, taskId);
     assert.equal((await service.request(boundPath.replace(bootstrap.workstationUuid, "99999999-9999-4999-8999-999999999999"),
@@ -198,6 +198,10 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     assert.equal(archived.assignments[0].result.text, "已交付");
     assert.equal((await history()).length, 0);
     assert.equal((await history("archived"))[0].taskId, taskId);
+    const foreignArchive = await service.request("/api/task-history/search", { query: "", lifecycle: "archived" },
+      "wrong-archive-list-target", { "x-windrose-expected-workstation": "99999999-9999-4999-8999-999999999999" });
+    assert.equal(foreignArchive.status, 409);
+    assert.equal((await foreignArchive.json()).errorCode, "WORKSTATION_IDENTITY_CHANGED");
     const getOverview = async () => (await (await service.request("/api/overview")).json()).sections;
     assert.equal((await getOverview()).delivered.items.some((entry: { taskId: string }) => entry.taskId === taskId), false);
     assert.equal((await service.request(path + "/assignments", {
@@ -4611,23 +4615,28 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
   assert.equal(response.headers.get("cache-control"), "no-store");
   const overview = await response.json();
   assert.equal(overview.queuedCount, 60);
+  assert.equal(overview.workstationUuid, bootstrap.workstationUuid);
+  assert.equal(overview.capabilities.taskLifecycle, true);
   assert.deepEqual(overview.projects, [{ id: "test", name: "Test" }, { id: "archived", name: "已归档项目" }]);
   assert.deepEqual(overview.tools, [{ id: "one", name: "one" }, { id: "two", name: "two" }]);
   assert.match(overview.snapshotAt, /^\d{4}-\d{2}-\d{2}T/);
   const { attention, active, delivered } = overview.sections;
   assert.deepEqual(attention.items.map(({ assignmentId, state }: { assignmentId: string; state: string }) => [assignmentId, state]),
     [["blocker-first", "needs_check"], ["failed-now", "failed"]]);
+  assert.equal(attention.items[0].canArchive, false);
+  assert.equal(attention.items[1].canArchive, true);
   assert.equal(attention.items[1].updatedAt, date(14));
   assert.equal(attention.nextCursor, null);
   const firstQueued = active.items[0];
   assert.deepEqual(firstQueued, {
     taskId: "queued-0", assignmentId: "queued-0", projectId: "test", projectName: "Test",
     toolId: "one", toolName: "one", objective: "🙂".repeat(160), state: "queued", updatedAt: date(0),
-    queuePosition: 2, blockerTaskId: "blocker", blockerAssignmentId: "blocker-first",
+    canArchive: false, queuePosition: 2, blockerTaskId: "blocker", blockerAssignmentId: "blocker-first",
   });
   assert.equal(active.items[1].queuePosition, 4);
   assert.equal(delivered.items[0].assignmentId, "old-delivery-round-one");
   assert.equal(delivered.items[0].resultId, "result-old-delivery-round-one");
+  assert.equal(delivered.items[0].canArchive, true);
   assert.equal(delivered.items[0].updatedAt, date(90));
   assert.ok(!JSON.stringify(overview).includes("private-"));
   const readAll = async (section: string, first: { items: { taskId: string }[]; nextCursor: string | null }) => {

@@ -1,14 +1,20 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import Archive from "lucide-react/icons/archive";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
+import { ArchivedTasks } from "./archived-tasks.jsx";
+import { notifyError } from "./components/ui/toast.jsx";
+import { changeOverviewTaskLifecycle } from "./task-lifecycle.js";
+import { TaskListRow } from "./task-list-row.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
 import { instructionLimit } from "./composer-draft.js";
 import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
 import { WorkspaceOverview } from "./workspace-overview.jsx";
+import { createHistoryRequestQueue } from "./workspace-overview.js";
 import "./registry.css";
 import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
 import { pwaRuntime } from "./pwa-runtime.js";
@@ -21,7 +27,7 @@ import { chooseWorkstationLink, documentUrl, followLink, historyFromLocation, hi
   workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
 
-function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask, taskSearch }) {
+function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask, taskSearch, archiveRow }) {
   const groups = workstations.map(workstation => {
     const sections = snapshots.get(workstation.key)?.sections;
     if (!sections) return null;
@@ -44,13 +50,13 @@ function OverviewTaskNavigation({ workstations, snapshots, taskHref, onOpenTask,
         <h3 className="group-heading">{project.name}</h3>
         {project.items.map(item => {
           const anchor = item.resultId ? `result-${item.resultId}` : `assignment-${item.assignmentId}`;
-          return <a className="task-link" key={item.taskId} title={item.objective}
+          return <TaskListRow key={item.taskId} title={item.objective} {...archiveRow("sidebar", workstation, item)}
             href={taskHref(workstation.key, item.taskId, anchor)}
-            onClick={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, item))}>
+            onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, item))}>
             <span className="task-link-title">{item.objective}</span>
             {item.toolName && <small className="task-link-tool">{item.toolName}</small>}
             <TaskStatusIndicator store={workstation.taskStatuses} status={item} />
-          </a>;
+          </TaskListRow>;
         })}
       </section>)}
     </section>;
@@ -130,10 +136,18 @@ export function Workspace() {
   const [sidebarFilter, setSidebarFilter] = useState("");
   const [overviewSource, setOverviewSource] = useState(null);
   const [searchFocus, focusSearch] = useState(() => Number(initial.gateway && historyFromLocation()));
-  const [refreshKey, refreshOverview] = useState(0);
+  const [overviewRefreshes, setOverviewRefreshes] = useState(() => new Map());
+  const [historyQueue] = useState(() => createHistoryRequestQueue());
   const [overviewSelection, setOverviewSelection] = useState(null);
   const [reachability, setReachability] = useState(() => new Map());
   const [snapshots, setSnapshots] = useState(() => new Map());
+  const [openArchiveRow, setOpenArchiveRow] = useState(null);
+  const [archiveMachine, setArchiveMachine] = useState(null);
+  const [archiveWrite, setArchiveWrite] = useState(false);
+  const archiveWriting = useRef(false);
+  const [archiveFailure, setArchiveFailure] = useState(null);
+  const [archiveRevisions, setArchiveRevisions] = useState(() => new Map());
+  const [lifecycleRevisions, setLifecycleRevisions] = useState(() => new Map());
   const [searchMatch, setSearchMatch] = useState(null);
   const searchByLocation = useRef(new Map());
   const [newTaskSeed, setNewTaskSeed] = useState(null);
@@ -401,6 +415,76 @@ export function Workspace() {
       [...next].every(([key, snapshot]) => previous.get(key) === snapshot) ? previous : next);
   }
 
+  function lifecycleSnapshot(key) {
+    const snapshot = snapshots.get(key);
+    return snapshot?.capabilities?.taskLifecycle === true && uuidPattern.test(snapshot.workstationUuid)
+      ? snapshot : null;
+  }
+
+  function refreshOverview(key) {
+    if (routeVisit.current.view === "overview") {
+      setOverviewRefreshes(current => new Map(current).set(key, (current.get(key) ?? 0) + 1));
+    }
+  }
+
+  function refreshArchive(key) {
+    setArchiveRevisions(current => new Map(current).set(key, (current.get(key) ?? 0) + 1));
+  }
+
+  function taskLifecycleChanged(key, workstationUuid) {
+    setLifecycleRevisions(current => {
+      const next = new Map(current).set(key, (current.get(key) ?? 0) + 1);
+      if (workstationUuid) next.set(workstationUuid, (current.get(workstationUuid) ?? 0) + 1);
+      return next;
+    });
+  }
+
+  async function changeLifecycle(workstation, item, action, workstationUuid, retryCommand) {
+    const snapshot = lifecycleSnapshot(workstation.key);
+    if (!snapshot || snapshot.workstationUuid !== workstationUuid) {
+      notifyError("无法确认原工作机身份，请重新打开任务列表后再操作。");
+      return;
+    }
+    if (archiveWriting.current) return;
+    archiveWriting.current = true;
+    setArchiveWrite(true);
+    setArchiveFailure(null);
+    const destination = clientFor(workstation.workstation);
+    try {
+      const receipt = await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand);
+      destination.taskLifecycleChanged(receipt);
+      taskLifecycleChanged(workstation.key, workstationUuid);
+    } catch (error) {
+      const failure = { workstation, item, action, workstationUuid, message: error.message, retryCommand: error.command };
+      setArchiveFailure(failure);
+      if (action === "archive") notifyError(error.message);
+      const status = (error.cause ?? error).status;
+      if (status === 404 || status === 409) {
+        refreshOverview(workstation.key);
+        refreshArchive(workstation.key);
+      }
+    } finally {
+      archiveWriting.current = false;
+      setArchiveWrite(false);
+    }
+  }
+
+  function archiveRow(surface, workstation, item) {
+    const snapshot = lifecycleSnapshot(workstation.key);
+    if (!snapshot) return {};
+    const row = JSON.stringify([surface, workstation.key, item.taskId]);
+    return {
+      canArchive: item.canArchive,
+      busy: archiveWrite,
+      open: openArchiveRow === row,
+      onOpenChange: expanded => setOpenArchiveRow(expanded ? row : null),
+      onArchive: () => {
+        setOpenArchiveRow(null);
+        void changeLifecycle(workstation, item, "archive", snapshot.workstationUuid);
+      },
+    };
+  }
+
   function openOverview() {
     if (localEntry) switchTo(localEntry, overviewLink);
     else if (documentUrl() !== overviewLink) pushUrl(overviewLink);
@@ -563,6 +647,30 @@ export function Workspace() {
   const entry = client && workstations.find(item => item.key === client.workstation.storageKey(""));
   const showOverview = view === "overview";
   const showPicker = view === "choose";
+  const archiveMachines = showOverview ? workstations.filter(machine => lifecycleSnapshot(machine.key)) : [];
+  const archiveTarget = archiveMachines.find(machine => machine.key === archiveMachine?.key &&
+    lifecycleSnapshot(machine.key).workstationUuid === archiveMachine.workstationUuid);
+  function selectArchiveMachine(machine) {
+    setArchiveFailure(null);
+    setArchiveMachine({ key: machine.key, workstationUuid: lifecycleSnapshot(machine.key).workstationUuid });
+  }
+  const overviewArchiveTrigger = archiveMachines.length > 0 && <button type="button" className="tools-nav" aria-haspopup="dialog"
+    onClick={() => {
+      const selected = archiveMachines.find(machine => machine.key === (overviewSelection || entry?.key));
+      selectArchiveMachine(selected ?? archiveMachines[0]);
+    }}>
+    <Archive size={16} aria-hidden="true" />已归档任务
+  </button>;
+  function archiveFeedback(target) {
+    if (!archiveFailure || (target && (target.key !== archiveFailure.workstation.key ||
+        target.workstationUuid !== archiveFailure.workstationUuid))) return null;
+    const { workstation, item, action, workstationUuid, message, retryCommand } = archiveFailure;
+    return <div className="notice" role="status">
+      {message}
+      {retryCommand && <button type="button" className="quiet" disabled={archiveWrite}
+        onClick={() => void changeLifecycle(workstation, item, action, workstationUuid, retryCommand)}>重试原操作</button>}
+    </div>;
+  }
   const taskSearch = sidebarFilter.trim().toLocaleLowerCase();
   const taskFilter = <label className="task-search">
     <span className="sr-only">筛选最近任务</span>
@@ -572,7 +680,7 @@ export function Workspace() {
   </label>;
   const overviewTasks = showOverview
     ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} taskHref={taskHref}
-        onOpenTask={openOverviewTask} taskSearch={taskSearch} />
+        onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveRow={archiveRow} />
     : null;
   const currentEntry = client && { workstation: client.workstation, name: entry?.name ?? target.name };
   const pendingSource = overviewSource ?? target;
@@ -606,13 +714,14 @@ export function Workspace() {
       onOpenOverview={openOverview} onSearchOverview={searchOverview} newTaskHref={newTaskHref}
       onNewTask={projectId => openNewTask(newTaskEntry, { projectId: showOverview ? undefined : projectId })}
       onNavigateWorkstation={url => switchTo(currentEntry, url)}
-      onRouteChange={onRouteChange} onWorkstationUpdate={() => {
-        if (routeVisit.current.view === "overview") refreshOverview(value => value + 1);
-      }}
+      onRouteChange={onRouteChange} onTaskLifecycleChange={workstationUuid => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid)}
+      onWorkstationUpdate={() => refreshOverview(client.workstation.storageKey(""))}
+      historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions}
       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
+      overviewArchiveTrigger={overviewArchiveTrigger}
       overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
@@ -630,6 +739,7 @@ export function Workspace() {
           onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
           <Plus size={16} aria-hidden="true" />新任务
         </a>
+        {overviewArchiveTrigger}
         {taskFilter}
       </div>
       <div className="sidebar-scroll">{overviewTasks}</div>
@@ -650,11 +760,13 @@ export function Workspace() {
       {directory?.retry && <div className="workbench-notice">
         <button type="button" className="quiet" onClick={loadDirectory}>重试工作机列表</button>
       </div>}
+      {showOverview && !archiveTarget && archiveFailure?.action === "archive" && archiveFailure.retryCommand && archiveFeedback()}
       <WorkspaceOverview workstations={workstations} active={showOverview} chooserActive={showPicker} onOpenTask={openOverviewTask}
         selection={overviewSelection} onSelectionChange={setOverviewSelection}
         onNewTask={() => openNewTask(newTaskEntry)}
         taskHref={taskHref} searchFocus={searchFocus} directoryMessage={directory?.message}
-        refreshKey={refreshKey} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
+        archiveRow={archiveRow} lifecycleRevisions={lifecycleRevisions} overviewRefreshes={overviewRefreshes}
+        historyQueue={historyQueue} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
     </main>
     <main className="workspace target-picker-page" hidden={!showPicker}>
       <header className="workspace-topbar">
@@ -679,6 +791,26 @@ export function Workspace() {
     </main>
     {!client && sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="关闭任务列表"
       tabIndex={-1} onClick={() => setSidebarOpen(false)} />}
+    {archiveTarget && <ArchivedTasks key={JSON.stringify(archiveMachine)} open busy={archiveWrite} workstationUuid={archiveMachine.workstationUuid}
+      onClose={() => setArchiveMachine(null)} request={archiveTarget.request}
+      revision={`${lifecycleRevisions.get(archiveMachine.workstationUuid) ?? 0}:${archiveRevisions.get(archiveTarget.key) ?? 0}`}
+      historyQueue={historyQueue}
+      projectNames={new Map(lifecycleSnapshot(archiveTarget.key).projects?.map(project => [project.id, project.name]))}
+      taskHref={id => taskHref(archiveTarget.key, id)}
+      onNavigate={(event, id) => followLink(event, () => {
+        setArchiveMachine(null);
+        openOverviewTask(archiveTarget.key, id);
+      })}
+      onChange={(item, action) => void changeLifecycle(archiveTarget, item, action, archiveMachine.workstationUuid)}
+      workstationPicker={<label className="overview-archive-machine">
+        工作机
+        <select value={archiveTarget.key} disabled={archiveWrite} onChange={event => {
+          selectArchiveMachine(archiveMachines.find(machine => machine.key === event.target.value));
+        }}>
+          {archiveMachines.map(machine => <option key={machine.key} value={machine.key}>{machine.name}</option>)}
+        </select>
+      </label>}
+      feedback={archiveFeedback(archiveMachine)} />}
     <CommandMenu mode={commandMenuMode} onModeChange={setCommandMenuMode} commands={commands} onNewTask={newTaskFromMenu} />
   </div>;
 }

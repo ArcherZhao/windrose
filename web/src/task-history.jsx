@@ -55,7 +55,7 @@ function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onN
   </li>;
 }
 
-export function TaskHistory({ open, onClose, request, localRelay, title, projectNames, toolNames, statusNames, taskHref, onNavigate }) {
+export function TaskHistory({ open, onClose, request, localRelay, title, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const list = useRef(null);
@@ -74,11 +74,13 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
     const job = desired.current;
     active.current = job;
     try {
-      const page = await request("/api/task-history/search", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: job.body,
-      });
+      const page = await historyQueue(workstationUuid ?? workstationKey, `history:${workstationKey}`,
+        () => dialog.current?.open && desired.current === job ? request("/api/task-history/search", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: job.body,
+        }) : undefined);
+      if (page === undefined) return;
       if (!Array.isArray(page.items)) throw new Error("工作机未返回任务历史。");
       if (desired.current === job && dialog.current?.open) setView({ status: "ready", page });
     } catch (error) {

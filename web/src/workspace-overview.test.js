@@ -92,20 +92,22 @@ test("authentication and binding failures invalidate cached task data", () => {
   assert.equal(overviewAccessLost(new TypeError("network failure")), false);
 });
 
-test("history keeps the latest waiting job per workstation and lets a different machine finish first", async () => {
+test("history serializes archive and search on the same workstation and coalesces stale keywords", async () => {
   const run = createHistoryRequestQueue();
   const { promise, resolve } = Promise.withResolvers();
   const calls = [];
-  const first = run("first", () => { calls.push("first"); return promise; });
-  const discarded = run("first", () => { calls.push("discarded"); return "discarded"; });
-  const latest = run("first", () => { calls.push("latest"); return "latest"; });
+  const first = run("first", "search", () => { calls.push("first"); return promise; });
+  const discarded = run("first", "search", () => { calls.push("discarded"); return "discarded"; });
+  const archive = run("first", "archive", () => { calls.push("archive"); return "archive"; });
+  const latest = run("first", "search", () => { calls.push("latest"); return "latest"; });
   assert.equal(await discarded, undefined);
-  assert.equal(await run("second", () => { calls.push("other"); return "other"; }), "other");
+  assert.equal(await run("second", "archive", () => { calls.push("other"); return "other"; }), "other");
   assert.deepEqual(calls, ["first", "other"]);
   resolve("first result");
   assert.equal(await first, "first result");
   assert.equal(await latest, "latest");
-  assert.deepEqual(calls, ["first", "other", "latest"]);
+  assert.equal(await archive, "archive");
+  assert.deepEqual(calls, ["first", "other", "latest", "archive"]);
 });
 
 test("overview read queue limits simultaneous requests and aborts queued work", async () => {

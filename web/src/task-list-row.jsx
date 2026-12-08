@@ -2,7 +2,7 @@ import React, { useRef } from "react";
 import Ellipsis from "lucide-react/icons/ellipsis";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 
-export function TaskListRow({ href, title, current, onNavigate, onArchive, canArchive, busy, open, onOpenChange, children }) {
+export function TaskListRow({ href, title, current, onNavigate, onArchive, canArchive, busy, open, onOpenChange, children, taskLink }) {
   const gesture = useRef(null);
   const suppressClick = useRef(false);
   const disabled = busy || canArchive === false;
@@ -35,7 +35,7 @@ export function TaskListRow({ href, title, current, onNavigate, onArchive, canAr
     else if (dx >= 40) onOpenChange(false);
   }
 
-  const link = <a href={href} className="task-link" onClick={onNavigate}
+  const link = taskLink ?? <a href={href} className="task-link" onClick={onNavigate}
     aria-current={current ? "page" : undefined} title={title}>{children}</a>;
   if (!onArchive) return link;
   return <div className="task-list-row" data-archive-open={open || undefined}

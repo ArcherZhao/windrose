@@ -18,7 +18,7 @@ import { PushStore } from "./push-store.ts";
 import { RequestError } from "./request-error.ts";
 import { dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
 import { initializeSchema, writeTransaction } from "./storage/sqlite.ts";
-import { WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
+import { taskIsBusy, WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
 import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
 
 export { RequestError } from "./request-error.ts";
@@ -171,12 +171,6 @@ export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectI
 }
 
 const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_at AS createdAt";
-const taskIsBusy = `EXISTS (
-  SELECT 1 FROM assignments WHERE task_id = t.id AND state IN (${activeAssignmentStates})
-) OR EXISTS (
-  SELECT 1 FROM assignments a JOIN assignment_review_plans p ON p.source_assignment_id = a.id
-  WHERE a.task_id = t.id AND p.status = 'pending_enqueue'
-)`;
 const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
   a.started_at AS startedAt, a.cancelled_at AS cancelledAt, a.resolution, r.id AS resultId`;
 const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileReferenceInput, a.error,

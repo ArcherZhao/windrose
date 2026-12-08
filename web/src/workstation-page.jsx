@@ -28,6 +28,7 @@ import { PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-controls.jsx";
 import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
+import { taskLifecycleActions, taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewableDispatch, reviewMutation } from "./review-client.js";
 import { useResultSelection } from "./result-selection.js";
@@ -35,12 +36,6 @@ import { useResultSelection } from "./result-selection.js";
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 const preferencesPath = /^\/api\/tools\/([^/]+)\/preferences$/;
 const cancellationPath = /^\/api\/assignments\/[^/]+\/(?:cancel|stop)$/;
-const taskLifecyclePath = /^\/api\/tasks\/([^/]+)\/lifecycle$/;
-const taskLifecycleActions = {
-  archive: { label: "归档任务", lifecycle: "archived" },
-  unarchive: { label: "恢复任务", lifecycle: "active" },
-  delete: { label: "删除任务", lifecycle: "deleted" },
-};
 const clipboardFailure = "无法写入剪贴板，请检查浏览器权限后重试。";
 let latestCopyAttempt = 0;
 
@@ -203,7 +198,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, overviewArchiveTrigger, onTaskLifecycleChange, historyQueue, lifecycleRevisions }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
@@ -457,6 +452,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     feedbackStore.publish(new Map(), true);
     setTaskError({ taskId: id, message, missing: true });
   }, [feedbackStore]);
+  useEffect(() => subscribe("task-lifecycle", event => {
+    if (event.detail.lifecycle === "deleted") clearMissingTask(event.detail.taskId, "找不到任务");
+    setReload(value => value + 1);
+  }), [subscribe, clearMissingTask]);
 
   useEffect(() => {
     if (accessLost) clearWorkstationReads();
@@ -1298,17 +1297,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
       if (typeof receipt.taskId !== "string") throw new Error("回执缺少任务标识");
       if (lifecycle) {
-        const expectedLifecycle = taskLifecycleActions[command.input?.action]?.lifecycle;
-        if (!expectedLifecycle || receipt.taskId !== lifecycle[1] || receipt.lifecycle !== expectedLifecycle) {
-          throw new Error("无法确认任务操作回执");
-        }
+        validateTaskLifecycleReceipt(command, receipt);
         removePending(command.key);
         if (receipt.lifecycle === "deleted") clearMissingTask(receipt.taskId, "找不到任务");
+        onTaskLifecycleChange(command.workstationUuid);
         if (automatic) refreshAfterAutomaticReceipts.current = true;
-        else {
-          setReload(value => value + 1);
-          onWorkstationUpdate();
-        }
+        else setReload(value => value + 1);
         return;
       }
       if (cancellation) {
@@ -1792,7 +1786,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? () => setProjectManagerOpen(true) : undefined;
-  const taskLifecycleAvailable = bootstrap?.capabilities?.taskLifecycle === true;
+  const taskLifecycleAvailable = bootstrap?.capabilities?.taskLifecycle === true && Boolean(bootstrap.workstationUuid);
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
@@ -2116,7 +2110,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
-        onOpenArchive={taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
+        onOpenArchive={!overviewActive && taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
+        overviewArchiveTrigger={overviewArchiveTrigger}
         onArchiveTask={taskLifecycleAvailable ? entry => void changeTaskLifecycle(entry, "archive") : undefined}
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
@@ -2274,8 +2269,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
         onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}
-      <ArchivedTasks open={archiveOpen && taskLifecycleAvailable} onClose={() => setArchiveOpen(false)}
-        request={api} revision={reload} projectNames={projectNames} taskHref={taskLink} busy={disableForms}
+      <ArchivedTasks key={bootstrap?.workstationUuid} workstationUuid={bootstrap?.workstationUuid}
+        historyQueue={historyQueue}
+        open={visible && archiveOpen && taskLifecycleAvailable} onClose={() => setArchiveOpen(false)}
+        request={api} revision={`${reload}:${lifecycleRevisions.get(bootstrap?.workstationUuid) ?? 0}`}
+        projectNames={projectNames} taskHref={taskLink} busy={disableForms}
         onNavigate={(event, id) => {
           followTaskLink(event, id);
           if (event.defaultPrevented) setArchiveOpen(false);
@@ -2283,7 +2281,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onChange={changeTaskLifecycle}
         feedback={<PendingCommands commands={archivePending} disabled={busy || accessLost} checkingKey={checkingReceiptKey}
           onSend={send} onDiscardPending={discardPendingRecovery} />} />
-      <TaskHistory open={historyOpen && !accessLost} onClose={closeTaskHistory} request={api} localRelay={Boolean(workstation.targetBinding)}
+      <TaskHistory open={historyOpen && !accessLost} onClose={closeTaskHistory} request={api}
+        historyQueue={historyQueue} workstationKey={workstation.storageKey("")} workstationUuid={bootstrap?.workstationUuid} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
     </>

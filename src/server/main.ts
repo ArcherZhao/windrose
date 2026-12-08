@@ -948,6 +948,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         requestedAt, expiresAt, projectName: projectNames.get(projectId) ?? projectId, toolName: toolNames.get(toolId) ?? toolId }];
     }) : undefined;
     return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools,
+      workstationUuid: store.memoryIdentity().workstationUuid, capabilities: { taskLifecycle: true },
       ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });
 

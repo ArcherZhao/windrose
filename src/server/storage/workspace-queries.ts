@@ -1,8 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { RequestError } from "../request-error.ts";
+import { activeAssignmentStates } from "../task-history.ts";
 import { dispatchSessionId, dispatchSessionJoins, indexedExecutionOccupants, indexedSessionOccupants,
   legacyOccupantCondition, occupiedAssignmentStates } from "./dispatch-session-sql.ts";
+
+const hasActiveAssignment = (taskId: string) => `EXISTS (
+  SELECT 1 FROM assignments WHERE task_id = ${taskId} AND state IN (${activeAssignmentStates})
+)`;
+
+export const taskIsBusy = `${hasActiveAssignment("t.id")} OR EXISTS (
+  SELECT 1 FROM assignments a JOIN assignment_review_plans p ON p.source_assignment_id = a.id
+  WHERE a.task_id = t.id AND p.status = 'pending_enqueue'
+)`;
 
 const QUEUE_FIELDS = `a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
   a.tool_id AS toolId, a.state, a.started_at AS startedAt, substr(a.instruction, 1, 120) AS instruction`;
@@ -22,10 +32,10 @@ type OverviewCursor = { priority: number; time: string; order: number };
 export type OverviewQuery = { section?: OverviewSection; cursor?: OverviewCursor };
 type OverviewItem = QueueOccupancy & {
   assignmentId: string; taskId: string; toolId: string; state: string; projectId: string; objective: string;
-  updatedAt: string; resultId?: string; queuePosition?: number;
+  updatedAt: string; resultId?: string; queuePosition?: number; canArchive: boolean;
 };
 type OverviewPage = { items: OverviewItem[]; nextCursor: string | null };
-type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | keyof QueueOccupancy> & {
+type OverviewRow = Omit<OverviewItem, "resultId" | "queuePosition" | "canArchive" | keyof QueueOccupancy> & {
   resultId: string | null; queuePosition: number | null;
   priority: number; sortTime: string; sortOrder: number;
 };
@@ -180,8 +190,14 @@ export class WorkspaceQueries {
       const projects = JSON.stringify(recoverableProjectIds);
       const projectRevision = createHash("sha256").update(projects).digest("base64url");
       const snapshotRevision = `${this.overviewInstance}:${changes}:${dataVersion}:${projectRevision}`;
+      // Start from the pending-plan index. A task can have many historical assignments and no pending review.
+      const pendingReviews = new Set((this.db.prepare(`
+        SELECT a.task_id AS taskId FROM assignment_review_plans p
+        CROSS JOIN assignments a ON a.id = p.source_assignment_id
+        WHERE p.status = 'pending_enqueue'
+      `).all() as { taskId: string }[]).map(row => row.taskId));
       for (const section of query.section ? [query.section] : overviewSections) {
-        sections[section] = this.overviewPage(section, projects, query.cursor);
+        sections[section] = this.overviewPage(section, projects, pendingReviews, query.cursor);
       }
       return { snapshotAt, snapshotRevision, queuedCount, sections };
     } finally {
@@ -189,7 +205,7 @@ export class WorkspaceQueries {
     }
   }
 
-  private overviewPage(section: OverviewSection, projects: string, cursor?: OverviewCursor): OverviewPage {
+  private overviewPage(section: OverviewSection, projects: string, pendingReviews: Set<string>, cursor?: OverviewCursor): OverviewPage {
     const rows = section === "delivered" ? this.recentDeliveries(projects, cursor) : this.db.prepare(`
       WITH occupant AS MATERIALIZED (
         SELECT rowid AS ordinal, state, task_id FROM assignments WHERE state IN (${occupiedAssignmentStates})
@@ -227,11 +243,14 @@ export class WorkspaceQueries {
     }) as OverviewRow[];
     const last = rows.length > overviewPageSize ? rows[overviewPageSize - 1] : undefined;
     const page = rows.slice(0, overviewPageSize);
+    const activeTasks = new Set((this.db.prepare(`
+      SELECT ids.value AS taskId FROM json_each(?) ids WHERE ${hasActiveAssignment("ids.value")}
+    `).all(JSON.stringify(page.map(row => row.taskId))) as { taskId: string }[]).map(row => row.taskId));
     const blockers = this.queuedOccupancy(page.filter(row => row.queuePosition !== null).map(row => row.assignmentId));
     return {
       items: page.map(row => {
         const { priority, sortTime, sortOrder, resultId, queuePosition, ...item } = row;
-        return { ...item,
+        return { ...item, canArchive: !activeTasks.has(item.taskId) && !pendingReviews.has(item.taskId),
           ...(resultId && { resultId }),
           ...(queuePosition !== null && { queuePosition }),
           ...blockers.get(item.assignmentId),
