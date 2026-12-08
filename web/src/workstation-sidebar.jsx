@@ -7,6 +7,8 @@ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import Wrench from "lucide-react/icons/wrench";
+import { RemotePairing } from "./remote-pairing.jsx";
+import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
@@ -94,13 +96,17 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
 
 function RemoteWorkstations({ directory, load, onSwitch }) {
   const { workstation: current } = useContext(WorkspaceContext);
+  const [expanded, setExpanded] = useState(false);
   return <details className="remote-workstations" onToggle={event => {
-    if (event.currentTarget.open) void load();
+    const open = event.currentTarget.open;
+    setExpanded(open);
+    if (open) void load();
   }}>
     <summary className="tools-nav">远端工作机</summary>
     <div className="remote-workstations-content">
       {directory?.message && <p className="muted" role="status">{directory.message}</p>}
       {directory?.retry && <button type="button" className="quiet" onClick={load}>重试</button>}
+      {expanded && <RemotePairing />}
       {directory?.instances && <ul aria-label="远端工作机">
         {directory.instances.map(entry => <li key={entry.workstation.instanceId}>
           <a className="task-link" href={entry.workstation.homePath}

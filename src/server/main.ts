@@ -4,6 +4,7 @@ import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } f
 import { readFile, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
+import type { Socket } from "node:net";
 import { basename, dirname, resolve } from "node:path";
 import { setImmediate as yieldToRequests } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
@@ -34,6 +35,9 @@ import { createBrowserPushTransport, createPushService, readPushSubscription, ty
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
   registerRemoteWorkstations } from "./remote-workstations.ts";
+import { isRemotePrivateFile } from "./remote-private-files.ts";
+import { registerRemotePairing } from "./routes/remote-pairing.ts";
+import { requireCurrentPairingBinding } from "../../scripts/remote-pairing.ts";
 import { sameMemoryProjectIdentity, Store, taskBodiesLimit, type FreezeContext, type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
 import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
@@ -302,6 +306,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   };
   proxySecret?: string;
   remoteTls?: { certPath: string; keyPath: string };
+  pairingPaths?: Parameters<typeof registerRemotePairing>[1]["paths"];
+  registerPairing?: typeof registerRemotePairing;
+  resumePairing?: boolean;
+  pairingRecoveryOnly?: boolean;
+  additionalRemoteFiles?: string[];
   execute?: typeof runTool;
   readHandshake?: typeof readToolHandshake;
   sendPush?: PushTransport;
@@ -323,11 +332,17 @@ export function createApp(inputConfig: ServiceConfig, options: {
   if (dev) privateMemoryConfigs.push(effectiveMemoryConfig(memoryConfig, config.databasePath));
   const databaseFiles = new Set([databasePath, config.databasePath].filter(path => path !== ":memory:")
     .flatMap(path => ["", "-wal", "-shm", "-journal", ".service-lock", ".service-lock-journal"].map(suffix => path + suffix)));
+  const remoteStateDirectory = config.remoteStateDirectory ?? options.pairingPaths?.dir;
+  const remoteFiles = [...(options.additionalRemoteFiles ?? []),
+    ...(options.remoteTls ? [options.remoteTls.certPath, options.remoteTls.keyPath] : [])].map(path => resolve(path));
   async function isPrivateWorkstationFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>,
     memoryHardLinks?: Map<number, Set<number>>) {
     if (databaseFiles.has(resolve(filename)) ||
         await isRemoteWorkstationCredentialFile(config.remoteWorkstations, filename, metadata)) return true;
-    try { if (isMemoryPrivateFile(privateMemoryConfigs, filename, metadata, memoryHardLinks)) return true; }
+    try {
+      if (await isRemotePrivateFile(filename, remoteStateDirectory, remoteFiles, metadata) ||
+          isMemoryPrivateFile(privateMemoryConfigs, filename, metadata, memoryHardLinks)) return true;
+    }
     catch { return true; }
     try {
       const candidate = metadata ?? await fileStat(filename);
@@ -341,32 +356,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return false;
   }
 
-  const remote = remoteEndpoint(config, options.proxySecret);
+  const configuredRemote = remoteEndpoint(config, options.proxySecret);
   const app = Fastify({
     bodyLimit: 512 * 1024,
     serverFactory: dev && (handler => dev.createServer(handler, isPrivateWorkstationFile)),
   });
   app.addContentTypeParser([instructionPartsMediaType, composerSettingsMediaType],
     { parseAs: "string" }, app.getDefaultJsonParser("error", "error"));
-  const remoteRequests = new WeakSet<IncomingMessage>();
-  let remoteListener: ReturnType<typeof createHttpsServer> | undefined;
-  if (remote) {
-    try {
-      if (!options.remoteTls) throw new Error("远程 TLS 证书和私钥必须配对配置");
-      remoteListener = createHttpsServer({
-        cert: loadRemoteCertificate(options.remoteTls.certPath),
-        key: loadRemotePrivateKey(options.remoteTls.keyPath),
-        keepAliveTimeout: app.server.keepAliveTimeout,
-        handshakeTimeout: 10_000,
-      }, (request, response) => {
-        remoteRequests.add(request);
-        app.routing(request, response);
-      });
-    } catch {
-      warnRemoteDisabled("TLS 证书或私钥缺失、无效或不匹配");
-    }
-  }
-  const remoteStartup = remoteListener ? new AbortController() : undefined;
+  type RemoteEndpoint = NonNullable<ReturnType<typeof remoteEndpoint>>;
+  type RemoteListener = {
+    endpoint: RemoteEndpoint;
+    listener: ReturnType<typeof createHttpsServer>;
+    sockets: Set<Socket>;
+    abort: AbortController;
+    pairingId?: string;
+    ready: Promise<void>;
+  };
+  const remoteRequests = new WeakMap<IncomingMessage, RemoteListener>();
+  let activeRemote: RemoteListener | undefined;
   const pushTransport = options.sendPush ?? createBrowserPushTransport(config.pushDnsServer);
   // Reserve the task database before running migrations or recovery, even when another port is used.
   const releaseDatabase = databasePath === ":memory:" ? undefined :
@@ -378,9 +385,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   let memoryWriter: MemoryWriteService | undefined;
   let memoryProjectIdentity: (project: Project) => ProjectIdentity | undefined;
   let memoryIdle = () => false;
-  const vapidSubject = pushSubject(config, remote?.origin);
+  const vapidSubject = pushSubject(config, configuredRemote?.origin);
+  const fallbackVapidSubject = config.pushVapidSubject === undefined ? undefined : vapidSubject;
+  const initialVapidSubject = options.resumePairing ? fallbackVapidSubject : vapidSubject;
   try {
-    openedStore = new Store(databasePath, vapidSubject !== undefined);
+    openedStore = new Store(databasePath, initialVapidSubject !== undefined, options.resumePairing);
     projects = new ProjectCatalog(config.projects, openedStore);
     const store = openedStore;
     const identity = store.memoryIdentity();
@@ -396,7 +405,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (effectiveMemory.enabled) {
       const reviewIds = new Set(effectiveMemory.dreaming.reviewProjectIds);
       memory = new MemoryService(effectiveMemory, store, {
-        privatePaths: [...databaseFiles, ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
+        privatePaths: [...databaseFiles, ...remoteFiles, ...(remoteStateDirectory ? [remoteStateDirectory] : []),
+          ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
         projects: () => projects.list().filter(project => !project.archived),
         onError: error => app.log.warn({ err: error }, "无法更新任务工作记忆"),
       });
@@ -454,9 +464,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
     throw error;
   }
   const store = openedStore;
-  const approvalEnabled = Boolean(remoteListener && config.remoteToolApprovals === true);
-  const push = createPushService(store.push, vapidSubject, pushTransport,
-    approvalEnabled && config.approvalPushNotifications === true);
+  const approvalEnabled = () => Boolean(activeRemote?.listener.listening && config.remoteToolApprovals === true);
+  const push = createPushService(store.push, initialVapidSubject, pushTransport,
+    false);
   const execute = options.execute ?? runTool;
   const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();
   const settingsSnapshots = new Map<string, { checkedAt: number; snapshot: ToolSettingsSnapshot }>();
@@ -482,7 +492,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     prepareAutoReview: reviews.prepareAuto, isPrivateReviewPath: isPrivateWorkstationFile,
-    isClosing: () => closing, isRemoteClosing: () => closingRemote !== undefined,
+    isClosing: () => closing, isRemoteClosing: () => !activeRemote?.listener.listening,
     notifyTaskEvent, stopAfterStorageFailure, onSettled: taskId => {
       memory?.scheduleTask(taskId);
       memoryWriter?.noteDispatchActivity();
@@ -546,19 +556,65 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   function closeRemote() {
-    const listener = remoteListener;
-    if (listener) closingRemote ??= new Promise(resolve => { listener.close(() => resolve()); });
+    const generation = activeRemote;
+    if (!generation) return closingRemote;
+    activeRemote = undefined;
+    generation.abort.abort();
+    closingRemote = new Promise<void>(resolve => generation.listener.close(() => resolve())).finally(() => {
+      closingRemote = undefined;
+    });
+    for (const socket of generation.sockets) socket.destroy();
+    dispatch.cancelApprovals();
+    push.setOptions(fallbackVapidSubject, false);
+    return closingRemote;
   }
 
-  function disableRemote(error: unknown) {
-    if (closing || closingRemote) return;
-    const reason = (error as NodeJS.ErrnoException)?.code === "EADDRINUSE" ? "远程端口已占用" : "远程端口无法监听";
-    warnRemoteDisabled(reason);
-    closeRemote();
-    dispatch.cancelApprovals();
-    if (recovered) options.onRemoteDisabled?.();
+  async function openRemote(endpoint: RemoteEndpoint, tls: NonNullable<typeof options.remoteTls>, pairingId?: string) {
+    await closingRemote;
+    if (closing) throw new Error("工作机正在关闭");
+    if (activeRemote) {
+      const current = activeRemote.endpoint;
+      if (activeRemote.pairingId !== pairingId || current.origin !== endpoint.origin ||
+          current.port !== endpoint.port || !current.secret.equals(endpoint.secret)) {
+        throw new Error("已有工作机远程入口使用其他绑定");
+      }
+      await activeRemote.ready;
+      return;
+    }
+    const sockets = new Set<Socket>();
+    const abort = new AbortController();
+    const listener = createHttpsServer({
+      cert: loadRemoteCertificate(tls.certPath), key: loadRemotePrivateKey(tls.keyPath),
+      keepAliveTimeout: app.server.keepAliveTimeout, handshakeTimeout: 10_000,
+    }, (request, response) => {
+      remoteRequests.set(request, generation);
+      app.routing(request, response);
+    });
+    listener.on("connection", socket => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
+    const ready = once(listener, "listening", { signal: abort.signal }).then(() => {});
+    const generation: RemoteListener = { endpoint, listener, sockets, abort, pairingId, ready };
+    activeRemote = generation;
+    // Once the listener has started, a later error disables only this generation.
+    listener.on("error", () => {
+      if (activeRemote !== generation) return;
+      if (listener.listening) warnRemoteDisabled("远程端口无法继续监听");
+      void closeRemote();
+      if (recovered && !generation.pairingId) options.onRemoteDisabled?.();
+    });
+    try {
+      listener.listen(endpoint.port, "127.0.0.1");
+      await ready;
+      if (closing || activeRemote !== generation) throw new Error("远程入口已关闭");
+      push.setOptions(pushSubject(config, endpoint.origin), approvalEnabled() && config.approvalPushNotifications === true);
+    } catch (error) {
+      if (activeRemote === generation) await closeRemote();
+      await ready.catch(() => {});
+      throw error;
+    }
   }
-  remoteListener?.on("error", disableRemote);
 
   function taskLiveSnapshots(taskId: string, serverTime: string, projection: LiveProjection,
     known: Record<string, unknown> = {}, includeApproval = false) {
@@ -620,9 +676,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   app.addHook("onRequest", async (request, reply) => {
     reply.header("Content-Security-Policy", "frame-ancestors 'none'");
-    const throughRemote = remoteRequests.has(request.raw);
+    const remoteRequest = remoteRequests.get(request.raw);
+    const throughRemote = remoteRequest !== undefined;
+    const remote = remoteRequest?.endpoint;
     const route = request.routeOptions.url;
-    const localWorkstation = isLocalWorkstationRoute(route);
+    const localWorkstation = isLocalWorkstationRoute(route) || route === "/api/remote-pairing";
     const nativePush = route === "/api/push" || route?.startsWith("/api/push/");
     if (localWorkstation || route?.startsWith("/api/")) reply.header("Cache-Control", "no-store");
     if (localWorkstation) {
@@ -631,6 +689,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     let localHosts: string[] = [];
     if (throughRemote) {
+      if (remoteRequest !== activeRemote) throw new RequestError(503, "远程入口已关闭");
       const received = request.headers["x-windrose-proxy-secret"];
       const actual = Buffer.from(typeof received === "string" ? received : "");
       if (!remote || actual.length !== remote.secret.length || !timingSafeEqual(actual, remote.secret)) {
@@ -648,7 +707,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (port === 80) localHosts.push("127.0.0.1", "localhost");
       if (!localHosts.includes(request.headers.host ?? "")) throw new RequestError(403, "请求主机不受信任");
     }
-    if (!recovered || closing || (throughRemote && closingRemote)) throw new RequestError(503, "工作机调度不可用");
+    if (!recovered || closing) throw new RequestError(503, "工作机调度不可用");
     const origin = request.headers.origin;
     if (route === projectManagementPath || route?.startsWith(projectManagementPath + "/")) {
       if (!canManageProjects(request)) throw new RequestError(403, "此入口未启用项目管理", "PROJECT_MANAGEMENT_DISABLED");
@@ -731,7 +790,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return !remoteRequests.has(request.raw) || config.remoteProjectManagement === true;
   }
   function canApprove(request: FastifyRequest) {
-    return approvalEnabled && !closingRemote && remoteRequests.has(request.raw);
+    return approvalEnabled() && remoteRequests.get(request.raw) === activeRemote;
   }
   function canWriteMemoryRemotely(request: FastifyRequest) {
     return !remoteRequests.has(request.raw) || memoryConfig.remoteWrites;
@@ -1627,12 +1686,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   app.addHook("onListen", async () => {
     if (closing) return;
-    if (remoteListener && remote) {
+    if (configuredRemote && !options.resumePairing) {
       try {
-        remoteListener.listen(remote.port, "127.0.0.1");
-        await once(remoteListener, "listening", { signal: remoteStartup?.signal });
+        if (!options.remoteTls) throw new Error("远程 TLS 证书和私钥必须配对配置");
+        await openRemote(configuredRemote, options.remoteTls);
       } catch (error) {
-        disableRemote(error);
+        if (!closing) warnRemoteDisabled((error as NodeJS.ErrnoException)?.code === "EADDRINUSE" ?
+          "远程端口已占用" : "远程 TLS 配置无效或端口无法监听");
       }
     }
     try {
@@ -1657,7 +1717,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         push.wake();
         schedule();
         dispatch.scheduleAutoReviews();
-        options.onAvailable?.(!!remoteListener && !closingRemote);
+        options.onAvailable?.(Boolean(activeRemote?.listener.listening));
       }
     } catch (error) {
       stopAfterStorageFailure(error);
@@ -1671,8 +1731,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
     dispatch.abort();
-    remoteStartup?.abort();
-    closeRemote();
+    void closeRemote();
     await memoryWriter?.close();
     await push.close();
     await history?.close();
@@ -1701,6 +1760,26 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   // The ECS route can return to this same process through its native upload endpoint.
   registerRemoteWorkstations(app, config.remoteWorkstations, config.webRoot, imageUploadLimiter(), renderIndex);
+  const pairingPaths = options.pairingPaths;
+  if (pairingPaths && !dev) {
+    (options.registerPairing ?? registerRemotePairing)(app, {
+      paths: pairingPaths,
+      origin: config.remoteWorkstations?.origin,
+      isAvailable: () => recovered && !closing,
+      recoveryOnly: options.pairingRecoveryOnly,
+      isListening: id => Boolean(activeRemote?.pairingId === id && activeRemote.listener.listening),
+      activate: async binding => {
+        const { profile } = await requireCurrentPairingBinding(pairingPaths, binding);
+        const endpoint = remoteEndpoint({ ...config, ...profile }, profile.proxySecret);
+        if (!endpoint) throw new Error("工作机远程配置无效");
+        await openRemote(endpoint, { certPath: resolve(pairingPaths.dir, "workstation.crt"),
+          keyPath: resolve(pairingPaths.dir, "workstation.key") }, binding.id);
+      },
+      deactivate: async id => {
+        if (activeRemote?.pairingId === id) await closeRemote();
+      },
+    });
+  }
   registerPwa(app, config.webRoot, request => remoteRequests.has(request.raw));
   if (config.webRoot) {
     app.register(import("@fastify/static"), {

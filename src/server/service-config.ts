@@ -33,6 +33,7 @@ export type ServiceConfig = {
   remotePort?: number;
   webRoot?: string;
   remoteWorkstations?: RemoteWorkstationConfig;
+  remoteStateDirectory?: string;
   remoteProjectManagement?: boolean;
   taskEvents?: boolean;
   pushNotifications?: boolean;
@@ -180,6 +181,7 @@ export function loadConfig(filename: string): ServiceConfig {
     ...raw, databasePath: database === ":memory:" ? database : resolve(root, database), projects, tools,
     webRoot: raw.webRoot ? resolve(root, raw.webRoot) : undefined,
     remoteWorkstations: readRemoteWorkstationConfig(raw.remoteWorkstations, root),
+    remoteStateDirectory: resolve(root, "var/remote"),
     memory: readMemoryConfig(raw.memory, root),
     review: readReviewConfig(raw.review, tools),
   };

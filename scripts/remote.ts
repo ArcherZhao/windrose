@@ -40,8 +40,8 @@ async function main() {
     console.log(JSON.stringify(await importEnrollment(paths, process.stdin, port)));
   } else if (action === "status" && !args.length) {
     await status(paths);
-  } else if (action === "run" && !args.length) {
-    await run(paths);
+  } else if (action === "run" && (!args.length || args.length === 2 && args[0] === "--pairing-id" && /^[a-f\d]{32}$/.test(args[1]))) {
+    await run(paths, args[1]);
   } else {
     throw new Error(usage);
   }

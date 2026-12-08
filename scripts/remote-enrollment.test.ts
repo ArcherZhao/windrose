@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
@@ -9,7 +9,7 @@ import { delimiter, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { remoteHealthProof } from "../src/remote-config.ts";
-import { readBinding, readProfile } from "./remote-runtime.ts";
+import { pairingFingerprint, pairingRevocationFile, readBinding, readProfile } from "./remote-runtime.ts";
 
 const entry = fileURLToPath(new URL("./remote.ts", import.meta.url));
 const binding = {
@@ -51,8 +51,86 @@ async function fixture(t: TestContext) {
       child.stdin.end(input);
     });
   }
-  return { home, paths, port, stub, cli };
+  return { home, paths, port, stub, cli, env };
 }
+
+test("撤回仅停止本次申请的守护并移除登录自启", async t => {
+  if (process.platform !== "darwin" && process.platform !== "linux") return t.skip("需要 launchd 或 systemd 配置格式");
+  const { home, paths, stub, env } = await fixture(t);
+  const pairingId = "a".repeat(32);
+  const legacyId = createHash("sha256").update(paths.dir).digest("hex").slice(0, 16);
+  const id = createHash("sha256").update(paths.dir + "\0" + pairingId).digest("hex").slice(0, 16);
+  const makePath = (label: string) => process.platform === "darwin"
+    ? join(home, "Library", "LaunchAgents", `com.windrose.tunnel.${label}.plist`)
+    : join(home, ".config", "systemd", "user", `windrose-tunnel-${label}.service`);
+  const unit = makePath(id);
+  const legacy = makePath(legacyId);
+  const log = join(home, "stop-log");
+  const fragment = join(home, "fragment");
+  const mode = join(home, "manager-mode");
+  await writeFile(fragment, unit);
+  await writeFile(mode, "loaded");
+  await stub("launchctl", `case "$1" in
+    print-disabled|bootstrap) exit 0 ;;
+    print)
+      case "$(cat "${mode}")" in
+        unavailable) echo 'Failed to query service' >&2; exit 1 ;;
+        absent) printf 'Could not find service "%s" in domain for user gui: 501\\n' "${'$'}{2##*/}" >&2; exit 113 ;;
+        *) printf '  path = %s\\n' "$(cat "${fragment}")" ;;
+      esac ;;
+    bootout) touch "${log}" ;;
+    *) exit 1 ;;
+  esac`);
+  await stub("systemctl", `case "$2:$3" in
+    show:--property=FragmentPath) cat "${fragment}" ;;
+    show:--property=LoadState,ActiveState,FragmentPath)
+      case "$(cat "${mode}")" in
+        unavailable) echo 'Failed to connect to bus' >&2; exit 1 ;;
+        absent) printf 'LoadState=not-found\\nActiveState=inactive\\nFragmentPath=\\n' ;;
+        *) printf 'LoadState=loaded\\nActiveState=active\\nFragmentPath=%s\\n' "$(cat "${fragment}")" ;;
+      esac ;;
+    disable:--now) touch "${log}" ;;
+  esac`);
+  const module = new URL("./remote-supervisor.ts", import.meta.url).href;
+  function run(operation: string) {
+    return execFileSync(process.execPath, ["--input-type=module", "-e",
+      `import { installTunnelSupervisor, stopInstalledTunnelSupervisor } from ${JSON.stringify(module)};
+      const paths = ${JSON.stringify(paths)};
+      ${operation}`], { env });
+  }
+  run(`await installTunnelSupervisor(paths, { pairingId: "${pairingId}" });`);
+  const content = await readFile(unit, "utf8");
+  assert.match(content, new RegExp(`--pairing-id.*${pairingId}`));
+  await writeFile(legacy, "由另一个流程管理", { mode: 0o600 });
+  await writeFile(unit, content + "# 修改过的配置\n");
+  run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
+  await assert.rejects(stat(log), { code: "ENOENT" });
+  await stat(unit);
+  await writeFile(unit, content);
+
+  await writeFile(mode, "unavailable");
+  run(`try {
+    await stopInstalledTunnelSupervisor(paths, "${pairingId}");
+    process.exitCode = 33;
+  } catch (error) {
+    if (!/无法核对/.test(error.message)) process.exitCode = 34;
+  }`);
+  assert.equal(await readFile(unit, "utf8"), content);
+  await assert.rejects(stat(log), { code: "ENOENT" });
+
+  await writeFile(mode, "loaded");
+  run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
+  await stat(log);
+  await assert.rejects(stat(unit), { code: "ENOENT" });
+  assert.equal(await readFile(legacy, "utf8"), "由另一个流程管理");
+
+  await rm(log);
+  await writeFile(unit, content, { mode: 0o600 });
+  await writeFile(mode, "absent");
+  run(`await stopInstalledTunnelSupervisor(paths, "${pairingId}");`);
+  await assert.rejects(stat(unit), { code: "ENOENT" });
+  await assert.rejects(stat(log), { code: "ENOENT" });
+});
 
 async function identity(cli: Awaited<ReturnType<typeof fixture>>["cli"], args?: string[]) {
   const prepared = await cli("prepare", undefined, args);
@@ -222,4 +300,22 @@ test("后端 TLS 挑战通过后按实际用户隧道状态返回，可写入守
   assert.deepEqual(JSON.parse(unknown.stdout), { state: "ready", managed: false });
   assert.equal(await readFile(unitFile, "utf8"), customized);
   await assert.rejects(stat(log), { code: "ENOENT" });
+
+  const pairingId = "a".repeat(32);
+  const pairing = join(paths.dir, "pairing.json");
+  const state = { id: pairingId, name: "Mac", secret: "b".repeat(64), confirmation: "c".repeat(64),
+    origin: binding.publicOrigin, port: address.port, state: "pending-tunnel", enrollment: JSON.parse(data) };
+  await writeFile(pairing, JSON.stringify(state), { mode: 0o600 });
+  const args = ["--pairing-id", pairingId];
+  const scoped = await cli("run", undefined, args);
+  assert.equal(scoped.code, 0, scoped.stderr);
+  assert.equal((await cli("run", undefined, ["--pairing-id", "d".repeat(32)])).code, 1);
+  await writeFile(paths.binding, JSON.stringify({ ...binding, relayPort: binding.relayPort + 1 }));
+  assert.equal((await cli("run", undefined, args)).code, 1);
+  assert.equal((await cli("run", undefined, [])).code, 0);
+  await writeFile(paths.binding, JSON.stringify(binding));
+  const fingerprint = pairingFingerprint({ publicOrigin: binding.publicOrigin, proxySecret, remotePort: address.port });
+  await writeFile(pairingRevocationFile(paths, fingerprint), JSON.stringify({ id: pairingId, fingerprint, phase: "cancelled" }),
+    { mode: 0o600 });
+  assert.equal((await cli("run", undefined, args)).code, 1);
 });

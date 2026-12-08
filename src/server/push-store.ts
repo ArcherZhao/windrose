@@ -24,11 +24,10 @@ const eventTtlMs = 60 * 60 * 1000;
 
 export class PushStore {
   private readonly db: DatabaseSync;
-  private readonly enabled: boolean;
+  private enabled = false;
 
-  constructor(db: DatabaseSync, enabled: boolean) {
+  constructor(db: DatabaseSync, enabled: boolean, preserveEvents = false) {
     this.db = db;
-    this.enabled = enabled;
     db.exec(`
       CREATE TABLE IF NOT EXISTS push_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1), public_key TEXT NOT NULL, private_key TEXT NOT NULL
@@ -54,8 +53,15 @@ export class PushStore {
       CREATE INDEX IF NOT EXISTS push_deliveries_due ON push_deliveries(next_attempt_at);
       CREATE INDEX IF NOT EXISTS push_deliveries_subscription ON push_deliveries(subscription_id);
     `);
+    if (enabled) this.setEnabled(true);
+    else if (!preserveEvents) db.exec("DELETE FROM push_events");
+  }
+
+  setEnabled(enabled: boolean) {
+    if (this.enabled === enabled) return;
     if (!enabled) {
-      db.exec("DELETE FROM push_events");
+      this.db.exec("DROP TRIGGER IF EXISTS temp.collect_push_event");
+      this.enabled = false;
       return;
     }
     // The connection-local trigger keeps rollbacks to binaries without a sender from collecting events.
@@ -63,7 +69,7 @@ export class PushStore {
       WHERE p.review_assignment_id = NEW.id AND p.status = 'enqueued')`;
     const assignmentId = `CASE WHEN NEW.state = 'interrupted' THEN ${interruptedReviewSource} ELSE NEW.id END`;
     const eventType = "CASE WHEN NEW.state = 'interrupted' THEN 'succeeded' ELSE NEW.state END";
-    db.exec(`
+    this.db.exec(`
       CREATE TEMP TRIGGER collect_push_event AFTER UPDATE OF state ON main.assignments
       WHEN (NEW.state IN ('succeeded', 'failed', 'needs_check')
         OR (NEW.state = 'interrupted' AND OLD.state IN ('queued', 'starting', 'running')
@@ -84,6 +90,7 @@ export class PushStore {
           WHERE e.assignment_id = ${assignmentId} AND e.type = ${eventType};
       END;
     `);
+    this.enabled = true;
   }
 
   // The caller updates the suppressed plan and restores its terminal event in the same transaction.

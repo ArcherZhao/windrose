@@ -1,0 +1,14 @@
+.remote-pairing form {
+  display: grid;
+  gap: .35rem;
+  margin-top: .5rem;
+}
+
+.remote-pairing input {
+  min-width: 0;
+  width: 100%;
+}
+
+.remote-pairing a {
+  overflow-wrap: anywhere;
+}
