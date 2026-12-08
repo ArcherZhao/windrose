@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { composerSettingsMediaType } from "../../src/instruction-parts.ts";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, isBoundRequest, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
 
@@ -382,7 +382,7 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   expect(missingReceipt.url()).toMatch(new RegExp(`/api/commands/${originalKey}$`));
   expect((await missingReceipt.json()).errorCode).toBe("COMMAND_RECEIPT_MISSING");
   await expect(input(page)).toHaveText("这条草稿需要先核对目标");
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending).toContainText("暂未找到回执");
   await Promise.all([
     page.waitForEvent("dialog").then(dialog => dialog.accept()),
@@ -485,7 +485,7 @@ for (const failure of [
     await input(page).fill("核对迟到的续聊回执");
     await page.clock.setFixedTime(new Date(submittedAt));
     await page.getByRole("button", { name: "发送消息", exact: true }).click();
-    const pending = page.getByRole("region", { name: "待核对提交" });
+    const pending = await openPendingNotice(page, "待核对提交");
     await expect(pending).toContainText("暂未找到回执");
     await page.clock.setFixedTime(new Date("2026-12-07T04:04:05.000Z"));
     await pending.getByRole("button", { name: "重试原请求" }).click();
@@ -541,7 +541,7 @@ for (const outcome of ["回执丢失", "首发拒绝前收到回执", "首发拒
       const key = await firstKey.promise;
 
       await second.goto(url);
-      const secondPending = second.getByRole("region", { name: "待核对提交" });
+      const secondPending = await openPendingNotice(second, "待核对提交");
       await secondPending.getByRole("button", { name: "重试原请求", exact: true }).click();
       expect(await retried.promise).toEqual({ key, status: 201 });
       if (outcome === "首发拒绝前收到回执") await expect(secondPending).toHaveCount(0);
@@ -670,7 +670,7 @@ test("旧续聊暂未找到回执时，相同指令可明确改发新会话", as
   const original = "继续核对结果";
   await input(page).fill(original);
   await page.getByRole("button", { name: "发送消息", exact: true }).click();
-  await expect(page.getByRole("region", { name: "待核对提交" })).toContainText("暂未找到回执");
+  await expect(await openPendingNotice(page, "待核对提交")).toContainText("暂未找到回执");
   const submitMessage = page.locator("#dispatch .send-button");
   await expect(submitMessage).toBeDisabled();
 
@@ -703,7 +703,7 @@ test("明确未受理时，可以取回草稿且不产生任务", async ({ page,
   const instruction = "被工作机拒绝后仍能取回这份草稿";
   await page.goto(`${origin}/?new`);
   await submit(page, instruction);
-  const pending = page.getByRole("region", { name: "待恢复派发" });
+  const pending = await openPendingNotice(page, "待恢复派发");
   await expect(pending).toContainText("工作机未受理");
   await input(page).fill("");
   await pending.getByRole("button", { name: "取回派发草稿" }).click();

@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import X from "lucide-react/icons/x";
 
@@ -6,6 +6,7 @@ let toasts = [];
 const listeners = new Set();
 const timers = new Map();
 const pendingAnnouncements = new Set();
+const ToastSurface = createContext(null);
 
 function subscribe(listener) {
   listeners.add(listener);
@@ -17,21 +18,21 @@ function update(next) {
   listeners.forEach(listener => listener());
 }
 
-export function dismissError(message) {
-  if (!toasts.some(toast => toast.id === message)) return;
-  clearTimeout(timers.get(message));
-  timers.delete(message);
-  update(toasts.filter(toast => toast.id !== message));
+export function dismissToast(id) {
+  if (!toasts.some(toast => toast.id === id)) return;
+  clearTimeout(timers.get(id));
+  timers.delete(id);
+  update(toasts.filter(toast => toast.id !== id));
 }
 
-export function notifyError(message) {
-  const previous = toasts.find(toast => toast.id === message);
-  if (!previous) pendingAnnouncements.add(message);
-  clearTimeout(timers.get(message));
-  if (previous?.pauseReasons.size) timers.delete(message);
-  else timers.set(message, setTimeout(() => dismissError(message), 6000));
-  const next = [{ id: message, message, pauseReasons: previous?.pauseReasons ?? new Set() },
-    ...toasts.filter(toast => toast.id !== message)].slice(0, 3);
+function notify(message, tone, id = message) {
+  const previous = toasts.find(toast => toast.id === id);
+  if (previous?.message !== message) pendingAnnouncements.add(message);
+  clearTimeout(timers.get(id));
+  if (previous?.pauseReasons.size) timers.delete(id);
+  else timers.set(id, setTimeout(() => dismissToast(id), 6000));
+  const next = [{ id, message, tone, pauseReasons: previous?.pauseReasons ?? new Set() },
+    ...toasts.filter(toast => toast.id !== id)].slice(0, 3);
   toasts.filter(toast => !next.some(item => item.id === toast.id)).forEach(toast => {
     clearTimeout(timers.get(toast.id));
     timers.delete(toast.id);
@@ -39,15 +40,23 @@ export function notifyError(message) {
   update(next);
 }
 
-function setPause(message, reason, paused) {
-  const toast = toasts.find(item => item.id === message);
+export function notifyError(message) {
+  notify(message, "error");
+}
+
+export function notifyStatus(message, id) {
+  notify(message, "status", id);
+}
+
+function setPause(id, reason, paused) {
+  const toast = toasts.find(item => item.id === id);
   if (!toast) return;
   if (paused) {
     toast.pauseReasons.add(reason);
-    clearTimeout(timers.get(message));
-    timers.delete(message);
+    clearTimeout(timers.get(id));
+    timers.delete(id);
   } else if (toast.pauseReasons.delete(reason) && !toast.pauseReasons.size) {
-    timers.set(message, setTimeout(() => dismissError(message), 6000));
+    timers.set(id, setTimeout(() => dismissToast(id), 6000));
   }
 }
 
@@ -89,31 +98,32 @@ function ToastAnnouncer({ visibleToasts }) {
 }
 
 function Toast({ toast }) {
-  const { id, message } = toast;
+  const { id, message, tone } = toast;
   useLayoutEffect(() => () => {
     // Removing or moving the portal can remove a hovered or focused node without an exit event.
     setPause(id, "hover", false);
     setPause(id, "focus", false);
   }, [id]);
 
-  return <div role="dialog" aria-label={message} className="toast-error"
+  return <div role={tone === "error" ? "dialog" : "status"} aria-label={message} className="toast-error" data-tone={tone}
     onPointerEnter={() => setPause(id, "hover", true)} onPointerLeave={() => setPause(id, "hover", false)}
     onFocus={() => setPause(id, "focus", true)} onBlur={event => {
       if (!event.currentTarget.contains(event.relatedTarget)) setPause(id, "focus", false);
     }}>
     <div className="toast-content">
       <span className="toast-title">{message}</span>
-      <button type="button" className="quiet toast-close" aria-label="关闭提示" onClick={() => dismissError(id)}>
+      <button type="button" className="quiet toast-close" aria-label="关闭提示" onClick={() => dismissToast(id)}>
         <X size={16} aria-hidden="true" />
       </button>
     </div>
   </div>;
 }
 
-function ToastViewport({ dialog, visibleToasts, focusByHost }) {
+function ToastViewport({ dialog, visibleToasts, focusByHost, anchor, setNoticeSlot }) {
   const viewport = useRef(null);
+  const rendered = Boolean(anchor || visibleToasts.length);
 
-  useLayoutEffect(() => {
+  function restoreFocus() {
     const lastFocus = focusByHost.current.get(dialog);
     if (!lastFocus || lastFocus.element.isConnected) return;
     focusByHost.current.delete(dialog);
@@ -126,32 +136,55 @@ function ToastViewport({ dialog, visibleToasts, focusByHost }) {
     if (document.activeElement === document.body) {
       (viewport.current?.querySelector("button") ?? dialog)?.focus({ preventScroll: true });
     }
-  }, [dialog, visibleToasts, focusByHost]);
+  }
+
+  useLayoutEffect(restoreFocus, [dialog, visibleToasts, focusByHost]);
+
+  useLayoutEffect(() => {
+    const element = viewport.current;
+    if (!element) return;
+    // Business notices are portalled here but retain their React event ancestry.
+    function recordFocus(event) {
+      const previous = event.relatedTarget;
+      const noticeSelector = ".toast-error, .workspace-notice";
+      const sameNotice = previous instanceof Element && element.contains(previous) &&
+        previous.closest(noticeSelector) === event.target.closest(noticeSelector);
+      const origin = sameNotice ? focusByHost.current.get(dialog)?.origin : previous;
+      focusByHost.current.set(dialog, { element: event.target, origin });
+    }
+    function forgetFocus(event) {
+      const target = event.relatedTarget;
+      if (target instanceof Element && !element.contains(target) && target.closest("dialog") === dialog) {
+        focusByHost.current.delete(dialog);
+      }
+    }
+    const removal = new MutationObserver(restoreFocus);
+    element.addEventListener("focusin", recordFocus);
+    element.addEventListener("focusout", forgetFocus);
+    removal.observe(element, { childList: true, subtree: true });
+    return () => {
+      element.removeEventListener("focusin", recordFocus);
+      element.removeEventListener("focusout", forgetFocus);
+      removal.disconnect();
+    };
+  }, [dialog, focusByHost, rendered]);
 
   return <>
     <ToastAnnouncer visibleToasts={visibleToasts} />
-    {visibleToasts.length > 0 && <div ref={viewport} className="toast-viewport" role="region" aria-label="操作提示"
-      onFocus={event => {
-        const origin = event.currentTarget.contains(event.relatedTarget)
-          ? focusByHost.current.get(dialog)?.origin : event.relatedTarget;
-        focusByHost.current.set(dialog, { element: event.target, origin });
-      }} onBlur={event => {
-        const target = event.relatedTarget;
-        if (target instanceof Element && !event.currentTarget.contains(target) && target.closest("dialog") === dialog) {
-          focusByHost.current.delete(dialog);
-        }
-      }}>
+    {rendered && <div ref={viewport} className="toast-viewport" role="region" aria-label="操作提示" tabIndex={anchor ? 0 : undefined}
+      data-workspace={anchor ? (dialog ? "dialog" : "anchor") : undefined}>
+      {anchor && <div className="workspace-notice-slot" ref={setNoticeSlot} />}
       {visibleToasts.map(toast => <Toast key={toast.id} toast={toast} />)}
     </div>}
   </>;
 }
 
-function ToastNotifications() {
+function ToastNotifications({ anchor, setNoticeSlot }) {
   const visibleToasts = useSyncExternalStore(subscribe, () => toasts);
   const [dialog, setDialog] = useState(null);
   const focusByHost = useRef(new Map());
   const hasToasts = visibleToasts.length > 0;
-  const watchDialog = hasToasts || dialog !== null;
+  const watchDialog = Boolean(anchor) || hasToasts || dialog !== null;
 
   useLayoutEffect(() => {
     if (!watchDialog) return;
@@ -159,7 +192,7 @@ function ToastNotifications() {
     setDialog(host);
     const observer = new MutationObserver(records => {
       const hostClosed = host && (!host.open || !host.isConnected);
-      const presenting = toasts.length > 0 || pendingAnnouncements.size > 0;
+      const presenting = anchor || toasts.length > 0 || pendingAnnouncements.size > 0;
       if (hostClosed || (presenting && records.some(record => record.type === "attributes"
         ? record.target instanceof HTMLDialogElement
         : Array.from(record.addedNodes).some(node => node instanceof Element &&
@@ -170,7 +203,7 @@ function ToastNotifications() {
     });
     observer.observe(document.body, { attributes: true, attributeFilter: ["open"], childList: true, subtree: true });
     return () => observer.disconnect();
-  }, [watchDialog]);
+  }, [watchDialog, anchor]);
 
   useLayoutEffect(() => {
     if (!hasToasts && pendingAnnouncements.size) setDialog(openDialog());
@@ -183,11 +216,40 @@ function ToastNotifications() {
   }, [dialog]);
 
   return createPortal(
-    <ToastViewport dialog={dialog} visibleToasts={visibleToasts} focusByHost={focusByHost} />,
-    dialog ?? document.body,
+    <ToastViewport dialog={dialog} visibleToasts={visibleToasts} focusByHost={focusByHost} anchor={anchor} setNoticeSlot={setNoticeSlot} />,
+    dialog ?? anchor ?? document.body,
   );
 }
 
 export function ToastProvider({ children }) {
-  return <>{children}<ToastNotifications /></>;
+  const [anchor, setAnchor] = useState(null);
+  const [noticeSlot, setNoticeSlot] = useState(null);
+  return <ToastSurface.Provider value={{ setAnchor, noticeSlot }}>
+    {children}<ToastNotifications anchor={anchor} setNoticeSlot={setNoticeSlot} />
+  </ToastSurface.Provider>;
+}
+
+export function WorkspaceToastAnchor({ visible, children }) {
+  const { setAnchor, noticeSlot } = useContext(ToastSurface);
+  const host = useRef(null);
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const target = host.current;
+    function syncAnchor() {
+      // The evidence view hides the chat header on narrow screens.
+      setAnchor(target.offsetWidth > 0 ? target : null);
+    }
+    syncAnchor();
+    const observer = new ResizeObserver(syncAnchor);
+    observer.observe(target);
+    return () => {
+      observer.disconnect();
+      setAnchor(null);
+    };
+  }, [visible, setAnchor]);
+  if (!visible) return null;
+  return <>
+    <div className="workspace-toast-anchor" ref={host} />
+    {noticeSlot && createPortal(children, noticeSlot)}
+  </>;
 }

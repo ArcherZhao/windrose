@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, send, sessionMode, taskAssignments } from "./helpers.ts";
+import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
 const switchToolTest = test.extend({ workstationMode: "switch-tool" });
@@ -703,7 +703,7 @@ forkTest("已建立分支从真实会话列表复选，同一指令仍只受理�
   await input(page).fill(instruction);
   await page.getByRole("button", { name: "发送到分支", exact: true }).click();
   const original = await command.promise;
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending).toContainText("暂未找到回执");
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await sessionMode(page).selectOption("existing");
@@ -764,7 +764,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("kept-model");
   await page.getByRole("button", { name: "关闭模型设置" }).click();
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending).toContainText("暂未找到回执");
 
   await pending.getByRole("button", { name: "重试原请求" }).click();
@@ -841,7 +841,7 @@ for (const rejection of [
   await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
   await input(page).fill("旧入口拒绝后仍保留这段文字");
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
-  const pending = page.getByRole("region", { name: "待恢复派发" });
+  const pending = await openPendingNotice(page, "待恢复派发");
   await expect(pending).toContainText("工作机未受理");
   await pending.getByRole("button", { name: "取回派发草稿" }).click();
   await expect(input(page)).toHaveText("旧入口拒绝后仍保留这段文字");
@@ -927,11 +927,11 @@ test("关闭草稿保留时，刷新只核对材料派发回执", async ({ page,
   await page.getByRole("textbox", { name: "材料文字或 diff" }).fill("材料原文不得进入本地存储");
   await input(page).fill("派发待核对");
   await page.getByRole("button", { name: "提交交接" }).click();
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending).toBeVisible();
   expect(await page.evaluate(() => JSON.stringify(localStorage))).not.toContain("材料原文不得进入本地存储");
   await page.reload();
-  await expect(pending).toBeVisible();
+  await openPendingNotice(page, "待核对提交");
   await expect(pending.getByRole("button", { name: "重试原请求" })).toHaveCount(0);
   await pending.getByRole("button", { name: "核对回执" }).click();
   await expect(pending).toContainText("暂未找到回执");
@@ -965,7 +965,7 @@ test("材料派发晚于首次回执查询到达时，仍能自动核对原提�
   await page.getByRole("button", { name: "提交交接" }).click();
   await expect.poll(() => submissions).toBe(1);
   expect((await missing).status()).toBe(404);
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending).toContainText("暂未找到回执");
   await page.reload();
 

@@ -6,6 +6,16 @@ export const input = (page: Page) => page.getByRole("textbox", { name: "指令",
 export const send = (page: Page) => page.getByRole("button", { name: "提交派发", exact: true });
 export const sessionMode = (page: Page) => page.getByRole("combobox", { name: "会话方式", exact: true });
 
+export async function openPendingNotice(page: Page, name: "待核对提交" | "待恢复派发") {
+  const notice = page.getByRole("region", { name, exact: true });
+  await expect(notice).toBeVisible();
+  const toggle = notice.locator("summary");
+  if (await toggle.isVisible() && !await toggle.evaluate(element => element.closest("details")?.open)) {
+    await toggle.click();
+  }
+  return notice;
+}
+
 export function isBoundRequest(url: string | URL, path: string) {
   return /^\/api\/workstations\/[a-f\d-]+(\/api\/.*)$/i.exec(new URL(url).pathname)?.[1] === path;
 }

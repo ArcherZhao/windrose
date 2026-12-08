@@ -361,6 +361,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   background: var(--surface);
 }
 .workspace-topbar {
+  position: relative;
   min-width: 0;
   min-height: 62px;
   display: flex;
@@ -606,7 +607,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   overflow-wrap: anywhere;
 }
 .notice p + *, .notice > * + p { margin-top: 5px; }
-.inline-notice, .toast-error {
+.inline-notice, .toast-error, .workspace-notice {
   min-width: 0;
   padding: 8px 11px;
   border: 1px solid var(--feedback-border, var(--border));
@@ -615,7 +616,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   color: var(--text);
   overflow-wrap: anywhere;
 }
-.inline-notice[data-tone="error"], .toast-error {
+.inline-notice[data-tone="error"], .toast-error[data-tone="error"], .workspace-notice[data-tone="error"] {
   --feedback-border: color-mix(in srgb, var(--danger) 48%, var(--border));
 }
 .toast-viewport {
@@ -633,6 +634,76 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .toast-content { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .toast-title { font-size: .92rem; font-weight: 500; }
 .toast-close { flex: none; min-width: 36px; min-height: 36px; padding: 4px; }
+.workspace-toast-anchor {
+  position: absolute;
+  inset: 100% max(10px, env(safe-area-inset-right)) auto max(10px, env(safe-area-inset-left));
+  z-index: 1;
+}
+.toast-viewport[data-workspace] {
+  width: fit-content;
+  max-width: min(360px, calc(100vw - 20px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  max-height: min(17rem, calc(var(--workspace-height, 100dvh) * .36));
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 2px;
+  justify-items: end;
+  overscroll-behavior: contain;
+  overflow-x: hidden;
+  overflow-y: auto;
+  pointer-events: auto;
+}
+.toast-viewport[data-workspace="anchor"] {
+  position: absolute;
+  inset: 6px 0 auto auto;
+  max-width: min(360px, 100%);
+}
+.toast-viewport[data-workspace]:not(:has(.workspace-notice, .toast-error)) { visibility: hidden; }
+.workspace-notice-slot { display: contents; }
+.toast-viewport[data-workspace] .toast-error, .workspace-notice {
+  width: max-content;
+  max-width: 100%;
+  padding: 2px 7px;
+  box-shadow: 0 3px 12px #0005;
+  font-size: .86rem;
+}
+.toast-viewport[data-workspace] :is(.toast-title, .workspace-notice-title) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: inherit;
+}
+.workspace-notice-line { display: flex; align-items: center; gap: 5px; min-height: 30px; }
+.workspace-notice-line > .quiet, .toast-viewport[data-workspace] .toast-close {
+  flex-shrink: 0;
+  min-height: 28px;
+  padding: 2px 5px;
+  font-size: inherit;
+  white-space: nowrap;
+}
+.workspace-notice-line > button.workspace-notice-title {
+  flex-shrink: 1;
+  justify-content: start;
+  color: inherit;
+  padding-inline-start: 0;
+  border-color: transparent;
+}
+.workspace-notice-title > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.workspace-notice-title svg { flex: none; }
+.workspace-notice-title[aria-expanded="true"] svg { transform: rotate(180deg); }
+.workspace-notice-details { padding: 4px 0; }
+.workspace-pending-notice summary {
+  display: list-item;
+  padding: 5px 0;
+  cursor: pointer;
+}
+.workspace-pending-notice .pending { padding: 6px 0; border: 0; background: transparent; color: inherit; }
+.workspace-pending-notice .pending-row + .pending-row { border-top: 1px solid var(--line); }
+@media (pointer: coarse) {
+  .workspace-notice-line > .quiet, .toast-viewport[data-workspace] .toast-close,
+  .workspace-pending-notice summary { min-height: 44px; }
+  .workspace-pending-notice summary { padding-block: 12px; }
+}
 .pending h2 { margin: 0 0 5px; font-size: .93rem; }
 .pending-row { justify-content: space-between; padding-block: 4px; }
 .pending-row code { font-size: .82rem; }
@@ -646,18 +717,6 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   padding: 6px var(--content-gutter) 12px;
   background: var(--surface);
 }
-.dispatch-feedback {
-  display: grid;
-  gap: 6px;
-  min-width: 0;
-}
-.task-workspace .composer-dock > .dispatch-feedback {
-  width: min(100%, calc(var(--content-width) - 2 * var(--content-gutter)));
-  max-height: min(30dvh, 16rem);
-  overflow-y: auto;
-  margin-inline: auto;
-}
-.dispatch-feedback + .composer { margin-block-start: 6px; }
 .composer {
   --composer-control-height: 34px;
   width: min(100%, calc(var(--content-width) - 2 * var(--content-gutter)));

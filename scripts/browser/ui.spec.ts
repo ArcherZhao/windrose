@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, send, sessionMode, submit } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, openPendingNotice, send, sessionMode, submit } from "./helpers.ts";
 
 function setVisualViewport(page: Page, event: "resize" | "scroll", height: number, offsetTop: number, scale = 1) {
   return page.evaluate(({ event, height, offsetTop, scale }) => {
@@ -90,7 +90,7 @@ test("派发入口展示快捷键，拒绝派发保留草稿，剪贴板失败�
   const rejection = page.getByRole("alert").filter({ hasText: "当前设置无效" });
   await expect(rejection).toContainText("可取回原派发草稿");
   await expect(input(page)).toHaveText(instruction);
-  const pending = page.getByRole("region", { name: "待恢复派发" });
+  const pending = await openPendingNotice(page, "待恢复派发");
   await expect(pending.getByRole("button", { name: "取回派发草稿" })).toBeEnabled();
   const copy = pending.getByRole("button", { name: "复制原指令" });
   await copy.click();
@@ -150,7 +150,7 @@ test("复制提示只采用最后一次请求的结果", async ({ page, workstat
     : route.continue());
   await page.goto(`${origin}/?new`);
   await submit(page, "复制顺序测试");
-  const copy = page.getByRole("region", { name: "待恢复派发" }).getByRole("button", { name: "复制原指令" });
+  const copy = (await openPendingNotice(page, "待恢复派发")).getByRole("button", { name: "复制原指令" });
   const toast = page.getByRole("dialog", { name: /无法写入剪贴板/ });
   const success = page.getByRole("status").filter({ hasText: "已复制原指令。" });
   async function finishCopy(index: number, succeeded: boolean) {
@@ -201,7 +201,7 @@ test("同批 Toast 都进入播报区，移入模态框后正常消失", async (
   try {
     await page.goto(`${origin}/?new`);
     await submit(page, "批量提示测试");
-    await page.getByRole("region", { name: "待恢复派发" }).getByRole("button", { name: "复制原指令" }).click();
+    await (await openPendingNotice(page, "待恢复派发")).getByRole("button", { name: "复制原指令" }).click();
     await page.getByRole("link", { name: "工具", exact: true }).click();
     const preferences = page.locator("#tool-dispatch-preferences");
     await preferences.getByRole("button", { name: "编辑默认设置" }).click();
@@ -343,7 +343,7 @@ test("工具设置待核对请求在任务页重试失败时显示错误", async
   await preferences.getByRole("button", { name: "保存默认设置" }).click();
   await expect(page.getByRole("region", { name: "待核对提交" })).toBeVisible();
   await page.getByRole("link", { name: "新任务", exact: true }).click();
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await pending.getByRole("button", { name: "重试原请求" }).click();
   await expect(page.getByRole("alert").filter({ hasText: "重试后仍被拒绝" })).toBeVisible();
   await expect(pending).toHaveCount(0);
@@ -518,6 +518,68 @@ test("iOS 输入聚焦后工作区跟随键盘造成的视口偏移", async ({ p
   await setVisualViewport(page, "resize", 420, 80, 1.5);
   await expect.poll(edges).toEqual({ top: 0, bottom: 844, composerBottom: 844 });
 });
+
+for (const { label, width, height, keyboardOffset } of [
+  { label: "桌面", width: 1280, height: 800, keyboardOffset: 0 },
+  { label: "手机键盘弹起", width: 390, height: 844, keyboardOffset: 160 },
+]) {
+  test.describe(label, () => {
+    test.use({ viewport: { width, height }, isMobile: Boolean(keyboardOffset), hasTouch: Boolean(keyboardOffset) });
+
+    test("聊天顶部和原底部提示合并，保留阅读位置和输入焦点", async ({ page, request, workstation }) => {
+      const { origin } = workstation;
+      const taskId = await createDeliveredTask(origin, request, "浮层布局测试");
+      if (keyboardOffset) await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
+      await page.goto(`${origin}/?task=${taskId}`);
+      const instruction = input(page);
+      const sendMessage = send(page);
+      const viewport = page.locator(".task-workspace .workspace-scroll");
+      const notices = page.getByRole("region", { name: "操作提示", exact: true });
+      const pending = notices.getByRole("region", { name: "待恢复派发", exact: true });
+      const syncFailure = notices.getByRole("alert").filter({ hasText: "同步失败" });
+
+      await page.route(`**/api/tasks/${taskId}/assignments`, route => route.fulfill({
+        status: 400, json: { error: "模拟派发拒绝", errorCode: "DISPATCH_REJECTED" },
+      }));
+      await sessionMode(page).selectOption("new");
+      await instruction.fill("待恢复的原底部派发");
+      await sendMessage.click();
+      await expect(pending).toBeVisible();
+      await expect(viewport.getByText("模拟派发拒绝")).toHaveCount(0);
+      await expect(page.locator(".composer-dock").getByText("模拟派发拒绝")).toHaveCount(0);
+      await instruction.fill("键盘打开时保留新输入");
+      if (keyboardOffset) {
+        await setVisualViewport(page, "resize", 490, 0);
+        await setVisualViewport(page, "scroll", 490, keyboardOffset);
+        await expect(page.locator(".workspace-shell")).toHaveCSS("height", "490px");
+      }
+      await viewport.evaluate(element => { element.scrollTop = 200; });
+      const readingPosition = await viewport.evaluate(element => element.scrollTop);
+      expect(readingPosition).toBeGreaterThan(0);
+      const before = await sendMessage.boundingBox();
+
+      await page.route(url => url.pathname.endsWith(`/api/tasks/${taskId}/status`), route => route.abort("connectionreset"));
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect(syncFailure).toBeVisible();
+      await expect(pending).toBeVisible();
+      await expect(instruction).toBeFocused();
+      await expect(instruction).toHaveText("键盘打开时保留新输入");
+      await expect(sendMessage).toBeEnabled();
+      expect(await sendMessage.boundingBox()).toEqual(before);
+      expect(await viewport.evaluate(element => element.scrollTop)).toBe(readingPosition);
+      await sendMessage.click({ trial: true });
+
+      await openPendingNotice(page, "待恢复派发");
+      await pending.getByRole("button", { name: "取回派发草稿" }).click({ trial: true });
+      const popup = (await notices.boundingBox())!;
+      expect(popup.y).toBeGreaterThanOrEqual(keyboardOffset);
+      expect(popup.y + popup.height).toBeLessThan(before!.y);
+      expect(popup.x + popup.width).toBeLessThanOrEqual(width);
+      await expect(notices).toHaveCSS("overflow-y", "auto");
+      expect(await viewport.evaluate(element => element.scrollTop)).toBe(readingPosition);
+    });
+  });
+}
 
 for (const name of ["本机历史", "项目管理"]) {
   test(`iOS 键盘打开时${name}的操作留在可视视口`, async ({ page, workstation }) => {

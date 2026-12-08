@@ -3,8 +3,7 @@ import ArrowDown from "lucide-react/icons/arrow-down";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
-import { InlineNotice } from "./components/ui/inline-notice.jsx";
-import { dismissError, notifyError } from "./components/ui/toast.jsx";
+import { dismissToast, notifyError, notifyStatus, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
@@ -34,11 +33,14 @@ import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath, validateTa
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewableDispatch, reviewMutation } from "./review-client.js";
 import { useResultSelection } from "./result-selection.js";
+import { WorkspaceNotice } from "./workspace-notice.jsx";
 
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 const preferencesPath = /^\/api\/tools\/([^/]+)\/preferences$/;
 const cancellationPath = /^\/api\/assignments\/[^/]+\/(?:cancel|stop)$/;
 const clipboardFailure = "无法写入剪贴板，请检查浏览器权限后重试。";
+const clipboardSuccess = "workspace-copy-success";
+const requestTransportError = /^(?:failed to fetch|load failed|networkerror[^。]*)/i;
 let latestCopyAttempt = 0;
 
 function approvalFromLocation() {
@@ -126,11 +128,29 @@ function modelRecoveryTarget({ workstationUuid, toolId, sessionMode, sessionId, 
     assignmentId: source?.assignmentId, forkFromAssignmentId: source?.forkFromAssignmentId, resultId: source?.resultId };
 }
 
-function PendingCommands({ commands, focusable, disabled, checkingKey, copyWhenDisabled, canRetryReview, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
+function PendingNoticeGroup({ group, count, focusTarget, children }) {
+  const details = useRef(null);
+  useLayoutEffect(() => {
+    if (focusTarget?.anchor !== group.anchor || !focusTarget.pending.current || details.current.closest("dialog")) return;
+    details.current.open = true;
+    details.current.querySelector("h2").focus();
+    focusTarget.pending.current = false;
+  }, [group.anchor, focusTarget?.anchor, focusTarget?.revision, focusTarget?.pending]);
+  return <section className="workspace-notice workspace-pending-notice" aria-label={group.heading}>
+    <details ref={details}>
+      <summary className="workspace-notice-line">{group.heading}（{count}）</summary>
+      {children}
+    </details>
+  </section>;
+}
+
+function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhenDisabled, canRetryReview, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
   return pendingGroups.map(group => {
     const records = commands.filter(command => canRestoreCommand(command) === group.recoverable);
-    return records.length > 0 && <section className="pending" aria-label={group.heading} key={group.anchor}>
-    <h2 id={focusable ? group.anchor : undefined} tabIndex={focusable ? -1 : undefined}>{group.heading}</h2>
+    if (!records.length) return null;
+    const Container = focusTarget ? "div" : "section";
+    const section = <Container className="pending" aria-label={focusTarget ? undefined : group.heading} key={group.anchor}>
+    <h2 id={focusTarget ? group.anchor : undefined} tabIndex={focusTarget ? -1 : undefined}>{group.heading}</h2>
     {records.map(command => {
       const dispatch = isDispatchCommand(command);
       const changedMutationTarget = !dispatch && command.contextRecovery === "identity-changed";
@@ -191,7 +211,10 @@ function PendingCommands({ commands, focusable, disabled, checkingKey, copyWhenD
           </div>
       </div>;
     })}
-    </section>;
+    </Container>;
+    return focusTarget ? <PendingNoticeGroup key={group.anchor} group={group} count={records.length} focusTarget={focusTarget}>
+      {section}
+    </PendingNoticeGroup> : section;
   });
 }
 
@@ -255,7 +278,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const busy = localBusy || writing;
   const uploadingImage = useSyncExternalStore(subscribeUpload, getUploadingImage);
   const [dispatchNotice, setDispatchNotice] = useState(null);
-  const [copyNotice, setCopyNotice] = useState(null);
   const [acceptance, setAcceptance] = useState(null);
   const [cancelMessage, setCancelMessage] = useState("");
   const [connectionError, setConnectionError] = useState(null);
@@ -1098,7 +1120,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const attempt = ++latestCopyAttempt;
     const origin = dispatchOrigin();
     if (report) report("");
-    else setCopyNotice(null);
+    else dismissToast(clipboardSuccess);
     try {
       await navigator.clipboard.writeText(text);
     } catch {
@@ -1106,10 +1128,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       return;
     }
     if (attempt !== latestCopyAttempt) return;
-    dismissError(clipboardFailure);
+    dismissToast(clipboardFailure);
     if (!originStillOpen(origin)) return;
     if (report) report(message);
-    else setCopyNotice({ message, origin });
+    else notifyStatus(message, clipboardSuccess);
   }
 
   function readReceiptTarget(targetInstanceId) {
@@ -1182,7 +1204,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       setBusy(true);
       setAcceptance(waitingForImage);
       setMessage("");
-      setCopyNotice(null);
       setCancelMessage("");
     }
     try {
@@ -1646,7 +1667,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const targetInstanceId = workstation.instanceId;
     setBusy(true);
     setMessage("");
-    setCopyNotice(null);
     setCancelMessage("");
     try {
       if (expectedWorkstation === null) {
@@ -1933,10 +1953,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   function focusNewTaskControl() {
     const anchor = activeAnchor();
-    const heading = pendingGroups.some(group => group.anchor === anchor) ? document.getElementById(anchor) : null;
-    const control = heading ?? composerInput.current?.element;
+    if (pendingGroups.some(group => group.anchor === anchor &&
+        workspacePending.some(command => canRestoreCommand(command) === group.recoverable))) return false;
+    const control = composerInput.current?.element;
     if (!control?.getClientRects().length) return false;
-    control.focus({ preventScroll: control !== heading });
+    control.focus({ preventScroll: true });
     return true;
   }
 
@@ -1969,27 +1990,49 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     focusTaskComposer.current = false;
     composerInput.current.focus({ preventScroll: true });
   }, [showComposer, taskId]);
-  const showCopyNotice = copyNotice && originStillOpen(copyNotice.origin);
   const showAcceptance = acceptance && acceptance.visit === getRouteVisit() && acceptance.url === documentUrl();
-  const dispatchFeedback = (message || (!sidebarOpen && cancelMessage) || showCopyNotice || showAcceptance ||
-    workspacePending.length > 0) && <div className="dispatch-feedback">
-    {message ? <InlineNotice tone={dispatchNotice.tone}>{message}</InlineNotice>
-      : !sidebarOpen && cancelMessage && <div className="notice" role="alert">{cancelMessage}</div>}
-    {showCopyNotice && <InlineNotice tone="status">{copyNotice.message}</InlineNotice>}
-    {showAcceptance && <p className="notice" role="status">
-      {acceptance.message}{acceptance.taskId && taskId !== acceptance.taskId && <> <a href={taskLink(acceptance.taskId)}
-        onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a></>}
-    </p>}
-    <PendingCommands commands={workspacePending} focusable disabled={busy || accessLost} checkingKey={checkingReceiptKey}
-      copyWhenDisabled={Boolean(bindingError)} onSend={send}
-      canRetryReview={command => bootstrap?.capabilities?.independentReview === true &&
-        bootstrap.workstationUuid === command.workstationUuid}
-      onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery}
-      onCopyInstruction={copyText} />
-  </div>;
-  const composer = (showComposer || dispatchFeedback) && <div className="composer-dock">
-    {dispatchFeedback}
-    {showComposer && <section className="composer" id="dispatch"
+  const currentTaskError = taskError?.taskId === taskId ? taskError : null;
+  const dispatchMessage = message && message.replace(requestTransportError,
+    message.includes("请求已暂存") ? "未收到派发回执" : "派发请求失败");
+  const cancelNotice = cancelMessage.replace(requestTransportError, "操作请求失败");
+  const workspaceNotices = <>
+    {bindingError ? <WorkspaceNotice tone="error" title="目标工作机连接已变更" action={
+      <button type="button" className="quiet" onClick={reopenTarget}>打开当前目标</button>}>
+      <p>请恢复原连接后核对旧请求，或打开当前目标。</p>
+      {directory?.message && <p className="muted" role="status">{directory.message}</p>}
+    </WorkspaceNotice> : needsLogin ? workstation.targetBinding
+      ? <WorkspaceNotice tone="error" title="远端认证失败" action={
+          <button type="button" className="quiet" onClick={() => {
+            setNeedsLogin(false);
+            setReload(value => value + 1);
+          }}>重新连接</button>}>
+          <p>请检查本机 ECS 连接配置。</p>
+        </WorkspaceNotice>
+      : <WorkspaceNotice tone="error" title="登录会话已失效" action={
+          <a className="quiet" href={memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>} />
+      : connectionError && <WorkspaceNotice tone="error" title={connectionError.status === 429 ? "工作机请求繁忙" : "连接中断"}
+          action={<button type="button" className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>}>
+          <p>{connectionError.message}</p>
+        </WorkspaceNotice>}
+    {currentTaskError && <WorkspaceNotice tone="error" title={currentTaskError.missing ? "找不到任务" : "同步失败"}
+      action={currentTaskError.missing ? null : <button type="button" className="quiet" onClick={() => wakeTaskPoll.current?.()}>重试同步</button>}>
+      {currentTaskError.message !== "找不到任务" && <p>{currentTaskError.message}</p>}
+    </WorkspaceNotice>}
+    {dispatchMessage && <WorkspaceNotice tone={dispatchNotice.tone} title={dispatchMessage}>
+      {(dispatchMessage !== message || message.length > 24) && <p>{message}</p>}
+    </WorkspaceNotice>}
+    {!sidebarOpen && cancelNotice && <WorkspaceNotice tone="error" title={cancelNotice}>
+      {(cancelNotice !== cancelMessage || cancelMessage.length > 24) && <p>{cancelMessage}</p>}
+    </WorkspaceNotice>}
+    {showAcceptance && <WorkspaceNotice title={acceptance.message} action={acceptance.taskId && taskId !== acceptance.taskId &&
+      <a className="quiet" href={taskLink(acceptance.taskId)} onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a>} />}
+    <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, pending: focusNewTask, revision: focusRevision }}
+      disabled={busy || accessLost} checkingKey={checkingReceiptKey} copyWhenDisabled={Boolean(bindingError)} onSend={send}
+      canRetryReview={command => bootstrap?.capabilities?.independentReview === true && bootstrap.workstationUuid === command.workstationUuid}
+      onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery} onCopyInstruction={copyText} />
+  </>;
+  const composer = showComposer && <div className="composer-dock">
+    <section className="composer" id="dispatch"
       aria-label={dispatchSource?.forkFromAssignmentId ? "分叉续聊" : selectedResult ? "交接结果"
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
       <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
@@ -2044,7 +2087,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           ? { ...entry, status: currentPickerStatus } : entry)} value={workstation.storageKey("")}
           disabled={busy || Boolean(uploadingImage) || pending.length > 0}
           onChange={key => onWorkstationChange(key, composerInput.current?.read())} />} />
-    </section>}
+    </section>
   </div>;
 
   function renderAssignment({ item, label }) {
@@ -2186,6 +2229,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
           </div>
+          <WorkspaceToastAnchor visible={visible}>{workspaceNotices}</WorkspaceToastAnchor>
         </header>
         {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && !selectedAnchor)} defaultScrollPosition="start">
         <MessageScroller.Root className="workspace-message-root">
@@ -2200,27 +2244,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 <button className="quiet" type="button" onClick={() => navigate(null)}>打开新任务</button>
                 <button className="quiet" type="button" onClick={() => setImportFiles(null)}>取消导入</button>
               </div>}
-            {bindingError ? <div className="notice" role="alert">
-              <p>目标工作机连接已变更。请恢复原连接后核对旧请求，或打开当前目标。</p>
-              <button type="button" className="quiet" onClick={reopenTarget}>打开当前目标</button>
-              {directory?.message && <p className="muted" role="status">{directory.message}</p>}
-            </div> : needsLogin ? <div className="notice" role="status">
-              {workstation.targetBinding ? <>
-                <p>远端认证失败。请检查本机 ECS 连接配置。</p>
-                <button type="button" className="quiet" onClick={() => {
-                  setNeedsLogin(false);
-                  setReload(value => value + 1);
-                }}>重新连接</button>
-              </> : <>
-                <p>登录会话已失效。</p>
-                <a className="quiet" href={memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>
-              </>}
-            </div> : connectionError && <div className="notice" role="status">
-              <p>{connectionError.message}</p>
-              <button className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>
-            </div>}
-            {taskError?.taskId === taskId && <div className="notice" role="alert">{taskError.message}</div>}
-            {(toolsPage || memoryPage) && dispatchFeedback}
             {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
