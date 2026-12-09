@@ -94,7 +94,8 @@ test("L3 stats 区分上下文发送证据、人工剔除和 Pin，并导出可�
       ],
       filtered: {
         lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [],
-        excluded: [{ id: "mem-noisy", title: "无关旧注", layer: "L2", scope: "global", trust: "tool_output", evidenceRefs: [], tokens: 90 }],
+        excluded: [{ id: "mem-noisy", title: "无关旧注", layer: "L2", scope: "project:shared~eval-proj",
+          trust: "tool_output", admittedBy: "auto_review", evidenceRefs: [], tokens: 90 }],
       },
     }), null, attemptedAt);
 
@@ -142,6 +143,29 @@ test("L3 stats 区分上下文发送证据、人工剔除和 Pin，并导出可�
     .run("dream-2", "approve", "owner", "req-2", new Date().toISOString());
   db.prepare("INSERT INTO memory_inbox_decisions (proposal_id, decision, actor, request_id, decided_at) VALUES (?, ?, ?, ?, ?)")
     .run("dream-3", "reject", "owner", "req-3", new Date().toISOString());
+  const autoDecision = db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, ?, 'dream-auto', ?, ?)");
+  autoDecision.run("dream-auto-old", "approve", "auto-old", attemptedAt);
+  autoDecision.run("dream-auto-active", "approve", "auto-active", attemptedAt);
+  autoDecision.run("dream-auto-retained", "abandoned", "auto-retained", attemptedAt);
+  autoDecision.run("dream-auto-abandoned", "abandoned", "auto-abandoned", attemptedAt);
+  autoDecision.run("dream-auto-duplicate", "reject", "auto-duplicate", attemptedAt);
+  const autoReceipt = db.prepare("INSERT INTO command_receipts VALUES ('dream-auto', ?, 'digest', 200, ?)");
+  const oldPath = "projects/shared~eval-proj/facts/dream-auto-old.md";
+  autoReceipt.run("auto-old", JSON.stringify({ path: oldPath }));
+  autoReceipt.run("auto-active", JSON.stringify({ path: "projects/shared~eval-proj/facts/dream-auto-active.md" }));
+  autoReceipt.run("auto-retained", JSON.stringify({ path: "projects/shared~eval-proj/facts/dream-auto-retained.md",
+    autoAdmissionRetained: true }));
+  autoReceipt.run("auto-abandoned", "{}");
+  const supersedeIntent = db.prepare(`INSERT INTO memory_write_intents VALUES
+    ('owner', ?, 'digest', 'supersede', 'database', 'root', NULL, 'completed', ?)`);
+  const supersedeReceipt = db.prepare("INSERT INTO command_receipts VALUES ('owner', ?, 'digest', 200, ?)");
+  for (const id of ["mark-old", "mark-old-again"]) {
+    supersedeIntent.run(id, attemptedAt);
+    supersedeReceipt.run(id, JSON.stringify({ ids: ["dream-auto-old"], path: oldPath }));
+  }
+  supersedeIntent.run("mark-another-scope", attemptedAt);
+  supersedeReceipt.run("mark-another-scope", JSON.stringify({ ids: ["dream-auto-active"],
+    path: "projects/shared~other/facts/dream-auto-active.md" }));
   store.close();
 
   const ro = new DatabaseSync(database, { readOnly: true });
@@ -164,6 +188,7 @@ test("L3 stats 区分上下文发送证据、人工剔除和 Pin，并导出可�
   assert.equal(report.dreaming.approve, 2);
   assert.equal(report.dreaming.reject, 1);
   assert.equal(report.dreaming.acceptanceRate, 0.6667);
+  assert.deepEqual(report.dreaming.auto, { approve: 3, reject: 1, superseded: 1, supersededRate: 0.3333, excluded: 1 });
   assert.match(formatStatsMarkdown(report), /Dreaming 提案采纳率/);
   assert.match(formatStatsMarkdown(report), /平均派发轮次/);
   assert.equal(collectStats(ro, { days: 2, now: Date.parse("2026-12-04T00:00:00Z") }).tasks.total, 4);

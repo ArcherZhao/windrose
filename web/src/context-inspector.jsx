@@ -71,7 +71,7 @@ function ContextItems({ items, access, action }) {
   return <ul className="memory-items">{items.map(item => <li key={item.id}>
     <div className="memory-row">
       <div><strong>{item.title ?? item.id}</strong>
-        <div className="muted">{[item.layer, trustLabels[item.trust] ?? item.trust,
+        <div className="muted">{[item.layer, trustLabels[item.trust] ?? item.trust, item.admittedBy === "auto_review" && "自动入库",
           Number.isFinite(item.tokens) && `${item.tokens} tokens`, item.pinned && "已固定"].filter(Boolean).join(" · ")}</div>
         {item.path && <code>{item.path}</code>}
         {item.reason && <p className="muted">{item.reason}</p>}

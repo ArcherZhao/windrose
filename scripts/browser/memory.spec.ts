@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { expect } from "@playwright/test";
+import { DatabaseSync } from "node:sqlite";
+import { expect, type Page } from "@playwright/test";
 import { projectId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, send } from "./helpers.ts";
+import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send } from "./helpers.ts";
 
 test.use({ workstationMode: "memory" });
 
@@ -99,7 +100,7 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     await page.goto(`${origin}/?new`);
     await input(page).fill(instruction);
     await send(page).click();
-    const pending = page.getByRole("region", { name: "待核对提交" });
+    const pending = await openPendingNotice(page, "待核对提交");
     const retry = pending.getByRole("button", { name: "重试原请求" });
     await expect.poll(() => receiptReads).toBe(1);
     await expect(retry).toBeEnabled();
@@ -152,7 +153,7 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
       const lookup = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/commands/${requestKey}`));
       await page.reload();
       expect((await lookup).status()).toBe(404);
-      const recovery = page.getByRole("region", { name: "待恢复派发" });
+      const recovery = await openPendingNotice(page, "待恢复派发");
       await expect(recovery).toBeVisible();
       expect(newSubmissions).toBe(0);
       expect(workstation.executions).toBe(0);
@@ -180,10 +181,10 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     });
     await page.goto(`${origin}/?new`);
     await input(page).fill("首次普通派发保留身份");
-    await send(page).click();
     const receipt = page.waitForRequest(value => new URL(value.url()).pathname.startsWith(`/api/workstations/${data.workstationUuid}/api/commands/`));
-    await page.getByRole("button", { name: "重试原请求" }).click();
+    await send(page).click();
     expect((await receipt).headers()["x-windrose-expected-workstation"]).toBe(data.workstationUuid);
+    await page.getByRole("link", { name: "查看已受理任务" }).click();
     await expect(page.getByRole("heading", { name: "首次普通派发保留身份", exact: true })).toBeVisible();
     expect(dispatches).toBe(1);
   });
@@ -290,8 +291,8 @@ for (const received of [false, true]) {
     const initialLookup = page.waitForResponse(response => response.url().endsWith(`/api/commands/${key}`) &&
       response.status() === 503);
     await send(page).click();
-    const pending = page.getByRole("region", { name: "待核对提交" });
     await initialLookup;
+    const pending = await openPendingNotice(page, "待核对提交");
     await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
     downgrade = true;
     await page.reload();
@@ -301,7 +302,7 @@ for (const received of [false, true]) {
       await expect(pending).toHaveCount(0);
       await expect.poll(() => workstation.executions).toBe(1);
     } else {
-      const recovery = page.getByRole("region", { name: "待恢复派发" });
+      const recovery = await openPendingNotice(page, "待恢复派发");
       await expect(recovery).toContainText("工作机已降级且原请求未入库");
       await expect.poll(() => workstation.executions).toBe(0);
       page.once("dialog", dialog => dialog.accept());
@@ -338,7 +339,7 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
   await page.goto(`${origin}/?new`);
   await input(page).fill("明确切换为普通派发");
   await send(page).click();
-  const recovery = page.getByRole("region", { name: "待恢复派发" });
+  const recovery = await openPendingNotice(page, "待恢复派发");
   await expect(recovery).toContainText("工作机已降级且原请求未入库");
   expect(receiptReads).toBe(1);
   expect(legacyPosts).toBe(0);
@@ -387,8 +388,8 @@ test("绑定的工作机 UUID 变化，待确认请求停止重放", async ({ pa
   const unavailable = page.waitForResponse(response => new URL(response.url()).pathname.includes("/api/commands/") &&
     response.status() === 503);
   await send(page).click();
-  const pending = page.getByRole("region", { name: "待核对提交" });
   await unavailable;
+  const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
   newUuid = randomUUID();
   await page.reload();
@@ -413,6 +414,122 @@ test("记忆中心按 ETag 编辑，冲突后保留编辑正文", async ({ page,
   expect((await conflict).status()).toBe(409);
   await expect(editor).toHaveValue(/本次编辑草稿/);
   expect(await readFile(userRules, "utf8")).toContain("外部编辑版本");
+});
+
+test("自动入库可查证据、普通编辑、显式背书及标为过时", async ({ page, request, workstation }) => {
+  const { origin, memoryRoot, databasePath } = workstation;
+  const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const { projectKey } = await (await request.get(`${origin}/api/memory/items?projectId=${projectId}`)).json();
+  const taskId = await createDeliveredTask(origin, request, "作为自动入库证据的工具交付");
+  const { assignments: [assignment] } = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const evidence = `wr://${workstationUuid}/result/${assignment.result.resultId}#chars=0-6`;
+  const entries = [
+    { id: "dream-auto-editor", title: "保留夹具证据" },
+    { id: "dream-auto-supersede", title: "淘汰旧环境依赖" },
+  ];
+  const reason = "证据可追溯";
+  const model = "reviewed-browser-model";
+  const scope = `project:${projectKey}`;
+  const projectRoot = join(memoryRoot, "projects", projectKey);
+  await mkdir(join(projectRoot, "facts"), { recursive: true });
+  await writeFile(join(projectRoot, "project.meta.json"), JSON.stringify({ kind: "local", projectId, workstationUuid }));
+  const db = new DatabaseSync(databasePath);
+  try {
+    for (const { id, title } of entries) {
+      const path = `projects/${projectKey}/facts/${id}.md`;
+      const content = `---\nid: ${id}\nkind: fact\nscope: ${scope}\nstatus: active\ntrust: tool_output\nconfidence: 0.65\n` +
+        `admitted_by: auto_review\nadmitted_model: ${model}\nevidence_refs: ["${evidence}"]\nentities: [${title}]\n---\n# ${title}\n`;
+      await writeFile(join(memoryRoot, path), content);
+      const proposalEtag = createHash("sha256").update(id).digest("hex");
+      const requestId = `auto:${id}:${proposalEtag.slice(0, 16)}`;
+      const acceptedAt = new Date().toISOString();
+      db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, 'approve', 'dream-auto', ?, ?)").run(id, requestId, acceptedAt);
+      db.prepare("INSERT INTO command_receipts VALUES ('dream-auto', ?, ?, 200, ?)").run(requestId, proposalEtag,
+        JSON.stringify({ proposalId: id, decision: "approve", path, proposalEtag, sourceProjectId: projectId, projectName: "浏览器项目" }));
+      db.prepare("INSERT INTO memory_dream_reviews VALUES (?, ?, ?, ?, ?)").run(workstationUuid, id, proposalEtag, model,
+        JSON.stringify({ status: "ready", recommendation: "approve", riskTier: "low", reason, createdAt: acceptedAt }));
+    }
+  } finally { db.close(); }
+  const [editEntry, retiredEntry] = entries;
+
+  await page.goto(`${origin}/?new`);
+  await input(page).fill(editEntry.title);
+  await page.getByRole("button", { name: "打开上下文透视" }).click();
+  const inspector = page.getByRole("dialog", { name: "上下文透视" });
+  const included = inspector.locator("section").filter({ has: page.getByRole("heading", { name: "已挂载记忆" }) });
+  const includedEntry = included.getByRole("listitem").filter({ hasText: editEntry.title });
+  await expect(includedEntry).toContainText(/工具报告.*自动入库/);
+  await inspector.getByRole("button", { name: "关闭透视" }).click();
+
+  await page.getByRole("link", { name: "记忆", exact: true }).click();
+  const inboxTab = page.getByRole("button", { name: "待审收件箱", exact: true });
+  await inboxTab.click();
+  const recent = page.getByRole("region", { name: "近期自动入库" });
+  const editable = recent.getByRole("listitem").filter({ hasText: editEntry.title });
+  await expect(editable).toContainText("浏览器项目");
+  await expect(editable).toContainText(reason);
+  await expect(editable).toContainText(model);
+  await editable.getByText(evidence, { exact: true }).click();
+  await expect(editable.getByRole("link", { name: "打开来源任务" })).toBeVisible();
+
+  await editable.getByRole("button", { name: "打开编辑" }).click();
+  const editor = page.getByRole("textbox", { name: "文件正文" });
+  await expect(editor).toHaveValue(new RegExp(editEntry.title));
+  const edited = (await editor.inputValue()).replace("trust: tool_output", "trust: user_explicit").replace("admitted_by: auto_review\n", "");
+  await editor.fill(`${edited}\n补正一处说明。\n`);
+  await expect(page.getByRole("button", { name: "确认为人工背书" })).toBeDisabled();
+  await page.getByRole("button", { name: "保存记忆文件" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "已保存记忆文件" })).toBeVisible();
+  const editablePath = join(projectRoot, "facts", `${editEntry.id}.md`);
+  const saved = await readFile(editablePath, "utf8");
+  expect(saved).toContain("补正一处说明。");
+  expect(saved).toContain("trust: tool_output");
+  expect(saved).toContain("admitted_by: auto_review");
+
+  await inboxTab.click();
+  await editable.getByRole("button", { name: "打开编辑" }).click();
+  await expect(editor).toHaveValue(/补正一处说明/);
+  page.once("dialog", dialog => dialog.accept());
+  await page.getByRole("button", { name: "确认为人工背书" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "已确认人工背书" })).toBeVisible();
+  const endorsed = await readFile(editablePath, "utf8");
+  expect(endorsed).toContain("trust: user_explicit");
+  expect(endorsed).not.toContain("admitted_by:");
+
+  await inboxTab.click();
+  const retired = recent.getByRole("listitem").filter({ hasText: retiredEntry.title });
+  page.once("dialog", dialog => dialog.accept());
+  await retired.getByRole("button", { name: "标为过时" }).click();
+  await expect(retired).toHaveCount(0);
+  expect(await readFile(join(projectRoot, "facts", `${retiredEntry.id}.md`), "utf8")).toContain("status: superseded");
+});
+
+test("维护页标明自动准入意图并可保留现状结清", async ({ page, request, workstation }) => {
+  const { origin, memoryRoot, databasePath } = workstation;
+  const { ownerDbUuid } = await (await request.get(`${origin}/api/memory/overview`)).json();
+  const { rootUuid } = JSON.parse(await readFile(join(memoryRoot, ".windrose-local", "owner.json"), "utf8"));
+  const requestId = "auto:dream-needs-review:fixture";
+  const resource = "proposal:dream-needs-review";
+  const db = new DatabaseSync(databasePath);
+  try {
+    db.prepare(`INSERT INTO memory_write_intents
+      (actor, request_id, request_digest, operation, db_uuid, root, plan, state, updated_at)
+      VALUES ('dream-auto', ?, ?, 'decide', ?, ?, ?, 'needs_review', ?)`).run(requestId, "fixture-digest", ownerDbUuid, rootUuid,
+      JSON.stringify({ resources: [resource], receipt: { status: 200, body: {} } }), new Date().toISOString());
+    db.prepare("INSERT INTO memory_write_resources VALUES (?, 'dream-auto', ?)").run(resource, requestId);
+    await page.goto(`${origin}/?memory`);
+    await page.getByRole("button", { name: "索引与维护" }).click();
+    const intent = page.getByRole("listitem").filter({ hasText: requestId });
+    await expect(intent).toContainText("后台自动准入");
+    const response = page.waitForResponse(value => value.url().endsWith("/resolve") && value.request().method() === "POST");
+    page.once("dialog", dialog => dialog.accept());
+    await intent.getByRole("button", { name: "保留现状并结清" }).click();
+    const resolved = await response;
+    expect(resolved.status()).toBe(200);
+    expect(resolved.request().postDataJSON()).toEqual({ resolution: "keep_current", originalActor: "dream-auto" });
+    await expect(intent).toHaveCount(0);
+    expect(db.prepare("SELECT resource FROM memory_write_resources WHERE resource = ?").get(resource)).toBeUndefined();
+  } finally { db.close(); }
 });
 
 test("低相关记忆可手动固定，失效条目保持只读", async ({ page, request, workstation }) => {
@@ -652,8 +769,12 @@ test("恢复另一标签页的已保存草稿时，降级仍须同意普通派�
   }
 });
 
-for (const preference of ["保留文本草稿", "保留派发设置"]) {
-  test(`旧机降级取回的自动上下文草稿经${preference}后再次确认才发送`, async ({ page, request, workstation }) => {
+for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
+  ["保留文本草稿", false, false], ["保留派发设置", false, false], ["保留派发设置", true, false],
+  ["保留派发设置", false, true],
+] as const) {
+  const scenario = changeSessionMode ? "待取回时显式切换会话方式" : reloadBeforeRecovery ? "刷新后取回" : "直接取回";
+  test(`旧机降级的自动上下文草稿再次确认才发送（${preference}，${scenario}）`, async ({ page, request, workstation }) => {
     const { origin } = workstation;
     const { capabilities, workstationUuid, memory, ...legacyBootstrap } = await (await request.get(`${origin}/api/bootstrap`)).json();
     let downgraded = false;
@@ -671,12 +792,37 @@ for (const preference of ["保留文本草稿", "保留派发设置"]) {
     await page.getByRole("checkbox", { name: preference }).check();
     await page.keyboard.press("Escape");
     await input(page).fill(instruction);
+    const independentDraft = "另一标签页的独立派发草稿";
+    if (preference === "保留派发设置") {
+      const alternate = await page.context().newPage();
+      try {
+        await alternate.goto(`${origin}/?new`);
+        await input(alternate).fill(independentDraft);
+        await alternate.getByRole("button", { name: "派发选项" }).click();
+        await expect(alternate.locator(".pwa-draft-version").filter({ hasText: independentDraft })).toBeVisible();
+      } finally { await alternate.close(); }
+    }
     await send(page).click();
-    const recovery = page.getByRole("region", { name: "待恢复派发" });
-    await expect(recovery).toContainText("工作机已降级且原请求未入库");
-    page.once("dialog", dialog => dialog.accept());
-    await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-    await expect(input(page)).toHaveText(instruction);
+    const sessionMode = (target: Page) => target.getByRole("combobox", { name: "会话方式", exact: true });
+    await expect(page.getByRole("region", { name: "待恢复派发", exact: true })).toBeVisible();
+    if (changeSessionMode) {
+      await sessionMode(page).selectOption("existing");
+      await expect(sessionMode(page)).toHaveValue("existing");
+      await page.getByRole("button", { name: "派发选项" }).click();
+      await expect(page.locator(".pwa-draft-version").filter({ hasText: instruction })).toBeVisible();
+      await page.keyboard.press("Escape");
+    }
+    if (reloadBeforeRecovery) {
+      await page.reload();
+    }
+    async function recoverOriginal() {
+      const recovery = await openPendingNotice(page, "待恢复派发");
+      await expect(recovery).toContainText("工作机已降级且原请求未入库");
+      page.once("dialog", dialog => dialog.accept());
+      await recovery.getByRole("button", { name: "取回派发草稿" }).click();
+      await expect(input(page)).toHaveText(instruction);
+    }
+    if (!changeSessionMode) await recoverOriginal();
 
     const next = await page.context().newPage();
     const ordinaryKeys: string[] = [];
@@ -690,9 +836,18 @@ for (const preference of ["保留文本草稿", "保留派发设置"]) {
       await next.getByRole("button", { name: "派发选项" }).click();
       const saved = next.locator(".pwa-draft-version").filter({ hasText: instruction });
       await expect(saved).toHaveCount(1);
+      if (preference === "保留派发设置") {
+        await expect(next.locator(".pwa-draft-version").filter({ hasText: independentDraft })).toBeVisible();
+      }
       await saved.getByRole("button", { name: "恢复" }).click();
       await next.keyboard.press("Escape");
       await expect(input(next)).toHaveText(instruction);
+      if (changeSessionMode) {
+        await expect(sessionMode(next)).toHaveValue("existing");
+        await recoverOriginal();
+        await expect(sessionMode(page)).toHaveValue("new");
+        await sessionMode(next).selectOption("new");
+      }
       const consent = next.getByRole("button", { name: "确认不带上下文" });
       await expect(consent).toBeVisible();
       await send(next).click();
@@ -743,7 +898,7 @@ for (const kind of ["记忆摘录", "上下文派发"]) {
       await expect(readFile(join(memoryRoot, "l0", "external.jsonl"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
     } else {
       await expect(input(page)).toHaveText(instruction);
-      await expect(page.getByText(/工作机身份已变化。原请求已保留/)).toBeVisible();
+      await expect(page.getByRole("alert").filter({ hasText: /工作机身份已变化。原请求已保留/ })).toBeVisible();
       expect(workstation.executions).toBe(0);
     }
     await page.unrouteAll({ behavior: "wait" });
@@ -887,6 +1042,7 @@ test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原
   const priorWorkstation = randomUUID();
   let downgraded = false;
   let posts = 0;
+  let receiptLookups = 0;
   await page.route("**/api/bootstrap", async route => {
     if (!downgraded) return route.continue();
     const response = await route.fetch();
@@ -898,6 +1054,8 @@ test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原
     if (++posts === 1) return route.abort("connectionreset");
     return route.continue();
   });
+  await page.route("**/api/commands/*", route => ++receiptLookups === 1
+    ? route.fulfill({ status: 503 }) : route.continue());
   await page.goto(`${origin}/?new`);
   const instruction = "仍已绑定降级时的工作机";
   await input(page).fill(instruction);
@@ -911,9 +1069,13 @@ test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原
   const started = await first;
   expect(started.headers()["x-windrose-expected-workstation"]).toBe(priorWorkstation);
   expect(started.postDataJSON()).not.toHaveProperty("context");
-  await page.getByRole("button", { name: "重试原请求" }).click();
+  const pending = await openPendingNotice(page, "待核对提交");
+  const checked = page.waitForResponse(response => isBoundRequest(response.url(), `/api/commands/${started.headers()["idempotency-key"]}`) &&
+    response.status() === 409);
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  expect((await checked).request().headers()["x-windrose-expected-workstation"]).toBe(priorWorkstation);
   // Receipt verification is also bound, so the new workstation rejects before a replayed POST.
-  await expect(page.getByText(/工作机身份已变化。原请求已保留/)).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: /工作机身份已变化。原请求已保留/ })).toBeVisible();
   expect(posts).toBe(1);
   await expect(input(page)).toHaveText(instruction);
   expect(workstation.executions).toBe(0);
@@ -972,7 +1134,7 @@ for (const withScreenshot of [true, false]) {
       await expect(page.getByText(/截图上传失败/)).toBeVisible();
       await expect(page.getByRole("button", { name: "确认不带上下文" })).toBeVisible();
     } else {
-      const recovery = page.getByRole("region", { name: "待恢复派发" });
+      const recovery = await openPendingNotice(page, "待恢复派发");
       await expect(recovery).toContainText("工作机已降级且原请求未入库");
       const refreshed = page.waitForResponse(response => response.url() === `${origin}/api/bootstrap`);
       await page.evaluate(() => window.dispatchEvent(new Event("online")));

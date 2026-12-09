@@ -29,7 +29,10 @@
       "provider": "openai-compatible",
       "baseUrl": "http://127.0.0.1:11434/v1",
       "model": "qwen2.5:14b",
-      "apiKeyEnv": "WINDROSE_DREAM_API_KEY"
+      "apiKeyEnv": "WINDROSE_DREAM_API_KEY",
+      "reviewProjectIds": [],
+      "autoApproveProjectIds": [],
+      "autoApproveDailyLimit": 12
     }
   },
   "projects": [

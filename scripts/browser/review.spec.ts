@@ -1,7 +1,7 @@
 import { expect } from "@playwright/test";
 import { DatabaseSync } from "node:sqlite";
 import { projectId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, send, sessionMode, taskAssignments } from "./helpers.ts";
+import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, taskAssignments } from "./helpers.ts";
 
 const reviewTest = test.extend({ workstationMode: "review" });
 
@@ -43,16 +43,21 @@ touchLayoutTest("新任务输入框上方的触屏工具栏单行排布并显示
   await expect(context).toHaveText(/上下文 · 静态/);
   for (const width of [280, 320, 390, 560, 700, 900, 1280]) {
     await page.setViewportSize({ width, height: 800 });
-    const controls = await Promise.all([project, tool, automatic, reviewSettings, context, options].map(control => control.boundingBox()));
-    const toolbar = (await targets.boundingBox())!;
-    const editor = (await input(page).boundingBox())!;
+    // Sample all edges together so responsive layout cannot shift between reads.
+    const handles = await Promise.all([targets, input(page), project, tool, automatic, reviewSettings, context, options]
+      .map(locator => locator.elementHandle()));
+    const [toolbar, editor, ...controls] = await page.evaluate(elements => elements.map(element => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return { x, y, width, height };
+    }), handles);
+    await Promise.all(handles.map(handle => handle.dispose()));
     let right = toolbar.x;
     for (const rect of controls) {
-      expect(rect!.y + rect!.height / 2, `${width}px 控件位于同一行`).toBeCloseTo(toolbar.y + toolbar.height / 2, 0);
-      expect(rect!.x, `${width}px 控件互不重叠`).toBeGreaterThanOrEqual(right);
-      right = rect!.x + rect!.width;
+      expect(rect.y + rect.height / 2, `${width}px 控件位于同一行`).toBeCloseTo(toolbar.y + toolbar.height / 2, 0);
+      expect(rect.x, `${width}px 控件互不重叠`).toBeGreaterThanOrEqual(right);
+      right = rect.x + rect.width;
       expect(right, `${width}px 控件位于工具栏内`).toBeLessThanOrEqual(toolbar.x + toolbar.width);
-      expect(rect!.y + rect!.height).toBeLessThanOrEqual(editor.y);
+      expect(rect.y + rect.height).toBeLessThanOrEqual(editor.y);
     }
     if (width === 700) {
       const summary = context.getByText(/上下文 · 静态/);
@@ -255,13 +260,16 @@ reviewTest("自动审稿请求遇到降级只核对回执，保留草稿并要�
   await page.getByRole("checkbox", { name: "自动审稿" }).check();
   await input(page).fill("等待核对的审稿草稿");
   await send(page).click();
-  await expect(page.getByRole("button", { name: "核对回执" })).toBeEnabled();
+  const pending = await openPendingNotice(page, "待核对提交");
+  await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
   downgraded = true;
-  await page.getByRole("button", { name: "重试原请求" }).click();
-  await expect(page.getByRole("button", { name: "取回派发草稿" })).toBeEnabled();
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  const recovery = await openPendingNotice(page, "待恢复派发");
+  const restore = recovery.getByRole("button", { name: "取回派发草稿" });
+  await expect(restore).toBeEnabled();
   expect(posted).toHaveLength(1);
   expect(receipts).toBeGreaterThan(0);
-  await page.getByRole("button", { name: "取回派发草稿" }).click();
+  await restore.click();
   await expect(input(page)).toHaveText("等待核对的审稿草稿");
   await expect(page.getByRole("checkbox", { name: "自动审稿" })).toBeHidden();
   await expect(send(page)).toBeDisabled();
@@ -288,10 +296,12 @@ memoryReviewTest("自动审稿和上下文同时降级时分别确认，取回�
   await input(page).fill("保留双降级草稿");
   await page.getByRole("checkbox", { name: "自动审稿" }).check();
   await send(page).click();
-  await expect(page.getByRole("button", { name: "核对回执" })).toBeEnabled();
+  const pending = await openPendingNotice(page, "待核对提交");
+  await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
   downgraded = true;
-  await page.getByRole("button", { name: "重试原请求" }).click();
-  await page.getByRole("button", { name: "取回派发草稿" }).click();
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  const recovery = await openPendingNotice(page, "待恢复派发");
+  await recovery.getByRole("button", { name: "取回派发草稿" }).click();
   await page.getByRole("button", { name: "移除自动审稿" }).click();
   await expect(input(page)).toHaveText("保留双降级草稿");
   const consent = page.getByRole("button", { name: "确认不带上下文" });
@@ -331,17 +341,21 @@ reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支�
   await page.getByRole("textbox", { name: "审稿模型" }).fill("保留模型");
   await page.getByRole("textbox", { name: "补充关注点" }).fill("保留关注点");
   await page.getByRole("button", { name: "发起审稿" }).click();
-  await expect(page.getByRole("button", { name: "核对回执" })).toBeEnabled();
+  const pending = await openPendingNotice(page, "待核对提交");
+  await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
   downgraded = true;
-  await page.getByRole("button", { name: "重试原请求" }).click();
-  const retry = page.getByRole("button", { name: "重新确认原审稿请求" });
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  const recovery = await openPendingNotice(page, "待恢复派发");
+  const retry = recovery.getByRole("button", { name: "重新确认原审稿请求" });
   await expect(retry).toBeDisabled();
   expect(attempts).toHaveLength(1);
   await page.goto(origin + "/?new");
+  await openPendingNotice(page, "待恢复派发");
   await input(page).fill("继续派发其他任务");
   await expect(send(page)).toBeEnabled();
-  await expect(page.getByText("保留关注点", { exact: false })).toBeVisible();
-  await expect(page.getByText("保留模型", { exact: false })).toBeVisible();
+  await expect(recovery.getByText("保留关注点")).toBeVisible();
+  await expect(recovery.getByText("保留模型")).toBeVisible();
+  await recovery.locator("summary").click();
   const unrelated = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), "/api/tasks"));
   await send(page).click();
@@ -349,6 +363,7 @@ reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支�
   expect(attempts).toHaveLength(1);
   downgraded = false;
   await page.reload();
+  await openPendingNotice(page, "待恢复派发");
   await expect(retry).toBeEnabled();
   const recovered = page.waitForResponse(response => response.status() === 200 &&
     isBoundRequest(response.url(), `/api/commands/${attempts[0].key}`));

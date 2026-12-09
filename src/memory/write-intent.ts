@@ -8,7 +8,8 @@ import { readMemoryFile } from "./fs-store.ts";
 import { verifyLegacyMigrationScope, type LegacyMigrationRecovery } from "./legacy-migration.ts";
 import { memoryFileCanChangeScope } from "./markdown-store.ts";
 import { matchingProjectMetadata } from "./project-key.ts";
-import { atomicText, checkedPath, ensureBackupRoot, matchesMemoryRootProof, readBytes, removeText, uuidV4, type MemoryRootProof } from "./root-owner.ts";
+import { AtomicCreateConflict, atomicCreateText, atomicText, checkedPath, ensureBackupRoot, matchesMemoryRootProof,
+  readBytes, reconcileCreateStaging, removeText, uuidV4, type MemoryRootProof } from "./root-owner.ts";
 import type { ProjectIdentity } from "./types.ts";
 
 export type WriteReceipt = { status: number; body: Record<string, unknown> };
@@ -19,10 +20,11 @@ export type ClipRecord = ClipSource & {
 };
 type State = "pending" | "applying" | "needs_review" | "completed" | "conflict";
 export const legacyMigrationOperation = "legacy-migration";
+export const dreamAutoActor = "dream-auto";
 type WriteReconciliation = { state: "settled"; receipt: WriteReceipt } |
   { state: "unconfirmed" | Extract<State, "pending" | "applying" | "needs_review"> };
 export type FileGuard = { path: string; expectedEtag: string | null; expectedDev?: string; expectedIno?: string };
-type DesiredFile = FileGuard & { content: string };
+type DesiredFile = FileGuard & { content: string; createOnly?: boolean; stagingPath?: string };
 type InboxDecision = { proposalId: string; decision: "approve" | "reject" };
 export type WritePlan = {
   resources: string[];
@@ -34,6 +36,7 @@ export type WritePlan = {
   remove?: FileGuard;
   clip?: ClipRecord;
   inbox?: InboxDecision;
+  createLinkError?: string;
   legacyMigration?: LegacyMigrationRecovery;
   legacyMigrationRoot?: MemoryRootProof;
   receipt: WriteReceipt;
@@ -66,6 +69,9 @@ export function initializeMemoryWrites(db: DatabaseSync) {
       proposal_id TEXT PRIMARY KEY, decision TEXT NOT NULL CHECK(decision IN ('approve','reject','abandoned')),
       actor TEXT NOT NULL, request_id TEXT NOT NULL, decided_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS memory_inbox_auto_approvals_recent
+      ON memory_inbox_decisions(decided_at DESC, proposal_id DESC)
+      WHERE actor = '${dreamAutoActor}';
     CREATE TABLE IF NOT EXISTS memory_dream_state (
       singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
       through_revision INTEGER NOT NULL DEFAULT 0,
@@ -77,6 +83,13 @@ export function initializeMemoryWrites(db: DatabaseSync) {
       model TEXT NOT NULL, result TEXT NOT NULL,
       PRIMARY KEY (source_workstation_uuid, proposal_id, proposal_etag)
     );
+    CREATE TABLE IF NOT EXISTS memory_auto_approve_quota (
+      request_id TEXT PRIMARY KEY,
+      quota_day TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('reserved','committed','released')),
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS memory_auto_approve_quota_day ON memory_auto_approve_quota(quota_day, state);
     INSERT OR IGNORE INTO memory_dream_state (singleton) VALUES (1);
   `);
 }
@@ -293,16 +306,22 @@ function clipWouldExceedLimit(content: string, clip: ClipRecord) {
 }
 
 function finish(db: DatabaseSync, row: IntentRow, plan: WritePlan, result: WriteReceipt,
-  state: "completed" | "conflict", decision?: "approve" | "reject" | "abandoned") {
+  state: "completed" | "conflict", decision?: "approve" | "reject" | "abandoned",
+  quotaStatus: "committed" | "released" = state === "completed" ? "committed" : "released") {
   const receipt = withMigrationRootProof(row.operation, row.root, result, plan.legacyMigrationRoot);
+  const now = new Date().toISOString();
   recordReceipt(db, row.actor, row.requestId, row.digest, receipt);
   if (plan.inbox && decision) {
     db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, ?, ?, ?, ?)")
-      .run(plan.inbox.proposalId, decision, row.actor, row.requestId, new Date().toISOString());
+      .run(plan.inbox.proposalId, decision, row.actor, row.requestId, now);
   }
   db.prepare(`UPDATE memory_write_intents SET state = ?, plan = NULL, updated_at = ?
-    WHERE actor = ? AND request_id = ?`).run(state, new Date().toISOString(), row.actor, row.requestId);
+    WHERE actor = ? AND request_id = ?`).run(state, now, row.actor, row.requestId);
   db.prepare("DELETE FROM memory_write_resources WHERE actor = ? AND request_id = ?").run(row.actor, row.requestId);
+  if (row.actor === dreamAutoActor) {
+    db.prepare("UPDATE memory_auto_approve_quota SET state = ?, updated_at = ? WHERE request_id = ? AND state = 'reserved'")
+      .run(quotaStatus, now, row.requestId);
+  }
   return receipt;
 }
 
@@ -336,6 +355,10 @@ function removalState(root: string, file: FileGuard | undefined) {
 }
 
 function applyFile(root: string, backupRoot: string, row: IntentRow, file: DesiredFile | undefined) {
+  if (file?.stagingPath) {
+    atomicCreateText(root, file.stagingPath, file.path, file.content);
+    return;
+  }
   if (!file || similarFile(root, file) === "done") return;
   const filename = checkedPath(root, file.path, true);
   const prior = readBytes(filename);
@@ -374,7 +397,9 @@ function applyPlan(root: string, backupRoot: string, row: IntentRow, plan: Write
     (plan.remove && proposal === "done" && states.includes("expected"))) {
     throw new UncertainWrite("记忆文件或提案在写入期间变化");
   }
-  for (const file of files) applyFile(root, backupRoot, row, file);
+  for (const [index, file] of files.entries()) {
+    if (!file.stagingPath || states[index] !== "done") applyFile(root, backupRoot, row, file);
+  }
   if (plan.remove && proposal === "expected") {
     const filename = checkedPath(root, plan.remove.path);
     const current = readBytes(filename);
@@ -541,6 +566,21 @@ export class MemoryWriteIntents {
     }
   }
 
+  private recordCreateLinkError(row: IntentRow, plan: WritePlan, code: string) {
+    if (plan.createLinkError) return;
+    // Keep the failure on the intent before dropping the staging inode that proved it.
+    writeTransaction(this.db, () => this.db.prepare(`UPDATE memory_write_intents SET plan = ?
+      WHERE actor = ? AND request_id = ?`).run(JSON.stringify({ ...plan, createLinkError: code }), row.actor, row.requestId));
+    plan.createLinkError = code;
+  }
+
+  private reconcilePlanStaging(root: string, row: IntentRow, plan: WritePlan) {
+    const { file } = plan;
+    if (file?.stagingPath) {
+      reconcileCreateStaging(root, file.stagingPath, file.path, () => this.recordCreateLinkError(row, plan, "EEXIST"));
+    }
+  }
+
   private apply(root: string, rootUuid: string, row: IntentRow) {
     this.requireOwner(row, rootUuid);
     if (row.state === "needs_review") return review(row.requestId);
@@ -554,6 +594,8 @@ export class MemoryWriteIntents {
     }
     let applying = row.state === "applying";
     try {
+      this.reconcilePlanStaging(root, row, plan);
+      if (plan.createLinkError) throw new AtomicCreateConflict(plan.createLinkError);
       if (row.state === "pending") {
         if (!verifyPending(root, plan)) {
           return writeTransaction(this.db, () => finish(this.db, row, plan, conflict(row.requestId), "conflict"));
@@ -566,6 +608,13 @@ export class MemoryWriteIntents {
       this.pruneBackups();
       return receipt;
     } catch (error) {
+      if (error instanceof AtomicCreateConflict) {
+        this.recordCreateLinkError(row, plan, error.message);
+        this.reconcilePlanStaging(root, row, plan);
+        const result = conflict(row.requestId);
+        result.body.linkError = plan.createLinkError;
+        return writeTransaction(this.db, () => finish(this.db, row, plan, result, "conflict"));
+      }
       const conflictAfterPreparation = fileConflict(error) || clipCapacityConflict(error);
       if (!applying && conflictAfterPreparation) {
         return writeTransaction(this.db, () => finish(this.db, row, plan, conflict(row.requestId), "conflict"));
@@ -577,7 +626,7 @@ export class MemoryWriteIntents {
   }
 
   run(actor: string, requestId: string, digest: string, operation: string, root: string, rootUuid: string,
-    build: () => WritePlan | null, migrationRoot?: MemoryRootProof): WriteReceipt {
+    build: () => WritePlan | null, migrationRoot?: MemoryRootProof, autoApprove?: { dailyLimit: number }): WriteReceipt {
     const prior = priorReceipt(this.db, actor, requestId, digest);
     if (prior) return prior;
     let row = getIntent(this.db, actor, requestId);
@@ -589,6 +638,15 @@ export class MemoryWriteIntents {
       catch (error) {
         rejected = preflightRejection(error);
         if (!rejected) throw error;
+      }
+      if (autoApprove && prepared) {
+        const file = prepared.file;
+        if (actor !== dreamAutoActor || prepared.inbox?.decision !== "approve" ||
+            !file?.createOnly || file.expectedEtag !== null || prepared.files?.length || prepared.metadata?.length) {
+          throw new Error("自动准入只能独占创建单个目标记忆文件");
+        }
+        const stagingKey = bytesHash(JSON.stringify([actor, requestId, file.path])).slice(0, 32);
+        prepared = { ...prepared, file: { ...file, stagingPath: `.windrose-local/staging/${stagingKey}.tmp` } };
       }
       let acceptable = Boolean(prepared);
       try { if (prepared) acceptable = verifyPending(root, prepared); }
@@ -621,8 +679,17 @@ export class MemoryWriteIntents {
         if (!acceptable || !prepared) {
           return { receipt: recordTerminal(conflict(requestId)) };
         }
+        const acceptedAt = new Date().toISOString();
+        const quotaDay = acceptedAt.slice(0, 10);
+        if (autoApprove && this.autoApprovalQuotaFull(autoApprove.dailyLimit, quotaDay)) {
+          return { receipt: { status: 409, body: { error: "当日自动准入配额已满", errorCode: "MEMORY_AUTO_APPROVE_QUOTA_FULL" } } };
+        }
         this.db.prepare("INSERT INTO memory_write_intents VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)")
-          .run(actor, requestId, digest, operation, this.dbUuid, rootUuid, JSON.stringify(prepared), new Date().toISOString());
+          .run(actor, requestId, digest, operation, this.dbUuid, rootUuid, JSON.stringify(prepared), acceptedAt);
+        if (autoApprove) {
+          this.db.prepare("INSERT INTO memory_auto_approve_quota VALUES (?, ?, 'reserved', ?)")
+            .run(requestId, quotaDay, acceptedAt);
+        }
         const reserve = this.db.prepare("INSERT INTO memory_write_resources VALUES (?, ?, ?)");
         for (const resource of new Set(prepared.resources)) reserve.run(resource, actor, requestId);
         return { row: getIntent(this.db, actor, requestId)! };
@@ -638,6 +705,12 @@ export class MemoryWriteIntents {
     return priorReceipt(this.db, actor, requestId, digest);
   }
 
+  autoApprovalQuotaFull(dailyLimit: number, quotaDay = new Date().toISOString().slice(0, 10)) {
+    const row = this.db.prepare(`SELECT count(*) AS total FROM memory_auto_approve_quota
+      WHERE quota_day = ? AND state IN ('reserved','committed')`).get(quotaDay);
+    return Number(row?.total) >= dailyLimit;
+  }
+
   requireUnreserved(resource: string) {
     if (this.db.prepare("SELECT 1 FROM memory_write_resources WHERE resource = ?").get(resource)) {
       throw new RequestError(409, "相关记忆文件或提案已有待处理请求", "MEMORY_RESOURCE_RESERVED");
@@ -650,10 +723,10 @@ export class MemoryWriteIntents {
   }
 
   resolve(actor: string, requestId: string, digest: string, original: string, resolution: "applied" | "keep_current",
-    root: string, rootUuid: string) {
+    root: string, rootUuid: string, originalActor = actor) {
     const prior = priorReceipt(this.db, actor, requestId, digest);
     if (prior) return prior;
-    const row = getIntent(this.db, actor, original);
+    const row = getIntent(this.db, originalActor, original);
     if (!row || row.state !== "needs_review") throw new RequestError(409, "没有该待核对的写操作", "MEMORY_INTENT_NOT_REVIEWABLE");
     this.requireOwner(row, rootUuid);
     const plan = JSON.parse(row.plan!) as WritePlan;
@@ -664,10 +737,21 @@ export class MemoryWriteIntents {
     }
     inspectBackups(root, this.backupRoot, row, plan);
     let confirmed: WriteReceipt | undefined;
+    let targetUnpublished = false;
+    let autoAdmissionRetained = false;
     try {
-      const result = provenResult(root, plan);
-      if (result && (resolution !== "applied" || row.operation !== legacyMigrationOperation || validMigrationTargetGuards(root, plan))) {
-        confirmed = result;
+      this.reconcilePlanStaging(root, row, plan);
+      if (plan.createLinkError) targetUnpublished = true;
+      else {
+        if (row.actor === dreamAutoActor && plan.file?.createOnly) {
+          const target = similarFile(root, plan.file);
+          targetUnpublished = target === "expected";
+          autoAdmissionRetained = target === "done";
+        }
+        const result = provenResult(root, plan);
+        if (result && (resolution !== "applied" || row.operation !== legacyMigrationOperation || validMigrationTargetGuards(root, plan))) {
+          confirmed = result;
+        }
       }
     }
     catch (error) {
@@ -678,8 +762,12 @@ export class MemoryWriteIntents {
     }
     const receipt = writeMemoryCommand(this.db, actor, requestId, digest, () => {
       const result = resolution === "applied" ? confirmed! : keepCurrentReceipt(row, plan);
+      const quotaStatus = resolution === "applied" || !targetUnpublished ? "committed" : "released";
+      if (resolution === "keep_current" && autoAdmissionRetained) {
+        result.body = { ...plan.receipt.body, ...result.body, autoAdmissionRetained: true };
+      }
       const originalReceipt = finish(this.db, row, plan, result, resolution === "applied" ? "completed" : "conflict",
-        confirmed ? plan.inbox?.decision : plan.inbox && "abandoned");
+        confirmed ? plan.inbox?.decision : plan.inbox && "abandoned", quotaStatus);
       return withMigrationRootProof(row.operation, row.root, {
         status: 200, body: { requestId, originalRequestId: original, resolution, originalReceipt },
       }, proof);
@@ -697,18 +785,20 @@ export class MemoryWriteIntents {
     }
   }
 
-  list(actor = "owner", root?: string, rootUuid?: string) {
-    const rows = this.db.prepare(`SELECT request_id AS requestId FROM memory_write_intents
-      WHERE actor = ? AND state IN (${openStates}) ORDER BY rowid`).all(actor);
-    return rows.map(({ requestId }) => {
-      const row = getIntent(this.db, actor, String(requestId))!;
+  list(actor: string | string[] = "owner", root?: string, rootUuid?: string) {
+    const actors = Array.isArray(actor) ? actor : [actor];
+    const rows = this.db.prepare(`SELECT actor, request_id AS requestId, request_digest AS digest, operation,
+      db_uuid AS dbUuid, root, plan, state, updated_at AS updatedAt FROM memory_write_intents
+      WHERE actor IN (SELECT value FROM json_each(?)) AND state IN (${openStates}) ORDER BY rowid`)
+      .all(JSON.stringify(actors)) as IntentRow[];
+    return rows.map(row => {
       const plan = JSON.parse(row.plan!) as WritePlan;
       let backups: ReturnType<typeof inspectBackups> = [];
       if (root && rootUuid === row.root && row.state === "needs_review") {
         try { backups = inspectBackups(root, this.backupRoot, row, plan); }
         catch { /* The intent is still listed when the filesystem is inaccessible. */ }
       }
-      return { requestId: row.requestId, operation: row.operation, state: row.state, resources: plan.resources,
+      return { actor: row.actor, requestId: row.requestId, operation: row.operation, state: row.state, resources: plan.resources,
         updatedAt: row.updatedAt, backupAvailable: backups.some(file => file.etag !== null) };
     });
   }

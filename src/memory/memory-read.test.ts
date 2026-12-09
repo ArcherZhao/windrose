@@ -796,6 +796,22 @@ test("固定材料字节上限只限制自动记忆，续聊只注入固定的�
   assert.match(expired.manifest.warnings[0], /仍可能残留/);
 });
 
+test("自动入库来源可读，编译和人工剔除都保留来源标记", t => {
+  const { open, put, register, input, project } = setup(t);
+  register();
+  put("projects/shared~mine/facts/dream-provenance.md", record("mine", "dream-provenance", "主库项目报告",
+    "trust: tool_output\nadmitted_by: auto_review\nadmitted_model: reviewer-v1\n").replace("kind: decision", "kind: fact"));
+  const memory = open();
+  const item = memory.items(project).items.find(item => item.id === "dream-provenance");
+  assert.equal(item?.admittedBy, "auto_review");
+  assert.equal(item?.admittedModel, "reviewer-v1");
+  const pinned = memory.compile(input({ context: { pinIds: ["dream-provenance"] } }));
+  assert.equal(pinned.manifest.included.find(item => item.id === "dream-provenance")?.admittedBy, "auto_review");
+  assert.match(pinned.compiledPrompt, /工具报告（仅供参考）/u);
+  const excluded = memory.compile(input({ context: { excludeIds: ["dream-provenance"] } }));
+  assert.equal(excluded.manifest.filtered.excluded.find(item => item.id === "dream-provenance")?.admittedBy, "auto_review");
+});
+
 test("L1 补扫按逐任务 revision 刷新，单列待核对及中断，排除排队取消", t => {
   const { open, tasks, identity, source } = setup(t, true);
   let historyReads = 0;

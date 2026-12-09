@@ -207,7 +207,12 @@ export function parseMemoryMarkdown(path: string, content: string, etag = conten
   if (!dynamicKinds.includes(kind)) throw new Error("无效的记忆 kind");
   const item = fields(metadata, { scope: expectedScope, kind });
   if (item.scope !== expectedScope) throw new Error("记忆作用域与目录不符");
-  return { ...item, title, path, etag, content, body };
+  const admission: Pick<MemoryItem, "admittedBy" | "admittedModel"> = {};
+  if (item.trust === "tool_output" && metadata.admitted_by === "auto_review") admission.admittedBy = "auto_review";
+  if (typeof metadata.admitted_model === "string" && metadata.admitted_model.trim()) {
+    admission.admittedModel = metadata.admitted_model;
+  }
+  return { ...item, ...admission, title, path, etag, content, body };
 }
 
 export function parseIntentions(path: string, content: string, etag = contentHash(content)): MemoryItem[] {

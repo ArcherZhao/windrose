@@ -216,7 +216,7 @@ export function DispatchForm({
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
   feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
-  canReferenceProjectFiles: fileReferenceCapability, isPendingInstruction,
+  canReferenceProjectFiles: fileReferenceCapability, isPendingInstruction, pendingDraftCommands, pendingContextReview,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
   const editorAnchor = useRef(null);
@@ -255,6 +255,8 @@ export function DispatchForm({
   const [materialProblem, setMaterialProblem] = useState("");
   const [diffCollection, setDiffCollection] = useState(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingDraft = useRef(null);
+  const explicitSettingsDraft = useRef(null);
   const optionsTrigger = useRef(null);
   const optionsId = useId();
   const projectId = task?.projectId ?? selectedProject;
@@ -383,7 +385,18 @@ export function DispatchForm({
   const handoffRecovery = recovered?.handoff === true && !resumeFrom;
   const sessionMode = recovered?.sessionMode ?? choice.sessionMode;
   const sessionId = recovered?.sessionId ?? choice.sessionId;
-  const chooseSession = changes => recovered ? updateRecovery(draftKey, changes) : chooseDispatch(changes);
+  function pendingDraftCommand(revision) {
+    return pendingDraftCommands.find(command => command.draft?.key === draftKey &&
+      (command.draft.revision === revision || command.draft.persistentRevision === revision));
+  }
+
+  function chooseSession(changes) {
+    const draft = drafts.current.get(draftKey);
+    const modeChanged = changes.sessionMode !== undefined && changes.sessionMode !== sessionMode;
+    if (draft && (modeChanged || changes.sessionId !== sessionId)) explicitSettingsDraft.current = draft;
+    if (recovered) updateRecovery(draftKey, changes);
+    else chooseDispatch(changes);
+  }
   const checkingImage = imageCheck === draftKey;
   const selectedToolId = forkFrom?.item.toolId ?? resumeFrom?.item.toolId ?? handoffToolId ?? recovered?.toolId ?? choice.tool;
   const awaitingRecent = sessionMode === "recent" && waitingForRecent && !recentChanged &&
@@ -610,11 +623,25 @@ export function DispatchForm({
   const currentDraftSettings = keepDispatch ? JSON.stringify(draftSettings(drafts.current.get(draftKey))) : undefined;
   useEffect(() => {
     const draft = drafts.current.get(draftKey);
+    const explicitSettings = draft && explicitSettingsDraft.current === draft;
+    explicitSettingsDraft.current = null;
     if (!keepDispatch || JSON.stringify(draft?.dispatch) === currentDraftSettings) return;
-    const updated = setDraft(drafts.current, draftKey, { dispatch: currentDraftSettings ? JSON.parse(currentDraftSettings) : undefined });
+    if (draft && submittingDraft.current?.key === draftKey && submittingDraft.current.revision === draft.revision) return;
+    const pending = draft && pendingDraftCommand(draft.revision);
+    if (pending && !explicitSettings) return;
+    if (pending) {
+      // Start an independent draft without replacing the version held by the pending command.
+      void draftJournal.select(draftKey, undefined);
+      void dispatchDraftJournal.select(draftKey, undefined);
+    }
+    const contextReview = pending ? pendingContextReview(pending) : undefined;
+    const updated = setDraft(drafts.current, draftKey, {
+      dispatch: currentDraftSettings ? JSON.parse(currentDraftSettings) : undefined,
+      ...(contextReview ? { contextReview } : {}),
+    });
     if (updated.instruction) void saveTextDraft(updated);
     void saveDispatchDraft(updated, draftKey, updated.dispatch);
-  }, [keepDispatch, draftKey, currentDraftSettings]);
+  }, [keepDispatch, draftKey, currentDraftSettings, pendingDraftCommands, submitting]);
   const materialBlocked = material.error || (!canHandoffMaterials && material.payload
     ? "当前工作机未启用固定材料交接，请明确移除材料后再提交。" : "");
   const sessionControls = <>
@@ -665,7 +692,10 @@ export function DispatchForm({
     {Array.from(new Map([
       ...(keepDraft && savedDrafts?.key === draftKey ? savedDrafts.versions : []),
       ...(keepDispatch && savedDispatchDrafts?.key === draftKey ? savedDispatchDrafts.versions : []),
-    ].map(item => [item.revision, item])).values()).map(item => <div className="pwa-draft-version" key={item.revision}>
+    ].map(item => [item.revision, item])).values()).filter(item => {
+      const pending = pendingDraftCommand(item.revision);
+      return !pending || !pendingContextReview(pending);
+    }).map(item => <div className="pwa-draft-version" key={item.revision}>
       <span title={item.text.slice(0, 140)}>{item.text.slice(0, 80) || "派发设置草稿"} · {new Date(item.savedAt).toLocaleString()}{item.text && item.dispatch && " · 含派发设置"}</span>
       <button type="button" disabled={busy || item.revision === drafts.current.get(draftKey)?.revision} onClick={() => {
         const current = drafts.current.get(draftKey);
@@ -1020,6 +1050,7 @@ export function DispatchForm({
       const snapshot = sameDraftInstruction(draft, fields) ? draft
         : setDraft(drafts.current, draftKey, { instruction: fields.instruction, instructionParts: fields.instructionParts,
           fileReferenceBinding: fields.fileReferenceBinding });
+      submittingDraft.current = { key: draftKey, revision: snapshot.revision };
       setSubmitting(true);
       try {
         const expectedWorkstationUuid = fields.fileReferenceBinding?.workstationUuid ?? (canCompileContext ? matchingConfirmation?.workstationUuid ?? workstationUuid :
@@ -1036,6 +1067,7 @@ export function DispatchForm({
           openInspector();
         }
       } finally {
+        submittingDraft.current = null;
         setSubmitting(false);
       }
     }}>

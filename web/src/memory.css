@@ -68,6 +68,7 @@
 }
 
 .memory-review-guide { margin-block-end: 0.65rem; }
+.memory-recent-admissions { margin-block-start: 0.85rem; }
 .memory-review-guide summary,
 .memory-review-draft summary { cursor: pointer; }
 .memory-review-guide dt { font-weight: 650; }

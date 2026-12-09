@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync,
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync,
   symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -73,6 +73,268 @@ function record(id: string, ref?: string) {
   return `---\nid: ${id}\nkind: fact\nscope: project:shared~phase2\nstatus: active\ntrust: ${ref ? "tool_output" : "user_explicit"}\n` +
     (ref ? `confidence: 0.7\nevidence_refs:\n  - "${ref}"\n` : "") + "---\n# 项目事实\n\n保存已有证据。\n";
 }
+
+test("Dreaming 自动批准默认关闭，校验审核项目子集与日配额", () => {
+  const defaults = readMemoryConfig(undefined, process.cwd()).dreaming;
+  assert.deepEqual(defaults.autoApproveProjectIds, []);
+  assert.equal(defaults.autoApproveDailyLimit, 12);
+  const read = (dreaming: Record<string, unknown>) => readMemoryConfig({ dreaming }, process.cwd()).dreaming;
+  assert.throws(() => read({ autoApproveProjectIds: ["a"] }), /reviewProjectIds/);
+  assert.throws(() => read({ autoApproveDailyLimit: 0 }), /autoApproveDailyLimit/);
+  assert.throws(() => read({ autoApproveDailyLimit: 3.5 }), /autoApproveDailyLimit/);
+  assert.deepEqual(read({ reviewProjectIds: ["a"], autoApproveProjectIds: ["a", "a"] }).autoApproveProjectIds, ["a"]);
+});
+
+function seededDreamReview(f: ReturnType<typeof fixture>, id: string, projectIds: string[], {
+  title = "稳定的项目事实", legacy = false,
+} = {}) {
+  const { root, identity, db, project } = f;
+  const path = `projects/${project.key}/facts/${id}.md`;
+  const refs = projectIds.map(projectId => `wr://${identity.workstationUuid}/result/${projectId}#chars=0-2`);
+  const content = record(id, refs[0]).replace("evidence_refs:\n  - " + JSON.stringify(refs[0]),
+    "evidence_refs: " + JSON.stringify(refs)).replace("# 项目事实", "# " + title);
+  const proposal = JSON.stringify({ proposalId: id, sourceWorkstationUuid: identity.workstationUuid, path, content,
+    evidenceRefs: refs, expectedTargetEtag: null, createdAt: new Date().toISOString() });
+  mkdirSync(join(root, "inbox"), { recursive: true });
+  writeFileSync(join(root, "inbox", `${id}.json`), proposal);
+  const review = { status: "ready", recommendation: "approve", reason: "原审核建议", createdAt: new Date().toISOString(),
+    ...(legacy ? {} : { riskTier: "low" }), citations: [{ claim: title, ref: refs[0] }], related: [], compared: [] };
+  const etag = bytesHash(proposal);
+  db.prepare("INSERT INTO memory_dream_reviews VALUES (?, ?, ?, 'old-model', ?)").run(identity.workstationUuid, id, etag, JSON.stringify(review));
+  return { id, path, etag, requestId: `auto:${id}:${etag.slice(0, 16)}`, review };
+}
+
+function automaticDreamFixture(f: ReturnType<typeof fixture>) {
+  return {
+    dreaming: { ...f.baseOptions.dreaming, enabled: true, idleMinutes: 0.001, model: "new-model",
+      reviewProjectIds: ["project", "foreign"], autoApproveProjectIds: ["project"], autoApproveDailyLimit: 1 },
+    review: {
+      projects: () => [f.project],
+      evidence: (ref: string) => ({ text: "可回读证据", projectId: ref.includes("/result/foreign#") ? "foreign" : "project",
+        projectName: "示例项目" }),
+      candidates: () => [],
+    },
+  };
+}
+
+async function waitForDreamReview(writer: MemoryWriteService, signal: AbortSignal) {
+  while (writer.overview().dreaming.running) await sleep(5, undefined, { signal });
+}
+
+test("Dreaming 自动准入沿用人审的四条对照，已有第五条相关记忆不阻塞", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { root, db, open, directory, database, store, project } = f;
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, directory), database), store);
+  t.after(() => memory.close());
+  const config = automaticDreamFixture(f);
+  const writer = open({ ...config, review: { ...config.review,
+    candidates: (scope, proposal, relatedOnly) => memory.reviewCandidates(scope, proposal, relatedOnly) } });
+
+  // All five records match the same evidence terms. The stored review only saw the first four.
+  for (let index = 1; index <= 5; index++) {
+    const id = `previous-${index}`;
+    const path = `projects/${project.key}/facts/${id}.md`;
+    assert.equal(writer.execute(actor, id, items, { path, expectedEtag: null,
+      content: record(id).replace("保存已有证据。", `保存已有证据。条目 ${index} 只涉及本模块。`) }).status, 201);
+  }
+  const candidate = seededDreamReview(f, "reviewed-four", ["project"]);
+  const [pending] = writer.inbox(candidate.id).items;
+  const proposal = parseMemoryMarkdown(pending.path, pending.content);
+  const compared = memory.reviewCandidates(project, proposal).map(({ id, title, path, etag }) => ({ id, title, path, etag }));
+  assert.equal(compared.length, 4);
+  db.prepare("UPDATE memory_dream_reviews SET result = ? WHERE proposal_id = ?")
+    .run(JSON.stringify({ ...candidate.review, compared }), candidate.id);
+
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.decision(candidate.id)?.decision, "approve");
+});
+
+for (const reason of ["符号链接", "无读取权限"]) {
+  test(`Dreaming 自动准入遇到旧对照${reason}时留箱并继续处理后续 ready 提案`, {
+    timeout: 5_000, skip: reason === "无读取权限" && (process.platform === "win32" || process.getuid?.() === 0),
+  }, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+    const f = fixture(t);
+    const { root, db, open, project } = f;
+    const writer = open(automaticDreamFixture(f));
+    writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+    const first = seededDreamReview(f, "a-old-comparison", ["project"]);
+    const second = seededDreamReview(f, "b-safe", ["project"]);
+    const unsafePath = `projects/${project.key}/facts/old-comparison.md`;
+    const filename = join(root, unsafePath);
+    const original = record("old-comparison");
+    if (reason === "符号链接") {
+      symlinkSync(join(root, projectPath), filename);
+    } else {
+      writeFileSync(filename, original);
+      chmodSync(filename, 0o000);
+      assert.throws(() => readFileSync(filename), { code: "EACCES" });
+    }
+    db.prepare("UPDATE memory_dream_reviews SET result = ? WHERE proposal_id = ?").run(JSON.stringify({ ...first.review,
+      compared: [{ id: "old-comparison", title: "此前已对照", path: unsafePath, etag: bytesHash(original) }],
+    }), first.id);
+
+    writer.start();
+    t.mock.timers.tick(1_000);
+    await waitForDreamReview(writer, t.signal);
+    assert.equal(writer.inbox(first.id).items.length, 1);
+    assert.equal(existsSync(join(root, first.path)), false);
+    assert.equal(writer.decision(second.id)?.decision, "approve");
+  });
+}
+
+test("Dreaming 自动准入跳过持久冲突，配额满留箱且跨日继续", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5, 23, 57) });
+  const f = fixture(t);
+  const { root, db, open } = f;
+  const config = automaticDreamFixture(f);
+  let writer = open(config);
+  writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+  const a = seededDreamReview(f, "a-conflicted", ["project"]);
+  const b = seededDreamReview(f, "b-eligible", ["project"]);
+  const c = seededDreamReview(f, "c-waiting", ["project"]);
+  writeFileSync(join(root, a.path), "外部文件");
+
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(file(root, a.path), "外部文件");
+  assert.equal(writer.decision(a.id), undefined);
+  assert.equal(db.prepare("SELECT status FROM command_receipts WHERE actor = 'dream-auto' AND request_id = ?").get(a.requestId)?.status, 409);
+  assert.equal(writer.decision(b.id)?.decision, "approve");
+  assert.match(file(root, b.path), /admitted_model: old-model/);
+  assert.equal(writer.recentAutoAdmissions()[0]?.reviewReason, "原审核建议");
+
+  t.mock.timers.tick(60_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.decision(c.id), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM command_receipts WHERE actor = 'dream-auto' AND request_id = ?").get(c.requestId), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM memory_write_intents WHERE actor = 'dream-auto' AND request_id = ?").get(c.requestId), undefined);
+
+  await writer.close();
+  writer = open(config);
+  writer.start();
+  t.mock.timers.tick(120_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.decision(a.id), undefined);
+  assert.equal(writer.decision(c.id)?.decision, "approve");
+});
+
+test("Dreaming 自动准入拦截共享键的未授权和混合证据，以及模型错误标低的高风险内容", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { root, open, db } = f;
+  const writer = open(automaticDreamFixture(f));
+  writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+  const foreign = seededDreamReview(f, "a-foreign", ["foreign"]);
+  const mixed = seededDreamReview(f, "b-mixed", ["project", "foreign"]);
+  const sensitive = seededDreamReview(f, "c-sensitive", ["project"], { title: "生产验收通过" });
+  const safe = seededDreamReview(f, "d-safe", ["project"]);
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  for (const candidate of [foreign, mixed, sensitive]) {
+    assert.equal(existsSync(join(root, candidate.path)), false);
+    assert.equal(writer.inbox(candidate.id).items.length, 1);
+  }
+  const original = parseMemoryMarkdown(safe.path, file(root, safe.path));
+  assert.equal(original.trust, "tool_output");
+  assert.equal(original.confidence, 0.65);
+  assert.match(original.content, /admitted_by: auto_review/);
+  const edit = writer.execute(actor, "edit-auto", items, { path: safe.path, expectedEtag: original.etag,
+    content: original.content.replace("tool_output", "user_explicit").replace("admitted_by: auto_review\n", "")
+      .replace("0.65", "1").replace(`id: ${safe.id}`, "id: renamed").replace("kind: fact", "kind: decision") });
+  assert.equal(edit.status, 200);
+  const edited = parseMemoryMarkdown(safe.path, file(root, safe.path));
+  assert.equal(edited.trust, "tool_output");
+  assert.equal(edited.confidence, 0.65);
+  assert.match(edited.content, /admitted_by: auto_review/);
+  assert.equal(edited.id, safe.id);
+  assert.equal(edited.kind, "decision");
+  assert.equal(writer.recentAutoAdmissions()[0]?.id, safe.id);
+  assert.equal(writer.recentAutoAdmissions()[0]?.kind, "decision");
+  db.prepare("UPDATE memory_inbox_decisions SET decision = 'abandoned' WHERE proposal_id = ?").run(safe.id);
+  assert.equal(writer.recentAutoAdmissions().length, 0);
+  db.prepare(`UPDATE command_receipts SET body = json_set(body, '$.autoAdmissionRetained', json('true'))
+    WHERE actor = 'dream-auto' AND request_id = ?`).run(safe.requestId);
+  assert.equal(writer.recentAutoAdmissions()[0]?.id, safe.id);
+  assert.equal(writer.execute(actor, "endorse-auto", items, { path: safe.path, expectedEtag: edited.etag,
+    content: edited.content, endorseAutoAdmission: true }).status, 200);
+  const endorsed = parseMemoryMarkdown(safe.path, file(root, safe.path));
+  assert.equal(endorsed.trust, "user_explicit");
+  assert.equal(endorsed.confidence, 1);
+  assert.doesNotMatch(endorsed.content, /admitted_by:/);
+  assert.match(endorsed.content, /admitted_model: old-model/);
+});
+
+test("Dreaming 准入多份已授权项目证据时保留共享作用域，不误标首个项目归属", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { open, project } = f;
+  const config = automaticDreamFixture(f);
+  config.dreaming.autoApproveProjectIds = ["project", "foreign"];
+  const writer = open(config);
+  writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+  const candidate = seededDreamReview(f, "mixed", ["project", "foreign"]);
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.decision(candidate.id)?.decision, "approve");
+  const [recent] = writer.recentAutoAdmissions();
+  assert.equal(recent?.scope, `project:${project.key}`);
+  assert.equal(Object.hasOwn(recent, "projectId"), false);
+  assert.equal(Object.hasOwn(recent, "projectName"), false);
+});
+
+test("Dreaming 旧版 ready 失败保留人工建议，新的审核补齐风险后才自动结算", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { root, open } = f;
+  const reviewed: string[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { messages } = JSON.parse(Buffer.concat(chunks).toString());
+    const { title } = JSON.parse(messages[1].content).proposal;
+    reviewed.push(title);
+    if (title === "需要保留人工建议") {
+      response.writeHead(422).end();
+      return;
+    }
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      recommendation: "approve", riskTier: "low", reason: "新版通过", citations: [{ claim: "可长期复用", evidence: 1 }],
+    }) } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const config = automaticDreamFixture(f);
+  config.dreaming.baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const writer = open(config);
+  writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+  const bad = seededDreamReview(f, "a-legacy-bad", ["project"], { title: "需要保留人工建议", legacy: true });
+  const good = seededDreamReview(f, "b-legacy-good", ["project"], { title: "补齐风险分级", legacy: true });
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.deepEqual(writer.inbox(bad.id).items[0]?.review, bad.review);
+  assert.equal(writer.decision(good.id), undefined);
+
+  t.mock.timers.tick(60_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.inbox(good.id).items[0]?.review?.status, "ready");
+  assert.equal(writer.decision(good.id), undefined);
+
+  t.mock.timers.tick(60_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.decision(good.id)?.decision, "approve");
+  assert.match(file(root, good.path), /admitted_model: new-model/);
+  assert.equal(writer.decision(bad.id), undefined);
+  assert.deepEqual(reviewed, ["需要保留人工建议", "补齐风险分级"]);
+});
 
 for (const legacyPath of ["intentions/active.yaml", "skills/retained/SKILL.md"]) {
   test(`首次保存事实不会注册未认领条目 ${legacyPath}`, t => {
@@ -917,7 +1179,8 @@ for (const { recovers, newExtractionFails, outcome } of [
           proposals: [{ kind: "fact", projectKey: project.key, title: "端点验证", body: "端点验证成功。", evidenceRefs: [ref] }],
         }),
         onError: error => extractionErrors.push(error),
-        review: { projects: () => [project], evidence: () => "端点验证成功", candidates: () => [] },
+        review: { projects: () => [project],
+          evidence: () => ({ text: "端点验证成功", projectId: "project", projectName: "Project" }), candidates: () => [] },
       };
       let writer = open(options);
       const waitForDream = async () => {

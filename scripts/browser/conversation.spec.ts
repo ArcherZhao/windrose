@@ -670,6 +670,7 @@ forkTest("分叉续聊已建立的分支时提交所选失败派发", async ({ p
   await page.getByRole("button", { name: "发送到分支", exact: true }).click();
   expect((await sending).postDataJSON()).toEqual({
     toolId: "codex", instruction: "在原分支重新尝试", forkFromAssignmentId: failedBranchId, clientSubmittedAt: expect.any(String),
+    composerSettings: true,
   });
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
 });
@@ -900,8 +901,9 @@ diffCandidatesTest("报告差异取回后切换来源，不会沿用另一来源
   await page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" }).check();
   await input(page).fill("已有草稿");
   await page.getByRole("button", { name: "提交交接" }).click();
+  const pending = await openPendingNotice(page, "待核对提交");
   page.once("dialog", dialog => dialog.accept());
-  await page.getByRole("button", { name: "取回交接草稿" }).click();
+  await pending.getByRole("button", { name: "取回交接草稿" }).click();
   await expect(page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" })).toBeChecked();
 
   await resultButton(last).click();

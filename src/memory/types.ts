@@ -21,6 +21,8 @@ export type MemoryItem = {
   confidence: number; trust: MemoryTrust; evidenceRefs: string[];
   paths: string[]; entities: string[]; tags: string[];
   path: string; etag: string; content: string; body: string;
+  admittedBy?: "auto_review";
+  admittedModel?: string;
   fingerprint?: string;
   staticName?: string;
   maxTokens?: number;
@@ -63,6 +65,7 @@ export type ContextOptions = { enabled?: boolean; pinIds?: string[]; excludeIds?
 export type ContextItem = {
   id: string; title: string; scope: MemoryScope; layer: "L1" | "L2" | "L3";
   trust: MemoryTrust; evidenceRefs: string[]; tokens: number; etag?: string; status?: MemoryStatus; reason?: string;
+  admittedBy?: "auto_review";
   path?: string; pinned?: boolean; static?: boolean; fingerprint?: string;
 };
 export type ContextFiltered = {

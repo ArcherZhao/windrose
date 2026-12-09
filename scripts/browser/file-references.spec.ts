@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { expect, type Page } from "@playwright/test";
 import { composerSettingsMediaType, instructionPartLimit, instructionPartsMediaType, projectFileReferenceLimit } from "../../src/instruction-parts.ts";
 import { projectId, test } from "./fixtures.ts";
-import { input, isBoundRequest, send } from "./helpers.ts";
+import { input, isBoundRequest, openPendingNotice, send } from "./helpers.ts";
 
 const path = "说明 #%.md";
 const instruction = `检查 ${path}`;
@@ -288,7 +288,7 @@ test("旧工作机拒绝结构化请求后保留文件引用，用户可明确�
   await page.goto(`${origin}/?new`);
   await selectProjectFile(page);
   await send(page).click();
-  const pending = page.getByRole("region", { name: "待恢复派发" });
+  const pending = await openPendingNotice(page, "待恢复派发");
   await pending.getByRole("button", { name: "取回派发草稿" }).click();
   await expect(fileToken(page)).toHaveText(path);
   await expect(send(page)).toBeDisabled();
@@ -344,7 +344,6 @@ test.describe("启用上下文的工作机", () => {
     });
     await page.route("**/api/tasks/context", route => {
       submissions++;
-      downgraded = true;
       return route.abort("connectionreset");
     });
     await page.route("**/api/tasks", route => {
@@ -354,8 +353,11 @@ test.describe("启用上下文的工作机", () => {
     await page.goto(`${origin}/?new`);
     await selectProjectFile(page);
     await send(page).click();
-    await page.getByRole("button", { name: "重试原请求" }).click();
-    const pending = page.getByRole("region", { name: "待恢复派发" });
+    const unchecked = await openPendingNotice(page, "待核对提交");
+    await expect(unchecked).toContainText("暂未找到回执");
+    downgraded = true;
+    await unchecked.getByRole("button", { name: "重试原请求" }).click();
+    const pending = await openPendingNotice(page, "待恢复派发");
     await expect(pending).toContainText("原上下文请求未入库");
     let confirmation = "";
     page.once("dialog", async dialog => {

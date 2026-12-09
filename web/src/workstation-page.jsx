@@ -91,6 +91,13 @@ function referenceRecoveryNeedsContextReview(command) {
   return command.contextRecovery === "references-downgraded" && command.input.context && command.input.context.enabled !== false;
 }
 
+function pendingContextReview(command) {
+  if (command.contextRecovery === "downgraded" || referenceRecoveryNeedsContextReview(command) ||
+      ["review-context-downgraded", "identity-changed", "preview-stale"].includes(command.contextRecovery)) {
+    return { workstationUuid: command.workstationUuid ?? null };
+  }
+}
+
 function isRecentCommand(command) {
   return /^\/api\/tasks\/[^/]+\/assignments\/recent$/.test(dispatchPath(command));
 }
@@ -924,34 +931,44 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const downgraded = command.contextRecovery === "downgraded";
     const reviewDowngraded = ["review-downgraded", "review-context-downgraded"].includes(command.contextRecovery);
     const referenceDowngraded = command.contextRecovery === "references-downgraded";
-    const contextReview = downgraded || referenceRecoveryNeedsContextReview(command) ||
-      ["review-context-downgraded", "identity-changed", "preview-stale"].includes(command.contextRecovery)
-      ? { workstationUuid: command.workstationUuid ?? null } : undefined;
-    const restored = setDraft(drafts.current, key, { ...content, autoReview: command.input.autoReview,
+    const contextReview = pendingContextReview(command);
+    const stagedDrafts = new Map(existing ? [[key, existing]] : []);
+    const restored = setDraft(stagedDrafts, key, { ...content, autoReview: command.input.autoReview,
       ...(!sameImage ? { image: undefined } : {}),
       ...(contextReview ? { contextReview } : {}),
     });
     if (downgraded || reviewDowngraded || referenceDowngraded) {
       // Replace the saved version of the pending command before removing its recovery record.
       const previousRevision = command.draft?.key === key ? command.draft.persistentRevision : undefined;
+      const draftStillCurrent = () => drafts.current.get(key)?.revision === existing?.revision;
       async function save(journal, structured = false) {
-        let dispatch = structured ? restored.dispatch : undefined;
+        let dispatch = structured && (!previousRevision || existing?.revision === previousRevision) ? restored.dispatch : undefined;
         if (previousRevision) {
           if (structured && !dispatch) {
             dispatch = (await journal.read(key)).find(item => item.revision === previousRevision)?.dispatch;
           }
+          if (!draftStillCurrent()) return false;
           await journal.select(key, previousRevision);
         }
+        if (!draftStillCurrent()) return false;
         if (structured && reviewDowngraded) dispatch = {
           ...dispatch, projectId: command.input.projectId ?? dispatch?.projectId, toolId: command.input.toolId,
           source, autoReview: command.input.autoReview,
         };
+        if (structured) restored.dispatch = dispatch;
         await journal.record(key, restored.revision, instruction, dispatch, contextReview, restored);
+        return true;
       }
       const writes = [];
       if (keepTextDrafts()) writes.push(save(draftJournal));
       if (keepDispatchDrafts()) writes.push(save(dispatchDraftJournal, true));
-      try { await Promise.all(writes); }
+      try {
+        const saved = await Promise.all(writes);
+        if (!saved.every(Boolean) || !draftStillCurrent()) {
+          setMessage("取回期间当前草稿已修改。原派发仍可取回。");
+          return false;
+        }
+      }
       catch {
         setMessage("浏览器无法保存需重新确认的草稿。原派发仍可取回。");
         return false;
@@ -959,6 +976,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     } else if (keepTextDrafts()) {
       void draftJournal.record(key, restored.revision, instruction, undefined, restored.contextReview, restored).catch(() => {});
     }
+    // The editor's autosave must see the replacement only after its journal writes finish.
+    if (stagedDrafts.has(key)) drafts.current.set(key, restored);
+    else drafts.current.delete(key);
     const input = composerInput.current;
     if (input?.element?.dataset.draftKey === key) input.write(restored);
     if (command.key) removePending(command.key);
@@ -2073,7 +2093,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchSource.forkFromAssignmentId })}
         busy={disableForms} sourceBodyPending={selectedSourceLoading && !validHistoryBody(
           assignmentsById.get(chosenResult?.assignmentId)?.item, historyBodies.get(chosenResult?.assignmentId))}
-        onSubmit={submit} inputRef={composerInput}
+        onSubmit={submit} inputRef={composerInput} pendingDraftCommands={pending} pendingContextReview={pendingContextReview}
         isPendingInstruction={pending.some(command => command.receiptMissing === true && isDispatchCommand(command)) ? (key, path, input, image, identity) => {
           const candidate = pendingDispatchCandidate(key, path, input, image, identity, bootstrap?.workstationUuid);
           return pending.some(command => matchesPendingDispatch(command, candidate, task?.assignments));

@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import ChevronRight from "lucide-react/icons/chevron-right";
 import { isValidSourceRange } from "../../src/handoff.ts";
 import { MemoryEvidence } from "./context-inspector.jsx";
@@ -118,13 +118,50 @@ function WriteNotice({ notice }) {
   return notice?.text ? <p role="status">{notice.text}</p> : null;
 }
 
-function MemoryFiles({ access, writable, projects, revision, changed }) {
+function MemoryFiles({ access, writable, projects, revision, changed, fileRequest, onFileRequest }) {
   const [projectId, setProjectId] = useState("");
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [edit, setEdit] = useState(null);
   const [selectedFile, setSelectedFile] = useState(null);
   const { write, pending, notice } = useMemoryWrite(access, changed);
+  const fullFile = useMemoryResource(access.api, selectedFile
+    ? `/api/memory/file?${new URLSearchParams({ path: selectedFile.path,
+      ...(selectedFile.projectId ? { projectId: selectedFile.projectId } : {}),
+      ...(selectedFile.intentionId ? { intentionId: selectedFile.intentionId } : {}) })}` : null, selectedFile?.requestId);
+
+  useEffect(() => {
+    if (!selectedFile || !fullFile?.data) return;
+    const { path, content, etag } = fullFile.data;
+    setEdit({ ...selectedFile, path, content, original: content, etag });
+    setSelectedFile(null);
+  }, [fullFile, selectedFile]);
+
+  function canLeave() {
+    return !pending && (!edit || edit.content === edit.original || window.confirm("切换将关闭当前文件草稿，继续？"));
+  }
+
+  function openFile(file) {
+    if (pending) return false;
+    if (edit?.path === file.path && edit.intentionId === file.intentionId) return true;
+    if (!canLeave()) return false;
+    setEdit(null);
+    setSelectedFile({ ...file, requestId: crypto.randomUUID() });
+    return true;
+  }
+
+  const openRequestedFile = useEffectEvent(file => onFileRequest(openFile(file)));
+  useEffect(() => { if (fileRequest) openRequestedFile(fileRequest); }, [fileRequest]);
+
+  async function saveFile(endorseAutoAdmission = false) {
+    const body = { path: edit.path.trim(), content: edit.content, expectedEtag: edit.etag };
+    if (edit.intentionId) Object.assign(body, { intentionId: edit.intentionId, scope: edit.scope });
+    if (edit.projectKey && body.path !== intentionsPath) body.projectKey = edit.projectKey;
+    if (endorseAutoAdmission) body.endorseAutoAdmission = true;
+    const saved = await write("/api/memory/items", body, endorseAutoAdmission ? "已确认人工背书。" : "已保存记忆文件。");
+    if (saved) setEdit(null);
+  }
+
   useEffect(() => {
     const timer = setTimeout(() => setSearch(query.trim()), 200);
     return () => clearTimeout(timer);
@@ -135,10 +172,6 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
   const queryString = params.toString();
   const endpoint = "/api/memory/items" + (queryString ? `?${queryString}` : "");
   const result = useMemoryResource(access.api, endpoint, revision);
-  const fullFile = useMemoryResource(access.api, selectedFile
-    ? `/api/memory/file?${new URLSearchParams({ path: selectedFile.path,
-      ...(selectedFile.projectId ? { projectId: selectedFile.projectId } : {}),
-      ...(selectedFile.intentionId ? { intentionId: selectedFile.intentionId } : {}) })}` : null, selectedFile?.requestId);
   const data = result?.data;
   const groups = new Map();
   const paths = new Set();
@@ -153,21 +186,8 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
   const contentId = useId();
   const intentions = data?.items?.filter(item => item.path === intentionsPath && (!projectId || item.scope !== "global")) ?? [];
 
-  useEffect(() => {
-    if (!selectedFile || !fullFile?.data) return;
-    const { path, content, etag } = fullFile.data;
-    setEdit({ ...selectedFile, path, content, original: content, etag });
-    setSelectedFile(null);
-  }, [fullFile, selectedFile]);
-
-  function canLeave() {
-    return !edit || edit.content === edit.original || window.confirm("切换将关闭当前文件草稿，继续？");
-  }
-
   function openIntention(item) {
-    if (!canLeave()) return;
-    setEdit(null);
-    setSelectedFile({ path: item.path, requestId: crypto.randomUUID(), evidenceRefs: item.evidenceRefs,
+    openFile({ path: item.path, evidenceRefs: item.evidenceRefs,
       ...(item.scope === "global" ? {} : { projectId }), intentionId: item.id, scope: item.scope,
       status: item.status, validFrom: item.validFrom });
   }
@@ -199,10 +219,8 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
       <ul className="memory-items">{entries.map(item => <li key={item.path}>
         <button type="button" className="quiet" disabled={pending} aria-pressed={edit?.path === item.path}
           onClick={() => {
-            if (edit?.path === item.path || !canLeave()) return;
             const scoped = item.path !== intentionsPath && item.scope?.startsWith("project:");
-            setEdit(null);
-            setSelectedFile({ path: item.path, requestId: crypto.randomUUID(), evidenceRefs: item.evidenceRefs,
+            openFile({ path: item.path, evidenceRefs: item.evidenceRefs, admittedBy: item.admittedBy,
               ...(scoped ? { projectId, projectKey: data.projectKey } : {}) });
           }}>
           {item.path.slice(directory.length + (directory ? 1 : 0))}
@@ -213,14 +231,9 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
       </li>)}</ul>
     </details>)}
     {selectedFile && <LoadState result={fullFile} onRetry={() => setSelectedFile({ ...selectedFile, requestId: crypto.randomUUID() })} />}
-    {edit && <form className="memory-editor" onSubmit={async event => {
+    {edit && <form className="memory-editor" onSubmit={event => {
       event.preventDefault();
-      if (!writable) return;
-      const body = { path: edit.path.trim(), content: edit.content, expectedEtag: edit.etag };
-      if (edit.intentionId) Object.assign(body, { intentionId: edit.intentionId, scope: edit.scope });
-      if (edit.projectKey && body.path !== intentionsPath) body.projectKey = edit.projectKey;
-      const saved = await write("/api/memory/items", body, "已保存记忆文件。");
-      if (saved) setEdit(null);
+      if (writable) void saveFile();
     }}>
       <label htmlFor={pathId}>文件路径
         <input id={pathId} value={edit.path} required readOnly={edit.etag !== null || !writable} disabled={pending}
@@ -233,6 +246,10 @@ function MemoryFiles({ access, writable, projects, revision, changed }) {
       {edit.evidenceRefs?.map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
       <div className="actions">
         {writable && <button disabled={pending || (edit.etag !== null && edit.original === edit.content)}>保存记忆文件</button>}
+        {writable && edit.admittedBy === "auto_review" &&
+          <button type="button" className="quiet" disabled={pending || edit.original !== edit.content} onClick={() => {
+            if (window.confirm("已核实这条记忆的全部内容，确认为人工背书？")) void saveFile(true);
+          }}>确认为人工背书</button>}
         {writable && edit.intentionId && edit.status === "active" && (!edit.validFrom || edit.validFrom <= new Date().toISOString()) &&
           <button type="button" className="quiet" disabled={pending || edit.original !== edit.content} onClick={async () => {
             if (!window.confirm("将此意图标为过时？")) return;
@@ -429,7 +446,38 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
   </details>;
 }
 
-function MemoryInbox({ access, writable, revision, inboxCount, changed, selectedProposal }) {
+const recordKindLabels = { fact: "事实", pitfall: "避坑", decision: "决策", preference: "偏好" };
+
+function RecentAutoAdmissions({ items, access, writable, changed, openFile }) {
+  const { write, pending, notice } = useMemoryWrite(access, changed);
+  if (!items.length && !notice) return null;
+  return <section className="memory-recent-admissions" aria-label="近期自动入库">
+    <h3>近期自动入库</h3>
+    <ul className="memory-items">{items.map(item => <li key={`${item.scope}:${item.id}`}>
+      <div className="memory-row">
+        <div>
+          <strong>{item.title}</strong>
+          <p className="muted">{[recordKindLabels[item.kind] ?? item.kind, item.projectName ?? item.scope?.slice("project:".length),
+            item.admittedModel, item.decidedAt && new Date(item.decidedAt).toLocaleString()].filter(Boolean).join(" · ")}</p>
+          {item.reviewReason && <p>{item.reviewReason}</p>}
+        </div>
+        {writable && <div className="actions">
+          <button type="button" className="quiet" disabled={pending} onClick={() => openFile({ path: item.path,
+            evidenceRefs: item.evidenceRefs, admittedBy: item.admittedBy })}>打开编辑</button>
+          <button type="button" className="quiet" disabled={pending} onClick={() => {
+            if (!window.confirm(`将「${item.title}」标为过时？`)) return;
+            void write(`/api/memory/items/${encodeURIComponent(item.id)}/supersede`,
+              { path: item.path, scope: item.scope, expectedEtag: item.etag }, "已将记忆标为过时。");
+          }}>标为过时</button>
+        </div>}
+      </div>
+      {item.evidenceRefs?.map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
+    </li>)}</ul>
+    <WriteNotice notice={notice} />
+  </section>;
+}
+
+function MemoryInbox({ access, writable, revision, inboxCount, changed, selectedProposal, openFile }) {
   const inbox = useMemoryResource(access.api, "/api/memory/inbox", `${revision}:${inboxCount}`, { keepPrevious: true });
   const items = inbox?.data?.proposals ?? inbox?.data?.items ?? [];
   const missingSelected = Boolean(selectedProposal && inbox?.data && !items.some(item => item.proposalId === selectedProposal));
@@ -439,7 +487,7 @@ function MemoryInbox({ access, writable, revision, inboxCount, changed, selected
   const decision = decided?.data?.decision ?? selected?.decision;
   const ordered = (selected && !decision ? [...items, selected] : [...items]).sort((a, b) =>
     Number(Boolean(a.decision)) - Number(Boolean(b.decision)) || (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
-  return <section aria-label="待审收件箱">
+  return <><section aria-label="待审收件箱">
     <details className="memory-review-guide">
       <summary>审核标准</summary>
       <dl>{reviewCriteria.map(([action, criterion]) => <React.Fragment key={action}>
@@ -457,7 +505,10 @@ function MemoryInbox({ access, writable, revision, inboxCount, changed, selected
     {ordered.length > 0 && <ul className="memory-inbox-list">{ordered.map(item => <li key={`${item.proposalId}:${item.etag}`}>
       <InboxProposal item={item} access={access} writable={writable} revision={revision} changed={changed} selected={selectedProposal} />
     </li>)}</ul>}
-  </section>;
+  </section>
+    <RecentAutoAdmissions items={inbox?.data?.recentAutoAdmissions ?? []} access={access} writable={writable}
+      changed={changed} openFile={openFile} />
+  </>;
 }
 
 const workingSections = [
@@ -624,8 +675,8 @@ function MemoryMaintenance({ result, access, writable, changed }) {
       {data.dreaming?.running && <p role="status">Dreaming 正在运行。</p>}
       {data.writeIntents?.length > 0 && <div>
         <h3>待结清写意图</h3>
-        <ul className="memory-items">{data.writeIntents.map(item => <li key={item.requestId}>
-          <strong>{states[item.state] ?? item.state} · {item.operation}</strong>
+        <ul className="memory-items">{data.writeIntents.map(item => <li key={`${item.actor ?? "owner"}:${item.requestId}`}>
+          <strong>{states[item.state] ?? item.state} · {item.actor === "dream-auto" ? "后台自动准入" : item.operation}</strong>
           <p><code>{item.requestId}</code></p>
           {item.resources?.map(resource => <p key={resource} className="muted">{resource}</p>)}
           {item.backupAvailable && <p className="muted">有写前备份。</p>}
@@ -636,7 +687,7 @@ function MemoryMaintenance({ result, access, writable, changed }) {
             ].map(([resolution, label, confirm]) => <button type="button" className="quiet" key={resolution} disabled={pending}
               onClick={() => {
                 if (window.confirm(confirm)) void write(`/api/memory/write-intents/${encodeURIComponent(item.requestId)}/resolve`,
-                  { resolution }, "已结清写意图。");
+                  { resolution, ...(item.actor === "dream-auto" ? { originalActor: item.actor } : {}) }, "已结清写意图。");
               }}>{label}</button>)}
           </div>}
         </li>)}</ul>
@@ -661,6 +712,7 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemo
   });
   const { tab, visited } = view;
   const [revision, setRevision] = useState(0);
+  const [fileRequest, setFileRequest] = useState(null);
   const startupProblem = memoryAccess.indexProblem;
   const overviewRevision = JSON.stringify([revision, startupProblem?.recoveryId, startupProblem?.canRecover, startupProblem?.action]);
   const overview = useMemoryResource(memoryAccess.api, "/api/memory/overview", overviewRevision);
@@ -669,6 +721,9 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemo
   function changed() {
     setRevision(value => value + 1);
     onMemoryChange();
+  }
+  function showTab(tab) {
+    setView(previous => ({ tab, visited: new Set([...previous.visited, tab]) }));
   }
   const recovery = useMemoryWrite(memoryAccess, changed, { onFailure: changed, send: requestIndexRecovery });
   const recoveryAttempt = useRef(null);
@@ -693,12 +748,18 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemo
       <nav aria-label="记忆中心栏目" className="memory-tabs">
         {Object.entries(sections).filter(([key]) => key !== "clip" || writable).map(([key, label]) =>
           <button type="button" className={`quiet${tab === key ? " is-current" : ""}`} aria-pressed={tab === key}
-            key={key} onClick={() => setView({ tab: key, visited: new Set([...visited, key]) })}>{label}</button>)}
+            key={key} onClick={() => showTab(key)}>{label}</button>)}
       </nav>
       {visited.has("files") && <div hidden={tab !== "files"}><MemoryFiles access={memoryAccess} writable={writable}
-        projects={projects} revision={revision} changed={changed} /></div>}
+        projects={projects} revision={revision} changed={changed} fileRequest={fileRequest} onFileRequest={opened => {
+          setFileRequest(null);
+          if (opened) showTab("files");
+        }} /></div>}
       {visited.has("inbox") && <div hidden={tab !== "inbox"}><MemoryInbox access={memoryAccess} writable={writable}
-        revision={revision} inboxCount={inboxCount} changed={changed} selectedProposal={selectedProposal} /></div>}
+        revision={revision} inboxCount={inboxCount} changed={changed} selectedProposal={selectedProposal} openFile={file => {
+          setFileRequest(file);
+          setView(previous => previous.visited.has("files") ? previous : { ...previous, visited: new Set([...previous.visited, "files"]) });
+        }} /></div>}
       {visited.has("task") && <div hidden={tab !== "task"}><MemoryWorkingState access={memoryAccess} tasks={tasks}
         revision={revision} changed={changed} /></div>}
       {visited.has("clip") && writable && <div hidden={tab !== "clip"}><MemoryClip access={memoryAccess} tasks={tasks} changed={changed} /></div>}

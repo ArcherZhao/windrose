@@ -346,7 +346,9 @@ for (const deniedRead of ["工作机信息", "任务状态"]) {
 
     status = 503;
     await refresh();
-    await expect(page.getByText("连接暂时中断", { exact: true })).toBeVisible();
+    const notices = page.getByRole("region", { name: "操作提示", exact: true });
+    await notices.getByRole("button", { name: "连接中断", exact: true }).click();
+    await expect(notices.getByText("连接暂时中断", { exact: true })).toBeVisible();
     await expect(recent).toHaveCount(0);
     status = 200;
     statusDenied = false;

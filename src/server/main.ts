@@ -448,19 +448,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
         review: reviewIds.size ? {
           projects: () => projects.list().filter(project => !project.archived && reviewIds.has(project.id))
             .flatMap(project => verifiedProjectIdentity(project) ?? []),
-          evidence: (ref, project) => {
+          evidence: (ref, project, allowedProjects) => {
             const resolved = resolveResultEvidence(store, ref);
             if (!resolved) return;
             const { evidence, range } = resolved;
-            if (!evidence.projectKey || !evidence.projectMetadata || !reviewIds.has(evidence.projectId)) return;
+            if (!evidence.projectKey || !evidence.projectMetadata || !reviewIds.has(evidence.projectId) ||
+                (allowedProjects && !allowedProjects.has(evidence.projectId))) return;
             const source = projects.list().find(item => item.id === evidence.projectId && !item.archived);
-            const delivered = { key: evidence.projectKey, metadata: JSON.parse(evidence.projectMetadata) as ProjectMetadata };
+            let metadata: ProjectMetadata;
+            try { metadata = JSON.parse(evidence.projectMetadata) as ProjectMetadata; }
+            catch { return; }
+            const delivered = { key: evidence.projectKey, metadata };
             if (source && sameMemoryProjectIdentity(delivered, project) &&
               sameMemoryProjectIdentity(delivered, verifiedProjectIdentity(source))) {
-              return evidence.text.slice(range.start, Math.min(range.end, range.start + 4_000)).toWellFormed();
+              return { text: evidence.text.slice(range.start, Math.min(range.end, range.start + 4_000)).toWellFormed(),
+                projectId: source.id, projectName: source.name };
             }
           },
-          candidates: (project, proposal) => memory!.reviewCandidates(project, proposal),
+          candidates: (project, proposal, relatedOnly) => memory!.reviewCandidates(project, proposal, relatedOnly),
         } : undefined,
         evidence: afterRevision => {
           const delivered = store.memoryDeliveryEvidence(afterRevision);

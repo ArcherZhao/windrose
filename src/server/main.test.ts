@@ -6881,9 +6881,10 @@ test("Dreaming 核对交付身份，收件箱保留生成时的项目名，旧�
 
 for (const [scenario, label] of [
   ["success", "来源工作机空闲时为已入箱的 Dreaming 提案生成建议，仍由人工批准"],
+  ["auto", "来源工作机重启后自动准入有证据的提案，HTTP 编辑保留来源直至显式背书"],
   ["forged", "Dreaming 审核拒绝伪造引用，提案仍可人工批准"],
   ["late", "人工先批准后丢弃迟到的 Dreaming 审核建议"],
-]) test(label, { timeout: 8_000 }, async t => {
+]) test(label, { timeout: 10_000 }, async t => {
   const config = await fixture(t);
   const cwd = config.projects[0].cwd;
   const requests: string[] = [];
@@ -6899,7 +6900,8 @@ for (const [scenario, label] of [
       requests.push("extract");
       const [{ ref, projectKey }] = evidence;
       return gatewayJson(response, 200, { choices: [{ message: { content: JSON.stringify({
-        proposals: [{ projectKey, evidenceRefs: [ref], kind: "fact", title: "端点测试", body: "该任务完成了端点验证。" }],
+        proposals: [{ projectKey, evidenceRefs: [ref], kind: "fact", title: "端点测试",
+          body: scenario === "auto" ? "健康检查端点 /healthz 返回 JSON 状态。" : "该任务完成了端点验证。" }],
       }) } }] });
     }
     requests.push("review");
@@ -6908,17 +6910,24 @@ for (const [scenario, label] of [
       await reviewRelease.promise;
     }
     gatewayJson(response, 200, { choices: [{ message: { content: JSON.stringify({
-      recommendation: "revise", reason: "明确限定本轮测试范围",
-      citations: [{ claim: "端点验证成功", evidence: scenario === "forged" ? 2 : 1 }], related: [],
-      revision: { title: "本轮端点验收", body: "本轮测试验证了端点。" },
+      recommendation: scenario === "auto" ? "approve" : "revise", reason: "明确限定本轮测试范围", riskTier: "low",
+      citations: [{ claim: scenario === "auto" ? "健康检查端点返回 JSON 状态" : "端点验证成功",
+        evidence: scenario === "forged" ? 2 : 1 }], related: [],
+      ...(scenario === "auto" ? {} : { revision: { title: "本轮端点验收", body: "本轮测试验证了端点。" } }),
     }) } }] });
   });
-  config.memory = { root: join(cwd, "memory"), dreaming: {
-    enabled: true, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"],
-  } };
+  const memoryRoot = join(cwd, "memory");
+  const dreaming = { enabled: true, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"] };
+  config.memory = { root: memoryRoot, dreaming };
+  if (scenario === "auto") {
+    config.projects[0].memoryKey = "auto-http";
+    const projectRoot = join(memoryRoot, "projects", "shared~auto-http");
+    await mkdir(projectRoot, { recursive: true });
+    await writeFile(join(projectRoot, "project.meta.json"), JSON.stringify({ kind: "shared", memoryKey: "auto-http" }));
+  }
   let service = await launch(config, { execute: async (_tool, options) => {
     options.onPromptAttempt?.(options.cwd);
-    return { text: "端点验证成功，范围为本轮测试。" };
+    return { text: scenario === "auto" ? "健康检查端点 /healthz 返回 JSON 状态。" : "端点验证成功，范围为本轮测试。" };
   } });
   try {
     const dispatched = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "验证端点" }, "review-dream-delivery");
@@ -6962,6 +6971,46 @@ for (const [scenario, label] of [
     const before = await (await service.request("/api/memory/items?projectId=test")).json();
     assert.deepEqual(before.items, []);
     await service.close();
+    if (scenario === "auto") {
+      config.memory.dreaming = { ...dreaming, model: "other-model", autoApproveProjectIds: ["test"] };
+      service = await launch(config);
+      const recent = async () => (await (await service.request("/api/memory/inbox")).json()).recentAutoAdmissions?.[0];
+      const admissionDeadline = Date.now() + 4_000;
+      let item = await recent();
+      while (!item && Date.now() < admissionDeadline) {
+        await delay(25);
+        item = await recent();
+      }
+      assert.equal(item?.id, proposal.proposalId);
+      assert.equal(item.trust, "tool_output");
+      assert.equal(item.admittedModel, "fixture");
+      assert.deepEqual(await getInbox(), []);
+      assert.deepEqual(requests, ["extract", "review"]);
+      const readFile = async () => (await (await service.request(`/api/memory/file?projectId=test&path=${encodeURIComponent(item.path)}`)).json());
+      const file = await readFile();
+      const edited = file.content.replace("kind: fact", "kind: decision").replace("端点测试", "端点测试纪要");
+      const write = (expectedEtag, content, key, endorsement = false) => service.request("/api/memory/items", {
+        path: item.path, expectedEtag, content, ...(endorsement ? { endorseAutoAdmission: true } : {}),
+      }, key);
+      assert.equal((await write(file.etag, edited, "edit-auto")).status, 200);
+      const corrected = await readFile();
+      assert.match(corrected.content, /trust: tool_output/u);
+      assert.match(corrected.content, /admitted_by: auto_review/u);
+      assert.match(corrected.content, /端点测试纪要/u);
+      assert.equal((await recent()).kind, "decision");
+      const attemptedElevation = corrected.content.replace("trust: tool_output", "trust: user_explicit")
+        .replace(/^admitted_by:[^\n]*\n/mu, "");
+      assert.equal((await write(corrected.etag, attemptedElevation, "ordinary-auto")).status, 200);
+      const stillAutomatic = await readFile();
+      assert.match(stillAutomatic.content, /trust: tool_output/u);
+      assert.match(stillAutomatic.content, /admitted_by: auto_review/u);
+      assert.equal((await write(stillAutomatic.etag, stillAutomatic.content, "endorse-auto", true)).status, 200);
+      const endorsed = await readFile();
+      assert.match(endorsed.content, /trust: user_explicit/u);
+      assert.match(endorsed.content, /admitted_model: fixture/u);
+      assert.doesNotMatch(endorsed.content, /admitted_by:/u);
+      return;
+    }
     service = await launch(config);
     assert.deepEqual((await getInbox())[0]?.review, proposal.review);
     const approved = await approve(proposal);

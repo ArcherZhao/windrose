@@ -5,11 +5,13 @@ import type { MemoryItem } from "./types.ts";
 
 type Citation = { claim: string; ref: string };
 type Related = Pick<MemoryItem, "id" | "title" | "path">;
-type ReadyReview = {
+export type ReadyReview = {
   status: "ready";
   recommendation: "approve" | "revise" | "defer";
   reason: string;
   createdAt: string;
+  riskTier?: "low" | "high";
+  riskFlags?: string[];
   citations?: Citation[];
   related?: Related[];
   compared?: (Related & Pick<MemoryItem, "etag">)[];
@@ -70,7 +72,7 @@ function relatedItem(item: MemoryItem): Related {
 export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryItem, evidence: ReviewEvidence[],
   candidates: MemoryItem[], signal: AbortSignal): Promise<ReadyReview> {
   const ready = (result: Omit<ReadyReview, "status" | "createdAt">): ReadyReview =>
-    ({ status: "ready", createdAt: new Date().toISOString(), ...result });
+    ({ status: "ready", createdAt: new Date().toISOString(), riskTier: "high", ...result });
   if (!evidence.length || proposal.evidenceRefs.some(ref => !evidence.some(item => item.ref === ref))) {
     return ready({ recommendation: "defer", reason: "部分证据不可读取或无法确认与提案属于同一项目。" });
   }
@@ -94,7 +96,10 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
       "Only recommend approve when key statements are supported, scope is explicit, and supplied entries do not duplicate or contradict it. " +
       "Limit any overlap conclusions to the supplied comparison set, including when it is empty. " +
       "Recommend revise when a faithful, durable rewrite is possible using the same evidence, and defer if evidence is insufficient or content is stale or duplicative. " +
-      'Return only JSON {"recommendation":"approve|revise|defer","reason":"short reason",' +
+      "Classify risk independently of the human recommendation. Mark riskTier high for production release, production acceptance, " +
+      "permissions, approvals, authorization, credentials, security policy, formal data eligibility, accounting criteria, " +
+      "or a point-in-time status or progress snapshot. Use low only for durable low-risk project facts and pitfalls. " +
+      'Return only JSON {"recommendation":"approve|revise|defer","reason":"short reason","riskTier":"low|high","riskFlags":[],' +
       '"citations":[{"claim":"supported claim","evidence":1}],"related":[1],"revision":{"title":"title","body":"body"}}. ' +
       "Use only numbered evidence and related entries from this request. Omit revision unless proposing a rewrite." },
     { role: "user", content: JSON.stringify({
@@ -115,7 +120,13 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
   if (recommendation === "approve" && !citations.length) throw new Error("建议批准需要证据引用");
   const related = entries(output.related, candidates.length).map(index => relatedItem(supplied(candidates, index)));
   const compared = candidates.map(item => ({ ...relatedItem(item), etag: item.etag }));
-  return ready({ recommendation, reason: text(output.reason, 1_400), citations, related, compared,
+  const flags = output.riskFlags;
+  const riskFlags = Array.isArray(flags) && flags.length <= 8 && flags.every(flag =>
+    typeof flag === "string" && flag.trim() && Buffer.byteLength(flag) <= 160) ? flags.map(flag => flag.trim()) : undefined;
+  // A malformed or missing risk assessment still permits a human to read the suggestion.
+  const riskTier = output.riskTier === "low" && (flags === undefined || riskFlags !== undefined) ? "low" : "high";
+  return ready({ recommendation, reason: text(output.reason, 1_400), citations, related, compared, riskTier,
+    ...(riskFlags?.length ? { riskFlags } : {}),
     ...(recommendation === "revise" && output.revision !== undefined && citations.length
       ? { suggestedContent: revision(proposal, output.revision) } : {}) });
 }

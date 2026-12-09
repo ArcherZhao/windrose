@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync,
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync,
   unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve, sep } from "node:path";
 import { acquireProcessLock } from "../process-lock.ts";
@@ -11,7 +11,7 @@ type RootOwnership = WriteIdentity & { rootUuid: string };
 type DirectoryProof = { dev: string; ino: string; birthtimeNs: string };
 export type MemoryRootProof = DirectoryProof & { rootUuid?: string };
 
-export function checkedPath(root: string, path: string, createParents = false): string {
+function filePath(root: string, path: string, createParents: boolean, syncParents = false): string {
   const parts = path.split("/");
   if (!path || isAbsolute(path) || parts.some(part => !part || part === "." || part === ".." || /[\\:\x00-\x1f]/.test(part))) {
     throw new RequestError(422, "记忆文件路径无效", "MEMORY_PATH_INVALID");
@@ -22,11 +22,16 @@ export function checkedPath(root: string, path: string, createParents = false): 
     let info = lstatSync(filename, { throwIfNoEntry: false });
     if (!info && createParents) {
       mkdirSync(filename, { mode: 0o700 });
+      if (syncParents) syncDir(dirname(filename));
       info = lstatSync(filename);
     }
     if (info && !info.isDirectory()) throw new RequestError(422, "记忆路径包含非目录或别名", "MEMORY_PATH_INVALID");
   }
-  filename = resolve(filename, parts.at(-1)!);
+  return resolve(filename, parts.at(-1)!);
+}
+
+export function checkedPath(root: string, path: string, createParents = false): string {
+  const filename = filePath(root, path, createParents);
   regularFile(filename);
   return filename;
 }
@@ -84,6 +89,59 @@ export function atomicText(filename: string, content: string, verify?: () => voi
     try { unlinkSync(temporary); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   }
+}
+
+export class AtomicCreateConflict extends Error {}
+
+const rejectedLinks = new Set(["EEXIST", "ENOTSUP", "EXDEV", "EPERM", "EACCES"]);
+
+function unlinkStaging(staging: string) {
+  unlinkSync(staging);
+  syncDir(dirname(staging));
+}
+
+export function atomicCreateText(root: string, stagingPath: string, path: string, content: string) {
+  const staging = filePath(root, stagingPath, true, true);
+  const filename = filePath(root, path, true, true);
+  const descriptor = openSync(staging, "wx", 0o600);
+  let safeToClean = true;
+  try {
+    try {
+      writeFileSync(descriptor, content, "utf8");
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+    syncDir(dirname(staging));
+    safeToClean = false;
+    try {
+      linkSync(staging, filename);
+    } catch (error) {
+      const { code } = error as NodeJS.ErrnoException;
+      if (!code || !rejectedLinks.has(code)) throw error;
+      throw new AtomicCreateConflict(code, { cause: error });
+    }
+    syncDir(dirname(filename));
+    safeToClean = true;
+  } finally {
+    if (safeToClean) unlinkStaging(staging);
+  }
+}
+
+// The intent owns the private staging name. Reconciliation never creates a public name.
+export function reconcileCreateStaging(root: string, stagingPath: string, path: string, recordOccupiedTarget: () => void) {
+  const staging = filePath(root, stagingPath, false);
+  const stored = lstatSync(staging, { bigint: true, throwIfNoEntry: false });
+  if (!stored) return;
+  const filename = filePath(root, path, false);
+  const target = lstatSync(filename, { bigint: true, throwIfNoEntry: false });
+  const published = target?.isFile() && stored.dev === target.dev && stored.ino === target.ino;
+  if (!stored.isFile() || stored.nlink !== (published ? 2n : 1n)) {
+    throw new RequestError(422, "记忆暂存文件具有意外的链接", "MEMORY_PATH_INVALID");
+  }
+  if (published) syncDir(dirname(filename));
+  else if (target) recordOccupiedTarget();
+  unlinkStaging(staging);
 }
 
 export function removeText(filename: string) {

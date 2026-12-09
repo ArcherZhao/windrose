@@ -189,7 +189,9 @@ export function registerMemoryRoutes(app: FastifyInstance, { actor, store, proje
   app.get<{ Querystring: { proposalId?: string } }>("/api/memory/inbox", request => {
     requireTrustedRead(request);
     activeMemory();
-    if (request.query.proposalId === undefined) return writer?.inbox() ?? { items: [] };
+    if (request.query.proposalId === undefined) {
+      return { items: writer?.inbox().items ?? [], recentAutoAdmissions: writer?.recentAutoAdmissions() ?? [] };
+    }
     const id = text(request.query.proposalId, "proposalId", 128);
     return { items: writer?.inbox(id).items ?? [], decision: writer?.decision(id) };
   });

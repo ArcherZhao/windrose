@@ -60,7 +60,7 @@ export class MemoryService {
     return { items: summaries, warnings, ...(identity ? { projectKey: identity.key } : {}) };
   }
 
-  reviewCandidates(identity: ProjectIdentity, proposal: MemoryItem) {
+  reviewCandidates(identity: ProjectIdentity, proposal: MemoryItem, relatedOnly = false) {
     const now = new Date().toISOString();
     const { items } = this.indexer.read(identity);
     const related = items.filter(item => item.scope === proposal.scope &&
@@ -70,7 +70,8 @@ export class MemoryService {
     if (!related.length) return related;
     const { lexical, vector } = this.indexer.ranks(related, proposal.body, proposal.scope);
     const score = (item: MemoryItem) => (lexical.get(item.id) ?? 0) + (vector.get(item.id) ?? 0);
-    return related.sort((left, right) => score(right) - score(left)).slice(0, 4);
+    const compared = related.sort((left, right) => score(right) - score(left)).slice(0, 4);
+    return relatedOnly ? compared.filter(item => lexical.has(item.id) || (vector.get(item.id) ?? 0) >= 0.18) : compared;
   }
 
   git() {

@@ -45,6 +45,7 @@ function asContextItem(item: MemoryItem, tokens: number, reason?: string, pinned
   const exposable = item.kind !== "task_state" && item.kind !== "repo_agents";
   return { id: item.id, title: item.title, layer, scope: item.scope, trust: item.trust,
     evidenceRefs: item.evidenceRefs, tokens, ...(exposable ? { etag: item.etag, path: item.path } : {}),
+    ...(item.admittedBy ? { admittedBy: item.admittedBy } : {}),
     ...(item.fingerprint ? { fingerprint: item.fingerprint } : {}),
     ...(item.staticName && reviewStaticOrder.includes(item.staticName) ? { static: true } : {}),
     status: item.status, ...(reason ? { reason } : {}), ...(pinned ? { pinned } : {}) };

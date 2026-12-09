@@ -41,7 +41,10 @@ export type EvalStatsReport = {
     totalPinnedItems: number;
     totalPinRequests: number;
   };
-  dreaming: { approve: number; reject: number; abandoned: number; acceptanceRate: number | null };
+  dreaming: {
+    approve: number; reject: number; abandoned: number; acceptanceRate: number | null;
+    auto: { approve: number; reject: number; superseded: number; supersededRate: number | null; excluded: number };
+  };
   verdicts?: {
     eligibleTasks: number; annotatedTasks: number; taskCoverage: number | null;
     eligibleAssignments: number; annotatedAssignments: number; assignmentCoverage: number | null;
@@ -189,6 +192,28 @@ function contextEvidence(db: DatabaseSync) {
 function exclusions(manifest: ContextManifest) {
   return (manifest.filtered.excluded ?? []).filter(item =>
     item.reason !== repeatedPinReason && item.reason !== reviewKindExcludedReason);
+}
+
+function autoAdmissionCounts(db: DatabaseSync, cutoff: string | undefined) {
+  if (!hasTable(db, "memory_write_intents") || !hasTable(db, "command_receipts")) return { approve: 0, superseded: 0 };
+  const result = db.prepare(`
+    WITH superseded AS (
+      SELECT json_extract(r.body, '$.path') AS path, id.value AS proposal_id, max(w.updated_at) AS marked_at
+      FROM memory_write_intents w
+      JOIN command_receipts r ON r.actor = w.actor AND r.request_id = w.request_id
+      JOIN json_each(r.body, '$.ids') id
+      WHERE w.operation = 'supersede' AND w.state = 'completed'
+      GROUP BY path, proposal_id
+    )
+    SELECT count(*) AS approve, coalesce(sum(s.marked_at >= d.decided_at), 0) AS superseded
+    FROM memory_inbox_decisions d
+    JOIN command_receipts r ON r.actor = d.actor AND r.request_id = d.request_id
+    LEFT JOIN superseded s ON s.path = json_extract(r.body, '$.path') AND s.proposal_id = d.proposal_id
+    WHERE d.actor = 'dream-auto'
+      AND (d.decision = 'approve' OR (d.decision = 'abandoned' AND json_extract(r.body, '$.autoAdmissionRetained') = 1))
+      ${cutoff ? "AND d.decided_at >= ?" : ""}
+  `).get(...(cutoff ? [cutoff] : []));
+  return { approve: Number(result?.approve ?? 0), superseded: Number(result?.superseded ?? 0) };
 }
 
 function pinRequests(manifest: ContextManifest, mounted: number) {
@@ -339,6 +364,7 @@ export function collectStats(db: DatabaseSync, options: { days?: number; now?: n
   let silentCount = 0;
   let excludedAssignments = 0;
   let totalExcludedItems = 0;
+  let autoExcludedItems = 0;
   let pinnedAssignments = 0;
   let totalPinnedItems = 0;
   let totalPinRequests = 0;
@@ -376,9 +402,10 @@ export function collectStats(db: DatabaseSync, options: { days?: number; now?: n
       newOrHandoffEnabled++;
       if (dynamic === 0) silentCount++;
     }
-    const excluded = exclusions(manifest).length;
-    if (excluded) excludedAssignments++;
-    totalExcludedItems += excluded;
+    const excluded = exclusions(manifest);
+    if (excluded.length) excludedAssignments++;
+    totalExcludedItems += excluded.length;
+    autoExcludedItems += excluded.filter(item => item.admittedBy === "auto_review").length;
     const pinned = manifest.included.filter(item => item.pinned).length;
     const requested = pinRequests(manifest, pinned);
     if (requested) pinnedAssignments++;
@@ -390,18 +417,25 @@ export function collectStats(db: DatabaseSync, options: { days?: number; now?: n
   let approve = 0;
   let reject = 0;
   let abandoned = 0;
+  let hasAutoPublications = false;
+  let autoReject = 0;
   if (hasTable(db, "memory_inbox_decisions")) {
+    const automatic = tableColumns(db, "memory_inbox_decisions").has("actor") ? "actor = 'dream-auto'" : "0";
     const decisions = db.prepare(`
-      SELECT decision, count(*) AS total FROM memory_inbox_decisions
+      SELECT decision, ${automatic} AS automatic, count(*) AS total FROM memory_inbox_decisions
       ${cutoff ? "WHERE decided_at >= ?" : ""}
-      GROUP BY decision
-    `).all(...(cutoff ? [cutoff] : [])) as { decision: string; total: number }[];
+      GROUP BY decision, automatic
+    `).all(...(cutoff ? [cutoff] : [])) as { decision: string; automatic: number; total: number }[];
     for (const row of decisions) {
-      if (row.decision === "approve") approve = Number(row.total);
+      if (row.automatic) {
+        if (row.decision === "reject") autoReject = Number(row.total);
+        else hasAutoPublications = true;
+      } else if (row.decision === "approve") approve = Number(row.total);
       else if (row.decision === "reject") reject = Number(row.total);
       else if (row.decision === "abandoned") abandoned = Number(row.total);
     }
   }
+  const { approve: autoApprove, superseded } = hasAutoPublications ? autoAdmissionCounts(db, cutoff) : { approve: 0, superseded: 0 };
   return {
     days: options.days ?? null,
     tasks: {
@@ -429,6 +463,11 @@ export function collectStats(db: DatabaseSync, options: { days?: number; now?: n
       reject,
       abandoned,
       acceptanceRate: approve + reject ? round(approve / (approve + reject), 4) : null,
+      auto: {
+        approve: autoApprove, reject: autoReject, superseded,
+        supersededRate: autoApprove ? round(superseded / autoApprove, 4) : null,
+        excluded: autoExcludedItems,
+      },
     },
     ...(verdicts ? { verdicts } : {}),
   };
@@ -777,6 +816,7 @@ export function evaluateGolden(suite: GoldenSuite, options: {
 export function formatStatsMarkdown(report: EvalStatsReport) {
   const scope = report.days === null ? "全量历史" : `近 ${report.days} 天创建的任务`;
   const { context } = report;
+  const { auto } = report.dreaming;
   const { delivered, attempted, frozen, unknown } = context.sendStatus;
   const groups: [string, GroupStats][] = [
     ["有启用上下文的发送证据", report.tasks.withContext],
@@ -802,7 +842,8 @@ export function formatStatsMarkdown(report: EvalStatsReport) {
     `- 人工固定（Pin）派发占比 ${percent(context.pinAssignmentRate)}，记录请求 ${context.totalPinRequests} 条，其中挂载 ${context.totalPinnedItems} 条。`,
     "",
     "## Dreaming 提案采纳率",
-    `- 批准：${report.dreaming.approve} · 驳回：${report.dreaming.reject} · 搁置：${report.dreaming.abandoned} · 采纳率：${percent(report.dreaming.acceptanceRate)}`,
+    `- 人工审批：批准 ${report.dreaming.approve} · 驳回 ${report.dreaming.reject} · 搁置 ${report.dreaming.abandoned} · 采纳率 ${percent(report.dreaming.acceptanceRate)}`,
+    `- 自动准入：入库 ${auto.approve} · 清理重复 ${auto.reject} · 事后标为过时 ${auto.superseded}（${percent(auto.supersededRate)}） · 派发中人工剔除 ${auto.excluded} 次。`,
   ];
   if (report.verdicts) {
     const { verdicts } = report;

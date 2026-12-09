@@ -5,6 +5,8 @@ export type DreamingConfig = {
   enabled: boolean; idleMinutes: number; provider: "openai-compatible";
   baseUrl: string; model: string; apiKeyEnv: string;
   reviewProjectIds: string[];
+  autoApproveProjectIds: string[];
+  autoApproveDailyLimit: number;
 };
 export type MemoryConfig = {
   enabled: boolean; root: string; indexDatabasePath?: string; readOnly: boolean; remoteWrites: boolean;
@@ -41,6 +43,14 @@ function nonempty(value: unknown, fallback: string, label: string) {
   return value;
 }
 
+function projectIds(value: unknown, label: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || !value.every(id => typeof id === "string" && id && id.trim() === id)) {
+    throw new Error(`${label} 必须是项目 ID 数组`);
+  }
+  return [...new Set(value)];
+}
+
 function configPath(value: string, configDir: string) {
   return resolve(configDir, value === "~" ? homedir() : value.startsWith("~/") ? resolve(homedir(), value.slice(2)) : value);
 }
@@ -67,9 +77,10 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
   }
   const apiKeyEnv = nonempty(dreaming.apiKeyEnv, "WINDROSE_DREAM_API_KEY", "memory.dreaming.apiKeyEnv");
   if (!/^[A-Za-z_][A-Za-z_0-9]*$/u.test(apiKeyEnv)) throw new Error("memory.dreaming.apiKeyEnv 无效");
-  const reviewProjectIds = dreaming.reviewProjectIds === undefined ? [] : dreaming.reviewProjectIds;
-  if (!Array.isArray(reviewProjectIds) || !reviewProjectIds.every(value => typeof value === "string" && value.trim() === value && value)) {
-    throw new Error("memory.dreaming.reviewProjectIds 必须是项目 ID 数组");
+  const reviewProjectIds = projectIds(dreaming.reviewProjectIds, "memory.dreaming.reviewProjectIds");
+  const autoApproveProjectIds = projectIds(dreaming.autoApproveProjectIds, "memory.dreaming.autoApproveProjectIds");
+  if (autoApproveProjectIds.some(id => !reviewProjectIds.includes(id))) {
+    throw new Error("memory.dreaming.autoApproveProjectIds 必须是 reviewProjectIds 的子集");
   }
   return {
     enabled: boolean(raw.enabled, true, "memory.enabled"),
@@ -87,7 +98,9 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
       baseUrl: url.toString().replace(/\/+$/u, ""),
       model: nonempty(dreaming.model, "qwen2.5:14b", "memory.dreaming.model"),
       apiKeyEnv,
-      reviewProjectIds: [...new Set<string>(reviewProjectIds)],
+      reviewProjectIds,
+      autoApproveProjectIds,
+      autoApproveDailyLimit: number(dreaming.autoApproveDailyLimit, 12, 1, 100, "memory.dreaming.autoApproveDailyLimit", true),
     },
   };
 }

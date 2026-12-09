@@ -116,10 +116,11 @@ test("工作台分包首次加载失败后可重新加载原任务链接", async
   await page.route(contentPath, route => route.abort());
 
   await page.goto(taskUrl);
-  const failure = page.getByRole("alert").filter({ hasText: "工作台内容加载失败" });
+  const notices = page.getByRole("region", { name: "操作提示", exact: true });
+  const failure = notices.getByRole("alert").filter({ hasText: "工作台内容加载失败" });
   await expect(failure).toBeVisible();
   await page.unroute(contentPath);
-  await failure.getByRole("button", { name: "重新加载", exact: true }).click();
+  await notices.getByRole("button", { name: "重新加载", exact: true }).click();
 
   await expect(failure).toHaveCount(0);
   await expect(page).toHaveURL(taskUrl);
@@ -151,27 +152,32 @@ for (const width of [320, 390, 768, 1280]) {
       await route.fulfill({ response });
     });
 
-    await page.goto(origin);
-    const overview = page.getByRole("region", { name: "工作机任务总览" });
-    await expect(overview.getByRole("button", { name: "测试工作机 6 在线" })).toBeVisible();
-    await overview.getByRole("button", { name: /新任务/ }).click();
-    const chooser = page.getByRole("group", { name: "工作机", exact: true });
-    const unavailable = chooser.getByRole("button", { name: "测试工作机 2 暂不可达" });
-    await expect(unavailable).toBeDisabled();
-    await expect(unavailable.locator(".workstation-status-dot")).toHaveAttribute("data-state", "offline");
-    await expectPickerLayout(chooser, width);
+    try {
+      await page.goto(origin);
+      const overview = page.getByRole("region", { name: "工作机任务总览" });
+      await expect(overview.getByRole("button", { name: "测试工作机 6 在线" })).toBeVisible();
+      await overview.getByRole("button", { name: /新任务/ }).click();
+      const chooser = page.getByRole("group", { name: "工作机", exact: true });
+      const unavailable = chooser.getByRole("button", { name: "测试工作机 2 暂不可达" });
+      await expect(unavailable).toBeDisabled();
+      await expect(unavailable.locator(".workstation-status-dot")).toHaveAttribute("data-state", "offline");
+      await expectPickerLayout(chooser, width);
 
-    await page.getByRole("textbox", { name: "任务指令", exact: true }).fill("换工作机时带上这份草稿");
-    await chooser.getByRole("button", { name: "测试工作机 6 在线" }).click();
-    await expect(page).toHaveURL(`${origin}/w/machine-6/?new`);
-    await expect(input(page)).toHaveText("换工作机时带上这份草稿");
-    await expect(input(page)).toBeFocused();
-    await expect(chooser.getByRole("button", { name: "测试工作机 6 在线" })).toHaveAttribute("aria-pressed", "true");
-    await expectPickerLayout(chooser, width);
+      await page.getByRole("textbox", { name: "任务指令", exact: true }).fill("换工作机时带上这份草稿");
+      await chooser.getByRole("button", { name: "测试工作机 6 在线" }).click();
+      await expect(page).toHaveURL(`${origin}/w/machine-6/?new`);
+      await expect(input(page)).toHaveText("换工作机时带上这份草稿");
+      await expect(input(page)).toBeFocused();
+      await expect(chooser.getByRole("button", { name: "测试工作机 6 在线" })).toHaveAttribute("aria-pressed", "true");
+      await expectPickerLayout(chooser, width);
 
-    await chooser.getByRole("button", { name: "测试工作机 1 在线" }).click();
-    await expect(page).toHaveURL(`${origin}/w/machine-1/?new`);
-    await expect(input(page)).toHaveText("换工作机时带上这份草稿");
+      await chooser.getByRole("button", { name: "测试工作机 1 在线" }).click();
+      await expect(page).toHaveURL(`${origin}/w/machine-1/?new`);
+      await expect(input(page)).toHaveText("换工作机时带上这份草稿");
+    } finally {
+      await page.goto("about:blank");
+      await page.unrouteAll({ behavior: "wait" });
+    }
   });
 }
 

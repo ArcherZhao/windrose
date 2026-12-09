@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 import { projectId, test, toolId } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
+import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
 
 const screenshot = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=", "base64");
 
@@ -151,7 +151,7 @@ test("观察标签页收到缺失回执后，不会复活在另一标签页结�
     const pending = observer.getByRole("region", { name: "待核对提交" });
     await expect(pending).toContainText("原指令已保留");
     page.once("dialog", dialog => dialog.accept());
-    await page.getByRole("button", { name: "结束核对" }).click();
+    await (await openPendingNotice(page, "待核对提交")).getByRole("button", { name: "结束核对" }).click();
     await expect(pending).toHaveCount(0);
     expect(await observer.evaluate(key => localStorage.getItem(`windrose.pending.${key}`), key)).toBeNull();
   } finally {
@@ -195,7 +195,7 @@ test("另一标签页已受理续聊时，首发页复查迟到的降级回执",
     await firstLookup.promise;
 
     await other.goto(`${origin}/?new`);
-    const pending = other.getByRole("region", { name: "待核对提交" });
+    const pending = await openPendingNotice(other, "待核对提交");
     await expect(pending).toContainText("暂未找到回执");
     const posted = other.waitForResponse(response => response.request().method() === "POST" && isBoundRequest(response.url(), path));
     await pending.getByRole("button", { name: "重试原请求" }).click();
@@ -275,7 +275,7 @@ test("中继错误保留待核对锁定，退避和重新联网均自动查同�
   let writes = 0;
   page.on("request", req => { if (req.method() === "POST") writes++; });
   await page.goto(`${origin}/?new`);
-  const pending = page.getByRole("region", { name: "待核对提交" });
+  const pending = await openPendingNotice(page, "待核对提交");
   await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
   await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
   await expect.poll(() => lookups).toBe(1);
