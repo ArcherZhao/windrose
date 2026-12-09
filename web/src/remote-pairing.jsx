@@ -1,25 +1,37 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 const path = "/api/remote-pairing";
 const statusText = {
   starting: "正在准备绑定…",
-  "pending-approval": "等待网页登录确认",
+  "pending-approval": "旧绑定申请待处理",
+  authorized: "正在连接工作机…",
   "pending-tunnel": "正在连接工作机…",
   cancelling: "正在确认取消绑定…",
   withdrawn: "绑定已撤销，本机文件待清理。",
   cancelled: "绑定申请已取消",
-  expired: "绑定申请已过期",
+  expired: "邀请码或申请已失效，请使用新邀请码。",
 };
 
-export function RemotePairing() {
+export function RemotePairing({ loadDirectory }) {
   const [data, setData] = useState(null);
   const [expanded, setExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [loadFailed, setLoadFailed] = useState(false);
   const [reload, setReload] = useState(0);
+  const lastDirectoryReady = useRef(undefined);
   const state = data?.state;
-  const progressing = (state === "starting" || state === "pending-approval" || state === "pending-tunnel" || state === "cancelling" && !data.committed) && !data.canRestart;
+  const statusRead = Boolean(data) || loadFailed;
+  const directoryReady = data?.directoryReady === true;
+  useEffect(() => {
+    if (!statusRead || lastDirectoryReady.current === directoryReady) return;
+    // A request already in progress may predate the newly available device credentials.
+    const refresh = directoryReady || lastDirectoryReady.current !== undefined;
+    lastDirectoryReady.current = directoryReady;
+    void loadDirectory(refresh);
+  }, [directoryReady, loadDirectory, statusRead]);
+  const progressing = (["starting", "authorized", "pending-approval", "pending-tunnel"].includes(state) ||
+    state === "ready" && ["checking", "syncing"].includes(data.connection) || state === "cancelling" && !data.committed) && !data.canRestart;
   const pollInterval = progressing ? 2500 : (state === "ready" || state === "withdrawn" || data?.committed) ? 30_000 : 0;
   useEffect(() => {
     if (submitting || (state && !pollInterval && !reload)) return;
@@ -72,7 +84,7 @@ export function RemotePairing() {
   function start(event) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
-    void submit({ origin: fields.get("origin"), name: fields.get("name") });
+    void submit({ invite: fields.get("invite"), name: fields.get("name") });
   }
 
   if (state === "unavailable" || (!state && !loadFailed)) return null;
@@ -83,7 +95,8 @@ export function RemotePairing() {
   const canStart = state === "idle" || state === "cancelled" || state === "expired";
   const currentStatus = state === "ready" ? {
     checking: "已登记，正在核对连接…",
-    online: "工作机已上线",
+    syncing: "已登记，正在同步工作机目录…",
+    online: "工作机已加入",
     unverified: "已登记，连接暂未确认",
   }[data.connection] : data.committed ? "工作机已发布，请由 ECS 管理员撤销。" : statusText[state];
   return <div className="remote-pairing">
@@ -91,21 +104,18 @@ export function RemotePairing() {
       data.portConflict ? "工作机连接端口已占用。可释放端口后等待重试，或放弃申请后重新绑定。" :
         data.retrying ? "等待恢复连接，正在重试…" : currentStatus}</p>}
     {data.canRestart && <button type="button" className="quiet" disabled={submitting}
-      onClick={() => void submit({ action: "restart" })}>重新发起绑定</button>}
+      onClick={() => void submit({ action: "restart" })}>清理旧申请</button>}
     {data.canAbandon && <button type="button" className="quiet" disabled={submitting}
       onClick={() => void submit({ action: "abandon" })}>放弃申请</button>}
-    {data.confirmationUrl && <p>确认码 <strong>{data.code}</strong>{" "}
-      <a href={data.confirmationUrl} target="_blank" rel="noreferrer">打开绑定确认页</a>
-    </p>}
     {data.workstationUrl && <a href={data.workstationUrl} target="_blank" rel="noreferrer">打开远端工作台</a>}
     {canStart && !expanded && <button type="button" className="quiet" onClick={() => setExpanded(true)}>绑定远端</button>}
     {canStart && expanded && <form onSubmit={start}>
-      <label htmlFor="pairing-origin">ECS 入口</label>
-      <input id="pairing-origin" name="origin" defaultValue={data.origin ?? ""} required autoComplete="off" maxLength={512} />
+      <label htmlFor="pairing-invite">邀请码</label>
+      <input id="pairing-invite" name="invite" type="password" required autoComplete="off" maxLength={512} />
       <label htmlFor="pairing-name">工作机名称</label>
-      <input id="pairing-name" name="name" required maxLength={80} autoComplete="off" />
+      <input id="pairing-name" name="name" defaultValue={data.name ?? ""} maxLength={80} autoComplete="off" />
       <div>
-        <button type="submit" className="quiet" disabled={submitting}>发起绑定</button>
+        <button type="submit" className="quiet" disabled={submitting}>加入</button>
         <button type="button" className="quiet" onClick={() => setExpanded(false)} disabled={submitting}>取消</button>
       </div>
     </form>}

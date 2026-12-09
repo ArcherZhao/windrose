@@ -14,8 +14,10 @@ import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewP
 
 import { assignmentVerdictPath, manualReviewPath, newReviewablePath } from "./routes/review.ts";
 
-type Connection = { origin: string; credentialsFile: string };
-export type RemoteWorkstationConfig = Connection | null | undefined;
+type FileConnection = { origin: string; credentialsFile: string };
+export type ManagedDeviceConnection = { origin: string; token: string };
+type Connection = FileConnection | ManagedDeviceConnection;
+export type RemoteWorkstationConfig = FileConnection | null | undefined;
 const instanceIdPattern = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const prefix = "/w/:instanceId";
 const imageUploadPaths = [imageUploadPath, boundWorkstationPath(imageUploadPath)];
@@ -24,6 +26,7 @@ export const isImageUploadRoute = (route: string | undefined) => route !== undef
 const directoryPath = "/api/remote-workstations";
 const bindingHeader = "x-windrose-target-binding";
 const taskEventsPath = "/api/tasks/:id/events";
+const approvalSubscriptionPath = "/api/push/subscriptions";
 const eventStreamType = /^text\/event-stream(?:\s*;|$)/i;
 
 const dispatchRoutes = ["/api/tasks", newContextPath, newReviewablePath, manualReviewPath, assignmentVerdictPath, ...assignmentModes.flatMap(mode => {
@@ -43,9 +46,18 @@ const workspaceRoutes = {
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
     taskLifecyclePath, boundWorkstationPath(taskLifecyclePath),
     "/api/assignments/:id/cancel", "/api/assignments/:id/stop", "/api/assignments/:id/resolve",
-    "/api/push/subscriptions", "/api/push/subscriptions/revoke", "/api/project-management/projects",
+    approvalSubscriptionPath, "/api/push/subscriptions/revoke", "/api/project-management/projects",
     "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths],
 } as const;
+
+export const deviceWorkstationRoutes = [
+  ...workspaceRoutes.GET.map(path => ({ method: "GET", path })),
+  { method: "GET", path: taskEventsPath },
+  ...workspaceRoutes.POST.map(path => path === approvalSubscriptionPath
+    ? { method: "POST", path, rejectApprovalNotifications: true }
+    : { method: "POST", path }),
+  ...imageUploadPaths.map(path => ({ method: "POST", path })),
+];
 
 export function isLocalWorkstationRoute(url: string | undefined) {
   return url === directoryPath || url?.startsWith(`${prefix}/`) === true;
@@ -54,7 +66,7 @@ export function isLocalWorkstationRoute(url: string | undefined) {
 export function readRemoteWorkstationConfig(value: unknown, directory: string): RemoteWorkstationConfig {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const { origin, credentialsFile } = value as Partial<Connection>;
+  const { origin, credentialsFile } = value as Partial<FileConnection>;
   return typeof credentialsFile === "string" && credentialsFile.trim() && !credentialsFile.includes("\0")
     ? { origin: typeof origin === "string" ? origin : "", credentialsFile: resolve(directory, credentialsFile) } : null;
 }
@@ -75,7 +87,7 @@ export async function isRemoteWorkstationCredentialFile(config: RemoteWorkstatio
   }
 }
 
-function requireConnection(config: RemoteWorkstationConfig): Connection {
+function requireConnection(config: Connection | null | undefined): Connection {
   if (config && isRemoteOrigin(config.origin)) return config;
   throw config === undefined
     ? new RequestError(404, "尚未配置远端工作机连接", "ECS_CONNECTION_UNCONFIGURED")
@@ -84,9 +96,20 @@ function requireConnection(config: RemoteWorkstationConfig): Connection {
 
 async function authorization(connection: Connection) {
   const message = "本机 ECS 登录凭据无效，请检查凭据文件";
+  if ("token" in connection) return `Bearer ${connection.token}`;
   try {
     const bytes = await readPrivateLocalFile(connection.credentialsFile, message);
-    const { email, password } = JSON.parse(bytes.toString("utf8")) ?? {};
+    const parsed = JSON.parse(bytes.toString("utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(message);
+    const { email, password, token, origin, instanceId } = parsed;
+    if (Object.hasOwn(parsed, "token")) {
+      if (typeof token === "string" && /^[a-f0-9]{64}$/.test(token) &&
+          (origin === undefined || origin === connection.origin) &&
+          (instanceId === undefined || typeof instanceId === "string" && instanceIdPattern.test(instanceId))) {
+        return `Bearer ${token}`;
+      }
+      throw new Error(message);
+    }
     if (typeof email === "string" && /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(email) &&
         typeof password === "string" && password) {
       return `Basic ${Buffer.from(`${email}:${password}`).toString("base64")}`;
@@ -151,7 +174,7 @@ function gatewayStatus(response: IncomingMessage, reply: FastifyReply) {
   const status = response.statusCode ?? 502;
   const retryAfter = response.headers["retry-after"];
   if (retryAfter) reply.header("Retry-After", retryAfter);
-  if (status === 401 && /^Basic(?:\s|$)/i.test(response.headers["www-authenticate"] ?? "")) {
+  if (status === 401 && /^(?:Basic|Bearer)(?:\s|$)/i.test(response.headers["www-authenticate"] ?? "")) {
     response.destroy();
     throw new RequestError(401, "ECS 鉴权失败，请检查本机连接凭据", "ECS_AUTH_REQUIRED");
   }
@@ -205,7 +228,7 @@ type WorkspaceRequest = FastifyRequest<{ Params: Record<string, string> }>;
 
 async function forward(connection: Connection, route: string, request: WorkspaceRequest, reply: FastifyReply,
   streamingShutdown?: AbortSignal) {
-  if (route === "/api/push/subscriptions" &&
+  if (route === approvalSubscriptionPath &&
       (request.body as { approvalNotifications?: unknown } | null)?.approvalNotifications === true) {
     throw new RequestError(403, "请通过经过授权的远程入口开启审批通知");
   }
@@ -259,16 +282,18 @@ function htmlAttribute(value: string) {
 
 export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteWorkstationConfig,
   webRoot: string | undefined, reserveImageUpload: (reply: FastifyReply) => void,
-  renderIndex: (url: string) => Promise<string>) {
+  renderIndex: (url: string) => Promise<string>, managed?: () => ManagedDeviceConnection | undefined) {
+  const selected = () => managed?.() ?? config;
   app.get(directoryPath, { exposeHeadRoute: false }, async (_request, reply) => {
-    if (config === undefined) return { configured: false, instances: [] };
-    const connection = requireConnection(config);
+    const current = selected();
+    if (current === undefined) return { configured: false, instances: [] };
+    const connection = requireConnection(current);
     return { configured: true, shareOrigin: connection.origin, instances: await directory(connection, reply) };
   });
 
   if (webRoot) {
     app.get<{ Params: { instanceId: string } }>(`${prefix}/`, async (request, reply) => {
-      const connection = requireConnection(config);
+      const connection = requireConnection(selected());
       const { instanceId } = request.params;
       requireInstanceId(instanceId);
       const index = await renderIndex(request.url);
@@ -278,7 +303,7 @@ export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteW
       return reply.type("text/html; charset=utf-8").send(index.replace(/<\/head>/i, close => meta + close));
     });
     app.get<{ Params: { instanceId: string; asset: string } }>(`${prefix}/assets/:asset`, (request, reply) => {
-      requireConnection(config);
+      requireConnection(selected());
       requireInstanceId(request.params.instanceId);
       const { asset } = request.params;
       if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(asset)) throw new RequestError(404, "未找到工作台静态文件");
@@ -286,25 +311,38 @@ export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteW
     });
   }
 
+  const connections = new WeakMap<WorkspaceRequest, Connection>();
   const requireBinding = async (request: WorkspaceRequest) => {
     const { instanceId } = request.params;
     requireInstanceId(instanceId);
-    if (request.headers[bindingHeader] !== binding(requireConnection(config), instanceId)) {
+    const connection = requireConnection(selected());
+    if (request.headers[bindingHeader] !== binding(connection, instanceId)) {
       throw new RequestError(409, "远端工作机的绑定已变化，请重新打开目标工作台", "TARGET_BINDING_CHANGED");
     }
+    connections.set(request, connection);
+  };
+  const authorized = (request: WorkspaceRequest) => {
+    const connection = requireConnection(selected());
+    const previous = connections.get(request);
+    if (!previous || connection.origin !== previous.origin ||
+        ("token" in connection ? !("token" in previous) || connection.token !== previous.token
+          : !("credentialsFile" in previous) || connection.credentialsFile !== previous.credentialsFile)) {
+      throw new RequestError(409, "远端工作机的绑定已变化，请重新打开目标工作台", "TARGET_BINDING_CHANGED");
+    }
+    return connection;
   };
 
   const streamingShutdown = new AbortController();
   app.addHook("preClose", async () => { streamingShutdown.abort(); });
   app.get<{ Params: Record<string, string> }>(`${prefix}${taskEventsPath}`, {
     onRequest: requireBinding, exposeHeadRoute: false,
-  }, (request, reply) => forward(requireConnection(config), taskEventsPath, request, reply, streamingShutdown.signal));
+  }, (request, reply) => forward(authorized(request), taskEventsPath, request, reply, streamingShutdown.signal));
 
   for (const method of ["GET", "POST"] as const) {
     for (const route of workspaceRoutes[method]) {
       app.route<{ Params: Record<string, string> }>({ method, url: `${prefix}${route}`, onRequest: requireBinding,
         ...(method === "GET" ? { exposeHeadRoute: false } : {}),
-        handler: (request, reply) => forward(requireConnection(config), route, request, reply) });
+        handler: (request, reply) => forward(authorized(request), route, request, reply) });
     }
   }
   app.register(async uploads => {
@@ -314,7 +352,7 @@ export function registerRemoteWorkstations(app: FastifyInstance, config: RemoteW
       uploads.post<{ Params: Record<string, string> }>(prefix + route, {
         onRequest: [requireBinding, async (_request, reply) => { reserveImageUpload(reply); }],
         bodyLimit: inputImageByteLimit, handlerTimeout: 30_000,
-      }, (request, reply) => forward(requireConnection(config), route, request, reply));
+      }, (request, reply) => forward(authorized(request), route, request, reply));
     }
   });
 }

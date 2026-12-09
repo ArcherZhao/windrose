@@ -21,6 +21,7 @@ export function registerRemotePairing(app: FastifyInstance, options: RemotePairi
       catch { throw new RequestError(409, "当前绑定申请无法重新发起，请刷新后再试"); }
     }
     try { return await pairing.start(request.body); }
-    catch { throw new RequestError(409, "无法发起绑定，请核对入口、名称和本机远程配置"); }
+    catch { throw new RequestError(409, "无法加入工作台，请核对邀请码、名称和本机远程配置"); }
   });
+  return pairing.deviceConnection;
 }

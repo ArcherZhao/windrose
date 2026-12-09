@@ -6,6 +6,7 @@ import type { LookupAddress } from "node:dns";
 import { open, rename, rm, writeFile } from "node:fs/promises";
 import { request } from "node:https";
 import { BlockList, type LookupFunction } from "node:net";
+import { hostname as localHostname } from "node:os";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -23,7 +24,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest("hex")
 const hex32 = /^[a-f0-9]{32}$/;
 const hex64 = /^[a-f0-9]{64}$/;
 const instancePattern = /^ws-[a-f0-9]{12}$/;
-const signatureNamespace = "windrose-pairing-v1";
+const signatureNamespace = "windrose-pairing-v2";
 const remoteEntrypoint = fileURLToPath(new URL("./remote.ts", import.meta.url));
 const publicV6 = new BlockList();
 publicV6.addSubnet("2000::", 3, "ipv6");
@@ -37,10 +38,12 @@ for (const [network, prefix] of [["2001::", 23], ["2001:db8::", 32], ["2002::", 
   blocked.addSubnet(network, prefix, "ipv6");
 }
 
-export function pairingOrigin(origin: string) {
-  const hostname = new URL(normalizeOrigin(origin)).hostname;
-  if (hostname.length > 248) throw new Error("ECS 域名过长");
-  return "https://bind." + hostname;
+function parseInvitation(value: unknown) {
+  const match = typeof value === "string" && value.length <= 512
+    ? /^windrose-invite-v1\s+(https:\/\/[^\s]+)\s+([a-f0-9]{32})\.([a-f0-9]{64})$/.exec(value.trim())
+    : null;
+  if (!match || normalizeOrigin(match[1]) !== match[1]) throw new Error("请输入有效的工作机邀请码");
+  return { origin: match[1], invite: { id: match[2], secret: match[3] } };
 }
 
 export type PairingRequest = (origin: string, operation: "start" | "prove" | "status" | "cancel",
@@ -48,9 +51,9 @@ export type PairingRequest = (origin: string, operation: "start" | "prove" | "st
 
 export class PairingApplicationMissing extends Error {}
 
-export const requestPairing: PairingRequest = async (origin, operation, credential, payload, shutdown) => {
-  const { hostname } = new URL(pairingOrigin(origin));
-  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(operation === "status" || operation === "cancel" ? 123_000 : 12_000)]);
+async function requestEcs(origin: string, path: string, credential: string, signal: AbortSignal, limit: number, data?: string)
+  : Promise<Record<string, unknown>> {
+  const { hostname } = new URL(normalizeOrigin(origin));
   signal.throwIfAborted();
   let cancellation: ReturnType<typeof addAbortListener> | undefined;
   const addresses = await Promise.race([
@@ -60,14 +63,13 @@ export const requestPairing: PairingRequest = async (origin, operation, credenti
   const targets = publicPairingAddresses(addresses);
   if (!targets.length) throw new Error("ECS 绑定域名未解析到公网地址");
   signal.throwIfAborted();
-  const data = JSON.stringify(payload);
   return new Promise((resolve, reject) => {
     const outgoing = request({
       hostname, servername: hostname, agent: false, rejectUnauthorized: true, autoSelectFamily: true,
       lookup: pinnedPairingLookup(targets),
-      method: "POST", path: "/api/pairing/" + operation, signal,
-      headers: { Host: hostname, Authorization: "Bearer " + credential, "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(data), Accept: "application/json" },
+      method: data === undefined ? "GET" : "POST", path, signal,
+      headers: { Host: hostname, Authorization: "Bearer " + credential, Accept: "application/json",
+        ...(data === undefined ? {} : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) }) },
     }, response => {
       if (![200, 404].includes(response.statusCode ?? 0) ||
           !/^application\/json(?:\s*;|$)/i.test(response.headers["content-type"] ?? "")) {
@@ -79,7 +81,7 @@ export const requestPairing: PairingRequest = async (origin, operation, credenti
       const chunks: Buffer[] = [];
       response.on("data", (chunk: Buffer) => {
         size += chunk.length;
-        if (size > 12_288) response.destroy(new Error("ECS 绑定响应过大"));
+        if (size > limit) response.destroy(new Error("ECS 响应过大"));
         else chunks.push(chunk);
       });
       response.on("error", reject);
@@ -88,7 +90,7 @@ export const requestPairing: PairingRequest = async (origin, operation, credenti
           const reply = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           if (!reply || typeof reply !== "object" || Array.isArray(reply)) throw new Error();
           if (response.statusCode === 200) resolve(reply);
-          else reject(reply.error === "找不到工作机申请" ?
+          else reject(path === "/api/pairing" && reply.error === "找不到工作机申请" ?
             new PairingApplicationMissing("ECS 找不到本次申请") : new Error("ECS 绑定接口暂不可用"));
         } catch {
           reject(new Error("ECS 绑定响应无效"));
@@ -98,7 +100,18 @@ export const requestPairing: PairingRequest = async (origin, operation, credenti
     outgoing.on("error", reject);
     outgoing.end(data);
   });
+}
+
+export const requestPairing: PairingRequest = (origin, operation, credential, payload, shutdown) => {
+  const signal = AbortSignal.any([shutdown, AbortSignal.timeout(operation === "status" || operation === "cancel" ? 123_000 : 12_000)]);
+  return requestEcs(origin, "/api/pairing", credential, signal, 12_288, JSON.stringify({ ...payload, action: operation }));
 };
+
+async function checkDeviceDirectory(origin: string, token: string, instanceId: string, shutdown: AbortSignal) {
+  const { instances } = await requestEcs(origin, "/api/instances", token,
+    AbortSignal.any([shutdown, AbortSignal.timeout(12_000)]), 512 * 1024);
+  return Array.isArray(instances) && instances.some(item => item?.id === instanceId && typeof item.name === "string");
+}
 
 export function publicPairingAddresses(addresses: LookupAddress[]) {
   return addresses.filter(({ address, family }) => family === 4 ? !blocked.check(address) :
@@ -112,18 +125,22 @@ export function pinnedPairingLookup(addresses: LookupAddress[]): LookupFunction 
   };
 }
 
-type WorkingPhase = "starting" | "pending-approval" | "pending-tunnel" | "cancelling";
+type WorkingPhase = "starting" | "pending-approval" | "authorized" | "pending-tunnel" | "cancelling";
 type Phase = WorkingPhase | "ready" | "cancelled" | "expired";
-type Pairing = { id: string; name: string; origin: string; secret: string; confirmation: string; port: number;
+type Invite = { id: string; secret: string };
+type Pairing = { id: string; name: string; origin: string; secret: string; invite?: Invite; accessToken?: string; proofPending?: true; port: number;
   state: Phase; enrollment?: Enrollment; instanceId?: string; identity?: PairingIdentity; rotateIdentity?: boolean };
 
 function readPairing(value: string): Pairing {
   const state = JSON.parse(value) as Pairing | null;
   if (!state || typeof state.id !== "string" || !hex32.test(state.id) || typeof state.secret !== "string" ||
-      !hex64.test(state.secret) || typeof state.confirmation !== "string" || !hex64.test(state.confirmation) ||
+      !hex64.test(state.secret) ||
+      (state.accessToken !== undefined && (typeof state.accessToken !== "string" || !hex64.test(state.accessToken))) ||
+      (state.invite !== undefined && (!state.invite || !hex32.test(state.invite.id) || !hex64.test(state.invite.secret) || !state.accessToken)) ||
+      (state.proofPending !== undefined && (state.proofPending !== true || state.state !== "starting" || !state.invite)) ||
       typeof state.name !== "string" || !validPort(state.port) || typeof state.origin !== "string" ||
       normalizeOrigin(state.origin) !== state.origin ||
-      !["starting", "pending-approval", "pending-tunnel", "cancelling", "ready", "cancelled", "expired"].includes(state.state) ||
+      !["starting", "pending-approval", "authorized", "pending-tunnel", "cancelling", "ready", "cancelled", "expired"].includes(state.state) ||
       (state.identity && (!hex64.test(state.identity.ssh) || !hex64.test(state.identity.tls))) ||
       (state.rotateIdentity && (state.state !== "cancelled" || !state.identity)) ||
       (state.state === "ready" && (typeof state.instanceId !== "string" || !instancePattern.test(state.instanceId) || !state.enrollment))) {
@@ -198,42 +215,44 @@ async function savePairing(filename: string, state: Pairing | PairingRevocation)
   }
 }
 
-type Materials = { name: string; publicKey: string; certificate: string; confirmationHash: string };
+type Materials = { name: string; publicKey: string; certificate: string; inviteId: string; accessHash: string };
 
 export function pairingChallenge(origin: string, id: string, challenge: string, materials: Materials) {
   return [signatureNamespace, origin, id, challenge, digest(materials.name), digest(materials.publicKey),
-    digest(materials.certificate), materials.confirmationHash, ""].join("\n");
+    digest(materials.certificate), materials.inviteId, materials.accessHash, ""].join("\n");
 }
 
-type Reachability = "checking" | "online" | "unverified";
+type Reachability = "checking" | "online" | "syncing" | "unverified";
+
+const suggestedName = [...localHostname().split(".")[0].replace(/[\x00-\x1f\x7f]/g, "").trim()].slice(0, 80).join("") || "工作机";
 
 function localStatus(state: Pairing | undefined, allowed: boolean, origin: string | undefined, retrying: boolean, connection: Reachability,
-  canRestart = false, cleanupPending = false, portConflict = false) {
-  if (!state) return { state: allowed ? "idle" : "unavailable", origin };
+  canRestart = false, cleanupPending = false, portConflict = false, directoryReady = false) {
+  if (!state) return allowed ? { state: "idle", name: suggestedName } : { state: "unavailable", origin };
   if (cleanupPending) return { state: "withdrawn", origin: state.origin };
   if (state.state === "cancelling") return { state: state.state, origin: state.origin, committed: Boolean(state.instanceId) };
   if (state.state === "ready") {
-    return { state: "ready", connection, origin: state.origin, workstationUrl: state.origin + "/w/" + state.instanceId + "/" };
+    return { state: "ready", connection, origin: state.origin, directoryReady,
+      ...(!state.accessToken || connection === "online" ? { workstationUrl: state.origin + "/w/" + state.instanceId + "/" } : {}) };
   }
   const canAbandon = state.state === "pending-tunnel" && Boolean(state.enrollment) && portConflict ||
-    allowed && !state.enrollment && (state.state === "starting" || state.state === "pending-approval");
+    allowed && !state.enrollment && ["starting", "authorized", "pending-approval"].includes(state.state);
   if (canRestart) return { state: state.state, origin: state.origin, canRestart: true, canAbandon };
-  if (state.state === "pending-approval") {
-    return { state: state.state, origin: state.origin,
-      confirmationUrl: pairingOrigin(state.origin) + "/pairing#" + state.id + "." + state.confirmation,
-      code: digest(state.confirmation).slice(0, 8), retrying, canAbandon };
-  }
-  return { state: state.state, origin: state.origin, retrying, canAbandon, ...(portConflict ? { portConflict } : {}) };
+  return { state: state.state, origin: state.origin, retrying, canAbandon,
+    ...(state.state === "cancelled" || state.state === "expired" ? { name: suggestedName } : {}),
+    ...(portConflict ? { portConflict } : {}) };
 }
 
 export type RemotePairingOptions = {
   paths: Paths; origin?: string; isAvailable?: () => boolean; recoveryOnly?: boolean;
   activate: (binding: PairingBinding) => Promise<void>; deactivate: (id: string) => Promise<void>; transport?: PairingRequest;
   isListening?: (id: string) => boolean;
+  checkDirectory?: typeof checkDeviceDirectory;
 };
 
 export function createRemotePairing(options: RemotePairingOptions) {
-  const { paths, origin, isAvailable, recoveryOnly, activate, deactivate, isListening, transport = requestPairing } = options;
+  const { paths, origin, isAvailable, recoveryOnly, activate, deactivate, isListening,
+    transport = requestPairing, checkDirectory = checkDeviceDirectory } = options;
   const filename = join(paths.dir, "pairing.json");
   const shutdown = new AbortController();
   let state: Pairing | undefined;
@@ -253,7 +272,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
   let revocationPersisted = false;
   let portConflict = false;
   let connection: Reachability = "checking";
-  let suggestedOrigin = origin;
+  let directoryReady = false;
 
   function load() {
     return loaded ??= (async () => {
@@ -335,6 +354,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
 
   async function finishTerminal(pairing: Pairing, phase: unknown) {
     if (phase !== "expired" && phase !== "cancelled") return false;
+    directoryReady = false;
     const rotateIdentity = pairing.enrollment !== undefined && phase === "cancelled";
     if (pairing.enrollment) {
       const fingerprint = enrollmentFingerprint({ id: pairing.id, port: pairing.port, enrollment: pairing.enrollment });
@@ -352,7 +372,8 @@ export function createRemotePairing(options: RemotePairingOptions) {
       await discardPairingEnrollment(paths, pairing.enrollment, pairing.port, async () => {});
     }
     const identity = rotateIdentity ? pairing.identity ?? await readPairingIdentity(paths) : pairing.identity;
-    await save({ ...pairing, state: phase, enrollment: undefined, rotateIdentity, identity });
+    await save({ ...pairing, state: phase, enrollment: undefined, invite: undefined, accessToken: undefined,
+      proofPending: undefined, rotateIdentity, identity });
     return true;
   }
 
@@ -364,11 +385,31 @@ export function createRemotePairing(options: RemotePairingOptions) {
     return (await control(paths, pairing.enrollment, ["check"], undefined, undefined, signal)).ok ? "online" : "unverified";
   }
 
+  async function verifyDirectory(pairing: Pairing, signal: AbortSignal) {
+    if (!directoryReady && pairing.accessToken && pairing.instanceId) {
+      try {
+        const ready = await checkDirectory(pairing.origin, pairing.accessToken, pairing.instanceId, signal);
+        if (!signal.aborted) directoryReady = ready;
+      } catch {
+        // A failed directory check leaves the device connection unavailable until the next check.
+      }
+    }
+  }
+
+  async function verifyReady(pairing: Pairing, signal: AbortSignal) {
+    const [, inbound] = await Promise.allSettled([verifyDirectory(pairing, signal), openRemote(pairing)]);
+    signal.throwIfAborted();
+    if (inbound.status === "rejected") throw inbound.reason;
+    connection = pairing.accessToken && !directoryReady ? "syncing" : await verifyConnection(pairing, signal);
+  }
+
   async function prove(pairing: Pairing, signal: AbortSignal) {
+    if (!pairing.invite || !pairing.accessToken) throw new PairingApplicationMissing();
     const prepared = await prepareEnrollment(paths, await choosePairingPort(paths), { unbound: true });
     signal.throwIfAborted();
-    const materials = { name: pairing.name, ...prepared, confirmationHash: digest(pairing.confirmation) };
-    const allocated = await transport(pairing.origin, "start", pairing.secret, { id: pairing.id, ...materials }, signal);
+    const materials = { name: pairing.name, ...prepared, inviteId: pairing.invite.id, accessHash: digest(pairing.accessToken) };
+    const allocated = await transport(pairing.origin, "start", pairing.secret,
+      { id: pairing.id, ...materials, inviteSecret: pairing.invite.secret }, signal);
     signal.throwIfAborted();
     if (await finishTerminal(pairing, allocated.state)) return;
     if (typeof allocated.challenge !== "string" || !hex64.test(allocated.challenge)) throw new Error("ECS 绑定挑战无效");
@@ -376,13 +417,20 @@ export function createRemotePairing(options: RemotePairingOptions) {
       input: pairingChallenge(pairing.origin, pairing.id, allocated.challenge, materials), signal,
     });
     if (!result.ok || !result.stdout.startsWith("-----BEGIN SSH SIGNATURE-----")) throw new Error("无法签署绑定申请");
+    signal.throwIfAborted();
+    if (!pairing.proofPending) {
+      // Proof can authorize the invitation before its reply reaches us.
+      await save({ ...pairing, proofPending: true });
+      if (signal.aborted) await save(pairing);
+    }
+    signal.throwIfAborted();
     const resultState = await transport(pairing.origin, "prove", pairing.secret, { id: pairing.id, signature: result.stdout }, signal);
     signal.throwIfAborted();
     if (await finishTerminal(pairing, resultState.state)) return;
-    if (resultState.state !== "pending-approval" && resultState.state !== "pending-tunnel") {
+    if (resultState.state !== "pending-tunnel") {
       throw new Error("ECS 未确认绑定申请");
     }
-    await save({ ...pairing, state: "pending-approval", identity: pairingIdentity(prepared) });
+    await save({ ...pairing, state: "authorized", invite: undefined, proofPending: undefined, identity: pairingIdentity(prepared) });
   }
 
   async function advance(signal: AbortSignal) {
@@ -418,12 +466,12 @@ export function createRemotePairing(options: RemotePairingOptions) {
       if (reply.state !== "ready" || reply.instanceId !== pairing.instanceId || !pairing.enrollment) {
         throw new Error("ECS 未能确认已登记工作机");
       }
-      await openRemote(pairing);
-      connection = await verifyConnection(pairing, signal);
+      await verifyReady(pairing, signal);
       return;
     }
     if (reply.state === "pending-approval") return;
     if (reply.state === "pending-tunnel") {
+      if (reply.binding === undefined) return;
       const enrollment = validateEnrollment(reply.binding);
       if (enrollment.publicOrigin !== pairing.origin) throw new Error("ECS 返回了不同的入口");
       if (pairing.enrollment && JSON.stringify(pairing.enrollment) !== JSON.stringify(enrollment)) {
@@ -441,9 +489,9 @@ export function createRemotePairing(options: RemotePairingOptions) {
     }
     if (reply.state === "ready" && pairing.enrollment && typeof reply.instanceId === "string" &&
         instancePattern.test(reply.instanceId) && pairing.enrollment.relayUser === "windrose-" + reply.instanceId) {
-      await openRemote(pairing);
-      await save({ ...pairing, state: "ready", instanceId: reply.instanceId });
-      connection = await verifyConnection(pairing, signal);
+      const registered = { ...pairing, state: "ready" as const, instanceId: reply.instanceId };
+      await save(registered);
+      await verifyReady(registered, signal);
       return;
     }
     throw new Error("ECS 绑定状态无效");
@@ -469,14 +517,15 @@ export function createRemotePairing(options: RemotePairingOptions) {
         if (state?.state === "ready") connection = "unverified";
         portConflict = state?.state === "pending-tunnel" && (error as NodeJS.ErrnoException).code === "EADDRINUSE";
         missing = error instanceof PairingApplicationMissing && Boolean(state && !state.enrollment &&
-          (state.state === "starting" || state.state === "pending-approval"));
+          ["starting", "authorized", "pending-approval"].includes(state.state));
         retrying = !missing;
       }).finally(() => {
         currentRequest = undefined;
         running = undefined;
         if (state) {
+          const registered = state.state === "ready" && (!state.accessToken || directoryReady) && (!retrying || tunnelStarted);
           schedule(state.enrollment && revocation?.id === state.id ? 6000 :
-            state.state === "ready" || state.state === "cancelling" && state.instanceId ? 60_000 : retrying ? 6000 : 2500);
+            registered || state.state === "cancelling" && state.instanceId ? 60_000 : retrying ? 6000 : 2500);
         }
       });
     }, wait).unref();
@@ -489,10 +538,10 @@ export function createRemotePairing(options: RemotePairingOptions) {
 
   async function getStatus() {
     await load();
-    if (recoveryOnly && !canContinue(state)) return { state: "unavailable", origin: suggestedOrigin };
+    if (recoveryOnly && !canContinue(state)) return { state: "unavailable", origin };
     const allowed = await canStart();
-    return localStatus(state, allowed, suggestedOrigin, retrying, connection, missing && allowed,
-      Boolean(state?.enrollment && revocation?.id === state.id), portConflict);
+    return localStatus(state, allowed, origin, retrying, connection, missing && allowed,
+      Boolean(state?.enrollment && revocation?.id === state.id), portConflict, directoryReady);
   }
 
   async function change(action: () => Promise<void>, interrupt = false) {
@@ -513,16 +562,24 @@ export function createRemotePairing(options: RemotePairingOptions) {
     }
   }
 
-  async function newApplication(target: string, name: string) {
+  async function newApplication(target: string, name: string, invite: Invite) {
     if (!await canStart()) throw new Error("当前工作机已有远程配置或无法绑定");
     await ensureState(paths, true);
     const port = await choosePairingPort(paths);
     await requireUnaliasedPairingFile(filename);
     if (state?.rotateIdentity && state.identity) await archivePairingIdentity(paths, state.id, state.identity);
-    await save({ id: randomHex(16), secret: randomHex(32), confirmation: randomHex(32),
+    await save({ id: randomHex(16), secret: randomHex(32), accessToken: randomHex(32), invite,
       port, name, origin: target, state: "starting" });
     retrying = false;
     missing = false;
+  }
+
+  async function cancelApplication(pairing: Pairing) {
+    if (pairing.state === "starting" && pairing.invite && !pairing.proofPending) {
+      await finishTerminal(pairing, "cancelled");
+      return;
+    }
+    await save({ ...pairing, state: "cancelling", invite: undefined, proofPending: undefined });
   }
 
   return {
@@ -530,31 +587,34 @@ export function createRemotePairing(options: RemotePairingOptions) {
       void load().catch(() => { retrying = true; });
     },
     get: getStatus,
+    deviceConnection() {
+      if (directoryReady && state?.state === "ready" && state.accessToken && revocation?.id !== state.id) {
+        return { origin: state.origin, token: state.accessToken };
+      }
+    },
     async start(input: unknown) {
       await change(async () => {
         if (state && state.state !== "expired" && state.state !== "cancelled") return;
-        const value = input as { name?: unknown; origin?: unknown } | null;
-        if (!value || typeof value.origin !== "string" || value.origin.length > 512 || typeof value.name !== "string" ||
-            !value.name.trim() || [...value.name.trim()].length > 80 || /[\x00-\x1f\x7f]/.test(value.name)) {
-          throw new Error("请填写 ECS 入口和工作机名称");
+        if (!await canStart()) throw new Error("当前工作机已有远程配置或无法绑定");
+        const value = input as { name?: unknown; invite?: unknown } | null;
+        const requestedName = value?.name;
+        if (requestedName !== undefined && (typeof requestedName !== "string" ||
+            [...requestedName.trim()].length > 80 || /[\x00-\x1f\x7f]/.test(requestedName))) {
+          throw new Error("请检查工作机名称");
         }
-        const target = normalizeOrigin(value.origin);
-        pairingOrigin(target);
-        await newApplication(target, value.name.trim());
+        const invitation = parseInvitation(value?.invite);
+        await newApplication(invitation.origin, requestedName?.trim() || suggestedName, invitation.invite);
       });
       return getStatus();
     },
     async restart() {
       await change(async () => {
         if (!missing || !state || state.enrollment ||
-            (state.state !== "starting" && state.state !== "pending-approval")) {
+            !["starting", "authorized", "pending-approval"].includes(state.state)) {
           throw new Error("当前绑定申请无法重新发起");
         }
-        if (state.state === "starting") await newApplication(state.origin, state.name);
-        else {
-          await save({ ...state, state: "cancelling" });
-          missing = false;
-        }
+        await cancelApplication(state);
+        missing = false;
       }, true);
       return getStatus();
     },
@@ -562,17 +622,10 @@ export function createRemotePairing(options: RemotePairingOptions) {
       await change(async () => {
         const pendingTunnel = state?.state === "pending-tunnel" && Boolean(state.enrollment) && portConflict;
         if (!state || revocation?.id === state.id ||
-            (!pendingTunnel && (state.enrollment || (state.state !== "starting" && state.state !== "pending-approval") || !await canStart()))) {
+            (!pendingTunnel && (state.enrollment || !["starting", "authorized", "pending-approval"].includes(state.state) || !await canStart()))) {
           throw new Error("已导入的工作机绑定无法撤回申请");
         }
-        if (state.state === "starting") {
-          await requireUnaliasedPairingFile(filename);
-          await rm(filename);
-          suggestedOrigin = state.origin;
-          state = undefined;
-        } else {
-          await save({ ...state, state: "cancelling" });
-        }
+        await cancelApplication(state);
         retrying = false;
         portConflict = false;
         missing = false;

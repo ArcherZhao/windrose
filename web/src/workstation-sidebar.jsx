@@ -15,7 +15,7 @@ import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
 import { WorkspaceContext } from "./workspace-context.js";
-import { followLink, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
+import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
   open, onToggle, overviewQueuedCount }) {
@@ -99,16 +99,12 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
 function RemoteWorkstations({ directory, load, onSwitch }) {
   const { workstation: current } = useContext(WorkspaceContext);
   const [expanded, setExpanded] = useState(false);
-  return <details className="remote-workstations" onToggle={event => {
-    const open = event.currentTarget.open;
-    setExpanded(open);
-    if (open) void load();
-  }}>
+  return <details className="remote-workstations" onToggle={event => setExpanded(event.currentTarget.open)}>
     <summary className="tools-nav">远端工作机</summary>
     <div className="remote-workstations-content">
       {directory?.message && <p className="muted" role="status">{directory.message}</p>}
       {directory?.retry && <button type="button" className="quiet" onClick={load}>重试</button>}
-      {expanded && <RemotePairing />}
+      {expanded && <RemotePairing loadDirectory={load} />}
       {directory?.instances && <ul aria-label="远端工作机">
         {directory.instances.map(entry => <li key={entry.workstation.instanceId}>
           <a className="task-link" href={entry.workstation.homePath}
@@ -207,6 +203,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         </button>}
         {overviewArchiveTrigger}
         {taskFilter}
+        {!localEntry && directory?.session && <GatewayLogout />}
       </div>
       <div className="sidebar-scroll">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} />}

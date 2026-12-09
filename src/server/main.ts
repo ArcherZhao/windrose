@@ -310,7 +310,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   proxySecret?: string;
   remoteTls?: { certPath: string; keyPath: string };
   pairingPaths?: Parameters<typeof registerRemotePairing>[1]["paths"];
-  registerPairing?: typeof registerRemotePairing;
+  registerPairing?: (...args: Parameters<typeof registerRemotePairing>) => ReturnType<typeof registerRemotePairing> | void;
   resumePairing?: boolean;
   pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
@@ -1873,11 +1873,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
       app.get(path, async (request, reply) => reply.type("text/html; charset=utf-8").send(await renderIndex(request.url)));
     }
   }
-  // The ECS route can return to this same process through its native upload endpoint.
-  registerRemoteWorkstations(app, config.remoteWorkstations, config.webRoot, imageUploadLimiter(), renderIndex);
   const pairingPaths = options.pairingPaths;
+  let managedDeviceConnection: ReturnType<typeof registerRemotePairing> | void;
   if (pairingPaths && !dev) {
-    (options.registerPairing ?? registerRemotePairing)(app, {
+    managedDeviceConnection = (options.registerPairing ?? registerRemotePairing)(app, {
       paths: pairingPaths,
       origin: config.remoteWorkstations?.origin,
       isAvailable: () => recovered && !closing,
@@ -1895,6 +1894,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
       },
     });
   }
+  // The ECS route can return to this same process through its native upload endpoint.
+  registerRemoteWorkstations(app, config.remoteWorkstations, config.webRoot, imageUploadLimiter(), renderIndex,
+    managedDeviceConnection || undefined);
   registerPwa(app, config.webRoot, request => remoteRequests.has(request.raw));
   if (config.webRoot) {
     app.register(import("@fastify/static"), {

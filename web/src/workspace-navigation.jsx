@@ -92,3 +92,9 @@ export function PendingShortcutLinks({ commands, newTaskLink, targetName, onFoll
 export function documentUrl() {
   return location.pathname + location.search + location.hash;
 }
+
+export function GatewayLogout() {
+  return <form method="POST" action="/logout">
+    <button type="submit" className="tools-nav">退出登录</button>
+  </form>;
+}

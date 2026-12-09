@@ -25,7 +25,7 @@ import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.
 import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryState, workstationScope, workspaceFromHistory } from "./workstation-scope.js";
 import { WorkspaceContext } from "./workspace-context.js";
 import { createWorkspaceClient } from "./workspace-client.js";
-import { chooseWorkstationLink, documentUrl, followLink, historyFromLocation, historyLabel, matchesSidebarTask,
+import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyFromLocation, historyLabel, matchesSidebarTask,
   newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator, uuidPattern, WorkstationPicker,
   workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
@@ -303,8 +303,9 @@ export function Workspace() {
     };
   }, []);
 
-  function loadDirectory() {
-    if (directoryRequest.current) return directoryRequest.current;
+  function loadDirectory(refresh = false) {
+    if (directoryRequest.current) return refresh === true
+      ? directoryRequest.current.then(() => loadDirectory()) : directoryRequest.current;
     setDirectory(previous => ({ ...previous, message: "正在读取工作机…" }));
     directoryRequest.current = (async () => {
       try {
@@ -318,7 +319,8 @@ export function Workspace() {
           if (!response.ok) throw Object.assign(new Error(`无法读取工作机列表（HTTP ${response.status}）`),
             { status: response.status });
           instances = publicWorkstationEntries(await response.json());
-          setDirectory({ instances, message: instances.length ? "" : "暂无登记的工作机。" });
+          setDirectory({ instances, session: response.headers.get("X-Windrose-Session") === "1",
+            message: instances.length ? "" : "暂无登记的工作机。" });
         }
         return instances;
       } catch (error) {
@@ -843,6 +845,7 @@ export function Workspace() {
         </a>
         {overviewArchiveTrigger}
         {taskFilter}
+        {directory?.session && <GatewayLogout />}
       </div>
       <div className="sidebar-scroll">{overviewTasks}</div>
     </aside>}

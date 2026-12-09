@@ -4120,6 +4120,61 @@ test("本机远端目录只返回必要字段，使用自己的 bundle 且静态
   assert.equal(captured.length, 2);
 });
 
+test("邀请获得的设备凭据无需重启即可加载目录和派单，停权后拒绝旧转发", async t => {
+  const token = "4".repeat(64);
+  const requests: { path?: string; authorization?: string; idempotencyKey?: string | string[] }[] = [];
+  const origin = await gatewayFixture(t, (request, response) => {
+    requests.push({ path: request.url, authorization: request.headers.authorization,
+      idempotencyKey: request.headers["idempotency-key"] });
+    gatewayJson(response, 200, request.url === "/api/instances" ? { instances: [{ id: "pc", name: "测试工作机" }] } : { ok: true });
+  });
+  const { config } = await relayWorkspace(t, origin);
+  config.remoteWorkstations = undefined;
+  const dir = join(dirname(config.databasePath), "var", "remote");
+  let managed: { origin: string; token: string } | undefined;
+  const service = await launch(config, {
+    pairingPaths: { dir, config: join(dirname(config.databasePath), "service.json"),
+      binding: join(dir, "connection.json"), profile: join(dir, "workstation.json") },
+    registerPairing() { return () => managed; },
+  });
+  t.after(() => service.close());
+  assert.deepEqual(await (await service.request("/api/remote-workstations")).json(), { configured: false, instances: [] });
+  managed = { origin, token };
+  const directory = await service.request("/api/remote-workstations");
+  assert.equal(directory.status, 200);
+  assert.doesNotMatch(await directory.text(), new RegExp(token));
+  const { headers } = await readWorkspaceBinding(service.host);
+  const dispatch = { projectId: "test", toolId: "one", instruction: "经设备凭据派单" };
+  const requestHeaders = { ...headers, Origin: service.host };
+  assert.equal((await service.request("/w/pc/api/tasks", dispatch, "device-command", requestHeaders)).status, 200);
+  assert.deepEqual(requests, [
+    { path: "/api/instances", authorization: `Bearer ${token}`, idempotencyKey: undefined },
+    { path: "/w/pc/api/tasks", authorization: `Bearer ${token}`, idempotencyKey: "device-command" },
+  ]);
+  managed = undefined;
+  assert.equal((await service.request("/w/pc/api/tasks", dispatch, "stale-device", requestHeaders)).status, 404);
+  assert.equal(requests.length, 2);
+});
+
+test("ECS 运维签发的设备文件固定网关来源并拒绝无效令牌", async t => {
+  const token = "5".repeat(64);
+  const received: (string | undefined)[] = [];
+  const origin = await gatewayFixture(t, (request, response) => {
+    received.push(request.headers.authorization);
+    gatewayJson(response, 401, { error: "登录凭据已撤销" }, { "www-authenticate": "Bearer" });
+  });
+  const { config, credentialsFile } = await relayWorkspace(t, origin);
+  const service = await launch(config);
+  t.after(() => service.close());
+  await writeFile(credentialsFile, JSON.stringify({ token, origin: "https://wrong.example.test", instanceId: "ws-123456789abc" }));
+  assert.equal((await service.request("/api/remote-workstations")).status, 503);
+  await writeFile(credentialsFile, JSON.stringify({ token, origin, instanceId: "ws-123456789abc" }));
+  const revoked = await service.request("/api/remote-workstations");
+  assert.equal(revoked.status, 401);
+  assert.equal((await revoked.json()).errorCode, "ECS_AUTH_REQUIRED");
+  assert.deepEqual(received, [`Bearer ${token}`]);
+});
+
 test("远端配置相对主配置解析，配置无效时本机任务入口仍可用", async t => {
   const config = await fixture(t);
   const directory = dirname(config.databasePath);
