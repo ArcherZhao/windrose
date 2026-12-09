@@ -32,6 +32,8 @@
       "apiKeyEnv": "WINDROSE_DREAM_API_KEY",
       "reviewProjectIds": [],
       "autoApproveProjectIds": [],
+      "autoApproveRevised": false,
+      "autoDismissDuplicates": false,
       "autoApproveDailyLimit": 12
     }
   },

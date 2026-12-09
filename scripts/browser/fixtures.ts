@@ -79,10 +79,12 @@ type Workstation = {
 
 export const test = base.extend<{
   workstationMode: WorkstationMode;
+  autoDismissDuplicates: boolean;
   workstation: Workstation;
 }, { browserBuild: string }>({
   serviceWorkers: "block",
   workstationMode: ["default", { option: true }],
+  autoDismissDuplicates: [false, { option: true }],
   browserBuild: [async ({}, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-build-"));
     try {
@@ -92,7 +94,7 @@ export const test = base.extend<{
       await rm(directory, { recursive: true, force: true });
     }
   }, { scope: "worker" }],
-  workstation: async ({ browserBuild, workstationMode }, use) => {
+  workstation: async ({ browserBuild, workstationMode, autoDismissDuplicates }, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-db-"));
     const databasePath = join(directory, "tasks.sqlite");
     const memoryRoot = join(directory, "memory");
@@ -103,7 +105,13 @@ export const test = base.extend<{
     const defaultToolFixture = workstationMode === "default-tool";
     const switchToolFixture = workstationMode === "switch-tool";
     const memoryRecovery = workstationMode === "memory-recovery";
-    const memory = { enabled: workstationMode === "memory" || memoryRecovery, root: memoryRoot };
+    const memory = {
+      enabled: workstationMode === "memory" || memoryRecovery,
+      root: memoryRoot,
+      ...(autoDismissDuplicates ? { dreaming: {
+        enabled: true, reviewProjectIds: [projectId], autoApproveProjectIds: [projectId], autoDismissDuplicates,
+      } } : {}),
+    };
     let executions = 0;
     let sessionDelivery = Promise.withResolvers<void>();
     let app: ReturnType<typeof createApp> | undefined;

@@ -6,6 +6,8 @@ export type DreamingConfig = {
   baseUrl: string; model: string; apiKeyEnv: string;
   reviewProjectIds: string[];
   autoApproveProjectIds: string[];
+  autoApproveRevised: boolean;
+  autoDismissDuplicates: boolean;
   autoApproveDailyLimit: number;
 };
 export type MemoryConfig = {
@@ -100,6 +102,8 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
       apiKeyEnv,
       reviewProjectIds,
       autoApproveProjectIds,
+      autoApproveRevised: boolean(dreaming.autoApproveRevised, false, "memory.dreaming.autoApproveRevised"),
+      autoDismissDuplicates: boolean(dreaming.autoDismissDuplicates, false, "memory.dreaming.autoDismissDuplicates"),
       autoApproveDailyLimit: number(dreaming.autoApproveDailyLimit, 12, 1, 100, "memory.dreaming.autoApproveDailyLimit", true),
     },
   };

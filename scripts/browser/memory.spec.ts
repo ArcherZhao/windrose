@@ -465,6 +465,7 @@ test("自动入库可查证据、普通编辑、显式背书及标为过时", as
   const inboxTab = page.getByRole("button", { name: "待审收件箱", exact: true });
   await inboxTab.click();
   const recent = page.getByRole("region", { name: "近期自动入库" });
+  await expect(page.getByText(/已自动清理重复提案/)).toHaveCount(0);
   const editable = recent.getByRole("listitem").filter({ hasText: editEntry.title });
   await expect(editable).toContainText("浏览器项目");
   await expect(editable).toContainText(reason);
@@ -502,6 +503,35 @@ test("自动入库可查证据、普通编辑、显式背书及标为过时", as
   await retired.getByRole("button", { name: "标为过时" }).click();
   await expect(retired).toHaveCount(0);
   expect(await readFile(join(projectRoot, "facts", `${retiredEntry.id}.md`), "utf8")).toContain("status: superseded");
+});
+
+test.describe("自动清理重复提案", () => {
+  test.use({ autoDismissDuplicates: true });
+
+  test("收件箱折叠显示自动清理数，人工驳回不计入", async ({ page, workstation }) => {
+    await page.goto(`${workstation.origin}/?memory`);
+    await page.getByRole("button", { name: "待审收件箱", exact: true }).click();
+    const inbox = page.getByRole("region", { name: "待审收件箱" });
+    const summary = inbox.getByText(/已自动清理重复提案 \d+ 条/);
+    await expect(summary).toHaveText("已自动清理重复提案 0 条");
+
+    const db = new DatabaseSync(workstation.databasePath);
+    try {
+      const insert = db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, 'reject', ?, ?, ?)");
+      const now = new Date().toISOString();
+      insert.run("duplicate-proposal", "dream-auto", "auto:duplicate-proposal:fixture", now);
+      insert.run("human-rejection", "owner", "human-request", now);
+    } finally { db.close(); }
+
+    const refresh = page.waitForResponse(response => new URL(response.url()).pathname === "/api/bootstrap" && response.ok());
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    expect((await (await refresh).json()).memory.inboxCount).toBe(0);
+    await expect(summary).toHaveText("已自动清理重复提案 1 条");
+    const description = inbox.getByText("仅清理了与同项目已有有效记忆完全重复的提案。");
+    await expect(description).toBeHidden();
+    await summary.click();
+    await expect(description).toBeVisible();
+  });
 });
 
 test("维护页标明自动准入意图并可保留现状结清", async ({ page, request, workstation }) => {

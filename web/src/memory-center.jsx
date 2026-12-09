@@ -477,9 +477,10 @@ function RecentAutoAdmissions({ items, access, writable, changed, openFile }) {
   </section>;
 }
 
-function MemoryInbox({ access, writable, revision, inboxCount, changed, selectedProposal, openFile }) {
-  const inbox = useMemoryResource(access.api, "/api/memory/inbox", `${revision}:${inboxCount}`, { keepPrevious: true });
+function MemoryInbox({ access, writable, revision, inboxCount, inboxDecisionRevision, changed, selectedProposal, openFile }) {
+  const inbox = useMemoryResource(access.api, "/api/memory/inbox", `${revision}:${inboxCount}:${inboxDecisionRevision}`, { keepPrevious: true });
   const items = inbox?.data?.proposals ?? inbox?.data?.items ?? [];
+  const automaticDuplicates = inbox?.data?.autoDismissedDuplicates;
   const missingSelected = Boolean(selectedProposal && inbox?.data && !items.some(item => item.proposalId === selectedProposal));
   const decided = useMemoryResource(access.api, missingSelected
     ? `/api/memory/inbox?${new URLSearchParams({ proposalId: selectedProposal })}` : null, revision);
@@ -505,6 +506,10 @@ function MemoryInbox({ access, writable, revision, inboxCount, changed, selected
     {ordered.length > 0 && <ul className="memory-inbox-list">{ordered.map(item => <li key={`${item.proposalId}:${item.etag}`}>
       <InboxProposal item={item} access={access} writable={writable} revision={revision} changed={changed} selected={selectedProposal} />
     </li>)}</ul>}
+    {typeof automaticDuplicates === "number" && <details>
+      <summary>已自动清理重复提案 {automaticDuplicates} 条</summary>
+      <p className="muted">仅清理了与同项目已有有效记忆完全重复的提案。</p>
+    </details>}
   </section>
     <RecentAutoAdmissions items={inbox?.data?.recentAutoAdmissions ?? []} access={access} writable={writable}
       changed={changed} openFile={openFile} />
@@ -705,7 +710,7 @@ const sections = {
   maintenance: "索引与维护",
 };
 
-export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemoryChange, selectedProposal }) {
+export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, inboxDecisionRevision, onMemoryChange, selectedProposal }) {
   const [view, setView] = useState(() => {
     const tab = selectedProposal ? "inbox" : "files";
     return { tab, visited: new Set([tab]) };
@@ -756,7 +761,7 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, onMemo
           if (opened) showTab("files");
         }} /></div>}
       {visited.has("inbox") && <div hidden={tab !== "inbox"}><MemoryInbox access={memoryAccess} writable={writable}
-        revision={revision} inboxCount={inboxCount} changed={changed} selectedProposal={selectedProposal} openFile={file => {
+        revision={revision} inboxCount={inboxCount} inboxDecisionRevision={inboxDecisionRevision} changed={changed} selectedProposal={selectedProposal} openFile={file => {
           setFileRequest(file);
           setView(previous => previous.visited.has("files") ? previous : { ...previous, visited: new Set([...previous.visited, "files"]) });
         }} /></div>}

@@ -4,13 +4,14 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { stringify } from "yaml";
 import { RequestError } from "../server/request-error.ts";
 import type { DreamingConfig } from "./config.ts";
-import { autoApprovalComparisonsCurrent, autoApprovalContent, eligibleAutoApproval } from "./dream-auto-approve.ts";
-import { reviewDreamProposal, type DreamReview, type ReadyReview } from "./dream-review.ts";
+import { autoApprovalComparisonsCurrent, autoApprovalContent, eligibleAutoApproval, isAutoApprovalRecord,
+  sameAutoRevisionMetadata } from "./dream-auto-approve.ts";
+import { reviewDreamProposal, sameReviewContent, type DreamReview, type ReadyReview } from "./dream-review.ts";
 import { Dreamer, dreamRetryInterval, type DreamProposal, type DreamSourceEvidence } from "./dreamer.ts";
 import { isRetryableDreamingError, type requestDream } from "./dreamer-runner.ts";
 import { listMemoryDirectories, listMemoryFiles, memoryPath, memoryReadByteLimit, readMemoryFile, readMemoryMarkdownHeader } from "./fs-store.ts";
 import { projectRegistrationConflicts } from "./legacy-migration.ts";
-import { intentionsPath as intentPath, memoryFileCanChangeScope, memoryMarkdownPath, parseIntention, parseIntentions,
+import { ineffectiveness, intentionsPath as intentPath, memoryFileCanChangeScope, memoryMarkdownPath, parseIntention, parseIntentions,
   parseMemoryMarkdown, parseMemoryScope, parseMemoryYaml, replaceIntention, splitMemoryMarkdown, validEvidenceRef } from "./markdown-store.ts";
 import { checkProjectIdentity } from "./project-key.ts";
 import { checkedPath, readBytes, rootOwner, uuidV4, withRootOwner, type WriteIdentity } from "./root-owner.ts";
@@ -38,10 +39,13 @@ type WriteOptions = {
     evidence: (ref: string, project: ProjectIdentity, allowedProjects?: ReadonlySet<string>) =>
       { text: string; projectId: string; projectName: string } | undefined;
     candidates: (project: ProjectIdentity, proposal: MemoryItem, relatedOnly?: boolean) => MemoryItem[];
+    duplicateLookup?: (project: ProjectIdentity) => (proposal: MemoryItem) => MemoryItem | undefined;
   };
 };
 type Input = Record<string, unknown>;
-type StoredReview = (DreamReview & { autoUpgrade?: "failed" | { retryAt: number } }) |
+type AutoRevisionReview = { status: "attempted" } | { status: "ready"; model: string; result: ReadyReview };
+type StoredReadyReview = ReadyReview & { autoUpgrade?: "failed" | { retryAt: number }; autoRevision?: AutoRevisionReview };
+type StoredReview = StoredReadyReview | Exclude<DreamReview, ReadyReview> |
   { status: "pending"; retryAt: number };
 type SavedReview = { model: string; raw: string; result: StoredReview };
 type InboxItem = NonNullable<ReturnType<typeof inboxRecord>>;
@@ -90,6 +94,15 @@ function approvedContent(path: string, content: string) {
     throw invalid("Dreaming 提案必须保留工具来源、有效证据与信念度上限");
   }
   return item;
+}
+
+function automaticRevision(original: MemoryItem, content: string) {
+  try {
+    const revised = approvedContent(original.path, content);
+    if (sameAutoRevisionMetadata(original, revised)) return revised;
+  } catch (error) {
+    if (!(error instanceof RequestError && error.errorCode === "MEMORY_CONTENT_INVALID")) throw error;
+  }
 }
 
 function inboxRecord(root: string, id: string) {
@@ -232,6 +245,11 @@ export class MemoryWriteService {
     } catch { return false; }
   }
 
+  get autoDismissDuplicatesEnabled() {
+    return this.options.dreaming.enabled && this.options.dreaming.autoDismissDuplicates && this.autoProjects.size > 0 &&
+      Boolean(this.options.review?.duplicateLookup) && this.writable;
+  }
+
   private own<T>(action: (root: string, rootUuid: string) => T): T {
     if (this.options.readOnly) throw new RequestError(403, "记忆根为只读", "MEMORY_READ_ONLY");
     return withRootOwner(this.options.root, this.options.identity, action);
@@ -351,33 +369,57 @@ export class MemoryWriteService {
       if (!reviews.has(item)) reviews.set(item, this.savedReview(item));
       return reviews.get(item);
     };
-    if (!this.autoAdmitOne(signal, projects, pending, getReview)) await this.reviewOne(signal, projects, pending, getReview);
+    if (await this.autoAdmitOne(signal, projects, pending, getReview)) return;
+    if (this.dismissDuplicateOne(signal, projects, pending)) return;
+    await this.reviewOne(signal, projects, pending, getReview);
   }
 
-  private autoAdmitOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>,
+  private attemptedAutoRequests() {
+    return this.options.db.prepare(`
+      SELECT 1 FROM memory_write_intents WHERE actor = '${dreamAutoActor}' AND request_id = ?
+      UNION ALL SELECT 1 FROM command_receipts WHERE actor = '${dreamAutoActor}' AND request_id = ? LIMIT 1`);
+  }
+
+  private async autoAdmitOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>,
     pending: InboxItem[], getReview: (item: InboxItem) => SavedReview | undefined) {
     if (!this.autoProjects.size || this.intents.autoApprovalQuotaFull(this.options.dreaming.autoApproveDailyLimit)) return false;
-    const attempted = this.options.db.prepare(`
-      SELECT 1 FROM memory_write_intents WHERE actor = ? AND request_id = ?
-      UNION ALL SELECT 1 FROM command_receipts WHERE actor = ? AND request_id = ? LIMIT 1`);
+    const attempted = this.attemptedAutoRequests();
     for (const item of pending) {
       if (signal.aborted) return false;
       const saved = getReview(item);
       if (!saved || saved.result.status !== "ready" || !saved.result.riskTier ||
           this.rejectedAutoReviews.get(item) === saved.raw) continue;
-      const review = saved.result;
+      const second = saved.result.autoRevision;
+      if (second?.status === "attempted") continue;
       const requestId = autoRequestId(item);
-      if (attempted.get(dreamAutoActor, requestId, dreamAutoActor, requestId)) continue;
-      if (!eligibleAutoApproval(approvedContent(item.path, item.content), review)) {
+      if (attempted.get(requestId, requestId)) continue;
+      const project = projects.get(item.projectKey)!;
+      let proposal = approvedContent(item.path, item.content);
+      let review: ReadyReview = saved.result;
+      let model = saved.model;
+      if (this.options.dreaming.autoApproveRevised && review.recommendation === "revise" &&
+          review.suggestedContent && isAutoApprovalRecord(proposal) && item.expectedTargetEtag === null) {
+        const revised = automaticRevision(proposal, review.suggestedContent);
+        if (!revised) {
+          this.rejectedAutoReviews.set(item, saved.raw);
+          continue;
+        }
+        if (!second) {
+          if (await this.reviewRevision(signal, item, project, saved, saved.result, revised)) return true;
+          continue;
+        }
+        ({ result: review, model } = second);
+        proposal = revised;
+      }
+      if (!eligibleAutoApproval(proposal, review)) {
         this.rejectedAutoReviews.set(item, saved.raw);
         continue;
       }
-      const project = projects.get(item.projectKey)!;
       let result: ReturnType<MemoryWriteService["admitReady"]>;
       try {
         if (!this.authorizedEvidence(item, project)) continue;
         result = this.own((root, rootUuid) =>
-          this.admitReady(root, rootUuid, signal, item, project, review, saved, requestId));
+          this.admitReady(root, rootUuid, signal, item, project, proposal, review, model, saved.raw, requestId));
       } catch (error) {
         if (error instanceof RequestError && error.errorCode === "MEMORY_RESOURCE_RESERVED") continue;
         throw error;
@@ -396,20 +438,55 @@ export class MemoryWriteService {
     for (const ref of item.evidenceRefs) {
       const record = this.options.review!.evidence(ref, project, this.autoProjects);
       if (!record || !this.autoProjects.has(record.projectId)) return;
-      evidence.push(record);
+      evidence.push({ ref, ...record });
     }
     return evidence;
   }
 
-  private admitReady(root: string, rootUuid: string, signal: AbortSignal, item: InboxItem,
-    project: ProjectIdentity, review: ReadyReview, saved: SavedReview, requestId: string) {
+  private currentAutoProposal(root: string, signal: AbortSignal, item: InboxItem, project: ProjectIdentity) {
     if (signal.aborted || this.decision(item.proposalId)) return;
     const current = inboxRecord(root, item.proposalId);
-    if (current?.etag !== item.etag || current.sourceWorkstationUuid !== this.options.identity.workstationUuid ||
-        current.expectedTargetEtag !== null) return;
+    if (current?.etag !== item.etag || current.sourceWorkstationUuid !== this.options.identity.workstationUuid) return;
     const verified = checkProjectIdentity(root, project);
-    if (!verified.exists || !verified.valid) return;
-    const proposal = approvedContent(current.path, current.content);
+    if (!verified.metadataEtag) return;
+    return { current, metadataEtag: verified.metadataEtag };
+  }
+
+  private async reviewRevision(signal: AbortSignal, item: InboxItem, project: ProjectIdentity, saved: SavedReview,
+    first: StoredReadyReview, revised: MemoryItem) {
+    const root = this.options.root;
+    if (!this.currentAutoProposal(root, signal, item, project)) return false;
+    const evidence = this.authorizedEvidence(item, project);
+    if (!evidence) return false;
+    const store = this.options.db.prepare(`UPDATE memory_dream_reviews SET result = ?
+      WHERE source_workstation_uuid = ? AND proposal_id = ? AND proposal_etag = ? AND result = ?`);
+    const update = (autoRevision: AutoRevisionReview, raw: string) => {
+      const result = JSON.stringify({ ...first, autoRevision });
+      const updated = store.run(result, item.sourceWorkstationUuid, item.proposalId, item.etag, raw);
+      return updated.changes ? result : undefined;
+    };
+    // Persist the attempt before calling the model so a restart cannot repeat the second review.
+    const attempted = update({ status: "attempted" }, saved.raw);
+    if (!attempted) return false;
+    const config = this.options.dreaming;
+    const model = config.model;
+    let result: ReadyReview;
+    try {
+      result = await reviewDreamProposal(config, revised, evidence, this.options.review!.candidates(project, revised), signal);
+    } catch {
+      // The original review stays available for a human when the second review fails or is interrupted.
+      return true;
+    }
+    if (this.writable && this.currentAutoProposal(root, signal, item, project)) {
+      update({ status: "ready", model, result }, attempted);
+    }
+    return true;
+  }
+
+  private admitReady(root: string, rootUuid: string, signal: AbortSignal, item: InboxItem, project: ProjectIdentity,
+    proposal: MemoryItem, review: ReadyReview, model: string, raw: string, requestId: string) {
+    const current = this.currentAutoProposal(root, signal, item, project)?.current;
+    if (!current || current.expectedTargetEtag !== null) return;
     const source = this.options.review!;
     const evidence = this.authorizedEvidence(current, project);
     if (!evidence) return;
@@ -417,10 +494,10 @@ export class MemoryWriteService {
     const singleSource = firstSource && evidence.every(record => record.projectId === firstSource.projectId) ? firstSource : undefined;
     const related = source.candidates(project, proposal, true);
     if (!autoApprovalComparisonsCurrent(proposal, review, related, path => comparisonFileEtag(root, path))) {
-      this.rejectedAutoReviews.set(item, saved.raw);
+      this.rejectedAutoReviews.set(item, raw);
       return;
     }
-    const input = { decision: "approve", content: autoApprovalContent(proposal, saved.model),
+    const input = { decision: "approve", content: autoApprovalContent(proposal, model),
       expectedProposalEtag: current.etag, expectedTargetEtag: null };
     const digest = requestDigest(`/internal/memory/dream/auto/${item.proposalId}`, input);
     return this.intents.run(dreamAutoActor, requestId, digest, "decide", root, rootUuid, () => {
@@ -429,9 +506,58 @@ export class MemoryWriteService {
       // Keep the reviewed comparison versions bound to the write plan during recovery.
       const guards = review.compared!.map(({ path, etag: expectedEtag }) => ({ path, expectedEtag }));
       return { ...target, file: { ...target.file, createOnly: true }, guards: [...target.guards ?? [], ...guards],
-        receipt: { status: 200, body: { ...target.receipt.body, proposalEtag: item.etag,
+        receipt: { status: 200, body: { ...target.receipt.body, proposalEtag: item.etag, reviewReason: review.reason,
           ...(singleSource ? { sourceProjectId: singleSource.projectId, projectName: singleSource.projectName } : {}) } } };
     }, undefined, { dailyLimit: this.options.dreaming.autoApproveDailyLimit });
+  }
+
+  private dismissDuplicateOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>, pending: InboxItem[]) {
+    if (!this.autoDismissDuplicatesEnabled) return false;
+    const attempted = this.attemptedAutoRequests();
+    const duplicateLookup = this.options.review!.duplicateLookup!;
+    const lookupByProject = new Map<string, ReturnType<typeof duplicateLookup>>();
+    for (const item of pending) {
+      if (signal.aborted) return false;
+      if (item.expectedTargetEtag !== null) continue;
+      const requestId = autoRequestId(item);
+      if (attempted.get(requestId, requestId)) continue;
+      const project = projects.get(item.projectKey)!;
+      const proposal = approvedContent(item.path, item.content);
+      let lookup = lookupByProject.get(project.key);
+      if (!lookup) {
+        lookup = duplicateLookup(project);
+        lookupByProject.set(project.key, lookup);
+      }
+      const candidate = lookup(proposal);
+      if (!candidate || memoryMarkdownPath(candidate.path)?.kind !== "record") continue;
+      if (!this.authorizedEvidence(item, project)) continue;
+      try {
+        const result = this.own((root, rootUuid) => {
+          const verified = this.currentAutoProposal(root, signal, item, project);
+          if (!verified) return;
+          let current;
+          try { current = readMemoryFile(root, candidate.path); }
+          catch { return; }
+          if (!current || current.etag !== candidate.etag) return;
+          const duplicate = parseItems(candidate.path, current.content)[0];
+          if (ineffectiveness(duplicate, new Date().toISOString()) || !sameReviewContent(duplicate, proposal)) return;
+          const input = { decision: "reject", expectedProposalEtag: item.etag };
+          const digest = requestDigest(`/internal/memory/dream/duplicates/${item.proposalId}`, input);
+          return this.intents.run(dreamAutoActor, requestId, digest, "decide", root, rootUuid, () => {
+            const target = this.decide(root, item.proposalId, input);
+            return target && { ...target, guards: [
+              { path: `projects/${project.key}/project.meta.json`, expectedEtag: verified.metadataEtag },
+              { path: candidate.path, expectedEtag: current.etag, ...(duplicate.validUntil ? { validUntil: duplicate.validUntil } : {}) },
+            ] };
+          });
+        });
+        if (result && (result.status < 300 || result.body.errorCode === "MEMORY_WRITE_NEEDS_REVIEW")) return true;
+      } catch (error) {
+        if (!(error instanceof RequestError && ["MEMORY_RESOURCE_RESERVED", "MEMORY_PATH_INVALID", "MEMORY_CONTENT_INVALID",
+          "MEMORY_FILE_LIMIT"].includes(error.errorCode ?? ""))) throw error;
+      }
+    }
+    return false;
   }
 
   private async reviewOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>,
@@ -483,10 +609,22 @@ export class MemoryWriteService {
     return records.length - this.decisions(records).size;
   }
 
+  inboxDecisionRevision() {
+    const row = this.options.db.prepare("SELECT rowid AS revision FROM memory_inbox_decisions ORDER BY rowid DESC LIMIT 1").get();
+    return Number(row?.revision ?? 0);
+  }
+
+  autoDismissedDuplicatesCount() {
+    const row = this.options.db.prepare(`SELECT count(*) AS total FROM memory_inbox_decisions
+      WHERE actor = ? AND decision = 'reject'`).get(dreamAutoActor);
+    return Number(row?.total ?? 0);
+  }
+
   recentAutoAdmissions() {
     const rows = this.options.db.prepare(`SELECT decision.proposal_id AS id, decision.decided_at AS decidedAt,
         json_extract(receipt.body, '$.path') AS path, json_extract(receipt.body, '$.sourceProjectId') AS projectId,
-        json_extract(receipt.body, '$.projectName') AS projectName, json_extract(review.result, '$.reason') AS reviewReason
+        json_extract(receipt.body, '$.projectName') AS projectName,
+        coalesce(json_extract(receipt.body, '$.reviewReason'), json_extract(review.result, '$.reason')) AS reviewReason
       FROM memory_inbox_decisions AS decision
       JOIN command_receipts AS receipt ON receipt.actor = decision.actor AND receipt.request_id = decision.request_id
       LEFT JOIN memory_dream_reviews AS review ON review.source_workstation_uuid = ?
@@ -537,7 +675,8 @@ export class MemoryWriteService {
       if (!enabled) return { ...item, decision };
       const saved = this.savedReview(item)?.result;
       if (!saved || saved.status === "pending") return { ...item, decision, review: { status: "pending" as const } };
-      const { autoUpgrade: _autoUpgrade, ...review } = saved;
+      if (saved.status === "unavailable") return { ...item, decision, review: saved };
+      const { autoUpgrade: _autoUpgrade, autoRevision: _autoRevision, ...review } = saved;
       return { ...item, decision, review };
     }) };
   }

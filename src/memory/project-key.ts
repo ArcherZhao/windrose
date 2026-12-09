@@ -145,7 +145,9 @@ export function checkProjectIdentity(root: string, identity: ProjectIdentity) {
     }
     if (directory.isDirectory()) {
       const file = readMemoryFile(root, path + "/project.meta.json", projectMetadataByteLimit);
-      if (file && matchingProjectMetadata(file.content, identity.metadata)) return { exists: true, valid: true };
+      if (file && matchingProjectMetadata(file.content, identity.metadata)) {
+        return { exists: true, valid: true, metadataEtag: file.etag };
+      }
     }
   } catch {
     // A project with malformed or unsafe metadata cannot supply project-scoped content.

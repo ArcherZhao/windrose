@@ -2274,7 +2274,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
           <div className={`conversation${toolsPage || memoryPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
             {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
-              tasks={bootstrap.tasks ?? []} inboxCount={inboxCount}
+              tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
               : toolsPage ? bootstrap && <ToolCenter projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}

@@ -4,12 +4,13 @@ import { dirname, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { RequestError } from "../server/request-error.ts";
 import { writeTransaction } from "../server/storage/sqlite.ts";
-import { readMemoryFile } from "./fs-store.ts";
+import { listMemoryFiles, readMemoryFile } from "./fs-store.ts";
 import { verifyLegacyMigrationScope, type LegacyMigrationRecovery } from "./legacy-migration.ts";
 import { memoryFileCanChangeScope } from "./markdown-store.ts";
 import { matchingProjectMetadata } from "./project-key.ts";
 import { AtomicCreateConflict, atomicCreateText, atomicText, checkedPath, ensureBackupRoot, matchesMemoryRootProof,
-  readBytes, reconcileCreateStaging, removeText, uuidV4, type MemoryRootProof } from "./root-owner.ts";
+  memoryEntryExists, moveInboxRemoval, readBytes, reconcileCreateStaging, removeText, syncInboxRemoval, uuidV4,
+  type MemoryRootProof } from "./root-owner.ts";
 import type { ProjectIdentity } from "./types.ts";
 
 export type WriteReceipt = { status: number; body: Record<string, unknown> };
@@ -23,7 +24,7 @@ export const legacyMigrationOperation = "legacy-migration";
 export const dreamAutoActor = "dream-auto";
 type WriteReconciliation = { state: "settled"; receipt: WriteReceipt } |
   { state: "unconfirmed" | Extract<State, "pending" | "applying" | "needs_review"> };
-export type FileGuard = { path: string; expectedEtag: string | null; expectedDev?: string; expectedIno?: string };
+export type FileGuard = { path: string; expectedEtag: string | null; expectedDev?: string; expectedIno?: string; validUntil?: string };
 type DesiredFile = FileGuard & { content: string; createOnly?: boolean; stagingPath?: string };
 type InboxDecision = { proposalId: string; decision: "approve" | "reject" };
 export type WritePlan = {
@@ -34,6 +35,7 @@ export type WritePlan = {
   guards?: FileGuard[];
   priorScopesVerified?: true;
   remove?: FileGuard;
+  inboxRemovalPath?: string;
   clip?: ClipRecord;
   inbox?: InboxDecision;
   createLinkError?: string;
@@ -375,6 +377,60 @@ function desiredFiles(plan: WritePlan) {
   return [...(plan.metadata ?? []), ...(plan.file ? [plan.file] : []), ...(plan.files ?? [])];
 }
 
+function isDuplicateRemoval(actor: string, plan: WritePlan) {
+  return actor === dreamAutoActor && plan.inbox?.decision === "reject" && plan.remove !== undefined &&
+    !plan.file && !plan.files?.length && !plan.metadata?.length;
+}
+
+const inboxRemovalsDirectory = ".windrose-local/inbox-removals";
+const inboxRemovalFilename = /^([a-z0-9][a-z0-9_-]{0,95})\.([0-9a-f]{16})\.json$/u;
+const proposalEtagFormat = /^[0-9a-f]{64}$/u;
+
+function prepareDuplicateRemoval(plan: WritePlan): WritePlan {
+  const proposalId = plan.inbox!.proposalId;
+  const { expectedEtag: proposalEtag } = plan.remove!;
+  const name = `${proposalId}.${proposalEtag?.slice(0, 16)}.json`;
+  if (!proposalEtag || !proposalEtagFormat.test(proposalEtag) || !inboxRemovalFilename.test(name) ||
+      plan.remove!.path !== `inbox/${proposalId}.json` || !plan.guards?.length) {
+    throw new Error("自动驳回缺少原提案版本或核验条件");
+  }
+  const inboxRemovalPath = `${inboxRemovalsDirectory}/${name}`;
+  return { ...plan, inboxRemovalPath, resources: [...plan.resources, inboxRemovalPath],
+    receipt: { ...plan.receipt, body: { ...plan.receipt.body, proposalEtag } } };
+}
+
+type InboxRemovalStatus = "missing" | "matched" | "review";
+
+function inboxRemovalStatus(root: string, remove: FileGuard, receipt: string): InboxRemovalStatus {
+  try {
+    const etag = memoryEtag(root, receipt);
+    if (etag === null) return "missing";
+    return etag === remove.expectedEtag && !memoryEntryExists(root, remove.path) ? "matched" : "review";
+  } catch (error) {
+    if (fileConflict(error)) return "review";
+    throw error;
+  }
+}
+
+function confirmInboxRemoval(root: string, remove: FileGuard, receipt: string): InboxRemovalStatus {
+  const status = inboxRemovalStatus(root, remove, receipt);
+  if (status !== "matched") return status;
+  syncInboxRemoval(root, remove.path, receipt);
+  // An external sync may have restored the Inbox entry during the directory syncs.
+  return inboxRemovalStatus(root, remove, receipt);
+}
+
+function verifyDuplicateSource(root: string, plan: WritePlan) {
+  let state: ReturnType<typeof removalState>;
+  try { state = removalState(root, plan.remove); }
+  catch (error) {
+    if (fileConflict(error)) throw new UncertainWrite("重复提案在移除前变化");
+    throw error;
+  }
+  if (state === "changed") throw new UncertainWrite("重复提案在移除前变化");
+  return state === "expected" && validRemovalGuards(root, plan);
+}
+
 function applyPlan(root: string, backupRoot: string, row: IntentRow, plan: WritePlan): WriteReceipt {
   if (plan.clip) {
     const current = loadClips(root);
@@ -429,6 +485,7 @@ function clipCapacityConflict(error: unknown) {
 }
 
 function matchesFileGuard(root: string, file: FileGuard) {
+  if (file.validUntil && file.validUntil <= new Date().toISOString()) return false;
   if (file.expectedDev === undefined && file.expectedIno === undefined) return memoryEtag(root, file.path) === file.expectedEtag;
   try {
     const current = readMemoryFile(root, file.path);
@@ -440,6 +497,15 @@ function matchesFileGuard(root: string, file: FileGuard) {
 
 function validGuards(root: string, plan: WritePlan) {
   return (plan.guards ?? []).every(file => matchesFileGuard(root, file));
+}
+
+function validRemovalGuards(root: string, plan: WritePlan) {
+  try { return validGuards(root, plan); }
+  catch (error) {
+    if (fileConflict(error) || (error instanceof Error && "code" in error &&
+      (error.code === "EACCES" || error.code === "EPERM"))) return false;
+    throw error;
+  }
 }
 
 function validMigrationTargetGuards(root: string, plan: WritePlan) {
@@ -581,6 +647,40 @@ export class MemoryWriteIntents {
     }
   }
 
+  private applyDuplicateRemoval(root: string, row: IntentRow, plan: WritePlan) {
+    const { inboxRemovalPath, remove } = plan;
+    const needsReview = () => {
+      writeTransaction(this.db, () => changeState(this.db, row, "needs_review"));
+      return review(row.requestId);
+    };
+    const settleConflict = () => writeTransaction(this.db, () =>
+      finish(this.db, row, plan, conflict(row.requestId), "conflict"));
+    // Older intents did not record an atomic removal receipt and must be checked by a person.
+    if (!inboxRemovalPath || !remove) return needsReview();
+    try {
+      const proof = inboxRemovalStatus(root, remove, inboxRemovalPath);
+      if (proof === "review" || (row.state === "pending" && proof === "matched")) return needsReview();
+      if (proof === "missing") {
+        if (!verifyDuplicateSource(root, plan)) return settleConflict();
+        if (row.state === "pending") writeTransaction(this.db, () => changeState(this.db, row, "applying"));
+        const moved = moveInboxRemoval(root, remove.path, inboxRemovalPath, () => {
+          if (inboxRemovalStatus(root, remove, inboxRemovalPath) !== "missing") {
+            throw new UncertainWrite("重复提案移除凭据已存在");
+          }
+          return verifyDuplicateSource(root, plan);
+        });
+        if (!moved) return settleConflict();
+      }
+      const confirmed = confirmInboxRemoval(root, remove, inboxRemovalPath);
+      if (confirmed === "review") return needsReview();
+      if (confirmed === "missing") return settleConflict();
+      return writeTransaction(this.db, () => finish(this.db, row, plan, plan.receipt, "completed", "reject"));
+    } catch (error) {
+      if (!(error instanceof UncertainWrite) && !fileConflict(error)) throw error;
+      return needsReview();
+    }
+  }
+
   private apply(root: string, rootUuid: string, row: IntentRow) {
     this.requireOwner(row, rootUuid);
     if (row.state === "needs_review") return review(row.requestId);
@@ -592,6 +692,7 @@ export class MemoryWriteIntents {
       writeTransaction(this.db, () => changeState(this.db, row, "needs_review"));
       return review(row.requestId);
     }
+    if (isDuplicateRemoval(row.actor, plan)) return this.applyDuplicateRemoval(root, row, plan);
     let applying = row.state === "applying";
     try {
       this.reconcilePlanStaging(root, row, plan);
@@ -648,8 +749,10 @@ export class MemoryWriteIntents {
         const stagingKey = bytesHash(JSON.stringify([actor, requestId, file.path])).slice(0, 32);
         prepared = { ...prepared, file: { ...file, stagingPath: `.windrose-local/staging/${stagingKey}.tmp` } };
       }
+      const duplicateRemoval = prepared && isDuplicateRemoval(actor, prepared);
+      if (prepared && duplicateRemoval) prepared = prepareDuplicateRemoval(prepared);
       let acceptable = Boolean(prepared);
-      try { if (prepared) acceptable = verifyPending(root, prepared); }
+      try { if (prepared && !duplicateRemoval) acceptable = verifyPending(root, prepared); }
       catch (error) {
         if (fileConflict(error)) acceptable = false;
         else if (!(error instanceof UncertainWrite)) throw error;
@@ -722,6 +825,21 @@ export class MemoryWriteIntents {
     catch { /* Backup collection must never mask an already committed receipt. */ }
   }
 
+  private resolveDuplicateRemoval(root: string, actor: string, requestId: string, digest: string, row: IntentRow,
+    plan: WritePlan, resolution: "applied" | "keep_current") {
+    const { inboxRemovalPath, remove } = plan;
+    const confirmed = Boolean(inboxRemovalPath && remove && confirmInboxRemoval(root, remove, inboxRemovalPath) === "matched");
+    if (resolution === "applied" && !confirmed) {
+      throw new RequestError(409, "当前文件缺少已落盘效果", "MEMORY_INTENT_NOT_APPLIED");
+    }
+    return writeMemoryCommand(this.db, actor, requestId, digest, () => {
+      const originalReceipt = confirmed
+        ? finish(this.db, row, plan, plan.receipt, "completed", "reject")
+        : finish(this.db, row, plan, conflict(row.requestId), "conflict");
+      return { status: 200, body: { requestId, originalRequestId: row.requestId, resolution, originalReceipt } };
+    });
+  }
+
   resolve(actor: string, requestId: string, digest: string, original: string, resolution: "applied" | "keep_current",
     root: string, rootUuid: string, originalActor = actor) {
     const prior = priorReceipt(this.db, actor, requestId, digest);
@@ -730,6 +848,7 @@ export class MemoryWriteIntents {
     if (!row || row.state !== "needs_review") throw new RequestError(409, "没有该待核对的写操作", "MEMORY_INTENT_NOT_REVIEWABLE");
     this.requireOwner(row, rootUuid);
     const plan = JSON.parse(row.plan!) as WritePlan;
+    if (isDuplicateRemoval(row.actor, plan)) return this.resolveDuplicateRemoval(root, actor, requestId, digest, row, plan, resolution);
     const proof = plan.legacyMigrationRoot;
     if (row.operation === legacyMigrationOperation && proof &&
       (proof.rootUuid !== row.root || !matchesMemoryRootProof(root, proof))) {
@@ -782,6 +901,35 @@ export class MemoryWriteIntents {
     for (const row of rows) {
       try { this.apply(root, rootUuid, getIntent(this.db, String(row.actor), String(row.requestId))!); }
       catch (error) { onError(error); }
+    }
+    try { this.cleanupInboxRemovals(root, rootUuid, onError); }
+    catch (error) { onError(error); }
+  }
+
+  private cleanupInboxRemovals(root: string, rootUuid: string, onError: (error: unknown) => void) {
+    const names = listMemoryFiles(root, inboxRemovalsDirectory);
+    if (!names.length) return;
+    const completed = this.db.prepare(`SELECT json_extract(receipt.body, '$.proposalEtag') AS proposalEtag
+      FROM memory_write_intents AS intent
+      JOIN command_receipts AS receipt ON receipt.actor = intent.actor AND receipt.request_id = intent.request_id
+      WHERE intent.actor = ? AND intent.request_id = ? AND intent.db_uuid = ? AND intent.root = ?
+        AND intent.state = 'completed' AND intent.operation = 'decide'
+        AND receipt.status BETWEEN 200 AND 299 AND json_extract(receipt.body, '$.decision') = 'reject'
+        AND json_extract(receipt.body, '$.proposalId') = ?`);
+    for (const name of names) {
+      const match = inboxRemovalFilename.exec(name);
+      if (!match) continue;
+      const [, proposalId, etagPrefix] = match;
+      const requestId = `auto:${proposalId}:${etagPrefix}`;
+      const result = completed.get(dreamAutoActor, requestId, this.dbUuid, rootUuid, proposalId);
+      const etag = result?.proposalEtag;
+      if (typeof etag !== "string" || !proposalEtagFormat.test(etag) || !etag.startsWith(etagPrefix)) continue;
+      const path = `${inboxRemovalsDirectory}/${name}`;
+      try {
+        if (memoryEtag(root, path) === etag) removeText(checkedPath(root, path));
+      } catch (error) {
+        if (!fileConflict(error)) onError(error);
+      }
     }
   }
 

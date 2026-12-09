@@ -150,6 +150,36 @@ export function removeText(filename: string) {
   syncDir(dirname(filename));
 }
 
+export function memoryEntryExists(root: string, path: string) {
+  return lstatSync(filePath(root, path, false), { throwIfNoEntry: false }) !== undefined;
+}
+
+export function moveInboxRemoval(root: string, source: string, receipt: string, verify: () => boolean) {
+  const filename = filePath(root, source, false);
+  const privateFile = filePath(root, receipt, true);
+  // Retry the parent sync even if a previous attempt already created the directory.
+  syncDir(dirname(dirname(privateFile)));
+  if (!verify()) return false;
+  try { renameSync(filename, privateFile); }
+  catch (error) {
+    if (["EXDEV", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
+  return true;
+}
+
+export function syncInboxRemoval(root: string, source: string, receipt: string) {
+  syncDir(dirname(filePath(root, receipt, false)));
+  const directory = dirname(filePath(root, source, false));
+  try { syncDir(directory); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT" || directory !== resolve(root, "inbox") ||
+        lstatSync(directory, { throwIfNoEntry: false })) throw error;
+    // A checkout can remove the empty Inbox. Sync its absence without recreating it.
+    syncDir(root);
+  }
+}
+
 function git(root: string, args: string[]) {
   const result = readGit(root, args);
   if (result.status !== 0) throw new RequestError(409, "无法读取记忆仓库的 Git 本地状态", "MEMORY_OWNER_INVALID");

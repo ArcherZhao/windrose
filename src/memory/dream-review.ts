@@ -31,6 +31,10 @@ export function sameReviewContent(left: MemoryItem, right: MemoryItem) {
     left.title.trim() === right.title.trim() && bodyText(left) === bodyText(right);
 }
 
+export function reviewContentKey(item: MemoryItem) {
+  return JSON.stringify([item.scope, item.kind, item.title.trim(), bodyText(item)]);
+}
+
 function text(value: unknown, limit: number) {
   if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > limit) {
     throw new Error("审核建议文本无效");

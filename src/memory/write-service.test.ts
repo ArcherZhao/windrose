@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, truncateSync,
   symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { setImmediate as settle, setTimeout as sleep } from "node:timers/promises";
@@ -77,16 +79,22 @@ function record(id: string, ref?: string) {
 test("Dreaming 自动批准默认关闭，校验审核项目子集与日配额", () => {
   const defaults = readMemoryConfig(undefined, process.cwd()).dreaming;
   assert.deepEqual(defaults.autoApproveProjectIds, []);
+  assert.equal(defaults.autoApproveRevised, false);
+  assert.equal(defaults.autoDismissDuplicates, false);
   assert.equal(defaults.autoApproveDailyLimit, 12);
   const read = (dreaming: Record<string, unknown>) => readMemoryConfig({ dreaming }, process.cwd()).dreaming;
   assert.throws(() => read({ autoApproveProjectIds: ["a"] }), /reviewProjectIds/);
   assert.throws(() => read({ autoApproveDailyLimit: 0 }), /autoApproveDailyLimit/);
   assert.throws(() => read({ autoApproveDailyLimit: 3.5 }), /autoApproveDailyLimit/);
+  assert.throws(() => read({ autoApproveRevised: "true" }), /autoApproveRevised/);
+  assert.throws(() => read({ autoDismissDuplicates: 1 }), /autoDismissDuplicates/);
   assert.deepEqual(read({ reviewProjectIds: ["a"], autoApproveProjectIds: ["a", "a"] }).autoApproveProjectIds, ["a"]);
 });
 
 function seededDreamReview(f: ReturnType<typeof fixture>, id: string, projectIds: string[], {
-  title = "稳定的项目事实", legacy = false,
+  title = "稳定的项目事实", legacy = false, revise, recommendation = "approve", expectedTargetEtag = null,
+}: { title?: string; legacy?: boolean; revise?: (content: string) => string; recommendation?: "approve" | "defer";
+  expectedTargetEtag?: string | null;
 } = {}) {
   const { root, identity, db, project } = f;
   const path = `projects/${project.key}/facts/${id}.md`;
@@ -94,10 +102,11 @@ function seededDreamReview(f: ReturnType<typeof fixture>, id: string, projectIds
   const content = record(id, refs[0]).replace("evidence_refs:\n  - " + JSON.stringify(refs[0]),
     "evidence_refs: " + JSON.stringify(refs)).replace("# 项目事实", "# " + title);
   const proposal = JSON.stringify({ proposalId: id, sourceWorkstationUuid: identity.workstationUuid, path, content,
-    evidenceRefs: refs, expectedTargetEtag: null, createdAt: new Date().toISOString() });
+    evidenceRefs: refs, expectedTargetEtag, createdAt: new Date().toISOString() });
   mkdirSync(join(root, "inbox"), { recursive: true });
   writeFileSync(join(root, "inbox", `${id}.json`), proposal);
-  const review = { status: "ready", recommendation: "approve", reason: "原审核建议", createdAt: new Date().toISOString(),
+  const review = { status: "ready", recommendation: revise ? "revise" : recommendation, reason: "原审核建议", createdAt: new Date().toISOString(),
+    ...(revise ? { suggestedContent: revise(content) } : {}),
     ...(legacy ? {} : { riskTier: "low" }), citations: [{ claim: title, ref: refs[0] }], related: [], compared: [] };
   const etag = bytesHash(proposal);
   db.prepare("INSERT INTO memory_dream_reviews VALUES (?, ?, ?, 'old-model', ?)").run(identity.workstationUuid, id, etag, JSON.stringify(review));
@@ -335,6 +344,584 @@ test("Dreaming 旧版 ready 失败保留人工建议，新的审核补齐风险�
   assert.equal(writer.decision(bad.id), undefined);
   assert.deepEqual(reviewed, ["需要保留人工建议", "补齐风险分级"]);
 });
+
+test("Dreaming 修订稿二审只请求一次，保留初审并按二审模型和理由入库", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { root, db, open } = f;
+  const requests: { title: string; model: string }[] = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const { messages, model } = JSON.parse(Buffer.concat(chunks).toString());
+    const { proposal, evidence } = JSON.parse(messages[1].content);
+    requests.push({ title: proposal.title, model });
+    if (evidence.length !== 1 || evidence[0].text !== "可回读证据") {
+      response.writeHead(400).end();
+      return;
+    }
+    if (proposal.title === "二审暂时不可用") {
+      response.writeHead(503).end();
+      return;
+    }
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      recommendation: proposal.title === "模型复审搁置" ? "defer" : "approve",
+      riskTier: proposal.title === "模型复审标高" ? "high" : "low",
+      reason: "二审实际理由", citations: [{ claim: "可长期复用", evidence: 1 }],
+    }) } }] }));
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
+  const config = automaticDreamFixture(f);
+  config.dreaming.baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`;
+  const revise = (title: string) => (content: string) => content.replace("# 稳定的项目事实", `# ${title}`);
+  let writer = open(config);
+  writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+  const foreign = seededDreamReview(f, "a-foreign", ["project", "foreign"], { revise: revise("不许发送给二审") });
+  const tampered = seededDreamReview(f, "b-tampered", ["project"], {
+    revise: content => revise("已篡改标签")(content).replace("status: active", "status: active\ntags: [unexpected]"),
+  });
+  const failed = seededDreamReview(f, "c-failed", ["project"], { revise: revise("二审暂时不可用") });
+  const high = seededDreamReview(f, "d-high", ["project"], { revise: revise("模型复审标高") });
+  const deferred = seededDreamReview(f, "e-deferred", ["project"], { revise: revise("模型复审搁置") });
+  const allowed = seededDreamReview(f, "f-allowed", ["project"], { revise: revise("修订后可长期复用") });
+  writer.start();
+  const advance = async (time = 60_000) => {
+    t.mock.timers.tick(time);
+    await waitForDreamReview(writer, t.signal);
+  };
+  await advance(1_000);
+  assert.deepEqual(requests, []);
+  assert.deepEqual(writer.inbox(allowed.id).items[0]?.review, allowed.review);
+
+  await writer.close();
+  writer = open({ ...config, dreaming: { ...config.dreaming, autoApproveRevised: true } });
+  writer.start();
+  await advance(1_000);
+  await advance();
+  await advance();
+  await advance();
+  assert.deepEqual(requests, ["二审暂时不可用", "模型复审标高", "模型复审搁置", "修订后可长期复用"]
+    .map(title => ({ title, model: "new-model" })));
+  for (const candidate of [foreign, tampered, failed, high, deferred, allowed]) {
+    assert.deepEqual(writer.inbox(candidate.id).items[0]?.review, candidate.review);
+    assert.equal(writer.decision(candidate.id), undefined);
+  }
+
+  await writer.close();
+  writer = open({ ...config, dreaming: { ...config.dreaming, model: "after-restart", autoApproveRevised: true } });
+  writer.start();
+  await advance(1_000);
+  assert.equal(writer.decision(allowed.id)?.decision, "approve");
+  const stored = parseMemoryMarkdown(allowed.path, file(root, allowed.path));
+  assert.equal(stored.title, "修订后可长期复用");
+  assert.equal(stored.admittedModel, "new-model");
+  assert.equal(stored.confidence, 0.65);
+  assert.equal(stored.trust, "tool_output");
+  assert.equal(writer.recentAutoAdmissions()[0]?.reviewReason, "二审实际理由");
+  assert.equal(db.prepare("SELECT model FROM memory_dream_reviews WHERE proposal_id = ?").get(allowed.id)?.model, "old-model");
+  await advance();
+  assert.equal(requests.length, 4);
+});
+
+test("Dreaming 重复清理仅驳回已授权的有效重复提案，已有更新和未授权保留，配额用满仍执行", { timeout: 5_000 }, async t => {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { root, db, open, directory, database, store } = f;
+  const config = automaticDreamFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, directory), database), store);
+  t.after(() => memory.close());
+  let scans = 0;
+  const examinedEvidence: string[] = [];
+  const review = { ...config.review, evidence: (ref: string) => {
+    examinedEvidence.push(ref);
+    return config.review.evidence(ref);
+  }, duplicateLookup: (project: typeof f.project) => {
+    scans++;
+    return memory.duplicateLookup(project);
+  } };
+  let writer = open({ ...config, review });
+  const base = record("anchor");
+  assert.equal(writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: base }).status, 201);
+  // Human-managed notes can exceed the Inbox size limit. Trailing whitespace leaves deterministic content equal.
+  const anchor = base + " ".repeat(264 * 1024);
+  writeFileSync(join(root, projectPath), anchor);
+  const stalePath = `projects/${f.project.key}/facts/stale.md`;
+  assert.equal(writer.execute(actor, "old-anchor", items, { path: stalePath, expectedEtag: null,
+    content: record("expired").replace("# 项目事实", "# 已过有效期").replace("status: active", "status: active\nvalid_until: 2026-12-04T00:00:00.000Z") }).status, 201);
+  const fill = seededDreamReview(f, "fill-quota", ["project"], { title: "另外一条事实" });
+  const wrongText = seededDreamReview(f, "a-different", ["project"], { title: "相似但不同", recommendation: "defer" });
+  const inactive = seededDreamReview(f, "b-stale", ["project"], { title: "已过有效期", recommendation: "defer" });
+  const unauthorized = seededDreamReview(f, "c-foreign", ["project", "foreign"], { title: "项目事实", recommendation: "defer" });
+  const update = seededDreamReview(f, "d-update", ["project"], { title: "项目事实", recommendation: "defer",
+    expectedTargetEtag: bytesHash(anchor) });
+  const duplicate = seededDreamReview(f, "e-duplicate", ["project"], { title: "项目事实", recommendation: "defer" });
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(writer.decision(fill.id)?.decision, "approve");
+  assert.equal(writer.autoDismissDuplicatesEnabled, false);
+  assert.equal(writer.decision(duplicate.id), undefined);
+  assert.equal(scans, 0);
+
+  await writer.close();
+  examinedEvidence.length = 0;
+  writer = open({ ...config, review, dreaming: { ...config.dreaming, autoDismissDuplicates: true } });
+  writer.start();
+  t.mock.timers.tick(1_000);
+  await waitForDreamReview(writer, t.signal);
+  assert.equal(scans, 1);
+  assert.deepEqual(examinedEvidence, [unauthorized.review.citations[0].ref,
+    `wr://${f.identity.workstationUuid}/result/foreign#chars=0-2`, duplicate.review.citations[0].ref]);
+  assert.equal(writer.autoDismissDuplicatesEnabled, true);
+  assert.equal(writer.autoDismissedDuplicatesCount(), 1);
+  assert.equal(writer.decision(duplicate.id)?.decision, "reject");
+  assert.equal(writer.inbox(duplicate.id).items.length, 0);
+  assert.equal(file(root, projectPath), anchor);
+  assert.equal(existsSync(join(root, duplicate.path)), false);
+  assert.deepEqual(db.prepare("SELECT request_id FROM memory_auto_approve_quota").all().map(row => row.request_id), [fill.requestId]);
+  for (const candidate of [wrongText, inactive, unauthorized, update]) {
+    assert.equal(writer.inbox(candidate.id).items.length, 1);
+    assert.equal(writer.decision(candidate.id), undefined);
+  }
+});
+
+for (const changed of ["对照已到期", "项目身份已变化", "对照不可读取", "原提案与对照均不可读取"]) {
+  const inaccessible = changed.endsWith("不可读取");
+  test(`Dreaming 恢复重复驳回时${changed}，保留原提案且不计入清理`, {
+    timeout: 5_000, skip: inaccessible && (process.platform === "win32" || process.getuid?.() === 0),
+  }, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+    const f = fixture(t);
+    const { root, db, open, directory, database, store } = f;
+    const config = automaticDreamFixture(f);
+    config.dreaming.autoDismissDuplicates = true;
+    const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, directory), database), store);
+    t.after(() => memory.close());
+    const errors: unknown[] = [];
+    const options = { ...config, onError: (error: unknown) => errors.push(error),
+      review: { ...config.review, duplicateLookup: (project: typeof f.project) => memory.duplicateLookup(project) } };
+    let writer = open(options);
+    const anchor = record("anchor").replace("status: active", "status: active\nvalid_until: 2026-12-05T00:01:00.000Z");
+    assert.equal(writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: anchor }).status, 201);
+    const duplicate = seededDreamReview(f, "duplicate", ["project"], { title: "项目事实", recommendation: "defer" });
+    db.exec(`CREATE TRIGGER hold_duplicate BEFORE UPDATE OF state ON memory_write_intents
+      WHEN NEW.request_id = '${duplicate.requestId}' AND NEW.state = 'applying'
+      BEGIN SELECT RAISE(ABORT, 'interrupted before removal'); END;`);
+    writer.start();
+    t.mock.timers.tick(1_000);
+    await waitForDreamReview(writer, t.signal);
+    assert.equal(db.prepare("SELECT state FROM memory_write_intents WHERE request_id = ?").get(duplicate.requestId)?.state, "pending");
+    assert.equal(errors.length, 1);
+
+    await writer.close();
+    db.exec("DROP TRIGGER hold_duplicate");
+    const inboxFilename = join(root, "inbox", `${duplicate.id}.json`);
+    const anchorFilename = join(root, projectPath);
+    const inboxInaccessible = changed === "原提案与对照均不可读取";
+    if (changed === "项目身份已变化") {
+      // Persisted crash boundary after the state transition, before the guarded Inbox removal.
+      db.prepare("UPDATE memory_write_intents SET state = 'applying' WHERE request_id = ?").run(duplicate.requestId);
+      writeFileSync(join(root, "projects", f.project.key, "project.meta.json"), "{}");
+    } else if (inaccessible) {
+      chmodSync(anchorFilename, 0o000);
+      assert.throws(() => readFileSync(anchorFilename), { code: "EACCES" });
+      if (inboxInaccessible) {
+        chmodSync(inboxFilename, 0o000);
+        assert.throws(() => readFileSync(inboxFilename), { code: "EACCES" });
+      }
+    } else {
+      t.mock.timers.tick(60_000);
+    }
+    writer = open(options);
+    writer.start();
+    assert.equal(db.prepare("SELECT state FROM memory_write_intents WHERE request_id = ?").get(duplicate.requestId)?.state,
+      inboxInaccessible ? "pending" : "conflict");
+    assert.equal(db.prepare("SELECT count(*) AS count FROM memory_write_resources WHERE request_id = ?")
+      .get(duplicate.requestId)?.count, inboxInaccessible ? 3 : 0);
+    assert.deepEqual(errors.map(error => (error as NodeJS.ErrnoException).code),
+      inboxInaccessible ? ["ERR_SQLITE_ERROR", "EACCES"] : ["ERR_SQLITE_ERROR"]);
+    if (inboxInaccessible) chmodSync(inboxFilename, 0o600);
+    if (inaccessible) chmodSync(anchorFilename, 0o600);
+    assert.equal(writer.autoDismissedDuplicatesCount(), 0);
+    assert.equal(writer.inbox(duplicate.id).items.length, 1);
+    assert.equal(file(root, projectPath), anchor);
+  });
+}
+
+for (const removal of ["外部移走", "后台已移除", "人工结清缺少凭据"]) {
+  test(`Dreaming 重复驳回恢复核验私有移除凭据：${removal}`, { timeout: 5_000 }, async t => {
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+    const f = fixture(t);
+    const { root, db, open, directory, database, store } = f;
+    const config = automaticDreamFixture(f);
+    config.dreaming.autoDismissDuplicates = true;
+    const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, directory), database), store);
+    t.after(() => memory.close());
+    const errors: unknown[] = [];
+    const options = { ...config, onError: (error: unknown) => errors.push(error),
+      review: { ...config.review, duplicateLookup: (project: typeof f.project) => memory.duplicateLookup(project) } };
+    let writer = open(options);
+    assert.equal(writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("anchor") }).status, 201);
+    const duplicate = seededDreamReview(f, "duplicate", ["project"], { title: "项目事实", recommendation: "defer" });
+    assert.equal(writer.inboxDecisionRevision(), 0);
+    const automatic = removal === "后台已移除";
+    const inboxFilename = join(root, "inbox", `${duplicate.id}.json`);
+    const proofFilename = join(root, ".windrose-local", "inbox-removals", `${duplicate.id}.${duplicate.etag.slice(0, 16)}.json`);
+    const movedFilename = join(directory, "moved-proposal.json");
+    if (automatic) {
+      abortReceipt(db, duplicate.requestId);
+    } else {
+      db.exec(`CREATE TRIGGER hold_receipt BEFORE UPDATE OF state ON memory_write_intents
+        WHEN NEW.request_id = '${duplicate.requestId}' AND NEW.state = 'applying'
+        BEGIN SELECT RAISE(ABORT, 'interrupted before removal'); END;`);
+    }
+    writer.start();
+    t.mock.timers.tick(1_000);
+    await waitForDreamReview(writer, t.signal);
+    assert.equal(errors.length, 1);
+    assert.equal(writer.inboxDecisionRevision(), 0);
+    assert.equal(existsSync(inboxFilename), !automatic);
+    assert.equal(existsSync(proofFilename), automatic);
+    if (automatic) assert.equal(bytesHash(readFileSync(proofFilename, "utf8")), duplicate.etag);
+    assert.equal(db.prepare("SELECT state FROM memory_write_intents WHERE request_id = ?").get(duplicate.requestId)?.state,
+      automatic ? "applying" : "pending");
+    await writer.close();
+    db.exec("DROP TRIGGER hold_receipt");
+    if (!automatic) {
+      renameSync(inboxFilename, movedFilename);
+      // Restore the durable state after the transition and before the first removal action.
+      db.prepare("UPDATE memory_write_intents SET state = ? WHERE request_id = ?")
+        .run(removal === "外部移走" ? "applying" : "needs_review", duplicate.requestId);
+    }
+    writeFileSync(join(root, projectPath), record("anchor").replace("# 项目事实", "# 对照后来已改变"));
+
+    writer = open(options);
+    writer.start({ dream: false });
+    if (removal === "人工结清缺少凭据") {
+      const resolve = `/api/memory/write-intents/${duplicate.requestId}/resolve`;
+      assert.throws(() => writer.execute(actor, "applied", resolve, { originalActor: "dream-auto", resolution: "applied" }),
+        blocked("MEMORY_INTENT_NOT_APPLIED"));
+      assert.equal(writer.decision(duplicate.id), undefined);
+      assert.equal(writer.execute(actor, "keep", resolve, { originalActor: "dream-auto", resolution: "keep_current" }).status, 200);
+      assert.equal(writer.decision(duplicate.id), undefined);
+      assert.equal(writer.autoDismissedDuplicatesCount(), 0);
+      return;
+    }
+    assert.equal(db.prepare("SELECT state FROM memory_write_intents WHERE request_id = ?").get(duplicate.requestId)?.state,
+      automatic ? "completed" : "conflict");
+    assert.equal(db.prepare("SELECT count(*) AS count FROM memory_write_resources WHERE request_id = ?")
+      .get(duplicate.requestId)?.count, 0);
+    assert.equal(writer.autoDismissedDuplicatesCount(), automatic ? 1 : 0);
+    assert.equal(writer.inboxDecisionRevision(), automatic ? 1 : 0);
+    if (automatic) {
+      assert.equal(writer.decision(duplicate.id)?.decision, "reject");
+      assert.equal(existsSync(proofFilename), false);
+      await writer.close();
+      writer = open(options);
+      writer.start({ dream: false });
+      assert.equal(writer.autoDismissedDuplicatesCount(), 1);
+      assert.equal(writer.inboxDecisionRevision(), 1);
+    } else {
+      renameSync(movedFilename, inboxFilename);
+      assert.equal(writer.inbox(duplicate.id).items[0]?.decision, undefined);
+      const result = writer.execute(actor, "reject-manually", `/api/memory/inbox/${duplicate.id}/decide`,
+        { decision: "reject", expectedProposalEtag: duplicate.etag });
+      assert.equal(result.status, 200);
+      assert.equal(writer.decision(duplicate.id)?.decision, "reject");
+      assert.equal(writer.inboxDecisionRevision(), 1);
+      assert.equal(writer.autoDismissedDuplicatesCount(), 0);
+    }
+  });
+}
+
+function duplicateRemovalScenario(t: TestContext) {
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+  const f = fixture(t);
+  const { root, directory, database, store, db } = f;
+  const config = automaticDreamFixture(f);
+  config.dreaming.autoDismissDuplicates = true;
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, directory), database), store);
+  t.after(() => memory.close());
+  const errors: unknown[] = [];
+  const open = () => f.open({ ...config, onError: (error: unknown) => errors.push(error),
+    review: { ...config.review, duplicateLookup: project => memory.duplicateLookup(project) } });
+  const writer = open();
+  assert.equal(writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("anchor") }).status, 201);
+  const proposal = seededDreamReview(f, "duplicate", ["project"], { title: "项目事实", recommendation: "defer" });
+  const inbox = join(root, "inbox", `${proposal.id}.json`);
+  const contents = readFileSync(inbox, "utf8");
+  const proofPath = `.windrose-local/inbox-removals/${proposal.id}.${proposal.etag.slice(0, 16)}.json`;
+  const proof = join(root, proofPath);
+  const state = () => db.prepare("SELECT state FROM memory_write_intents WHERE actor = 'dream-auto' AND request_id = ?")
+    .get(proposal.requestId)?.state;
+  const start = async () => {
+    writer.start();
+    t.mock.timers.tick(1_000);
+    await waitForDreamReview(writer, t.signal);
+  };
+  const replace = () => writeFileSync(inbox, contents.replace("保存已有证据。", "替代版本仍须审核。"));
+  return { ...f, open, writer, errors, proposal, inbox, proof, contents, proofPath, state, start, replace };
+}
+
+function interceptDirectorySync(t: TestContext, directory: string, intercept: () => void) {
+  const { openSync, fsyncSync } = fs;
+  const paths = new Map<number, fs.PathLike>();
+  const open = t.mock.method(fs, "openSync", (path: fs.PathLike, flags: string | number, mode?: fs.Mode) => {
+    const descriptor = openSync(path, flags, mode);
+    paths.set(descriptor, path);
+    return descriptor;
+  });
+  const sync = t.mock.method(fs, "fsyncSync", (descriptor: number) => {
+    if (String(paths.get(descriptor)).endsWith(directory)) intercept();
+    fsyncSync(descriptor);
+  });
+  syncBuiltinESMExports();
+  return () => {
+    open.mock.restore();
+    sync.mock.restore();
+    syncBuiltinESMExports();
+  };
+}
+
+for (const boundary of ["凭据父目录", "移动后私有目录"]) {
+  test(`Dreaming ${boundary}同步故障留待恢复，成功后只记一次`, { skip: process.platform === "win32" }, async t => {
+    const f = duplicateRemovalScenario(t);
+    const beforeMove = boundary === "凭据父目录";
+    const syncPath = beforeMove ? "/.windrose-local" : "/.windrose-local/inbox-removals";
+    let failures = 0;
+    const restore = interceptDirectorySync(t, syncPath, () => {
+      failures++;
+      throw Object.assign(new Error("目录同步中断"), { code: "EIO" });
+    });
+    try { await f.start(); }
+    finally { restore(); }
+    assert.equal(failures, 1);
+    assert.equal(f.state(), "applying");
+    assert.equal(f.writer.autoDismissedDuplicatesCount(), 0);
+    assert.equal(existsSync(f.inbox), beforeMove);
+    assert.equal(existsSync(f.proof), !beforeMove);
+    await f.writer.close();
+    if (!beforeMove) {
+      writeFileSync(join(f.root, projectPath), record("anchor").replace("# 项目事实", "# 对照已经变化"));
+    }
+    const recovered = f.open();
+    if (beforeMove) {
+      // Still retry the parent sync even though the failed attempt already created the directory.
+      const failAgain = interceptDirectorySync(t, syncPath, () => {
+        failures++;
+        throw Object.assign(new Error("父目录再次无法同步"), { code: "EIO" });
+      });
+      try { recovered.start({ dream: false }); }
+      finally { failAgain(); }
+      assert.equal(failures, 2);
+      assert.equal(f.state(), "applying");
+      assert.equal(existsSync(f.inbox), true);
+      t.mock.timers.tick(30_000);
+    } else {
+      recovered.start({ dream: false });
+    }
+    assert.equal(f.state(), "completed");
+    assert.equal(recovered.autoDismissedDuplicatesCount(), 1);
+    assert.equal(existsSync(f.inbox), false);
+    assert.equal(existsSync(f.proof), false);
+  });
+}
+
+for (const reinstate of [true, false]) {
+  test(`Dreaming 同步时 Inbox 重现，人工保持现状${reinstate ? "保留两份" : "确认已完成移除"}`, {
+    skip: process.platform === "win32",
+  }, async t => {
+    const f = duplicateRemovalScenario(t);
+    const restore = interceptDirectorySync(t, "/.windrose-local/inbox-removals", () => {
+      if (!existsSync(f.inbox)) f.replace();
+    });
+    try { await f.start(); }
+    finally { restore(); }
+    assert.equal(f.state(), "needs_review");
+    assert.equal(f.writer.overview().writeIntents.find(intent => intent.requestId === f.proposal.requestId)?.resources.includes(f.proofPath), true);
+    assert.equal(readFileSync(f.proof, "utf8"), f.contents);
+    assert.match(readFileSync(f.inbox, "utf8"), /替代版本仍须审核/);
+    assert.equal(f.writer.autoDismissedDuplicatesCount(), 0);
+    if (!reinstate) unlinkSync(f.inbox);
+    const resolve = `/api/memory/write-intents/${f.proposal.requestId}/resolve`;
+    const operation = f.writer.execute(actor, "keep", resolve, { originalActor: "dream-auto", resolution: "keep_current" });
+    assert.equal(operation.body.resolution, "keep_current");
+    assert.equal((operation.body.originalReceipt as { status: number }).status, reinstate ? 409 : 200);
+    const receipts = f.db.prepare("SELECT actor, status, body FROM command_receipts WHERE request_id IN (?, 'keep') ORDER BY actor")
+      .all(f.proposal.requestId);
+    assert.deepEqual(receipts.map(row => [row.actor, row.status]), [["dream-auto", reinstate ? 409 : 200], ["owner", 200]]);
+    if (!reinstate) assert.equal(JSON.parse(String(receipts[0].body)).proposalEtag, f.proposal.etag);
+    assert.equal(f.state(), reinstate ? "conflict" : "completed");
+    assert.equal(f.writer.autoDismissedDuplicatesCount(), reinstate ? 0 : 1);
+    await f.writer.close();
+    const recovered = f.open();
+    recovered.start({ dream: false });
+    assert.equal(existsSync(f.proof), reinstate);
+    if (reinstate) {
+      const [{ etag }] = recovered.inbox(f.proposal.id).items;
+      assert.equal(recovered.execute(actor, "manual", `/api/memory/inbox/${f.proposal.id}/decide`,
+        { decision: "reject", expectedProposalEtag: etag }).status, 200);
+      assert.equal(recovered.autoDismissedDuplicatesCount(), 0);
+    }
+  });
+}
+
+test("Dreaming 已移动凭据短时不可读仍留待恢复", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const f = duplicateRemovalScenario(t);
+  abortReceipt(f.db, f.proposal.requestId);
+  await f.start();
+  await f.writer.close();
+  f.db.exec("DROP TRIGGER hold_receipt");
+  chmodSync(f.proof, 0o000);
+  assert.throws(() => readFileSync(f.proof), { code: "EACCES" });
+  const recovered = f.open();
+  recovered.start({ dream: false });
+  assert.equal(f.state(), "applying");
+  assert.equal(recovered.autoDismissedDuplicatesCount(), 0);
+  assert.equal(existsSync(f.inbox), false);
+  assert.equal(existsSync(f.proof), true);
+  chmodSync(f.proof, 0o600);
+  t.mock.timers.tick(30_000);
+  assert.equal(f.state(), "completed");
+  assert.equal(recovered.autoDismissedDuplicatesCount(), 1);
+  assert.equal(existsSync(f.proof), false);
+});
+
+test("Dreaming 提案完成移动后空 Inbox 目录被移除，同步记忆根后只计一次", {
+  skip: process.platform === "win32",
+}, async t => {
+  const f = duplicateRemovalScenario(t);
+  abortReceipt(f.db, f.proposal.requestId);
+  await f.start();
+  assert.equal(f.state(), "applying");
+  assert.equal(readFileSync(f.proof, "utf8"), f.contents);
+  await f.writer.close();
+  f.db.exec("DROP TRIGGER hold_receipt");
+  const inboxDirectory = dirname(f.inbox);
+  fs.rmdirSync(inboxDirectory);
+  const recovered = f.open();
+  let syncAttempts = 0;
+  const restore = interceptDirectorySync(t, f.root, () => {
+    syncAttempts++;
+    throw Object.assign(new Error("同步记忆根暂时失败"), { code: "EIO" });
+  });
+  try { recovered.start({ dream: false }); }
+  finally { restore(); }
+  assert.equal(syncAttempts, 1);
+  assert.equal(f.state(), "applying");
+  assert.equal(recovered.autoDismissedDuplicatesCount(), 0);
+  assert.equal(existsSync(inboxDirectory), false);
+  assert.equal(existsSync(f.proof), true);
+
+  t.mock.timers.tick(30_000);
+  assert.equal(f.state(), "completed");
+  assert.equal(recovered.autoDismissedDuplicatesCount(), 1);
+  assert.equal(existsSync(inboxDirectory), false);
+  assert.equal(existsSync(f.proof), false);
+  t.mock.timers.tick(30_000);
+  assert.equal(recovered.autoDismissedDuplicatesCount(), 1);
+});
+
+test("Dreaming 已完成回执的恢复只回收匹配完整 ETag 的凭据", async t => {
+  const f = duplicateRemovalScenario(t);
+  await f.start();
+  assert.equal(f.state(), "completed");
+  assert.equal(f.writer.autoDismissedDuplicatesCount(), 1);
+  assert.equal(readFileSync(f.proof, "utf8"), f.contents);
+  await f.writer.close();
+  const receiptBefore = f.db.prepare("SELECT body FROM command_receipts WHERE actor = 'dream-auto' AND request_id = ?")
+    .get(f.proposal.requestId)?.body;
+  assert.equal(JSON.parse(String(receiptBefore)).proposalEtag, f.proposal.etag);
+  writeFileSync(f.proof, "同一凭据路径上的外部内容");
+  const recovered = f.open();
+  recovered.start({ dream: false });
+  assert.equal(readFileSync(f.proof, "utf8"), "同一凭据路径上的外部内容");
+  writeFileSync(f.proof, f.contents);
+  t.mock.timers.tick(30_000);
+  assert.equal(existsSync(f.proof), false);
+  assert.equal(recovered.autoDismissedDuplicatesCount(), 1);
+  assert.equal(f.db.prepare("SELECT body FROM command_receipts WHERE actor = 'dream-auto' AND request_id = ?")
+    .get(f.proposal.requestId)?.body, receiptBefore);
+});
+
+for (const change of ["移动前替换", "移动期间替换", "文件系统拒绝移动"]) {
+  test(`Dreaming 重复驳回遇到${change}保留现有内容`, { skip: change === "移动前替换" && process.platform === "win32" }, async t => {
+    const f = duplicateRemovalScenario(t);
+    let reached = false;
+    let restore: () => void;
+    if (change === "移动前替换") {
+      restore = interceptDirectorySync(t, "/.windrose-local", () => {
+        reached = true;
+        f.replace();
+      });
+    } else {
+      const { renameSync } = fs;
+      const rename = t.mock.method(fs, "renameSync", (source: string, destination: string) => {
+        if (destination.replaceAll("\\", "/").endsWith(f.proofPath)) {
+          reached = true;
+          if (change === "文件系统拒绝移动") throw Object.assign(new Error("无法在文件系统间移动"), { code: "EXDEV" });
+          f.replace();
+        }
+        renameSync(source, destination);
+      });
+      syncBuiltinESMExports();
+      restore = () => {
+        rename.mock.restore();
+        syncBuiltinESMExports();
+      };
+    }
+    try { await f.start(); }
+    finally { restore(); }
+    assert.equal(reached, true);
+    assert.equal(f.writer.autoDismissedDuplicatesCount(), 0);
+    assert.equal(f.state(), change === "文件系统拒绝移动" ? "conflict" : "needs_review");
+    if (change === "移动期间替换") {
+      assert.equal(existsSync(f.inbox), false);
+      assert.match(readFileSync(f.proof, "utf8"), /替代版本仍须审核/);
+    } else {
+      assert.equal(existsSync(f.proof), false);
+      if (change === "移动前替换") assert.match(readFileSync(f.inbox, "utf8"), /替代版本仍须审核/);
+      else assert.equal(readFileSync(f.inbox, "utf8"), f.contents);
+    }
+  });
+}
+
+for (const oldIntent of [true, false]) {
+  test(`Dreaming ${oldIntent ? "旧版待恢复意图无凭据路径" : "pending 意图已有凭据文件"}转人工核对`, async t => {
+    const f = duplicateRemovalScenario(t);
+    f.db.exec(`CREATE TRIGGER hold_duplicate BEFORE UPDATE OF state ON memory_write_intents
+      WHEN NEW.request_id = '${f.proposal.requestId}' AND NEW.state = 'applying'
+      BEGIN SELECT RAISE(ABORT, 'interrupted before removal'); END;`);
+    await f.start();
+    await f.writer.close();
+    f.db.exec("DROP TRIGGER hold_duplicate");
+    assert.equal(f.state(), "pending");
+    if (oldIntent) {
+      f.db.prepare(`UPDATE memory_write_intents SET state = 'applying', plan = json_remove(plan, '$.inboxRemovalPath', '$.resources[2]')
+        WHERE request_id = ?`).run(f.proposal.requestId);
+      unlinkSync(f.inbox);
+    } else {
+      mkdirSync(dirname(f.proof));
+      renameSync(f.inbox, f.proof);
+    }
+    const recovered = f.open();
+    recovered.start({ dream: false });
+    assert.equal(f.state(), "needs_review");
+    assert.equal(recovered.autoDismissedDuplicatesCount(), 0);
+    const resolve = `/api/memory/write-intents/${f.proposal.requestId}/resolve`;
+    const apply = () => recovered.execute(actor, "applied", resolve, { originalActor: "dream-auto", resolution: "applied" });
+    if (oldIntent) assert.throws(apply, blocked("MEMORY_INTENT_NOT_APPLIED"));
+    else {
+      assert.equal(readFileSync(f.proof, "utf8"), f.contents);
+      assert.equal(apply().status, 200);
+      assert.equal(recovered.autoDismissedDuplicatesCount(), 1);
+    }
+  });
+}
 
 for (const legacyPath of ["intentions/active.yaml", "skills/retained/SKILL.md"]) {
   test(`首次保存事实不会注册未认领条目 ${legacyPath}`, t => {

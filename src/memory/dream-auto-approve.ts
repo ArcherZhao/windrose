@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { stringify } from "yaml";
 import { sameReviewContent, type ReadyReview } from "./dream-review.ts";
 import { splitMemoryMarkdown } from "./markdown-store.ts";
@@ -10,14 +11,24 @@ const highRiskPatterns = [
   /\b(?:go[\s_-]*live|credentials?|passwords?|api[\s_-]*keys?|private[\s_-]+keys?|access[\s_-]+tokens?|permissions?|authorization|security[\s_-]+polic(?:y|ies)|release[\s_-]+approval|data[\s_-]+eligibility|accounting[\s_-]+(?:criteria|policy)|progress[\s_-]+snapshot|point[\s_-]+in[\s_-]+time)\b/iu,
 ];
 
+export function isAutoApprovalRecord(proposal: MemoryItem) {
+  return (proposal.kind === "fact" || proposal.kind === "pitfall") && proposal.scope.startsWith("project:") &&
+    /^[a-z0-9._-]+$/u.test(proposal.id) && proposal.path === `projects/${proposal.scope.slice(8)}/facts/${proposal.id}.md`;
+}
+
 export function eligibleAutoApproval(proposal: MemoryItem, review: ReadyReview) {
-  if ((proposal.kind !== "fact" && proposal.kind !== "pitfall") || !proposal.scope.startsWith("project:") ||
-      !/^[a-z0-9._-]+$/u.test(proposal.id) || proposal.path !== `projects/${proposal.scope.slice(8)}/facts/${proposal.id}.md` ||
+  if (!isAutoApprovalRecord(proposal) ||
       review.recommendation !== "approve" || review.riskTier !== "low" || review.riskFlags?.length ||
       !review.citations?.length || !review.compared || review.related?.length ||
       !review.citations.every(citation => proposal.evidenceRefs.includes(citation.ref))) return false;
   return [proposal.title, proposal.body, ...review.citations.map(({ claim }) => claim)]
     .every(text => !highRiskPatterns.some(pattern => pattern.test(text.normalize("NFKC"))));
+}
+
+export function sameAutoRevisionMetadata(original: MemoryItem, revised: MemoryItem) {
+  const { title: _originalTitle, ...originalMetadata } = splitMemoryMarkdown(original.content).metadata;
+  const { title: _revisedTitle, ...revisedMetadata } = splitMemoryMarkdown(revised.content).metadata;
+  return isDeepStrictEqual(originalMetadata, revisedMetadata);
 }
 
 export function autoApprovalComparisonsCurrent(proposal: MemoryItem, review: ReadyReview,

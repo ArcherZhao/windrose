@@ -1,7 +1,7 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { compileContext } from "./context-compiler.ts";
 import type { EffectiveMemoryConfig } from "./config.ts";
-import { sameReviewContent } from "./dream-review.ts";
+import { reviewContentKey, sameReviewContent } from "./dream-review.ts";
 import { readMemoryGit } from "./fs-store.ts";
 import { openMemoryIndex } from "./index-db.ts";
 import { MemoryIndexer } from "./indexer.ts";
@@ -60,11 +60,20 @@ export class MemoryService {
     return { items: summaries, warnings, ...(identity ? { projectKey: identity.key } : {}) };
   }
 
-  reviewCandidates(identity: ProjectIdentity, proposal: MemoryItem, relatedOnly = false) {
+  private reviewRecords(identity: ProjectIdentity) {
     const now = new Date().toISOString();
     const { items } = this.indexer.read(identity);
-    const related = items.filter(item => item.scope === proposal.scope &&
+    return items.filter(item => item.scope === `project:${identity.key}` &&
       memoryMarkdownPath(item.path)?.kind === "record" && !ineffectiveness(item, now));
+  }
+
+  duplicateLookup(identity: ProjectIdentity) {
+    const candidates = new Map(this.reviewRecords(identity).map(item => [reviewContentKey(item), item]));
+    return (proposal: MemoryItem) => candidates.get(reviewContentKey(proposal));
+  }
+
+  reviewCandidates(identity: ProjectIdentity, proposal: MemoryItem, relatedOnly = false) {
+    const related = proposal.scope === `project:${identity.key}` ? this.reviewRecords(identity) : [];
     const duplicate = related.find(item => sameReviewContent(item, proposal));
     if (duplicate) return [duplicate];
     if (!related.length) return related;

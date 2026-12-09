@@ -466,6 +466,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
             }
           },
           candidates: (project, proposal, relatedOnly) => memory!.reviewCandidates(project, proposal, relatedOnly),
+          duplicateLookup: project => memory?.duplicateLookup(project) ?? (() => undefined),
         } : undefined,
         evidence: afterRevision => {
           const delivered = store.memoryDeliveryEvidence(afterRevision);
@@ -1026,7 +1027,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
       capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
-      ...(memory ? { memory: { inboxCount: memoryWriter?.inboxCount() ?? 0 } }
+      ...(memory ? { memory: {
+        inboxCount: memoryWriter?.inboxCount() ?? 0,
+        inboxDecisionRevision: memoryWriter?.inboxDecisionRevision() ?? 0,
+      } }
         : indexFailure ? { memory: { inboxCount: 0, indexProblem: memoryIndexProblem(request) } } : {}),
       reviewDefaults: reviews.defaults(),
       projectManagement: canManageProjects(request),
