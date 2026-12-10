@@ -25,7 +25,7 @@
   min-width: 0;
   border: 1px solid var(--border);
   padding: 0.8rem;
-  border-radius: 0.65rem;
+  border-radius: var(--radius-lg);
 }
 
 .memory-center h2,
@@ -63,7 +63,7 @@
 }
 
 .memory-tabs .is-current {
-  font-weight: 650;
+  font-weight: 600;
   text-decoration: underline;
 }
 
@@ -71,20 +71,21 @@
 .memory-recent-admissions { margin-block-start: 0.85rem; }
 .memory-review-guide summary,
 .memory-review-draft summary { cursor: pointer; }
-.memory-review-guide dt { font-weight: 650; }
+.memory-review-guide dt { font-weight: 600; }
 .memory-review-guide dd { margin: 0 0 0.55rem; }
-.memory-review-label { color: var(--accent); font-weight: 650; }
+.memory-review-label { color: var(--accent); font-weight: 600; }
 .memory-review-draft { display: grid; gap: 0.5rem; justify-items: start; }
 .memory-review-draft > details { width: 100%; min-width: 0; }
 
 .memory-proposal button[data-recommended] {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--accent-solid);
+  background: var(--accent-solid);
   color: var(--accent-ink);
 }
 
 .memory-proposal button[data-recommended]:not(:disabled):hover {
-  background: color-mix(in srgb, var(--accent) 85%, white);
+  border-color: var(--accent-solid-hover);
+  background: var(--accent-solid-hover);
 }
 
 .memory-inbox-list {
@@ -97,7 +98,7 @@
 
 .memory-proposal {
   border: 1px solid var(--border);
-  border-radius: 0.65rem;
+  border-radius: var(--radius-lg);
 }
 
 .memory-proposal > summary {
@@ -112,8 +113,8 @@
 .memory-proposal-chevron { flex: none; margin-top: 0.2rem; }
 .memory-proposal[open] .memory-proposal-chevron { transform: rotate(90deg); }
 .memory-proposal-summary { display: grid; gap: 0.2rem; min-width: 0; }
-.memory-proposal-meta { display: flex; flex-wrap: wrap; gap: 0.2rem 0.65rem; color: var(--muted); font-size: 0.85rem; }
-.memory-proposal-status { color: var(--text); font-weight: 650; }
+.memory-proposal-meta { display: flex; flex-wrap: wrap; gap: 0.2rem 0.65rem; color: var(--muted); font-size: var(--font-sm); }
+.memory-proposal-status { color: var(--text); font-weight: 600; }
 .memory-proposal > .memory-editor { padding: 0 0.7rem 0.7rem; }
 
 .memory-editor label {

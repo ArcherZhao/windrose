@@ -17,7 +17,13 @@
 @source "./handoff-preview.jsx";
 @source "../../node_modules/streamdown/dist/*.js";
 
-@custom-variant dark (&:where(:root, :root *));
+/* dark: follows the system appearance unless <html data-theme> pins one. */
+@custom-variant dark {
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *) { @slot; }
+  }
+  &:where(:root[data-theme="dark"], :root[data-theme="dark"] *) { @slot; }
+}
 @custom-variant focus-visible (&:where(:root:not([data-pointer-focus]) *):focus-visible);
 @custom-variant input-group-focus-visible (&:where(:root:not([data-pointer-focus]) *):has([data-slot="input-group-control"]:focus-visible));
 
@@ -31,12 +37,12 @@
   --color-popover: var(--panel);
   --color-popover-foreground: var(--text);
   --color-ring: var(--accent);
-  --color-primary: var(--accent);
+  --color-primary: var(--accent-solid);
   --color-primary-foreground: var(--accent-ink);
   --color-secondary: var(--raised);
   --color-secondary-foreground: var(--text);
-  --color-accent: var(--raised);
+  --color-accent: var(--hover);
   --color-accent-foreground: var(--text);
   --color-destructive: var(--danger);
-  --radius-lg: 0.625rem;
+  --radius-lg: 10px;
 }

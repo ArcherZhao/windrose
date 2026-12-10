@@ -11,7 +11,7 @@ const shareBodyLimit = imageByteLimit + instructionLimit * 4 + 16 * 1024;
 
 const retryPage = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Windrose · 本机未响应</title>
-<style>html{color-scheme:dark}body{margin:12vh auto;padding:0 1.5rem;max-width:30rem;font:1rem system-ui;background:#18191e;color:#eee}button{font:inherit;padding:.5rem 1rem}</style></head>
+<style>html{color-scheme:light dark}body{margin:12vh auto;padding:0 1.5rem;max-width:30rem;font:1rem system-ui;background:light-dark(#fff,#111113);color:light-dark(#18181b,#ededef)}button{font:inherit;padding:.5rem 1rem}</style></head>
 <body><main><h1>本机工作台未响应</h1><p>工作台恢复运行后，重试打开当前页面。</p>
 <button onclick="location.reload()">重试</button></main></body></html>`;
 

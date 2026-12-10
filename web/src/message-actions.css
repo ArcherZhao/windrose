@@ -54,7 +54,7 @@
   color: var(--muted);
   background: transparent;
   border-color: transparent;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
 }
 
 .reply-toolbar button.reply-action:where(:hover, :focus-visible, [data-popup-open], [aria-expanded="true"]):not(:disabled) {
@@ -75,7 +75,7 @@
   margin-block: 5px;
   padding: 8px;
   border: 1px solid var(--border);
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   color: var(--text);
   background: var(--surface);
   resize: vertical;

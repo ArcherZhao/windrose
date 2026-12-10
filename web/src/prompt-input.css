@@ -5,7 +5,7 @@
 .windrose-prompt.composer-editor {
   gap: 0;
   align-items: stretch;
-  border-radius: 18px;
+  border-radius: var(--radius-xl);
   background: var(--panel);
   opacity: 1;
 }
@@ -46,7 +46,7 @@
 }
 
 .instruction-project-file {
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--raised);
   color: var(--accent);
   text-decoration: underline;
@@ -58,7 +58,7 @@
 }
 
 @layer windrose {
-  :root:not([data-pointer-focus]) .composer-editor:focus-within { border-color: #9387bb; }
+  :root:not([data-pointer-focus]) .composer-editor:focus-within { border-color: var(--accent); }
 }
 
 .windrose-prompt .composer-toolbar {
@@ -88,7 +88,7 @@
   min-height: var(--composer-control-height);
   max-width: 100%;
   border-color: transparent;
-  border-radius: 999px;
+  border-radius: var(--radius-full);
   background: transparent;
   color: var(--muted);
 }
@@ -133,9 +133,9 @@
   overscroll-behavior: contain;
   padding: 4px;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--panel);
-  box-shadow: 0 10px 24px #0008;
+  box-shadow: var(--shadow-lg);
   outline: none;
 }
 
@@ -147,7 +147,7 @@
   min-width: 12rem;
   min-height: 34px;
   padding: 5px 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   outline: none;
 }
@@ -162,7 +162,7 @@
 }
 
 .composer-tool-initial {
-  font-size: .85rem;
+  font-size: var(--font-sm);
   font-weight: 600;
   line-height: 1;
 }
@@ -183,7 +183,7 @@
   white-space: nowrap;
   text-overflow: ellipsis;
   color: var(--muted);
-  font-size: .76rem;
+  font-size: var(--font-xs);
 }
 
 .windrose-prompt .composer-submit {
@@ -209,11 +209,11 @@
 
 .windrose-prompt .send-button:is([data-state="queued"], [data-state="starting"], [data-state="running"]) {
   background: var(--warning);
-  color: #342418;
+  color: var(--warning-ink);
 }
 
 .windrose-prompt .send-button:is([data-state="queued"], [data-state="starting"], [data-state="running"]):not(:disabled):hover {
-  background: #f5cda9;
+  background: color-mix(in srgb, var(--warning) 85%, var(--surface));
 }
 
 .windrose-prompt .send-button[aria-busy="true"] {
