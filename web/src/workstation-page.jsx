@@ -29,6 +29,7 @@ import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
+import { toggleSidebar } from "./sidebar-chrome.jsx";
 import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewableDispatch, reviewMutation } from "./review-client.js";
@@ -2256,7 +2257,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 <ChevronLeft size={14} aria-hidden="true" />总览
               </a>
               <button ref={sidebarToggle} type="button" className="sidebar-toggle quiet" aria-label="任务列表"
-                aria-expanded={sidebarOpen} aria-controls="task-sidebar" onClick={() => setSidebarOpen(open => !open)}>
+                aria-expanded={sidebarOpen} aria-controls="task-sidebar" onClick={() => toggleSidebar(setSidebarOpen)}>
                 <PanelLeft size={14} aria-hidden="true" />任务
               </button>
             </div>

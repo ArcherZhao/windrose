@@ -5,7 +5,7 @@ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
-import { BrandMark, SidebarManageNav, ThemeToggle } from "./sidebar-chrome.jsx";
+import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle, toggleSidebar } from "./sidebar-chrome.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
@@ -827,7 +827,7 @@ export function Workspace() {
       overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
-        <BrandMark />Windrose</a></div>
+        <BrandMark />Windrose</a><SidebarCollapseButton /></div>
       <div className="sidebar-actions">
         <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
           onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
@@ -854,7 +854,7 @@ export function Workspace() {
     <main className="overview-frame" hidden={!showOverview}>
       <div className="overview-mobile-nav">
         <button type="button" className="sidebar-toggle quiet" aria-controls="task-sidebar"
-          aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(open => !open)}>
+          aria-expanded={sidebarOpen} onClick={() => toggleSidebar(setSidebarOpen)}>
           <PanelLeft size={14} aria-hidden="true" />工作台菜单
         </button>
         {showOverview && pendingSource && <OverviewPendingShortcuts source={pendingSource} onOpen={switchTo}

@@ -3,8 +3,10 @@ import { createRoot } from "react-dom/client";
 import { Workspace } from "./main.jsx";
 import { ToastProvider } from "./components/ui/toast.jsx";
 import { applyTheme, storedTheme } from "./theme.js";
+import { restoreSidebarCollapsed } from "./sidebar-chrome.jsx";
 
 applyTheme(storedTheme());
+restoreSidebarCollapsed();
 
 const root = document.documentElement;
 if (navigator.standalone === true) root.classList.add("ios-standalone");

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import Monitor from "lucide-react/icons/monitor";
+import PanelLeftClose from "lucide-react/icons/panel-left-close";
 import Moon from "lucide-react/icons/moon";
 import Sun from "lucide-react/icons/sun";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
@@ -60,4 +61,46 @@ export function SidebarManageNav({ items }) {
             aria-haspopup={dialog ? "dialog" : undefined} disabled={disabled} onClick={onClick}>{content}</button>;
     })}
   </nav>;
+}
+
+// Desktop sidebar collapse, kept on <html data-sidebar-collapsed> and in localStorage.
+// Phones keep the drawer, so the attribute only matters at desktop widths.
+const collapseKey = "windrose.sidebar-collapsed";
+const wideLayout = window.matchMedia("(min-width: 761px)");
+
+export function restoreSidebarCollapsed() {
+  try {
+    document.documentElement.toggleAttribute("data-sidebar-collapsed", localStorage.getItem(collapseKey) === "1");
+  } catch {
+    // Storage may be unavailable; the sidebar then starts expanded.
+  }
+}
+
+function setSidebarCollapsed(collapsed) {
+  document.documentElement.toggleAttribute("data-sidebar-collapsed", collapsed);
+  try {
+    if (collapsed) localStorage.setItem(collapseKey, "1");
+    else localStorage.removeItem(collapseKey);
+  } catch {
+    // Keep the choice for this page only.
+  }
+}
+
+// The top-bar menu buttons expand a collapsed desktop sidebar, or open the phone drawer.
+export function toggleSidebar(setOpen) {
+  if (wideLayout.matches && document.documentElement.hasAttribute("data-sidebar-collapsed")) {
+    setSidebarCollapsed(false);
+    document.querySelector("#task-sidebar .sidebar-collapse")?.focus();
+  } else setOpen(open => !open);
+}
+
+export function SidebarCollapseButton() {
+  return <button type="button" className="quiet sidebar-icon-button sidebar-collapse" aria-label="收起侧栏" title="收起侧栏"
+    onClick={() => {
+      setSidebarCollapsed(true);
+      const toggle = [...document.querySelectorAll(".sidebar-toggle")].find(button => button.offsetParent);
+      toggle?.focus();
+    }}>
+    <PanelLeftClose size={15} aria-hidden="true" />
+  </button>;
 }

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { composerSettingsMediaType } from "../../src/instruction-parts.ts";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, openWorkstationPanel, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
 
@@ -256,6 +256,7 @@ test("总览和工作机队列能定位跨任务的会话占用派发", async ({
   await expect(page).toHaveURL(origin + href);
   await expect(page.locator(`#assignment-${active}`)).toBeVisible();
 
+  await openWorkstationPanel(page);
   await page.getByText(/工作机队列 · 1 条等待/).click();
   const queued = page.getByRole("list", { name: "工作机队列" }).getByRole("listitem")
     .filter({ hasText: "等待另一任务释放会话" });
@@ -295,6 +296,7 @@ test("待核对队列翻页后，核对数量不变也会刷新当前页", async
   for (let index = 1; index <= 13; index++) insert.run(`check-${index}`, taskId, toolId, `第 ${index} 条核对`);
 
   await page.goto(`${origin}/?new`);
+  await openWorkstationPanel(page);
   await page.getByText("工作机队列 · 0 条等待 · 13 条待核对").click();
   const queue = page.getByRole("list", { name: "工作机队列" });
   await expect(queue.getByRole("listitem")).toHaveCount(12);
@@ -327,6 +329,7 @@ for (const deniedRead of ["工作机信息", "任务状态"]) {
     const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
     const recent = sidebar.getByRole("link", { name: new RegExp(title) });
     await expect(recent).toBeVisible();
+    await openWorkstationPanel(page);
     await sidebar.getByText(/工作机队列 · 0 条等待/).click();
     const queue = sidebar.getByRole("list", { name: "工作机队列" });
     await expect(queue).toContainText("权限变更前的核对记录");

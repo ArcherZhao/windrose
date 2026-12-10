@@ -7,7 +7,7 @@ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import Plus from "lucide-react/icons/plus";
 import Wrench from "lucide-react/icons/wrench";
 import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
-import { BrandMark, SidebarManageNav, ThemeToggle } from "./sidebar-chrome.jsx";
+import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle } from "./sidebar-chrome.jsx";
 import { RemotePairing } from "./remote-pairing.jsx";
 import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
@@ -125,6 +125,9 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
+  const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
+  const switchQueued = queueOpen ? bootstrap?.queue?.queuedCount : overviewQueuedCount ?? bootstrap?.queue?.queuedCount;
+  const switchChecks = bootstrap?.queue?.needsCheckCount ?? 0;
   useEffect(() => {
     if (!open) setOpenArchiveTask(null);
   }, [open]);
@@ -170,6 +173,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         <a href={overviewLink} className="brand" onClick={event => followLink(event, onOpenOverview)}>
           <BrandMark />Windrose
         </a>
+        <SidebarCollapseButton />
       </div>
       <div className="sidebar-actions">
         <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
@@ -184,13 +188,25 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         </a>
       </div>
       <div className="sidebar-scroll">
-        {(localEntry || bootstrap?.queue) && <div className="sidebar-workstation">
+        {(localEntry || bootstrap?.queue) && <details className="sidebar-workstation" open={workstationOpen}
+          onToggle={event => setWorkstationOpen(event.currentTarget.open)}>
+        <summary className="sidebar-workstation-switch" aria-label={`工作机：${targetLabel} · ${connection.label}${
+          bootstrap?.queue ? ` · ${switchQueued} 条等待` : ""}${switchChecks ? ` · ${switchChecks} 条待核对` : ""}`}>
+          <span className={`connection-dot connection-${connection.state}`} aria-hidden="true" />
+          <span className="sidebar-workstation-name">{targetLabel}</span>
+          {bootstrap?.queue && <span className="sidebar-workstation-queue" aria-hidden="true">
+            {switchChecks > 0 && <span className="sidebar-workstation-checks">{switchChecks} 待核对</span>}
+            队列 {switchQueued}
+          </span>}
+        </summary>
+        <div className="sidebar-workstation-panel">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} />}
         {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
           open={queueOpen} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
-        </div>}
+        </div>
+        </details>}
         <div className="sidebar-filter">{taskFilter}</div>
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
