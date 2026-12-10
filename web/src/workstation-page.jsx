@@ -225,6 +225,24 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
   });
 }
 
+// Below the new-task card: a few recent deliveries the user may want to build on.
+function RecentDeliveries({ tasks, projectNames, taskLink, onNavigate }) {
+  const delivered = (tasks ?? []).filter(entry => entry.latestState === "succeeded" && !entry.latestCancelledAt).slice(0, 4);
+  if (!delivered.length) return null;
+  return <section className="new-task-recent" aria-label="最近交付">
+    <h2>最近交付 <span className="muted">· 可接着做</span></h2>
+    <ul>
+      {delivered.map(entry => <li key={entry.taskId}>
+        <a href={taskLink(entry.taskId)} onClick={event => onNavigate(event, entry.taskId)}>
+          <span className="task-status-dot succeeded" aria-hidden="true" />
+          <span className="new-task-recent-title">{entry.objective}</span>
+          <small className="muted">{projectNames.get(entry.projectId) ?? entry.projectId}</small>
+        </a>
+      </li>)}
+    </ul>
+  </section>;
+}
+
 export function WorkstationPage({ client, name, directory, loadDirectory, onSwitch, localEntry, reopenTarget, pushUrl, isActiveClient, getRouteVisit,
   importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice, pwaLaunchFeedback,
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
@@ -2306,7 +2324,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               <p className="muted task-loading" role="status">正在读取任务…</p>
               : !bootstrap && !connectionBlocked && !connectionError &&
                 <p className="muted task-loading" role="status">正在读取项目和工具…</p>}
-            {!taskId && !toolsPage && !memoryPage && composer}
+            {!taskId && !toolsPage && !memoryPage && composer && <div className="new-task-stage">
+              <header className="new-task-hero">
+                <h2>要派发什么任务？</h2>
+                <p className="muted">写下指令，确认工作机、项目和工具后发送。</p>
+              </header>
+              {composer}
+              <RecentDeliveries tasks={bootstrap?.tasks} projectNames={projectNames} taskLink={workstation.taskLink}
+                onNavigate={followTaskLink} />
+            </div>}
           </div>
         </MessageScroller.Viewport>
         </MessageScroller.Root>

@@ -45,8 +45,7 @@
   padding: 0;
 }
 
-.memory-row,
-.memory-tabs {
+.memory-row {
   display: flex;
   flex-wrap: wrap;
   align-items: start;
@@ -56,15 +55,6 @@
 
 .memory-row > * {
   min-width: 0;
-}
-
-.memory-tabs {
-  justify-content: start;
-}
-
-.memory-tabs .is-current {
-  font-weight: 600;
-  text-decoration: underline;
 }
 
 .memory-review-guide { margin-block-end: 0.65rem; }
@@ -138,4 +128,37 @@
 .memory-evidence .handoff-text,
 .memory-history .handoff-text {
   white-space: pre-wrap;
+}
+
+/* Memory sections switch like a segmented control. */
+.memory-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-self: start;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--raised);
+}
+.memory-tabs > button.quiet {
+  min-height: 28px;
+  padding: 2px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: transparent;
+  font-size: var(--font-md);
+}
+.memory-tabs > button.quiet:not(:disabled):hover { color: var(--text); background: var(--hover); }
+.memory-tabs > button.quiet[aria-pressed="true"] {
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 1px 2px light-dark(rgb(0 0 0 / 8%), rgb(0 0 0 / 40%));
+  font-weight: 500;
+}
+@media (max-width: 760px) {
+  .memory-tabs { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .memory-tabs > button.quiet { flex: none; min-height: 40px; }
 }
