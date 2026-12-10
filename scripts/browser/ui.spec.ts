@@ -66,7 +66,7 @@ test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ pa
   await expect(search).toBeFocused();
   await expect(search).toHaveCSS("outline-style", "solid");
 
-  await page.getByRole("region", { name: "工作机任务总览" }).getByRole("button", { name: "新任务", exact: true }).click();
+  await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
   await expect(instruction).toBeFocused();
   await expect(editor).toHaveCSS("box-shadow", "none");
 });

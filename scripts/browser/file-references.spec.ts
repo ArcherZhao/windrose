@@ -147,7 +147,7 @@ test("两个同来源草稿合并后片段超限时分别保留", async ({ page,
   });
 
   await page.goto(origin);
-  await page.getByRole("region", { name: "工作机任务总览" }).getByRole("button", { name: /新任务/ }).click();
+  await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
   const picker = page.getByRole("group", { name: "工作机", exact: true });
   await picker.getByRole("button", { name: "工作机 A 在线" }).click();
   const left = Math.floor(instructionPartLimit / 4);
@@ -237,8 +237,7 @@ test("切换工作机保留文件引用，直到用户显式转换才可发送",
   });
 
   await page.goto(origin);
-  const overview = page.getByRole("region", { name: "工作机任务总览" });
-  await overview.getByRole("button", { name: /新任务/ }).click();
+  await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
   const picker = page.getByRole("group", { name: "工作机", exact: true });
   await picker.getByRole("button", { name: "工作机 A 在线" }).click();
   await selectProjectFile(page);

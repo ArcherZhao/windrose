@@ -1,7 +1,7 @@
 export const overviewSections = [
-  ["attention", "待处理"],
-  ["active", "进行中"],
-  ["delivered", "最近交付"],
+  ["attention", "需要我处理", "没有需要处理的任务"],
+  ["active", "执行中", "没有执行中的任务"],
+  ["delivered", "最近交付", "最近没有交付"],
 ];
 
 export const overviewStatusNames = {

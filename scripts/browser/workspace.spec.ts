@@ -91,7 +91,7 @@ test("总览单台在线工作机直达指令，首次进入才加载工作台",
     await expect(page.getByRole("link", { name: "新任务", exact: true })).toHaveAttribute("href", "/?new");
     expect(contentRequests).toBe(0);
 
-    await overview.getByRole("button", { name: "新任务", exact: true }).click();
+    await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
     await expect(page).toHaveURL(`${origin}/?new`);
     await expect.poll(() => contentRequests).toBeGreaterThan(0);
     await expect(input(page)).toHaveCount(0);
@@ -156,7 +156,9 @@ for (const width of [320, 390, 768, 1280]) {
       await page.goto(origin);
       const overview = page.getByRole("region", { name: "工作机任务总览" });
       await expect(overview.getByRole("button", { name: "测试工作机 6 在线" })).toBeVisible();
-      await overview.getByRole("button", { name: /新任务/ }).click();
+      // Wide layouts start a task from the sidebar; phones keep the header button.
+      await (width > 760 ? page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true })
+        : overview.getByRole("button", { name: "新任务", exact: true })).click();
       const chooser = page.getByRole("group", { name: "工作机", exact: true });
       const unavailable = chooser.getByRole("button", { name: "测试工作机 2 暂不可达" });
       await expect(unavailable).toBeDisabled();
