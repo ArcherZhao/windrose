@@ -325,3 +325,23 @@
   .windrose-prompt-menu [role="menuitem"] { min-height: 44px; }
   .windrose-prompt .composer-attachment [data-slot="attachment-action"] { min-height: 44px; width: 44px; }
 }
+
+/* The dispatch toolbar and the editor read as one card: the toolbar is the
+   card's top strip, the editor its body, and focus outlines both. */
+.dispatch-form > .dispatch-targets {
+  padding: 6px 8px 4px;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  background: var(--panel);
+}
+.dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor {
+  border-top-color: var(--line);
+  border-radius: 0 0 var(--radius-xl) var(--radius-xl);
+}
+:root:not([data-pointer-focus]) .dispatch-form:has(> .windrose-prompt.composer-editor:focus-within) > .dispatch-targets {
+  border-color: var(--accent);
+}
+:root:not([data-pointer-focus]) .dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor:focus-within {
+  border-top-color: var(--line);
+}

@@ -1737,3 +1737,33 @@ select, .resolve input:not([type="checkbox"]) {
 .review-verdicts-prominent { border-top: 1px solid var(--border); padding-top: .5rem; }
 .review-verdicts button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
 .review-reason { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; overflow-wrap: anywhere; }
+/* Quick verdicts are one choice out of three: draw them as a segmented control. */
+.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--raised);
+}
+.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button {
+  min-height: 26px;
+  padding: 2px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+  background: transparent;
+  font-size: var(--font-sm);
+}
+.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button:not(:disabled):hover { color: var(--text); background: var(--hover); }
+.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button[aria-pressed="true"] {
+  border-color: var(--border);
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 1px 2px light-dark(rgb(0 0 0 / 8%), rgb(0 0 0 / 40%));
+}
+@media (pointer: coarse) {
+  .review-verdicts > .actions[aria-label="快捷裁决"] { display: flex; width: 100%; }
+  .review-verdicts > .actions[aria-label="快捷裁决"] > button { flex: 1; min-height: 40px; }
+}
