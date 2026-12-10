@@ -72,7 +72,7 @@
 .reply-handoff-feedback textarea {
   display: block;
   inline-size: 100%;
-  margin-block: 5px;
+  margin-block: 4px;
   padding: 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);

@@ -1,7 +1,7 @@
 .workspace-overview {
   display: grid;
   align-content: start;
-  gap: 13px;
+  gap: 12px;
   min-width: 0;
   width: min(100%, var(--content-width));
   margin-inline: auto;
@@ -36,7 +36,7 @@
 .overview-search-field { position: relative; flex: 1 1 0; min-width: 0; }
 .overview-search-mark {
   position: absolute;
-  inset: 0 auto 0 11px;
+  inset: 0 auto 0 12px;
   margin-block: auto;
   color: var(--muted);
   pointer-events: none;
@@ -88,7 +88,7 @@
   display: flex;
   gap: 6px;
   min-width: 0;
-  padding: 3px;
+  padding: 4px;
   overflow-x: auto;
   overscroll-behavior-x: contain;
   scrollbar-width: thin;
@@ -105,7 +105,7 @@
   align-items: center;
   gap: 6px;
   min-height: 28px;
-  padding: 0 11px;
+  padding: 0 12px;
   border-radius: var(--radius-full);
   background: transparent;
   font-size: var(--font-sm);
@@ -239,7 +239,7 @@
 }
 .overview-blocker[data-state="needs_check"] .overview-task-link { color: var(--warning); }
 .overview-more { justify-self: start; }
-.overview-request-error { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 10px; }
+.overview-request-error { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
 
 @media (max-width: 760px) {
   .workspace-overview { gap: 10px; padding-top: 10px; }
