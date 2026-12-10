@@ -230,7 +230,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, taskPins, overviewArchiveTrigger, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
@@ -2210,7 +2210,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         sidebarFacts={sidebarLifecycle.getFacts(bootstrap?.workstationUuid)}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
         onOpenArchive={!overviewActive && taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
-        overviewArchiveTrigger={overviewArchiveTrigger}
+        onOpenOverviewArchive={onOpenOverviewArchive}
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}

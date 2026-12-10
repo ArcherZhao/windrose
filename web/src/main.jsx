@@ -5,6 +5,7 @@ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
+import { BrandMark, SidebarManageNav, ThemeToggle } from "./sidebar-chrome.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
@@ -746,13 +747,10 @@ export function Workspace() {
     setArchiveFailure(null);
     setArchiveMachine({ key: machine.key, workstationUuid: lifecycleSnapshot(machine.key).workstationUuid });
   }
-  const overviewArchiveTrigger = archiveMachines.length > 0 && <button type="button" className="tools-nav" aria-haspopup="dialog"
-    onClick={() => {
-      const selected = archiveMachines.find(machine => machine.key === (overviewSelection || entry?.key));
-      selectArchiveMachine(selected ?? archiveMachines[0]);
-    }}>
-    <Archive size={16} aria-hidden="true" />已归档任务
-  </button>;
+  const openOverviewArchive = archiveMachines.length > 0 ? () => {
+    const selected = archiveMachines.find(machine => machine.key === (overviewSelection || entry?.key));
+    selectArchiveMachine(selected ?? archiveMachines[0]);
+  } : undefined;
   function archiveFeedback(target) {
     if (!archiveFailure || (target && (target.key !== archiveFailure.workstation.key ||
         target.workstationUuid !== archiveFailure.workstationUuid))) return null;
@@ -825,29 +823,33 @@ export function Workspace() {
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
-      overviewArchiveTrigger={overviewArchiveTrigger}
+      onOpenOverviewArchive={openOverviewArchive}
       overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
-        <span className="brand-mark" aria-hidden="true" />Windrose</a></div>
+        <BrandMark />Windrose</a></div>
       <div className="sidebar-actions">
+        <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
+          onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
+          <Plus size={16} aria-hidden="true" />新任务<kbd aria-hidden="true">{shortcutLabel(shortcuts.newTask)}</kbd>
+        </a>
         {commandMenuTrigger}
         <a href={overviewLink} className="tools-nav" aria-current={showOverview ? "page" : undefined}
           onClick={event => followLink(event, openOverview)}>
           <LayoutDashboard size={16} aria-hidden="true" />总览
         </a>
-        <button type="button" className="quiet task-history-trigger" onClick={searchOverview}>
-          <Search size={16} aria-hidden="true" />跨机搜索
-        </button>
-        <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
-          onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
-          <Plus size={16} aria-hidden="true" />新任务
-        </a>
-        {overviewArchiveTrigger}
-        {taskFilter}
-        {directory?.session && <GatewayLogout />}
       </div>
-      <div className="sidebar-scroll">{overviewTasks}</div>
+      <div className="sidebar-scroll">
+        <div className="sidebar-filter">{taskFilter}</div>
+        {overviewTasks}
+      </div>
+      <SidebarManageNav items={[
+        openOverviewArchive && { key: "archive", label: "归档", name: "已归档任务", icon: Archive, dialog: true, onClick: openOverviewArchive },
+      ]} />
+      <footer className="sidebar-footer">
+        {directory?.session && <GatewayLogout />}
+        <ThemeToggle />
+      </footer>
     </aside>}
     <main className="overview-frame" hidden={!showOverview}>
       <div className="overview-mobile-nav">

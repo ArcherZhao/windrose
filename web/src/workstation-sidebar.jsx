@@ -5,8 +5,9 @@ import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import Plus from "lucide-react/icons/plus";
-import Search from "lucide-react/icons/search";
 import Wrench from "lucide-react/icons/wrench";
+import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
+import { BrandMark, SidebarManageNav, ThemeToggle } from "./sidebar-chrome.jsx";
 import { RemotePairing } from "./remote-pairing.jsx";
 import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
@@ -76,7 +77,7 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
     if (!expanded) setCursor(null);
     onToggle(expanded);
   }}>
-    <summary>工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待
+    <summary className="sidebar-disclosure">工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待
       {needsCheckCount > 0 && ` · ${needsCheckCount} 条待核对`}</summary>
     {stale && <p className="muted">
       {connection.label} · 上次同步 <time dateTime={snapshotAt}>
@@ -100,7 +101,7 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
   const { workstation: current } = useContext(WorkspaceContext);
   const [expanded, setExpanded] = useState(false);
   return <details className="remote-workstations" onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary className="tools-nav">远端工作机</summary>
+    <summary className="sidebar-disclosure">远端工作机</summary>
     <div className="remote-workstations-content">
       {directory?.message && <p className="muted" role="status">{directory.message}</p>}
       {directory?.retry && <button type="button" className="quiet" onClick={load}>重试</button>}
@@ -118,9 +119,9 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
 
 export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
-  directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onSearchOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
+  directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
-  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy, overviewArchiveTrigger, taskPins, pinnedSummaries, sidebarFacts }) {
+  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
@@ -167,50 +168,30 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
       }}>
       <div className="sidebar-header">
         <a href={overviewLink} className="brand" onClick={event => followLink(event, onOpenOverview)}>
-          <span className="brand-mark" aria-hidden="true" />Windrose
+          <BrandMark />Windrose
         </a>
       </div>
       <div className="sidebar-actions">
+        <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
+          onClick={event => followLink(event, onNewTask)}
+          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage ? "page" : undefined}>
+          <Plus size={16} aria-hidden="true" />新任务<kbd aria-hidden="true">{shortcutLabel(shortcuts.newTask)}</kbd>
+        </a>
         {commandMenuTrigger}
         <a href={overviewLink} className="tools-nav" aria-current={overviewActive ? "page" : undefined}
           onClick={event => followLink(event, onOpenOverview)}>
           <LayoutDashboard size={16} aria-hidden="true" />总览
         </a>
-        <button type="button" className="quiet task-history-trigger" onClick={onSearchOverview}>
-          <Search size={16} aria-hidden="true" />跨机搜索
-        </button>
-        <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
-          onClick={event => followLink(event, onNewTask)}
-          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage ? "page" : undefined}>
-          <Plus size={16} aria-hidden="true" />新任务
-        </a>
-        <a href={toolsLink} className={`tools-nav${toolsPage ? " is-current" : ""}`}
-          aria-current={toolsPage ? "page" : undefined} onClick={event => onNavigate(event, null, true)}>
-          <Wrench size={16} aria-hidden="true" />工具
-        </a>
-        {onOpenMemory && <a href={memoryLink} className={`tools-nav${memoryPage ? " is-current" : ""}`}
-          aria-current={memoryPage ? "page" : undefined} onClick={event => followLink(event, onOpenMemory)}>
-          <Brain size={16} aria-hidden="true" />记忆{inboxCount > 0 && <span className="memory-badge" aria-label={`${inboxCount} 条待审`}>{inboxCount}</span>}
-        </a>}
-        {onManageProjects && <button type="button" className="tools-nav project-manager-trigger" aria-haspopup="dialog"
-          onClick={onManageProjects}><FolderOpen size={16} aria-hidden="true" />项目管理</button>}
-        <button ref={historyButtonRef} type="button" className="quiet task-history-trigger" aria-haspopup="dialog"
-          disabled={!onOpenHistory} onClick={onOpenHistory}>
-          <History size={16} aria-hidden="true" />{historyTitle}
-        </button>
-        {onOpenArchive && <button type="button" className="tools-nav" aria-haspopup="dialog" onClick={onOpenArchive}>
-          <Archive size={16} aria-hidden="true" />已归档任务
-        </button>}
-        {overviewArchiveTrigger}
-        {taskFilter}
-        {!localEntry && directory?.session && <GatewayLogout />}
       </div>
       <div className="sidebar-scroll">
+        {(localEntry || bootstrap?.queue) && <div className="sidebar-workstation">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} />}
         {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
           open={queueOpen} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
+        </div>}
+        <div className="sidebar-filter">{taskFilter}</div>
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">
@@ -225,10 +206,24 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         </nav>}
       </div>
       {cancellationFeedback}
+      <SidebarManageNav items={[
+        { key: "tools", label: "工具", name: "工具", icon: Wrench, href: toolsLink, current: toolsPage,
+          onClick: event => onNavigate(event, null, true) },
+        onOpenMemory && { key: "memory", label: "记忆", name: inboxCount > 0 ? `记忆，${inboxCount} 条待审` : "记忆", icon: Brain,
+          href: memoryLink, current: memoryPage, onClick: event => followLink(event, onOpenMemory),
+          badge: inboxCount > 0 && <span className="memory-badge" aria-hidden="true">{inboxCount}</span> },
+        onManageProjects && { key: "projects", label: "项目", name: "项目管理", icon: FolderOpen, dialog: true, onClick: onManageProjects },
+        { key: "history", label: "历史", name: historyTitle, icon: History, dialog: true, buttonRef: historyButtonRef,
+          disabled: !onOpenHistory, onClick: onOpenHistory },
+        (onOpenArchive ?? onOpenOverviewArchive) && { key: "archive", label: "归档", name: "已归档任务", icon: Archive, dialog: true,
+          onClick: onOpenArchive ?? onOpenOverviewArchive },
+      ]} />
       <footer className="sidebar-footer">
         <span className={`connection ${connection.state}`} role="status">
           <span className="connection-dot" aria-hidden="true" />{connection.label}
         </span>
+        {!localEntry && directory?.session && <GatewayLogout />}
+        <ThemeToggle />
       </footer>
     </aside>
   );

@@ -194,7 +194,7 @@ test("从任务返回总览时保留搜索结果和原有焦点", async ({ page,
   const commandMenu = page.getByRole("dialog", { name: "命令菜单" });
   const search = page.getByRole("search", { name: "跨机搜索" })
     .getByRole("searchbox", { name: "搜索任务、指令或结果" });
-  await expect(sidebar.getByRole("button", { name: "命令菜单" })).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
+  await expect(sidebar.getByRole("button", { name: "搜索与命令" })).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K");
   await page.keyboard.press("Control+k");
   await expect(commandMenu.getByRole("option", { name: "跨机搜索", selected: true })).toBeVisible();
   await page.keyboard.press("Enter");

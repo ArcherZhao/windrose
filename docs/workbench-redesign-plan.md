@@ -66,7 +66,8 @@
 每一步单独提交，并在深浅两种主题、桌面和手机宽度下核对。
 
 1. **设计 token**：已完成。颜色、字号、圆角、字重和阴影收成 token，支持深浅双主题，主操作改用品牌紫，状态标签改用状态色。
-2. **侧栏重组**：按上面的侧栏结构改 [main.jsx](../web/src/main.jsx) 和 [workstation-sidebar.jsx](../web/src/workstation-sidebar.jsx)，搜索入口并入命令菜单，加主题切换。
+2. **侧栏重组**：已完成第一版。顺序改为新任务（实心品牌色）、搜索与命令（⌘K）、总览、工作机、任务筛选和任务列表。工具、记忆、项目、历史和归档收到底部图标栏，短标签可见，无障碍名称保留全称。底部状态行加入主题切换，在跟随系统、浅色和深色之间轮换，选择存在 localStorage。共用部件在 [sidebar-chrome.jsx](../web/src/sidebar-chrome.jsx)，主题逻辑在 [theme.js](../web/src/theme.js)。
+   - 未做：「远端工作机」和「工作机队列」仍是两行折叠项，只是收成紧凑样式，还没合并成工作机切换按钮。侧栏筛选框保留，还没并入搜索与命令。收起按钮未加。这三项影响较多浏览器用例，放到下一轮。
 3. **总览**：分组列表、胶囊筛选和行内状态图标，改 [workspace-overview.jsx](../web/src/workspace-overview.jsx)。
 4. **任务页**：结果操作分组和输入卡合并，改 [message-actions.jsx](../web/src/message-actions.jsx)、[review-controls.jsx](../web/src/review-controls.jsx) 和 [dispatch-form.jsx](../web/src/dispatch-form.jsx)。
 5. **新任务、工具与记忆**：新任务页布局、工具与记忆页的分区和分段控件。

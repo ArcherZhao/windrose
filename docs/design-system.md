@@ -13,7 +13,7 @@
 
 ## 主题
 
-颜色 token 写成 `light-dark(浅色值, 深色值)`，随系统外观切换。在 `<html>` 上设置 `data-theme="light"` 或 `data-theme="dark"` 可固定一种主题。Tailwind 的 `dark:` 变体遵循同一规则，见 [registry.css](../web/src/registry.css)。
+颜色 token 写成 `light-dark(浅色值, 深色值)`，随系统外观切换。在 `<html>` 上设置 `data-theme="light"` 或 `data-theme="dark"` 可固定一种主题。侧栏底部的主题开关在跟随系统、浅色和深色之间轮换，写入 `data-theme` 并存到 localStorage（`windrose.theme`），逻辑见 [theme.js](../web/src/theme.js)。Tailwind 的 `dark:` 变体遵循同一规则，见 [registry.css](../web/src/registry.css)。
 
 构建时 Lightning CSS 会把 `light-dark()` 编译成 `--lightningcss-light` 与 `--lightningcss-dark` 回退变量，旧浏览器也能切换。PWA 的 `theme-color` 按系统外观分为 `#ffffff` 和 `#111113`，manifest 使用深色值。
 

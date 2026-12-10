@@ -176,10 +176,18 @@ test("不同会话执行中等待目标交付，原会话执行中可继续排�
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(resume).toHaveAttribute("data-state", "running");
   await expect(resume).toBeEnabled();
+  // Resolve the theme tokens in the page so the check follows the design system.
+  const tokenColor = (value: string) => page.evaluate(background => {
+    const probe = document.body.appendChild(document.createElement("div"));
+    probe.style.background = background;
+    const color = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return color;
+  }, value);
   await page.mouse.move(0, 0);
-  await expect(resume).toHaveCSS("background-color", "rgb(237, 187, 140)");
+  await expect(resume).toHaveCSS("background-color", await tokenColor("var(--warning)"));
   await resume.hover();
-  await expect(resume).toHaveCSS("background-color", "rgb(245, 205, 169)");
+  await expect(resume).toHaveCSS("background-color", await tokenColor("color-mix(in srgb, var(--warning) 85%, var(--surface))"));
   await input(page).fill("在相同会话排队下一轮");
   const queued = page.waitForResponse(response => response.request().method() === "POST" &&
     response.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
