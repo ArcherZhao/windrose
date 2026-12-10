@@ -345,3 +345,6 @@
 :root:not([data-pointer-focus]) .dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor:focus-within {
   border-top-color: var(--line);
 }
+@media (max-width: 400px) {
+  .dispatch-form > .dispatch-targets { padding-inline: 4px; }
+}
