@@ -1,5 +1,6 @@
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
+import { openWorkstationPanel } from "./helpers.ts";
 
 test("首次读取状态收到 503 或断网时可重试，404 保持隐藏", async ({ page, workstation }) => {
   let reads = 0;
@@ -14,6 +15,7 @@ test("首次读取状态收到 503 或断网时可重试，404 保持隐藏", as
   const bind = page.getByRole("button", { name: "绑定远端", exact: true });
   const open = async () => {
     await page.goto(workstation.origin);
+    await openWorkstationPanel(page);
     await page.getByText("远端工作机", { exact: true }).click();
   };
   await open();
@@ -32,6 +34,7 @@ test("首次读取状态收到 503 或断网时可重试，404 保持隐藏", as
 test("只有公网会话入口显示退出登录，提交同源 POST", async ({ page, workstation }) => {
   const logout = page.getByRole("button", { name: "退出登录" });
   await page.goto(workstation.origin);
+  await openWorkstationPanel(page);
   await expect(page.getByText("远端工作机", { exact: true })).toBeVisible();
   await expect(logout).toHaveCount(0);
 
@@ -64,6 +67,7 @@ test("侧栏每次展开只查询一次目录，就绪状态变化后再刷新",
 
   await page.goto(workstation.origin);
   await expect.poll(() => reads).toBe(1);
+  await openWorkstationPanel(page);
   const toggle = page.getByText("远端工作机", { exact: true });
   const joined = page.getByText("工作机已加入", { exact: true });
   for (const expected of [2, 3]) {
@@ -111,6 +115,7 @@ test("空闲绑定面板暂停轮询，进行中的请求串行且允许放弃",
   });
   try {
     await page.goto(workstation.origin);
+    await openWorkstationPanel(page);
     await page.getByText("远端工作机", { exact: true }).click();
     const bind = page.getByRole("button", { name: "绑定远端", exact: true });
     await expect(bind).toBeVisible();

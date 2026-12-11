@@ -66,7 +66,7 @@ test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ pa
   await expect(search).toBeFocused();
   await expect(search).toHaveCSS("outline-style", "solid");
 
-  await page.getByRole("region", { name: "工作机任务总览" }).getByRole("button", { name: "新任务", exact: true }).click();
+  await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
   await expect(instruction).toBeFocused();
   await expect(editor).toHaveCSS("box-shadow", "none");
 });
@@ -548,7 +548,14 @@ test("iOS 主屏幕模式为页头和抽屉留出顶部空间", async ({ page, r
   const taskId = await createDeliveredTask(origin, request, "浮层布局测试");
   await page.goto(`${origin}/?task=${taskId}`);
   const header = page.locator(".task-workspace .workspace-topbar");
-  await expect(header).toHaveCSS("background-color", "rgb(24, 25, 30)");
+  const surface = await page.evaluate(() => {
+    const probe = document.body.appendChild(document.createElement("div"));
+    probe.style.background = "var(--surface)";
+    const color = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return color;
+  });
+  await expect(header).toHaveCSS("background-color", surface);
   await expect(header.getByRole("link", { name: /总览/ })).toHaveCSS("min-height", "44px");
   const scroller = page.locator(".task-workspace .workspace-scroll");
   await expect.poll(() => scroller.evaluate(view => view.scrollHeight - view.clientHeight)).toBeGreaterThan(0);

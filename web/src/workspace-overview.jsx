@@ -37,9 +37,42 @@ function errorMessage(error) {
   return error.message || "工作机请求失败。";
 }
 
+// Formatters are shared: building one per row is costly on large lists.
+const fullFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const dayFormat = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric" });
+const yearDayFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric" });
+
 function timeLabel(value) {
   const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toLocaleString() : "";
+  return Number.isFinite(date.getTime()) ? fullFormat.format(date) : "";
+}
+
+// Rows show a compact time; the full timestamp stays in the title tooltip.
+function shortTime(value) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  const now = new Date();
+  const clock = clockFormat.format(date);
+  if (date.toDateString() === now.toDateString()) return clock;
+  const day = (date.getFullYear() === now.getFullYear() ? dayFormat : yearDayFormat).format(date);
+  return `${day} ${clock}`;
+}
+
+function RowTime({ value }) {
+  return <time dateTime={value} title={timeLabel(value)}>{shortTime(value)}</time>;
+}
+
+const nextSteps = {
+  needs_check: "请在工作机核对旧执行。",
+  failed: "派发失败 · 打开任务查看错误后重试",
+  interrupted: "执行中断 · 打开任务继续或改派",
+};
+
+function StatusIcon({ state }) {
+  return <span className="overview-task-icon" aria-hidden="true">
+    <span className={`task-status-dot ${state ?? ""}`} />
+  </span>;
 }
 
 function unreadable(error, previous) {
@@ -248,19 +281,20 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, arc
   const label = overviewStatusNames[item.state] ?? item.state;
   const anchor = item.resultId ? `#result-${item.resultId}` : `#assignment-${item.assignmentId}`;
   const blocker = staleAt ? null : queuedSessionBlocker(item);
+  const reason = staleAt ? <>上次同步 · <RowTime value={staleAt} /></>
+    : item.state === "queued" ? blocker?.reason ?? "等待调度" : nextSteps[item.state];
   const taskLink = <TaskLink {...{ workstation, item, anchor, open, taskHref }}>
-    <strong>{item.objective}</strong>
+    <StatusIcon state={staleAt ? undefined : item.state} />
+    <strong className="overview-task-title">{item.objective}</strong>
     <span className="overview-task-state" data-state={staleAt ? undefined : item.state}>
       {staleAt && "上次状态："}{label}
     </span>
     <span className="muted overview-task-meta">
       {[workstation.name, item.projectName ?? item.projectId, item.toolName ?? item.toolId].filter(Boolean).join(" · ")}
       {!staleAt && item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
-      {item.updatedAt && <> · <time dateTime={item.updatedAt}>{timeLabel(item.updatedAt)}</time></>}
+      {item.updatedAt && <> · <RowTime value={item.updatedAt} /></>}
     </span>
-    {staleAt ? <span className="muted overview-task-meta">上次同步 · <time dateTime={staleAt}>{timeLabel(staleAt)}</time></span>
-      : item.state === "queued" ? <span className="muted overview-task-meta">{blocker?.reason ?? "等待调度"}</span>
-        : item.state === "needs_check" && <span className="muted overview-task-meta">请在工作机核对旧执行。</span>}
+    {reason && <span className="overview-task-reason" data-state={staleAt ? undefined : item.state}>{reason}</span>}
   </TaskLink>;
   return <li className="overview-task">
     <TaskListRow title={item.objective} taskLink={taskLink} {...archiveRow("card", workstation, item)} />
@@ -279,7 +313,8 @@ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
   const nameFor = (labels, id) => labels?.find(label => label.id === id)?.name ?? id;
   return <li className="overview-task">
     <TaskLink anchor={searchHitAnchor(hit)} {...{ workstation, item, query, open, taskHref }}>
-      <strong>{item.objective}</strong>
+      <StatusIcon state={state} />
+      <strong className="overview-task-title">{item.objective}</strong>
       <span className="overview-task-state" data-state={state ?? undefined}>{overviewStatusNames[state] ?? state}</span>
       <span className="muted overview-task-meta">
         {[workstation.name, nameFor(snapshot.projects, item.projectId)].filter(Boolean).join(" · ")}
@@ -572,12 +607,20 @@ export function WorkspaceOverview({
       criteria: { query: value, status: state, projectId, toolId, ...dateRange(days) }, revision: (current?.revision ?? 0) + 1 }));
   }
 
+  const sectionRows = new Map(overviewSections.map(([key]) => [key, overviewRows(key, connected)]));
+  const hasMore = key => connected.some(({ snapshot }) => snapshot.sections[key].nextCursor);
+  const taskCount = [...sectionRows.values()].reduce((total, rows) => total + rows.length, 0);
+  const noTasks = connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length));
+  const scopeName = selected ? workstations.find(machine => machine.key === selected)?.name : "全部工作机";
   const staleItems = offlineRecord?.snapshot
     ? appendUniqueTasks([], overviewSections.flatMap(([key]) => offlineRecord.snapshot.sections[key].items)).slice(0, 3)
     : [];
   return <section ref={overview} className="workspace-overview" aria-label="工作机任务总览" hidden={!active}>
     <header className="overview-heading">
       <h1 ref={title} tabIndex={-1}>任务总览</h1>
+      {active && connected.length > 0 && !searchRequest && <span className="overview-scope">
+        {scopeName} · {taskCount}{allSections.some(hasMore) && "+"} 条任务
+      </span>}
       <button type="button" className="overview-new-task" onClick={onNewTask}>
         <Plus size={16} aria-hidden="true" />新任务
       </button>
@@ -585,6 +628,7 @@ export function WorkspaceOverview({
     <form className="overview-search" role="search" aria-label="跨机搜索" onSubmit={submitSearch}>
       <label className="overview-search-field">
         <span className="sr-only">搜索任务、指令或结果</span>
+        <Search className="overview-search-mark" size={15} aria-hidden="true" />
         <input ref={input} type="search" maxLength={256} placeholder="搜索任务、指令或结果"
           onChange={event => {
             event.currentTarget.setCustomValidity("");
@@ -592,7 +636,7 @@ export function WorkspaceOverview({
               Object.entries(searchRequest.criteria).every(([key, value]) => key === "query" || value === undefined)) setSearchRequest(null);
           }} />
       </label>
-      <button type="submit"><Search size={16} aria-hidden="true" />搜索</button>
+      <button type="submit" className="overview-search-submit">搜索</button>
       <button type="button" className="quiet" aria-expanded={filtersOpen} aria-controls={filtersId}
         aria-describedby={appliedFilters ? appliedFiltersId : undefined}
         onClick={() => setFiltersExpanded(current => ({ ...current, [filterLayout]: !current[filterLayout] }))}>筛选</button>
@@ -679,18 +723,19 @@ export function WorkspaceOverview({
         <ul className="overview-list">{approvals.map(({ workstation, item }) => <li className="overview-task"
           key={JSON.stringify([workstation.key, item.assignmentId, item.requestId])}>
           <TaskLink {...{ workstation, item, open, taskHref }} anchor={`#assignment-${item.assignmentId}`} approvalId={item.requestId}>
-            <strong>{item.objective ?? "等待工具审批"}</strong>
+            <StatusIcon state="needs_check" />
+            <strong className="overview-task-title">{item.objective ?? "等待工具审批"}</strong>
             <span className="overview-task-state">查看审批</span>
-            <span className="muted overview-task-meta">{workstation.name} · 截止 <time dateTime={item.expiresAt}>{timeLabel(item.expiresAt)}</time></span>
+            <span className="muted overview-task-meta">{workstation.name} · 截止 <RowTime value={item.expiresAt} /></span>
           </TaskLink>
         </li>)}</ul>
       </section>}
-      {overviewSections.map(([key, label]) => {
-        const rows = overviewRows(key, connected);
-        if (!rows.length) return null;
-        return <section className="overview-section" key={key} aria-label={label}>
-          <h2>{label}</h2>
-          <ul className="overview-list">
+      {!noTasks && connected.length > 0 && overviewSections.map(([key, label, empty]) => {
+        const rows = sectionRows.get(key);
+        return <section className="overview-section" key={key} aria-label={label} data-section={key}>
+          <h2>{label}{rows.length > 0 && <span className="overview-count">{rows.length}{hasMore(key) && "+"}</span>}</h2>
+          {!rows.length && <p className="muted overview-empty">{empty}</p>}
+          <ul className="overview-list" hidden={!rows.length}>
             {rows.map(({ key: rowKey, ...row }) => {
               const record = status.get(row.workstation.key);
               const staleAt = record?.state === "busy" ? record.snapshot.snapshotAt : undefined;
@@ -700,13 +745,12 @@ export function WorkspaceOverview({
           {(pageErrors[key] ?? []).filter(failed => scoped.some(machine => machine.key === failed.key))
             .map(({ key: machine, name, error }) =>
               <p className="muted" role="status" key={machine}>{name} · {errorMessage(error)}</p>)}
-          {connected.some(({ snapshot }) => snapshot.sections[key].nextCursor) &&
+          {hasMore(key) &&
             <button type="button" className="quiet overview-more" disabled={Boolean(paging[key])}
               onClick={() => void loadMore(key, connected)}>{paging[key] ? "正在加载…" : `加载更多${label}`}</button>}
         </section>;
       })}
-      {!approvals.length && connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length))
-        && <p className="muted" role="status">当前范围内暂无任务。</p>}
+      {!approvals.length && noTasks && <p className="muted" role="status">当前范围内暂无任务。</p>}
       {scoped.length > 0 && !connected.length && scoped.every(machine => status.get(machine.key)?.state === "offline")
         && <p className="muted" role="status">当前范围内暂无可访问的工作机。</p>}
     </>}

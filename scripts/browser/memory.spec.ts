@@ -110,6 +110,8 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     await expect(pending).toHaveCount(0);
     expect(retries).toEqual([original?.key]);
     await expect.poll(() => workstation.executions).toBe(1);
+    // A bootstrap read still being forwarded must not outlive the server.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 
   for (const existingRecord of [false, true]) {
@@ -396,6 +398,23 @@ test("绑定的工作机 UUID 变化，待确认请求停止重放", async ({ pa
   await expect(page.getByRole("region", { name: "待恢复派发" })).toContainText("工作机身份已变化");
   expect(posts).toBe(1);
   expect(reads).toBe(0);
+});
+
+const touchMemoryTest = test.extend({ hasTouch: true });
+touchMemoryTest("手机触屏记忆中心栏目按钮不低于 44px，摘录正文框保持多行高度", async ({ page, workstation }) => {
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(`${workstation.origin}/?memory`);
+  const tabs = page.getByRole("navigation", { name: "记忆中心栏目" }).getByRole("button");
+  await expect(tabs.first()).toBeVisible();
+  const heights = await tabs.evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().height));
+  expect(heights.length).toBeGreaterThan(0);
+  for (const height of heights) expect(height).toBeGreaterThanOrEqual(44);
+  await tabs.filter({ hasText: "显式摘录" }).tap();
+  await page.getByRole("combobox", { name: "摘录来源" }).selectOption("manual");
+  const body = page.getByRole("textbox", { name: "摘录正文" });
+  await expect(body).toBeVisible();
+  // The editor's 8rem floor, not the single-line 32px one.
+  expect((await body.boundingBox())!.height).toBeGreaterThanOrEqual(100);
 });
 
 test("记忆中心按 ETag 编辑，冲突后保留编辑正文", async ({ page, workstation }) => {

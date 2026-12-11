@@ -5,13 +5,14 @@ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
+import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle, toggleSidebar } from "./sidebar-chrome.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
 import { instructionLimit } from "./composer-draft.js";
-import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
+import { matchesShortcut, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
 import { PinnedSidebarTasks, useSidebarTaskPins } from "./sidebar-task-pins.jsx";
 import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
@@ -156,6 +157,20 @@ export function Workspace() {
   const routeVisit = useRef({ url: documentUrl(), view });
   const shell = useRef(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Escape closes the phone drawer on every page (overview, picker, workstation) and returns
+  // focus to the page's own menu button; only one of them is visible at a time.
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const closeOnEscape = event => {
+      if (!matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true }) || event.defaultPrevented ||
+        event.isComposing || document.querySelector("dialog[open]")) return;
+      setSidebarOpen(false);
+      [...document.querySelectorAll('.sidebar-toggle[aria-controls="task-sidebar"]')]
+        .find(button => button.offsetParent)?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [sidebarOpen]);
   const [commandMenuMode, setCommandMenuMode] = useState(null);
   const [blockedHistoryClient, setBlockedHistoryClient] = useState(null);
   const newTaskLinkRef = useRef(null);
@@ -746,13 +761,10 @@ export function Workspace() {
     setArchiveFailure(null);
     setArchiveMachine({ key: machine.key, workstationUuid: lifecycleSnapshot(machine.key).workstationUuid });
   }
-  const overviewArchiveTrigger = archiveMachines.length > 0 && <button type="button" className="tools-nav" aria-haspopup="dialog"
-    onClick={() => {
-      const selected = archiveMachines.find(machine => machine.key === (overviewSelection || entry?.key));
-      selectArchiveMachine(selected ?? archiveMachines[0]);
-    }}>
-    <Archive size={16} aria-hidden="true" />已归档任务
-  </button>;
+  const openOverviewArchive = archiveMachines.length > 0 ? () => {
+    const selected = archiveMachines.find(machine => machine.key === (overviewSelection || entry?.key));
+    selectArchiveMachine(selected ?? archiveMachines[0]);
+  } : undefined;
   function archiveFeedback(target) {
     if (!archiveFailure || (target && (target.key !== archiveFailure.workstation.key ||
         target.workstationUuid !== archiveFailure.workstationUuid))) return null;
@@ -815,7 +827,7 @@ export function Workspace() {
       overviewActive={showOverview} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}
       commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
       setBlockedHistoryClient={setBlockedHistoryClient}
-      onOpenOverview={openOverview} onSearchOverview={searchOverview} newTaskHref={newTaskHref}
+      onOpenOverview={openOverview} newTaskHref={newTaskHref}
       onNewTask={projectId => openNewTask(newTaskEntry, { projectId: showOverview ? undefined : projectId })}
       onNavigateWorkstation={url => switchTo(currentEntry, url)}
       onRouteChange={onRouteChange} onTaskLifecycleChange={(workstationUuid, receipt) => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid, receipt)}
@@ -824,35 +836,40 @@ export function Workspace() {
       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
-      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
-      overviewArchiveTrigger={overviewArchiveTrigger}
-      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
+      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entry?.key)}
+      onOpenOverviewArchive={openOverviewArchive}
+      overviewSnapshot={snapshots.get(entry?.key) ?? paused.get(entry?.key)}
+      taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
-        <span className="brand-mark" aria-hidden="true" />Windrose</a></div>
+        <BrandMark />Windrose</a><SidebarCollapseButton /></div>
       <div className="sidebar-actions">
+        <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
+          onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
+          <Plus size={16} aria-hidden="true" />新任务<kbd aria-hidden="true">{shortcutLabel(shortcuts.newTask)}</kbd>
+        </a>
         {commandMenuTrigger}
         <a href={overviewLink} className="tools-nav" aria-current={showOverview ? "page" : undefined}
           onClick={event => followLink(event, openOverview)}>
           <LayoutDashboard size={16} aria-hidden="true" />总览
         </a>
-        <button type="button" className="quiet task-history-trigger" onClick={searchOverview}>
-          <Search size={16} aria-hidden="true" />跨机搜索
-        </button>
-        <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
-          onClick={event => followLink(event, () => openNewTask(newTaskEntry))}>
-          <Plus size={16} aria-hidden="true" />新任务
-        </a>
-        {overviewArchiveTrigger}
-        {taskFilter}
-        {directory?.session && <GatewayLogout />}
       </div>
-      <div className="sidebar-scroll">{overviewTasks}</div>
+      <div className="sidebar-scroll">
+        <div className="sidebar-filter">{taskFilter}</div>
+        {overviewTasks}
+      </div>
+      <SidebarManageNav items={[
+        openOverviewArchive && { key: "archive", label: "归档", name: "已归档任务", icon: Archive, dialog: true, onClick: openOverviewArchive },
+      ]} />
+      <footer className="sidebar-footer">
+        {directory?.session && <GatewayLogout />}
+        <ThemeToggle />
+      </footer>
     </aside>}
     <main className="overview-frame" hidden={!showOverview}>
       <div className="overview-mobile-nav">
         <button type="button" className="sidebar-toggle quiet" aria-controls="task-sidebar"
-          aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(open => !open)}>
+          aria-expanded={sidebarOpen} onClick={() => toggleSidebar(setSidebarOpen)}>
           <PanelLeft size={14} aria-hidden="true" />工作台菜单
         </button>
         {showOverview && pendingSource && <OverviewPendingShortcuts source={pendingSource} onOpen={switchTo}
@@ -878,6 +895,10 @@ export function Workspace() {
         <a href={overviewLink} className="quiet" onClick={event => followLink(event, openOverview)}>
           <ChevronLeft size={14} aria-hidden="true" />总览
         </a>
+        <button type="button" className="sidebar-toggle quiet" aria-label="任务列表" aria-controls="task-sidebar"
+          aria-expanded={sidebarOpen} onClick={() => toggleSidebar(setSidebarOpen)}>
+          <PanelLeft size={14} aria-hidden="true" />任务
+        </button>
         <h1 className="workspace-title">新任务</h1></header>
       <div className="workspace-scroll">
         <div className="conversation">

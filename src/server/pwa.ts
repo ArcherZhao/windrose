@@ -19,8 +19,8 @@ export function pwaManifest(local: boolean) {
     lang: "zh-CN",
     display: "standalone",
     display_override: ["window-controls-overlay", "standalone"],
-    theme_color: "#18191e",
-    background_color: "#18191e",
+    theme_color: "#111113",
+    background_color: "#111113",
     icons: [
       { src: "/pwa/icon-192.png", sizes: "192x192", type: "image/png" },
       { src: "/pwa/icon-512.png", sizes: "512x512", type: "image/png" },

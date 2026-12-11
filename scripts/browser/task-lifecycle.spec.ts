@@ -1120,7 +1120,7 @@ for (const destination of ["总览", "工作机详情"]) {
       await archives.getByRole("button", { name: "关闭归档列表" }).click();
       await page.getByRole("button", { name: "入口 B 在线" }).click();
       if (destination === "工作机详情") {
-        await page.getByRole("region", { name: "工作机任务总览" }).getByRole("button", { name: "新任务" }).click();
+        await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
         await expect(page).toHaveURL(/\/w\/beta\/\?new/);
       }
       const openedUrl = page.url();

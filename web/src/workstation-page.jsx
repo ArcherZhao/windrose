@@ -29,6 +29,7 @@ import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
+import { toggleSidebar, useSidebarVisible } from "./sidebar-chrome.jsx";
 import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewableDispatch, reviewMutation } from "./review-client.js";
@@ -225,12 +226,50 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
   });
 }
 
+const deliveryRecheckMs = 30_000;
+
+// Below the new-task card: a few recent deliveries the user may want to build on.
+// The overview's delivered section is ordered by delivery time on the server, so a
+// task older than the sidebar's 50-task window still shows when it delivered last.
+function RecentDeliveries({ poll, tasks, occupants, projectNames, taskLink, onNavigate }) {
+  const [items, setItems] = useState(null);
+  // Read again at once when a local delivery changes or a run leaves the queue (it may
+  // belong to a task outside the sidebar's window); otherwise recheck while visible.
+  const signature = [
+    ...(tasks ?? []).filter(entry => entry.latestState === "succeeded").map(entry => `${entry.taskId}:${entry.latestFinishedAt ?? ""}`),
+    ...(occupants ?? []).map(entry => entry.assignmentId),
+  ].join(",");
+  useEffect(() => poll(async (read, signal) => {
+    try {
+      const data = await read("/api/overview?section=delivered");
+      if (!signal.aborted) setItems(data?.sections?.delivered?.items ?? []);
+    } catch {
+      // Keep the last list; the next check retries.
+    }
+    return deliveryRecheckMs;
+  }), [poll, signature]);
+  const delivered = (items ?? []).slice(0, 4);
+  if (!delivered.length) return null;
+  return <section className="new-task-recent" aria-label="最近交付">
+    <h2>最近交付 <span className="muted">· 可接着做</span></h2>
+    <ul>
+      {delivered.map(entry => <li key={entry.taskId}>
+        <a href={taskLink(entry.taskId)} onClick={event => onNavigate(event, entry.taskId)}>
+          <span className="task-status-dot succeeded" aria-hidden="true" />
+          <span className="new-task-recent-title">{entry.objective}</span>
+          <small className="muted">{entry.projectName ?? projectNames.get(entry.projectId) ?? entry.projectId}</small>
+        </a>
+      </li>)}
+    </ul>
+  </section>;
+}
+
 export function WorkstationPage({ client, name, directory, loadDirectory, onSwitch, localEntry, reopenTarget, pushUrl, isActiveClient, getRouteVisit,
   importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice, pwaLaunchFeedback,
-  visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
+  visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, taskPins, overviewArchiveTrigger, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewReachability, overviewSnapshot, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
@@ -291,6 +330,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [needsLogin, setNeedsLogin] = useState(false);
   const bindingError = useSyncExternalStore(subscribeBinding, getBindingError);
   const connectionBlocked = needsLogin || Boolean(bindingError);
+  const overviewAccessLost = overviewReachability === "access-lost";
   const accessLost = connectionBlocked || (overviewActive && overviewAccessLost) ||
     Boolean(connectionError && isWorkstationAccessLost(connectionError));
   useLayoutEffect(() => {
@@ -311,7 +351,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [queueReload, setQueueReload] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
   const [overviewQueueReady, setOverviewQueueReady] = useState(false);
-  const followOverviewQueue = overviewActive && queueOpen && !overviewAccessLost;
+  // The overview follows the queue only while it is on screen: a collapsed sidebar or a closed drawer hides it.
+  const sidebarVisible = useSidebarVisible(sidebarOpen);
+  const followOverviewQueue = overviewActive && queueOpen && sidebarVisible && !overviewAccessLost;
   const wakeTaskPoll = useRef(null);
   const taskDetailRevision = useRef(0);
   const previousResumeAvailability = useRef(null);
@@ -856,19 +898,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       setSelectedApproval(approvalFromLocation());
       if (id && anchor) revealAnchor(id, anchor);
     };
-    const closeSidebarOnEscape = event => {
-      if (matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true }) && !event.defaultPrevented && !event.isComposing &&
-        !document.querySelector("dialog[open]") && sidebarToggle.current?.getAttribute("aria-expanded") === "true") {
-        closeSidebar(true);
-      }
-    };
     window.addEventListener("storage", syncStorage);
     window.addEventListener("pageshow", restore);
     window.addEventListener("popstate", routeChanged);
     window.addEventListener("hashchange", routeChanged);
     window.addEventListener("windrose-route", routeChanged);
     window.addEventListener("windrose-launch", routeChanged);
-    window.addEventListener("keydown", closeSidebarOnEscape);
     return () => {
       stopSync();
       window.removeEventListener("storage", syncStorage);
@@ -877,7 +912,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       window.removeEventListener("hashchange", routeChanged);
       window.removeEventListener("windrose-route", routeChanged);
       window.removeEventListener("windrose-launch", routeChanged);
-      window.removeEventListener("keydown", closeSidebarOnEscape);
     };
   }, []);
 
@@ -1872,6 +1906,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     : currentPickerStatus === "offline" ? { state: "offline", label: "工作机不可达" }
     : currentPickerStatus === "online" ? { state: "online", label: "工作机已连接" }
     : { state: "connecting", label: "正在连接" };
+  const queue = bootstrap?.queue;
+  // Both snapshots use the target's clock. Opening the queue does not make its cached copy newer.
+  const newerOverview = overviewActive && queue &&
+    (!overviewSnapshot?.workstationUuid || overviewSnapshot.workstationUuid === bootstrap.workstationUuid) &&
+    Date.parse(overviewSnapshot?.snapshotAt) > Date.parse(queue.snapshotAt) ? overviewSnapshot : null;
+  const overviewCountsStale = overviewActive && ["offline", "busy", "busy-unverified"].includes(overviewReachability);
+  const queueCountsStale = ["offline", "busy"].includes(connection.state) ||
+    (overviewCountsStale && !(followOverviewQueue && overviewQueueReady));
+  const queueCounts = queue && {
+    queuedCount: newerOverview?.queuedCount ?? queue.queuedCount,
+    needsCheckCount: newerOverview?.needsCheckCount ?? queue.needsCheckCount,
+    stale: newerOverview ? overviewCountsStale || (newerOverview.needsCheckCount == null && queueCountsStale) : queueCountsStale,
+  };
   usePwaBadge(workstation, bootstrap, connection);
   const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
   const projectLabel = projectId ? projectNames.get(projectId) ?? projectId : null;
@@ -2210,17 +2257,16 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         sidebarFacts={sidebarLifecycle.getFacts(bootstrap?.workstationUuid)}
         onNavigate={followTaskLink} onOpenHistory={accessLost ? undefined : () => setHistoryOpen(true)}
         onOpenArchive={!overviewActive && taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
-        overviewArchiveTrigger={overviewArchiveTrigger}
+        onOpenOverviewArchive={onOpenOverviewArchive}
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
-        onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
+        onManageProjects={manageProjects} onOpenOverview={onOpenOverview}
         onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
         commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
         historyTitle={historyTitle}
         pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins}
-        queueOpen={queueOpen} onQueueToggle={setQueueOpen}
-        overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
+        queueOpen={queueOpen} onQueueToggle={setQueueOpen} queueCounts={queueCounts}
         onCancel={cancelAssignment} cancellingPath={cancellingPath}
         cancelDisabled={cancelDisabled || (overviewActive && !overviewQueueReady)}
         cancellationFeedback={(sidebarCancelMessage || sidebarPending.length > 0) && <div className="queue-cancellation-feedback">
@@ -2238,7 +2284,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 <ChevronLeft size={14} aria-hidden="true" />总览
               </a>
               <button ref={sidebarToggle} type="button" className="sidebar-toggle quiet" aria-label="任务列表"
-                aria-expanded={sidebarOpen} aria-controls="task-sidebar" onClick={() => setSidebarOpen(open => !open)}>
+                aria-expanded={sidebarOpen} aria-controls="task-sidebar" onClick={() => toggleSidebar(setSidebarOpen)}>
                 <PanelLeft size={14} aria-hidden="true" />任务
               </button>
             </div>
@@ -2306,7 +2352,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               <p className="muted task-loading" role="status">正在读取任务…</p>
               : !bootstrap && !connectionBlocked && !connectionError &&
                 <p className="muted task-loading" role="status">正在读取项目和工具…</p>}
-            {!taskId && !toolsPage && !memoryPage && composer}
+            {!taskId && !toolsPage && !memoryPage && composer && <div className="new-task-stage">
+              <header className="new-task-hero">
+                <h2>要派发什么任务？</h2>
+                <p className="muted">写下指令，确认工作机、项目和工具后发送。</p>
+              </header>
+              {composer}
+              <RecentDeliveries poll={pollWhileVisible} tasks={bootstrap?.tasks} occupants={bootstrap?.queue?.occupants} projectNames={projectNames} taskLink={workstation.taskLink}
+                onNavigate={followTaskLink} />
+            </div>}
           </div>
         </MessageScroller.Viewport>
         </MessageScroller.Root>

@@ -68,6 +68,8 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
         onClick={() => onResume(item.assignmentId)} />}
     <ReplyAction icon={Forward} label="用此结果交接" text="交接" disabled={busy || dispatchUnavailable}
       onClick={() => onSelect(item.result.resultId)} />
+    {succeeded && typeof item.result.text === "string" && <ReplyAction icon={Copy} label="复制结果" text="复制"
+      onClick={() => onCopyText(item.result.text, "已复制结果。")} />}
     {succeeded && <ReplyAction icon={Quote} label="引用选段" data-quote-result={item.result.resultId}
       disabled={busy || dispatchUnavailable || !canQuote} onMouseDown={event => event.preventDefault()}
       onPointerDown={event => {

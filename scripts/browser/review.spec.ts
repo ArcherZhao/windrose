@@ -231,6 +231,28 @@ reviewTest("手动审稿显示工作区变化，驳回记录与无会话交接�
   expect((await handoff).request().postDataJSON().sourceResultId).toBe(publishedReview.result.resultId);
 });
 
+const touchReviewTest = reviewTest.extend({ hasTouch: true });
+touchReviewTest("手机触屏下快捷裁决和审稿裁决都占满整行，按钮不低于 44px", async ({ page, workstation, request }) => {
+  const taskId = await createDeliveredTask(workstation.origin, request, "触屏裁决按钮");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(`${workstation.origin}/?task=${taskId}`);
+  await page.locator(".assignment").first().getByRole("button", { name: "独立审稿", exact: true }).tap();
+  const review = page.locator(".assignment").filter({ has: page.locator(".review-badges") });
+  await expect(review.getByRole("button", { name: "驳回审稿意见" })).toBeVisible();
+  for (const name of ["快捷裁决", "审稿裁决"]) {
+    const group = page.getByRole("group", { name, exact: true }).first();
+    await expect(group).toBeVisible();
+    const sizes = await group.evaluate(element => ({
+      group: element.getBoundingClientRect().width,
+      row: element.closest(".agent-turn")!.getBoundingClientRect().width,
+      buttons: [...element.querySelectorAll("button")].map(button => button.getBoundingClientRect().height),
+    }));
+    expect(sizes.group, name).toBeGreaterThanOrEqual(sizes.row - 1);
+    expect(sizes.buttons.length, name).toBe(3);
+    for (const height of sizes.buttons) expect(height, name).toBeGreaterThanOrEqual(44);
+  }
+});
+
 reviewTest("自动审稿请求遇到降级只核对回执，保留草稿并要求明确移除选项", async ({ page, workstation }) => {
   const { origin } = workstation;
   let downgraded = false;

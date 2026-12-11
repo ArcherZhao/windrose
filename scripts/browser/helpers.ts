@@ -6,6 +6,15 @@ export const input = (page: Page) => page.getByRole("textbox", { name: "指令",
 export const send = (page: Page) => page.getByRole("button", { name: "提交派发", exact: true });
 export const sessionMode = (page: Page) => page.getByRole("combobox", { name: "会话方式", exact: true });
 
+// 远端工作机和工作机队列收在侧栏的工作机切换面板里。
+export async function openWorkstationPanel(page: Page) {
+  const panel = page.locator("#task-sidebar .sidebar-workstation");
+  await expect(panel).toBeVisible();
+  if (!await panel.evaluate(element => (element as HTMLDetailsElement).open)) {
+    await panel.locator("summary.sidebar-workstation-switch").click();
+  }
+}
+
 export async function openPendingNotice(page: Page, name: "待核对提交" | "待恢复派发") {
   const notice = page.getByRole("region", { name, exact: true });
   await expect(notice).toBeVisible();

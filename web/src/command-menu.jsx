@@ -7,7 +7,7 @@ import "./command-menu.css";
 export function CommandMenuButton({ onClick }) {
   return <button type="button" className="quiet workspace-command-trigger" aria-haspopup="dialog"
     aria-keyshortcuts={shortcutAria(shortcuts.commandMenu)} onClick={onClick}>
-    <Search size={16} aria-hidden="true" />命令菜单 <kbd aria-hidden="true">{shortcutLabel(shortcuts.commandMenu)}</kbd>
+    <Search size={16} aria-hidden="true" />搜索与命令<kbd aria-hidden="true">{shortcutLabel(shortcuts.commandMenu)}</kbd>
   </button>;
 }
 
