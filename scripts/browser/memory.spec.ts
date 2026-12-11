@@ -110,6 +110,8 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     await expect(pending).toHaveCount(0);
     expect(retries).toEqual([original?.key]);
     await expect.poll(() => workstation.executions).toBe(1);
+    // A bootstrap read still being forwarded must not outlive the server.
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   });
 
   for (const existingRecord of [false, true]) {

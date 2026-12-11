@@ -467,32 +467,86 @@ test("本地存储写入失败时，其他标签页改无关存储项不会撤�
   await expect(page.getByRole("button", { name: /^外观：浅色/ })).toBeVisible();
 });
 
-test("深色主题下新任务按钮悬停时白字对比度不低于 4.5:1", async ({ page, workstation }) => {
-  await page.addInitScript(() => localStorage.setItem("windrose.theme", "dark"));
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await page.goto(workstation.origin);
-  const button = page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true });
-  await button.hover();
-  // Paint the computed colours to a canvas to read them as sRGB, whatever colour space CSS used.
-  const ratio = await button.evaluate(element => {
-    const style = getComputedStyle(element);
+// Text contrast of an element as painted: its background (often translucent) is laid over
+// the nearest ancestor backgrounds on a canvas, which also reads any CSS colour space as sRGB.
+function paintedContrast(locator: Locator) {
+  return locator.evaluate(element => {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 1;
     const context = canvas.getContext("2d", { willReadFrequently: true })!;
-    const luminance = (color: string) => {
+    const opaque = (color: string) => {
       context.clearRect(0, 0, 1, 1);
       context.fillStyle = color;
       context.fillRect(0, 0, 1, 1);
+      return context.getImageData(0, 0, 1, 1).data[3] === 255;
+    };
+    const layers: string[] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      const background = getComputedStyle(node).backgroundColor;
+      layers.unshift(background);
+      if (opaque(background)) break;
+    }
+    const luminance = (colors: string[]) => {
+      context.clearRect(0, 0, 1, 1);
+      for (const color of colors) {
+        context.fillStyle = color;
+        context.fillRect(0, 0, 1, 1);
+      }
       const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(value => {
         const channel = value / 255;
         return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
       });
       return 0.2126 * r + 0.7152 * g + 0.0722 * b;
     };
-    const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a);
+    const [light, dark] = [luminance([...layers, getComputedStyle(element).color]), luminance(layers)].sort((a, b) => b - a);
     return (light + 0.05) / (dark + 0.05);
   });
-  expect(ratio).toBeGreaterThanOrEqual(4.5);
+}
+
+test("深色主题下新任务按钮悬停时白字对比度不低于 4.5:1", async ({ page, workstation }) => {
+  await page.addInitScript(() => localStorage.setItem("windrose.theme", "dark"));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(workstation.origin);
+  const button = page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true });
+  await button.hover();
+  expect(await paintedContrast(button)).toBeGreaterThanOrEqual(4.5);
+});
+
+for (const theme of ["light", "dark"]) {
+  test(`${theme === "light" ? "浅色" : "深色"}主题下悬停当前页的新任务入口，文字对比度不低于 4.5:1`, async ({ page, workstation }) => {
+    await page.addInitScript(mode => localStorage.setItem("windrose.theme", mode), theme);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${workstation.origin}/?new`);
+    const entry = page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true });
+    await expect(entry).toHaveAttribute("aria-current", "page");
+    await entry.hover();
+    expect(await paintedContrast(entry)).toBeGreaterThanOrEqual(4.5);
+  });
+}
+
+test("远端绑定从空闲状态补读失败后，面板可见时 30 秒后重试", async ({ page, workstation }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  let reads = 0;
+  let mode: "idle" | "error" | "starting" = "idle";
+  await page.route(workstation.origin + "/api/remote-pairing", route => {
+    reads++;
+    if (mode === "error") return route.fulfill({ status: 503, json: { error: "暂时不可用" } });
+    return route.fulfill({ json: mode === "idle" ? { state: "idle" } : { state: mode, canAbandon: true } });
+  });
+  await page.goto(workstation.origin);
+  await openWorkstationPanel(page);
+  await page.getByText("远端工作机", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "绑定远端" })).toBeVisible();
+  await page.locator("#task-sidebar summary.sidebar-workstation-switch").click();
+  mode = "error";
+  const before = reads;
+  await openWorkstationPanel(page);
+  await expect.poll(() => reads).toBe(before + 1);
+  mode = "starting";
+  await page.clock.runFor(31_000);
+  await expect.poll(() => reads).toBe(before + 2);
+  await expect(page.getByRole("button", { name: "绑定远端" })).toBeHidden();
 });
 
 test("从任务返回总览时保留搜索结果和原有焦点", async ({ page, request, workstation }) => {

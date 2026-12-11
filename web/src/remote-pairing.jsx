@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 
 const path = "/api/remote-pairing";
+const failedReadRetryMs = 30_000;
 const statusText = {
   starting: "正在准备绑定…",
   "pending-approval": "旧绑定申请待处理",
@@ -56,7 +57,10 @@ export function RemotePairing({ loadDirectory, active = true }) {
           if (reload) setReload(0);
         }
       } catch {
-        if (!controller.signal.aborted && !state) setLoadFailed(true);
+        if (controller.signal.aborted) return;
+        if (!state) setLoadFailed(true);
+        // A known state keeps showing; an idle one (no poll) retries while the panel is visible.
+        else if (!pollInterval) timer = setTimeout(refresh, failedReadRetryMs);
       } finally {
         if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
       }

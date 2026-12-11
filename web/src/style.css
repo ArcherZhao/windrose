@@ -178,6 +178,12 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .new-task-button kbd { color: color-mix(in srgb, var(--accent-ink) 72%, transparent); }
 .sidebar-actions > .new-task-button[aria-current="page"] { color: var(--accent); font-weight: 600; }
 .sidebar-actions > .new-task-button[aria-current="page"] kbd { color: var(--muted); }
+/* On the new-task page the entry is a soft tint with accent text. Hovering deepens the
+   tint (not the solid fill, whose colour matches the text in light) and darkens the text. */
+.sidebar-actions > .new-task-button[aria-current="page"]:not(:disabled):hover {
+  color: var(--text);
+  background: color-mix(in oklab, var(--accent-soft), var(--accent) 10%);
+}
 .sidebar-actions > :is(a, button) {
   display: flex;
   align-items: center;
@@ -1874,8 +1880,18 @@ select, .resolve input:not([type="checkbox"]) {
   background: var(--panel);
   box-shadow: 0 1px 2px light-dark(rgb(0 0 0 / 8%), rgb(0 0 0 / 40%));
 }
+/* Touch: both verdict groups save on tap, so they fill the row with 44px targets;
+   the longer review labels wrap inside their segment. */
 @media (pointer: coarse) {
-  .review-verdicts > .actions[aria-label="快捷裁决"] { display: flex; width: 100%; }
-  .review-verdicts > .actions[aria-label="快捷裁决"] > button { flex: 1; min-height: 40px; }
+  .review-toolbar > .review-verdicts { flex: 1 0 100%; }
+  .review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) { display: flex; flex-wrap: nowrap; width: 100%; }
+  .review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button {
+    flex: 1 1 0;
+    min-width: 0;
+    min-height: 44px;
+    padding-inline: 8px;
+    white-space: normal;
+    line-height: 1.25;
+  }
 }
 .review-reason { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; overflow-wrap: anywhere; }
