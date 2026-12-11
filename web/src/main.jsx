@@ -12,7 +12,7 @@ import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycl
 import { TaskListRow } from "./task-list-row.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
 import { instructionLimit } from "./composer-draft.js";
-import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
+import { matchesShortcut, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
 import { PinnedSidebarTasks, useSidebarTaskPins } from "./sidebar-task-pins.jsx";
 import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
@@ -157,6 +157,20 @@ export function Workspace() {
   const routeVisit = useRef({ url: documentUrl(), view });
   const shell = useRef(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Escape closes the phone drawer on every page (overview, picker, workstation) and returns
+  // focus to the page's own menu button; only one of them is visible at a time.
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const closeOnEscape = event => {
+      if (!matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true }) || event.defaultPrevented ||
+        event.isComposing || document.querySelector("dialog[open]")) return;
+      setSidebarOpen(false);
+      [...document.querySelectorAll('.sidebar-toggle[aria-controls="task-sidebar"]')]
+        .find(button => button.offsetParent)?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [sidebarOpen]);
   const [commandMenuMode, setCommandMenuMode] = useState(null);
   const [blockedHistoryClient, setBlockedHistoryClient] = useState(null);
   const newTaskLinkRef = useRef(null);

@@ -25,7 +25,8 @@
      carry --accent-ink. Selected backgrounds use the lower-chroma soft tint. */
   --accent: light-dark(oklch(0.5 0.1 300), oklch(0.78 0.1 300));
   --accent-solid: oklch(0.55 0.1 300);
-  --accent-solid-hover: light-dark(oklch(0.5 0.1 300), oklch(0.6 0.1 300));
+  /* Hover darkens in both themes: white text stays at 6.25:1 (0.55 is 5.04:1). */
+  --accent-solid-hover: oklch(0.5 0.1 300);
   --accent-soft: light-dark(oklch(0.6 0.07 300 / 13%), oklch(0.62 0.07 300 / 18%));
   --accent-ink: #ffffff;
   --mark: light-dark(oklch(0.86 0.07 300), oklch(0.42 0.07 300));
@@ -283,7 +284,6 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 @media (max-width: 760px) { .sidebar-collapse { display: none !important; } }
 @media (min-width: 761px) {
   :root[data-sidebar-collapsed] .workspace-shell { grid-template-columns: minmax(0, 1fr); }
-  :root[data-sidebar-collapsed] .workspace-shell:has(> .workspace-evidence) { grid-template-columns: minmax(0, 1fr) clamp(250px, 25vw, 360px); }
   :root[data-sidebar-collapsed] :is(.sidebar, .sidebar-resize) { display: none; }
   :root[data-sidebar-collapsed] .sidebar-toggle {
     display: inline-flex;
@@ -1725,6 +1725,8 @@ select, .resolve input:not([type="checkbox"]) {
 .evidence-header h2 { font-size: var(--font-lg); }
 @media (min-width: 1050px) {
   .workspace-shell:has(> .workspace-evidence) { grid-template-columns: var(--sidebar-width) minmax(0, 1fr) clamp(250px, 25vw, 360px); }
+  /* Below 1050px the evidence panel replaces the workspace and keeps the single column. */
+  :root[data-sidebar-collapsed] .workspace-shell:has(> .workspace-evidence) { grid-template-columns: minmax(0, 1fr) clamp(250px, 25vw, 360px); }
 }
 @media (max-width: 1049px) {
   .workspace-shell:has(> .workspace-evidence) > .workspace:not([hidden]) { display: none; }

@@ -12,7 +12,9 @@ const statusText = {
   expired: "邀请码或申请已失效，请使用新邀请码。",
 };
 
-export function RemotePairing({ loadDirectory }) {
+// active is false while the sidebar or its workstation panel is hidden: polling pauses
+// and resumes with an immediate read when the panel shows again.
+export function RemotePairing({ loadDirectory, active = true }) {
   const [data, setData] = useState(null);
   const [expanded, setExpanded] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -20,6 +22,7 @@ export function RemotePairing({ loadDirectory }) {
   const [loadFailed, setLoadFailed] = useState(false);
   const [reload, setReload] = useState(0);
   const lastDirectoryReady = useRef(undefined);
+  const resumed = useRef(false);
   const state = data?.state;
   const statusRead = Boolean(data) || loadFailed;
   const directoryReady = data?.directoryReady === true;
@@ -34,6 +37,10 @@ export function RemotePairing({ loadDirectory }) {
     state === "ready" && ["checking", "syncing"].includes(data.connection) || state === "cancelling" && !data.committed) && !data.canRestart;
   const pollInterval = progressing ? 2500 : (state === "ready" || state === "withdrawn" || data?.committed) ? 30_000 : 0;
   useEffect(() => {
+    if (!active) {
+      resumed.current = true;
+      return;
+    }
     if (submitting || (state && !pollInterval && !reload)) return;
     const controller = new AbortController();
     let timer;
@@ -53,13 +60,14 @@ export function RemotePairing({ loadDirectory }) {
         if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
       }
     }
-    if (!state || reload) void refresh();
+    if (!state || reload || resumed.current) void refresh();
     else timer = setTimeout(refresh, pollInterval);
+    resumed.current = false;
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [state, pollInterval, submitting, reload]);
+  }, [active, state, pollInterval, submitting, reload]);
 
   async function submit(body) {
     setSubmitting(true);

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import Monitor from "lucide-react/icons/monitor";
 import PanelLeftClose from "lucide-react/icons/panel-left-close";
 import Moon from "lucide-react/icons/moon";
@@ -18,8 +18,9 @@ const themeIcons = { system: Monitor, light: Sun, dark: Moon };
 export function ThemeToggle() {
   const [mode, setMode] = useState(storedTheme);
   useEffect(() => {
-    const sync = () => {
-      const current = storedTheme();
+    // Our own event carries the chosen mode, so a failed storage write does not undo it.
+    const sync = event => {
+      const current = event.type === "windrose-theme" ? event.detail : storedTheme();
       applyTheme(current);
       setMode(current);
     };
@@ -73,14 +74,38 @@ export function restoreSidebarCollapsed() {
   }
 }
 
+const collapseListeners = new Set();
+
 function setSidebarCollapsed(collapsed) {
   document.documentElement.toggleAttribute("data-sidebar-collapsed", collapsed);
+  for (const listener of collapseListeners) listener();
   try {
     if (collapsed) localStorage.setItem(collapseKey, "1");
     else localStorage.removeItem(collapseKey);
   } catch {
     // Keep the choice for this page only.
   }
+}
+
+function subscribeSidebarLayout(listener) {
+  collapseListeners.add(listener);
+  wideLayout.addEventListener("change", listener);
+  return () => {
+    collapseListeners.delete(listener);
+    wideLayout.removeEventListener("change", listener);
+  };
+}
+
+// null on phones (the drawer decides); otherwise whether the desktop sidebar is collapsed.
+function desktopCollapsed() {
+  return wideLayout.matches ? document.documentElement.hasAttribute("data-sidebar-collapsed") : null;
+}
+
+// Whether the sidebar is on screen: the desktop column unless collapsed, the phone drawer only while open.
+// Hidden panels use it to stop polling.
+export function useSidebarVisible(drawerOpen) {
+  const collapsed = useSyncExternalStore(subscribeSidebarLayout, desktopCollapsed);
+  return collapsed === null ? Boolean(drawerOpen) : !collapsed;
 }
 
 // The top-bar menu buttons expand a collapsed desktop sidebar, or open the phone drawer.

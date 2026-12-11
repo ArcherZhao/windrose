@@ -216,10 +216,13 @@ test("选机页收起侧栏后可在原页展开，焦点在两个按钮间移�
   }
 });
 
-test("新任务页的最近交付按交付时间排序，老任务的新一轮排在最前", async ({ page, request, workstation }) => {
+test("新任务页的最近交付按交付时间排序，超出侧栏 50 条窗口的老任务也能排在最前", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const oldest = await createDeliveredTask(origin, request, "最早创建的任务");
-  for (let index = 1; index <= 4; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
+  // 50 newer tasks push the oldest one out of the sidebar's creation-ordered window.
+  for (let index = 1; index <= 50; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
+  const home = await (await request.get(`${origin}/api/bootstrap`)).json();
+  expect(home.tasks.some((task: { taskId: string }) => task.taskId === oldest)).toBe(false);
   await addRound(origin, request, oldest, { instruction: "最早任务的新一轮" });
   await page.goto(`${origin}/?new`);
   const items = page.getByRole("region", { name: "最近交付" }).getByRole("listitem");
@@ -227,18 +230,175 @@ test("新任务页的最近交付按交付时间排序，老任务的新一轮�
   await expect(items.first()).toContainText("最早创建的任务");
 });
 
-test("收起工作机面板时一并收起队列，总览不再跟随轮询", async ({ page, workstation }) => {
+test("队列只在侧栏和工作机面板可见时跟随轮询", async ({ page, workstation }) => {
+  await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 800 });
+  let reads = 0;
+  page.on("request", request => { if (new URL(request.url()).pathname === "/api/bootstrap") reads++; });
   await page.goto(workstation.origin);
   await openWorkstationPanel(page);
   const queue = page.locator("#task-sidebar details.workstation-queue");
+  const isOpen = () => queue.evaluate(element => (element as HTMLDetailsElement).open);
+  // Let any read already in flight land before counting.
+  const settle = () => page.waitForTimeout(300);
+  const quiet = async () => {
+    await settle();
+    const before = reads;
+    await page.clock.runFor(30_000);
+    await settle();
+    expect(reads).toBe(before);
+  };
+  // Following starts with an immediate read, then repeats on the idle 12s interval.
+  const follows = async (before: number) => {
+    await expect.poll(() => reads).toBeGreaterThan(before);
+    await settle();
+    const after = reads;
+    await page.clock.runFor(13_000);
+    await expect.poll(() => reads).toBeGreaterThan(after);
+  };
+
+  let before = reads;
   await queue.locator("summary").click();
-  await expect.poll(() => queue.evaluate(element => (element as HTMLDetailsElement).open)).toBe(true);
+  await follows(before);
+  // Folding the workstation panel folds the queue and stops following it.
   await page.locator("#task-sidebar summary.sidebar-workstation-switch").click();
-  await expect.poll(() => queue.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false);
+  await expect.poll(isOpen).toBe(false);
+  await quiet();
+
+  // Collapsing the whole sidebar stops it too, and expanding resumes.
   await openWorkstationPanel(page);
-  await expect(queue).toBeVisible();
-  expect(await queue.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false);
+  before = reads;
+  await queue.locator("summary").click();
+  await follows(before);
+  await page.getByRole("button", { name: "收起侧栏" }).click();
+  await quiet();
+  before = reads;
+  await page.locator(".overview-mobile-nav .sidebar-toggle").click();
+  await follows(before);
+});
+
+test("工作机面板收起后，进行中的远端绑定暂停轮询，展开时立即补读", async ({ page, workstation }) => {
+  await page.clock.install();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  let reads = 0;
+  await page.route(workstation.origin + "/api/remote-pairing", route => {
+    reads++;
+    return route.fulfill({ json: { state: "starting", canAbandon: true } });
+  });
+  await page.goto(workstation.origin);
+  await openWorkstationPanel(page);
+  await page.getByText("远端工作机", { exact: true }).click();
+  await expect.poll(() => reads).toBeGreaterThan(0);
+  let before = reads;
+  await page.clock.runFor(6_000);
+  await expect.poll(() => reads).toBeGreaterThan(before);
+
+  await page.locator("#task-sidebar summary.sidebar-workstation-switch").click();
+  await page.waitForTimeout(300);
+  before = reads;
+  await page.clock.runFor(15_000);
+  await page.waitForTimeout(300);
+  expect(reads).toBe(before);
+  await openWorkstationPanel(page);
+  await expect.poll(() => reads).toBe(before + 1);
+});
+
+test("手机选机页的任务抽屉可用 Escape 关闭并归还焦点", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  const instances = [{ id: "machine-1", name: "测试工作机 1" }, { id: "machine-2", name: "测试工作机 2" }];
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.route(url => url.pathname === "/", async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace("<html ", '<html data-windrose-portal="workspace" ');
+    await route.fulfill({ response, body });
+  });
+  await page.route("**/api/instances", route => route.fulfill({ json: { instances } }));
+  await page.route("**/w/*/api/**", async route => {
+    const url = new URL(route.request().url());
+    url.pathname = url.pathname.replace(/^\/w\/[^/]+/, "");
+    await route.fulfill({ response: await route.fetch({ url: url.href }) });
+  });
+  try {
+    await page.goto(origin);
+    await page.getByRole("region", { name: "工作机任务总览" }).getByRole("button", { name: "新任务", exact: true }).click();
+    await expect(page.getByRole("group", { name: "工作机", exact: true })).toBeVisible();
+    const toggle = page.locator(".target-picker-page").getByRole("button", { name: "任务列表" });
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Escape");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(toggle).toBeFocused();
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
+
+const memoryTest = test.extend({ workstationMode: "memory" });
+memoryTest("900px 收起侧栏后，交付核对面板铺满内容区", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "核对面板宽度");
+  await page.addInitScript(() => localStorage.setItem("windrose.sidebar-collapsed", "1"));
+  await page.setViewportSize({ width: 900, height: 800 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.locator(".assignment").getByRole("button", { name: "交付核对", exact: true }).click();
+  const audit = page.getByRole("complementary", { name: "交付核对" });
+  await expect(audit).toBeVisible();
+  expect((await audit.boundingBox())!.width).toBeGreaterThanOrEqual(899);
+});
+
+const touchOverviewTest = test.extend({ hasTouch: true });
+touchOverviewTest("手机触屏总览的任务行保持 64px 最小高度", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  await createDeliveredTask(origin, request, "短标题");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.goto(origin);
+  const row = page.getByRole("region", { name: "工作机任务总览" }).locator(".overview-task-link").filter({ hasText: "短标题" });
+  await expect(row).toBeVisible();
+  expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(64);
+});
+
+test("本地存储写入失败时，主题切换在本页仍然生效", async ({ page, workstation }) => {
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "windrose.theme") throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    };
+  });
+  await page.goto(workstation.origin);
+  const toggle = page.getByRole("button", { name: /^外观：跟随系统/ });
+  await toggle.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.getByRole("button", { name: /^外观：浅色/ })).toBeVisible();
+});
+
+test("深色主题下新任务按钮悬停时白字对比度不低于 4.5:1", async ({ page, workstation }) => {
+  await page.addInitScript(() => localStorage.setItem("windrose.theme", "dark"));
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(workstation.origin);
+  const button = page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true });
+  await button.hover();
+  // Paint the computed colours to a canvas to read them as sRGB, whatever colour space CSS used.
+  const ratio = await button.evaluate(element => {
+    const style = getComputedStyle(element);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const context = canvas.getContext("2d", { willReadFrequently: true })!;
+    const luminance = (color: string) => {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const [r, g, b] = [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(value => {
+        const channel = value / 255;
+        return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const [light, dark] = [luminance(style.color), luminance(style.backgroundColor)].sort((a, b) => b - a);
+    return (light + 0.05) / (dark + 0.05);
+  });
+  expect(ratio).toBeGreaterThanOrEqual(4.5);
 });
 
 test("从任务返回总览时保留搜索结果和原有焦点", async ({ page, request, workstation }) => {

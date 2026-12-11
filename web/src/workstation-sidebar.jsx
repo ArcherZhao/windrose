@@ -7,7 +7,7 @@ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import Plus from "lucide-react/icons/plus";
 import Wrench from "lucide-react/icons/wrench";
 import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
-import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle } from "./sidebar-chrome.jsx";
+import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle, useSidebarVisible } from "./sidebar-chrome.jsx";
 import { RemotePairing } from "./remote-pairing.jsx";
 import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
@@ -97,7 +97,7 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
   </details>;
 }
 
-function RemoteWorkstations({ directory, load, onSwitch }) {
+function RemoteWorkstations({ directory, load, onSwitch, active }) {
   const { workstation: current } = useContext(WorkspaceContext);
   const [expanded, setExpanded] = useState(false);
   return <details className="remote-workstations" onToggle={event => setExpanded(event.currentTarget.open)}>
@@ -105,7 +105,7 @@ function RemoteWorkstations({ directory, load, onSwitch }) {
     <div className="remote-workstations-content">
       {directory?.message && <p className="muted" role="status">{directory.message}</p>}
       {directory?.retry && <button type="button" className="quiet" onClick={load}>重试</button>}
-      {expanded && <RemotePairing loadDirectory={load} />}
+      {expanded && <RemotePairing loadDirectory={load} active={active} />}
       {directory?.instances && <ul aria-label="远端工作机">
         {directory.instances.map(entry => <li key={entry.workstation.instanceId}>
           <a className="task-link" href={entry.workstation.homePath}
@@ -126,6 +126,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
   const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
+  const panelVisible = useSidebarVisible(open) && workstationOpen;
   const switchQueued = queueOpen ? bootstrap?.queue?.queuedCount : overviewQueuedCount ?? bootstrap?.queue?.queuedCount;
   const switchChecks = bootstrap?.queue?.needsCheckCount ?? 0;
   useEffect(() => {
@@ -205,7 +206,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
           </span>}
         </summary>
         <div className="sidebar-workstation-panel">
-        {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} />}
+        {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} active={panelVisible} />}
         {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
           open={queueOpen} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}

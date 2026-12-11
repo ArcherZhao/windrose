@@ -29,7 +29,7 @@ import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern,
   WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
-import { toggleSidebar } from "./sidebar-chrome.jsx";
+import { toggleSidebar, useSidebarVisible } from "./sidebar-chrome.jsx";
 import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewableDispatch, reviewMutation } from "./review-client.js";
@@ -227,11 +227,21 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
 }
 
 // Below the new-task card: a few recent deliveries the user may want to build on.
-function RecentDeliveries({ tasks, projectNames, taskLink, onNavigate }) {
-  // Tasks arrive in creation order; an older task may have delivered most recently.
-  const finished = entry => Date.parse(entry.latestFinishedAt ?? entry.createdAt) || 0;
-  const delivered = (tasks ?? []).filter(entry => entry.latestState === "succeeded" && !entry.latestCancelledAt)
-    .sort((a, b) => finished(b) - finished(a)).slice(0, 4);
+// The overview's delivered section is ordered by delivery time on the server, so a
+// task older than the sidebar's 50-task window still shows when it delivered last.
+function RecentDeliveries({ api, tasks, projectNames, taskLink, onNavigate }) {
+  const [items, setItems] = useState(null);
+  // Refetch only when a local delivery changes, not on every bootstrap poll.
+  const signature = (tasks ?? []).filter(entry => entry.latestState === "succeeded")
+    .map(entry => `${entry.taskId}:${entry.latestFinishedAt ?? ""}`).join(",");
+  useEffect(() => {
+    const controller = new AbortController();
+    api("/api/overview?section=delivered", { signal: controller.signal })
+      .then(data => setItems(data?.sections?.delivered?.items ?? []))
+      .catch(() => {}); // Keep the last list; the next delivery or visit retries.
+    return () => controller.abort();
+  }, [api, signature]);
+  const delivered = (items ?? []).slice(0, 4);
   if (!delivered.length) return null;
   return <section className="new-task-recent" aria-label="最近交付">
     <h2>最近交付 <span className="muted">· 可接着做</span></h2>
@@ -240,7 +250,7 @@ function RecentDeliveries({ tasks, projectNames, taskLink, onNavigate }) {
         <a href={taskLink(entry.taskId)} onClick={event => onNavigate(event, entry.taskId)}>
           <span className="task-status-dot succeeded" aria-hidden="true" />
           <span className="new-task-recent-title">{entry.objective}</span>
-          <small className="muted">{projectNames.get(entry.projectId) ?? entry.projectId}</small>
+          <small className="muted">{entry.projectName ?? projectNames.get(entry.projectId) ?? entry.projectId}</small>
         </a>
       </li>)}
     </ul>
@@ -333,7 +343,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [queueReload, setQueueReload] = useState(0);
   const [queueOpen, setQueueOpen] = useState(false);
   const [overviewQueueReady, setOverviewQueueReady] = useState(false);
-  const followOverviewQueue = overviewActive && queueOpen && !overviewAccessLost;
+  // The overview follows the queue only while it is on screen: a collapsed sidebar or a closed drawer hides it.
+  const sidebarVisible = useSidebarVisible(sidebarOpen);
+  const followOverviewQueue = overviewActive && queueOpen && sidebarVisible && !overviewAccessLost;
   const wakeTaskPoll = useRef(null);
   const taskDetailRevision = useRef(0);
   const previousResumeAvailability = useRef(null);
@@ -878,19 +890,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       setSelectedApproval(approvalFromLocation());
       if (id && anchor) revealAnchor(id, anchor);
     };
-    const closeSidebarOnEscape = event => {
-      if (matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true }) && !event.defaultPrevented && !event.isComposing &&
-        !document.querySelector("dialog[open]") && sidebarToggle.current?.getAttribute("aria-expanded") === "true") {
-        closeSidebar(true);
-      }
-    };
     window.addEventListener("storage", syncStorage);
     window.addEventListener("pageshow", restore);
     window.addEventListener("popstate", routeChanged);
     window.addEventListener("hashchange", routeChanged);
     window.addEventListener("windrose-route", routeChanged);
     window.addEventListener("windrose-launch", routeChanged);
-    window.addEventListener("keydown", closeSidebarOnEscape);
     return () => {
       stopSync();
       window.removeEventListener("storage", syncStorage);
@@ -899,7 +904,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       window.removeEventListener("hashchange", routeChanged);
       window.removeEventListener("windrose-route", routeChanged);
       window.removeEventListener("windrose-launch", routeChanged);
-      window.removeEventListener("keydown", closeSidebarOnEscape);
     };
   }, []);
 
@@ -2334,7 +2338,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 <p className="muted">写下指令，确认工作机、项目和工具后发送。</p>
               </header>
               {composer}
-              <RecentDeliveries tasks={bootstrap?.tasks} projectNames={projectNames} taskLink={workstation.taskLink}
+              <RecentDeliveries api={api} tasks={bootstrap?.tasks} projectNames={projectNames} taskLink={workstation.taskLink}
                 onNavigate={followTaskLink} />
             </div>}
           </div>
