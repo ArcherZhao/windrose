@@ -269,7 +269,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, overviewNeedsCheckCount, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewReachability, overviewSnapshot, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
@@ -330,6 +330,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [needsLogin, setNeedsLogin] = useState(false);
   const bindingError = useSyncExternalStore(subscribeBinding, getBindingError);
   const connectionBlocked = needsLogin || Boolean(bindingError);
+  const overviewAccessLost = overviewReachability === "access-lost";
   const accessLost = connectionBlocked || (overviewActive && overviewAccessLost) ||
     Boolean(connectionError && isWorkstationAccessLost(connectionError));
   useLayoutEffect(() => {
@@ -1905,6 +1906,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     : currentPickerStatus === "offline" ? { state: "offline", label: "工作机不可达" }
     : currentPickerStatus === "online" ? { state: "online", label: "工作机已连接" }
     : { state: "connecting", label: "正在连接" };
+  const queue = bootstrap?.queue;
+  // Both snapshots use the target's clock. Opening the queue does not make its cached copy newer.
+  const newerOverview = overviewActive && queue &&
+    (!overviewSnapshot?.workstationUuid || overviewSnapshot.workstationUuid === bootstrap.workstationUuid) &&
+    Date.parse(overviewSnapshot?.snapshotAt) > Date.parse(queue.snapshotAt) ? overviewSnapshot : null;
+  const overviewCountsStale = overviewActive && ["offline", "busy", "busy-unverified"].includes(overviewReachability);
+  const queueCountsStale = ["offline", "busy"].includes(connection.state) ||
+    (overviewCountsStale && !(followOverviewQueue && overviewQueueReady));
+  const queueCounts = queue && {
+    queuedCount: newerOverview?.queuedCount ?? queue.queuedCount,
+    needsCheckCount: newerOverview?.needsCheckCount ?? queue.needsCheckCount,
+    stale: newerOverview ? overviewCountsStale || (newerOverview.needsCheckCount == null && queueCountsStale) : queueCountsStale,
+  };
   usePwaBadge(workstation, bootstrap, connection);
   const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
   const projectLabel = projectId ? projectNames.get(projectId) ?? projectId : null;
@@ -2252,9 +2266,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
         historyTitle={historyTitle}
         pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins}
-        queueOpen={queueOpen} onQueueToggle={setQueueOpen}
-        overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
-        overviewNeedsCheckCount={overviewActive ? overviewNeedsCheckCount : undefined}
+        queueOpen={queueOpen} onQueueToggle={setQueueOpen} queueCounts={queueCounts}
         onCancel={cancelAssignment} cancellingPath={cancellingPath}
         cancelDisabled={cancelDisabled || (overviewActive && !overviewQueueReady)}
         cancellationFeedback={(sidebarCancelMessage || sidebarPending.length > 0) && <div className="queue-cancellation-feedback">

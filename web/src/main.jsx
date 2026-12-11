@@ -836,10 +836,10 @@ export function Workspace() {
       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
-      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
+      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entry?.key)}
       onOpenOverviewArchive={openOverviewArchive}
-      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount}
-      overviewNeedsCheckCount={snapshots.get(entry?.key)?.needsCheckCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
+      overviewSnapshot={snapshots.get(entry?.key) ?? paused.get(entry?.key)}
+      taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
         <BrandMark />Windrose</a><SidebarCollapseButton /></div>

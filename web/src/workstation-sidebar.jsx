@@ -19,16 +19,20 @@ import { WorkspaceContext } from "./workspace-context.js";
 import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
-  open, visible, onToggle, overviewQueuedCount, overviewNeedsCheckCount }) {
+  open, visible, onToggle, queueCounts }) {
   const { pollWhileVisible, workstation: { taskLink } } = useContext(WorkspaceContext);
   const [cursor, setCursor] = useState(null);
   const [page, setPage] = useState(null);
   const wakeQueuePage = useRef(null);
   const snapshotAt = queue.snapshotAt;
   const hasMoreChecks = queue.needsCheck.nextCursor != null;
+  const { occupants, needsCheck, needsCheckCount, queuedCount, head } = queue;
+  const detailsOutdated = queueCounts.queuedCount !== queuedCount || queueCounts.needsCheckCount !== needsCheckCount;
+  // Only wake an existing subscription. A restarted one already reads immediately.
+  useEffect(() => { wakeQueuePage.current?.(); }, [snapshotAt]);
   // A hidden sidebar or workstation panel pauses paging; showing it again reads at once.
   useEffect(() => {
-    if (!open || !visible || cursor === null || !hasMoreChecks) return;
+    if (!open || !visible || detailsOutdated || cursor === null || !hasMoreChecks) return;
     return pollWhileVisible(async (read, signal) => {
       try {
         const result = await read(`/api/queue/needs-check?cursor=${cursor}`);
@@ -39,11 +43,7 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
         if (!signal.aborted) setPage({ cursor, error: true });
       }
     }, wakeQueuePage);
-  }, [pollWhileVisible, open, visible, cursor, hasMoreChecks]);
-  useEffect(() => { wakeQueuePage.current?.(); }, [snapshotAt]);
-  const { occupants, needsCheck, needsCheckCount, queuedCount, head } = queue;
-  // A folded queue on the overview is not refreshed; the overview's own snapshot is.
-  const shownChecks = open ? needsCheckCount : (overviewNeedsCheckCount ?? needsCheckCount);
+  }, [pollWhileVisible, open, visible, detailsOutdated, cursor, hasMoreChecks]);
   const paging = hasMoreChecks && cursor !== null;
   const currentPage = paging && page?.cursor === cursor ? page : null;
   const loading = paging && !currentPage;
@@ -80,23 +80,26 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
     if (!expanded) setCursor(null);
     onToggle(expanded);
   }}>
-    <summary className="sidebar-disclosure">工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待
-      {shownChecks > 0 && ` · ${shownChecks} 条待核对`}</summary>
+    <summary className="sidebar-disclosure">工作机队列 · {queueCounts.queuedCount} 条等待
+      {queueCounts.needsCheckCount > 0 && ` · ${queueCounts.needsCheckCount} 条待核对`}
+      {queueCounts.stale && " · 上次同步"}</summary>
     {stale && <p className="muted">
       {connection.label} · 上次同步 <time dateTime={snapshotAt}>
       {new Date(snapshotAt).toLocaleTimeString()}</time>。当前任务状态未知。</p>}
-    {open && (checks.length || occupants.length || head.length ? <ul aria-label="工作机队列">
-      {checks.map(item => row(item))}
-      {occupants.map(item => row(item))}
-      {head.map((item, index) => row(item, index + 1))}
-    </ul> : !paging && <p className="muted">工作机空闲</p>)}
-    {open && paging && <button type="button" className="quiet"
-      onClick={() => { setCursor(null); setPage(null); }}>返回首批待核对派发</button>}
-    {open && visibleChecks?.nextCursor != null &&
-      <button type="button" className="quiet" onClick={() => setCursor(visibleChecks.nextCursor)}>下一批待核对派发</button>}
-    {open && loading && <p role="status">正在加载待核对派发…</p>}
-    {open && currentPage?.error && <p role="alert">加载待核对派发失败，刷新时会重试。</p>}
-    {open && queuedCount > head.length && <p className="muted">显示前 {head.length} 条，共 {queuedCount} 条。</p>}
+    {open && (detailsOutdated ? <p className="muted" role="status">队列明细待同步。</p> : <>
+      {checks.length || occupants.length || head.length ? <ul aria-label="工作机队列">
+        {checks.map(item => row(item))}
+        {occupants.map(item => row(item))}
+        {head.map((item, index) => row(item, index + 1))}
+      </ul> : !paging && <p className="muted">工作机空闲</p>}
+      {paging && <button type="button" className="quiet"
+        onClick={() => { setCursor(null); setPage(null); }}>返回首批待核对派发</button>}
+      {visibleChecks?.nextCursor != null &&
+        <button type="button" className="quiet" onClick={() => setCursor(visibleChecks.nextCursor)}>下一批待核对派发</button>}
+      {loading && <p role="status">正在加载待核对派发…</p>}
+      {currentPage?.error && <p role="alert">加载待核对派发失败，刷新时会重试。</p>}
+      {queuedCount > head.length && <p className="muted">显示前 {head.length} 条，共 {queuedCount} 条。</p>}
+    </>)}
   </details>;
 }
 
@@ -124,16 +127,13 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
-  onQueueToggle, overviewQueuedCount, overviewNeedsCheckCount, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
+  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
   const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
   const panelVisible = useSidebarVisible(open) && workstationOpen;
-  const switchQueued = queueOpen ? bootstrap?.queue?.queuedCount : overviewQueuedCount ?? bootstrap?.queue?.queuedCount;
-  // On the overview a folded queue's bootstrap is read once, so the overview's own snapshot,
-  // which keeps refreshing, supplies both counts. Older workstations omit needsCheckCount.
-  const switchChecks = (queueOpen ? undefined : overviewNeedsCheckCount) ?? bootstrap?.queue?.needsCheckCount ?? 0;
+  const switchChecks = queueCounts?.needsCheckCount ?? 0;
   useEffect(() => {
     if (!open) setOpenArchiveTask(null);
   }, [open]);
@@ -202,19 +202,21 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
             if (!open && queueOpen) onQueueToggle(false);
           }}>
         <summary className="sidebar-workstation-switch" aria-label={`工作机：${targetLabel} · ${connection.label}${
-          bootstrap?.queue ? ` · ${switchQueued} 条等待` : ""}${switchChecks ? ` · ${switchChecks} 条待核对` : ""}`}>
+          queueCounts ? ` · ${queueCounts.queuedCount} 条等待` : ""}${switchChecks ? ` · ${switchChecks} 条待核对` : ""}${
+          queueCounts?.stale ? " · 上次同步" : ""}`}>
           <span className={`connection-dot connection-${connection.state}`} aria-hidden="true" />
           <span className="sidebar-workstation-name">{targetLabel}</span>
-          {bootstrap?.queue && <span className="sidebar-workstation-queue" aria-hidden="true">
+          {queueCounts && <span className="sidebar-workstation-queue" aria-hidden="true">
             {switchChecks > 0 && <span className="sidebar-workstation-checks">{switchChecks} 待核对</span>}
-            队列 {switchQueued}
+            <span>队列 {queueCounts.queuedCount}</span>
+            {queueCounts.stale && <span>上次同步</span>}
           </span>}
         </summary>
         <div className="sidebar-workstation-panel">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} active={panelVisible} />}
         {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
-          open={queueOpen} visible={panelVisible} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
-          overviewNeedsCheckCount={overviewNeedsCheckCount} connection={connection} onNavigate={onNavigate} onCancel={onCancel}
+          open={queueOpen} visible={panelVisible} onToggle={onQueueToggle} queueCounts={queueCounts}
+          connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
         </div>
         </details>}

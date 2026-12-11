@@ -244,27 +244,106 @@ test("新任务页打开期间，侧栏窗口外的老任务完成新一轮后�
   await expect(items.first()).toContainText("窗口外的老任务");
 });
 
-test("总览侧栏的待核对计数随总览快照更新", async ({ page, workstation }) => {
+test("折叠队列使用最新计数，暂时失联时保留，访问失效后清除", async ({ page, workstation }) => {
   const { origin } = workstation;
+  await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 800 });
-  let checks = 0;
-  // The folded queue's bootstrap is read once; only the overview snapshot keeps refreshing.
-  await page.route(url => url.pathname === "/api/overview", async route => {
+  const started = Date.now();
+  const snapshotAt = (offset: number) => new Date(started + offset).toISOString();
+  let overviewStatus = 200;
+  let overviewChecks = 0;
+  let overviewOffset = 1;
+  let bootstrapOffset = 0;
+  let bootstrapReads = 0;
+  const releaseBootstrap = Promise.withResolvers<void>();
+  let holdBootstrap = false;
+  await page.route(origin + "/api/bootstrap", async route => {
+    bootstrapReads++;
+    if (holdBootstrap) await releaseBootstrap.promise;
     const response = await route.fetch();
     const json = await response.json();
-    await route.fulfill({ response, json: { ...json, needsCheckCount: checks } });
+    json.queue.snapshotAt = snapshotAt(bootstrapOffset);
+    await route.fulfill({ response, json });
   });
+  await page.route(origin + "/api/overview", async route => {
+    if (overviewStatus !== 200) {
+      await route.fulfill({ status: overviewStatus, json: { error: "测试总览连接状态" } });
+      return;
+    }
+    const response = await route.fetch();
+    const json = await response.json();
+    await route.fulfill({ response, json: { ...json, snapshotAt: snapshotAt(overviewOffset), needsCheckCount: overviewChecks } });
+  });
+  const advanceOverview = async () => {
+    const response = page.waitForResponse(result => result.url() === origin + "/api/overview" && result.status() === overviewStatus);
+    await page.clock.runFor(13_000);
+    await response;
+  };
   try {
     await page.goto(origin);
-    const switcher = page.locator("#task-sidebar summary.sidebar-workstation-switch");
+    const switcher = page.locator("#task-sidebar .sidebar-workstation-switch");
+    const badge = switcher.locator(".sidebar-workstation-checks");
+    const queue = page.locator("#task-sidebar details.workstation-queue");
+    const summary = queue.locator("summary");
     await expect(switcher).toBeVisible();
-    await expect(switcher).not.toHaveAccessibleName(/待核对/);
-    checks = 2;
-    // Coming back online wakes the overview at once, standing in for its next poll.
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.getByRole("button", { name: "本机工作台 在线" })).toBeVisible();
+    await switcher.click();
+    await expect(summary).toBeVisible();
+    await expect(badge).toHaveCount(0);
+    const initialReads = bootstrapReads;
+
+    overviewChecks = 2;
+    await advanceOverview();
     await expect(switcher).toHaveAccessibleName(/2 条待核对/);
-    await expect(switcher.locator(".sidebar-workstation-checks")).toHaveText("2 待核对");
+    await expect(badge).toHaveText("2 待核对");
+    await expect(summary).toContainText("2 条待核对");
+
+    overviewStatus = 503;
+    await advanceOverview();
+    await expect(switcher).toHaveAccessibleName(/2 条待核对.*上次同步/);
+    await expect(badge).toHaveText("2 待核对");
+    await expect(summary).toContainText("上次同步");
+    expect(bootstrapReads).toBe(initialReads);
+
+    overviewStatus = 200;
+    await advanceOverview();
+    await expect(switcher).not.toHaveAccessibleName(/上次同步/);
+    await summary.click();
+    await expect(queue.getByText("队列明细待同步。")).toBeVisible();
+    await expect(queue.getByText("工作机空闲")).toHaveCount(0);
+    await summary.click();
+
+    bootstrapOffset = 2;
+    const refreshed = page.waitForResponse(response => response.url() === origin + "/api/bootstrap");
+    await summary.click();
+    await refreshed;
+    await expect(badge).toHaveCount(0);
+    await summary.click();
+    await expect(summary).not.toContainText("待核对");
+    await expect(badge).toHaveCount(0);
+
+    overviewStatus = 503;
+    await advanceOverview();
+    await expect(switcher).toHaveAccessibleName(/上次同步/);
+    holdBootstrap = true;
+    await summary.click();
+    await expect(queue).toHaveAttribute("open", "");
+    await expect(switcher).toHaveAccessibleName(/上次同步/);
+    releaseBootstrap.resolve();
+    await expect(switcher).not.toHaveAccessibleName(/上次同步/);
+    await summary.click();
+
+    overviewStatus = 200;
+    overviewOffset = 3;
+    await advanceOverview();
+    await expect(badge).toHaveText("2 待核对");
+    overviewStatus = 403;
+    await advanceOverview();
+    await expect(switcher).toHaveAccessibleName(/访问受限/);
+    await expect(queue).toHaveCount(0);
+    await expect(badge).toHaveCount(0);
   } finally {
+    releaseBootstrap.resolve();
     await page.goto("about:blank");
     await page.unrouteAll({ behavior: "ignoreErrors" });
   }
