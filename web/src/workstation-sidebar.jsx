@@ -189,7 +189,12 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
       </div>
       <div className="sidebar-scroll">
         {(localEntry || bootstrap?.queue) && <details className="sidebar-workstation" open={workstationOpen}
-          onToggle={event => setWorkstationOpen(event.currentTarget.open)}>
+          onToggle={event => {
+            const open = event.currentTarget.open;
+            setWorkstationOpen(open);
+            // A hidden queue must not keep the overview polling it.
+            if (!open && queueOpen) onQueueToggle(false);
+          }}>
         <summary className="sidebar-workstation-switch" aria-label={`工作机：${targetLabel} · ${connection.label}${
           bootstrap?.queue ? ` · ${switchQueued} 条等待` : ""}${switchChecks ? ` · ${switchChecks} 条待核对` : ""}`}>
           <span className={`connection-dot connection-${connection.state}`} aria-hidden="true" />

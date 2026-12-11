@@ -813,7 +813,7 @@ export function Workspace() {
       overviewActive={showOverview} sidebarOpen={sidebarOpen} setSidebarOpen={setSidebarOpen}
       commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
       setBlockedHistoryClient={setBlockedHistoryClient}
-      onOpenOverview={openOverview} onSearchOverview={searchOverview} newTaskHref={newTaskHref}
+      onOpenOverview={openOverview} newTaskHref={newTaskHref}
       onNewTask={projectId => openNewTask(newTaskEntry, { projectId: showOverview ? undefined : projectId })}
       onNavigateWorkstation={url => switchTo(currentEntry, url)}
       onRouteChange={onRouteChange} onTaskLifecycleChange={(workstationUuid, receipt) => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid, receipt)}
@@ -880,6 +880,10 @@ export function Workspace() {
         <a href={overviewLink} className="quiet" onClick={event => followLink(event, openOverview)}>
           <ChevronLeft size={14} aria-hidden="true" />总览
         </a>
+        <button type="button" className="sidebar-toggle quiet" aria-label="任务列表" aria-controls="task-sidebar"
+          aria-expanded={sidebarOpen} onClick={() => toggleSidebar(setSidebarOpen)}>
+          <PanelLeft size={14} aria-hidden="true" />任务
+        </button>
         <h1 className="workspace-title">新任务</h1></header>
       <div className="workspace-scroll">
         <div className="conversation">

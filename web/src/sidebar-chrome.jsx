@@ -3,7 +3,6 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeftClose from "lucide-react/icons/panel-left-close";
 import Moon from "lucide-react/icons/moon";
 import Sun from "lucide-react/icons/sun";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./components/ui/tooltip";
 import { applyTheme, nextTheme, saveTheme, storedTheme } from "./theme.js";
 
 export function BrandMark() {
@@ -33,13 +32,11 @@ export function ThemeToggle() {
   }, []);
   const Icon = themeIcons[mode];
   const label = `外观：${themeNames[mode]}，切换为${themeNames[nextTheme(mode)]}`;
-  return <TooltipProvider delay={450}><Tooltip>
-    <TooltipTrigger render={<button type="button" className="quiet sidebar-icon-button theme-toggle" aria-label={label}
-      onClick={() => saveTheme(nextTheme(mode))} />}>
-      <Icon size={15} aria-hidden="true" />
-    </TooltipTrigger>
-    <TooltipContent>{label}</TooltipContent>
-  </Tooltip></TooltipProvider>;
+  // A native title keeps the tooltip library out of the first-load bundle.
+  return <button type="button" className="quiet sidebar-icon-button theme-toggle" aria-label={label} title={label}
+    onClick={() => saveTheme(nextTheme(mode))}>
+    <Icon size={15} aria-hidden="true" />
+  </button>;
 }
 
 // Secondary destinations sit below the task list so the list starts on the

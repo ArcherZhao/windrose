@@ -1,6 +1,6 @@
 import { expect, type Locator } from "@playwright/test";
 import { projectId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, submit, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, openWorkstationPanel, submit, taskAssignments } from "./helpers.ts";
 
 async function expectPickerLayout(group: Locator, width: number) {
   const layout = await group.evaluate(strip => {
@@ -182,6 +182,64 @@ for (const width of [320, 390, 768, 1280]) {
     }
   });
 }
+
+test("选机页收起侧栏后可在原页展开，焦点在两个按钮间移动", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  const instances = [{ id: "machine-1", name: "测试工作机 1" }, { id: "machine-2", name: "测试工作机 2" }];
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.route(url => url.pathname === "/", async route => {
+    const response = await route.fetch();
+    const body = (await response.text()).replace("<html ", '<html data-windrose-portal="workspace" ');
+    await route.fulfill({ response, body });
+  });
+  await page.route("**/api/instances", route => route.fulfill({ json: { instances } }));
+  await page.route("**/w/*/api/**", async route => {
+    const url = new URL(route.request().url());
+    url.pathname = url.pathname.replace(/^\/w\/[^/]+/, "");
+    await route.fulfill({ response: await route.fetch({ url: url.href }) });
+  });
+  try {
+    await page.goto(origin);
+    const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+    await sidebar.getByRole("link", { name: "新任务", exact: true }).click();
+    await expect(page.getByRole("group", { name: "工作机", exact: true })).toBeVisible();
+    await sidebar.getByRole("button", { name: "收起侧栏" }).click();
+    await expect(sidebar).toBeHidden();
+    const expand = page.locator(".target-picker-page").getByRole("button", { name: "任务列表" });
+    await expect(expand).toBeFocused();
+    await expand.click();
+    await expect(sidebar).toBeVisible();
+    await expect(sidebar.getByRole("button", { name: "收起侧栏" })).toBeFocused();
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
+
+test("新任务页的最近交付按交付时间排序，老任务的新一轮排在最前", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const oldest = await createDeliveredTask(origin, request, "最早创建的任务");
+  for (let index = 1; index <= 4; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
+  await addRound(origin, request, oldest, { instruction: "最早任务的新一轮" });
+  await page.goto(`${origin}/?new`);
+  const items = page.getByRole("region", { name: "最近交付" }).getByRole("listitem");
+  await expect(items).toHaveCount(4);
+  await expect(items.first()).toContainText("最早创建的任务");
+});
+
+test("收起工作机面板时一并收起队列，总览不再跟随轮询", async ({ page, workstation }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(workstation.origin);
+  await openWorkstationPanel(page);
+  const queue = page.locator("#task-sidebar details.workstation-queue");
+  await queue.locator("summary").click();
+  await expect.poll(() => queue.evaluate(element => (element as HTMLDetailsElement).open)).toBe(true);
+  await page.locator("#task-sidebar summary.sidebar-workstation-switch").click();
+  await expect.poll(() => queue.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false);
+  await openWorkstationPanel(page);
+  await expect(queue).toBeVisible();
+  expect(await queue.evaluate(element => (element as HTMLDetailsElement).open)).toBe(false);
+});
 
 test("从任务返回总览时保留搜索结果和原有焦点", async ({ page, request, workstation }) => {
   const { origin } = workstation;

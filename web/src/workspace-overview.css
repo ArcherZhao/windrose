@@ -69,8 +69,9 @@
   font-size: var(--font-sm);
   white-space: nowrap;
 }
-.overview-search-filters label:has(select:focus-visible) { border-color: var(--accent); }
 .overview-search-filters label:has(option:checked:not([value=""])) { border-color: transparent; color: var(--accent); background: var(--accent-soft); }
+/* The select hides its own outline, so the chip carries focus in both states. */
+.overview-search-filters label:has(select:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
 .overview-search-filters select {
   max-width: 11rem;
   min-height: 26px;

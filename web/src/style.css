@@ -212,7 +212,6 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   font-size: var(--font-sm);
 }
 .task-search input::placeholder { color: var(--muted); }
-.task-history-trigger { text-align: left; }
 .search-mark {
   position: absolute;
   inset: 0 auto 0 8px;
@@ -1411,7 +1410,6 @@ select, .resolve input:not([type="checkbox"]) {
   text-decoration: none;
 }
 .tools-nav:hover { color: var(--text); background: var(--hover); }
-.tools-nav.is-current { border-color: transparent; color: var(--text); background: var(--accent-soft); }
 .result:target { box-shadow: inset 2px 0 var(--accent); }
 .tool-center { min-width: 0; display: grid; gap: 14px; }
 .tool-filters, .tool-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
@@ -1592,7 +1590,6 @@ select, .resolve input:not([type="checkbox"]) {
 .pwa-import pre { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .pwa-import img { display: block; max-width: 100%; max-height: 160px; margin: 8px 0; }
 
-.project-manager-trigger { text-align: start; background: transparent; }
 .project-manager {
   width: min(680px, calc(100% - 24px));
   max-height: 85dvh;

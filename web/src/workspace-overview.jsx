@@ -37,9 +37,15 @@ function errorMessage(error) {
   return error.message || "工作机请求失败。";
 }
 
+// Formatters are shared: building one per row is costly on large lists.
+const fullFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "medium" });
+const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const dayFormat = new Intl.DateTimeFormat(undefined, { month: "numeric", day: "numeric" });
+const yearDayFormat = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "numeric", day: "numeric" });
+
 function timeLabel(value) {
   const date = new Date(value);
-  return Number.isFinite(date.getTime()) ? date.toLocaleString() : "";
+  return Number.isFinite(date.getTime()) ? fullFormat.format(date) : "";
 }
 
 // Rows show a compact time; the full timestamp stays in the title tooltip.
@@ -47,10 +53,9 @@ function shortTime(value) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "";
   const now = new Date();
-  const clock = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const clock = clockFormat.format(date);
   if (date.toDateString() === now.toDateString()) return clock;
-  const day = date.toLocaleDateString([], date.getFullYear() === now.getFullYear()
-    ? { month: "numeric", day: "numeric" } : { year: "numeric", month: "numeric", day: "numeric" });
+  const day = (date.getFullYear() === now.getFullYear() ? dayFormat : yearDayFormat).format(date);
   return `${day} ${clock}`;
 }
 

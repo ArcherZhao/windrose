@@ -752,7 +752,7 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, inboxD
       {recovery.notice?.text && <WriteNotice notice={recovery.notice} />}
       <nav aria-label="记忆中心栏目" className="memory-tabs">
         {Object.entries(sections).filter(([key]) => key !== "clip" || writable).map(([key, label]) =>
-          <button type="button" className={`quiet${tab === key ? " is-current" : ""}`} aria-pressed={tab === key}
+          <button type="button" className="quiet" aria-pressed={tab === key}
             key={key} onClick={() => showTab(key)}>{label}</button>)}
       </nav>
       {visited.has("files") && <div hidden={tab !== "files"}><MemoryFiles access={memoryAccess} writable={writable}

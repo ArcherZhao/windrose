@@ -228,7 +228,10 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
 
 // Below the new-task card: a few recent deliveries the user may want to build on.
 function RecentDeliveries({ tasks, projectNames, taskLink, onNavigate }) {
-  const delivered = (tasks ?? []).filter(entry => entry.latestState === "succeeded" && !entry.latestCancelledAt).slice(0, 4);
+  // Tasks arrive in creation order; an older task may have delivered most recently.
+  const finished = entry => Date.parse(entry.latestFinishedAt ?? entry.createdAt) || 0;
+  const delivered = (tasks ?? []).filter(entry => entry.latestState === "succeeded" && !entry.latestCancelledAt)
+    .sort((a, b) => finished(b) - finished(a)).slice(0, 4);
   if (!delivered.length) return null;
   return <section className="new-task-recent" aria-label="最近交付">
     <h2>最近交付 <span className="muted">· 可接着做</span></h2>
@@ -246,7 +249,7 @@ function RecentDeliveries({ tasks, projectNames, taskLink, onNavigate }) {
 
 export function WorkstationPage({ client, name, directory, loadDirectory, onSwitch, localEntry, reopenTarget, pushUrl, isActiveClient, getRouteVisit,
   importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice, pwaLaunchFeedback,
-  visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onSearchOverview, onNewTask,
+  visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
   newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
@@ -2233,7 +2236,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
-        onManageProjects={manageProjects} onOpenOverview={onOpenOverview} onSearchOverview={onSearchOverview}
+        onManageProjects={manageProjects} onOpenOverview={onOpenOverview}
         onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
         commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
         historyTitle={historyTitle}
