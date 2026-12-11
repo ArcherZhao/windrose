@@ -193,7 +193,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
   }
 
   return <section aria-label="白盒记忆文件">
-    <div className="memory-row">
+    <div className="memory-row memory-toolbar">
       <label>记忆范围 <select value={projectId} disabled={pending} onChange={event => {
         if (!canLeave()) return;
         setProjectId(event.currentTarget.value);
@@ -214,7 +214,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
     <LoadState result={result} onRetry={changed} />
     {data?.warnings?.map(warning => <p key={warning} role="status" className="notice">{warning}</p>)}
     {data && groups.size === 0 && <p className="muted">此范围暂无匹配记忆文件。</p>}
-    {[...groups].map(([directory, entries]) => <details key={directory} open>
+    {[...groups].map(([directory, entries]) => <details className="memory-group" key={directory} open>
       <summary>{directory || "记忆根"}</summary>
       <ul className="memory-items">{entries.map(item => <li key={item.path}>
         <button type="button" className="quiet" disabled={pending} aria-pressed={edit?.path === item.path}

@@ -188,7 +188,7 @@ export function PwaNotifications({ workstation, api, compact }) {
   return <details className={`pwa-control pwa-notifications${compact ? " pwa-notifications-compact" : ""}`} open={open}
     onToggle={event => setOpen(event.currentTarget.open)}>
     <summary aria-label="工作机通知" title={compact ? "工作机通知" : undefined}>
-      {compact ? <Bell size={16} aria-hidden="true" /> : "工作机通知"}
+      {compact ? <Bell size={16} aria-hidden="true" /> : <><Bell size={14} aria-hidden="true" />工作机通知</>}
     </summary>
     <div className="pwa-notification-panel">
     {capable ? <>

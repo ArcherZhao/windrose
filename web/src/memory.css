@@ -159,6 +159,55 @@
   font-weight: 500;
 }
 @media (max-width: 760px) {
-  .memory-tabs { display: flex; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .memory-tabs {
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-inline-end: 24px;
+    mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
+  }
   .memory-tabs > button.quiet { flex: none; min-height: 40px; }
 }
+
+.memory-center :is(input:is(:not([type]), [type="text"], [type="search"]), textarea) {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--raised);
+}
+.memory-center textarea { width: 100%; }
+
+.memory-toolbar { align-items: center; justify-content: flex-start; gap: 8px 16px; }
+.memory-toolbar > label { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+.memory-toolbar input[type="search"] { width: 16rem; max-width: 100%; }
+.memory-toolbar > button { margin-inline-start: auto; }
+@media (max-width: 760px) {
+  .memory-toolbar > label { flex: 1 1 100%; }
+  .memory-toolbar > label > :is(select, input) { flex: 1; width: auto; }
+  .memory-toolbar > button { margin-inline-start: 0; }
+}
+
+.memory-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-block: 8px 4px;
+  color: var(--muted);
+  font-weight: 500;
+  list-style: none;
+  cursor: pointer;
+}
+.memory-group > summary::-webkit-details-marker { display: none; }
+.memory-group > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 0.12s;
+}
+.memory-group[open] > summary::before { transform: rotate(45deg); }

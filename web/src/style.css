@@ -1530,7 +1530,28 @@ select, .resolve input:not([type="checkbox"]) {
   list-style: none;
   background: var(--panel);
 }
-.pwa-notifications-compact > summary::-webkit-details-marker { display: none; }
+.pwa-notifications:not(.pwa-notifications-compact) > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  list-style: none;
+  background: var(--panel);
+}
+.pwa-notifications:not(.pwa-notifications-compact)[open] > summary,
+.pwa-notifications:not(.pwa-notifications-compact) > summary:hover { color: var(--text); border-color: var(--border); background: var(--raised); }
+.pwa-notifications > summary::-webkit-details-marker { display: none; }
+.pwa-notification-panel input:not([type="checkbox"]) {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--raised);
+}
 .pwa-notifications-compact[open] > summary,
 .pwa-notifications-compact > summary:hover { color: var(--text); border-color: var(--border); background: var(--raised); }
 @media (pointer: coarse) {
