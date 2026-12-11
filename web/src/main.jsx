@@ -838,7 +838,8 @@ export function Workspace() {
       newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewAccessLost={reachability.get(entry?.key) === "access-lost"}
       onOpenOverviewArchive={openOverviewArchive}
-      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
+      overviewQueuedCount={snapshots.get(entry?.key)?.queuedCount}
+      overviewNeedsCheckCount={snapshots.get(entry?.key)?.needsCheckCount} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
         <BrandMark />Windrose</a><SidebarCollapseButton /></div>

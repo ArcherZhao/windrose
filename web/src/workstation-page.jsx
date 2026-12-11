@@ -269,7 +269,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
-  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
+  newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewAccessLost, overviewQueuedCount, overviewNeedsCheckCount, taskFilter, taskSearch, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding, isLoginError,
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
@@ -2254,6 +2254,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         pending={pending} overviewTasks={overviewTasks} taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins}
         queueOpen={queueOpen} onQueueToggle={setQueueOpen}
         overviewQueuedCount={overviewActive ? overviewQueuedCount : undefined}
+        overviewNeedsCheckCount={overviewActive ? overviewNeedsCheckCount : undefined}
         onCancel={cancelAssignment} cancellingPath={cancellingPath}
         cancelDisabled={cancelDisabled || (overviewActive && !overviewQueueReady)}
         cancellationFeedback={(sidebarCancelMessage || sidebarPending.length > 0) && <div className="queue-cancellation-feedback">

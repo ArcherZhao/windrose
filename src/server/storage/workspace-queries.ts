@@ -180,11 +180,12 @@ export class WorkspaceQueries {
   overview(query: OverviewQuery, recoverableProjectIds: string[]) {
     this.db.exec("BEGIN");
     try {
-      const { count: queuedCount, changes, dataVersion } = this.db.prepare(`
+      const { count: queuedCount, needsCheckCount, changes, dataVersion } = this.db.prepare(`
         SELECT count(*) AS count, total_changes() AS changes,
+          (SELECT count(*) FROM assignments WHERE state = 'needs_check') AS needsCheckCount,
           (SELECT data_version FROM pragma_data_version) AS dataVersion
         FROM assignments WHERE state = 'queued'
-      `).get() as { count: number; changes: number; dataVersion: number };
+      `).get() as { count: number; needsCheckCount: number; changes: number; dataVersion: number };
       const snapshotAt = new Date().toISOString();
       const sections: Partial<Record<OverviewSection, OverviewPage>> = {};
       const projects = JSON.stringify(recoverableProjectIds);
@@ -199,7 +200,7 @@ export class WorkspaceQueries {
       for (const section of query.section ? [query.section] : overviewSections) {
         sections[section] = this.overviewPage(section, projects, pendingReviews, query.cursor);
       }
-      return { snapshotAt, snapshotRevision, queuedCount, sections };
+      return { snapshotAt, snapshotRevision, queuedCount, needsCheckCount, sections };
     } finally {
       this.db.exec("ROLLBACK");
     }

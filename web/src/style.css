@@ -1664,7 +1664,8 @@ select, .resolve input:not([type="checkbox"]) {
 .new-task-recent ul { display: grid; gap: 1px; margin: 0; padding: 0; list-style: none; }
 .new-task-recent a {
   display: grid;
-  grid-template-columns: 16px minmax(0, 1fr) auto;
+  /* The project name takes at most 40% so a long one cannot squeeze the title away. */
+  grid-template-columns: 16px minmax(0, 1fr) fit-content(40%);
   align-items: center;
   gap: 10px;
   min-height: 36px;
@@ -1675,7 +1676,8 @@ select, .resolve input:not([type="checkbox"]) {
 }
 .new-task-recent a:hover { background: var(--hover); }
 .new-task-recent .task-status-dot { justify-self: center; }
-.new-task-recent-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--font-md); }
+.new-task-recent :is(.new-task-recent-title, small) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.new-task-recent-title { font-size: var(--font-md); }
 @media (max-width: 760px) {
   .new-task-stage { margin-top: 12px; gap: 12px; }
   .new-task-hero h2 { font-size: var(--font-lg); }

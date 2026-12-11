@@ -244,6 +244,59 @@ test("新任务页打开期间，侧栏窗口外的老任务完成新一轮后�
   await expect(items.first()).toContainText("窗口外的老任务");
 });
 
+test("总览侧栏的待核对计数随总览快照更新", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.setViewportSize({ width: 1280, height: 800 });
+  let checks = 0;
+  // The folded queue's bootstrap is read once; only the overview snapshot keeps refreshing.
+  await page.route(url => url.pathname === "/api/overview", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    await route.fulfill({ response, json: { ...json, needsCheckCount: checks } });
+  });
+  try {
+    await page.goto(origin);
+    const switcher = page.locator("#task-sidebar summary.sidebar-workstation-switch");
+    await expect(switcher).toBeVisible();
+    await expect(switcher).not.toHaveAccessibleName(/待核对/);
+    checks = 2;
+    // Coming back online wakes the overview at once, standing in for its next poll.
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(switcher).toHaveAccessibleName(/2 条待核对/);
+    await expect(switcher.locator(".sidebar-workstation-checks")).toHaveText("2 待核对");
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("手机上项目名很长时，最近交付仍显示任务标题", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  await createDeliveredTask(origin, request, "需要看得见的任务标题");
+  await page.setViewportSize({ width: 390, height: 800 });
+  await page.route(url => url.pathname === "/api/overview" && url.searchParams.get("section") === "delivered", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    for (const item of json.sections.delivered.items) item.projectName = "一个名字非常非常长的项目".repeat(6);
+    await route.fulfill({ response, json });
+  });
+  try {
+    await page.goto(`${origin}/?new`);
+    const row = page.getByRole("region", { name: "最近交付" }).getByRole("listitem").first();
+    await expect(row).toContainText("需要看得见的任务标题");
+    const widths = await row.evaluate(item => ({
+      row: item.getBoundingClientRect().width,
+      title: item.querySelector(".new-task-recent-title")!.getBoundingClientRect().width,
+      project: item.querySelector("small")!.getBoundingClientRect().width,
+    }));
+    expect(widths.title).toBeGreaterThanOrEqual(widths.row * 0.4);
+    expect(widths.project).toBeLessThanOrEqual(widths.row * 0.41);
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
 test("队列只在侧栏和工作机面板可见时跟随轮询", async ({ page, workstation }) => {
   await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 800 });

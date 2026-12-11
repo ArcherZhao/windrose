@@ -19,7 +19,7 @@ import { WorkspaceContext } from "./workspace-context.js";
 import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
-  open, visible, onToggle, overviewQueuedCount }) {
+  open, visible, onToggle, overviewQueuedCount, overviewNeedsCheckCount }) {
   const { pollWhileVisible, workstation: { taskLink } } = useContext(WorkspaceContext);
   const [cursor, setCursor] = useState(null);
   const [page, setPage] = useState(null);
@@ -42,6 +42,8 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
   }, [pollWhileVisible, open, visible, cursor, hasMoreChecks]);
   useEffect(() => { wakeQueuePage.current?.(); }, [snapshotAt]);
   const { occupants, needsCheck, needsCheckCount, queuedCount, head } = queue;
+  // A folded queue on the overview is not refreshed; the overview's own snapshot is.
+  const shownChecks = open ? needsCheckCount : (overviewNeedsCheckCount ?? needsCheckCount);
   const paging = hasMoreChecks && cursor !== null;
   const currentPage = paging && page?.cursor === cursor ? page : null;
   const loading = paging && !currentPage;
@@ -79,7 +81,7 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
     onToggle(expanded);
   }}>
     <summary className="sidebar-disclosure">工作机队列 · {open ? queuedCount : (overviewQueuedCount ?? queuedCount)} 条等待
-      {needsCheckCount > 0 && ` · ${needsCheckCount} 条待核对`}</summary>
+      {shownChecks > 0 && ` · ${shownChecks} 条待核对`}</summary>
     {stale && <p className="muted">
       {connection.label} · 上次同步 <time dateTime={snapshotAt}>
       {new Date(snapshotAt).toLocaleTimeString()}</time>。当前任务状态未知。</p>}
@@ -122,14 +124,16 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
-  onQueueToggle, overviewQueuedCount, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
+  onQueueToggle, overviewQueuedCount, overviewNeedsCheckCount, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
   const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
   const panelVisible = useSidebarVisible(open) && workstationOpen;
   const switchQueued = queueOpen ? bootstrap?.queue?.queuedCount : overviewQueuedCount ?? bootstrap?.queue?.queuedCount;
-  const switchChecks = bootstrap?.queue?.needsCheckCount ?? 0;
+  // On the overview a folded queue's bootstrap is read once, so the overview's own snapshot,
+  // which keeps refreshing, supplies both counts. Older workstations omit needsCheckCount.
+  const switchChecks = (queueOpen ? undefined : overviewNeedsCheckCount) ?? bootstrap?.queue?.needsCheckCount ?? 0;
   useEffect(() => {
     if (!open) setOpenArchiveTask(null);
   }, [open]);
@@ -210,7 +214,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} active={panelVisible} />}
         {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
           open={queueOpen} visible={panelVisible} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
-          connection={connection} onNavigate={onNavigate} onCancel={onCancel}
+          overviewNeedsCheckCount={overviewNeedsCheckCount} connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
         </div>
         </details>}

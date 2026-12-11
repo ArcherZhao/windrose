@@ -5027,6 +5027,10 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     assert.equal(home.tasks[0].latestToolId, "one");
     assert.equal(home.tasks[0].latestState, "queued");
     assert.equal(home.queue.needsCheckCount, 1);
+    // The overview carries the same count, so a folded sidebar queue there stays current.
+    const overview = await (await service.request("/api/overview?section=active")).json();
+    assert.equal(overview.needsCheckCount, 1);
+    assert.equal(overview.queuedCount, 50);
     assert.equal(home.queue.needsCheck.items[0].assignmentId, blocked.assignmentId);
     assert.equal(home.queue.needsCheck.items[0].state, "needs_check");
     assert.deepEqual(home.queue.occupants, []);
