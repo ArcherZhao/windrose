@@ -230,6 +230,20 @@ test("新任务页的最近交付按交付时间排序，超出侧栏 50 条窗�
   await expect(items.first()).toContainText("最早创建的任务");
 });
 
+test("新任务页打开期间，侧栏窗口外的老任务完成新一轮后会出现在最近交付", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const oldest = await createDeliveredTask(origin, request, "窗口外的老任务");
+  for (let index = 1; index <= 50; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
+  await page.clock.install();
+  await page.goto(`${origin}/?new`);
+  const items = page.getByRole("region", { name: "最近交付" }).getByRole("listitem");
+  await expect(items.first()).toContainText("较新的任务 50");
+  await addRound(origin, request, oldest, { instruction: "老任务的新一轮" });
+  // The new round may start and finish between two bootstrap reads, so the periodic check catches it.
+  await page.clock.runFor(31_000);
+  await expect(items.first()).toContainText("窗口外的老任务");
+});
+
 test("队列只在侧栏和工作机面板可见时跟随轮询", async ({ page, workstation }) => {
   await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -303,6 +317,68 @@ test("工作机面板收起后，进行中的远端绑定暂停轮询，展开�
   await expect.poll(() => reads).toBe(before + 1);
 });
 
+test("收起侧栏后，待核对队列第 2 页暂停请求，展开时立即补读", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.clock.install();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const check = { assignmentId: "check-1", taskId: "task-check", projectId: "project", toolId: "tool",
+    instruction: "第一批待核对", state: "needs_check" };
+  // A fresh snapshot time on every bootstrap read wakes the queue page, as a real refresh does.
+  await page.route(origin + "/api/bootstrap", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.queue = { ...json.queue, needsCheckCount: 2, needsCheck: { items: [check], nextCursor: 1 }, snapshotAt: new Date().toISOString() };
+    await route.fulfill({ response, json });
+  });
+  let reads = 0;
+  await page.route(url => url.pathname === "/api/queue/needs-check", route => {
+    reads++;
+    return route.fulfill({ json: { items: [{ ...check, assignmentId: "check-2", instruction: "第二批待核对" }], nextCursor: null } });
+  });
+  try {
+    await page.goto(`${origin}/?new`);
+    await openWorkstationPanel(page);
+    const queue = page.locator("#task-sidebar details.workstation-queue");
+    await queue.locator("summary").click();
+    await queue.getByRole("button", { name: "下一批待核对派发" }).click();
+    await expect(queue.getByText("第二批待核对")).toBeVisible();
+
+    await page.getByRole("button", { name: "收起侧栏" }).click();
+    await page.waitForTimeout(300);
+    const before = reads;
+    await page.clock.runFor(60_000);
+    await page.waitForTimeout(300);
+    expect(reads).toBe(before);
+    await page.locator('.sidebar-toggle[aria-controls="task-sidebar"]').filter({ visible: true }).first().click();
+    await expect.poll(() => reads).toBe(before + 1);
+  } finally {
+    // A bootstrap read still being forwarded must not outlive the server.
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("远端绑定从空闲状态收起再展开时补读一次", async ({ page, workstation }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  let reads = 0;
+  let state = "idle";
+  await page.route(workstation.origin + "/api/remote-pairing", route => {
+    reads++;
+    return route.fulfill({ json: state === "idle" ? { state } : { state, canAbandon: true } });
+  });
+  await page.goto(workstation.origin);
+  await openWorkstationPanel(page);
+  await page.getByText("远端工作机", { exact: true }).click();
+  await expect(page.getByRole("button", { name: "绑定远端" })).toBeVisible();
+  await page.locator("#task-sidebar summary.sidebar-workstation-switch").click();
+  // Another page starts pairing while this panel is folded.
+  state = "starting";
+  const before = reads;
+  await openWorkstationPanel(page);
+  await expect.poll(() => reads).toBe(before + 1);
+  await expect(page.getByRole("button", { name: "绑定远端" })).toBeHidden();
+});
+
 test("手机选机页的任务抽屉可用 Escape 关闭并归还焦点", async ({ page, workstation }) => {
   const { origin } = workstation;
   const instances = [{ id: "machine-1", name: "测试工作机 1" }, { id: "machine-2", name: "测试工作机 2" }];
@@ -369,6 +445,24 @@ test("本地存储写入失败时，主题切换在本页仍然生效", async ({
   await page.goto(workstation.origin);
   const toggle = page.getByRole("button", { name: /^外观：跟随系统/ });
   await toggle.click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.getByRole("button", { name: /^外观：浅色/ })).toBeVisible();
+});
+
+test("本地存储写入失败时，其他标签页改无关存储项不会撤销本页主题", async ({ page, workstation }) => {
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "windrose.theme") throw new DOMException("QuotaExceededError", "QuotaExceededError");
+      return setItem.call(this, key, value);
+    };
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(workstation.origin);
+  await page.getByRole("button", { name: /^外观：跟随系统/ }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  // Another tab writes an unrelated key.
+  await page.evaluate(() => window.dispatchEvent(new StorageEvent("storage", { key: "windrose.sidebar-width", newValue: "300" })));
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await expect(page.getByRole("button", { name: /^外观：浅色/ })).toBeVisible();
 });

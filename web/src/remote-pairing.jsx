@@ -41,7 +41,8 @@ export function RemotePairing({ loadDirectory, active = true }) {
       resumed.current = true;
       return;
     }
-    if (submitting || (state && !pollInterval && !reload)) return;
+    // An idle state does not poll, but a panel shown again still reads once.
+    if (submitting || (state && !pollInterval && !reload && !resumed.current)) return;
     const controller = new AbortController();
     let timer;
     async function refresh() {

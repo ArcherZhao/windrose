@@ -226,21 +226,28 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
   });
 }
 
+const deliveryRecheckMs = 30_000;
+
 // Below the new-task card: a few recent deliveries the user may want to build on.
 // The overview's delivered section is ordered by delivery time on the server, so a
 // task older than the sidebar's 50-task window still shows when it delivered last.
-function RecentDeliveries({ api, tasks, projectNames, taskLink, onNavigate }) {
+function RecentDeliveries({ poll, tasks, occupants, projectNames, taskLink, onNavigate }) {
   const [items, setItems] = useState(null);
-  // Refetch only when a local delivery changes, not on every bootstrap poll.
-  const signature = (tasks ?? []).filter(entry => entry.latestState === "succeeded")
-    .map(entry => `${entry.taskId}:${entry.latestFinishedAt ?? ""}`).join(",");
-  useEffect(() => {
-    const controller = new AbortController();
-    api("/api/overview?section=delivered", { signal: controller.signal })
-      .then(data => setItems(data?.sections?.delivered?.items ?? []))
-      .catch(() => {}); // Keep the last list; the next delivery or visit retries.
-    return () => controller.abort();
-  }, [api, signature]);
+  // Read again at once when a local delivery changes or a run leaves the queue (it may
+  // belong to a task outside the sidebar's window); otherwise recheck while visible.
+  const signature = [
+    ...(tasks ?? []).filter(entry => entry.latestState === "succeeded").map(entry => `${entry.taskId}:${entry.latestFinishedAt ?? ""}`),
+    ...(occupants ?? []).map(entry => entry.assignmentId),
+  ].join(",");
+  useEffect(() => poll(async (read, signal) => {
+    try {
+      const data = await read("/api/overview?section=delivered");
+      if (!signal.aborted) setItems(data?.sections?.delivered?.items ?? []);
+    } catch {
+      // Keep the last list; the next check retries.
+    }
+    return deliveryRecheckMs;
+  }), [poll, signature]);
   const delivered = (items ?? []).slice(0, 4);
   if (!delivered.length) return null;
   return <section className="new-task-recent" aria-label="最近交付">
@@ -2338,7 +2345,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 <p className="muted">写下指令，确认工作机、项目和工具后发送。</p>
               </header>
               {composer}
-              <RecentDeliveries api={api} tasks={bootstrap?.tasks} projectNames={projectNames} taskLink={workstation.taskLink}
+              <RecentDeliveries poll={pollWhileVisible} tasks={bootstrap?.tasks} occupants={bootstrap?.queue?.occupants} projectNames={projectNames} taskLink={workstation.taskLink}
                 onNavigate={followTaskLink} />
             </div>}
           </div>

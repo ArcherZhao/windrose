@@ -19,15 +19,16 @@ import { WorkspaceContext } from "./workspace-context.js";
 import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
-  open, onToggle, overviewQueuedCount }) {
+  open, visible, onToggle, overviewQueuedCount }) {
   const { pollWhileVisible, workstation: { taskLink } } = useContext(WorkspaceContext);
   const [cursor, setCursor] = useState(null);
   const [page, setPage] = useState(null);
   const wakeQueuePage = useRef(null);
   const snapshotAt = queue.snapshotAt;
   const hasMoreChecks = queue.needsCheck.nextCursor != null;
+  // A hidden sidebar or workstation panel pauses paging; showing it again reads at once.
   useEffect(() => {
-    if (!open || cursor === null || !hasMoreChecks) return;
+    if (!open || !visible || cursor === null || !hasMoreChecks) return;
     return pollWhileVisible(async (read, signal) => {
       try {
         const result = await read(`/api/queue/needs-check?cursor=${cursor}`);
@@ -38,7 +39,7 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
         if (!signal.aborted) setPage({ cursor, error: true });
       }
     }, wakeQueuePage);
-  }, [pollWhileVisible, open, cursor, hasMoreChecks]);
+  }, [pollWhileVisible, open, visible, cursor, hasMoreChecks]);
   useEffect(() => { wakeQueuePage.current?.(); }, [snapshotAt]);
   const { occupants, needsCheck, needsCheckCount, queuedCount, head } = queue;
   const paging = hasMoreChecks && cursor !== null;
@@ -208,7 +209,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         <div className="sidebar-workstation-panel">
         {localEntry && <RemoteWorkstations directory={directory} load={loadDirectory} onSwitch={onSwitch} active={panelVisible} />}
         {bootstrap?.queue && <WorkstationQueue queue={bootstrap.queue} projectNames={projectNames} toolNames={toolNames}
-          open={queueOpen} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
+          open={queueOpen} visible={panelVisible} onToggle={onQueueToggle} overviewQueuedCount={overviewQueuedCount}
           connection={connection} onNavigate={onNavigate} onCancel={onCancel}
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
         </div>

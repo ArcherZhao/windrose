@@ -260,10 +260,6 @@
 @media (pointer: coarse) {
   .workspace-overview button { min-height: 44px; }
 }
-/* Phones keep the taller 64px rows set above; wider touch screens need 44px targets. */
-@media (pointer: coarse) and (min-width: 761px) {
-  .overview-task-link { min-height: 44px; }
-}
 
 .overview-archive-machine {
   display: flex;

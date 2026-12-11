@@ -4,13 +4,24 @@ const storageKey = "windrose.theme";
 export const themeModes = ["system", "light", "dark"];
 const themeColors = { light: "#ffffff", dark: "#111113" };
 
+// Set when the last choice could not be stored, so this page keeps it (also across remounts).
+let unsavedTheme = null;
+
 export function storedTheme() {
+  if (unsavedTheme) return unsavedTheme;
   try {
     const value = localStorage.getItem(storageKey);
     return themeModes.includes(value) ? value : "system";
   } catch {
     return "system";
   }
+}
+
+// The mode another page stored, or null when a storage event concerns another key.
+export function themeFromStorageEvent(event) {
+  if (event.key !== storageKey && event.key !== null) return null;
+  unsavedTheme = null; // Another page's choice replaces this page's unsaved one.
+  return storedTheme();
 }
 
 export function applyTheme(mode) {
@@ -28,8 +39,10 @@ export function saveTheme(mode) {
   try {
     if (mode === "system") localStorage.removeItem(storageKey);
     else localStorage.setItem(storageKey, mode);
+    unsavedTheme = null;
   } catch {
     // Private mode or a full quota keeps the choice for this page only.
+    unsavedTheme = mode;
   }
   applyTheme(mode);
   window.dispatchEvent(new CustomEvent("windrose-theme", { detail: mode }));

@@ -3,7 +3,7 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeftClose from "lucide-react/icons/panel-left-close";
 import Moon from "lucide-react/icons/moon";
 import Sun from "lucide-react/icons/sun";
-import { applyTheme, nextTheme, saveTheme, storedTheme } from "./theme.js";
+import { applyTheme, nextTheme, saveTheme, storedTheme, themeFromStorageEvent } from "./theme.js";
 
 export function BrandMark() {
   return <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
@@ -18,9 +18,11 @@ const themeIcons = { system: Monitor, light: Sun, dark: Moon };
 export function ThemeToggle() {
   const [mode, setMode] = useState(storedTheme);
   useEffect(() => {
-    // Our own event carries the chosen mode, so a failed storage write does not undo it.
+    // Our own event carries the chosen mode, so a failed storage write does not undo it;
+    // storage events for other keys leave the theme alone.
     const sync = event => {
-      const current = event.type === "windrose-theme" ? event.detail : storedTheme();
+      const current = event.type === "windrose-theme" ? event.detail : themeFromStorageEvent(event);
+      if (!current) return;
       applyTheme(current);
       setMode(current);
     };
