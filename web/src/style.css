@@ -175,7 +175,8 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .sidebar-actions { display: grid; gap: 2px; padding: 0 8px 10px; }
 .sidebar-actions > .new-task-button { margin-bottom: 4px; }
 .sidebar-actions kbd { margin-inline-start: auto; color: var(--muted); font: inherit; font-size: var(--font-xs); }
-.new-task-button kbd { color: color-mix(in srgb, var(--accent-ink) 72%, transparent); }
+/* 11px text needs 4.5:1 on the solid fill, so the hint stays opaque and steps down in weight. */
+.new-task-button kbd { color: var(--accent-ink); font-weight: 400; }
 .sidebar-actions > .new-task-button[aria-current="page"] { color: var(--accent); font-weight: 600; }
 .sidebar-actions > .new-task-button[aria-current="page"] kbd { color: var(--muted); }
 /* On the new-task page the entry is a soft tint with accent text. Hovering deepens the

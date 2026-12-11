@@ -167,11 +167,13 @@
     padding-inline-end: 24px;
     mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
   }
-  .memory-tabs > button.quiet { flex: none; min-height: 40px; }
+  .memory-tabs > button.quiet { flex: none; min-height: 44px; }
 }
 
+/* Theme colours for every field; the 32px floor is for single-line inputs only, so the
+   editor's 8rem textareas keep their height. */
+.memory-center input:is(:not([type]), [type="text"], [type="search"]) { min-height: 32px; }
 .memory-center :is(input:is(:not([type]), [type="text"], [type="search"]), textarea) {
-  min-height: 32px;
   padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);

@@ -524,6 +524,20 @@ for (const theme of ["light", "dark"]) {
   });
 }
 
+for (const theme of ["light", "dark"]) {
+  test(`${theme === "light" ? "浅色" : "深色"}主题下侧栏新任务按钮的快捷键对比度不低于 4.5:1`, async ({ page, workstation }) => {
+    await page.addInitScript(mode => localStorage.setItem("windrose.theme", mode), theme);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(workstation.origin);
+    const entry = page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true });
+    const hint = entry.locator("kbd");
+    await expect(hint).toBeVisible();
+    expect(await paintedContrast(hint), "普通态").toBeGreaterThanOrEqual(4.5);
+    await entry.hover();
+    expect(await paintedContrast(hint), "悬停态").toBeGreaterThanOrEqual(4.5);
+  });
+}
+
 test("远端绑定从空闲状态补读失败后，面板可见时 30 秒后重试", async ({ page, workstation }) => {
   await page.clock.install();
   await page.setViewportSize({ width: 1280, height: 800 });
