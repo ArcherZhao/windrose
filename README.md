@@ -103,7 +103,7 @@ pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --
 3. 复制 `windrose.example.json` 为 `windrose.local.json`，登记准备使用的工具。示例项目默认指向当前项目目录。可以启动后从「项目管理」添加项目，也可以在配置中登记，相对路径以配置文件所在目录为基准。
 4. 在该电脑完成工具认证。运行 `pnpm start`，打开 `http://127.0.0.1:4317`。
 
-Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当前电脑安装的 `hermes-acp`。SQLite 默认写入 `var/windrose.sqlite`。实际配置、任务数据库和工具凭据由每台工作机单独管理。
+Codex 和 Claude Agent 使用项目依赖提供的 ACP 适配器。Claude Code 的认证在工作机完成，可使用 `pnpm exec claude-agent-acp --cli auth login` 走原生登录流程，或为工作机配置用户自己的 `ANTHROPIC_API_KEY`。Hermes 使用当前电脑安装的 `hermes-acp`。SQLite 默认写入 `var/windrose.sqlite`。实际配置、任务数据库和工具凭据由每台工作机单独管理。
 
 每个项目保留一个主工作目录 `cwd`。配置项目可附加 `"additionalDirectories": ["../shared", "../docs"]`，相对路径以配置文件所在目录为基准。网页登记的项目可在「项目管理」添加或编辑额外目录，每行填一个工作机上的绝对路径。支持额外目录的 ACP 工具会在新建和恢复会话时收到完整列表。
 
@@ -158,6 +158,7 @@ Codex 入口使用项目依赖提供的 ACP 适配器，Hermes 入口使用当�
 - `pnpm run smoke:workstation` 通过本机 HTTP 派给 Codex 并交给 Hermes，验证重复请求、交接来源和重开服务后能查回结果。使用临时目录和 SQLite。
 - `pnpm run smoke:workstation --materials` 在临时项目验证 Codex 报告差异、Hermes 根据固定材料复审，以及重开服务后将复审结果和原材料交回 Codex。
 - `pnpm run smoke:workstation codex --image` 使用生成的随机色块检查模型实际识图。加 `--model <模型 ID>` 可验证指定的会话模型。实测结论只覆盖该次隔离项目、工具配置和输入模态。
+- `pnpm run smoke:workstation claude --resume` 验证 Claude 真实派发、结果入库，以及重开工作机服务后续接同一会话。
 - `pnpm run smoke:workstation deepseek` 或 `pnpm run smoke:workstation antigravity` 验证该工具的真实答复能通过 HTTP 入库。可用 `WINDROSE_CONFIG` 读取本机工具配置，或通过 `WINDROSE_SMOKE_CODEX`、`WINDROSE_SMOKE_HERMES`、`WINDROSE_SMOKE_DEEPSEEK`、`WINDROSE_SMOKE_ANTIGRAVITY` 覆盖对应工具路径。
 - `pnpm run smoke:tools` 仅验证 Codex 和 Hermes 的 ACP 调用，便于隔离定位工具问题。
 

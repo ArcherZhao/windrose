@@ -23,6 +23,7 @@
     "node": "26.x"
   },
   "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.117.1",
     "@agentclientprotocol/codex-acp": "2.9.0",
     "@agentclientprotocol/sdk": "2.9.1",
     "@fastify/static": "10.1.12",

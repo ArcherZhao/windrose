@@ -13,6 +13,8 @@ type Receipt = { taskId: string; assignmentId: string };
 type Assignment = {
   assignmentId: string;
   sourceResultId: string | null;
+  sessionId: string | null;
+  resumeFromAssignmentId: string | null;
   state: string;
   error: string | null;
   result: { resultId: string; text: string } | null;
@@ -20,14 +22,15 @@ type Assignment = {
 };
 type Task = { assignments: Assignment[] };
 
-const availableTools = ["codex", "hermes", "deepseek", "antigravity"];
+const availableTools = ["codex", "hermes", "deepseek", "antigravity", "claude"];
 const { positionals, values } = parseArgs({ allowPositionals: true, options: {
-  model: { type: "string" }, image: { type: "boolean" }, materials: { type: "boolean" },
+  model: { type: "string" }, image: { type: "boolean" }, resume: { type: "boolean" }, materials: { type: "boolean" },
 } });
 const [singleTool] = positionals;
 if (positionals.length > 1 || (singleTool && !availableTools.includes(singleTool)) ||
-    ((values.model !== undefined || values.image) && !singleTool) || values.model === "" || (values.materials && singleTool)) {
-  console.error("用法：pnpm run smoke:workstation [--materials | <工具> [--model <模型 ID>] [--image]]");
+    ((values.model !== undefined || values.image || values.resume) && !singleTool) ||
+    values.model === "" || (values.materials && singleTool)) {
+  console.error("用法：pnpm run smoke:workstation [--materials | <工具> [--model <模型 ID>] [--image] [--resume]]");
   process.exit(2);
 }
 
@@ -155,16 +158,20 @@ async function ordinarySmoke() {
   const challenge = values.image ? imageChallenge() : undefined;
   const expected = challenge?.marker ?? `WINDROSE_HTTP_${randomUUID().slice(0, 8).toUpperCase()}`;
   const hasHandoff = toolIds.length > 1;
+  const resumeMarker = values.resume ? `WINDROSE_RESUME_${randomUUID().slice(0, 8).toUpperCase()}` : undefined;
+  const instruction = challenge
+    ? "Read the eight colored blocks left to right in the attached image. Use R for red, G for green, B for blue, and Y for yellow. Return exactly eight uppercase letters, without spaces, quotes, or markdown. No tools or file operations are needed."
+    : hasHandoff
+    ? "Invent your own marker beginning with WINDROSE_HTTP_ followed by exactly 12 randomly chosen uppercase hexadecimal characters. Return only that marker, without quotes or markdown. No tools or file operations are needed."
+    : `Respond with exactly ${expected}. No tools or file operations are needed.`;
   const input = {
     projectId: "smoke",
     toolId: toolIds[0],
     ...(values.model && { modelId: values.model }),
     ...(challenge && { imageId: await uploadImage(challenge.data) }),
-    instruction: challenge
-      ? "Read the eight colored blocks left to right in the attached image. Use R for red, G for green, B for blue, and Y for yellow. Return exactly eight uppercase letters, without spaces, quotes, or markdown. No tools or file operations are needed."
-      : hasHandoff
-      ? "Invent your own marker beginning with WINDROSE_HTTP_ followed by exactly 12 randomly chosen uppercase hexadecimal characters. Return only that marker, without quotes or markdown. No tools or file operations are needed."
-      : `Respond with exactly ${expected}. No tools or file operations are needed.`,
+    instruction: resumeMarker
+      ? `Remember the restart marker ${resumeMarker} for my next message. Do not include it in this answer. ${instruction}`
+      : instruction,
   };
   const key = randomUUID();
   const first = await request<Receipt>("/api/tasks", input, key);
@@ -203,6 +210,23 @@ async function ordinarySmoke() {
     assert.equal(restored.assignments[1].result?.text.trim(), marker + "_HANDOFF");
   }
   console.log(`重开工作机服务后可重读任务 ${first.taskId}`);
+  if (resumeMarker) {
+    const sessionId = restored.assignments[0].sessionId;
+    assert.ok(sessionId, "首轮未保存可恢复的工具会话 ID");
+    const continuation = await request<Receipt>(`/api/tasks/${first.taskId}/assignments`, {
+      toolId: toolIds[0],
+      resumeFromAssignmentId: first.assignmentId,
+      instruction: "Return only the restart marker I asked you to remember in my previous message. No tools or file operations are needed.",
+    });
+    const resumed = await awaitResult(continuation);
+    assert.equal(resumed.text.trim(), resumeMarker, "重启后的续聊未取回首轮上下文");
+    const completed = await request<Task>(`/api/tasks/${first.taskId}`);
+    const round = completed.assignments.find(item => item.assignmentId === continuation.assignmentId);
+    assert.equal(round?.sessionId, sessionId, "续聊未沿用首轮工具会话");
+    assert.equal(round?.resumeFromAssignmentId, first.assignmentId);
+    assert.deepEqual(round?.result, resumed);
+    console.log(`${toolIds[0]} 重启后已续聊同一会话并入库 ${resumed.resultId}`);
+  }
   if (singleTool) {
     const sessionModel = restored.assignments[0].telemetry?.sessionSettings?.modelId;
     const modelConfirmed = values.model === undefined ? undefined : sessionModel === values.model;
