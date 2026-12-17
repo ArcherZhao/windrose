@@ -660,7 +660,7 @@ export function DispatchForm({
       </select>
     </label>}
     {projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
-      draftKey={draftKey} projectId={projectId} toolId={toolId}
+      draftKey={draftKey} workstationUuid={workstationUuid} projectId={projectId} toolId={toolId}
       initialSettings={modelRecovery?.input}
       composerSettings={composerSettings} resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
       editorAnchor={editorAnchor} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}

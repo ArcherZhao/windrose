@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createModelCatalogs, latestCatalogEntry, unavailableDispatchSettings } from "./composer-model-settings.js";
+
+const baseQuery = "projectId=project&toolId=tool";
+
+test("换工作机后迟到的目录仍归原工作机", async () => {
+  const cache = createModelCatalogs();
+  const oldResponse = Promise.withResolvers();
+  const oldRead = cache.load(() => oldResponse.promise, "old-uuid", baseQuery, baseQuery);
+  const newCatalog = { model: null, reasoning: null, extras: [] };
+  await cache.load(async () => newCatalog, "new-uuid", baseQuery, baseQuery);
+  const oldCatalog = { model: { currentValue: "old-model" } };
+  oldResponse.resolve(oldCatalog);
+  await oldRead;
+  assert.equal(cache.get("old-uuid", baseQuery).data, oldCatalog);
+  assert.equal(cache.get("new-uuid", baseQuery).data, newCatalog);
+  assert.equal(cache.getModelEvidence("new-uuid", baseQuery).data.model, null);
+});
+
+test("指定模型的 422 补读合并强制刷新并隔离迟到的普通目录响应", async () => {
+  const cache = createModelCatalogs();
+  const ordinary = Promise.withResolvers();
+  const fresh = Promise.withResolvers();
+  const refreshing = Promise.withResolvers();
+  const removedQuery = `${baseQuery}&modelId=removed`;
+  const requests = [];
+  const api = async path => {
+    requests.push(path);
+    if (path.endsWith("modelId=removed")) throw Object.assign(new Error("model options failed"), { status: 422 });
+    if (path.endsWith("refresh=1")) {
+      refreshing.resolve();
+      return fresh.promise;
+    }
+    return ordinary.promise;
+  };
+  const ordinaryRead = cache.load(api, "uuid", baseQuery, baseQuery);
+  const rejected = assert.rejects(cache.load(api, "uuid", baseQuery, removedQuery, { recoverWith: baseQuery }), /model options failed/);
+  await refreshing.promise;
+  const forcedRead = cache.load(api, "uuid", baseQuery, baseQuery, { refresh: true });
+  const newCatalog = { model: { choices: [{ value: "replacement" }] } };
+  fresh.resolve(newCatalog);
+  await Promise.all([forcedRead, rejected]);
+  ordinary.resolve({ model: { choices: [{ value: "removed" }] } });
+  await ordinaryRead;
+  assert.equal(requests.filter(path => path.endsWith("refresh=1")).length, 1);
+  assert.equal(cache.get("uuid", baseQuery).data, newCatalog);
+  assert.equal(cache.get("uuid", removedQuery).error.status, 422);
+});
+
+test("较晚送达的服务端旧快照不会覆盖更新的目录证据", () => {
+  const stale = { checkedAt: 1000, order: 2, data: { model: { currentValue: "old" } } };
+  const fresh = { checkedAt: 2000, order: 1, data: { model: { currentValue: "new" } } };
+  assert.equal(latestCatalogEntry(stale, fresh), fresh);
+});
+
+test("同工作机同组的更新清单淘汰另一项精确目录里的旧模型", async () => {
+  const cache = createModelCatalogs();
+  const oldQuery = `${baseQuery}&modelId=old`;
+  await cache.load(async () => ({ model: { choices: [{ value: "old" }] }, catalogCheckedAt: 1000 }),
+    "uuid", baseQuery, oldQuery);
+  await cache.load(async () => ({ model: { choices: [{ value: "new" }] }, catalogCheckedAt: 2000 }),
+    "uuid", baseQuery, `${baseQuery}&modelId=new`);
+  const oldCatalog = cache.get("uuid", oldQuery).data;
+  const modelEvidence = cache.getModelEvidence("uuid", baseQuery).data;
+  assert.equal(unavailableDispatchSettings({ modelId: "old", extras: [] }, oldCatalog, modelEvidence).model, true);
+});

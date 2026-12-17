@@ -71,6 +71,7 @@ type HandshakeSnapshot = {
 };
 const toolStatusTtlMs = 60_000;
 type ToolSettingsSnapshot = Awaited<ReturnType<typeof readToolSettings>>;
+type TimedToolSettings = { checkedAt: number; snapshot: ToolSettingsSnapshot };
 const toolSettingsTtlMs = 60_000;
 const toolSettingsMaxAgeMs = 5 * 60_000;
 const maxConcurrentSettingsProbes = 4;
@@ -497,8 +498,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const push = createPushService(store.push, initialVapidSubject, pushTransport,
     false);
   const execute = options.execute ?? runTool;
-  const settingsProbes = new Map<string, ReturnType<typeof readToolSettings>>();
-  const settingsSnapshots = new Map<string, { checkedAt: number; snapshot: ToolSettingsSnapshot }>();
+  const settingsProbes = new Map<string, Promise<TimedToolSettings>>();
+  const settingsSnapshots = new Map<string, TimedToolSettings>();
   const sessionListProbes = new Map<string, ReturnType<typeof listToolSessions>>();
   const discoveryCwd = process.cwd();
   let closing = false;
@@ -1440,7 +1441,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   app.get<{ Querystring: Record<string, unknown> }>("/api/tool-options", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
-    const { projectId, toolId, modelId, useProjectDefaults, prefetch } = request.query;
+    const { projectId, toolId, modelId, useProjectDefaults, prefetch, refresh } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
     const tool = requireTool(text(toolId, "toolId", 128));
     const explicitModel = modelId == null ? undefined : text(modelId, "modelId", settingLimit);
@@ -1448,24 +1449,27 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const defaultModel = explicitModel === undefined ? defaults?.modelId : undefined;
     const model = explicitModel ?? defaultModel;
     const projectReasoningEffort = model === defaults?.modelId ? defaults?.reasoningEffort : undefined;
-    const response = (snapshot: ToolSettingsSnapshot) => projectReasoningEffort === undefined
-      ? snapshot : { ...snapshot, projectReasoningEffort };
+    const response = ({ snapshot, checkedAt }: TimedToolSettings) => ({
+      ...snapshot, catalogCheckedAt: checkedAt, ...(projectReasoningEffort === undefined ? {} : { projectReasoningEffort }),
+    });
     const directorySettings = projectDirectorySettings(project);
     const key = JSON.stringify([project.id, tool.id, model, directorySettings]);
-    const cached = settingsSnapshots.get(key);
+    const forceRefresh = refresh === "1";
+    const cached = forceRefresh ? undefined : settingsSnapshots.get(key);
     const now = Date.now();
-    if (cached && now - cached.checkedAt < toolSettingsTtlMs) return response(cached.snapshot);
-    const stale = cached && now - cached.checkedAt < toolSettingsMaxAgeMs ? cached.snapshot : undefined;
+    if (cached && now - cached.checkedAt < toolSettingsTtlMs) return response(cached);
+    const stale = cached && now - cached.checkedAt < toolSettingsMaxAgeMs ? cached : undefined;
     let probe = settingsProbes.get(key);
     // Start speculative work only when nothing else is probing. The remaining slots serve interactive requests.
-    const speculative = prefetch === "1" || Boolean(stale);
+    const speculative = !forceRefresh && (prefetch === "1" || Boolean(stale));
     if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
       probe = readToolSettings(tool, {
         cwd: project.cwd, modelId: model, timeoutMs: Math.min(config.timeoutMs, 8000),
         additionalDirectories: () => projects.additionalDirectoriesForSession(project.id, directorySettings),
       }).then(snapshot => {
-        cacheToolSnapshot(settingsSnapshots, key, { checkedAt: Date.now(), snapshot });
-        return snapshot;
+        const observed = { checkedAt: Date.now(), snapshot };
+        cacheToolSnapshot(settingsSnapshots, key, observed);
+        return observed;
       }, error => {
         settingsSnapshots.delete(key);
         throw error;

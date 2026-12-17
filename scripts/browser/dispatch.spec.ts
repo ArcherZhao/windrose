@@ -48,7 +48,6 @@ defaultToolTest("新任务直接使用默认工具发送，也可改选其他工
   const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
   const fastMode = page.getByRole("button", { name: "开启快速模式", exact: true });
   const closeModelSettings = page.getByRole("button", { name: "关闭模型设置", exact: true });
-  await expect(modelTrigger).toContainText("默认工具模型");
   await modelTrigger.click();
   await expect(model.getByRole("option", { name: "默认工具模型", exact: true })).toBeAttached();
   await expect(reasoning.getByRole("radio", { name: "高", exact: true })).toBeVisible();
@@ -75,7 +74,6 @@ defaultToolTest("新任务直接使用默认工具发送，也可改选其他工
   const toolIcon = picker.locator("img");
   await expect(toolIcon).toHaveAttribute("src", /\/hermes-[^/]+\.png$/);
   await toolIcon.evaluate((image: HTMLImageElement) => image.decode());
-  await expect(modelTrigger).toContainText("接手工具模型");
   await modelTrigger.click();
   await expect(model.getByRole("option", { name: "接手工具模型", exact: true })).toBeAttached();
   await expect(model.getByRole("option", { name: "默认工具模型", exact: true })).toHaveCount(0);
@@ -1013,11 +1011,12 @@ test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档
   await page.goto(`${origin}/?task=${taskId}`);
   const toolbar = page.locator(".composer-toolbar");
   const model = toolbar.getByRole("button", { name: /^模型与推理/ });
-  await expect(model).toHaveText(/XH ·\s*当前测试模型/);
+  await expect(model).toHaveText(/XH ·\s*observed/);
+  await expect(model).toHaveAccessibleName(/速度 快速/);
+  await expect(toolbar.getByRole("button", { name: "关闭快速模式" })).toHaveCount(0);
+  await model.click();
   await expect(model).toHaveAccessibleName("模型与推理 · 推理 极高 · 当前测试模型 · 快速模式 开启");
   await expect(toolbar.getByRole("button", { name: "关闭快速模式", pressed: true })).toBeVisible();
-
-  await model.click();
   const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
   const current = reasoning.getByRole("radio", { name: "当前 · 极高", exact: true });
   await expect(current).toBeChecked();
@@ -1029,9 +1028,11 @@ test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档
   const submitted = page.waitForRequest(candidate => candidate.method() === "POST" &&
     isBoundRequest(candidate.url(), `/api/tasks/${taskId}/assignments/recent`));
   await page.getByRole("button", { name: "发送消息", exact: true }).click();
-  expect((await submitted).postDataJSON()).toMatchObject({
-    composerSettings: true, modelId: "observed", reasoningEffort: "xhigh", sessionOptions: { "fast-mode": "on" },
-  });
+  const payload = (await submitted).postDataJSON();
+  expect(payload).toMatchObject({ composerSettings: true });
+  expect(payload).not.toHaveProperty("modelId");
+  expect(payload).not.toHaveProperty("reasoningEffort");
+  expect(payload).not.toHaveProperty("sessionOptions");
 });
 
 test("自选模型目录不改变默认模型标签，桌面操作栏显示派发模式", async ({ page, workstation }) => {
@@ -1074,6 +1075,481 @@ test("自选模型目录不改变默认模型标签，桌面操作栏显示派�
   await expect(trigger).toContainText("项目默认模型");
 });
 
+
+test("模型目录按需刷新，等待和失败时保留上次成功的档位", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  const refresh = Promise.withResolvers<void>();
+  let reads = 0;
+  await page.clock.install();
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: {
+    source: "recent", settings: { modelId: "demo", reasoningEffort: "medium" },
+  } }));
+  await page.route("**/api/tool-options?**", async route => {
+    const read = ++reads;
+    if (read === 2) await refresh.promise;
+    if (read === 3) return route.fulfill({ status: 503, json: { error: "目录暂不可用" } });
+    return route.fulfill({ json: {
+      model: { currentValue: "demo", choices: [{ value: "demo", label: "测试模型" }] },
+      reasoning: { currentValue: "medium", choices: [
+        { value: "medium", label: "中" },
+        read === 1 ? { value: "high", label: "高" } : { value: "xhigh", label: "极高" },
+      ] },
+      extras: [],
+    } });
+  });
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  const panel = page.getByRole("group", { name: "模型与推理设置", exact: true });
+  const close = panel.getByRole("button", { name: "关闭模型设置", exact: true });
+  const high = panel.getByRole("radio", { name: "高", exact: true });
+  const extraHigh = panel.getByRole("radio", { name: "极高", exact: true });
+  try {
+    await page.goto(`${origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    await expect(trigger).toHaveAccessibleName(/推理 medium · demo/);
+    await page.clock.fastForward(31_000);
+    expect(reads).toBe(0);
+
+    await trigger.click();
+    await expect(high).toBeVisible();
+    expect(reads).toBe(1);
+    await page.clock.fastForward(31_000);
+    expect(reads).toBe(1);
+
+    await close.click();
+    await trigger.click();
+    await expect.poll(() => reads).toBe(2);
+    await expect(high).toBeVisible();
+    refresh.resolve();
+    await expect(extraHigh).toBeVisible();
+    await expect(high).toHaveCount(0);
+
+    await close.click();
+    await page.clock.fastForward(31_000);
+    expect(reads).toBe(2);
+    await trigger.click();
+    await expect(panel.getByRole("alert")).toContainText("目录暂不可用");
+    await expect(extraHigh).toBeVisible();
+  } finally {
+    refresh.resolve();
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("模型缓存回归：目录过期后刷新失败，派发仍沿用显示的模型和档位", async ({ page, workstation }) => {
+  let reads = 0;
+  await page.clock.install();
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+  await page.route("**/api/tool-options?**", route => ++reads === 1 ? route.fulfill({ json: {
+    model: { currentValue: "cached", choices: [{ value: "cached", label: "缓存模型" }] },
+    reasoning: { currentValue: "high", choices: [{ value: "high", label: "高" }] },
+    extras: [],
+  } }) : route.fulfill({ status: 503, json: { error: "目录暂不可用" } }));
+
+  await page.goto(`${workstation.origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  const close = page.getByRole("button", { name: "关闭模型设置" });
+  await trigger.click();
+  await expect(page.getByRole("radio", { name: "高", exact: true })).toBeVisible();
+  await close.click();
+  await page.clock.fastForward(31_000);
+  await trigger.click();
+  await expect(page.getByRole("alert")).toContainText("目录暂不可用");
+  await close.click();
+  await expect(trigger).toHaveAccessibleName(/推理 高 · 缓存模型/);
+
+  await input(page).fill("沿用操作栏显示的缓存档位");
+  const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+    isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+  expect(submitted.postDataJSON()).toMatchObject({ modelId: "cached", reasoningEffort: "high" });
+});
+
+test("模型缓存回归：目录移除已选档位后保留指令并要求重选", async ({ page, workstation }) => {
+  const refresh = Promise.withResolvers<void>();
+  let reads = 0;
+  await page.clock.install();
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: {
+    source: "recent", settings: { modelId: "demo", reasoningEffort: "medium" },
+  } }));
+  await page.route("**/api/tool-options?**", async route => {
+    const read = ++reads;
+    if (read === 2) await refresh.promise;
+    return route.fulfill({ json: {
+      model: { currentValue: "demo", choices: [{ value: "demo", label: "测试模型" }] },
+      reasoning: { currentValue: "medium", choices: [
+        { value: "medium", label: "中" },
+        read === 1 ? { value: "high", label: "高" } : { value: "xhigh", label: "极高" },
+      ] },
+      extras: [],
+    } });
+  });
+  try {
+    await page.goto(`${workstation.origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    const trigger = page.getByRole("button", { name: /^模型与推理/ });
+    await expect(trigger).toHaveAccessibleName(/推理 medium · demo/);
+    const close = page.getByRole("button", { name: "关闭模型设置" });
+    const high = page.getByRole("radio", { name: "高", exact: true });
+    const extraHigh = page.getByRole("radio", { name: "极高", exact: true });
+    const instruction = "保留这条尚未发送的指令";
+    await input(page).fill(instruction);
+    await trigger.click();
+    await expect(high).toBeVisible();
+    await close.click();
+    await page.clock.fastForward(31_000);
+    await trigger.click();
+    await expect.poll(() => reads).toBe(2);
+    await high.check();
+    refresh.resolve();
+    await expect(extraHigh).toBeVisible();
+    await expect(high).toHaveCount(0);
+    await close.click();
+    await expect(send(page)).toBeDisabled();
+    await expect(input(page)).toHaveText(instruction);
+    await trigger.click();
+    await extraHigh.check();
+    await close.click();
+    const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+      isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+    expect(submitted.postDataJSON()).toMatchObject({ instruction, modelId: "demo", reasoningEffort: "xhigh" });
+  } finally {
+    refresh.resolve();
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("模型缓存回归：新目录明确无模型选项时清除旧列表", async ({ page, workstation }) => {
+  await page.clock.install();
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+  await page.route("**/api/tool-options?**", route => {
+    const selected = new URL(route.request().url()).searchParams.has("modelId");
+    return route.fulfill({ json: {
+      model: selected ? null : { currentValue: "base", choices: [
+        { value: "base", label: "默认模型" }, { value: "other", label: "旧列表中的模型" },
+      ] },
+      reasoning: null, extras: [],
+    } });
+  });
+  await page.goto(`${workstation.origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  await page.getByRole("button", { name: /^模型与推理/ }).click();
+  const model = page.getByRole("combobox", { name: "模型", exact: true });
+  await expect(model.getByRole("option", { name: "旧列表中的模型", exact: true })).toBeAttached();
+  await page.clock.fastForward(31_000);
+  await model.selectOption("other");
+  await expect(model).toHaveCount(0);
+  await expect(page.getByText("工具未提供模型与推理选项。", { exact: true })).toBeVisible();
+});
+
+test("模型缓存回归：未打开模型面板时显示由工具决定且不读目录", async ({ page, workstation }) => {
+  let reads = 0;
+  await page.clock.install();
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+  await page.route("**/api/tool-options?**", route => {
+    reads++;
+    return route.fulfill({ json: { model: null, reasoning: null, extras: [] } });
+  });
+  await page.goto(`${workstation.origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  await expect(trigger).toHaveAccessibleName(/推理 由工具决定/);
+  await page.clock.fastForward(31_000);
+  expect(reads).toBe(0);
+  await trigger.click();
+  await expect(page.getByText("工具未提供模型与推理选项。", { exact: true })).toBeVisible();
+  expect(reads).toBe(1);
+});
+
+test("模型方案回归：同一入口更换工作机后，旧模型目录不能进入派发", async ({ page, workstation }) => {
+  let replacement = false;
+  let defaultsReads = 0;
+  await page.clock.install();
+  await page.route("**/api/bootstrap", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    if (replacement) json.workstationUuid = "80000000-1234-4321-a876-234567890123";
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/composer-defaults?**", route => {
+    defaultsReads++;
+    return route.fulfill({ json: { source: "tool", settings: {} } });
+  });
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "old", choices: [{ value: "old", label: "旧机模型" }] },
+    reasoning: { currentValue: "high", choices: [{ value: "high", label: "高" }] }, extras: [],
+  } }));
+  try {
+    await page.goto(`${workstation.origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    const trigger = page.getByRole("button", { name: /^模型与推理/ });
+    await trigger.click();
+    await expect(trigger).toHaveAccessibleName(/推理 高 · 旧机模型/);
+    await page.getByRole("button", { name: "关闭模型设置" }).click();
+    const initialReads = defaultsReads;
+    replacement = true;
+    await page.clock.fastForward(31_000);
+    await expect.poll(() => defaultsReads).toBeGreaterThan(initialReads);
+    await expect(trigger).toHaveAccessibleName(/推理 由工具决定/);
+    await input(page).fill("换工作机后由新工具决定模型");
+    const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+      isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+    expect(submitted.postDataJSON()).not.toHaveProperty("modelId");
+    expect(submitted.postDataJSON()).not.toHaveProperty("reasoningEffort");
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+for (const retired of [true, false]) {
+  test(`模型方案回归：指定模型返回 422 后读基础目录${retired ? "并重选已下架的模型" : "，保留仍可用的模型"}`, async ({ page, workstation }) => {
+    let failProbe = false;
+    let refreshedBaseReads = 0;
+    await page.clock.install();
+    await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+    await page.route("**/api/tool-options?**", route => {
+      const params = new URL(route.request().url()).searchParams;
+      const modelId = params.get("modelId");
+      const freshBase = !modelId && params.get("refresh") === "1";
+      if (freshBase) refreshedBaseReads++;
+      if (modelId === "a" && failProbe) return route.fulfill({ status: 422, json: { error: "指定模型目录读取失败" } });
+      const choices = retired && failProbe ? [{ value: "b", label: "替代模型" }]
+        : [{ value: "a", label: "原模型" }, { value: "b", label: "替代模型" }];
+      return route.fulfill({ json: { model: { currentValue: modelId ?? choices[0].value, choices }, reasoning: null, extras: [] } });
+    });
+    try {
+      await page.goto(`${workstation.origin}/?new`);
+      await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+      const trigger = page.getByRole("button", { name: /^模型与推理/ });
+      const model = page.getByRole("combobox", { name: "模型", exact: true });
+      const close = page.getByRole("button", { name: "关闭模型设置" });
+      const note = "刷新目录时保留这条指令";
+      await input(page).fill(note);
+      await trigger.click();
+      const selectedCatalog = page.waitForResponse(response => response.url().includes("/api/tool-options") &&
+        new URL(response.url()).searchParams.get("modelId") === "a");
+      await model.selectOption("a");
+      await selectedCatalog;
+      await close.click();
+      failProbe = true;
+      await page.clock.fastForward(31_000);
+      await trigger.click();
+      await expect.poll(() => refreshedBaseReads).toBe(1);
+      if (retired) {
+        await expect(model.getByRole("option", { name: "原模型", exact: true })).toHaveCount(0);
+        await expect(send(page)).toBeDisabled();
+        await expect(input(page)).toHaveText(note);
+        await model.selectOption("b");
+      } else {
+        await expect(model.getByRole("option", { name: "原模型", exact: true })).toBeAttached();
+        await expect(model).toHaveValue("a");
+      }
+      await close.click();
+      const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+        isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+      expect(submitted.postDataJSON()).toMatchObject({ instruction: note, modelId: retired ? "b" : "a" });
+    } finally {
+      await page.goto("about:blank");
+      await page.unrouteAll({ behavior: "ignoreErrors" });
+    }
+  });
+}
+
+test("模型方案回归：直接开启快速模式时保留已显示的推理强度", async ({ page, workstation }) => {
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "base", choices: [{ value: "base", label: "默认模型" }] },
+    reasoning: { currentValue: "high", choices: [{ value: "high", label: "高" }] },
+    extras: [{ id: "fast-mode", currentValue: "off", choices: [{ value: "off", label: "普通" }, { value: "on", label: "快速" }] }],
+  } }));
+  await page.goto(`${workstation.origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  await trigger.click();
+  await expect(trigger).toHaveAccessibleName(/推理 高 · 默认模型/);
+  await page.getByRole("button", { name: "开启快速模式", exact: true }).click();
+  await expect(trigger).toHaveAccessibleName(/推理 高 · 默认模型/);
+  await input(page).fill("只切换快速模式");
+  const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+    isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+  expect(submitted.postDataJSON()).toMatchObject({ modelId: "base", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" } });
+});
+
+for (const source of ["recent", "project"]) {
+  test(`模型方案回归：${source} 默认档位失效时阻止派发并允许恢复工具设置`, async ({ page, workstation }) => {
+    await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source, settings: { modelId: "demo", reasoningEffort: "high" } } }));
+    await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+      model: { currentValue: "demo", choices: [{ value: "demo", label: "测试模型" }] },
+      reasoning: { currentValue: "medium", choices: [{ value: "medium", label: "中" }] }, extras: [],
+    } }));
+    await page.goto(`${workstation.origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    const instruction = "失效默认档位不会丢掉当前草稿";
+    await input(page).fill(instruction);
+    await page.getByRole("button", { name: /^模型与推理/ }).click();
+    await expect(page.getByRole("radio", { name: "中", exact: true })).toBeVisible();
+    await expect(send(page)).toBeDisabled();
+    await expect(input(page)).toHaveText(instruction);
+    await page.getByRole("button", { name: "使用工具当前设置", exact: true }).click();
+    await page.getByRole("button", { name: "关闭模型设置" }).click();
+    const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+      isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+    expect(submitted.postDataJSON()).toMatchObject({ instruction });
+    expect(submitted.postDataJSON()).not.toHaveProperty("reasoningEffort");
+  });
+}
+
+test("模型证据回归：目录初读和 422 补读都绑定工作机，换机响应不污染旧缓存", async ({ page, request, workstation }) => {
+  const originalUuid = (await (await request.get(workstation.origin + "/api/bootstrap")).json()).workstationUuid;
+  const replacementUuid = "80000000-1234-4321-a876-234567890123";
+  let targetUuid = originalUuid;
+  let reportReplacement = false;
+  const reads: Array<{ modelId: string | null; refresh: string | null; uuid: string | undefined }> = [];
+  await page.clock.install();
+  await page.route("**/api/bootstrap", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    if (reportReplacement) json.workstationUuid = replacementUuid;
+    await route.fulfill({ response, json });
+  });
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "recent", settings: { modelId: "a" } } }));
+  await page.route("**/api/tool-options?**", route => {
+    const params = new URL(route.request().url()).searchParams;
+    const modelId = params.get("modelId");
+    const uuid = route.request().headers()["x-windrose-expected-workstation"];
+    reads.push({ modelId, refresh: params.get("refresh"), uuid });
+    if (reads.length === 1) {
+      targetUuid = replacementUuid;
+      return route.fulfill({ status: 422, json: { error: "无法读取原工作机模型" } });
+    }
+    if (uuid && uuid !== targetUuid) return route.fulfill({
+      status: 409, json: { errorCode: "WORKSTATION_IDENTITY_CHANGED", error: "工作机身份已变化" },
+    });
+    const model = targetUuid === originalUuid ? { value: "a", label: "原工作机模型" }
+      : { value: "replacement", label: "新工作机模型" };
+    return route.fulfill({ json: {
+      model: { currentValue: model.value, choices: [model] },
+      reasoning: null, extras: [],
+    } });
+  });
+  try {
+    await page.goto(`${workstation.origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    const trigger = page.getByRole("button", { name: /^模型与推理/ });
+    await expect(trigger).toHaveAccessibleName(/ · a$/);
+    const rejectedRecovery = page.waitForResponse(response => response.status() === 409 &&
+      new URL(response.url()).searchParams.get("refresh") === "1");
+    await trigger.click();
+    await expect.poll(() => reads).toEqual([
+      { modelId: "a", refresh: null, uuid: originalUuid },
+      { modelId: null, refresh: "1", uuid: originalUuid },
+    ]);
+    await rejectedRecovery;
+    await expect(page.getByRole("alert").filter({ hasText: "工作机身份已变化" })).toBeVisible();
+    await expect(page.getByRole("option", { name: "新工作机模型" })).toHaveCount(0);
+    targetUuid = originalUuid;
+    const retry = page.waitForResponse(response => response.status() === 200 && response.url().includes("/api/tool-options"));
+    await page.getByRole("button", { name: "重试", exact: true }).click();
+    await retry;
+    await expect(page.getByRole("alert").filter({ hasText: "工作机身份已变化" })).toHaveCount(0);
+    await expect(page.getByRole("option", { name: "原工作机模型", exact: true })).toBeAttached();
+    await page.getByRole("button", { name: "关闭模型设置" }).click();
+    targetUuid = replacementUuid;
+    reportReplacement = true;
+    const replacement = page.waitForResponse(response => response.url().endsWith("/api/bootstrap"));
+    await page.clock.fastForward(31_000);
+    expect((await (await replacement).json()).workstationUuid).toBe(replacementUuid);
+    await trigger.click();
+    await expect(page.getByRole("option", { name: "新工作机模型" })).toBeAttached();
+    expect(reads.at(-1)?.uuid).toBe(replacementUuid);
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("模型证据回归：一个模型的 422 补读也能拦住已下架的旧默认模型", async ({ page, workstation }) => {
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "recent", settings: { modelId: "a" } } }));
+  await page.route("**/api/tool-options?**", route => {
+    const model = new URL(route.request().url()).searchParams.get("modelId");
+    if (model === "c") return route.fulfill({ status: 422, json: { error: "模型不可用" } });
+    const choices = model === "a" ? ["a", "b", "c"] : ["b"];
+    return route.fulfill({ json: {
+      model: { currentValue: model ?? "b", choices: choices.map(value => ({ value, label: value.toUpperCase() })) },
+      reasoning: null, extras: [],
+    } });
+  });
+  try {
+    await page.goto(`${workstation.origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    const note = "切回默认模型时保留这条指令";
+    await input(page).fill(note);
+    const trigger = page.getByRole("button", { name: /^模型与推理/ });
+    await expect(trigger).toHaveAccessibleName(/ · a$/);
+    await trigger.click();
+    const model = page.getByRole("combobox", { name: "模型", exact: true });
+    await model.selectOption("c");
+    await expect(page.getByText("模型不可用", { exact: true })).toBeVisible();
+    await expect(model.getByRole("option", { name: "A", exact: true })).toHaveCount(0);
+    await model.selectOption("");
+    await expect(model.getByRole("option", { name: "A", exact: true })).toHaveCount(0);
+    await expect(send(page)).toBeDisabled();
+    await expect(input(page)).toHaveText(note);
+    await model.selectOption("b");
+    await page.getByRole("button", { name: "关闭模型设置" }).click();
+    const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+      isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+    expect(submitted.postDataJSON()).toMatchObject({ instruction: note, modelId: "b" });
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
+
+test("模型证据回归：开启 Fast 保留同模型较新的基础目录档位", async ({ page, workstation }) => {
+  let refreshed = false;
+  await page.clock.install();
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: { source: "tool", settings: {} } }));
+  await page.route("**/api/tool-options?**", route => {
+    const model = new URL(route.request().url()).searchParams.get("modelId");
+    return route.fulfill({ json: {
+      model: { currentValue: "a", choices: [{ value: "a", label: "测试模型" }] },
+      reasoning: { currentValue: !model && refreshed ? "high" : "medium", choices: [
+        { value: "medium", label: "中" }, { value: "high", label: "高" },
+      ] },
+      extras: [{ id: "fast-mode", currentValue: "off", choices: [{ value: "off", label: "普通" }, { value: "on", label: "快速" }] }],
+    } });
+  });
+  try {
+    await page.goto(`${workstation.origin}/?new`);
+    await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+    const trigger = page.getByRole("button", { name: /^模型与推理/ });
+    const close = page.getByRole("button", { name: "关闭模型设置" });
+    await trigger.click();
+    const model = page.getByRole("combobox", { name: "模型", exact: true });
+    const exactRead = page.waitForResponse(response => new URL(response.url()).searchParams.get("modelId") === "a");
+    await model.selectOption("a");
+    await exactRead;
+    await expect(page.getByRole("radio", { name: "默认 · 中", exact: true })).toBeVisible();
+    await model.selectOption("");
+    await close.click();
+    refreshed = true;
+    await page.clock.fastForward(31_000);
+    await trigger.click();
+    await expect(page.getByRole("radio", { name: "默认 · 高", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "开启快速模式", exact: true }).click();
+    await expect(trigger).toHaveAccessibleName(/推理 高/);
+    await input(page).fill("开启快速模式并保留高档");
+    const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
+      isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
+    expect(submitted.postDataJSON()).toMatchObject({ modelId: "a", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" } });
+  } finally {
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+  }
+});
 
 test("等待默认设置和目录时可立即提交，未显示的值不随请求发送", async ({ page, workstation }) => {
   const { origin } = workstation;
@@ -1147,8 +1623,9 @@ test("最近使用的快速模式已不可用时可改用工具当前设置", as
   await options.click();
   await page.getByRole("checkbox", { name: "保留派发设置" }).check();
   await page.keyboard.press("Escape");
-  const model = page.getByRole("button", { name: /模型与推理 · 推理 高 · 唯一模型 · 速度 普通/ });
+  const model = page.getByRole("button", { name: /^模型与推理/ });
   await model.click();
+  await expect(model).toHaveAccessibleName(/模型与推理 · 推理 高 · 唯一模型 · 速度 普通/);
   await page.getByRole("button", { name: "使用工具当前设置" }).click();
   const trigger = page.getByRole("button", { name: /^模型与推理/ });
   await expect(trigger).toContainText("工具当前设置");
@@ -1206,11 +1683,14 @@ defaultToolTest("取回失败派发时恢复本轮设置，换工具后按新工
   await expect(trigger).toContainText("草稿模型");
 
   await restore.click();
+  await trigger.click();
   await expect(trigger).toContainText("原派发模型");
   await expect(trigger).toHaveAccessibleName("模型与推理 · 推理 高 · 原派发模型 · 速度 普通");
+  await page.getByRole("button", { name: "关闭模型设置" }).click();
   const picker = page.getByRole("combobox", { name: "执行工具", exact: true });
   await picker.click();
   await page.getByRole("option", { name: "接手工具", exact: true }).click();
+  await trigger.click();
   await expect(trigger).toContainText("新工具模型");
   await expect(trigger).toHaveAccessibleName("模型与推理 · 推理 低 · 新工具模型");
 });
