@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
+import { expectedWorkstationHeader } from "./memory-client.js";
 
 const counts = new Intl.NumberFormat("zh-CN");
 const toolManagement = {
@@ -74,7 +75,7 @@ function Option({ label, options, value, onChange, disabled }) {
   </label>;
 }
 
-function ToolPreferences({ tool, projectId, saved, request, submit, saveError, onDismissSaveError, busy, unlimitedExecution }) {
+function ToolPreferences({ tool, projectId, workstationUuid, saved, request, submit, saveError, onDismissSaveError, busy, unlimitedExecution }) {
   const [modelId, setModelId] = useState(saved.modelId ?? "");
   const [reasoningEffort, setReasoningEffort] = useState(saved.reasoningEffort ?? "");
   const [timeoutMs, setTimeoutMs] = useState(saved.timeoutMs ?? "");
@@ -91,6 +92,7 @@ function ToolPreferences({ tool, projectId, saved, request, submit, saveError, o
     if (modelId) query.set("modelId", modelId);
     request(`/api/tool-options?${query}`, {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+      ...(workstationUuid ? { headers: { [expectedWorkstationHeader]: workstationUuid } } : {}),
     }).then(options => {
       if (controller.signal.aborted) return;
       setCatalog({ modelId, attempt, options });
@@ -99,7 +101,7 @@ function ToolPreferences({ tool, projectId, saved, request, submit, saveError, o
       if (!controller.signal.aborted) setCatalog({ modelId, attempt, error: error.message });
     });
     return () => controller.abort();
-  }, [editing, projectId, tool.id, tool.available, modelId, attempt, request]);
+  }, [editing, projectId, workstationUuid, tool.id, tool.available, modelId, attempt, request]);
 
   const unchanged = modelId === (saved.modelId ?? "") && reasoningEffort === (saved.reasoningEffort ?? "")
     && String(timeoutMs) === String(saved.timeoutMs ?? "");
@@ -167,7 +169,7 @@ function NativeManagement({ toolId }) {
   </section>;
 }
 
-function ToolSnapshot({ tool, projectId, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
+function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(true);
@@ -243,7 +245,7 @@ function ToolSnapshot({ tool, projectId, request, poll, submit, saveError, onDis
       </section>)}
     </div>
     {snapshot && <>
-      <ToolPreferences key={JSON.stringify(snapshot.preferences ?? {})} tool={snapshot.tool} projectId={projectId}
+      <ToolPreferences key={JSON.stringify(snapshot.preferences ?? {})} tool={snapshot.tool} projectId={projectId} workstationUuid={workstationUuid}
         saved={snapshot.preferences ?? {}} request={request} submit={submit} saveError={saveError} onDismissSaveError={onDismissSaveError}
         busy={busy} unlimitedExecution={unlimitedExecution} />
       <section className="tool-card">

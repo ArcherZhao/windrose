@@ -2323,7 +2323,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
-              : toolsPage ? bootstrap && <ToolCenter projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
+              : toolsPage ? bootstrap && <ToolCenter key={bootstrap.workstationUuid} workstationUuid={bootstrap.workstationUuid}
+                projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
               unlimitedExecution={assignmentStopping}
               submit={submit} saveFailure={preferencesFailure} busy={disableForms}
               onDismissSaveFailure={({ toolId, projectId }) => setDispatchNotice(current =>

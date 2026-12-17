@@ -1890,13 +1890,31 @@ test("派发目录使用项目默认模型的档位，显式模型和原生命�
       assert.equal(catalog.model.currentValue, expectedModel);
       assert.deepEqual(catalog.reasoning.choices.map((option: { value: string }) => option.value), [expectedEffort]);
     }
+    const probeCount = async () => (await readFile(probes, "utf8")).trim().split("\n").length;
+    assert.equal(await probeCount(), 3);
+    const cached = await service.request(base);
+    assert.equal(cached.status, 200);
+    const { catalogCheckedAt: previousCheckedAt } = await cached.json();
+    assert.ok(Number.isFinite(previousCheckedAt));
+    assert.equal(await probeCount(), 3);
+    const refreshed = await Promise.all([service.request(base + "&refresh=1"), service.request(base + "&refresh=1")]);
+    const refreshedTimes = [];
+    for (const response of refreshed) {
+      assert.equal(response.status, 200);
+      const catalog = await response.json();
+      assert.equal(catalog.model.currentValue, "native");
+      assert.ok(catalog.catalogCheckedAt > previousCheckedAt);
+      refreshedTimes.push(catalog.catalogCheckedAt);
+    }
+    assert.equal(refreshedTimes[0], refreshedTimes[1]);
+    assert.equal(await probeCount(), 4);
     assert.equal((await service.request(preferencePath, { projectId: "test", modelId: "retired" }, "retired-model")).status, 200);
     for (let attempt = 0; attempt < 2; attempt++) {
       const retired = await service.request(base + "&useProjectDefaults=1");
       assert.equal(retired.status, 422);
       assert.match((await retired.json()).error, /工具.*页/);
     }
-    assert.equal((await readFile(probes, "utf8")).trim().split("\n").length, 5);
+    assert.equal(await probeCount(), 6);
   } finally {
     await service.close();
   }

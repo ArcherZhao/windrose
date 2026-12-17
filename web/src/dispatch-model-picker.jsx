@@ -4,17 +4,15 @@ import ChevronDown from "lucide-react/icons/chevron-down";
 import Zap from "lucide-react/icons/zap";
 import { createPortal } from "react-dom";
 import { validSessionContext } from "../../src/session-telemetry.ts";
-import { extraOptionLabels, liveComposerTelemetry, savedComposerTelemetry } from "./composer-model-settings.js";
+import { extraOptionLabels, latestCatalogEntry, liveComposerTelemetry, optionAllows, savedComposerTelemetry,
+  unavailableDispatchSettings } from "./composer-model-settings.js";
 import { ComposerPopover } from "./composer-popover.jsx";
+import { expectedWorkstationHeader } from "./memory-client.js";
 import { liveStates } from "./task-status.js";
 import { WorkspaceContext } from "./workspace-context.js";
 
 function optionLabel(option, value) {
   return option?.choices.find(choice => choice.value === value)?.label;
-}
-
-function optionAllows(option, value) {
-  return option?.choices.some(choice => choice.value === value) ?? false;
 }
 
 function ConfigurationSelect({ label, option, value, defaultLabel, disabled, onChange }) {
@@ -139,7 +137,7 @@ function FastModeButton({ enabled, disabled, detail, onClick }) {
   </button>;
 }
 
-function useNewSessionDefaults({ api, projectId, toolId, enabled }) {
+function useNewSessionDefaults({ api, workstationUuid, projectId, toolId, enabled, retry }) {
   const [defaults, setDefaults] = useState(null);
   useEffect(() => {
     if (!enabled) return;
@@ -149,10 +147,12 @@ function useNewSessionDefaults({ api, projectId, toolId, enabled }) {
       if (document.hidden || request) return;
       const controller = new AbortController();
       request = controller;
-      api(`/api/composer-defaults?${query}`, { signal: controller.signal }).then(data => {
+      api(`/api/composer-defaults?${query}`, { signal: controller.signal,
+        ...(workstationUuid ? { headers: { [expectedWorkstationHeader]: workstationUuid } } : {}) }).then(data => {
         if (!controller.signal.aborted) setDefaults(data);
-      }, () => {
-        if (!controller.signal.aborted) setDefaults(previous => previous ?? { unavailable: true });
+      }, error => {
+        if (!controller.signal.aborted) setDefaults(previous => error.errorCode === "WORKSTATION_IDENTITY_CHANGED"
+          ? { unavailable: true, identityError: error } : previous ?? { unavailable: true });
       }).finally(() => { request = undefined; });
     };
     refresh();
@@ -163,11 +163,11 @@ function useNewSessionDefaults({ api, projectId, toolId, enabled }) {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [api, projectId, toolId, enabled]);
+  }, [api, workstationUuid, projectId, toolId, enabled, retry]);
   return enabled ? defaults : null;
 }
 
-export function ModelPicker({ projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
+export function ModelPicker({ workstationUuid, projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
   feedbackStore, task, sessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
@@ -182,30 +182,43 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
     (choice?.skipDefaults ?? (initialSettings?.skipDefaults === true || initialSettings?.composerSettings === true)));
   const { settings, usage, checkingSession, sessionBusy, guardedModelId, refreshSession } = useComposerTelemetry({ feedbackStore, task, toolId, sessionId,
     pendingAssignmentId, projectId, canReadSessionTelemetry, pollWhileVisible, subscribe });
-  const defaults = useNewSessionDefaults({ api, projectId, toolId, enabled: composerSettings && !resuming && !skipDefaults });
+  const defaults = useNewSessionDefaults({ api, workstationUuid, projectId, toolId,
+    enabled: composerSettings && !resuming && !skipDefaults, retry });
   const baseline = skipDefaults ? undefined : resuming ? settings : defaults?.settings;
   const baselineModelId = composerSettings ? baseline?.modelId : resuming ? settings?.modelId : undefined;
   const catalogModelId = modelId || baselineModelId;
   const query = new URLSearchParams({ projectId, toolId });
+  const discoveryQuery = query.toString();
   if (!resuming && !composerSettings) query.set("useProjectDefaults", "1");
   const baseCatalogQuery = query.toString();
   if (catalogModelId) query.set("modelId", catalogModelId);
   const catalogQuery = query.toString();
   const catalogGeneration = useSyncExternalStore(modelCatalogs.subscribe, modelCatalogs.getGeneration);
-  const entry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(catalogQuery));
-  const modelList = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.getModels(baseCatalogQuery));
-  const catalog = entry?.expiresAt > Date.now() ? entry.data : undefined;
-  const models = catalog?.model ?? modelList;
+  const entry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(workstationUuid, catalogQuery));
+  const baseEntry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(workstationUuid, baseCatalogQuery));
+  const discoveryEntry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(workstationUuid, discoveryQuery));
+  const groupEvidence = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.getModelEvidence(workstationUuid, baseCatalogQuery));
+  const latestBase = latestCatalogEntry(baseEntry, discoveryEntry);
+  const baseForModel = candidate => catalogModelId && candidate?.data?.model?.currentValue === catalogModelId ? candidate : undefined;
+  const sameModelBase = latestCatalogEntry(baseForModel(baseEntry), baseForModel(discoveryEntry));
+  const catalog = latestCatalogEntry(entry, sameModelBase)?.data;
+  // A newer tool-wide list can retire a model even when its own cached options still exist.
+  const modelEvidence = latestCatalogEntry(groupEvidence, latestBase)?.data;
+  const catalogIsFresh = entry?.expiresAt > Date.now();
+  const models = modelEvidence?.model;
   const reasoning = catalog?.reasoning;
   const extras = catalog?.extras ?? [];
-  const loading = !catalog && !entry?.error;
+  const identityError = defaults?.identityError ?? [entry?.error, baseEntry?.error, discoveryEntry?.error]
+    .find(error => error?.errorCode === "WORKSTATION_IDENTITY_CHANGED");
+  const catalogError = identityError ?? entry?.error;
+  const loading = !catalog && !catalogError;
   const needsModel = resuming && !catalogModelId;
   const chosenExtras = useMemo(() => Object.entries(extraValues).filter(([, value]) => value), [extraValues]);
   const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
   const validatingInheritedSettings = !composerSettings && resuming && !modelId && explicitSettings;
   const expectedSessionModelId = validatingInheritedSettings ? guardedModelId : undefined;
   const loadingDefaults = composerSettings && !resuming && !defaults && !skipDefaults;
-  const waitingToPrefetch = (checkingSession || loadingDefaults) && !modelId && !open;
+  const needsLegacyValidation = !composerSettings && explicitSettings && !catalogIsFresh && (!checkingSession || modelId);
   const selectionLabels = useMemo(() => {
     const saved = modelChoices.get(draftKey);
     const previous = saved?.scope === scope ? saved : null;
@@ -237,45 +250,12 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
   }, [onDraftSettings, scope, modelId, reasoningEffort, expectedSessionModelId, extraValues, skipDefaults]);
 
   useEffect(() => {
-    if (busy || waitingToPrefetch) return;
-    let active = true;
-    let timer;
-    function refresh(background = !open && !explicitSettings) {
-      clearTimeout(timer);
-      if (document.hidden) return;
-      const remaining = (modelCatalogs.get(catalogQuery)?.expiresAt ?? 0) - Date.now();
-      if (remaining > 0) {
-        timer = setTimeout(() => refresh(!open), remaining);
-        return;
-      }
-      modelCatalogs.load(api, baseCatalogQuery, catalogQuery, background).then(() => {
-        if (active) {
-          clearTimeout(timer);
-          const expiresAt = modelCatalogs.get(catalogQuery)?.expiresAt;
-          if (expiresAt) timer = setTimeout(() => refresh(!open), Math.max(0, expiresAt - Date.now()));
-        }
-      }).catch(error => {
-        if (active && background && error.status === 409) {
-          clearTimeout(timer);
-          timer = setTimeout(() => refresh(true), 5000);
-        }
-        if (active && open && catalogQuery !== baseCatalogQuery && !modelCatalogs.getModels(baseCatalogQuery)) {
-          void modelCatalogs.load(api, baseCatalogQuery, baseCatalogQuery, false).catch(() => {});
-        }
-      });
-    }
-    const onVisibility = () => refresh();
-    if (open || explicitSettings) refresh();
-    else timer = setTimeout(refresh, 150);
-    window.addEventListener("focus", onVisibility);
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      active = false;
-      clearTimeout(timer);
-      window.removeEventListener("focus", onVisibility);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
-  }, [api, modelCatalogs, baseCatalogQuery, catalogQuery, open, busy, explicitSettings, retry, waitingToPrefetch, catalogGeneration]);
+    if (busy || (!open && !needsLegacyValidation)) return;
+    void modelCatalogs.load(api, workstationUuid, baseCatalogQuery, catalogQuery, {
+      recoverWith: catalogQuery !== discoveryQuery ? discoveryQuery : undefined,
+    }).catch(() => {});
+  }, [api, workstationUuid, modelCatalogs, baseCatalogQuery, catalogQuery, discoveryQuery, open, busy,
+    needsLegacyValidation, retry, catalogGeneration]);
 
   function chooseModel(value) {
     setSkipDefaults(false);
@@ -304,28 +284,37 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
   const binarySpeed = speed?.choices.length === 2 && optionAllows(speed, "on") && optionAllows(speed, "off");
   const useSpeedToggle = binarySpeed && (!composerSettings || speedValue === "on" || speedValue === "off");
   const canSwitchSpeed = Boolean(!needsModel && useSpeedToggle);
-  const fastEnabled = speedValue === "on" && (binarySpeed || !catalog);
-  const invalidModel = Boolean(modelId && catalog && !optionAllows(catalog.model, modelId));
-  const invalidReasoning = Boolean(reasoningEffort && catalog && !optionAllows(reasoning, reasoningEffort));
-  const invalidExtras = catalog ? chosenExtras.filter(([id, value]) =>
-    !optionAllows(extras.find(item => item.id === id), value)).map(([id]) => id) : [];
+  const fastEnabled = speedValue === "on" && binarySpeed;
+  // Displayed new-session defaults and explicit changes use the same settings for validation and submission.
+  const useNewDefaults = composerSettings && !resuming;
+  const dispatchSettings = {
+    modelId: modelId || (useNewDefaults ? observedModel : undefined),
+    reasoningEffort: reasoningEffort || (useNewDefaults ? observedReasoning : undefined),
+    extras: useNewDefaults && !explicitSpeed && observedSpeed
+      ? [...chosenExtras, ["fast-mode", observedSpeed]] : chosenExtras,
+  };
+  const { model: invalidModel, reasoning: invalidReasoning, extras: invalidExtras } =
+    unavailableDispatchSettings(dispatchSettings, catalog, modelEvidence);
   const invalidSettings = invalidModel || invalidReasoning || invalidExtras.length > 0;
   const unconfirmedInheritedModel = validatingInheritedSettings && !checkingSession &&
     (!guardedModelId || guardedModelId !== settings?.modelId);
-  const validation = composerSettings || !explicitSettings ? "" : validatingInheritedSettings && sessionBusy
+  const invalidSettingsMessage = invalidSettings ? "所选设置在当前模型上不可用。请重新选择。" : "";
+  const validation = identityError ? identityError.message : composerSettings ? invalidSettingsMessage
+    : !explicitSettings ? "" : validatingInheritedSettings && sessionBusy
     ? "请等当前会话派发结束，再发送自选档位。"
     : unconfirmedInheritedModel ? "无法确认当前会话模型。请核对会话、选择模型或恢复沿用。"
-    : !catalog || (checkingSession && !modelId)
-    ? entry?.error ? "无法验证本轮设置。请重试或恢复默认设置。" : "正在验证本轮设置…"
+    : !catalogIsFresh || (checkingSession && !modelId)
+    ? catalogError ? "无法验证本轮设置。请重试或恢复默认设置。" : "正在验证本轮设置…"
     : needsModel ? "无法确认会话模型。请选择模型或恢复沿用。"
-      : invalidSettings ? "所选设置在当前模型上不可用。请重新选择。" : "";
+      : invalidSettingsMessage;
   useLayoutEffect(() => {
     onValidation({ scope, message: validation });
   }, [onValidation, scope, validation]);
   const usingToolSettings = skipDefaults && !explicitSettings;
   const missingValue = usingToolSettings ? "由工具决定"
     : !modelId && (loadingDefaults || defaults?.unavailable) ? defaults?.unavailable ? "默认设置未读到" : "读取中"
-      : catalog ? "工具未上报" : loading ? "读取中" : "未识别";
+      : checkingSession || entry?.pending ? "读取中"
+        : catalog ? "工具未上报" : entry?.error ? "未识别" : "由工具决定";
   const observedModelLabel = optionLabel(models, observedModel) || observedModel;
   const defaultModelLabel = [defaultLabel, (resuming || !modelId) && observedModelLabel].filter(Boolean).join(" · ");
   const observedReasoningLabel = optionLabel(reasoning, observedReasoning) || observedReasoning;
@@ -350,9 +339,13 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
     setOverlay(null);
     if (restoreFocus) trigger.current?.focus({ preventScroll: true });
   }
+  function retryOptions() {
+    if (identityError) modelCatalogs.clear();
+    retryCatalog(value => value + 1);
+  }
   function pinModelForOption() {
     const optionModel = observedModel ?? (!resuming ? catalog?.model?.currentValue : undefined);
-    if (composerSettings && !modelId && optionModel) setModelId(optionModel);
+    if (composerSettings && !modelId && optionAllows(catalog?.model, optionModel)) setModelId(optionModel);
   }
   function changeFastMode(enabled) {
     pinModelForOption();
@@ -364,8 +357,9 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
     setSkipDefaults(!usingToolSettings);
   }
   function resetUnavailableSettings() {
+    if (useNewDefaults) setSkipDefaults(true);
     if (!catalog || invalidModel || needsModel || unconfirmedInheritedModel) {
-      setSkipDefaults(false);
+      if (!useNewDefaults) setSkipDefaults(false);
       setModelId("");
       setReasoningEffort("");
       setExtraValues({});
@@ -375,11 +369,8 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
     setExtraValues(previous => Object.fromEntries(Object.entries(previous).filter(([id]) => !invalidExtras.includes(id))));
   }
 
-  const dispatchModel = modelId || (composerSettings ? observedModel : undefined);
-  const dispatchEffort = reasoningEffort || (composerSettings ? observedReasoning : undefined);
-  const dispatchExtras = composerSettings && !explicitSpeed && observedSpeed
-    ? [...chosenExtras, ["fast-mode", observedSpeed]] : chosenExtras;
-  const canChangeDefaults = composerSettings && (usingToolSettings || dispatchModel || dispatchEffort || dispatchExtras.length > 0);
+  const canChangeDefaults = composerSettings && (usingToolSettings || modelId || reasoningEffort ||
+    chosenExtras.length > 0 || observedModel || observedReasoning || observedSpeed);
 
   return <div className="model-picker">
     <button ref={trigger} type="button" className="model-picker-toggle" aria-expanded={open}
@@ -397,10 +388,10 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
       onClick={() => changeFastMode(false)} />}
     {statusHost && validation && createPortal(<span role="status">{validation}</span>, statusHost)}
     {contextHost && context && createPortal(<ComposerContextProgress context={context} />, contextHost)}
-    {dispatchModel && <input type="hidden" name="modelId" value={dispatchModel} />}
-    {dispatchEffort && <input type="hidden" name="reasoningEffort" value={dispatchEffort} />}
+    {dispatchSettings.modelId && <input type="hidden" name="modelId" value={dispatchSettings.modelId} />}
+    {dispatchSettings.reasoningEffort && <input type="hidden" name="reasoningEffort" value={dispatchSettings.reasoningEffort} />}
     {expectedSessionModelId && <input type="hidden" name="expectedSessionModelId" value={expectedSessionModelId} />}
-    {dispatchExtras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
+    {dispatchSettings.extras.map(([id, value]) => <input key={id} type="hidden" name={`sessionOption:${id}`} value={value} />)}
     {open && <ComposerPopover anchor={trigger} aboveAnchor={editorAnchor} id={panelId} label="模型与推理设置" kind="model"
       className="model-picker-panel" onClose={close}>
       <div className="model-panel-header">
@@ -433,11 +424,12 @@ export function ModelPicker({ projectId, toolId, resuming, composerSettings, bus
       {canChangeDefaults && <button type="button" className="quiet" disabled={busy} onClick={toggleToolSettings}>
         {usingToolSettings ? "恢复继承设置" : "使用工具当前设置"}
       </button>}
-      {(!composerSettings && (invalidSettings || (validation && (entry?.error || needsModel || unconfirmedInheritedModel)))) && <button type="button" className="quiet" disabled={busy}
+      {composerSettings && invalidSettingsMessage && <p className="muted" role="alert">{invalidSettingsMessage}</p>}
+      {(invalidSettings || (!composerSettings && validation && (catalogError || needsModel || unconfirmedInheritedModel))) && <button type="button" className="quiet" disabled={busy}
         onClick={resetUnavailableSettings}>恢复可用设置</button>}
-      {loading ? <p className="muted" role="status">正在读取可用选项…</p> : entry?.error ? <div className="model-picker-error">
-        <p className="muted" role="alert">{entry.error.message || "读取工具选项失败"}</p>
-        <button type="button" className="quiet" disabled={busy} onClick={() => retryCatalog(value => value + 1)}>重试</button>
+      {loading ? <p className="muted" role="status">正在读取可用选项…</p> : catalogError ? <div className="model-picker-error">
+        <p className="muted" role="alert">{catalogError.message || "读取工具选项失败"}</p>
+        <button type="button" className="quiet" disabled={busy} onClick={retryOptions}>重试</button>
       </div> : <>
         {!models && !reasoning && <p className="muted">工具未提供模型与推理选项。</p>}
         {models && !reasoning && <p className="muted">推理不可调。</p>}

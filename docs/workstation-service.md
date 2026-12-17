@@ -11,7 +11,7 @@
 | GET /api/queue/session | 按 `toolId`、`sessionId` 查询指定会话的占用状态。 |
 | GET /api/sessions | 需提供 projectId 和 toolId，可附 cursor。返回当前项目目录中该工具列出的会话，含 sessionId、可用的标题和更新时间，以及可选的 nextCursor。 |
 | GET /api/composer-defaults | 需提供 projectId 和 toolId。返回 `settings` 及来源 `recent`、`project` 或 `tool`，读取时不启动工具。 |
-| GET /api/tool-options | 需提供 projectId 和 toolId，可附 modelId。返回当前工具的 `model` 和所选模型的 `reasoning`，每项含 `currentValue` 和 `choices`，无法提供时为 `null`。 |
+| GET /api/tool-options | 需提供 projectId 和 toolId，可附 modelId。返回 `model`、`reasoning` 和实际探测时间 `catalogCheckedAt`（Unix 毫秒）。模型和推理选项含 `currentValue` 和 `choices`，不可用时为 `null`。已知工作机 UUID 时携带 `X-Windrose-Expected-Workstation`。传 `refresh=1` 时等待实际探测，跳过已有快照。 |
 | GET /api/tools/{id}/status | 提供 projectId 可查看当前项目的派发状态、历史和项目默认配置。工具原生探测结果可复用 60 秒，附带采集时间。手动刷新传 refresh=1。指标附来源，区分读取成功、未提供入口、无数据与失败。 |
 | POST /api/tools/{id}/preferences | projectId 与可选 modelId、reasoningEffort、timeoutMs。timeoutMs 控制会话准备时限。替换该项目工具的 Windrose 默认配置。与派发一样保存幂等回执。 |
 | POST /api/tasks | projectId、toolId、instruction，可选 sessionId 用于继续所选会话。首条指令保存为原始目标。在同一事务内创建任务、排队派发和回执，提交后返回 201、taskId、assignmentId。 |
@@ -46,7 +46,7 @@
 
 两类派发命令均可附 `modelId` 和 `reasoningEffort`。工作机随派发保存适用的选项，在实际会话中先应用模型，再按该模型可用的选项应用推理强度，然后发送正文。设置失败时保留原因。续聊未指定设定时，沿用原会话配置。任务详情返回派发保存的选项。
 
-支持 `capabilities.composerSettings` 的工作机优先读取该项目和工具最近一次普通派发投递正文时确认的设置。没有记录时读取工具中心保存的初始值。Web 派发使用 `application/vnd.windrose.composer-settings+json` 并附 `composerSettings: true`，将本轮显示的具体设置固化到派发。未指定的项由实际会话决定。工作机应用设置后、发送正文前核对具体值，无法确认时保留派发和原因。续聊默认值取自目标会话。工具公布的快速档和协作模式可通过 `sessionOptions` 指定。
+支持 `capabilities.composerSettings` 的工作机，新建会话时优先读取该项目和工具最近一次普通派发投递正文时确认的设置。没有记录时读取工具中心保存的初始值。续聊显示目标会话上次确认的设置，普通续聊沿用工具会话当前值。模型目录缓存按工作机身份区分，打开面板时先显示已读取的选项，再按需刷新。指定模型的读取返回 422 时，刷新基础目录来确认模型是否仍可选。Web 派发使用 `application/vnd.windrose.composer-settings+json` 并附 `composerSettings: true`，固化已读取的新会话默认值及用户显式选择的设置。目录确认要发送的设置已失效时保留指令，提示重选或使用工具当前设置。未指定的项由实际会话决定。工作机应用设置后、发送正文前核对具体值，无法确认时保留派发和原因。工具公布的快速档和协作模式可通过 `sessionOptions` 指定。
 
 未附 `composerSettings` 的派发按原接口解析默认值。工具中心保存的模型和推理强度用于新开会话和结果交接。显式选择其他模型时，使用该模型自带的默认强度，除非派发同时指定强度。
 
