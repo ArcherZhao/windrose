@@ -636,6 +636,7 @@ export function createScanCoalescer(scan: ProcessScanner): ProcessScanner {
     signal?: AbortSignal;
     deadline: number;
     settled: boolean;
+    retried?: true;
     resolve(snapshot: ManagedSnapshot): void;
     reject(error: unknown): void;
     cleanup(): void;
@@ -673,25 +674,44 @@ export function createScanCoalescer(scan: ProcessScanner): ProcessScanner {
         abortListeners.push(() => item.signal!.removeEventListener("abort", onAbort));
       }
     }
-    function finish(settle: (item: PendingScan) => void) {
+    function finish(settle: (item: PendingScan) => void, truncated: boolean) {
       for (const remove of abortListeners) remove();
-      inFlight = false;
-      drain();
+      const now = performance.now();
+      const toSettle: PendingScan[] = [];
+      const toRetry: PendingScan[] = [];
       for (const item of active) {
         if (item.settled) continue;
-        item.settled = true;
-        item.cleanup();
-        settle(item);
+        if (truncated && item.deadline > deadline && !item.signal?.aborted && now < item.deadline) {
+          item.retried = true;
+          toRetry.push(item);
+        } else {
+          item.settled = true;
+          item.cleanup();
+          toSettle.push(item);
+        }
       }
+      if (toRetry.length) queued.unshift(...toRetry);
+      inFlight = false;
+      drain();
+      for (const item of toSettle) settle(item);
     }
     void scan(tokens, executions, controller?.signal, deadline).then(
-      snapshot => finish(item => item.resolve(snapshot)),
-      error => finish(item => item.reject(error)),
+      snapshot => finish(item => item.resolve(snapshot), Boolean(snapshot.partial)),
+      error => finish(item => item.reject(error), true),
     );
   }
 
   function drain() {
     if (inFlight || !queued.length) return;
+    if (queued[0].retried) {
+      const floor = queued[0].deadline;
+      const batch: PendingScan[] = [];
+      for (let index = queued.length - 1; index >= 0; index--) {
+        if (queued[index].deadline >= floor) batch.unshift(queued.splice(index, 1)[0]);
+      }
+      runBatch(batch);
+      return;
+    }
     const batch = queued.splice(0, queued.length);
     runBatch(batch);
   }

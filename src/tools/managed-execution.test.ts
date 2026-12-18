@@ -766,3 +766,59 @@ test("并发进程盘点会合并为单次批次扫描，顺序两次确认保�
   gates[2].resolve(snap3);
   assert.equal(await confirm, snap3);
 });
+
+test("长短预算混批被短超时截断时，短预算照常结算，长预算在自身截止时间内自动补扫", async () => {
+  const calls: Array<{ tokens: readonly string[]; deadline: number }> = [];
+  const gates: Array<ReturnType<typeof Promise.withResolvers<ManagedSnapshot>>> = [];
+  const emptySnapshot = (partial?: true): ManagedSnapshot =>
+    ({ matches: new Map(), identities: new Map(), unreadable: new Set(), ...(partial ? { partial } : {}) });
+  const coalesced = createScanCoalescer(async (tokens, _executions = [], _signal, deadline = 0) => {
+    calls.push({ tokens, deadline });
+    const gate = Promise.withResolvers<ManagedSnapshot>();
+    gates.push(gate);
+    return gate.promise;
+  });
+
+  const now = performance.now();
+  const initial = coalesced(["init"], [], undefined, now + 5000);
+  const shortPartial = coalesced(["short"], [], undefined, now + 80);
+  const longAfterPartial = coalesced(["long"], [], undefined, now + 2000);
+
+  gates[0].resolve(emptySnapshot());
+  await initial;
+
+  // Mixed batch uses the shorter deadline; when it returns partial, only the short caller gets it.
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].tokens, ["short", "long"]);
+  assert.equal(calls[1].deadline, now + 80);
+  const partialSnapshot = emptySnapshot(true);
+  gates[1].resolve(partialSnapshot);
+  assert.equal(await shortPartial, partialSnapshot);
+
+  // The long-budget caller immediately retries with its own deadline and gets a complete snapshot.
+  assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2].tokens, ["long"]);
+  assert.equal(calls[2].deadline, now + 2000);
+  const fullSnapshot = emptySnapshot();
+  gates[2].resolve(fullSnapshot);
+  assert.equal(await longAfterPartial, fullSnapshot);
+
+  // Same guarantee when the short deadline fails the batch (e.g. ps timeout): long caller still retries.
+  const blocker = coalesced(["b"], [], undefined, now + 5000);
+  const shortTimeout = coalesced(["short2"], [], undefined, now + 90);
+  const longAfterError = coalesced(["long2"], [], undefined, now + 2500);
+  gates[3].resolve(emptySnapshot());
+  await blocker;
+
+  assert.equal(calls.length, 5);
+  assert.equal(calls[4].deadline, now + 90);
+  gates[4].reject(new Error("ps timeout"));
+  await assert.rejects(shortTimeout, /ps timeout/);
+
+  assert.equal(calls.length, 6);
+  assert.deepEqual(calls[5].tokens, ["long2"]);
+  assert.equal(calls[5].deadline, now + 2500);
+  const recoveredSnapshot = emptySnapshot();
+  gates[5].resolve(recoveredSnapshot);
+  assert.equal(await longAfterError, recoveredSnapshot);
+});
