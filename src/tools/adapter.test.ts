@@ -1439,6 +1439,8 @@ test("requires review when a still-attributable descendant detached from the too
       assert.equal((error as { requiresCheck?: boolean }).requiresCheck, true);
       assert.equal((error as { stage?: string }).stage, "finishing");
       assert.ok(error.message.includes(readFileSync(pidFile, "utf8")));
+      // The turn was delivered before cleanup: the answer travels with the error.
+      assert.deepEqual((error as UnconfirmedExitError).delivered, { text: "Hello world" });
       return true;
     });
   } finally {

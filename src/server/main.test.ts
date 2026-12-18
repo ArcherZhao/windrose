@@ -7644,3 +7644,46 @@ test("手动审稿校验固定记忆，取证排除工作机凭据及其文件�
   assert.match(frozen.compiledPrompt, /记忆红线/);
   assert.doesNotMatch(frozen.compiledPrompt, /credentials\.json|alias\.json|合成凭据测试标记/);
 });
+
+test("交付后仍有后台进程时保存答复并占用会话，本机可保留后台进程释放会话", async t => {
+  const config = await fixture(t);
+  let calls = 0;
+  const service = await launch(config, { execute: async () => {
+    calls++;
+    if (calls > 1) return { text: "后续结果", sessionId: "same" };
+    const error = new UnconfirmedExitError("工具的后台进程仍在运行");
+    error.delivered = { text: "交付结果", sessionId: "same" };
+    throw error;
+  } });
+  t.after(() => service.close());
+  const payload = { projectId: "test", toolId: "one", instruction: "启动开发服务", sessionId: "same" };
+  const first = await (await service.request("/api/tasks", payload, "first")).json();
+  const pending = await readState(service, first.taskId, 0, "needs_check");
+  assert.equal(pending.result.text, "交付结果");
+  assert.match(pending.error, /后台进程仍在运行/);
+  const next = await (await service.request("/api/tasks", { ...payload, instruction: "继续" }, "next")).json();
+  await readState(service, next.taskId, 0, "queued");
+  const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+  const headers = { "x-windrose-expected-workstation": workstationUuid };
+  const path = `/api/assignments/${first.assignmentId}/confirm-stopped`;
+  const released = await service.request(path, { keepRunning: true, note: "保留开发服务" }, "keep", headers);
+  assert.equal(released.status, 200);
+  const settled = await readState(service, first.taskId, 0, "succeeded");
+  assert.equal(settled.result.text, "交付结果");
+  assert.equal(settled.error, null);
+  await readState(service, next.taskId, 0, "succeeded");
+});
+
+test("未交付的待核对派发不能以保留后台进程的方式释放", async t => {
+  const config = await fixture(t);
+  const service = await launch(config, { execute: async () => { throw new UnconfirmedExitError("旧执行未知"); } });
+  t.after(() => service.close());
+  const task = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "旧执行" }, "old")).json();
+  await readState(service, task.taskId, 0, "needs_check");
+  const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+  const response = await service.request(`/api/assignments/${task.assignmentId}/confirm-stopped`,
+    { keepRunning: true, note: "保留" }, "keep", { "x-windrose-expected-workstation": workstationUuid });
+  assert.equal(response.status, 409);
+  assert.match((await response.json()).error, /只有已交付的派发/);
+  await readState(service, task.taskId, 0, "needs_check");
+});

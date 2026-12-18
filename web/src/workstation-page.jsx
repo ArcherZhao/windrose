@@ -1922,6 +1922,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       { confirmedStopped: true, note: "操作者在本机确认旧执行及其写操作均已停止" }, "本机核对停止", undefined, affectedTaskId);
   }
 
+  function releaseLingeringAssignment(assignmentId, affectedTaskId) {
+    if (!window.confirm("本轮已交付，工具启动的后台进程仍在运行。释放后，同一会话排队的后续派发可能立即执行，而这些后台进程会继续运行并可能写入项目。确认保留后台进程并释放会话？")) return;
+    void submit(`/api/assignments/${encodeURIComponent(assignmentId)}/confirm-stopped`,
+      { keepRunning: true, note: "操作者在本机保留后台进程并释放会话" }, "保留后台进程", undefined, affectedTaskId);
+  }
+
   function changeTaskLifecycle(entry, action, onConfirmed) {
     if (action === "archive" && !confirmTaskArchive(taskDisplayTitle(entry))) return;
     onConfirmed?.();
@@ -2340,6 +2346,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       ? stopAssignment : undefined}
     onConfirmStopped={bootstrap?.capabilities?.localExecutionConfirmation === true && !workstation.instanceId
       ? confirmStoppedAssignment : undefined}
+    onReleaseLingering={bootstrap?.capabilities?.localExecutionConfirmation === true && !workstation.instanceId
+      ? releaseLingeringAssignment : undefined}
     cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} dispatchUnavailable={projectDispatchUnavailable}
     query={anchored && searchMatch?.taskId === taskId && searchMatch.anchor === selectedAnchor ? searchMatch.query : ""}
     evidenceOpen={item.assignmentId === evidenceAssignment}

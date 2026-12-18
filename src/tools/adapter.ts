@@ -144,6 +144,8 @@ export class UnconfirmedExitError extends Error {
   readonly requiresCheck = true;
   readonly stage = "finishing";
   readonly descendantIdentities: readonly ManagedProcess[];
+  /** A turn delivered before cleanup; only its background processes remain unconfirmed. */
+  delivered?: unknown;
 
   constructor(message: string, descendantIdentities: readonly ManagedProcess[] = []) {
     super(message);
@@ -510,8 +512,11 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     return operation(agent, initialized.agentCapabilities ?? {}, execution);
   };
 
+  let delivered: { value: T } | undefined;
   try {
-    return await Promise.race([execute(), childError, deadline, stopped]);
+    const value = await Promise.race([execute(), childError, deadline, stopped]);
+    delivered = { value };
+    return value;
   } catch (error) {
     // The losing operation keeps running until the transport closes. It must not send a prompt.
     execution.finishing = true;
@@ -561,32 +566,40 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     if (execution.timedOut) {
       try { await options.onTimeout?.(); } catch { /* Cleanup still stops this execution in memory. */ }
     }
-    if (identitySupported && processHandle.pid !== undefined) {
-      await cleanupManagedExecution(executionToken, processHandle.pid, rootIdentity, close,
-        Boolean(signal?.aborted || gracefulStopSignal?.aborted || execution.timedOut), options.onObservedProcesses);
-    } else {
-      // Non-managed probes (and test runners without the native reader) can only signal a group
-      // while its original child handle is still live. Never signal a bare group after it exits.
-      let escaped: number[] = [];
-      let inspectionFailed = false;
-      if (processHandle.pid !== undefined && processHandle.exitCode === null && processHandle.signalCode === null &&
-          groupExists(processHandle.pid)) {
-        try { escaped = await detachedDescendants(processHandle.pid); }
-        catch { inspectionFailed = true; }
-      }
-      close();
-      await stopGroup(processHandle.pid, () => processHandle.exitCode === null && processHandle.signalCode === null);
-      for (let check = 0; escaped.length && check < 10; check++) {
+    try {
+      // A probe (no token) whose root identity was never read, e.g. a tool that exited at once,
+      // has nothing managed cleanup could confirm; it takes the handle-bound path below.
+      if (identitySupported && processHandle.pid !== undefined && (executionToken || rootIdentity)) {
+        await cleanupManagedExecution(executionToken, processHandle.pid, rootIdentity, close,
+          Boolean(signal?.aborted || gracefulStopSignal?.aborted || execution.timedOut), options.onObservedProcesses);
+      } else {
+        // Non-managed probes (and test runners without the native reader) can only signal a group
+        // while its original child handle is still live. Never signal a bare group after it exits.
+        let escaped: number[] = [];
+        let inspectionFailed = false;
+        if (processHandle.pid !== undefined && processHandle.exitCode === null && processHandle.signalCode === null &&
+            groupExists(processHandle.pid)) {
+          try { escaped = await detachedDescendants(processHandle.pid); }
+          catch { inspectionFailed = true; }
+        }
+        close();
+        await stopGroup(processHandle.pid, () => processHandle.exitCode === null && processHandle.signalCode === null);
+        for (let check = 0; escaped.length && check < 10; check++) {
+          escaped = escaped.filter(processExists);
+          if (escaped.length) await delay(50);
+        }
         escaped = escaped.filter(processExists);
-        if (escaped.length) await delay(50);
+        if (inspectionFailed || (executionToken && !execution.turnEnded && execution.promptAttempted)) {
+          throw new UnconfirmedExitError("无法确认工具的后代进程是否停止");
+        }
+        if (escaped.length) {
+          throw new UnconfirmedExitError(`工具的脱组子进程仍在运行，PID ${escaped.slice(0, 10).join("、")}${escaped.length > 10 ? " 等" : ""}`);
+        }
       }
-      escaped = escaped.filter(processExists);
-      if (inspectionFailed || (executionToken && !execution.turnEnded && execution.promptAttempted)) {
-        throw new UnconfirmedExitError("无法确认工具的后代进程是否停止");
-      }
-      if (escaped.length) {
-        throw new UnconfirmedExitError(`工具的脱组子进程仍在运行，PID ${escaped.slice(0, 10).join("、")}${escaped.length > 10 ? " 等" : ""}`);
-      }
+    } catch (error) {
+      // A delivered answer is kept; the caller keeps the session occupied for the processes left behind.
+      if (error instanceof UnconfirmedExitError && delivered) error.delivered = delivered.value;
+      throw error;
     }
   }
 }

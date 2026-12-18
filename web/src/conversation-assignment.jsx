@@ -46,7 +46,7 @@ function executionDuration(ms) {
 }
 
 export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, selectionFor, busy, onCopyText, onRestoreFailed,
-  feedbackStore, taskId, onCancel, onStop, onConfirmStopped, cancellingPath, cancelDisabled, dispatchUnavailable,
+  feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview }) {
   const { api, workstation } = useContext(WorkspaceContext);
@@ -161,7 +161,9 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             revise={reviseFromReview} send={reviewSubmit} />}
         {item.state === "needs_check" && (
           <>
-            <p className="muted">工作机尚未确认旧执行已停止。同一会话的后续派发会继续等待。</p>
+            <p className="muted">{item.result
+              ? "本轮已交付，工具启动的后台进程仍在运行。同一会话的后续派发会等它们退出。"
+              : "工作机尚未确认旧执行已停止。同一会话的后续派发会继续等待。"}</p>
             {item.executionCheckpoint && <>
               {item.executionCheckpoint.stage && item.executionCheckpoint.stage !== item.failureStage &&
                 <DispatchFailureStage stage={item.executionCheckpoint.stage} />}
@@ -180,7 +182,9 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
                 label="停止旧执行" onStop={() => onStop(item.assignmentId, taskId, "停止旧执行")} />}
               {onConfirmStopped && <button type="button" className="quiet" disabled={busy || cancelDisabled}
                 onClick={() => onConfirmStopped(item.assignmentId, taskId)}>在本机确认已停止</button>}
-              {!item.review && <button type="button" className="quiet" disabled={busy}
+              {item.result && onReleaseLingering && <button type="button" className="quiet" disabled={busy || cancelDisabled}
+                onClick={() => onReleaseLingering(item.assignmentId, taskId)}>保留后台进程并释放会话</button>}
+              {!item.review && !item.result && <button type="button" className="quiet" disabled={busy}
                 onClick={() => onRestoreFailed(item)}>取回派发草稿</button>}
             </MessageFooter>
           </>

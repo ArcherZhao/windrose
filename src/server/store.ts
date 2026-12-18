@@ -66,6 +66,7 @@ type SessionAssignment = Pick<Assignment, "state" | "toolId"> & { sessionId: str
 export function forkSessionScope(scope: string) {
   return `fork:${scope}`;
 }
+export const lingeringDeliveryMessage = "本轮已交付；工具启动的后台进程仍在运行，同一会话的后续消息会等它们退出";
 export const forkUnknownMessage = "分叉结果未确认。请核对工具会话列表后再选择会话续聊";
 type Result = { resultId: string; text: string; messageBoundaries?: MessageBoundary[] };
 type ResultProjection = Omit<Result, "text"> & { text?: string };
@@ -1625,7 +1626,8 @@ export class Store {
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
     deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates,
-    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion, processFeedback?: ProcessFeedback) {
+    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion, processFeedback?: ProcessFeedback,
+    lingeringProcesses?: readonly ManagedProcess[]) {
     return writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       const resultId = randomUUID();
@@ -1655,9 +1657,18 @@ export class Store {
       const deliveredAt = new Date().toISOString();
       this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence, undefined, false, processFeedback);
       this.recordReviewCompletion(id, review);
-      this.db.prepare("UPDATE assignments SET state = 'succeeded' WHERE id = ?").run(id);
       this.db.prepare("UPDATE assignment_contexts SET delivered_at = ? WHERE assignment_id = ? AND delivered_at IS NULL")
         .run(deliveredAt, id);
+      if (lingeringProcesses) {
+        // Delivered, but processes it started may still write: keep the session occupied until
+        // they exit or the operator releases it. Settles as succeeded (finishCheckedExecution).
+        this.db.prepare("UPDATE assignments SET state = 'needs_check', error = ? WHERE id = ?").run(lingeringDeliveryMessage, id);
+        const checkpoint = this.db.prepare("SELECT execution_token AS executionToken FROM assignment_execution_checkpoints WHERE assignment_id = ?")
+          .get(id) as { executionToken: string | null } | undefined;
+        if (checkpoint) this.replaceExecutionProcesses(id, checkpoint.executionToken, "needs_check", lingeringProcesses);
+        return;
+      }
+      this.db.prepare("UPDATE assignments SET state = 'succeeded' WHERE id = ?").run(id);
       this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
       this.releaseImage(id);
     });
@@ -1770,10 +1781,14 @@ export class Store {
 
   finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string) {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.finishCheckedExecution({ assignmentId, executionToken }, confirmedNote));
-    const row = this.db.prepare(`UPDATE assignments SET state = CASE WHEN EXISTS (
-          SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
-        ) THEN 'interrupted' ELSE 'failed' END, resolution = ?,
-        error = '旧执行已停止，本轮结果未知'
+    // A turn that delivered before its background processes were confirmed stopped keeps its result.
+    const row = this.db.prepare(`UPDATE assignments SET state = CASE
+          WHEN EXISTS (SELECT 1 FROM results WHERE assignment_id = assignments.id) THEN 'succeeded'
+          WHEN EXISTS (
+            SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
+          ) THEN 'interrupted' ELSE 'failed' END, resolution = ?,
+        error = CASE WHEN EXISTS (SELECT 1 FROM results WHERE assignment_id = assignments.id) THEN NULL
+          ELSE '旧执行已停止，本轮结果未知' END
         WHERE id = ? AND state = 'needs_check' AND (? IS NOT NULL OR ? IS NOT NULL) AND
           (SELECT execution_token FROM assignment_execution_checkpoints WHERE assignment_id = ?) IS ?
         RETURNING task_id AS taskId`).get(confirmedNote ?? "", assignmentId, executionToken, confirmedNote ?? null,
@@ -1785,6 +1800,10 @@ export class Store {
     this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(assignmentId);
     this.releaseImage(assignmentId);
     return { taskId: String(row.taskId), assignmentId };
+  }
+
+  hasDeliveredResult(assignmentId: string) {
+    return Boolean(this.db.prepare("SELECT 1 FROM results WHERE assignment_id = ?").get(assignmentId));
   }
 
   reportCheckedExecutionError(assignmentId: string, error: string) {

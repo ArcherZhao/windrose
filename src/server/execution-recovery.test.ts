@@ -386,10 +386,11 @@ test("后台停止后发现的进程独立获得 TERM 退出时间", {
   assert.equal(store.taskDetail(taskId).assignments[0].state, "interrupted");
 });
 
-test("缺检查点的历史待核对记录在号码被新组成员占用时仍可本机确认", async t => {
+test("缺检查点的历史待核对记录：原进程组仍有存活成员时拒绝本机确认，成员退出后可确认", async t => {
   const store = new Store(":memory:");
-  const stranger = { ...credentials, pid: 301, parent: 1, group: 300, started: "30001", boot: "boot" };
-  const recovery = createExecutionRecovery(store, () => {}, () => false, async () => scan([stranger]));
+  const member = { ...credentials, pid: 301, parent: 1, group: 300, started: "30001", boot: "boot" };
+  let current = scan([member]);
+  const recovery = createExecutionRecovery(store, () => {}, () => false, async () => current);
   t.after(async () => {
     await recovery.waitForIdle();
     store.close();
@@ -403,6 +404,11 @@ test("缺检查点的历史待核对记录在号码被新组成员占用时仍�
   store["db"].prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(assignmentId);
   const legacy = store.checkedExecutions(assignmentId)[0];
   assert.equal(legacy.executionToken, null);
+  // Only the PID was kept, so a live member of that group cannot be told apart from the old tool.
+  await assert.rejects(recovery.confirmStopped(legacy, () => store.finishCheckedExecution(legacy, "已在本机确认")),
+    /进程组仍存在/);
+  assert.equal(store.taskDetail(taskId).assignments[0].state, "needs_check");
+  current = scan([]);
   const settled = await recovery.confirmStopped(legacy, () => store.finishCheckedExecution(legacy, "已在本机确认"));
   assert.deepEqual(settled, { taskId, assignmentId });
   assert.equal(store.taskDetail(taskId).assignments[0].state, "failed");

@@ -24,7 +24,7 @@
 | GET /api/tasks/{id}/events | 可选的任务级 SSE 订阅，传送同一任务内并行派发的实时快照与有界终态过程。断开订阅不停止执行。 |
 | GET /api/commands/{requestId} | 以当前登录身份查询已提交回执；查询不到时，客户端可用原请求标识和原内容重新提交。 |
 | POST /api/assignments/{id}/stop | 空 JSON 对象。返回 202 表示已受理停止请求，随后从派发详情查看结果。旧执行已确认停止时可返回 200 并释放会话。工作机无法验证进程归属或状态时可返回 409，保留占用。 |
-| POST /api/assignments/{id}/confirm-stopped | 仅限工作机本机，需绑定工作机 UUID 和 Idempotency-Key。请求体为 `{"confirmedStopped": true, "note": "…"}`，表示操作者已核实旧执行及其写操作停止。工作机先重新扫描，仍有可确认归属的存活进程时返回 409；否则以待核对派发结算并释放会话，返回 200 及 taskId、assignmentId。派发不在待核对状态时返回 409，非本机请求返回 403。 |
+| POST /api/assignments/{id}/confirm-stopped | 仅限工作机本机，需绑定工作机 UUID 和 Idempotency-Key。请求体为 `{"confirmedStopped": true, "note": "…"}`，表示操作者已核实旧执行及其写操作停止。工作机先重新扫描，仍有可确认归属的存活进程，或只有 PID 的历史记录其原进程组仍有存活成员时返回 409；否则以待核对派发结算并释放会话，返回 200 及 taskId、assignmentId。请求体也可为 `{"keepRunning": true, "note": "…"}`：仅用于已交付答复的派发，不再核验存活，保留后台进程并释放会话，派发结算为成功；未交付的派发返回 409。派发不在待核对状态时返回 409，非本机请求返回 403。 |
 
 任务级 SSE 默认关闭。在工作机配置设置 `"taskEvents": true` 后可试用。远端入口需要允许该路由并逐帧转发。旧入口或连续连接失败时界面自动回到轮询。可用 URL 参数 `live=poll` 强制使用轮询。正式交付与停机状态仍以工作机记录为准。
 

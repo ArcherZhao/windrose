@@ -34,7 +34,8 @@ export function TaskTitleEditor({ headingRef, title, savedTitle, editable, onSav
   }, [edit, savedTitle, saving]);
 
   function startEditing() {
-    const initial = title.replace(/[\r\n]+/g, " ");
+    // The server rejects every control and line-separator character, not only CR/LF.
+    const initial = title.replace(/[\x00-\x1f\x7f\u0085\u2028\u2029]+/gu, " ");
     cancelled.current = false;
     attemptedTitle.current = null;
     setEdit({ initial, draft: initial, expectedTitle: savedTitle ?? null });

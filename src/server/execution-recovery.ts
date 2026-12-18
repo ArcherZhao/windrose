@@ -188,7 +188,8 @@ export function createExecutionRecovery(store: Store, onChange: (taskId: string)
     void running.catch(() => { previousAbsent.clear(); });
   }
 
-  function confirmStopped<T>(execution: CheckedExecution, settle: () => T): Promise<T> {
+  /** `keepRunning`: the operator releases the session and lets a delivered turn's background processes run on. */
+  function confirmStopped<T>(execution: CheckedExecution, settle: () => T, keepRunning = false): Promise<T> {
     confirming++;
     const result = confirmationQueue.then(async () => {
       await running?.catch(() => undefined);
@@ -197,11 +198,18 @@ export function createExecutionRecovery(store: Store, onChange: (taskId: string)
       if (!current || current.executionToken !== execution.executionToken) throw new RequestError(409, "旧执行状态已变化，请刷新后重试");
       previousAbsent.delete(execution.assignmentId);
       await flushObservation(current);
+      if (keepRunning) return settle();
       const snapshot = await scan([current]);
       const inspection = snapshot && await inspectExecution(current, snapshot);
       if (isClosing()) throw new RequestError(409, "工作机正在关闭");
       if (inspection?.confirmedAlive || inspection?.presence === "running" || await checkKnownExecution(current) === "running") {
         throw new RequestError(409, "旧执行仍有可确认的存活进程，请先停止执行");
+      }
+      // A legacy record has only the tool's PID, which was also its group: a live member of
+      // that group is the old execution itself as far as this record can tell.
+      if (!current.executionToken && !current.rootIdentity && current.pid !== null && snapshot &&
+        legacyGroupAlive(snapshot, current.pid)) {
+        throw new RequestError(409, "派发的进程组仍存在，请先停止执行");
       }
       if (isClosing()) throw new RequestError(409, "工作机正在关闭");
       return settle();
@@ -211,6 +219,14 @@ export function createExecutionRecovery(store: Store, onChange: (taskId: string)
       confirming--;
       wake();
     });
+  }
+
+  function legacyGroupAlive(snapshot: ManagedSnapshot, group: number) {
+    for (const row of snapshot.processes?.values() ?? []) {
+      if (row.group === group && !row.zombie && !snapshot.exited?.has(row.pid)) return true;
+    }
+    for (const item of snapshot.identities.values()) if (item.group === group) return true;
+    return false;
   }
 
   const waitForIdle = () => Promise.all([running?.catch(() => undefined), confirmationQueue]);

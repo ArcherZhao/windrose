@@ -1813,20 +1813,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
       }
       const id = text(request.params.id, "派发 ID", 128);
       const value = body(request);
-      if (Object.keys(value).length !== 2 || value.confirmedStopped !== true) throw new RequestError(400, "请确认旧执行及其写操作已停止");
+      // keepRunning releases the session of a delivered turn and leaves its background processes running.
+      const keepRunning = value.keepRunning === true;
+      if (Object.keys(value).length !== 2 || value.confirmedStopped !== true && !keepRunning) {
+        throw new RequestError(400, "请确认旧执行及其写操作已停止");
+      }
       const note = text(value.note, "本机核对备注", 4_096).trim();
-      const input = { confirmedStopped: true, note };
+      const input = keepRunning ? { keepRunning: true, note } : { confirmedStopped: true, note };
       const target = executionConfirmationPath.replace(":id", encodeURIComponent(id));
       const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       const prior = store.commandReplay(actor, requestId, target, input);
       if (prior) return reply.code(prior.status).send(prior.body);
       const execution = store.checkedExecutions(id)[0];
       if (!execution) throw new RequestError(409, "派发当前不在待核对状态");
+      if (keepRunning && !store.hasDeliveredResult(id)) throw new RequestError(409, "只有已交付的派发可以保留后台进程");
       const receipt = await executionRecovery.confirmStopped(execution, () => write(request, target, input, () => {
         const result = store.finishCheckedExecution(execution, note);
         if (!result) throw new RequestError(409, "待核对派发状态已变化，请刷新");
         return { status: 200, body: result };
-      })).catch(error => {
+      }), keepRunning).catch(error => {
         const replayed = store.commandReplay(actor, requestId, target, input);
         if (replayed) return replayed;
         throw error;
