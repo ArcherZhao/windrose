@@ -15,7 +15,7 @@ export const taskStatusAssignment = `coalesce((
 ))`;
 
 type Cursor = { createdAt: string; taskId: string };
-type Kind = "objective" | "instruction" | "error" | "result";
+type Kind = "title" | "objective" | "instruction" | "error" | "result";
 export type HistoryQuery = {
   query: string;
   lifecycle?: "active" | "archived";
@@ -29,6 +29,7 @@ export type HistoryQuery = {
 type Summary = Cursor & {
   projectId: string;
   objective: string;
+  title: string | null;
   latestToolId: string | null;
   latestState: string | null;
   latestCancelledAt: string | null;
@@ -93,7 +94,8 @@ function matchAt(column: string) {
 const matchingAssignment = `(${matchAt("a.instruction")} > 0 OR ${matchAt("a.error")} > 0 OR ${matchAt("r.text")} > 0)`;
 
 function prepareSnippet(db: DatabaseSync) {
-  const objectivePosition = db.prepare(`SELECT ${matchAt("objective")} AS at FROM tasks WHERE id = $taskId`);
+  const taskPosition = db.prepare(`SELECT ${matchAt("title")} AS titleAt, ${matchAt("objective")} AS objectiveAt
+    FROM tasks WHERE id = $taskId`);
   const firstAssignment = db.prepare(`
     SELECT rowid AS ordinal, id AS assignmentId, tool_id AS toolId
     FROM assignments WHERE task_id = ? ORDER BY rowid LIMIT 1
@@ -107,10 +109,12 @@ function prepareSnippet(db: DatabaseSync) {
     WHERE a.task_id = $taskId ORDER BY a.rowid DESC
   `);
   function locate(taskId: string, query: string): MatchSource | undefined {
-    const at = Number(objectivePosition.get({ $taskId: taskId, $query: query })?.at);
+    const positionsInTask = taskPosition.get({ $taskId: taskId, $query: query });
+    const titleAt = Number(positionsInTask?.titleAt);
+    const at = titleAt || Number(positionsInTask?.objectiveAt);
     if (at > 0) {
       const assignment = firstAssignment.get(taskId) as AssignmentSource | undefined;
-      return assignment && { ...assignment, kind: "objective", resultId: null, at };
+      return assignment && { ...assignment, kind: titleAt ? "title" : "objective", resultId: null, at };
     }
     for (const row of positions.iterate({ $taskId: taskId, $query: query }) as Iterable<AssignmentPositions>) {
       const { resultAt, errorAt, instructionAt, resultId, ...assignment } = row;
@@ -123,7 +127,7 @@ function prepareSnippet(db: DatabaseSync) {
   const turn = db.prepare("SELECT count(*) AS turn FROM assignments WHERE task_id = ? AND rowid <= ?");
   const clip = db.prepare(`
     WITH source AS MATERIALIZED (
-      SELECT CASE $kind WHEN 'objective' THEN t.objective WHEN 'result' THEN r.text
+      SELECT CASE $kind WHEN 'title' THEN t.title WHEN 'objective' THEN t.objective WHEN 'result' THEN r.text
         WHEN 'error' THEN a.error ELSE a.instruction END AS original
       FROM assignments a JOIN tasks t ON t.id = a.task_id
       LEFT JOIN results r ON r.assignment_id = a.id AND $kind = 'result'
@@ -214,7 +218,7 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
     params.$cursorId = cursor.taskId;
   }
   if (query) {
-    clauses.push(`(${matchAt("t.objective")} > 0 OR EXISTS (
+    clauses.push(`(${matchAt("t.title")} > 0 OR ${matchAt("t.objective")} > 0 OR EXISTS (
       SELECT 1 FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
       WHERE a.task_id = t.id AND ${matchingAssignment}
     ))`);
@@ -223,7 +227,7 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
   db.exec("BEGIN");
   try {
     const summaries = db.prepare(`
-      SELECT t.id AS taskId, t.project_id AS projectId, substr(CAST(t.objective AS BLOB), 1, ${objectiveSize * 4}) AS objective,
+      SELECT t.id AS taskId, t.project_id AS projectId, t.title, substr(CAST(t.objective AS BLOB), 1, ${objectiveSize * 4}) AS objective,
         t.created_at AS createdAt, latest.tool_id AS latestToolId, latest.state AS latestState,
         latest.cancelled_at AS latestCancelledAt
       FROM tasks t

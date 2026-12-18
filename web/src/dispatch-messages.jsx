@@ -54,7 +54,7 @@ function deliveredTimeline(parts, messages, showActivities, truncated) {
   return timeline ? [...timeline, ...messages.slice(messageIndex)] : messages;
 }
 
-function renderMessageParts(parts, streaming, resultText) {
+function renderMessageParts(parts, streaming, resultText, resultId) {
   return parts.map(part => {
     if (part.type === "data-activity") return <div key={`activity-${part.id}`} data-activity-id={part.id}>
       <ToolActivity activity={part.data} />
@@ -63,7 +63,7 @@ function renderMessageParts(parts, streaming, resultText) {
     if (part.type === "text") text = part.text;
     else if (part.type === "result-text") text = resultText.slice(part.start, part.end);
     else return null;
-    return <div className="message-markdown" data-message-part={part.id} key={`text-${part.id}`}>
+    return <div className="message-markdown" data-message-part={part.id} data-rendered-result={resultId} key={`text-${part.id}`}>
       <Suspense fallback={<PlainMessage text={text} />}>
         <DispatchMarkdown text={text} streaming={streaming} />
       </Suspense>
@@ -117,8 +117,8 @@ export function DispatchMessages({ store, taskId, assignmentId, live, processFee
     {live && feedback?.stale && <p className="muted" role="status">连接中断，当前内容可能滞后。</p>}
     {result && (showSeparateResult ? <div className="dispatch-messages" id={resultAnchor}>
       <p className="muted">正式结果</p>
-      {renderMessageParts(messages, false)}
-    </div> : renderMessageParts(delivered, false))}
+      {renderMessageParts(messages, false, result.text, result.resultId)}
+    </div> : renderMessageParts(delivered, false, result.text, result.resultId))}
     {result && <ResultSource key={sourceMatch} result={result} renderText={renderSourceText} defaultOpen={Boolean(sourceMatch)} />}
   </div>;
 }

@@ -122,7 +122,7 @@ export function mergedSearchPage(entries, pages) {
 }
 
 export function searchHitAnchor(hit) {
-  if (!hit) return "";
+  if (!hit || hit.kind === "title") return "";
   if (hit.kind === "result" && hit.resultId) return `#result-${hit.resultId}`;
   return hit.assignmentId ? `#assignment-${hit.assignmentId}` : "";
 }

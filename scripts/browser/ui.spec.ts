@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, openPendingNotice, send, sessionMode, submit } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, openPendingNotice, send, submit } from "./helpers.ts";
 
 function setVisualViewport(page: Page, event: "resize" | "scroll", height: number, offsetTop: number, scale = 1) {
   return page.evaluate(({ event, height, offsetTop, scale }) => {
@@ -375,7 +375,7 @@ test("交接材料复制失败后仍可手动复制", async ({ page, request, wo
   const taskId = await createDeliveredTask(origin, request, "交接复制提示");
   await denyClipboard(page);
   await page.goto(`${origin}/?task=${taskId}`);
-  await page.getByRole("button", { name: "导出与分享" }).click();
+  await page.locator(".assignment").getByRole("button", { name: "更多", exact: true }).click();
   await page.getByRole("menuitem", { name: "复制整段交接材料" }).click();
   await expect(page.getByRole("alert")).toContainText("剪贴板不可用，请手动复制下方材料");
   const material = page.getByRole("textbox", { name: "手动复制的交接材料" });
@@ -671,7 +671,7 @@ for (const { label, width, height, keyboardOffset } of [
       await page.route(`**/api/tasks/${taskId}/assignments`, route => route.fulfill({
         status: 400, json: { error: "模拟派发拒绝", errorCode: "DISPATCH_REJECTED" },
       }));
-      await sessionMode(page).selectOption("new");
+      await chooseSessionMode(page, "new");
       await instruction.fill("待恢复的原底部派发");
       await sendMessage.click();
       await expect(pending).toBeVisible();
@@ -1122,7 +1122,7 @@ for (const width of [320, 390, 768, 1280]) {
       await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型 · 快速模式 开启");
       await expect(disableFast).toBeVisible();
       await page.setViewportSize({ width, height: 800 });
-      await sessionMode(page).selectOption("new");
+      await chooseSessionMode(page, "new");
       const accepted = page.waitForResponse(response =>
         response.request().method() === "POST" && response.url().endsWith(`/api/tasks/${taskId}/assignments`));
       await send(page).click();

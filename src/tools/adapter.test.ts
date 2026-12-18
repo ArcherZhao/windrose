@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { discoverToolDirectories, listToolSessions, readToolSettings, runTool, toolLaunchIdentity,
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { discoverToolDirectories, listToolSessions, readToolSettings, runTool, toolLaunchIdentity, UnconfirmedExitError,
   type ResumeFailureDiagnostic, type ToolActivity } from "./adapter.ts";
 import { readHermesSessions } from "./hermes-sessions.ts";
+import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
 import { identifyProjectDirectory } from "./working-directory.ts";
 
@@ -22,8 +26,8 @@ test("工具启动标识包含生效的工具配置目录", () => {
 });
 
 function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_stall" | "timeout" | "startup_exit" |
-  "turn_exit" | "inherited_exit" | "missing_key" | "detached" | "helper" | "image" | "image_refused" | "messages" |
-  "many_activities", pidFile?: string) {
+  "turn_exit" | "inherited_exit" | "missing_key" | "detached" | "detached_stop" | "helper" | "unmarked" | "orphaned" | "image" | "image_refused" | "messages" |
+  "many_activities" | "slow_init", pidFile?: string) {
   const script = `
     import { spawn } from "node:child_process";
     import { writeFileSync } from "node:fs";
@@ -41,6 +45,7 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
       const update = (sessionUpdate, content, messageId) => output({
         method:"session/update",params:{sessionId:"session",update:{sessionUpdate,content,messageId}}
       });
+      if (request.method === "initialize" && mode === "slow_init") await new Promise(resolve => setTimeout(resolve, 300));
       if (request.method === "initialize") reply({protocolVersion:1,agentCapabilities:
         mode.startsWith("image") ? {promptCapabilities:{image:true}} : {}});
       if (request.method === "session/new") reply({sessionId:"session"});
@@ -64,10 +69,24 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
           output({id:request.id,error:{code:-32603,message:"no API key for provider sensitive_fixture"}});
           continue;
         }
-        if (mode === "detached") {
-          const child = spawn(process.execPath, ["-e","setTimeout(()=>{},10000)"], { detached:true, stdio:"ignore" });
+        if (mode === "detached" || mode === "detached_stop") {
+          const child = spawn(process.execPath, ["-e","setTimeout(()=>{},10000)"], { detached:true, stdio:"ignore",
+            ...(mode === "detached_stop" ? { env: {} } : {}) });
           child.unref();
           writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+          if (mode === "detached_stop") {
+            update("agent_message_chunk", { type: "text", text: "ready" });
+            continue;
+          }
+        }
+        if (mode === "unmarked") {
+          const helper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000)"], { env: {}, stdio: "ignore" });
+          helper.unref();
+        }
+        if (mode === "orphaned") {
+          const intermediate = spawn(process.execPath, ["-e", "require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], { env: {}, stdio: 'ignore' }).unref()"],
+            { env: {}, stdio: "ignore" });
+          await new Promise(resolve => intermediate.once("exit", resolve));
         }
         if (mode === "helper") {
           const helper = spawn(process.execPath, ["-e", "process.stdin.resume()"],
@@ -1421,6 +1440,8 @@ test("requires review when a still-attributable descendant detached from the too
       assert.equal((error as { requiresCheck?: boolean }).requiresCheck, true);
       assert.equal((error as { stage?: string }).stage, "finishing");
       assert.ok(error.message.includes(readFileSync(pidFile, "utf8")));
+      // The turn was delivered before cleanup: the answer travels with the error.
+      assert.deepEqual((error as UnconfirmedExitError).delivered, { text: "Hello world" });
       return true;
     });
   } finally {
@@ -1431,6 +1452,213 @@ test("requires review when a still-attributable descendant detached from the too
     }
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("明确停止时已确认的脱组无标记子进程也被终止", {
+  skip: !supportsManagedProcessIdentity(),
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-stop-"));
+  const pidFile = join(directory, "pid");
+  const abort = new AbortController();
+  try {
+    await assert.rejects(runTool(fakeTool("detached_stop", pidFile), { ...options, signal: abort.signal,
+      onVisibleText: () => abort.abort() }), error => {
+      assert.equal((error as Error).constructor.name, "ToolAbortError");
+      return true;
+    });
+    const pid = Number(readFileSync(pidFile, "utf8"));
+    // A zombie has already exited and can no longer execute writes.
+    const { readManagedProcess } = await import("./managed-execution.ts");
+    assert.equal(await readManagedProcess(pid), undefined);
+  } finally {
+    // The fixture child exits on its own even if cleanup fails.
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("超时先保存停止意图，再按停止处理已确认的脱组子进程", {
+  skip: !supportsManagedProcessIdentity(),
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-timeout-"));
+  const pidFile = join(directory, "pid");
+  let aliveAtTimeout = false;
+  try {
+    await assert.rejects(runTool(fakeTool("detached_stop", pidFile), { ...options, timeoutMs: 800,
+      onTimeout: async () => {
+        await delay(20);
+        try { process.kill(Number(readFileSync(pidFile, "utf8")), 0); aliveAtTimeout = true; } catch { /* checked below */ }
+      } }), error => {
+      assert.match((error as Error).message, /执行超时/);
+      assert.equal((error as Error).constructor.name, "ToolFailure");
+      return true;
+    });
+    assert.equal(aliveAtTimeout, true);
+    const { readManagedProcess } = await import("./managed-execution.ts");
+    assert.equal(await readManagedProcess(Number(readFileSync(pidFile, "utf8"))), undefined);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("等待保存超时停止意图期间不再发送正文，也不会成功结算", async () => {
+  let promptAttempted = false;
+  let promptSent = false;
+  await assert.rejects(runTool(fakeTool("slow_init"), { ...options, timeoutMs: 100,
+    // A busy database delays the stop intent while the tool answers initialize.
+    onTimeout: () => delay(600),
+    onPromptAttempt: () => { promptAttempted = true; },
+    onPromptSent: () => { promptSent = true; },
+  }), error => {
+    assert.equal((error as Error).constructor.name, "ToolFailure");
+    assert.match((error as Error).message, /超时/);
+    return true;
+  });
+  assert.equal(promptAttempted, false);
+  assert.equal(promptSent, false);
+});
+
+test("停止证据写入失败时保留完整证据并移交待核对", {
+  skip: !supportsManagedProcessIdentity(),
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-observation-"));
+  const pidFile = join(directory, "pid");
+  const abort = new AbortController();
+  const { readManagedProcess, stopAttributedProcess, sameManagedProcess } = await import("./managed-execution.ts");
+  let child: Awaited<ReturnType<typeof readManagedProcess>>;
+  try {
+    await assert.rejects(runTool(fakeTool("detached_stop", pidFile), {
+      ...options, signal: abort.signal,
+      onVisibleText: () => abort.abort(),
+      onObservedProcesses() { throw new Error("test store failure"); },
+    }), error => {
+      const pid = Number(readFileSync(pidFile, "utf8"));
+      assert.ok(error instanceof UnconfirmedExitError);
+      assert.equal(error.requiresCheck, true);
+      child = error.descendantIdentities.find(identity => identity.pid === pid);
+      assert.ok(child);
+      return true;
+    });
+    const current = await readManagedProcess(child!.pid);
+    assert.ok(current && sameManagedProcess(current, child!), "证据尚未持久化时不应停止已观察子进程");
+  } finally {
+    if (child) await stopAttributedProcess(child, "SIGKILL");
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("同组已确认子进程不再保留执行标记时仍可正常清理", async () => {
+  assert.deepEqual(await runTool(fakeTool("unmarked"), options), { text: "Hello world" });
+});
+
+test("停止期间新发现的真实子进程仍先获得 TERM 退出机会", {
+  skip: !supportsManagedProcessIdentity(),
+  timeout: 6_000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-late-stop-"));
+  const doneFile = join(directory, "done");
+  const late = `
+    const { writeFileSync } = require("node:fs");
+    process.on("SIGTERM", () => setTimeout(() => { writeFileSync(process.argv[1], "graceful"); process.exit(0); }, 200));
+    setTimeout(() => process.exit(0), 4000);
+  `;
+  const fixture = `
+    const { spawn } = require("node:child_process");
+    const { createInterface } = require("node:readline");
+    process.once("SIGTERM", () => setTimeout(() => {
+      spawn(process.execPath, ["-e", ${JSON.stringify(late)}, process.argv[1]], { stdio: "ignore" }).unref();
+    }, 300));
+    const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    createInterface({ input: process.stdin }).on("line", line => {
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") reply(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+      if (msg.method === "session/new") reply(msg.id, { sessionId: "s" });
+      if (msg.method === "session/prompt") {
+        setTimeout(() => process.exit(), 4000);
+        console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ready" } }
+        }}));
+      }
+    });
+  `;
+  const abort = new AbortController();
+  try {
+    await assert.rejects(runTool({ command: process.execPath, args: ["-e", fixture, doneFile] }, {
+      ...options, signal: abort.signal, onVisibleText: () => abort.abort(),
+    }), { name: "Error", message: "工具执行已中止" });
+    assert.equal(readFileSync(doneFile, "utf8"), "graceful");
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const scanDelay of [100, 5000]) test(`进程扫描失败或超时(${scanDelay}ms)也按时间预算升级停止信号并进入待核对`, {
+  skip: !supportsManagedProcessIdentity(),
+  timeout: 9_000,
+}, async () => {
+  const script = `
+    import childProcess from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    import { readFileSync, mkdtempSync, rmSync } from "node:fs";
+    import { tmpdir } from "node:os";
+    import { join } from "node:path";
+    const exec = childProcess.execFile;
+    let scans = 0;
+    childProcess.execFile = (file, args, options, cb) => {
+      if (file !== "/bin/ps") return exec(file, args, options, cb);
+      scans++;
+      return exec(process.execPath, ["-e", "setTimeout(() => process.exit(1), ${scanDelay})"], options, cb);
+    };
+    syncBuiltinESMExports();
+    const { runTool } = await import(${JSON.stringify(new URL("./adapter.ts", import.meta.url).href)});
+    const rootDir = mkdtempSync(join(tmpdir(), "windrose-adapter-budget-"));
+    const termFile = join(rootDir, "term");
+    const fixture = \`
+      const { writeFileSync } = require("node:fs");
+      const { createInterface } = require("node:readline");
+      process.on("SIGTERM", () => writeFileSync(process.argv[1], String(Date.now())));
+      const reply = (id, result) => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      const lines = createInterface({ input: process.stdin });
+      lines.on("line", line => {
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") reply(msg.id, { protocolVersion: 1, agentCapabilities: {} });
+        if (msg.method === "session/new") reply(msg.id, { sessionId: "s" });
+        if (msg.method === "session/prompt") {
+          setTimeout(() => process.exit(), 6000);
+          console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: {
+            sessionId: "s", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ready" } }
+          }}));
+        }
+      });
+    \`;
+    let pid = 0, aborted = 0, gone = 0, outcome = "";
+    const abort = new AbortController();
+    const poll = setInterval(() => {
+      if (!pid || gone) return;
+      try { process.kill(pid, 0); }
+      catch (error) { if (error.code === "ESRCH") gone = Date.now(); }
+    }, 10);
+    try {
+      await runTool({ command: process.execPath, args: ["-e", fixture, termFile] }, {
+        cwd: process.cwd(), prompt: "stop", timeoutMs: 2000,
+        signal: abort.signal, onSpawn(value) { pid = value; },
+        onVisibleText() { aborted = Date.now(); abort.abort(); },
+      });
+    } catch (error) { outcome = error.requiresCheck ? "needs_check" : error.message; }
+    finally { clearInterval(poll); }
+    const term = Number(readFileSync(termFile, "utf8"));
+    console.log(JSON.stringify({ outcome, elapsed: Date.now() - aborted, killDelay: gone - term, scans }));
+    rmSync(rootDir, { recursive: true, force: true });
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 8_000 });
+  const result = JSON.parse(stdout) as { outcome: string; elapsed: number; killDelay: number; scans: number };
+  assert.equal(result.outcome, "needs_check");
+  assert.ok(result.killDelay >= 0 && result.killDelay < 1_100, JSON.stringify(result));
+  assert.ok(result.elapsed < 3_400, JSON.stringify(result));
+  assert.ok(result.scans <= 4, JSON.stringify(result));
+});
+
+test("原组长身份仍存活时可清理已重挂且无标记的同组进程", async () => {
+  assert.deepEqual(await runTool(fakeTool("orphaned"), options), { text: "Hello world" });
 });
 
 test("publishes the answer after a detached helper closes with the tool", async () => {

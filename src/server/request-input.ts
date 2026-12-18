@@ -7,6 +7,7 @@ export const boundWorkstationPath = (path: string) => boundWorkstationPrefix + p
 export const imageUploadPath = "/api/projects/:id/input-images";
 export const commandReceiptPath = "/api/commands/:requestId";
 export const taskLifecyclePath = "/api/tasks/:id/lifecycle";
+export const taskTitlePath = "/api/tasks/:id/title";
 
 export function text(value: unknown, name: string, limit = 64_000) {
   if (typeof value !== "string" || !value.trim() || value.length > limit) {

@@ -16,7 +16,7 @@ import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
 import { WorkspaceContext } from "./workspace-context.js";
-import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator } from "./workspace-navigation.jsx";
+import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, TaskStatusIndicator } from "./workspace-navigation.jsx";
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
   open, visible, onToggle, queueCounts }) {
@@ -67,7 +67,7 @@ function WorkstationQueue({ queue, projectNames, toolNames, connection, onNaviga
           onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
       </div> : <div className="queue-row-controls">
         <StatusBadge state={item.state} />
-        {!stale && item.state === "needs_check" && <span className="muted">请在工作机核对旧执行。</span>}
+        {!stale && item.state === "needs_check" && <span className="muted">工作机尚未确认旧执行已停止。</span>}
       </div>}
       {blocker && <div className="queue-row-controls">
         <a href={taskLink(blocker.taskId, blocker.anchor)}
@@ -146,9 +146,10 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   for (const { entry, stale, statusPending } of overviewTasks ? [] : recent.values()) {
     const project = projectNames.get(entry.projectId) ?? entry.projectId;
     const tool = statusPending ? "" : toolNames.get(entry.latestToolId) ?? entry.latestToolId ?? "";
-    if (!matchesSidebarTask(taskSearch, entry.objective, project, tool)) continue;
+    if (!matchesSidebarTask(taskSearch, entry, project, tool)) continue;
     const pin = taskPins.row(workstationKey, entry.taskId);
-    const label = pin.pinned ? `${entry.objective} · ${project}` : entry.objective;
+    const taskTitle = taskDisplayTitle(entry);
+    const label = pin.pinned ? `${taskTitle} · ${project}` : taskTitle;
     const title = stale ? `${label} · 状态待刷新` : label;
     const status = statusPending ? undefined : { taskId: entry.taskId, assignmentId: entry.latestAssignmentId,
       state: entry.latestCancelledAt ? "cancelled" : entry.latestState, updatedAt: entry.latestFinishedAt };
@@ -159,7 +160,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
       open={openArchiveTask === entry.taskId}
       onOpenChange={expanded => setOpenArchiveTask(expanded ? entry.taskId : null)}
       current={entry.taskId === taskId}>
-      <span className="task-link-title">{entry.objective}</span>
+      <span className="task-link-title">{taskTitle}</span>
       {tool && <small className="task-link-tool">{tool}</small>}
       {status && <TaskStatusIndicator store={taskStatuses} status={status} />}
     </TaskListRow>;

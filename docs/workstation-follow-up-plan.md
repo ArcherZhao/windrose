@@ -4,6 +4,8 @@
 
 ## 2. 停止与重启恢复
 
+下文保留初版方案。当前工作机的停止、重启恢复和队列放行规则见 [工作机状态与存储](workstation-service.md#工作机状态与存储)。
+
 **启用条件。** `codexGracefulStop` 默认关闭。启用后，已登记且握手版本匹配的 Codex ACP 走协议取消。服务关闭、未进入 ACP 轮次或工具版本不匹配时走强制中止。已尝试发送指令且终态未知时，保留待核对和会话占用。重启后可查看已保存的诊断。 [停止入口](../src/server/main.ts) · [ACP 取消规范](https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation)
 
 **主动停止。** 保留 `POST /api/assignments/:id/stop` 和 202 回执。将用户的协作停止与服务关闭时的强制中止拆开，只对本轮已尝试发出 prompt、当前会话仍存活且终态未定的派发发送取消。准备阶段维持现有中止路径。对已验证支持的工具，先通知 `session/cancel`，保留读流并短时间等待原 prompt 终态。当前最多等待 5 秒。启用前用实际工具验证该等待时长。重复停止只读取原回执或汇入同一次动作。 [现有执行阶段](../src/tools/adapter.ts) · [服务关闭](../src/server/main.ts)

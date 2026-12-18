@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import type { DataUIPart, TextUIPart } from "ai";
 import type { FastifyBaseLogger } from "fastify";
@@ -5,6 +6,7 @@ import { contextInstructionSuffix } from "../memory/dialects.ts";
 import type { ProjectIdentity } from "../memory/types.ts";
 import { FileReferenceBindingChanged } from "../project-file-references.ts";
 import { runTool, ToolAbortError, UnconfirmedExitError, type ToolActivity, type ToolFailureStage, type ToolStage } from "../tools/adapter.ts";
+import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
@@ -13,11 +15,10 @@ import { sessionScopes } from "./dispatch-session.ts";
 import { projectDirectoryBinding, type Project, type ProjectCatalog } from "./project-management.ts";
 import type { createPushService } from "./push-service.ts";
 import { parseReviewVerdict } from "./review-verdict-parser.ts";
-import type { createReviewService } from "./review-service.ts";
 import type { ServiceConfig } from "./service-config.ts";
 import { captureWorktreeFingerprint, changedFingerprintPaths, worktreeFingerprintChanged,
   type PrivatePathCheck, type WorktreeFingerprint } from "./worktree-snapshot.ts";
-import { isBusy, retryBusy } from "./sqlite-retry.ts";
+import { retryBusy } from "./sqlite-retry.ts";
 import { forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
 
 const livePreviewLimit = 24 * 1024;
@@ -165,7 +166,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
 
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
-  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, prepareAutoReview, isPrivateReviewPath,
+  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
 }: {
   config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "memory">;
   store: Store;
@@ -178,48 +179,14 @@ export function createDispatchRuntime({
   isRemoteClosing: () => boolean;
   notifyTaskEvent: (taskId: string, terminal?: LiveDispatch) => void;
   stopAfterStorageFailure: (error: unknown) => void;
-  onSettled?: (taskId: string) => void;
+  onSettled?: (taskId: string, unconfirmed?: boolean) => void;
   memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
-  prepareAutoReview?: ReturnType<typeof createReviewService>["prepareAuto"];
   isPrivateReviewPath?: PrivatePathCheck;
 }) {
   const live = new Map<string, LiveDispatch>();
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;
-  let autoReviews: Promise<void> | undefined;
-  let autoReviewWakeRequested = false;
-
-  function scheduleAutoReviews() {
-    if (isClosing() || !prepareAutoReview) return;
-    autoReviewWakeRequested = true;
-    if (autoReviews) return;
-    autoReviews = Promise.resolve().then(async () => {
-      autoReviewWakeRequested = false;
-      while (!isClosing()) {
-        const plan = await retryBusy(() => store.pendingReviewPlans(1)[0]);
-        if (!plan || isClosing()) return;
-        try {
-          const commit = await prepareAutoReview(plan.taskId, plan.sourceAssignmentId, plan);
-          if (isClosing()) return;
-          await retryBusy(() => isClosing() ? undefined : commit());
-          schedule();
-        } catch (error) {
-          if (isClosing()) return;
-          if (isBusy(error)) throw error;
-          log.warn({ err: error, assignmentId: plan.sourceAssignmentId }, "无法安排自动审稿");
-          const reason = error instanceof Error ? error.message : "无法安排自动审稿";
-          await retryBusy(() => store.failReviewPlan(plan.sourceAssignmentId, reason.slice(0, 1_000)));
-          push.wake();
-        }
-        notifyTaskEvent(plan.taskId);
-        onSettled?.(plan.taskId);
-      }
-    }).catch(stopAfterStorageFailure).finally(() => {
-      autoReviews = undefined;
-      if (autoReviewWakeRequested) scheduleAutoReviews();
-    });
-  }
 
   function identifyForMemory(project: Project) {
     try { return memoryProjectIdentity?.(project); }
@@ -248,6 +215,7 @@ export function createDispatchRuntime({
     notify();
     let accepting = true;
     let result: Awaited<ReturnType<typeof runTool>>;
+    let lingering: readonly ManagedProcess[] | undefined;
     let scope: string;
     let telemetry: ToolTelemetry | undefined;
     let collectDiffs = false;
@@ -255,6 +223,7 @@ export function createDispatchRuntime({
     let sentMemoryProject: ExecutionMemoryProject | undefined;
     let unresolvedFork = false;
     let resumeConflict = false;
+    let timedOut = false;
     let reviewing = false;
     let fingerprintCwd: string | undefined;
     let reviewDirectories: readonly string[] | undefined;
@@ -376,8 +345,11 @@ export function createDispatchRuntime({
         if (current.stopRequested) throw new DOMException("已手动停止执行", "AbortError");
       }
       const wrappedInstruction = Boolean(context?.includedCount && (context.mode === "new" || context.mode === "handoff"));
+      const executionToken = execute === runTool ? randomUUID() : undefined;
+      if (executionToken) await retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { executionToken }));
       result = await execute(tool, {
         cwd: project.cwd, previousCwd: project.previousCwd,
+        executionToken,
         additionalDirectories: readAdditionalDirectories,
         ...(reviewing && { onSessionWorkspace: (directories: readonly string[]) => {
           checkReviewPrimary();
@@ -398,9 +370,16 @@ export function createDispatchRuntime({
         ...(fileReferences ? {
           fileReferences: { ...fileReferences, instructionSuffix: contextInstructionSuffix(tool.id, wrappedInstruction) },
         } : {}),
-        onSpawn: pid => {
-          store.setPid(assignmentId, pid);
+        onSpawn: (pid, identity) => {
+          store.setPid(assignmentId, pid, identity);
           recordCheckpoint({ stage: "starting" });
+        },
+        onObservedProcesses: async processes => {
+          if (executionToken) await retryBusy(() => store.replaceExecutionProcesses(assignmentId, executionToken, "active", processes));
+        },
+        onTimeout: () => {
+          timedOut = true;
+          return retryBusy(() => store.recordTimeoutStop(assignmentId));
         },
         onSession: sessionId => {
           store.setExecutionSession(assignmentId, sessionId, scope);
@@ -478,56 +457,64 @@ export function createDispatchRuntime({
         },
       });
     } catch (error) {
-      accepting = false;
-      current.approval?.settle("cancel");
-      current.stopController = undefined;
-      const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
-      const unconfirmed = Boolean(failure?.mayStillBeRunning || failure?.requiresCheck);
-      const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
-      const stopped = (current.stopRequested || stopController.signal.aborted) &&
-        (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
-      let message = error instanceof Error ? error.message : "工具执行失败";
-      if (stopped) {
-        message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
-        if (unconfirmed) message += "，请核对本轮操作";
-      } else if (current.stopRequested && unconfirmed) {
-        message = `已请求停止执行，${message}`;
+      // A delivered turn whose background processes outlived it keeps its answer;
+      // the session stays occupied (needs_check) until they exit or the operator releases it.
+      if (error instanceof UnconfirmedExitError && error.delivered !== undefined && !current.stopRequested && !unresolvedFork) {
+        result = error.delivered as typeof result;
+        lingering = error.descendantIdentities;
+      } else {
+        accepting = false;
+        current.approval?.settle("cancel");
+        current.stopController = undefined;
+        const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
+        const resultUnknown = error instanceof ToolFailure && error.processCleanupConfirmed && error.requiresCheck;
+        const unconfirmed = Boolean(failure?.mayStillBeRunning || (failure?.requiresCheck && !resultUnknown));
+        const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
+        // An accepted manual stop (202) takes precedence over a timeout or another failure that
+        // raced it, as in recovery, which settles stop_requested = 1 as interrupted.
+        const stopped = current.stopRequested || stopController.signal.aborted &&
+          (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
+        let message = error instanceof Error ? error.message : "工具执行失败";
+        if (stopped) {
+          message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
+          if (unconfirmed) message += "，暂无法确认旧执行是否完全停止";
+        }
+        if (unresolvedFork) message = error instanceof UnconfirmedExitError
+          ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
+        if (resultUnknown) message += "。旧执行已停止，本轮结果未知";
+        const outcome = await reviewOutcome();
+        await retryBusy(() => {
+          store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
+            stopped && (!resultUnknown || current.stopRequested) ? "interrupted" : "failed",
+            resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null, outcome,
+            completedProcessFeedback(current), resultUnknown, error instanceof UnconfirmedExitError ? error.descendantIdentities : undefined, timedOut);
+          live.delete(assignmentId);
+        });
+        notifyTaskEvent(assignment.taskId, current);
+        onSettled?.(assignment.taskId, unconfirmed);
+        push.wake();
+        return;
       }
-      if (unresolvedFork) message = error instanceof UnconfirmedExitError
-        ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
-      const outcome = await reviewOutcome();
-      await retryBusy(() => {
-        store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-          stopped ? "interrupted" : "failed", resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null, outcome,
-          completedProcessFeedback(current));
-        live.delete(assignmentId);
-      });
-      notifyTaskEvent(assignment.taskId, current);
-      onSettled?.(assignment.taskId);
-      push.wake();
-      return;
     }
     accepting = false;
     current.approval?.settle("cancel");
     current.stopController = undefined;
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     const outcome = await reviewOutcome(result.text);
-    const pendingReview = await retryBusy(() => {
-      const pendingReview = store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
+    await retryBusy(() => {
+      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
         collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
-        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text));
+        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text), lingering);
       live.delete(assignmentId);
-      return pendingReview;
     });
-    if (pendingReview) scheduleAutoReviews();
     notifyTaskEvent(assignment.taskId, current);
-    onSettled?.(assignment.taskId);
+    onSettled?.(assignment.taskId, lingering !== undefined);
     push.wake();
   }
 
   async function drain() {
     while (!isClosing() && executions.size < maxConcurrentExecutions) {
-      const assignment = await retryBusy(() => isClosing() ? undefined : store.claim());
+      const assignment = await retryBusy(() => isClosing() ? undefined : store.claim(execute === runTool));
       if (!assignment || isClosing()) return;
       const execution = executeAssignment(assignment).catch(stopAfterStorageFailure).finally(() => {
         executions.delete(execution);
@@ -574,8 +561,7 @@ export function createDispatchRuntime({
   async function waitForIdle() {
     await scheduler;
     await Promise.all(executions);
-    await autoReviews;
   }
 
-  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, scheduleAutoReviews, requestStop, cancelApprovals, abort, waitForIdle };
+  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, requestStop, cancelApprovals, abort, waitForIdle };
 }

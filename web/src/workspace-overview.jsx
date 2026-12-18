@@ -8,11 +8,12 @@ import {
 } from "./workspace-overview.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
+import { taskDisplayTitle } from "./workspace-navigation.jsx";
 import "./workspace-overview.css";
 
 const allSections = overviewSections.map(([key]) => key);
 const pageSize = 20;
-const hitNames = { objective: "任务目标", instruction: "派发指令", result: "交付结果", error: "派发错误" };
+const hitNames = { title: "任务标题", objective: "任务目标", instruction: "派发指令", result: "交付结果", error: "派发错误" };
 const requestTimeout = 15000;
 const narrowOverview = window.matchMedia("(max-width: 760px)");
 
@@ -64,7 +65,7 @@ function RowTime({ value }) {
 }
 
 const nextSteps = {
-  needs_check: "请在工作机核对旧执行。",
+  needs_check: "工作机尚未确认旧执行已停止。",
   failed: "派发失败 · 打开任务查看错误后重试",
   interrupted: "执行中断 · 打开任务继续或改派",
 };
@@ -285,7 +286,7 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, arc
     : item.state === "queued" ? blocker?.reason ?? "等待调度" : nextSteps[item.state];
   const taskLink = <TaskLink {...{ workstation, item, anchor, open, taskHref }}>
     <StatusIcon state={staleAt ? undefined : item.state} />
-    <strong className="overview-task-title">{item.objective}</strong>
+    <strong className="overview-task-title">{taskDisplayTitle(item)}</strong>
     <span className="overview-task-state" data-state={staleAt ? undefined : item.state}>
       {staleAt && "上次状态："}{label}
     </span>
@@ -297,7 +298,7 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, arc
     {reason && <span className="overview-task-reason" data-state={staleAt ? undefined : item.state}>{reason}</span>}
   </TaskLink>;
   return <li className="overview-task">
-    <TaskListRow title={item.objective} taskLink={taskLink} {...archiveRow("card", workstation, item)} />
+    <TaskListRow title={taskDisplayTitle(item)} taskLink={taskLink} {...archiveRow("card", workstation, item)} />
     {blocker &&
       <div className="overview-blocker" data-state={blocker.state}>
         <TaskLink workstation={workstation} item={blocker} anchor={`#${blocker.anchor}`} {...{ open, taskHref }}>
@@ -314,7 +315,7 @@ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
   return <li className="overview-task">
     <TaskLink anchor={searchHitAnchor(hit)} {...{ workstation, item, query, open, taskHref }}>
       <StatusIcon state={state} />
-      <strong className="overview-task-title">{item.objective}</strong>
+      <strong className="overview-task-title">{taskDisplayTitle(item)}</strong>
       <span className="overview-task-state" data-state={state ?? undefined}>{overviewStatusNames[state] ?? state}</span>
       <span className="muted overview-task-meta">
         {[workstation.name, nameFor(snapshot.projects, item.projectId)].filter(Boolean).join(" · ")}
@@ -703,7 +704,7 @@ export function WorkspaceOverview({
         <p className="muted">当前任务状态未知。</p>
         {staleItems.length > 0 && <ul>
           {staleItems.map(item => <li key={item.taskId}>
-            {item.objective} · 上次状态：{overviewStatusNames[item.state] ?? item.state}
+            {taskDisplayTitle(item)} · 上次状态：{overviewStatusNames[item.state] ?? item.state}
           </li>)}
         </ul>}
       </> : <p className="muted">{offlineRecord.accessLost ? "恢复访问后重新读取任务。" : "尚未同步。"}</p>}

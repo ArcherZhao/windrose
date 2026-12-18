@@ -45,14 +45,15 @@ import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
 import { createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
+import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
 import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
-  taskLifecyclePath, text } from "./request-input.ts";
+  taskLifecyclePath, taskTitlePath, text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, resolveResultEvidence, type AssignmentRouteMode } from "./routes/memory.ts";
-import { newReviewablePath, readAutoReview, registerReviewRoutes, requireReviewBinding } from "./routes/review.ts";
+import { registerReviewRoutes } from "./routes/review.ts";
 import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
@@ -514,6 +515,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const resumeCapabilities = new Map<string, { supported: boolean; expiresAt: number; retryAt: number }>();
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
   let candidateSweep: NodeJS.Timeout | undefined;
+  let executionSweep: NodeJS.Timeout | undefined;
   let memorySweep: NodeJS.Timeout | undefined;
   const reviews = createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable: available,
     isPrivatePath: isPrivateWorkstationFile,
@@ -526,14 +528,21 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
-    prepareAutoReview: reviews.prepareAuto, isPrivateReviewPath: isPrivateWorkstationFile,
+    isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing, isRemoteClosing: () => !activeRemote?.listener.listening,
-    notifyTaskEvent, stopAfterStorageFailure, onSettled: taskId => {
+    notifyTaskEvent, stopAfterStorageFailure, onSettled: (taskId, unconfirmed) => {
       memory?.scheduleTask(taskId);
       memoryWriter?.noteDispatchActivity();
+      if (unconfirmed) executionRecovery.wake(true);
     },
   });
   const { assignments: live, schedule } = dispatch;
+  const executionRecovery = createExecutionRecovery(store, taskId => {
+    notifyTaskEvent(taskId);
+    memory?.scheduleTask(taskId);
+    schedule();
+    push.wake();
+  }, () => closing);
   memoryIdle = () => Boolean(memory) && recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
@@ -670,7 +679,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     const serverTime = new Date(now).toISOString();
     return {
-      type: "snapshot", version: state.version, active: state.active,
+      type: "snapshot", version: state.version, resumeVersion: state.resumeVersion, active: state.active,
       resumeRevision: access.revision,
       liveAssignments: taskLiveSnapshots(taskId, serverTime, "parts", undefined, includeApproval),
       ...(terminal ? { terminalAssignments: [liveSnapshot(terminal, serverTime, "parts")] } : {}),
@@ -1025,7 +1034,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, ...(memory ? {
+      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
+        assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request), ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: {
@@ -1258,6 +1268,30 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
+  for (const path of [taskTitlePath, boundWorkstationPath(taskTitlePath)]) {
+    app.post<{ Params: { id: string } }>(path, (request, reply) => {
+      requireTrustedRead(request);
+      if (path === taskTitlePath && request.headers[expectedWorkstationHeader] === undefined) {
+        throw new RequestError(400, "修改任务标题需要绑定工作机 UUID");
+      }
+      const id = text(request.params.id, "任务 ID", 128);
+      const input = body(request);
+      const { expectedTitle } = input;
+      if (Object.keys(input).length !== 2 || (expectedTitle !== null && typeof expectedTitle !== "string")) {
+        throw new RequestError(400, "需要标题和原自定义标题");
+      }
+      const title = typeof input.title === "string" ? input.title.trim() : input.title;
+      if (typeof title === "string" && /[\x00-\x1f\x7f\u0085\u2028\u2029]/u.test(title)) {
+        throw new RequestError(400, "任务标题必须为单行");
+      }
+      const normalized = { title: text(title, "任务标题", 160), expectedTitle };
+      const receipt = write(request, taskTitlePath.replace(":id", encodeURIComponent(id)), normalized, () => ({
+        status: 200, body: store.renameTask(id, normalized.title, expectedTitle),
+      }));
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
+
   app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string } }>(
     "/api/tasks/:id/status", async (request, reply) => {
       requireTrustedRead(request);
@@ -1271,7 +1305,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         state = store.taskStatus(id);
         access = taskResumeAccess(state.projectId);
       }
-      const status = { version: state.version, active: state.active, resumeRevision: access.resumeRevision };
+      const status = { version: state.version, resumeVersion: state.resumeVersion, active: state.active, resumeRevision: access.resumeRevision };
       const { liveRevisions, liveParts } = request.query;
       const projection = typeof liveParts === "string" ? "parts" : "legacy";
       const revisions = projection === "parts" ? liveParts : liveRevisions;
@@ -1478,7 +1512,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (stale) void probe.catch(() => {});
     }
     if (stale) return response(stale);
-    if (!probe) throw new RequestError(409, "正在读取工具选项，请稍后重试");
+    if (!probe) throw new RequestError(409, "正在读取工具选项，请稍后重试", "TOOL_OPTIONS_BUSY");
     try {
       return response(await probe);
     } catch (error) {
@@ -1526,7 +1560,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     };
   }
 
-  type DispatchVariant = "legacy" | "context" | "reviewable";
+  type DispatchVariant = "legacy" | "context";
   const dispatchSuffix = (variant: DispatchVariant) => variant === "legacy" ? "" : "/" + variant;
 
   function projectForFileReferences(projectId: string, binding?: FileReferenceBinding, allowPreviousId = false) {
@@ -1540,10 +1574,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   async function dispatchNew(request: FastifyRequest, value: Record<string, unknown>, variant: DispatchVariant,
     preview: PreviewView | false = false) {
-    const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
-      (variant === "reviewable" && Object.hasOwn(value, "context")));
-    const autoReview = readAutoReview(value, variant, readSettings);
-    if (variant === "reviewable" && !preview) requireReviewBinding(request);
+    const context = readContextOptions(value, Boolean(preview) || variant === "context");
     if (Object.hasOwn(value, "expectedTaskVersion")) {
       throw new RequestError(400, "任务版本仅用于默认续聊入口");
     }
@@ -1570,23 +1601,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
           undefined, { freezeContext: freezeContext! }), preview, fileReferences) };
       return { status: 201,
         body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
-          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview), fileReferences,
+          collectDiffs, freezeContext, fileReferences,
           readClientSubmittedAt(value.clientSubmittedAt)) };
     };
     if (preview) return action();
     return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant), {
       projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
       ...fileReferenceInput,
-      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
+      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
     }, action);
   }
 
   async function assign(request: FastifyRequest, id: string, value: Record<string, unknown>, mode: AssignmentRouteMode,
     variant: DispatchVariant, preview: PreviewView | false = false) {
-    const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
-      (variant === "reviewable" && Object.hasOwn(value, "context")));
-    const autoReview = readAutoReview(value, variant, readSettings);
-    if (variant === "reviewable" && !preview) requireReviewBinding(request);
+    const context = readContextOptions(value, Boolean(preview) || variant === "context");
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
     const { instruction, fileReferenceInput } = readDispatchInstruction(value);
@@ -1635,7 +1663,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (expectedTaskVersion && resumeFromAssignmentId) {
       const requestId = preview ? undefined : text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       // Replays need no tool access. The transaction still verifies the receipt digest.
-      if ((!requestId || !store.receipt(actor, requestId)) && store.taskVersion(id) === expectedTaskVersion) {
+      if ((!requestId || !store.receipt(actor, requestId)) && store.resumeVersion(id) === expectedTaskVersion) {
         const projectId = store.writableTask(id).projectId;
         let access = taskResumeAccess(projectId);
         let selectedUnverified = false;
@@ -1678,7 +1706,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const action = () => {
       const project = projectForFileReferences(store.writableTask(id).projectId, fileReferenceInput?.fileReferenceBinding);
       if (expectedTaskVersion) {
-        const changed = store.taskVersion(id) !== expectedTaskVersion;
+        const changed = store.resumeVersion(id) !== expectedTaskVersion;
         if (!changed && recentUnverified) throw new RequestError(503, "暂时无法确认会话恢复能力，请稍后重试", "AUTO_RESUME_UNVERIFIED");
         if (changed || !recentScopes) throw new RequestError(409, "任务已更新，请确认当前会话后再发送", "AUTO_RESUME_STALE");
       }
@@ -1696,7 +1724,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
           collectDiffs, material, freezeContext, fileReferenceInput: fileReferences,
           clientSubmittedAt: readClientSubmittedAt(value.clientSubmittedAt),
-          autoReview: autoReview && reviews.resolveSelection(project.id, toolId, autoReview),
         }),
       };
     };
@@ -1705,11 +1732,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
       toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
       ...fileReferenceInput,
       ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
-      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
+      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
     }, action);
   }
 
-  for (const variant of ["legacy", "context", "reviewable"] as const) {
+  for (const variant of ["legacy", "context"] as const) {
     for (const bind of [false, true]) {
       const route = (path: string) => bind ? boundWorkstationPath(path) : path;
       app.post(route("/api/tasks" + dispatchSuffix(variant)), async (request, reply) => {
@@ -1733,14 +1760,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const route = text(target, "target", 256);
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new RequestError(400, "需要 input 对象");
     const value = input as Record<string, unknown>;
-    const variant = route.endsWith("/reviewable") ? "reviewable" : "context";
-    if (route === newContextPath || route === "/api/tasks" || route === newReviewablePath) {
-      return (await dispatchNew(request, value, variant, view)).body;
+    if (route === newContextPath || route === "/api/tasks") {
+      return (await dispatchNew(request, value, "context", view)).body;
     }
-    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/(?:context|reviewable))?$/.exec(route);
+    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/context)?$/.exec(route);
     if (!match) throw new RequestError(400, "上下文预览仅支持派发入口");
     const [, id, mode = "normal"] = match;
-    return (await assign(request, id, value, mode as AssignmentRouteMode, variant, view)).body;
+    return (await assign(request, id, value, mode as AssignmentRouteMode, "context", view)).body;
   });
   registerReviewRoutes(app, { store, write, readSettings, prepare: reviews.prepareManual,
     replay: (request, target, input) =>
@@ -1767,16 +1793,53 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (Object.keys(input).length) throw new RequestError(400, "停止执行请求需要空 JSON 对象");
     const current = live.get(id);
     const receipt = write(request, `/api/assignments/${id}/stop`, input, () => {
-      if (!current?.stopController) {
-        if (!store.hasAssignment(id)) throw new RequestError(404, "找不到派发");
-        throw new RequestError(409, "派发当前未执行，无法停止");
-      }
+      if (!current?.stopController) return store.requestCheckedExecutionStop(id);
+      store.recordLiveStop(id);
       return { status: 202, body: { taskId: current.taskId, assignmentId: id } };
     });
     // Stop only after the receipt commits, and only signal this exact execution.
     dispatch.requestStop(current);
+    executionRecovery.wake(true);
     return reply.code(receipt.status).send(receipt.body);
   });
+
+  const executionConfirmationPath = "/api/assignments/:id/confirm-stopped";
+  for (const path of [executionConfirmationPath, boundWorkstationPath(executionConfirmationPath)]) {
+    app.post<{ Params: { id: string } }>(path, async (request, reply) => {
+      requireTrustedRead(request);
+      if (!isLocalRequest(request)) throw new RequestError(403, "请在该工作机本机核对旧执行");
+      if (path === executionConfirmationPath && request.headers[expectedWorkstationHeader] === undefined) {
+        throw new RequestError(400, "核对旧执行需要绑定工作机 UUID");
+      }
+      const id = text(request.params.id, "派发 ID", 128);
+      const value = body(request);
+      // keepRunning releases the session of a delivered turn and leaves its background processes running.
+      const keepRunning = value.keepRunning === true;
+      if (Object.keys(value).length !== 2 || value.confirmedStopped !== true && !keepRunning) {
+        throw new RequestError(400, "请确认旧执行及其写操作已停止");
+      }
+      const note = text(value.note, "本机核对备注", 4_096).trim();
+      const input = keepRunning ? { keepRunning: true, note } : { confirmedStopped: true, note };
+      const target = executionConfirmationPath.replace(":id", encodeURIComponent(id));
+      const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      const prior = store.commandReplay(actor, requestId, target, input);
+      if (prior) return reply.code(prior.status).send(prior.body);
+      const execution = store.checkedExecutions(id)[0];
+      if (!execution) throw new RequestError(409, "派发当前不在待核对状态");
+      if (keepRunning && !store.hasDeliveredResult(id)) throw new RequestError(409, "只有已交付的派发可以保留后台进程");
+      const receipt = await executionRecovery.confirmStopped(execution, () => write(request, target, input, () => {
+        const result = store.finishCheckedExecution(execution, note);
+        if (!result) throw new RequestError(409, "待核对派发状态已变化，请刷新");
+        return { status: 200, body: result };
+      }), keepRunning).catch(error => {
+        const replayed = store.commandReplay(actor, requestId, target, input);
+        if (replayed) return replayed;
+        throw error;
+      });
+      push.wake();
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
 
   app.post<{ Params: { id: string; requestId: string } }>("/api/assignments/:id/approvals/:requestId", async (request, reply) => {
     if (!canApprove(request)) throw new RequestError(403, "此入口未启用工具审批");
@@ -1796,18 +1859,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
       return { status: 202, body: { taskId: current.taskId, assignmentId: id, requestId } };
     });
     settle?.(decision);
-    return reply.code(receipt.status).send(receipt.body);
-  });
-
-  app.post<{ Params: { id: string } }>("/api/assignments/:id/resolve", async (request, reply) => {
-    const { id } = request.params;
-    const value = body(request);
-    const note = text(value.note, "note", 4_096);
-    if (value.confirmedStopped !== true) throw new RequestError(400, "请确认旧执行已停止");
-    const receipt = write(request, `/api/assignments/${id}/resolve`, { note }, () => ({
-      status: 200, body: store.resolve(id, note),
-    }));
-    push.wake();
     return reply.code(receipt.status).send(receipt.body);
   });
 
@@ -1842,9 +1893,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
           });
         }, candidateSweepMs).unref();
         startMemorySweep();
+        executionRecovery.wake();
+        executionSweep = setInterval(executionRecovery.wake, 2000).unref();
         push.wake();
         schedule();
-        dispatch.scheduleAutoReviews();
         options.onAvailable?.(Boolean(activeRemote?.listener.listening));
       }
     } catch (error) {
@@ -1854,6 +1906,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   app.addHook("preClose", async () => {
     closing = true;
     clearInterval(candidateSweep);
+    clearInterval(executionSweep);
     clearInterval(memorySweep);
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
@@ -1868,6 +1921,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     try {
       await closingRemote;
       await dispatch.waitForIdle();
+      await executionRecovery.close();
       await Promise.allSettled(settingsProbes.values());
     } finally {
       try { memory?.close(); } finally {

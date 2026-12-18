@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 import { projectId, test, toolId } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
+import { chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, send, submit, taskAssignments } from "./helpers.ts";
 
 const screenshot = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=", "base64");
 
@@ -54,7 +54,7 @@ test("长会话底部显示待核对提交，权威回执缺失后保留原指�
   const record = await page.evaluate(key => JSON.parse(localStorage.getItem(`windrose.pending.${key}`)!), key);
   expect(record).toMatchObject({ key, input: { instruction: original } });
   const resume = page.locator("#dispatch .send-button");
-  await sessionMode(page).selectOption("new");
+  await chooseSessionMode(page, "new");
   await expect(resume).toBeEnabled();
   await input(page).fill(original);
   await expect(resume).toBeDisabled();
@@ -333,7 +333,7 @@ for (const legacy of [false, true]) {
       await input(page).fill(instruction);
     }
     await page.getByRole("button", { name: "改用新会话", exact: true }).click();
-    await sessionMode(page).selectOption("existing");
+    await chooseSessionMode(page, "existing");
     const sessions = page.getByRole("combobox", { name: "已有会话", exact: true });
     await sessions.selectOption("another-session");
     await expect(dispatch).toBeEnabled();

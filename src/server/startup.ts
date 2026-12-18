@@ -5,6 +5,7 @@ import { inspectManagedPairing } from "../../scripts/remote-pairing.ts";
 import { pairingFingerprint, readPairingRevocation, readPaths } from "../../scripts/remote-runtime.ts";
 import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { loadRemoteConfig } from "../remote-config.ts";
+import { verifyProcessReader } from "../tools/managed-execution.ts";
 import { loadConfig } from "./service-config.ts";
 
 export function warnRemoteDisabled(reason: string) {
@@ -31,6 +32,7 @@ function stopManagedTunnel(directory: string) {
 }
 
 export async function startWorkstation(createApp: typeof import("./main.ts").createApp) {
+  await verifyProcessReader();
   const configPath = serviceConfigPath();
   const config = loadConfig(configPath);
   const remotePath = remoteConfigOverride()?.path;

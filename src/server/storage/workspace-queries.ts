@@ -9,10 +9,7 @@ const hasActiveAssignment = (taskId: string) => `EXISTS (
   SELECT 1 FROM assignments WHERE task_id = ${taskId} AND state IN (${activeAssignmentStates})
 )`;
 
-export const taskIsBusy = `${hasActiveAssignment("t.id")} OR EXISTS (
-  SELECT 1 FROM assignments a JOIN assignment_review_plans p ON p.source_assignment_id = a.id
-  WHERE a.task_id = t.id AND p.status = 'pending_enqueue'
-)`;
+export const taskIsBusy = hasActiveAssignment("t.id");
 
 const QUEUE_FIELDS = `a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
   a.tool_id AS toolId, a.state, a.started_at AS startedAt, substr(a.instruction, 1, 120) AS instruction`;
@@ -31,7 +28,7 @@ type OverviewSection = typeof overviewSections[number];
 type OverviewCursor = { priority: number; time: string; order: number };
 export type OverviewQuery = { section?: OverviewSection; cursor?: OverviewCursor };
 type OverviewItem = QueueOccupancy & {
-  assignmentId: string; taskId: string; toolId: string; state: string; projectId: string; objective: string;
+  assignmentId: string; taskId: string; toolId: string; state: string; projectId: string; objective: string; title: string | null;
   updatedAt: string; resultId?: string; queuePosition?: number; canArchive: boolean; taskRevision: number;
 };
 type OverviewPage = { items: OverviewItem[]; nextCursor: string | null };
@@ -191,14 +188,8 @@ export class WorkspaceQueries {
       const projects = JSON.stringify(recoverableProjectIds);
       const projectRevision = createHash("sha256").update(projects).digest("base64url");
       const snapshotRevision = `${this.overviewInstance}:${changes}:${dataVersion}:${projectRevision}`;
-      // Start from the pending-plan index. A task can have many historical assignments and no pending review.
-      const pendingReviews = new Set((this.db.prepare(`
-        SELECT a.task_id AS taskId FROM assignment_review_plans p
-        CROSS JOIN assignments a ON a.id = p.source_assignment_id
-        WHERE p.status = 'pending_enqueue'
-      `).all() as { taskId: string }[]).map(row => row.taskId));
       for (const section of query.section ? [query.section] : overviewSections) {
-        sections[section] = this.overviewPage(section, projects, pendingReviews, query.cursor);
+        sections[section] = this.overviewPage(section, projects, query.cursor);
       }
       return { snapshotAt, snapshotRevision, queuedCount, needsCheckCount, sections };
     } finally {
@@ -206,7 +197,7 @@ export class WorkspaceQueries {
     }
   }
 
-  private overviewPage(section: OverviewSection, projects: string, pendingReviews: Set<string>, cursor?: OverviewCursor): OverviewPage {
+  private overviewPage(section: OverviewSection, projects: string, cursor?: OverviewCursor): OverviewPage {
     const rows = section === "delivered" ? this.recentDeliveries(projects, cursor) : this.db.prepare(`
       WITH occupant AS MATERIALIZED (
         SELECT rowid AS ordinal, state, task_id FROM assignments WHERE state IN (${occupiedAssignmentStates})
@@ -223,7 +214,7 @@ export class WorkspaceQueries {
         FROM assignments WHERE state = 'queued'
       ), candidates AS (${overviewCandidates[section]}), ordered AS (
         SELECT t.id AS taskId, a.id AS assignmentId, t.project_id AS projectId, a.tool_id AS toolId,
-          substr(t.objective, 1, 160) AS objective, a.state,
+          substr(t.objective, 1, 160) AS objective, t.title, a.state,
           coalesce(m.finished_at, a.started_at, t.created_at) AS updatedAt, r.id AS resultId,
           c.priority, c.queuePosition,
           CASE WHEN c.queuePosition IS NULL THEN coalesce(m.finished_at, a.started_at, t.created_at) ELSE '' END AS sortTime,
@@ -254,7 +245,7 @@ export class WorkspaceQueries {
       items: page.map(row => {
         const { priority, sortTime, sortOrder, resultId, queuePosition, ...item } = row;
         const metadata = metadataByTask.get(item.taskId)!;
-        return { ...item, taskRevision: metadata.taskRevision, canArchive: !metadata.active && !pendingReviews.has(item.taskId),
+        return { ...item, taskRevision: metadata.taskRevision, canArchive: !metadata.active,
           ...(resultId && { resultId }),
           ...(queuePosition !== null && { queuePosition }),
           ...blockers.get(item.assignmentId),
@@ -270,7 +261,7 @@ export class WorkspaceQueries {
     if (cursor && cursor.priority !== 0) return [];
     const rows = this.db.prepare(`
       SELECT d.task_id AS taskId, a.id AS assignmentId, t.project_id AS projectId, a.tool_id AS toolId,
-        substr(t.objective, 1, 160) AS objective, a.state, d.delivered_at AS updatedAt, r.id AS resultId,
+        substr(t.objective, 1, 160) AS objective, t.title, a.state, d.delivered_at AS updatedAt, r.id AS resultId,
         0 AS priority, NULL AS queuePosition,
         d.delivered_at AS sortTime, -d.assignment_order AS sortOrder
       FROM overview_latest_deliveries d

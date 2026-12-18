@@ -59,7 +59,12 @@ export function initializeSchema(db: DatabaseSync) {
       updated_at TEXT NOT NULL,
       stage TEXT,
       prompt_attempted INTEGER,
-      stop_reason TEXT
+      stop_reason TEXT,
+      execution_token TEXT,
+      launch_pending INTEGER NOT NULL DEFAULT 0,
+      root_identity TEXT,
+      observed_processes TEXT,
+      stop_requested INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
     CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
@@ -137,11 +142,35 @@ export function initializeSchema(db: DatabaseSync) {
   `);
   writeTransaction(db, () => {
     initializeMemoryWrites(db);
-    if (!db.prepare("PRAGMA table_info(tasks)").all().some(column => column.name === "lifecycle")) {
+    const checkpoints = db.prepare("PRAGMA table_info(assignment_execution_checkpoints)").all();
+    if (!checkpoints.some(column => column.name === "execution_token")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN execution_token TEXT");
+    }
+    if (!checkpoints.some(column => column.name === "stop_requested")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!checkpoints.some(column => column.name === "launch_pending")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN launch_pending INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!checkpoints.some(column => column.name === "root_identity")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN root_identity TEXT");
+    }
+    if (!checkpoints.some(column => column.name === "observed_processes")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN observed_processes TEXT");
+    }
+    const taskColumns = db.prepare("PRAGMA table_info(tasks)").all();
+    if (!taskColumns.some(column => column.name === "title")) {
+      db.exec("ALTER TABLE tasks ADD COLUMN title TEXT");
+    }
+    if (!taskColumns.some(column => column.name === "title_revision")) {
+      db.exec("ALTER TABLE tasks ADD COLUMN title_revision INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!taskColumns.some(column => column.name === "lifecycle")) {
       db.exec(`ALTER TABLE tasks ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'active'
         CHECK (lifecycle IN ('active', 'archived', 'deleted'))`);
     }
     db.exec(`
+      DROP TABLE IF EXISTS assignment_review_plans;
       CREATE INDEX IF NOT EXISTS tasks_archived_created_id ON tasks(created_at, id) WHERE lifecycle = 'archived';
       CREATE TABLE IF NOT EXISTS workstation_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -157,25 +186,10 @@ export function initializeSchema(db: DatabaseSync) {
         prompt_attempted_at TEXT, delivered_at TEXT, prompt_attempt_order INTEGER,
         project_identity TEXT CHECK (project_identity IS NULL OR json_valid(project_identity))
       );
-      CREATE TABLE IF NOT EXISTS assignment_review_plans (
-        source_assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
-        critic_tool_id TEXT NOT NULL,
-        model_id TEXT,
-        reasoning_effort TEXT,
-        session_options TEXT,
-        status TEXT NOT NULL CHECK (status IN ('armed', 'pending_enqueue', 'enqueued', 'skipped', 'failed')),
-        review_assignment_id TEXT UNIQUE REFERENCES assignments(id) ON DELETE SET NULL,
-        failure_reason TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS assignment_review_plans_pending
-        ON assignment_review_plans(status) WHERE status = 'pending_enqueue';
       CREATE TABLE IF NOT EXISTS assignment_reviews (
         assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
         source_assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
         source_result_id TEXT NOT NULL REFERENCES results(id) ON DELETE CASCADE,
-        trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('manual', 'auto')),
         evidence_kind TEXT NOT NULL CHECK (evidence_kind IN ('git', 'tool_reported', 'text_only')),
         diff_truncated INTEGER NOT NULL DEFAULT 0 CHECK (diff_truncated IN (0, 1)),
         changed_files TEXT,
@@ -205,6 +219,13 @@ export function initializeSchema(db: DatabaseSync) {
       );
     `);
     db.prepare("INSERT OR IGNORE INTO workstation_identity VALUES (1, ?, ?)").run(randomUUID(), randomUUID());
+    const reviewColumns = db.prepare("PRAGMA table_info(assignment_reviews)").all();
+    if (reviewColumns.some(column => column.name === "trigger_kind")) {
+      db.exec("ALTER TABLE assignment_reviews DROP COLUMN trigger_kind");
+    }
+    if (!reviewColumns.some(column => column.name === "workspace")) {
+      db.exec("ALTER TABLE assignment_reviews ADD COLUMN workspace TEXT");
+    }
     const forkColumns = db.prepare("PRAGMA table_info(session_forks)").all();
     if (!forkColumns.some(column => column.name === "inherited_result_rowid")) {
       db.exec("ALTER TABLE session_forks ADD COLUMN inherited_result_rowid INTEGER");
@@ -238,10 +259,10 @@ export function initializeSchema(db: DatabaseSync) {
     )`);
     // Keep the version in the same transaction even for changes from another connection.
     for (const table of ["assignments", "assignment_sessions", "results", "assignment_metrics", "assignment_memory_projects",
-      "assignment_review_plans", "assignment_reviews", "assignment_verdicts"]) {
+      "assignment_reviews", "assignment_verdicts"]) {
       for (const [operation, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]]) {
         const task = table === "assignments" ? `${row}.task_id`
-          : `(SELECT task_id FROM assignments WHERE id = ${row}.${table === "assignment_review_plans" ? "source_assignment_id" : "assignment_id"})`;
+          : `(SELECT task_id FROM assignments WHERE id = ${row}.assignment_id)`;
         db.exec(`CREATE TRIGGER IF NOT EXISTS task_revision_${table}_${operation}
           AFTER ${operation} ON ${table}
           BEGIN
@@ -249,10 +270,6 @@ export function initializeSchema(db: DatabaseSync) {
             ON CONFLICT(task_id) DO UPDATE SET revision = task_revisions.revision + 1;
           END`);
       }
-    }
-    const reviews = db.prepare("PRAGMA table_info(assignment_reviews)").all();
-    if (!reviews.some(column => column.name === "workspace")) {
-      db.exec("ALTER TABLE assignment_reviews ADD COLUMN workspace TEXT");
     }
     const metrics = db.prepare("PRAGMA table_info(assignment_metrics)").all();
     if (!metrics.some(column => column.name === "delivery_evidence")) {

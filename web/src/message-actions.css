@@ -10,6 +10,9 @@
   padding: 0;
 }
 
+.reply-toolbar:has(> .inline-notice) { flex-wrap: wrap; }
+.reply-toolbar > .inline-notice { flex: 0 0 100%; order: 1; }
+
 .reply-toolbar .reply-action {
   flex: 0 1 auto;
   inline-size: 30px;

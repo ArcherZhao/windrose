@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { expectedWorkstationHeader } from "./memory-client.js";
+import { taskDisplayTitle } from "./workspace-navigation.jsx";
 
 const counts = new Intl.NumberFormat("zh-CN");
 const toolManagement = {
@@ -255,7 +256,7 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
             <div className="tool-recent-heading">
               <a href={taskHref(row.taskId) + `#assignment-${encodeURIComponent(row.assignmentId)}`}
                 onClick={event => followTaskLink(event, row.taskId, false, `assignment-${row.assignmentId}`)}>
-                {row.objective || `查看派发 · ${row.assignmentId.slice(0, 8)}`}
+                {taskDisplayTitle(row) || `查看派发 · ${row.assignmentId.slice(0, 8)}`}
               </a>
               <span className={`badge ${row.cancelledAt ? "cancelled" : row.state}`}>
                 {row.cancelledAt ? "已取消" : stateLabels[row.state] ?? row.state}</span>

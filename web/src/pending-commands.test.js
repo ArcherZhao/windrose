@@ -194,7 +194,7 @@ for (const [method, field, value] of [
 }
 
 test("共享恢复状态兼容旧键、原有内联标记和仅在当前标签保存的手动材料", t => {
-  const legacy = { key: "legacy", path: "/api/tasks/task/assignments/reviewable",
+  const legacy = { key: "legacy", path: "/api/tasks/task/assignments/assignment/review",
     contextRecovery: "review-action-downgraded", input: { instruction: "审稿" } };
   const storage = browserStorage([["tessera.pending.legacy", JSON.stringify(legacy)]]);
   installBrowserStorage(t, storage);
@@ -213,4 +213,14 @@ test("共享恢复状态兼容旧键、原有内联标记和仅在当前标签�
   assert.equal(origin.pendingCommands().find(item => item.key === command.key).input.material.text, "仅原页留存");
   assert.equal(observer.pendingCommands().find(item => item.key === command.key).contextRecovery, "identity-changed");
   assert.doesNotMatch(storage.getItem("windrose.pending.material"), /仅原页留存/);
+});
+
+test("已移除的人工核对请求不再进入待核对队列", t => {
+  const key = "windrose.pending.retired-resolve";
+  const value = JSON.stringify({ key: "retired-resolve", path: "/api/assignments/assignment/resolve", input: {} });
+  const storage = browserStorage([[key, value]]);
+  installBrowserStorage(t, storage);
+  const client = createWorkspaceClient(workstationScope("/"));
+  assert.deepEqual(client.pendingCommands(), []);
+  assert.equal(storage.getItem(key), value);
 });

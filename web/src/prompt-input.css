@@ -78,30 +78,19 @@
   min-width: 0;
 }
 
-.windrose-prompt .composer-settings > .composer-control {
-  min-width: 0;
-  max-width: min(7rem, 100%);
-}
-
 .windrose-prompt .composer-settings :is(.model-picker-toggle, select) {
   height: var(--composer-control-height);
   min-height: var(--composer-control-height);
   max-width: 100%;
   border-color: transparent;
   border-radius: var(--radius-full);
-  background: transparent;
+  background-color: transparent;
   color: var(--muted);
 }
 
 .windrose-prompt .composer-settings :is(.model-picker-toggle, select):is(:focus-visible, :hover) {
-  background: var(--raised);
+  background-color: var(--raised);
   color: var(--text);
-}
-
-.windrose-prompt .composer-settings .composer-control select {
-  width: auto;
-  padding-inline: 4px;
-  text-overflow: ellipsis;
 }
 
 .composer-tool-picker {
@@ -173,17 +162,6 @@
 
 .windrose-prompt .composer-settings .model-picker {
   max-width: min(16rem, 100%);
-}
-
-.windrose-prompt .composer-target {
-  order: -1;
-  max-width: 12rem;
-  margin-inline: 0 auto;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--muted);
-  font-size: var(--font-xs);
 }
 
 .windrose-prompt .composer-submit {
@@ -313,11 +291,6 @@
   }
   .windrose-prompt .composer-settings .model-picker {
     max-width: min(12rem, 100%);
-  }
-  .windrose-prompt .composer-target {
-    order: 0;
-    max-width: 5rem;
-    margin-inline: auto 0;
   }
 }
 

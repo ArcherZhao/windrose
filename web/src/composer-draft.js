@@ -31,7 +31,7 @@ export function sameDraftInstruction(left, right) {
 export function setDraft(drafts, key, changes) {
   const draft = { ...drafts.get(key), ...changes, revision: crypto.randomUUID() };
   delete draft.uploadError;
-  if (draft.instruction || draft.image || draft.dispatch || draft.autoReview) drafts.set(key, draft);
+  if (draft.instruction || draft.image || draft.dispatch) drafts.set(key, draft);
   else drafts.delete(key);
   return draft;
 }

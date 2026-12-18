@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
+import { taskDisplayTitle } from "./workspace-navigation.jsx";
 
-const hitLabels = { objective: "原始目标", instruction: "派发指令", error: "派发错误", result: "已交付结果" };
+const hitLabels = { title: "任务标题", objective: "原始目标", instruction: "派发指令", error: "派发错误", result: "已交付结果" };
 const initialSearch = { query: "" };
 
 export function dateRange(days) {
@@ -36,11 +37,11 @@ function Filter({ label, value, onChange, children }) {
 
 function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onNavigate }) {
   const { hit, taskId } = item;
-  const anchor = hit?.kind === "result" ? `result-${hit.resultId}` : hit ? `assignment-${hit.assignmentId}` : "";
-  const label = hit?.kind === "result" ? "查看所在结果" : hit ? "查看所在派发" : "打开任务";
+  const anchor = hit?.kind === "result" ? `result-${hit.resultId}` : hit?.assignmentId && hit.kind !== "title" ? `assignment-${hit.assignmentId}` : "";
+  const label = hit?.kind === "result" ? "查看所在结果" : anchor ? "查看所在派发" : "打开任务";
   const state = item.latestCancelledAt ? "cancelled" : item.latestState;
   return <li className="task-history-item">
-    <strong>{item.objective}</strong>
+    <strong>{taskDisplayTitle(item)}</strong>
     <p className="muted">
       {projectNames.get(item.projectId) ?? item.projectId} · <time dateTime={item.createdAt}>
         {new Date(item.createdAt).toLocaleString()}

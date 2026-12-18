@@ -18,6 +18,9 @@ export function unavailableDispatchSettings(settings, catalog, modelEvidence) {
 
 const catalogTtlMs = 30_000;
 const catalogLimit = 24;
+// The workstation rejects reads beyond its concurrent probe limit. Those reads are retried, not reported.
+const busyRetryDelaysMs = [800, 1600, 3200];
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function latestCatalogEntry(left, right) {
   if (!left?.data) return right?.data ? right : undefined;
@@ -53,7 +56,18 @@ export function createModelCatalogs() {
       publish();
     }
     const options = workstationUuid ? { headers: { [expectedWorkstationHeader]: workstationUuid } } : undefined;
-    entry.pending = api(path, options).then(response => {
+    async function request(attempt = 0) {
+      try {
+        return await api(path, options);
+      } catch (error) {
+        const delay = busyRetryDelaysMs[attempt];
+        if (error.errorCode !== "TOOL_OPTIONS_BUSY" || delay === undefined) throw error;
+        await wait(delay);
+        if (entries.get(key) !== entry) throw error;
+        return request(attempt + 1);
+      }
+    }
+    entry.pending = request().then(response => {
       const { catalogCheckedAt, ...settings } = response;
       const data = Object.hasOwn(response, "catalogCheckedAt") ? settings : response;
       const catalog = entry.data && JSON.stringify(entry.data) === JSON.stringify(data) ? entry.data : data;

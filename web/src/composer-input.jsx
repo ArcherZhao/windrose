@@ -114,7 +114,7 @@ function ImageThumbnail({ image }) {
 }
 
 export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, editorAnchor, projectId, placeholder, busy, imageCapability, imageConnection,
-  uploadingImage, checkingImage, setImageCheck, setTextCheck, contextControls, target, footer, onDraftPresenceChange, onTextDraftChange,
+  uploadingImage, checkingImage, setImageCheck, setTextCheck, contextControls, footer, onDraftPresenceChange, onTextDraftChange,
   activeOverlay, setOverlay, overlayScope, workstationUuid, canReferenceProjectFiles, instructionInvalid }) {
   const [fileQuery, setFileQuery] = useState(null);
   const mention = activeOverlay === "files" ? fileQuery : null;
@@ -650,7 +650,6 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       }} />
       {contextControls && <div className="composer-settings" role="group" aria-label="派发设置">
         {contextControls}
-        {target && <span className="composer-target" title={target}>{target}</span>}
       </div>}
       {footer(checkingImage || readingText || Boolean(textPreview || (image && imageCapability === false)), Boolean(image))}
     </InputGroupAddon>

@@ -6,11 +6,10 @@ import { body, boundWorkstationPath, boundWorkstationPrefix, expectedWorkstation
 import type { Store } from "../store.ts";
 import { readContextOptions } from "./memory.ts";
 
-export const newReviewablePath = "/api/tasks/reviewable";
 export const manualReviewPath = "/api/tasks/:id/assignments/:assignmentId/review";
 export const assignmentVerdictPath = "/api/tasks/:id/assignments/:assignmentId/verdict";
 
-export function requireReviewBinding(request: FastifyRequest) {
+function requireReviewBinding(request: FastifyRequest) {
   if (!request.routeOptions.url.startsWith(boundWorkstationPrefix + "/") &&
     request.headers[expectedWorkstationHeader] === undefined) {
     throw new RequestError(400, "独立审稿与裁决需要绑定工作机 UUID");
@@ -25,17 +24,6 @@ type Write = (request: FastifyRequest, target: string, input: object, action: ()
 
 function assertFields(input: Record<string, unknown>, fields: string[]) {
   if (Object.keys(input).some(key => !fields.includes(key))) throw new RequestError(400, "无效的审稿或裁决选项");
-}
-
-export function readAutoReview(input: Record<string, unknown>, variant: "legacy" | "context" | "reviewable",
-  readSettings: (input: Record<string, unknown>) => DispatchSettings) {
-  if (!Object.hasOwn(input, "autoReview")) return undefined;
-  if (variant !== "reviewable") throw new RequestError(400, "自动审稿需要 /reviewable 派发入口");
-  const value = input.autoReview;
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new RequestError(400, "需要 autoReview 对象");
-  const selected = value as Record<string, unknown>;
-  assertFields(selected, settingFields);
-  return { toolId: text(selected.toolId, "autoReview.toolId", 128), ...readSettings(selected) };
 }
 
 export function registerReviewRoutes(app: FastifyInstance, dependencies: {

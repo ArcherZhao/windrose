@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Dialog } from "@playwright/test";
 import { projectId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send } from "./helpers.ts";
+import { chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionToolbar } from "./helpers.ts";
 
 test.use({ workstationMode: "memory" });
 
-test("收起透视只接收胶囊统计，展开后仍提供待确认的完整原文", async ({ page, workstation }) => {
+test("收起透视只接收上下文统计，展开后仍提供待确认的完整原文", async ({ page, workstation }) => {
   await page.addInitScript(() => {
     sessionStorage.setItem("testPreviewFormData", "0");
     const OriginalFormData = window.FormData;
@@ -31,7 +31,7 @@ test("收起透视只接收胶囊统计，展开后仍提供待确认的完整�
   expect(compactBody).not.toHaveProperty("compiledPrompt");
   expect(compactBody).not.toHaveProperty("previewDigest");
   const button = page.getByRole("button", { name: "打开上下文透视" });
-  await expect(button).toHaveText(/上下文 · 静态 \d+/);
+  await expect(button).toHaveAttribute("title", /上下文 · 静态 \d+/);
   expect(Number(await page.evaluate(() => sessionStorage.getItem("testPreviewFormData")))).toBeLessThanOrEqual(1);
 
   const full = previewResponse();
@@ -251,7 +251,8 @@ test("确认原文后绑定预览摘要，外部修改提示重确认，交付�
   await expect(assignment).toContainText("测试结果 1");
   await expect(page.getByText("本轮上下文", { exact: true })).toHaveCount(0);
   await expect(assignment.getByText("查看冻结正文", { exact: true })).toHaveCount(0);
-  await assignment.getByRole("button", { name: "交付核对", exact: true }).click();
+  await assignment.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitem", { name: "交付核对", exact: true }).click();
   const audit = page.getByRole("complementary", { name: "交付核对" });
   await audit.getByText("查看冻结正文", { exact: true }).click();
   await expect(audit.getByText("查看冻结正文 · 已确认交付", { exact: true })).toBeVisible();
@@ -852,11 +853,14 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
       } finally { await alternate.close(); }
     }
     await send(page).click();
-    const sessionMode = (target: Page) => target.getByRole("combobox", { name: "会话方式", exact: true });
     await expect(page.getByRole("region", { name: "待恢复派发", exact: true })).toBeVisible();
     if (changeSessionMode) {
-      await sessionMode(page).selectOption("existing");
-      await expect(sessionMode(page)).toHaveValue("existing");
+      await page.route("**/api/sessions?**", route => route.fulfill({ json: {
+        sessions: [{ sessionId: "restored-session", title: "已有会话" }],
+      } }));
+      await chooseSessionMode(page, "existing");
+      await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("restored-session");
+      await page.keyboard.press("Escape");
       await page.getByRole("button", { name: "派发选项" }).click();
       await expect(page.locator(".pwa-draft-version").filter({ hasText: instruction })).toBeVisible();
       await page.keyboard.press("Escape");
@@ -867,9 +871,13 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
     async function recoverOriginal() {
       const recovery = await openPendingNotice(page, "待恢复派发");
       await expect(recovery).toContainText("工作机已降级且原请求未入库");
-      page.once("dialog", dialog => dialog.accept());
-      await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-      await expect(input(page)).toHaveText(instruction);
+      const accept = (dialog: Dialog) => dialog.accept();
+      page.on("dialog", accept);
+      try {
+        await recovery.getByRole("button", { name: "取回派发草稿" }).click();
+        await expect(recovery).toHaveCount(0);
+        await expect(input(page)).toHaveText(instruction);
+      } finally { page.off("dialog", accept); }
     }
     if (!changeSessionMode) await recoverOriginal();
 
@@ -892,10 +900,10 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
       await next.keyboard.press("Escape");
       await expect(input(next)).toHaveText(instruction);
       if (changeSessionMode) {
-        await expect(sessionMode(next)).toHaveValue("existing");
+        await expect(sessionToolbar(next)).toHaveAttribute("data-session-mode", "existing");
         await recoverOriginal();
-        await expect(sessionMode(page)).toHaveValue("new");
-        await sessionMode(next).selectOption("new");
+        await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
+        await chooseSessionMode(next, "new");
       }
       const consent = next.getByRole("button", { name: "确认不带上下文" });
       await expect(consent).toBeVisible();
