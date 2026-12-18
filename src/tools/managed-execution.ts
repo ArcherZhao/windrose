@@ -636,7 +636,6 @@ export function createScanCoalescer(scan: ProcessScanner): ProcessScanner {
     signal?: AbortSignal;
     deadline: number;
     settled: boolean;
-    retried?: true;
     resolve(snapshot: ManagedSnapshot): void;
     reject(error: unknown): void;
     cleanup(): void;
@@ -674,45 +673,44 @@ export function createScanCoalescer(scan: ProcessScanner): ProcessScanner {
         abortListeners.push(() => item.signal!.removeEventListener("abort", onAbort));
       }
     }
-    function finish(settle: (item: PendingScan) => void, truncated: boolean) {
+    function finish(settle: (item: PendingScan) => void) {
       for (const remove of abortListeners) remove();
-      const now = performance.now();
-      const toSettle: PendingScan[] = [];
-      const toRetry: PendingScan[] = [];
-      for (const item of active) {
-        if (item.settled) continue;
-        if (truncated && item.deadline > deadline && !item.signal?.aborted && now < item.deadline) {
-          item.retried = true;
-          toRetry.push(item);
-        } else {
-          item.settled = true;
-          item.cleanup();
-          toSettle.push(item);
-        }
-      }
-      if (toRetry.length) queued.unshift(...toRetry);
       inFlight = false;
       drain();
-      for (const item of toSettle) settle(item);
+      for (const item of active) {
+        if (item.settled) continue;
+        item.settled = true;
+        item.cleanup();
+        settle(item);
+      }
     }
     void scan(tokens, executions, controller?.signal, deadline).then(
-      snapshot => finish(item => item.resolve(snapshot), Boolean(snapshot.partial)),
-      error => finish(item => item.reject(error), true),
+      snapshot => finish(item => item.resolve(snapshot)),
+      error => finish(item => item.reject(error)),
     );
   }
 
   function drain() {
     if (inFlight || !queued.length) return;
-    if (queued[0].retried) {
-      const floor = queued[0].deadline;
-      const batch: PendingScan[] = [];
-      for (let index = queued.length - 1; index >= 0; index--) {
-        if (queued[index].deadline >= floor) batch.unshift(queued.splice(index, 1)[0]);
+    const now = performance.now();
+    const first = queued.shift()!;
+    const batch = [first];
+    let minDeadline = first.deadline;
+    let maxDeadline = first.deadline;
+    if (first.deadline > now) {
+      for (let index = 0; index < queued.length;) {
+        const item = queued[index];
+        const nextMin = Math.min(minDeadline, item.deadline);
+        const nextMax = Math.max(maxDeadline, item.deadline);
+        if (nextMin - now >= (nextMax - now) * 0.5) {
+          batch.push(queued.splice(index, 1)[0]);
+          minDeadline = nextMin;
+          maxDeadline = nextMax;
+        } else {
+          index++;
+        }
       }
-      runBatch(batch);
-      return;
     }
-    const batch = queued.splice(0, queued.length);
     runBatch(batch);
   }
 

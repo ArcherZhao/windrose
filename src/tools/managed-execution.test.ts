@@ -767,11 +767,9 @@ test("并发进程盘点会合并为单次批次扫描，顺序两次确认保�
   assert.equal(await confirm, snap3);
 });
 
-test("长短预算混批被短超时截断时，短预算照常结算，长预算在自身截止时间内自动补扫", async () => {
+test("合批扫描按剩余预算分批避免短超时截断，且部分扫描发现的子进程证据直接交付不丢弃", async () => {
   const calls: Array<{ tokens: readonly string[]; deadline: number }> = [];
   const gates: Array<ReturnType<typeof Promise.withResolvers<ManagedSnapshot>>> = [];
-  const emptySnapshot = (partial?: true): ManagedSnapshot =>
-    ({ matches: new Map(), identities: new Map(), unreadable: new Set(), ...(partial ? { partial } : {}) });
   const coalesced = createScanCoalescer(async (tokens, _executions = [], _signal, deadline = 0) => {
     calls.push({ tokens, deadline });
     const gate = Promise.withResolvers<ManagedSnapshot>();
@@ -781,44 +779,48 @@ test("长短预算混批被短超时截断时，短预算照常结算，长预�
 
   const now = performance.now();
   const initial = coalesced(["init"], [], undefined, now + 5000);
-  const shortPartial = coalesced(["short"], [], undefined, now + 80);
-  const longAfterPartial = coalesced(["long"], [], undefined, now + 2000);
+  const shortScan = coalesced(["short"], [], undefined, now + 80);
+  const longA = coalesced(["longA"], [execution], undefined, now + 2000);
+  const longB = coalesced(["longB"], [], undefined, now + 2400);
 
-  gates[0].resolve(emptySnapshot());
+  gates[0].resolve(census([]));
   await initial;
 
-  // Mixed batch uses the shorter deadline; when it returns partial, only the short caller gets it.
+  // Short-budget request runs in its own batch without truncating long-budget callers.
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1].tokens, ["short", "long"]);
-  assert.equal(calls[1].deadline, now + 80);
-  const partialSnapshot = emptySnapshot(true);
-  gates[1].resolve(partialSnapshot);
-  assert.equal(await shortPartial, partialSnapshot);
+  assert.deepEqual(calls[1], { tokens: ["short"], deadline: now + 80 });
+  const shortPartial = { ...census([]), partial: true as const };
+  gates[1].resolve(shortPartial);
+  assert.equal(await shortScan, shortPartial);
 
-  // The long-budget caller immediately retries with its own deadline and gets a complete snapshot.
+  // Similar long-budget callers coalesce, and a partial snapshot carrying a child sighting is delivered directly.
   assert.equal(calls.length, 3);
-  assert.deepEqual(calls[2].tokens, ["long"]);
-  assert.equal(calls[2].deadline, now + 2000);
-  const fullSnapshot = emptySnapshot();
-  gates[2].resolve(fullSnapshot);
-  assert.equal(await longAfterPartial, fullSnapshot);
+  assert.deepEqual(calls[2], { tokens: ["longA", "longB"], deadline: now + 2000 });
+  const child = { ...trusted, pid: 201, parent: root.pid, group: 201, started: "21" };
+  const partialWithChild: ManagedSnapshot = {
+    boot: "boot",
+    matches: new Map([["longA", []], ["longB", []]]),
+    identities: new Map([[root.pid, root]]),
+    processes: new Map([
+      [root.pid, { pid: root.pid, parent: 1, group: root.group, uid: root.uid!, zombie: false }],
+      [child.pid, { pid: child.pid, parent: root.pid, group: child.group, uid: child.uid!, zombie: false }],
+    ]),
+    unreadable: new Set([child.pid]),
+    partial: true,
+  };
+  gates[2].resolve(partialWithChild);
+  const [gotA, gotB] = await Promise.all([longA, longB]);
+  assert.equal(gotA, partialWithChild);
+  assert.equal(gotB, partialWithChild);
 
-  // Same guarantee when the short deadline fails the batch (e.g. ps timeout): long caller still retries.
-  const blocker = coalesced(["b"], [], undefined, now + 5000);
-  const shortTimeout = coalesced(["short2"], [], undefined, now + 90);
-  const longAfterError = coalesced(["long2"], [], undefined, now + 2500);
-  gates[3].resolve(emptySnapshot());
-  await blocker;
+  // Save the blocking observation from the partial scan; after the parent exits and the child is reparented,
+  // only that saved observation keeps the execution from being falsely released.
+  const first = assessExecution(execution, gotA);
+  assert.equal(first.presence, "unknown");
+  assert.ok(first.observedProcesses.some(item => item.pid === child.pid));
 
-  assert.equal(calls.length, 5);
-  assert.equal(calls[4].deadline, now + 90);
-  gates[4].reject(new Error("ps timeout"));
-  await assert.rejects(shortTimeout, /ps timeout/);
-
-  assert.equal(calls.length, 6);
-  assert.deepEqual(calls[5].tokens, ["long2"]);
-  assert.equal(calls[5].deadline, now + 2500);
-  const recoveredSnapshot = emptySnapshot();
-  gates[5].resolve(recoveredSnapshot);
-  assert.equal(await longAfterError, recoveredSnapshot);
+  const reparentedChild = { ...child, parent: 1 };
+  const next = assessExecution({ ...execution, observedProcesses: first.observedProcesses }, census([reparentedChild]));
+  assert.equal(next.presence, "unknown");
+  assert.ok(next.observedProcesses.some(item => item.pid === child.pid));
 });
