@@ -1478,7 +1478,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (stale) void probe.catch(() => {});
     }
     if (stale) return response(stale);
-    if (!probe) throw new RequestError(409, "正在读取工具选项，请稍后重试");
+    if (!probe) throw new RequestError(409, "正在读取工具选项，请稍后重试", "TOOL_OPTIONS_BUSY");
     try {
       return response(await probe);
     } catch (error) {

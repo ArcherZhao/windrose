@@ -65,3 +65,42 @@ test("同工作机同组的更新清单淘汰另一项精确目录里的旧模�
   const modelEvidence = cache.getModelEvidence("uuid", baseQuery).data;
   assert.equal(unavailableDispatchSettings({ modelId: "old", extras: [] }, oldCatalog, modelEvidence).model, true);
 });
+
+test("工作机读取槽位已满时自动重试，不把 409 当作读取失败", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cache = createModelCatalogs();
+  const catalog = { model: { choices: [{ value: "model" }] } };
+  let calls = 0;
+  const api = async () => {
+    calls++;
+    if (calls < 3) throw Object.assign(new Error("正在读取工具选项，请稍后重试"), { status: 409, errorCode: "TOOL_OPTIONS_BUSY" });
+    return catalog;
+  };
+  const read = cache.load(api, "uuid", baseQuery, baseQuery);
+  for (let i = 0; i < 2; i++) {
+    await new Promise(setImmediate);
+    assert.equal(cache.get("uuid", baseQuery).error, undefined);
+    t.mock.timers.tick(5_000);
+  }
+  assert.equal(await read, catalog);
+  assert.equal(calls, 3);
+  assert.equal(cache.get("uuid", baseQuery).error, undefined);
+});
+
+test("工作机持续繁忙时最终报告错误", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const cache = createModelCatalogs();
+  let calls = 0;
+  const api = async () => {
+    calls++;
+    throw Object.assign(new Error("busy"), { status: 409, errorCode: "TOOL_OPTIONS_BUSY" });
+  };
+  const read = assert.rejects(cache.load(api, "uuid", baseQuery, baseQuery), /busy/);
+  for (let i = 0; i < 4; i++) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(5_000);
+  }
+  await read;
+  assert.equal(calls, 4);
+  assert.equal(cache.get("uuid", baseQuery).error.status, 409);
+});
