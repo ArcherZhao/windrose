@@ -4,7 +4,21 @@ import { projectId, toolId } from "./fixtures.ts";
 
 export const input = (page: Page) => page.getByRole("textbox", { name: "指令", exact: true });
 export const send = (page: Page) => page.getByRole("button", { name: "提交派发", exact: true });
-export const sessionMode = (page: Page) => page.getByRole("combobox", { name: "会话方式", exact: true });
+export const sessionToolbar = (page: Page) => page.getByRole("group", { name: "派发工具栏", exact: true });
+
+export async function chooseSessionMode(page: Page, mode: "new" | "recent" | "existing") {
+  const toolbar = sessionToolbar(page);
+  await expect(toolbar).toBeVisible();
+  if (mode === "existing") {
+    const picker = toolbar.getByRole("button", { name: "选择已有会话", exact: true });
+    if (await picker.getAttribute("aria-expanded") !== "true") await picker.click();
+    return;
+  } else if (await toolbar.getAttribute("data-session-mode") !== mode) {
+    const label = mode === "new" ? "改用新会话" : "切回最近会话";
+    await toolbar.getByRole("button", { name: label, exact: true }).click();
+  }
+  await expect(toolbar).toHaveAttribute("data-session-mode", mode);
+}
 
 // 远端工作机和工作机队列收在侧栏的工作机切换面板里。
 export async function openWorkstationPanel(page: Page) {

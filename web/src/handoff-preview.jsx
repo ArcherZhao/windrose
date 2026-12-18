@@ -9,11 +9,13 @@ import { pwaRuntime } from "./pwa-runtime.js";
 
 const pageSize = 16000;
 
-export function CopyHandoffMaterial({ result, sourceUrl, selectionFor, children }) {
+export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, children }) {
   const [exportRange, setExportRange] = useState(null);
+  const trigger = useRef(null);
+  const movingToEvidence = useRef(false);
   const pointerRange = useRef(null);
   const [feedback, setFeedback] = useState(null);
-  const { resultId, text } = result;
+  const { resultId, text } = result ?? {};
   const copying = feedback?.copying === true;
 
   async function act(action, range) {
@@ -58,28 +60,38 @@ export function CopyHandoffMaterial({ result, sourceUrl, selectionFor, children 
   const canShare = typeof navigator.share === "function";
   const menu = <DropdownMenu modal={false} onOpenChange={(open, { event }) => {
     if (open) {
-      const pointerSelection = event instanceof KeyboardEvent ? null : pointerRange.current;
-      setExportRange(selectionFor(resultId) ?? pointerSelection);
+      movingToEvidence.current = false;
+      if (resultId) {
+        const pointerSelection = event instanceof KeyboardEvent ? null : pointerRange.current;
+        setExportRange(selectionFor(resultId) ?? pointerSelection);
+      }
     }
     pointerRange.current = null;
   }}>
-    <DropdownMenuTrigger aria-label="导出与分享" title="导出与分享" data-quote-result={resultId}
+    <DropdownMenuTrigger ref={trigger} aria-label="更多" title="更多" data-quote-result={resultId}
       render={<Button type="button" variant="ghost" size="icon-xs" className="reply-action" />}
       onPointerDown={event => {
-        pointerRange.current = event.isPrimary && event.button === 0 ? selectionFor(resultId) : null;
+        pointerRange.current = resultId && event.isPrimary && event.button === 0 ? selectionFor(resultId) : null;
       }}
       onPointerCancel={() => { pointerRange.current = null; }}>
       <Ellipsis size={15} aria-hidden="true" />
     </DropdownMenuTrigger>
-    <DropdownMenuContent align="end" side="top" className="min-w-40 w-max">
-      <DropdownMenuItem disabled={copying} onClick={() => void act("copy")}>复制整段交接材料</DropdownMenuItem>
-      <DropdownMenuItem disabled={copying} onClick={() => void act("download")}>下载整段</DropdownMenuItem>
-      {canShare && <DropdownMenuItem disabled={copying} onClick={() => void act("share")}>分享整段</DropdownMenuItem>}
-      <DropdownMenuSeparator />
-      <DropdownMenuItem disabled={copying || !exportRange} onClick={() => void act("copy", exportRange)}>复制选段交接材料</DropdownMenuItem>
-      <DropdownMenuItem disabled={copying || !exportRange} onClick={() => void act("download", exportRange)}>下载选段</DropdownMenuItem>
-      {canShare && <DropdownMenuItem disabled={copying || !exportRange}
-        onClick={() => void act("share", exportRange)}>分享选段</DropdownMenuItem>}
+    <DropdownMenuContent align="end" side="top" className="min-w-40 w-max" finalFocus={() => !movingToEvidence.current}>
+      {result && <>
+        <DropdownMenuItem disabled={copying} onClick={() => void act("copy")}>复制整段交接材料</DropdownMenuItem>
+        <DropdownMenuItem disabled={copying} onClick={() => void act("download")}>下载整段</DropdownMenuItem>
+        {canShare && <DropdownMenuItem disabled={copying} onClick={() => void act("share")}>分享整段</DropdownMenuItem>}
+        <DropdownMenuSeparator />
+        <DropdownMenuItem disabled={copying || !exportRange} onClick={() => void act("copy", exportRange)}>复制选段交接材料</DropdownMenuItem>
+        <DropdownMenuItem disabled={copying || !exportRange} onClick={() => void act("download", exportRange)}>下载选段</DropdownMenuItem>
+        {canShare && <DropdownMenuItem disabled={copying || !exportRange}
+          onClick={() => void act("share", exportRange)}>分享选段</DropdownMenuItem>}
+        <DropdownMenuSeparator />
+      </>}
+      <DropdownMenuItem onClick={() => {
+        movingToEvidence.current = !evidenceOpen;
+        onOpenEvidence(trigger.current);
+      }}>交付核对</DropdownMenuItem>
     </DropdownMenuContent>
   </DropdownMenu>;
 

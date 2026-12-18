@@ -7,11 +7,15 @@ import Ellipsis from "lucide-react/icons/ellipsis";
 import Eye from "lucide-react/icons/eye";
 import Layers from "lucide-react/icons/layers";
 import LoaderCircle from "lucide-react/icons/loader-circle";
+import MessagesSquare from "lucide-react/icons/messages-square";
+import MessageSquarePlus from "lucide-react/icons/message-square-plus";
 import Terminal from "lucide-react/icons/terminal";
 import Type from "lucide-react/icons/type";
+import Undo2 from "lucide-react/icons/undo-2";
 import { formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { instructionPartLimit, projectFilePaths, projectFileReferenceLimit, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
 import antigravityIcon from "./assets/tools/antigravity.png?no-inline";
+import claudeIcon from "./assets/tools/claude.png?no-inline";
 import codexIcon from "./assets/tools/codex.png?no-inline";
 import deepseekIcon from "./assets/tools/deepseek.png?no-inline";
 import hermesIcon from "./assets/tools/hermes.png?no-inline";
@@ -31,11 +35,12 @@ import { PwaImport } from "./pwa-controls.jsx";
 import { keepDispatchDrafts, keepTextDrafts, setKeepDispatchDrafts, setKeepTextDrafts } from "./pwa-drafts.js";
 import { liveStates, statusNames } from "./task-status.js";
 import { WorkspaceContext } from "./workspace-context.js";
-import { AutoReviewControl, reviewChoice } from "./review-controls.jsx";
+import { ComposerReviewControl } from "./review-controls.jsx";
 import { ModelPicker } from "./dispatch-model-picker.jsx";
 
 const toolIcons = new Map([
   ["antigravity", antigravityIcon],
+  ["claude", claudeIcon],
   ["codex", codexIcon],
   ["deepseek", deepseekIcon],
   ["hermes", hermesIcon],
@@ -102,14 +107,15 @@ function sessionLabel({ sessionId, title, updatedAt }) {
   return [title?.trim() || "未命名会话", time, sessionId.slice(-12)].filter(Boolean).join(" · ");
 }
 
-function SessionPicker({ projectId, toolId, busy, selectedSessionId, onSelect, onListed, canPreview }) {
+function SessionPicker({ projectId, toolId, scope, busy, selectedSessionId, onSelect, onListed, canPreview, popup }) {
   const { api, workstation } = useContext(WorkspaceContext);
+  const select = useRef(null);
   const [page, setPage] = useState({ cursor: "" });
   const [catalog, setCatalog] = useState({ sessions: [], nextCursor: "", loading: true, error: "" });
   const selectedIsListed = catalog.sessions.some(session => session.sessionId === selectedSessionId);
   useLayoutEffect(() => {
-    onListed(selectedIsListed ? { projectId, toolId, sessionId: selectedSessionId } : null);
-  }, [onListed, selectedIsListed, projectId, toolId, selectedSessionId]);
+    onListed(selectedIsListed ? { scope, sessionId: selectedSessionId } : null);
+  }, [onListed, selectedIsListed, scope, selectedSessionId]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -141,10 +147,11 @@ function SessionPicker({ projectId, toolId, busy, selectedSessionId, onSelect, o
     setPage({ cursor });
   }
 
+  if (!popup) return null;
   return (
-    <div className="session-picker">
+    <ComposerPopover {...popup} className="session-picker" label="选择已有会话" kind="model" initialFocus={select}>
       <label>已有会话
-        <select name="sessionId" required value={selectedIsListed ? selectedSessionId : ""} disabled={busy}
+        <select ref={select} value={selectedIsListed ? selectedSessionId : ""} disabled={busy}
           onChange={event => onSelect(event.target.value)}>
           <option value="" disabled>请选择会话</option>
           {catalog.sessions.map(session => (
@@ -165,7 +172,8 @@ function SessionPicker({ projectId, toolId, busy, selectedSessionId, onSelect, o
           {catalog.nextCursor && <button className="quiet" type="button" disabled={busy}
             onClick={() => load(catalog.nextCursor)}>加载更多</button>}
         </>}
-    </div>
+      <button type="button" className="quiet" onClick={() => popup.onClose(true)}>关闭</button>
+    </ComposerPopover>
   );
 }
 
@@ -210,12 +218,13 @@ function useImageConnection(projectId, tool) {
 
 export function DispatchForm({
   projects, tools, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
-  continueRecent, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
+  continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
   forkSourceRefreshing, refreshForkSource,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
   feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
+  getReviewPreference, onReviewPreference,
   canReferenceProjectFiles: fileReferenceCapability, isPendingInstruction, pendingDraftCommands, pendingContextReview,
 }) {
   const { api, dispatchChoices, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
@@ -243,7 +252,6 @@ export function DispatchForm({
   }));
   const choice = !task && !dispatchChoice.tool ? { ...dispatchChoice, tool: preferredTool } : dispatchChoice;
   const selectedProject = choice.project;
-  const [, refreshReviewSelection] = useState(0);
   const [modelRevision, refreshModel] = useState(0);
   const [overlay, setActiveOverlay] = useState(null);
   const [modelStatusHost, setModelStatusHost] = useState(null);
@@ -258,6 +266,8 @@ export function DispatchForm({
   const submittingDraft = useRef(null);
   const explicitSettingsDraft = useRef(null);
   const optionsTrigger = useRef(null);
+  const sessionsTrigger = useRef(null);
+  const sessionsId = useId();
   const optionsId = useId();
   const projectId = task?.projectId ?? selectedProject;
   const projectDraftKey = id => JSON.stringify(["project", id]);
@@ -407,18 +417,6 @@ export function DispatchForm({
   const toolId = selectedToolId || pendingRecent?.toolId;
   const tool = availableTools.find(tool => tool.id === toolId);
   const toolAvailable = Boolean(tool);
-  const draftReview = drafts.current.get(draftKey)?.autoReview;
-  const reviewOverride = draftReview === undefined ? recovered?.input.autoReview : draftReview;
-  const autoReview = useMemo(() => independentReview && reviewOverride
-    ? reviewChoice(reviewDefaults, tools, toolId, reviewOverride) : null, [independentReview, reviewOverride, reviewDefaults, tools, toolId]);
-  const reviewBlocked = Boolean(reviewOverride && (!independentReview || !availableTools.some(tool => tool.id === autoReview?.toolId)));
-  function changeAutoReview(value) {
-    setDraft(drafts.current, draftKey, { autoReview: value });
-    refreshReviewSelection(revision => revision + 1);
-  }
-  useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
-    if (key === draftKey) refreshReviewSelection(revision => revision + 1);
-  }), [subscribe, draftKey]);
   const project = projects.find(project => project.id === projectId);
   const projectAvailable = Boolean(project && !project.archived && !project.directoryUnavailable);
   const { imageCapability, refresh, checking } = useImageConnection(projectAvailable ? projectId : null, tool);
@@ -434,8 +432,12 @@ export function DispatchForm({
     {toolAvailable && projectAvailable && <button type="button" className="quiet" disabled={checking || busy}
       onClick={refresh}>检查连接</button>}
   </div>;
-  const pickingSession = !selectedResult && !resumeFrom && !forkRequested && !handoffRecovery && sessionMode === "existing";
   const entry = resumeFrom?.item;
+  const canChooseExisting = !entry && !dispatchSource?.resultId && !selectedResult && !forkRequested && !handoffRecovery;
+  const pickingSession = canChooseExisting && sessionMode === "existing";
+  const switchToRecent = hasRecentSession && sessionMode === "new" && canChooseExisting;
+  const SessionSwitchIcon = switchToRecent ? Undo2 : MessageSquarePlus;
+  const sessionSwitchLabel = switchToRecent ? "切回最近会话" : "改用新会话";
   const missingRecentSession = sessionMode === "recent" && !entry && !selectedResult && !forkRequested && !handoffRecovery;
   const action = forkRequested ? "分叉续聊" : selectedResult ? "交接" : entry || pickingSession ? "续聊"
     : handoffRecovery ? "新会话" : "派发";
@@ -489,9 +491,29 @@ export function DispatchForm({
   ]);
   const modelBlocked = Boolean(modelValidation?.scope === modelScope && modelValidation.message);
   const overlayScope = JSON.stringify([modelScope, modelRevision, draftRestoreGenerations.current.get(draftKey), workstationUuid]);
-  const activeOverlay = overlay?.scope === overlayScope ? overlay.kind : null;
-  const setOverlay = kind => setActiveOverlay(kind ? { scope: overlayScope, kind } : null);
-  useLayoutEffect(() => setActiveOverlay(null), [overlayScope]);
+  const sessionScope = JSON.stringify([workstationUuid, projectId, selectedToolId, draftKey, modelRevision, recovered?.key]);
+  const scopeFor = kind => kind === "sessions" ? sessionScope : overlayScope;
+  const activeOverlay = overlay?.scope === scopeFor(overlay?.kind) ? overlay.kind : null;
+  const setOverlay = kind => setActiveOverlay(kind ? { scope: scopeFor(kind), kind } : null);
+  useLayoutEffect(() => {
+    setActiveOverlay(current => {
+      if (current?.kind === "sessions") return canChooseExisting && current.scope === sessionScope ? current : null;
+      return current?.scope === overlayScope ? current : null;
+    });
+  }, [overlayScope, sessionScope, canChooseExisting]);
+  const sessionsOpen = canChooseExisting && activeOverlay === "sessions";
+  const verifiedSessionId = pickingSession && listedSession?.scope === sessionScope && listedSession.sessionId === sessionId
+    ? sessionId : undefined;
+
+  function closeSessions(restoreFocus) {
+    setOverlay(null);
+    if (restoreFocus) sessionsTrigger.current?.focus({ preventScroll: true });
+  }
+
+  function openSessions() {
+    if (sessionsOpen) return closeSessions(false);
+    setOverlay("sessions");
+  }
 
   useLayoutEffect(() => {
     if (!task && recoveryProject) {
@@ -525,6 +547,11 @@ export function DispatchForm({
   function removeSource() {
     clearSource();
     chooseSession({ sessionMode: "new", sessionId: "" });
+  }
+
+  function restoreRecentSession() {
+    if (!recovered) chooseSession({ sessionMode: "recent", sessionId: "" });
+    continueRecent();
   }
 
   function chooseProject(id) {
@@ -610,14 +637,14 @@ export function DispatchForm({
       projectId, toolId, sessionMode, sessionId, source,
       modelId: model?.modelId, reasoningEffort: model?.reasoningEffort, sessionOptions: model?.sessionOptions,
       skipDefaults: model?.skipDefaults || undefined,
-      autoReview: reviewOverride ?? undefined, collectDiffs, requireImage: Boolean(recoveryNeedsImage || draft?.image),
+      collectDiffs, requireImage: Boolean(recoveryNeedsImage || draft?.image),
       material: Object.values(savedMaterial).some(Boolean) ? savedMaterial : undefined,
     };
     if (draft?.instruction || (!task && selectedProject !== preferredProject) || choice.tool !== preferredTool ||
         (recovered?.toolId && recovered.toolId !== preferredTool) || sessionMode !== defaultSessionMode || sessionId ||
         (!automaticResume && source) || settings.modelId || settings.reasoningEffort || settings.skipDefaults ||
         Object.values(settings.sessionOptions ?? {}).some(Boolean) || settings.collectDiffs ||
-        settings.requireImage || settings.material || settings.autoReview) return settings;
+        settings.requireImage || settings.material) return settings;
   }
 
   const currentDraftSettings = keepDispatch ? JSON.stringify(draftSettings(drafts.current.get(draftKey))) : undefined;
@@ -644,30 +671,14 @@ export function DispatchForm({
   }, [keepDispatch, draftKey, currentDraftSettings, pendingDraftCommands, submitting]);
   const materialBlocked = material.error || (!canHandoffMaterials && material.payload
     ? "当前工作机未启用固定材料交接，请明确移除材料后再提交。" : "");
-  const sessionControls = <>
-    {!selectedResult && !entry && !forkRequested && !handoffRecovery &&
-      <label className="composer-control"><span className="sr-only">会话方式</span>
-      <select value={sessionMode} disabled={busy}
-        onChange={event => {
-          const mode = event.target.value;
-          if (!recovered || mode !== "recent") chooseSession({ sessionMode: mode, sessionId: "",
-            ...(recovered?.sessionMode === "recent" ? { source: null } : {}) });
-          if (mode === "recent") continueRecent();
-        }}>
-        {task && <option value="recent">最近会话</option>}
-        <option value="new">新会话</option>
-        <option value="existing">选择会话</option>
-      </select>
-    </label>}
-    {projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
+  const sessionControls = projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
       draftKey={draftKey} workstationUuid={workstationUuid} projectId={projectId} toolId={toolId}
       initialSettings={modelRecovery?.input}
       composerSettings={composerSettings} resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
       editorAnchor={editorAnchor} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
       pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
       statusHost={modelStatusHost} contextHost={contextHost}
-      onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined} />}
-  </>;
+      onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined} />;
 
   const draftControls = "indexedDB" in window && <>
     <label><input type="checkbox" checked={keepDraft} onChange={event => {
@@ -777,7 +788,7 @@ export function DispatchForm({
       {diffOption}
     </ComposerPopover>}
   </>;
-  const sourceContext = (selectedResult || dispatchSource?.resultId || entry || pickingSession || forkRequested || handoffRecovery) && <div className="composer-source">
+  const sourceContext = (selectedResult || dispatchSource?.resultId || forkRequested || handoffRecovery) && <div className="composer-source">
     {dispatchSource?.resultId && !selectedResult && <div className="source">
       <p role="status">{sourceBodyPending ? "正在读取交接来源…" : "暂时无法读取原交接来源。"}</p>
       <button type="button" className="quiet" disabled={busy} onClick={removeHandoff}>移除引用</button>
@@ -799,32 +810,23 @@ export function DispatchForm({
       </div>
     </div>}
     {handoffRecovery && !selectedResult && <p className="muted">新会话会带入原任务目标。本次未选已交付结果。</p>}
-    {(selectedResult || entry) && <div className="source">
+    {selectedResult && <div className="source">
       <div>
-        <strong>{entry ? "继续此会话" : "交接结果"}</strong>
-        <a href={`#result-${selectedResult?.resultId ?? entry?.result?.resultId}`}>
-          {selectedResult?.label ?? resumeFrom?.label}
-        </a>
-        {selectedResult && <>
-          <p className="source-range">{dispatchSource?.unknownRange ? "原引用范围待核对" : sourceRange ? "所选片段" : "整段结果"}</p>
-          <p className="source-preview">{selectedResult.text.slice(sourceRange?.start ?? 0,
-            sourceRange ? Math.min(sourceRange.end, sourceRange.start + 160) : 160)}</p>
-        </>}
+        <strong>交接结果</strong>
+        <a href={`#result-${selectedResult.resultId}`}>{selectedResult.label}</a>
+        <p className="source-range">{dispatchSource?.unknownRange ? "原引用范围待核对" : sourceRange ? "所选片段" : "整段结果"}</p>
+        <p className="source-preview">{selectedResult.text.slice(sourceRange?.start ?? 0,
+          sourceRange ? Math.min(sourceRange.end, sourceRange.start + 160) : 160)}</p>
       </div>
       <div className="source-actions">
         {sourceRange && !material.reuse && <button type="button" className="quiet" onClick={useWholeResult}>改用整段</button>}
-        <button type="button" className="quiet" onClick={entry ? removeSource : removeHandoff}>{entry ? "改用新会话" : "移除"}</button>
+        <button type="button" className="quiet" onClick={removeHandoff}>移除</button>
       </div>
     </div>}
     {selectedResult && (canHandoffMaterials || recovered?.input.material) && <HandoffMaterials
       key={JSON.stringify([selectedResult.resultId, recovered?.key])} material={material} result={selectedResult} busy={busy} />}
     {materialBlocked && <p className="notice" role="status">{materialBlocked}</p>}
     {materialProblem && <p className="notice" role="status">{materialProblem}</p>}
-    {pickingSession && (projectAvailable && toolAvailable
-      ? <SessionPicker key={JSON.stringify([projectId, toolId])} projectId={projectId} toolId={toolId}
-          busy={busy} selectedSessionId={sessionId} canPreview={canPreviewSession}
-          onSelect={value => chooseSession({ sessionId: value })} onListed={setListedSession} />
-      : <p className="muted">请先选择项目和可用工具。</p>)}
   </div>;
 
   const formRef = useRef(null);
@@ -854,8 +856,7 @@ export function DispatchForm({
         : "当前工作机不支持草稿中的结构化文件引用。"
       : null;
   const referenceBlocked = Boolean(referenceProblem);
-  const previewSessionId = !busy && listedSession?.projectId === projectId && listedSession?.toolId === toolId
-    ? listedSession.sessionId : undefined;
+  const previewSessionId = !busy ? verifiedSessionId : undefined;
   const previewModel = draftModel?.scope === modelScope ? draftModel : undefined;
   const materialChoice = material.payload ? material.choice : null;
   const materialPayload = useMemo(() => material.payload, [materialChoice, material.formatted]);
@@ -874,8 +875,8 @@ export function DispatchForm({
     // Older saved drafts may contain CRLF. Match the editor's line endings.
     const instruction = draftInstruction.replace(/\r\n?/gu, "\n");
     return serializeContextRequest(dispatchRequest({ instruction, instructionParts: draftInstructionParts, fileReferenceBinding }, previewSessionId, previewModel));
-  }, [canCompileContext, composerSettings, autoReview, reviewBlocked, draftInstruction, draftInstructionParts, fileReferenceBinding, referenceBlocked, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
-    missingRecentSession, materialBlocked, toolId, projectId, task?.taskId, task?.objective, task?.version,
+  }, [canCompileContext, composerSettings, draftInstruction, draftInstructionParts, fileReferenceBinding, referenceBlocked, previewSessionId, previewModel, projectAvailable, toolAvailable, missingSource,
+    missingRecentSession, materialBlocked, toolId, projectId, task?.taskId, task?.objective, task?.resumeVersion,
     selectedResult?.resultId, selectedResult?.text, sourceRange?.start, sourceRange?.end, materialPayload, material.formatted,
     collectDiffs, entry?.assignmentId, automaticResume, forkRequested, dispatchSource?.forkFromAssignmentId,
     pickingSession, sessionId, enabled, pinIds, excludeIds]);
@@ -915,7 +916,7 @@ export function DispatchForm({
   }
 
   function dispatchSelection(selectedSessionId) {
-    if (pickingSession && (!sessionId || sessionId !== selectedSessionId)) return null;
+    if (pickingSession && (!verifiedSessionId || verifiedSessionId !== selectedSessionId)) return null;
     const fields = { toolId };
     if (!task) fields.projectId = projectId;
     if (selectedResult) fields.sourceResultId = selectedResult.resultId;
@@ -927,11 +928,11 @@ export function DispatchForm({
     const actionPath = automaticResume ? "/recent"
       : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
     const base = task ? `/api/tasks/${encodeURIComponent(task.taskId)}/assignments${actionPath}` : "/api/tasks";
-    return { target: base + (autoReview ? "/reviewable" : canCompileContext ? "/context" : ""), fields };
+    return { target: base + (canCompileContext ? "/context" : ""), fields };
   }
 
   function dispatchRequest({ instruction, instructionParts, fileReferenceBinding }, selectedSessionId, settings) {
-    if (!projectAvailable || !toolAvailable || reviewBlocked || missingSource || missingRecentSession || materialBlocked || !instruction?.trim() ||
+    if (!projectAvailable || !toolAvailable || missingSource || missingRecentSession || materialBlocked || !instruction?.trim() ||
       (instructionParts && (instructionParts.length > instructionPartLimit || !referenceTargetMatches(fileReferenceBinding)))) return null;
     const selection = dispatchSelection(selectedSessionId);
     if (!selection) return null;
@@ -943,7 +944,7 @@ export function DispatchForm({
     fields.instruction = instruction;
     if (instructionParts) Object.assign(fields, { instructionParts, fileReferenceBinding });
     if (collectDiffs) fields.collectDiffs = true;
-    if (automaticResume) fields.expectedTaskVersion = task.version;
+    if (automaticResume) fields.expectedTaskVersion = task.resumeVersion;
     for (const field of ["modelId", "reasoningEffort", "expectedSessionModelId"]) {
       const value = settings?.[field];
       if (value) fields[field] = value;
@@ -952,10 +953,6 @@ export function DispatchForm({
     if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
     if (composerSettings) fields.composerSettings = true;
     if (canCompileContext) fields.context = { enabled, pinIds, excludeIds };
-    if (autoReview) {
-      fields.autoReview = { ...autoReview, modelId: autoReview.modelId?.trim() || undefined,
-        reasoningEffort: autoReview.reasoningEffort?.trim() || undefined };
-    }
     return { target, fields };
   }
 
@@ -1003,7 +1000,7 @@ export function DispatchForm({
 
   function matchesPendingDraft(draft) {
     if (!isPendingInstruction || !draft?.instruction) return false;
-    const selection = dispatchSelection(sessionId);
+    const selection = dispatchSelection(verifiedSessionId);
     if (!selection) return false;
     const { instruction, instructionParts, fileReferenceBinding, image } = draft;
     const fields = { ...selection.fields, instruction, instructionParts, fileReferenceBinding };
@@ -1022,7 +1019,7 @@ export function DispatchForm({
       const draft = drafts.current.get(draftKey);
       if (preview || inspectorOpen || busy || identityPreparing || identityError || draft?.image?.file !== imageFile ||
         needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
-        (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || materialBlocked || modelBlocked || referenceBlocked ||
+        (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || (pickingSession && !verifiedSessionId) || materialBlocked || modelBlocked || referenceBlocked ||
         (draft?.image && imageCapability === false) || matchesPendingDraft(draft)) return;
       if (!inputRef.current?.read().instruction.trim()) {
         setMissingInstruction(draftKey);
@@ -1093,14 +1090,8 @@ export function DispatchForm({
       {missingRecentSession && <p className="composer-input-note" role="status">{recentChanged ? <>
         最近会话已变化，草稿已保留。
         <button className="quiet" type="button" onClick={continueRecent} disabled={busy}>继续最新会话</button>
-      </> : waitingForRecent ? "等待最近一轮确认会话，也可手动选择会话方式。" : "暂无可续会话，请选择会话方式。"}</p>}
+      </> : waitingForRecent ? "等待最近一轮确认会话。也可使用上沿按钮切换。" : "暂无可续会话。可在上沿改用新会话或选择已有会话。"}</p>}
       {!!importFiles?.length && importControl}
-      {reviewBlocked && <InlineNotice>
-        {independentReview ? "所选审稿工具不可用。请改选工具或关闭自动审稿。"
-          : "当前工作机不支持草稿中的自动审稿。请确认是否移除后再发送。"}
-        {!independentReview && <button type="button" className="quiet" disabled={busy}
-          onClick={() => changeAutoReview(null)}>移除自动审稿</button>}
-      </InlineNotice>}
       {referenceProblem && <InlineNotice>{referenceProblem}</InlineNotice>}
       {draftInstructionParts && <p className="composer-input-note">
         {!referenceBlocked && <span>工具可能读取引用文件，正文或图片可能随提示发送。 </span>}
@@ -1110,9 +1101,18 @@ export function DispatchForm({
       {missingInstruction === draftKey && <InlineNotice>请输入派发指令。</InlineNotice>}
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
       {identityError && <InlineNotice>无法核对截图或交接材料。请移除后重新添加。</InlineNotice>}
+      {verifiedSessionId && <input type="hidden" name="sessionId" value={verifiedSessionId} />}
+      {(sessionsOpen || pickingSession) && projectAvailable && toolAvailable && <SessionPicker key={sessionScope}
+        projectId={projectId} toolId={toolId} scope={sessionScope} busy={busy} selectedSessionId={pickingSession ? sessionId : ""} canPreview={canPreviewSession}
+        onSelect={value => chooseSession({ sessionMode: "existing", sessionId: value })} onListed={setListedSession}
+        popup={sessionsOpen ? { anchor: sessionsTrigger, id: sessionsId, onClose: closeSessions } : null} />}
+      {sessionsOpen && (!projectAvailable || !toolAvailable) && <ComposerPopover anchor={sessionsTrigger} id={sessionsId}
+        label="选择已有会话" kind="model" onClose={closeSessions}>
+        <p className="muted">请先选择项目和可用工具。</p>
+      </ComposerPopover>}
       <div className="dispatch-targets">
         {!task && targetControl}
-        <div className="dispatch-target-fields" role="group" aria-label="派发工具栏">
+        <div className="dispatch-target-fields" role="group" aria-label="派发工具栏" data-session-mode={sessionMode}>
           {!task && <select className="composer-project-picker" aria-label="项目" required
             value={project && !project.archived ? selectedProject : ""}
             title={project && !project.archived ? project.name : undefined} onChange={event => chooseProject(event.target.value)}>
@@ -1122,14 +1122,29 @@ export function DispatchForm({
             </option>)}
           </select>}
           {picker}
-          {independentReview && <AutoReviewControl defaults={reviewDefaults} tools={tools} executor={toolId}
-            value={autoReview} onToggle={enabled => changeAutoReview(enabled ? {} : null)}
-            onChange={changeAutoReview} disabled={busy || !availableTools.length} />}
-          {canCompileContext && <button ref={contextTrigger} type="button" className="quiet memory-capsule"
+          {(entry || switchToRecent || pickingSession || missingRecentSession) && <Tooltip>
+            <TooltipTrigger type="button" className="quiet composer-icon-button" aria-label={sessionSwitchLabel}
+              disabled={busy} onClick={switchToRecent ? restoreRecentSession : removeSource}>
+              <SessionSwitchIcon size={18} aria-hidden="true" />
+            </TooltipTrigger>
+            <TooltipContent>{sessionSwitchLabel}</TooltipContent>
+          </Tooltip>}
+          {canChooseExisting && <Tooltip disabled={sessionsOpen}>
+            <TooltipTrigger ref={sessionsTrigger} type="button" className="quiet composer-icon-button"
+              aria-label="选择已有会话" aria-expanded={sessionsOpen} aria-controls={sessionsOpen ? sessionsId : undefined}
+              aria-description={verifiedSessionId ? `当前会话 ${verifiedSessionId}` : undefined}
+              disabled={busy} onClick={openSessions}><MessagesSquare size={18} aria-hidden="true" /></TooltipTrigger>
+            <TooltipContent>{verifiedSessionId ? `当前会话 · ${verifiedSessionId}` : "选择已有会话"}</TooltipContent>
+          </Tooltip>}
+          {independentReview && <ComposerReviewControl key={JSON.stringify([workstationUuid, projectId])}
+            projectId={projectAvailable ? projectId : undefined}
+            workstationUuid={workstationUuid} defaults={reviewDefaults} tools={tools} executor={toolId}
+            value={getReviewPreference(projectId)} onChange={value => onReviewPreference(projectId, value)}
+            disabled={busy || !projectAvailable || !workstationUuid || !availableTools.length} />}
+          {canCompileContext && <button ref={contextTrigger} type="button" className="quiet composer-icon-button"
             title={contextLabel} aria-description={contextLabel}
             aria-label="打开上下文透视" aria-haspopup="dialog" disabled={busy} onClick={openInspector}>
-            <ContextIcon className="dispatch-compact-icon" size={18} aria-hidden="true" />
-            <span className="dispatch-control-label">{contextLabel}</span>
+            <ContextIcon size={18} aria-hidden="true" />
           </button>}
           {dispatchOptions}
         </div>
@@ -1152,7 +1167,6 @@ export function DispatchForm({
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
         placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
         contextControls={sessionControls}
-        target={!entry && !forkRequested && targetSessionId ? `目标会话 ${targetSessionId}` : null}
         footer={(imageBlocked, hasImage) => <div className="composer-submit">
           {recoveryNeedsImage && !busy && !imageBlocked && !hasImage &&
             <InputGroupButton type="button" size="icon-sm" className="composer-icon-button" aria-label="改为纯文字派发" title="改为纯文字派发" onClick={() => {
@@ -1168,7 +1182,7 @@ export function DispatchForm({
               className="send-button composer-icon-button" aria-label={sendLabel} aria-busy={submitting || undefined}
               aria-describedby={sendHintId} aria-keyshortcuts={shortcutAria(shortcuts.dispatch, shortcuts.forceDispatch)} data-state={sendState}
               disabled={submitting || busy || identityPreparing || identityError || pendingInstruction || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
-                (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || !!materialBlocked || modelBlocked || reviewBlocked || referenceBlocked} />}>
+                (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || (pickingSession && !verifiedSessionId) || !!materialBlocked || modelBlocked || referenceBlocked} />}>
               <SendIcon size={18} aria-hidden="true" />
             </TooltipTrigger>
             <TooltipContent>{sendHint}</TooltipContent>

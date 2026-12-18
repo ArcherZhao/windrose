@@ -1,61 +1,87 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo } from "react";
 import { isValidSourceRange } from "../../src/handoff.ts";
 
 function readResultSelection(container) {
   const selection = document.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return null;
-  const range = selection.getRangeAt(0);
+  const domRange = selection.getRangeAt(0);
   function position(node, index) {
     const element = node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement;
     const pre = element?.closest("pre.result[data-source-start]");
-    const result = pre?.closest("[data-result-body]");
+    const result = pre?.closest("[data-result-body]") ?? element?.closest("[data-rendered-result]");
     if (!result || !container?.contains(result)) return null;
+    if (!pre) return { result, resultId: result.dataset.renderedResult };
     const prefix = document.createRange();
     prefix.selectNodeContents(pre);
     prefix.setEnd(node, index);
     const local = prefix.toString().length;
-    return { result, offset: Number(pre.dataset.sourceStart) + local };
+    return { result, resultId: result.dataset.resultBody, offset: Number(pre.dataset.sourceStart) + local };
   }
-  const first = position(range.startContainer, range.startOffset);
-  const last = position(range.endContainer, range.endOffset);
-  if (!first || !last || first.result !== last.result) return null;
+  const first = position(domRange.startContainer, domRange.startOffset);
+  const last = position(domRange.endContainer, domRange.endOffset);
+  if (!first || !last || first.resultId !== last.resultId) return null;
+  const selected = { resultId: first.resultId, domRange: domRange.cloneRange(), container };
+  if (first.offset === undefined && last.offset === undefined) {
+    const blocks = first.result.closest(".dispatch-messages");
+    if (first.result !== last.result && (!blocks?.contains(last.result) ||
+      Array.from(blocks.querySelectorAll("[data-activity-id]")).some(node => domRange.intersectsNode(node)))) return null;
+    const text = selection.toString();
+    return text.trim() ? { ...selected, text } : null;
+  }
+  if (first.result !== last.result) return null;
   const sourceText = Array.from(first.result.querySelectorAll("pre.result[data-source-start]"), pre => pre.textContent).join("");
   const sourceRange = { start: first.offset, end: last.offset };
   return isValidSourceRange(sourceText, sourceRange)
-    ? { resultId: first.result.dataset.resultBody, range: sourceRange } : null;
+    ? { ...selected, range: sourceRange, text: sourceText.slice(sourceRange.start, sourceRange.end) } : null;
 }
 
 export function useResultSelection(viewport, taskId) {
-  const selected = useRef(null);
-  const [resultId, setResultId] = useState(null);
-
-  useLayoutEffect(() => {
-    selected.current = null;
-    setResultId(null);
-    if (!taskId) return;
-
-    function updateSelection() {
-      const next = readResultSelection(viewport.current);
-      // A keyboard user can move focus from the selection onto its quote button.
-      if (!next && selected.current &&
-        document.activeElement?.dataset.quoteResult === selected.current.resultId &&
-        document.getSelection()?.isCollapsed) return;
-      const previousId = selected.current?.resultId ?? null;
-      selected.current = next;
-      const nextId = next?.resultId ?? null;
-      if (previousId !== nextId) setResultId(nextId);
+  const store = useMemo(() => {
+    const listeners = new Set();
+    let selected = null;
+    let frame = null;
+    function publish(next) {
+      if (selected === next) return;
+      selected = next;
+      for (const listener of listeners) listener();
     }
-
-    document.addEventListener("selectionchange", updateSelection);
-    return () => document.removeEventListener("selectionchange", updateSelection);
+    function retainsSelection(id) {
+      return document.activeElement?.dataset.quoteResult === id && document.getSelection()?.isCollapsed;
+    }
+    function selectionChanged() {
+      frame ??= requestAnimationFrame(() => {
+        frame = null;
+        const next = readResultSelection(viewport.current);
+        if (!next && selected && retainsSelection(selected.resultId)) return;
+        publish(next);
+      });
+    }
+    return {
+      getSelection: () => selected,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      selectionFor(id) {
+        const live = readResultSelection(viewport.current);
+        if (live) publish(live);
+        const selection = live ?? (retainsSelection(id) ? selected : null);
+        return selection?.resultId === id ? selection.range : null;
+      },
+      clearSelection() {
+        if (readResultSelection(viewport.current)) document.getSelection()?.removeAllRanges();
+        publish(null);
+      },
+      listen() {
+        document.addEventListener("selectionchange", selectionChanged);
+        return () => {
+          document.removeEventListener("selectionchange", selectionChanged);
+          if (frame !== null) cancelAnimationFrame(frame);
+          frame = null;
+        };
+      },
+    };
   }, [taskId, viewport]);
-
-  function selectionFor(id) {
-    const current = readResultSelection(viewport.current);
-    const selection = current ?? (document.activeElement?.dataset.quoteResult === id &&
-      document.getSelection()?.isCollapsed ? selected.current : null);
-    return selection?.resultId === id ? selection.range : null;
-  }
-
-  return { resultId, selectionFor };
+  useLayoutEffect(() => taskId ? store.listen() : undefined, [store, taskId]);
+  return store;
 }

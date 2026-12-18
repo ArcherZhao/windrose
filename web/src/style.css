@@ -922,7 +922,6 @@ dialog > .toast-host > .toast-viewport {
 .pending h2 { margin: 0 0 4px; font-size: var(--font-md); }
 .pending-row { justify-content: space-between; padding-block: 4px; }
 .pending-row code { font-size: var(--font-sm); }
-.resolve { display: grid; gap: 8px; justify-items: start; }
 .check { display: flex; align-items: center; gap: 8px; }
 .check input { width: 16px; height: 16px; accent-color: var(--accent-solid); }
 
@@ -1026,14 +1025,35 @@ dialog > .toast-host > .toast-viewport {
   background: var(--surface);
   color: var(--text);
 }
-select, .resolve input:not([type="checkbox"]) {
+select {
   min-height: 32px;
   max-width: 100%;
   padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   color: var(--text);
-  background: var(--raised);
+  background-color: var(--raised);
+}
+select:where(:not([multiple], [size])) {
+  appearance: none;
+  padding-inline-end: 28px;
+  text-overflow: ellipsis;
+  background-image:
+    linear-gradient(45deg, transparent 40%, var(--muted) 40% 60%, transparent 60%),
+    linear-gradient(-45deg, transparent 40%, var(--muted) 40% 60%, transparent 60%);
+  background-position: right 15px center, right 10px center;
+  background-repeat: no-repeat;
+  background-size: 6px 6px;
+}
+select:where(:not([multiple], [size])):dir(rtl) {
+  background-position: left 10px center, left 15px center;
+}
+@media (forced-colors: active) {
+  select:where(:not([multiple], [size])) {
+    appearance: auto;
+    padding-inline-end: 8px;
+    background-image: none;
+  }
 }
 .model-picker {
   display: flex;
@@ -1049,6 +1069,7 @@ select, .resolve input:not([type="checkbox"]) {
   max-width: 100%;
   gap: 4px;
   padding: 4px 6px;
+  padding-inline-end: 10px;
   border-radius: var(--radius-sm);
   font-size: var(--font-sm);
 }
@@ -1140,7 +1161,7 @@ select, .resolve input:not([type="checkbox"]) {
   font-size: var(--font-xs);
 }
 .model-options-grid select { width: 100%; min-width: 0; }
-.model-options-grid select:disabled { color: var(--muted); background: var(--surface); }
+.model-options-grid select:disabled { color: var(--muted); background-color: var(--surface); }
 .model-reasoning-options {
   min-width: 0;
   margin: 0;
@@ -1779,72 +1800,40 @@ select, .resolve input:not([type="checkbox"]) {
   }
 }
 
-.review-toggle, .review-badges, .review-options, .review-fields, .review-verdicts {
+.review-badges, .review-fields, .review-verdicts {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .4rem;
 }
 
-.review-toggle {
-  flex: none;
-  flex-wrap: nowrap;
-  min-height: var(--composer-control-height);
-  padding: 0 .35rem;
-  white-space: nowrap;
-}
-.review-toggle input { margin: 0; }
-.dispatch-target-fields > .review-options { flex-wrap: nowrap; min-width: 0; }
-.dispatch-target-fields :is(.review-options > button, .memory-capsule) {
-  min-width: 0;
-  min-height: var(--composer-control-height);
-}
-.dispatch-target-fields .memory-capsule { max-width: 20rem; }
-.dispatch-target-fields :is(.review-options, .memory-capsule) .dispatch-control-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.dispatch-compact-icon { display: none; }
-
-/* Compact the review controls first to leave room for the project and context summary. */
-@container (max-width: 820px) {
-  .dispatch-target-fields :is(.review-toggle, .review-options) .dispatch-control-label { display: none; }
-  .dispatch-target-fields :is(.review-toggle, .review-options) .dispatch-compact-icon { display: block; }
-  .dispatch-target-fields > .review-options { flex: none; }
-  .dispatch-target-fields .memory-capsule { flex: none; }
-  .dispatch-target-fields :is(.review-toggle, .review-options > button) {
-    width: var(--composer-control-height);
-    padding: 0;
-  }
-  .dispatch-target-fields .review-toggle { position: relative; }
-  .dispatch-target-fields .review-toggle input {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    opacity: 0;
-    cursor: inherit;
-  }
-  .dispatch-target-fields .review-toggle:has(input:checked) { color: var(--accent); }
-  .dispatch-target-fields .review-toggle:has(input:focus-visible) { outline: 2px solid var(--accent); }
-}
 @container (max-width: 560px) {
   .dispatch-targets { padding-inline: 4px; }
-  .dispatch-target-fields .memory-capsule {
-    width: var(--composer-control-height);
-    padding: 0;
-  }
-  .dispatch-target-fields .memory-capsule .dispatch-control-label { display: none; }
-  .dispatch-target-fields .memory-capsule .dispatch-compact-icon { display: block; }
 }
 @container (max-width: 330px) {
   .dispatch-target-fields { gap: 1px; }
-  .composer-project-picker { padding-inline: 4px; }
+  .composer-project-picker { padding-inline-start: 4px; }
+}
+@media (pointer: coarse) {
+  @container (max-width: 310px) {
+    .dispatch-target-fields[data-session-mode="existing"] { flex-wrap: wrap; }
+  }
+  @container (max-width: 270px) {
+    .dispatch-target-fields { flex-wrap: wrap; }
+    .dispatch-target-fields > .composer-project-picker { flex: 0 0 100%; max-width: 100%; }
+  }
 }
 .review-fields { min-width: 0; margin: 0; border: 0; padding: 0; }
 .review-fields label { display: grid; gap: .2rem; font-size: var(--font-sm); }
 .review-fields input, .review-fields select { width: auto; max-width: min(13rem, 100%); }
+.review-fields.model-options-grid { display: grid; gap: 8px; }
+.review-fields.model-options-grid select { width: 100%; min-width: 0; max-width: none; }
+.review-options-retry { justify-self: start; }
+.review-settings-panel { display: grid; gap: 8px; justify-items: start; }
+.review-settings-panel > :is(fieldset, label) { width: 100%; }
+.review-settings-panel > label { display: grid; gap: 4px; font-size: var(--font-sm); }
+.review-settings-panel > label > input { min-width: 0; width: 100%; }
+.review-settings-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .review-badges > :is(span, strong) {
   padding: .15rem .45rem;
   border-radius: var(--radius-sm);
@@ -1853,12 +1842,14 @@ select, .resolve input:not([type="checkbox"]) {
 .review-badges [data-verdict="PASS"] { color: var(--success); }
 .review-badges [data-verdict="CONCERNS"] { color: var(--warning); }
 .review-badges [data-verdict="BLOCK"] { color: var(--danger); }
-.review-toolbar { flex-wrap: wrap; align-items: flex-start; }
-.review-verdicts { flex-direction: column; align-items: flex-start; }
-.review-verdicts-prominent { border-top: 1px solid var(--border); padding-top: .5rem; }
+.review-verdicts {
+  flex-direction: column;
+  align-items: flex-start;
+  border-top: 1px solid var(--border);
+  padding-top: .5rem;
+}
 .review-verdicts button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
-/* Quick verdicts are one choice out of three: draw them as a segmented control. */
-.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) {
+.review-verdict-actions {
   display: inline-flex;
   flex-wrap: wrap;
   gap: 2px;
@@ -1867,7 +1858,7 @@ select, .resolve input:not([type="checkbox"]) {
   border-radius: var(--radius-md);
   background: var(--raised);
 }
-.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button {
+.review-verdicts > .review-verdict-actions > button.quiet {
   min-height: 26px;
   padding: 2px 12px;
   border: 1px solid transparent;
@@ -1876,19 +1867,17 @@ select, .resolve input:not([type="checkbox"]) {
   background: transparent;
   font-size: var(--font-sm);
 }
-.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button:not(:disabled):hover { color: var(--text); background: var(--hover); }
-.review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button[aria-pressed="true"] {
+.review-verdicts > .review-verdict-actions > button.quiet:not(:disabled):hover { color: var(--text); background: var(--hover); }
+.review-verdicts > .review-verdict-actions > button.quiet[aria-pressed="true"] {
   border-color: var(--border);
   color: var(--text);
   background: var(--panel);
   box-shadow: 0 1px 2px light-dark(rgb(0 0 0 / 8%), rgb(0 0 0 / 40%));
 }
-/* Touch: both verdict groups save on tap, so they fill the row with 44px targets;
-   the longer review labels wrap inside their segment. */
+/* Review actions fill the row with 44px touch targets. */
 @media (pointer: coarse) {
-  .review-toolbar > .review-verdicts { flex: 1 0 100%; }
-  .review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) { display: flex; flex-wrap: nowrap; width: 100%; }
-  .review-verdicts > .actions:is([aria-label="快捷裁决"], [aria-label="审稿裁决"]) > button {
+  .review-verdict-actions { display: flex; flex-wrap: nowrap; width: 100%; }
+  .review-verdicts > .review-verdict-actions > button.quiet {
     flex: 1 1 0;
     min-width: 0;
     min-height: 44px;

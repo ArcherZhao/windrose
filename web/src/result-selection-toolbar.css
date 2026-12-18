@@ -1,0 +1,19 @@
+.result-selection-toolbar {
+  position: fixed;
+  z-index: 10;
+  display: flex;
+  flex-wrap: wrap;
+  inline-size: max-content;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  color: var(--text);
+  background: var(--panel);
+  box-shadow: var(--shadow-md);
+  user-select: none;
+}
+
+@media (pointer: coarse) {
+  .result-selection-toolbar button { min-height: 44px; }
+}

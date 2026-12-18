@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { composerSettingsMediaType } from "../../src/instruction-parts.ts";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, openWorkstationPanel, send, sessionMode, submit, taskAssignments } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, openWorkstationPanel, send, sessionToolbar, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
 
@@ -124,8 +124,8 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   await expect(input(page)).toHaveText("");
 
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
-  await expect(sessionMode(page)).toHaveValue("new");
-  await sessionMode(page).selectOption("recent");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
+  await chooseSessionMode(page, "recent");
   await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await input(page).fill("验证默认续聊 fresh-session");
@@ -142,7 +142,7 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
 
   await page.goto(`${origin}/?new`);
-  await expect(sessionMode(page)).toHaveValue("new");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
   await expect(send(page)).toBeEnabled();
 });
 
@@ -194,6 +194,24 @@ test("不同会话执行中等待目标交付，原会话执行中可继续排�
   expect((await taskAssignments(origin, request, taskId)).at(-1).state).toBe("queued");
 });
 
+test("关闭未选择的会话列表保留原派发和模型设置", async ({ page, workstation }) => {
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "m1", choices: [{ value: "m1", label: "M1" }, { value: "m2", label: "M2" }] },
+    reasoning: null, extras: [],
+  } }));
+  await page.goto(`${workstation.origin}/?new`);
+  await input(page).fill("仍在原会话派发");
+  await page.getByRole("button", { name: /^模型与推理/ }).click();
+  await page.getByRole("combobox", { name: "模型", exact: true }).selectOption("m2");
+  await page.keyboard.press("Escape");
+  await chooseSessionMode(page, "existing");
+  await expect(page.getByRole("combobox", { name: "已有会话", exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
+  await expect(page.locator('input[name="modelId"]')).toHaveValue("m2");
+  await expect(send(page)).toBeEnabled();
+});
+
 test("当前任务和新建任务选择已有会话时显示该会话的运行状态", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 session-a");
@@ -205,13 +223,27 @@ test("当前任务和新建任务选择已有会话时显示该会话的运行�
   const resume = page.getByRole("button", { name: "发送消息", exact: true });
   for (const route of [`?task=${taskId}`, "?new"]) {
     await page.goto(`${origin}/${route}`);
-    await sessionMode(page).selectOption("existing");
+    await expect(page.getByRole("combobox", { name: "会话方式", exact: true })).toHaveCount(0);
+    const picker = sessionToolbar(page).getByRole("button", { name: "选择已有会话", exact: true });
+    await chooseSessionMode(page, "existing");
+    await expect(picker).toHaveAttribute("aria-expanded", "true");
+    await expect(sessions).toBeVisible();
     await sessions.selectOption("session-b");
     await expect(resume).toHaveAttribute("data-state", "running");
     await expect(resume).toBeEnabled();
     await sessions.selectOption("session-a");
     await expect(resume).toHaveAttribute("data-state", "ready");
   }
+  await page.keyboard.press("Escape");
+  await expect(sessions).toBeHidden();
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "existing");
+  await input(page).fill("关闭选会话浮层后继续派发");
+  const accepted = page.waitForResponse(response => response.request().method() === "POST" &&
+    isBoundRequest(response.url(), "/api/tasks"));
+  await resume.click();
+  const dispatched = await accepted;
+  expect(dispatched.status()).toBe(201);
+  expect(dispatched.request().postDataJSON()).toMatchObject({ sessionId: "session-a" });
 });
 
 test("较早会话仍在执行时，任务显示执行中且可以续较新的交付", async ({ page, request, workstation }) => {
@@ -262,7 +294,7 @@ test("总览和工作机队列能定位跨任务的会话占用派发", async ({
   await expect(queued.getByRole("link", { name: "查看占用派发" })).toHaveAttribute("href", href);
 });
 
-test("总览沿用旧工作机的待核对链接并打开折叠派发的核对表单", async ({ page, request, workstation }) => {
+test("从总览打开阻塞派发，可远程停止旧执行或只取回草稿", async ({ page, request, workstation }) => {
   const { origin, databasePath } = workstation;
   const source = await createDeliveredTask(origin, request, "验证默认续聊 old-session");
   const [old] = await taskAssignments(origin, request, source);
@@ -272,6 +304,7 @@ test("总览沿用旧工作机的待核对链接并打开折叠派发的核对�
   db.prepare("DELETE FROM results WHERE assignment_id = ?").run(old.assignmentId);
   db.prepare("UPDATE assignments SET state = 'needs_check', error = ?, execution_session_id = ? WHERE id = ?")
     .run("原进程待核对", "old-session", old.assignmentId);
+  db.prepare("UPDATE assignment_sessions SET requested_session_id = ? WHERE assignment_id = ?").run("old-session", old.assignmentId);
   await addRound(origin, request, target, { instruction: "旧版应保留待核对阻塞", sessionId: "old-session" }, "queued");
 
   await page.goto(origin);
@@ -281,8 +314,79 @@ test("总览沿用旧工作机的待核对链接并打开折叠派发的核对�
   await row.getByRole("link", { name: "查看阻塞此派发的待核对记录" }).click();
   await expect(page).toHaveURL(`${origin}/?task=${source}#assignment-${old.assignmentId}`);
   const original = page.locator(`#assignment-${old.assignmentId}`);
-  await expect(original.getByRole("checkbox", { name: "已在工作机核对旧执行及其写操作均已停止" })).toBeVisible();
-  await expect(original.getByRole("textbox", { name: "核对备注" })).toBeVisible();
+  await expect(original.getByRole("checkbox", { name: "已在工作机核对旧执行及其写操作均已停止" })).toHaveCount(0);
+  await expect(original.getByRole("textbox", { name: "核对备注" })).toHaveCount(0);
+  const stopPath = `/api/assignments/${old.assignmentId}/stop`;
+  const outbound = page.waitForRequest(request => request.method() === "POST" && new URL(request.url()).pathname === stopPath);
+  await original.getByRole("button", { name: "停止旧执行", exact: true }).click();
+  const stop = await outbound;
+  expect(stop.postDataJSON()).toEqual({});
+  expect(stop.headers()["idempotency-key"]).toBeTruthy();
+  expect(stop.headers()["x-windrose-expected-workstation"]).toBeTruthy();
+  const rejected = await stop.response();
+  expect(rejected?.status()).toBe(409);
+  const { error } = await rejected!.json();
+  expect(error).toContain("旧执行没有可验证的进程归属");
+  await expect(page.getByRole("alert").filter({ hasText: error })).toBeVisible();
+
+  const writes: string[] = [];
+  page.on("request", request => { if (request.method() === "POST") writes.push(request.url()); });
+  await original.getByRole("button", { name: "取回派发草稿" }).click();
+  await expect(input(page)).toHaveText("验证默认续聊 old-session");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
+  await expect(page.getByRole("status").filter({ hasText: "已取回派发草稿。旧执行可能仍在修改原项目。" })).toBeVisible();
+  expect(writes).toEqual([]);
+  expect((await taskAssignments(origin, request, source)).find(item => item.assignmentId === old.assignmentId)?.state).toBe("needs_check");
+  expect((await taskAssignments(origin, request, target)).at(-1)?.state).toBe("queued");
+
+  const confirm = original.getByRole("button", { name: "在本机确认已停止", exact: true });
+  page.once("dialog", dialog => dialog.dismiss());
+  await confirm.click();
+  expect(writes).toEqual([]);
+
+  page.once("dialog", dialog => dialog.accept());
+  const confirmed = page.waitForResponse(response => response.request().method() === "POST" &&
+    response.url().endsWith(`/api/assignments/${old.assignmentId}/confirm-stopped`));
+  await confirm.click();
+  expect((await confirmed).status()).toBe(200);
+  await expect.poll(async () => (await taskAssignments(origin, request, target)).at(-1)?.state).toBe("succeeded");
+  expect((await taskAssignments(origin, request, source)).find(item => item.assignmentId === old.assignmentId)?.state).toBe("failed");
+  await expect(input(page)).toHaveText("验证默认续聊 old-session");
+});
+
+test("取回旧执行的草稿时沿用同一交接来源的固定材料", async ({ page, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "交付原结果");
+  const [{ result }] = await taskAssignments(origin, request, taskId);
+  const path = `/api/tasks/${taskId}/assignments/material`;
+  const instruction = "检查此前的交接材料";
+  const material = "原轮固定的交接材料";
+  const accepted = await request.post(origin + path, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { toolId, instruction, sourceResultId: result.resultId, material: { text: material } },
+  });
+  expect(accepted.status()).toBe(201);
+  const { assignmentId } = await accepted.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1)?.state).toBe("succeeded");
+  using db = new DatabaseSync(databasePath);
+  db.prepare("DELETE FROM results WHERE assignment_id = ?").run(assignmentId);
+  db.prepare("UPDATE assignments SET state = 'needs_check' WHERE id = ?").run(assignmentId);
+
+  await page.goto(`${origin}/?task=${taskId}#assignment-${assignmentId}`);
+  await page.locator(`#assignment-${assignmentId}`).getByRole("button", { name: "取回派发草稿" }).click();
+  await expect(input(page)).toHaveText(instruction);
+  expect(workstation.executions).toBe(2);
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  const preview = page.getByRole("dialog", { name: "交接内容预览" });
+  await expect(preview).toContainText(material);
+  await preview.getByRole("button", { name: "关闭预览" }).click();
+  const sending = page.waitForResponse(response => response.request().method() === "POST" && isBoundRequest(response.url(), path));
+  await page.getByRole("button", { name: "提交交接" }).click();
+  const submitted = await sending;
+  expect(submitted.status()).toBe(201);
+  expect(submitted.request().postDataJSON()).toMatchObject({
+    sourceResultId: result.resultId, material: { reuseFromAssignmentId: assignmentId },
+  });
 });
 
 test("待核对队列翻页后，核对数量不变也会刷新当前页", async ({ page, request, workstation }) => {
@@ -373,7 +477,6 @@ for (const deniedRead of ["工作机信息", "任务状态"]) {
 test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且不入队", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 session-a");
-  const original = (await taskAssignments(origin, request, taskId))[0];
   await page.goto(`${origin}/?task=${taskId}`);
   const resume = page.getByRole("button", { name: "发送消息", exact: true });
   await expect(resume).toBeEnabled();
@@ -414,16 +517,15 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   await expect(delivered.locator("pre.result")).toHaveText("测试结果 2");
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
   await page.getByRole("button", { name: "继续最新会话", exact: true }).click();
-  const latestResult = (await taskAssignments(origin, request, taskId)).at(-1).result.resultId;
-  await expect(page.locator("#dispatch .composer-source").getByRole("link")).toHaveAttribute("href", `#result-${latestResult}`);
-  await page.locator(`#assignment-${original.assignmentId}`).getByRole("button", { name: "继续此会话", exact: true }).click();
-  const explicit = page.waitForResponse(response => response.request().method() === "POST" &&
-    response.url().endsWith(`/api/tasks/${taskId}/assignments`));
+  const retried = page.waitForResponse(response => response.request().method() === "POST" &&
+    response.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
   await resume.click();
-  const accepted = await explicit;
+  const accepted = await retried;
   expect(accepted.status()).toBe(201);
-  expect(accepted.request().postDataJSON()).toMatchObject({ resumeFromAssignmentId: original.assignmentId });
-  expect(accepted.request().postDataJSON()).not.toHaveProperty("expectedTaskVersion");
+  expect(accepted.request().postDataJSON()).toMatchObject({
+    resumeFromAssignmentId: latest,
+    expectedTaskVersion: expect.stringMatching(/^[\da-f]{64}$/),
+  });
 });
 
 test("其他窗口恢复项目后，无需重新打开任务即可默认续聊", async ({ page, request, workstation }) => {
@@ -578,24 +680,45 @@ test("切回最近会话后跟随新交付，移除交接恢复之前的会话�
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 session-a");
   await page.goto(`${origin}/?task=${taskId}`);
-  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
-  await sessionMode(page).selectOption("recent");
+  const toolbar = page.getByRole("group", { name: "派发工具栏" });
+  const newSession = toolbar.getByRole("button", { name: "改用新会话", exact: true });
+  await expect(newSession).toHaveText("");
+  await expect(toolbar.getByRole("link", { name: "续聊来源", exact: true })).toHaveCount(0);
+  await expect(page.locator("#dispatch .composer-source")).toHaveCount(0);
+  const switchPosition = await newSession.boundingBox();
+  await input(page).fill("切换会话时保留草稿");
+  await newSession.click();
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
+  const recentSession = toolbar.getByRole("button", { name: "切回最近会话", exact: true });
+  await expect(recentSession).toHaveText("");
+  const recentPosition = await recentSession.boundingBox();
+  expect(recentPosition?.x).toBe(switchPosition?.x);
+  await recentSession.click();
+  await expect(newSession).toBeVisible();
+  await expect(input(page)).toHaveText("切换会话时保留草稿");
+  await input(page).fill("");
 
   const round = await addRound(origin, request, taskId, { instruction: "验证默认续聊 session-b" });
-  const latest = (await taskAssignments(origin, request, taskId)).at(-1);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  const source = page.locator("#dispatch .composer-source").getByRole("link");
-  await expect(source).toHaveAttribute("href", `#result-${latest.result.resultId}`);
   const handoff = page.locator(`#assignment-${round}`).getByRole("button", { name: "用此结果交接", exact: true });
   const remove = page.locator("#dispatch").getByRole("button", { name: "移除", exact: true });
   await handoff.click();
   await remove.click();
-  await expect(source).toHaveAttribute("href", `#result-${latest.result.resultId}`);
+  await expect(newSession).toBeVisible();
 
-  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+  await input(page).fill("从交接切回后继续最新会话");
+  const posted = page.waitForResponse(response => response.request().method() === "POST" &&
+    isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/recent`));
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  const renewed = await posted;
+  expect(renewed.status()).toBe(201);
+  expect(renewed.request().postDataJSON()).toMatchObject({ resumeFromAssignmentId: round });
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe("succeeded");
+
+  await newSession.click();
   await handoff.click();
   await remove.click();
-  await expect(sessionMode(page)).toHaveValue("new");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "new");
 });
 
 test("任务页独立显示并停止并行派发，保留下一轮草稿", async ({ page, request, workstation }) => {
@@ -612,7 +735,7 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   await input(page).fill("保留下一轮草稿");
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
   await input(page).press("Enter");
-  await sessionMode(page).selectOption("new");
+  await chooseSessionMode(page, "new");
   await expect(send(page)).toBeEnabled();
   await expect(send(page)).toHaveAttribute("data-state", "ready");
   const otherId = await addRound(origin, request, taskId, { instruction: "等待会话交付" }, "running");
@@ -670,7 +793,6 @@ test("工作机已提交但回执丢失时，自动核对只读取原回执", as
 test("旧续聊暂未找到回执时，相同指令可明确改发新会话", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 same-text-new-session");
-  const [first] = await taskAssignments(origin, request, taskId);
   const assignmentPath = `/api/tasks/${taskId}/assignments`;
   let oldSubmissions = 0;
   await page.route(url => isBoundRequest(url, `${assignmentPath}/recent`), route => {
@@ -685,8 +807,6 @@ test("旧续聊暂未找到回执时，相同指令可明确改发新会话", as
   const submitMessage = page.locator("#dispatch .send-button");
   await expect(submitMessage).toBeDisabled();
 
-  await page.locator(`#assignment-${first.assignmentId}`).getByRole("button", { name: "继续此会话", exact: true }).click();
-  await expect(submitMessage).toBeDisabled();
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await expect(input(page)).toHaveText(original);
   const posted = page.waitForResponse(response => response.request().method() === "POST" &&
@@ -746,7 +866,7 @@ test("迟到回执保留当前任务的地址、焦点和草稿，隐藏总览�
     const taskUrl = page.url();
     expect(taskUrl).toContain(`?task=${taskId}#`);
     await expect(overviewCard).toHaveCount(0);
-    await sessionMode(page).selectOption("new");
+    await chooseSessionMode(page, "new");
     await input(page).fill("这份草稿还没发送");
 
     await page.getByRole("link", { name: "新任务", exact: true }).click();
@@ -782,7 +902,12 @@ test("重新打开后按需恢复派发设置并保留待重新附加的截图�
   await page.getByRole("checkbox", { name: "保留派发设置" }).check();
   await page.keyboard.press("Escape");
   await input(page).fill("这一条需要恢复派发设置");
-  await sessionMode(page).selectOption("existing");
+  await page.route("**/api/sessions?**", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "saved-session", title: "保存的会话" }],
+  } }));
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("saved-session");
+  await page.keyboard.press("Escape");
   await page.locator('input[type="file"]').setInputFiles({
     name: "screen.png",
     mimeType: "image/png",
@@ -807,7 +932,7 @@ test("重新打开后按需恢复派发设置并保留待重新附加的截图�
   await expect(saved).toHaveCount(1);
   await saved.getByRole("button", { name: "恢复", exact: true }).click();
   await expect(input(page)).toHaveText("这一条需要恢复派发设置");
-  await expect(sessionMode(page)).toHaveValue("existing");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "existing");
   await expect(page.getByRole("button", { name: "改为纯文字派发" })).toBeVisible();
   await expect(page.locator('button[type="submit"].send-button')).toBeDisabled();
 });
@@ -820,13 +945,18 @@ test("未输入指令也可恢复修改过的派发设置", async ({ page, works
   await page.getByRole("checkbox", { name: "保留派发设置" }).check();
   await expect(page.locator(".pwa-draft-version")).toHaveCount(0);
   await page.keyboard.press("Escape");
-  await sessionMode(page).selectOption("existing");
+  await page.route("**/api/sessions?**", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "saved-session", title: "保存的会话" }],
+  } }));
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("saved-session");
+  await page.keyboard.press("Escape");
   await options.click();
   await expect(page.locator(".pwa-draft-version")).toContainText("派发设置草稿");
   await page.reload();
   await options.click();
   await page.locator(".pwa-draft-version").getByRole("button", { name: "恢复", exact: true }).click();
-  await expect(sessionMode(page)).toHaveValue("existing");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "existing");
   await expect(input(page)).toHaveText("");
   expect(workstation.executions).toBe(0);
 });
@@ -855,8 +985,13 @@ test("未选项目的草稿转入项目后只保留目标修订，派发后两�
   await page.keyboard.press("Escape");
   await project.selectOption(projectId);
   await expect(input(page)).toHaveText("需要转入项目的草稿");
-  await sessionMode(page).selectOption("existing");
-  await sessionMode(page).selectOption("new");
+  await page.route("**/api/sessions?**", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "target-session", title: "目标项目会话" }],
+  } }));
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("target-session");
+  await page.keyboard.press("Escape");
+  await chooseSessionMode(page, "new");
   await options.click();
   await expect(saved).toHaveCount(1);
   await expect(saved).toContainText("含派发设置");
@@ -944,7 +1079,7 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
   });
   await page.goto(`${origin}/?new`);
   await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
-  await page.getByRole("combobox", { name: "会话方式", exact: true }).selectOption("existing");
+  await chooseSessionMode(page, "existing");
   const list = page.getByRole("combobox", { name: "已有会话", exact: true });
   await list.selectOption("known-session");
   expect(previewRequests).toBe(0);
@@ -969,11 +1104,10 @@ test("会话答复按需预览，换会话后不沿用旧答复", async ({ page,
   expect(workstation.executions).toBe(1);
 
   await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
-    model: { currentValue: "default", choices: [{ value: "requested", label: "测试模型" }] },
-    reasoning: { currentValue: "normal", choices: [{ value: "high", label: "高" }] },
+    model: { currentValue: "default", choices: [{ value: "default", label: "默认模型" }, { value: "requested", label: "测试模型" }] },
+    reasoning: { currentValue: "normal", choices: [{ value: "normal", label: "普通" }, { value: "high", label: "高" }] },
   } }));
   await page.goto(`${origin}/?task=${taskId}`);
-  await page.getByRole("button", { name: "继续此会话", exact: true }).click();
   await page.getByRole("button", { name: /^模型与推理/ }).click();
   const reasoning = page.getByRole("group", { name: "推理强度", exact: true });
   const inheritedReasoning = reasoning.getByRole("radio", { name: "当前", exact: true });

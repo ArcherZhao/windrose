@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, openPendingNotice, send, sessionMode, taskAssignments } from "./helpers.ts";
+import { chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, send, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
 const switchToolTest = test.extend({ workstationMode: "switch-tool" });
@@ -71,10 +71,71 @@ timelineTest("实时预览和正式结果渲染 Markdown，原文选段保留标
     selection.removeAllRanges();
     selection.addRange(range);
   });
-  const quote = assignment.getByRole("button", { name: "引用选段", exact: true });
+  const quote = page.getByRole("toolbar").getByRole("button", { name: "引用选段", exact: true });
   await expect(quote).toBeEnabled();
   await quote.click();
   await expect(page.locator("#dispatch .source-preview")).toHaveText("**粗体**");
+});
+
+timelineTest("结果选段浮动栏在选区旁显示，可引用和复制 Markdown 文案", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  await page.setViewportSize({ width: 1320, height: 860 });
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText: async (text: string) => sessionStorage.setItem("selected-copy", text) },
+    });
+  });
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: markdownReplyPrompt },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId, assignmentId } = await response.json();
+  await page.goto(`${origin}/?task=${taskId}`);
+  workstation.releaseDelivery();
+  const assignment = page.locator(`#assignment-${assignmentId}`);
+  await expect(assignment.getByRole("heading", { name: "正式交付" })).toBeVisible();
+  const text = assignment.getByText("粗体", { exact: true });
+  const selectText = async () => {
+    await text.scrollIntoViewIfNeeded();
+    await text.evaluate(element => {
+      const range = document.createRange();
+      range.selectNodeContents(element);
+      const selection = document.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+    });
+  };
+
+  const toolbar = page.getByRole("toolbar").filter({ has: page.getByRole("button", { name: "引用选段", exact: true }) });
+  await expect(toolbar).toBeHidden();
+  await text.scrollIntoViewIfNeeded();
+  const beforeSelection = await text.boundingBox();
+  await selectText();
+  await expect(toolbar).toBeVisible();
+  await expect(toolbar).toHaveCSS("position", /^(absolute|fixed)$/);
+  const [selectedBounds, toolbarBounds] = await Promise.all([text.boundingBox(), toolbar.boundingBox()]);
+  expect(selectedBounds).not.toBeNull();
+  expect(toolbarBounds).not.toBeNull();
+  expect(selectedBounds).toEqual(beforeSelection);
+  expect(toolbarBounds!.x).toBeLessThan(selectedBounds!.x + selectedBounds!.width);
+  expect(toolbarBounds!.x + toolbarBounds!.width).toBeGreaterThan(selectedBounds!.x);
+  expect(Math.min(
+    Math.abs(toolbarBounds!.y + toolbarBounds!.height - selectedBounds!.y),
+    Math.abs(toolbarBounds!.y - selectedBounds!.y - selectedBounds!.height),
+  )).toBeLessThan(24);
+  const quote = toolbar.getByRole("button", { name: "引用选段", exact: true });
+  const copy = toolbar.getByRole("button", { name: "复制", exact: true });
+  await expect(quote).toBeEnabled();
+  await copy.click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem("selected-copy"))).toBe("粗体");
+
+  await input(page).fill("原任务草稿");
+  await selectText();
+  await quote.click();
+  await expect(input(page)).toContainText("原任务草稿");
+  await expect(input(page)).toContainText("粗体");
+  await expect(toolbar).toBeHidden();
 });
 
 timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后相同", async ({ page, request, workstation }) => {
@@ -322,7 +383,7 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
     selection.addRange(range);
   });
   await selectAcrossMessages();
-  const more = original.getByRole("button", { name: "导出与分享" });
+  const more = original.getByRole("button", { name: "更多", exact: true });
   await more.focus();
   await more.press("Enter");
   const menu = page.getByRole("menu");
@@ -331,10 +392,20 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   await expect(menu).toBeHidden();
   await expect(more).toBeFocused();
   await selectAcrossMessages();
-  await original.getByRole("button", { name: "引用选段", exact: true }).click();
+  await page.getByRole("toolbar").getByRole("button", { name: "引用选段", exact: true }).click();
   await expect(page.locator("#dispatch .source-preview")).toHaveText("再核对返回值。独立");
 
-  await original.getByRole("button", { name: "继续此会话", exact: true }).click();
+  await expect(original.getByRole("button", { name: "继续此会话", exact: true })).toHaveCount(0);
+  await page.locator("#dispatch .source-actions").getByRole("button", { name: "移除", exact: true }).click();
+  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+  await page.getByRole("combobox", { name: "执行工具", exact: true }).click();
+  await page.getByRole("option", { name: "测试工具", exact: true }).click();
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "first-conversation", title: "原会话" }],
+  } }));
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("first-conversation");
+  await page.keyboard.press("Escape");
   const contextRing = page.locator(".composer-toolbar .composer-submit").getByRole("button", { name: "上下文占用 6%" });
   const contextDetails = page.getByRole("dialog", { name: "上下文占用" });
   await expect(contextRing).toBeVisible();
@@ -356,7 +427,7 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   expect(await original.getByRole("group", { name: "回复操作" }).evaluate(element => {
     const bar = element.getBoundingClientRect();
     const buttons = Array.from(element.querySelectorAll("button"), button => button.getBoundingClientRect());
-    return buttons.length >= 5 && buttons.every(button =>
+    return buttons.length === 6 && buttons.every(button =>
       button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
   })).toBe(true);
   const columns = page.getByLabel("并行会话", { exact: true });
@@ -707,7 +778,7 @@ forkTest("已建立分支从真实会话列表复选，同一指令仍只受理�
   const pending = await openPendingNotice(page, "待核对提交");
   await expect(pending).toContainText("暂未找到回执");
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
-  await sessionMode(page).selectOption("existing");
+  await chooseSessionMode(page, "existing");
   const sessions = page.getByRole("combobox", { name: "已有会话", exact: true });
   await sessions.selectOption("original-session");
   const dispatch = page.locator("#dispatch .send-button");
