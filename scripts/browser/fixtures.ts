@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -115,6 +116,8 @@ export const test = base.extend<{
     let executions = 0;
     let sessionDelivery = Promise.withResolvers<void>();
     let app: ReturnType<typeof createApp> | undefined;
+    const connections = new Set<Socket>();
+    let closing = false;
     try {
       if (memory.enabled) {
         const system = join(memoryRoot, "system");
@@ -278,6 +281,14 @@ export const test = base.extend<{
           ], truncated: true } } : {}),
         };
       } });
+      app.server.on("connection", socket => {
+        if (closing) {
+          socket.destroy();
+          return;
+        }
+        connections.add(socket);
+        socket.once("close", () => connections.delete(socket));
+      });
       const origin = await app.listen({ host: "127.0.0.1", port: 0 });
       await use({
         origin,
@@ -291,7 +302,14 @@ export const test = base.extend<{
     } finally {
       sessionDelivery.resolve();
       try {
-        await app?.close();
+        const closed = app?.close();
+        closing = true;
+        // Chromium may preconnect without sending any HTTP request. Node does
+        // not treat these sockets as idle when closing the server.
+        for (const socket of connections) {
+          if (socket.bytesRead === 0 && socket.bytesWritten === 0) socket.destroy();
+        }
+        await closed;
       } finally {
         await rm(directory, { recursive: true, force: true });
       }
