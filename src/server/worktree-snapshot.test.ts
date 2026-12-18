@@ -472,27 +472,34 @@ test("旧库原有交付保留，审稿与裁决侧表变更推进任务 revisio
   using db = new DatabaseSync(":memory:");
   initializeSchema(db);
   db.exec(`
-    DROP TABLE assignment_review_plans;
     DROP TABLE assignment_reviews;
     DROP TABLE assignment_verdicts;
+    CREATE TABLE assignment_review_plans (
+      source_assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
+      status TEXT NOT NULL, review_assignment_id TEXT REFERENCES assignments(id) ON DELETE SET NULL
+    );
+    CREATE INDEX assignment_review_plans_pending ON assignment_review_plans(status) WHERE status = 'pending_enqueue';
+    CREATE TRIGGER task_revision_assignment_review_plans_INSERT AFTER INSERT ON assignment_review_plans BEGIN SELECT 1; END;
     INSERT INTO tasks (id, project_id, objective, created_at) VALUES ('task', 'project', '目标', 'now');
     INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES ('source', 'task', 'codex', '实现', 'succeeded');
     INSERT INTO results VALUES ('result', 'source', '已交付');
   `);
   initializeSchema(db);
   assert.equal(db.prepare("SELECT text FROM results WHERE id = 'result'").get()?.text, "已交付");
+  assert.deepEqual(db.prepare("SELECT name FROM sqlite_schema WHERE tbl_name = 'assignment_review_plans'").all(), []);
   const revision = () => Number(db.prepare("SELECT revision FROM task_revisions WHERE task_id = 'task'").get()?.revision);
   const initial = revision();
   db.exec(`
-    INSERT INTO assignment_review_plans (source_assignment_id, critic_tool_id, status, created_at, updated_at)
-      VALUES ('source', 'deepseek', 'pending_enqueue', 'now', 'now');
     INSERT INTO assignment_verdicts (assignment_id, verdict, updated_at)
       VALUES ('source', 'accepted', 'now');
     INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES ('review', 'task', 'deepseek', '审稿', 'queued');
-    INSERT INTO assignment_reviews (assignment_id, source_assignment_id, source_result_id, trigger_kind, evidence_kind)
-      VALUES ('review', 'source', 'result', 'auto', 'git');
+    INSERT INTO assignment_reviews (assignment_id, source_assignment_id, source_result_id, evidence_kind)
+      VALUES ('review', 'source', 'result', 'git');
   `);
-  assert.equal(revision(), initial + 4);
+  assert.equal(revision(), initial + 3);
+  db.exec("ALTER TABLE assignment_reviews ADD COLUMN trigger_kind TEXT NOT NULL DEFAULT 'manual' CHECK (trigger_kind IN ('manual', 'auto'))");
   initializeSchema(db);
-  assert.equal(revision(), initial + 4);
+  assert.equal(revision(), initial + 3);
+  assert.equal(db.prepare("SELECT evidence_kind FROM assignment_reviews WHERE assignment_id = 'review'").get()?.evidence_kind, "git");
+  assert.ok(!db.prepare("PRAGMA table_info(assignment_reviews)").all().some(column => column.name === "trigger_kind"));
 });

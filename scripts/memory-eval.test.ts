@@ -434,7 +434,8 @@ test("实际 pnpm 入口在主库写事务期间导出纯 JSON 并正确返回�
   const db = store.memoryWriteDatabase();
   const committed = store.createTask(project.id, "codex", "实际导出的已提交指令");
   store.succeed(committed.assignmentId, "实际交付");
-  store.saveVerdict(committed.taskId, committed.assignmentId, "accepted", ["精准"], "理由已提交");
+  db.prepare(`INSERT INTO assignment_verdicts (assignment_id, verdict, reason_tags, note, updated_at)
+    VALUES (?, 'accepted', ?, ?, ?)`).run(committed.assignmentId, JSON.stringify(["精准"]), "理由已提交", new Date().toISOString());
   const manifest = JSON.stringify({
     mode: "new", enabled: true, included: [], memoryTokens: 0, staticTokens: 0, warnings: [],
     filtered: { excluded: [{ id: "wrong", layer: "L2" }] },

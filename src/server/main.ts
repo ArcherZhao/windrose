@@ -1526,7 +1526,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     };
   }
 
-  type DispatchVariant = "legacy" | "context" | "reviewable";
+  type DispatchVariant = "legacy" | "context";
   const dispatchSuffix = (variant: DispatchVariant) => variant === "legacy" ? "" : "/" + variant;
 
   function projectForFileReferences(projectId: string, binding?: FileReferenceBinding, allowPreviousId = false) {
@@ -1540,10 +1540,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   async function dispatchNew(request: FastifyRequest, value: Record<string, unknown>, variant: DispatchVariant,
     preview: PreviewView | false = false) {
-    const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
-      (variant === "reviewable" && Object.hasOwn(value, "context")));
-    const autoReview = readAutoReview(value, variant, readSettings);
-    if (variant === "reviewable" && !preview) requireReviewBinding(request);
+    const context = readContextOptions(value, Boolean(preview) || variant === "context");
     if (Object.hasOwn(value, "expectedTaskVersion")) {
       throw new RequestError(400, "任务版本仅用于默认续聊入口");
     }
@@ -1570,23 +1567,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
           undefined, { freezeContext: freezeContext! }), preview, fileReferences) };
       return { status: 201,
         body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
-          collectDiffs, freezeContext, autoReview && reviews.resolveSelection(project.id, toolId, autoReview), fileReferences,
+          collectDiffs, freezeContext, fileReferences,
           readClientSubmittedAt(value.clientSubmittedAt)) };
     };
     if (preview) return action();
     return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant), {
       projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
       ...fileReferenceInput,
-      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
+      ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
     }, action);
   }
 
   async function assign(request: FastifyRequest, id: string, value: Record<string, unknown>, mode: AssignmentRouteMode,
     variant: DispatchVariant, preview: PreviewView | false = false) {
-    const context = readContextOptions(value, Boolean(preview) || variant === "context" ||
-      (variant === "reviewable" && Object.hasOwn(value, "context")));
-    const autoReview = readAutoReview(value, variant, readSettings);
-    if (variant === "reviewable" && !preview) requireReviewBinding(request);
+    const context = readContextOptions(value, Boolean(preview) || variant === "context");
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
     const { instruction, fileReferenceInput } = readDispatchInstruction(value);
@@ -1696,7 +1690,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
           collectDiffs, material, freezeContext, fileReferenceInput: fileReferences,
           clientSubmittedAt: readClientSubmittedAt(value.clientSubmittedAt),
-          autoReview: autoReview && reviews.resolveSelection(project.id, toolId, autoReview),
         }),
       };
     };
@@ -1705,11 +1698,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
       toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
       ...fileReferenceInput,
       ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
-      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}), ...(autoReview ? { autoReview } : {}),
+      ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
     }, action);
   }
 
-  for (const variant of ["legacy", "context", "reviewable"] as const) {
+  for (const variant of ["legacy", "context"] as const) {
     for (const bind of [false, true]) {
       const route = (path: string) => bind ? boundWorkstationPath(path) : path;
       app.post(route("/api/tasks" + dispatchSuffix(variant)), async (request, reply) => {
@@ -1733,14 +1726,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const route = text(target, "target", 256);
     if (!input || typeof input !== "object" || Array.isArray(input)) throw new RequestError(400, "需要 input 对象");
     const value = input as Record<string, unknown>;
-    const variant = route.endsWith("/reviewable") ? "reviewable" : "context";
-    if (route === newContextPath || route === "/api/tasks" || route === newReviewablePath) {
-      return (await dispatchNew(request, value, variant, view)).body;
+    if (route === newContextPath || route === "/api/tasks") {
+      return (await dispatchNew(request, value, "context", view)).body;
     }
-    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/(?:context|reviewable))?$/.exec(route);
+    const match = /^\/api\/tasks\/([^/?#]+)\/assignments(?:\/(recent|excerpt|material|fork))?(?:\/context)?$/.exec(route);
     if (!match) throw new RequestError(400, "上下文预览仅支持派发入口");
     const [, id, mode = "normal"] = match;
-    return (await assign(request, id, value, mode as AssignmentRouteMode, variant, view)).body;
+    return (await assign(request, id, value, mode as AssignmentRouteMode, "context", view)).body;
   });
   registerReviewRoutes(app, { store, write, readSettings, prepare: reviews.prepareManual,
     replay: (request, target, input) =>

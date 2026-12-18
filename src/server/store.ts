@@ -162,16 +162,12 @@ type ReviewSource = Pick<Task, "taskId" | "projectId" | "objective"> & {
 };
 type ReviewDraft = {
   toolId: string; settings?: DispatchSettings; timeoutMs?: number; instruction: string; compiled: CompiledContext;
-  triggerKind: "manual" | "auto"; evidenceKind: "git" | "tool_reported" | "text_only";
+  evidenceKind: "git" | "tool_reported" | "text_only";
   diffTruncated: boolean; changedFiles: string[]; workspace?: ReviewWorkspace;
-};
-type ReviewPlanRow = {
-  sourceAssignmentId: string; taskId: string; toolId: string; modelId: string | null;
-  reasoningEffort: string | null; sessionOptions: string | null;
 };
 type EnqueueOptions = {
   collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
-  autoReview?: ReviewSelection; review?: true; fileReferenceInput?: FileReferenceInput;
+  review?: true; fileReferenceInput?: FileReferenceInput;
   clientSubmittedAt?: string;
 };
 
@@ -192,15 +188,6 @@ const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileRefe
 const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
   LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
 const ordinaryAssignment = "NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id = a.id)";
-const reviewPlanSelect = `SELECT p.source_assignment_id AS sourceAssignmentId, a.task_id AS taskId,
-  p.critic_tool_id AS toolId, p.model_id AS modelId, p.reasoning_effort AS reasoningEffort, p.session_options AS sessionOptions
-  FROM assignment_review_plans p JOIN assignments a ON a.id = p.source_assignment_id WHERE p.status = 'pending_enqueue'`;
-function reviewPlanSelection({ modelId, reasoningEffort, sessionOptions, ...plan }: ReviewPlanRow) {
-  return {
-    ...plan, modelId: modelId ?? undefined, reasoningEffort: reasoningEffort ?? undefined,
-    sessionOptions: sessionOptions ? JSON.parse(sessionOptions) as Record<string, string> : undefined,
-  };
-}
 export const taskBodiesLimit = 24;
 const taskBodyBudget = 256 * 1024;
 const materialCandidateLifetimeMs = 7 * 24 * 60 * 60_000;
@@ -601,7 +588,7 @@ export class Store {
     if (action === "archive") {
       if (lifecycle !== "active") throw new RequestError(409, "任务已归档", "TASK_ARCHIVED");
       if (!this.taskCanArchive(taskId)) {
-        throw new RequestError(409, "任务有未结束的派发或待入队审稿，请处理后再归档", "TASK_BUSY");
+        throw new RequestError(409, "任务有未结束的派发，请处理后再归档", "TASK_BUSY");
       }
     } else if (lifecycle !== "archived") {
       throw new RequestError(409, "此操作仅适用于已归档任务", "TASK_NOT_ARCHIVED");
@@ -705,12 +692,9 @@ export class Store {
           i.name AS imageName, i.mime_type AS imageMimeType, i.byte_length AS imageByteLength,
           a.material_source_result_id IS NOT NULL AS hasMaterial,
           EXISTS (SELECT 1 FROM assignment_contexts WHERE assignment_id = a.id) AS hasContext,
-          CASE WHEN rp.source_assignment_id IS NOT NULL THEN json_object(
-            'criticToolId', rp.critic_tool_id, 'status', rp.status, 'reviewAssignmentId', rp.review_assignment_id,
-            'failureReason', rp.failure_reason) END AS reviewPlanJson,
           CASE WHEN ar.assignment_id IS NOT NULL THEN json_object(
             'sourceAssignmentId', ar.source_assignment_id, 'sourceResultId', ar.source_result_id,
-            'triggerKind', ar.trigger_kind, 'evidenceKind', ar.evidence_kind, 'diffTruncated', json(
+            'evidenceKind', ar.evidence_kind, 'diffTruncated', json(
               CASE WHEN ar.diff_truncated THEN 'true' ELSE 'false' END), 'changedFiles', json(coalesce(ar.changed_files, '[]')),
             'worktreeMutated', json(CASE WHEN ar.worktree_mutated THEN 'true' ELSE 'false' END),
             'mutatedFiles', json(coalesce(ar.mutated_paths, '[]')), 'parsedVerdict', ar.parsed_verdict
@@ -726,7 +710,6 @@ export class Store {
         LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
         LEFT JOIN input_images i ON i.assignment_id = a.id
         LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id AND a.state = 'needs_check'
-        LEFT JOIN assignment_review_plans rp ON rp.source_assignment_id = a.id
         LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
         LEFT JOIN assignment_verdicts av ON av.assignment_id = a.id
         WHERE a.task_id = ? ORDER BY a.rowid
@@ -742,7 +725,7 @@ export class Store {
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
         imageName: string | null; imageMimeType: ImageSummary["mimeType"] | null; imageByteLength: number | null;
         hasMaterial: 0 | 1; hasContext: 0 | 1;
-        reviewPlanJson: string | null; reviewJson: string | null; verdictJson: string | null;
+        reviewJson: string | null; verdictJson: string | null;
         checkpointUpdatedAt: string | null; checkpointStage: ToolFailureStage | null; checkpointPromptAttempted: 1 | null;
         checkpointStopReason: string | null;
       })[];
@@ -781,7 +764,6 @@ export class Store {
               : parseFileReferenceInput(fileReferenceInput)),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
             canResume: task.lifecycle === "active" && !reviewJson && canResumeSession(item, sessionScope, resumeAccess),
-            ...(reviewPlanJson ? { reviewPlan: JSON.parse(reviewPlanJson) } : {}),
             ...(reviewJson ? { review: JSON.parse(reviewJson) } : {}),
             ...(verdictJson ? { verdict: JSON.parse(verdictJson) } : {}),
             ...(sessionTargetUnconfirmed ? { sessionTargetUnconfirmed: true } : {}),
@@ -909,48 +891,22 @@ export class Store {
       diffCandidates: this.materialCandidates(taskId, source.sourceResultId) };
   }
 
-  pendingReviewPlans(limit = -1) {
-    return (this.db.prepare(`${reviewPlanSelect} ORDER BY p.created_at, p.source_assignment_id LIMIT ?`).all(limit) as ReviewPlanRow[])
-      .map(reviewPlanSelection);
-  }
-
-  pendingReviewPlan(sourceAssignmentId: string) {
-    const row = this.db.prepare(`${reviewPlanSelect} AND p.source_assignment_id = ?`).get(sourceAssignmentId) as
-      ReviewPlanRow | undefined;
-    return row ? reviewPlanSelection(row) : undefined;
-  }
-
   enqueueReview(source: Pick<ReviewSource, "taskId" | "sourceAssignmentId" | "sourceResultId">, draft: ReviewDraft) {
     const action = () => {
       const { taskId, sourceAssignmentId, sourceResultId } = source;
-      if (draft.triggerKind === "auto" && !this.pendingReviewPlan(sourceAssignmentId)) return;
       const current = this.reviewSource(taskId, sourceAssignmentId);
       if (current.sourceResultId !== sourceResultId) throw new RequestError(409, "审稿来源结果已变化");
       const { assignmentId } = this.enqueue(taskId, draft.toolId, draft.instruction, sourceResultId, undefined,
         draft.settings, draft.timeoutMs, undefined, undefined, { freezeContext: () => draft.compiled, review: true });
       this.db.prepare(`INSERT INTO assignment_reviews
-        (assignment_id, source_assignment_id, source_result_id, trigger_kind, evidence_kind, diff_truncated, changed_files,
+        (assignment_id, source_assignment_id, source_result_id, evidence_kind, diff_truncated, changed_files,
           workspace)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(assignmentId, sourceAssignmentId, sourceResultId, draft.triggerKind,
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(assignmentId, sourceAssignmentId, sourceResultId,
         draft.evidenceKind, Number(draft.diffTruncated), JSON.stringify(draft.changedFiles),
         draft.workspace ? JSON.stringify(draft.workspace) : null);
-      if (draft.triggerKind === "auto") {
-        this.db.prepare(`UPDATE assignment_review_plans SET status = 'enqueued', review_assignment_id = ?, updated_at = ?
-          WHERE source_assignment_id = ?`).run(assignmentId, new Date().toISOString(), sourceAssignmentId);
-      }
       return { taskId, assignmentId };
     };
     return this.db.isTransaction ? action() : writeTransaction(this.db, action);
-  }
-
-  failReviewPlan(sourceAssignmentId: string, reason: string) {
-    return writeTransaction(this.db, () => {
-      const row = this.db.prepare(`UPDATE assignment_review_plans SET status = 'failed', failure_reason = ?, updated_at = ?
-        WHERE source_assignment_id = ? AND status = 'pending_enqueue' RETURNING source_assignment_id`)
-        .get(reason, new Date().toISOString(), sourceAssignmentId);
-      if (row) this.push.enqueueTerminalFallback(sourceAssignmentId, "succeeded");
-      return Boolean(row);
-    });
   }
 
   reviewWorkspace(id: string): ReviewWorkspace | null | undefined {
@@ -981,7 +937,12 @@ export class Store {
       { state: string; sourceAssignmentId: string | null } | undefined;
     if (!row) throw new RequestError(404, "找不到派发");
     if (row.state !== "succeeded") throw new RequestError(409, "仅可裁决已成功交付的派发");
-    if (verdict === "review_dismissed" && !row.sourceAssignmentId) throw new RequestError(400, "仅可驳回独立审稿意见");
+    const eligible = row.sourceAssignmentId
+      ? verdict === "review_dismissed" || (verdict === "revised" && !reasonOnly)
+      : (verdict === "accepted" || (verdict === "revised" && reasonOnly)) && this.db.prepare(`SELECT 1
+          FROM assignment_reviews ar JOIN assignments a ON a.id = ar.assignment_id
+          WHERE ar.source_assignment_id = ? AND a.task_id = ? AND a.state = 'succeeded' LIMIT 1`).get(assignmentId, taskId);
+    if (!eligible) throw new RequestError(409, "仅支持已完成独立审稿的裁决", "REVIEW_VERDICT_REQUIRED");
     const updatedAt = new Date().toISOString();
     const reasonValues = [JSON.stringify(reasonTags), note ?? null, updatedAt] as const;
     if (reasonOnly) {
@@ -1131,15 +1092,12 @@ export class Store {
 
   createTask(projectId: string, toolId: string, instruction: string, resume?: ResumeTarget,
     settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext,
-    autoReview?: ReviewSelection, fileReferenceInput?: FileReferenceInput, clientSubmittedAt?: string) {
-    if (autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
-      this.createTask(projectId, toolId, instruction, resume, settings, defaultTimeoutMs, imageId, collectDiffs, freezeContext,
-        autoReview, fileReferenceInput, clientSubmittedAt));
+    fileReferenceInput?: FileReferenceInput, clientSubmittedAt?: string) {
     const taskId = randomUUID();
     this.db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)")
       .run(taskId, projectId, instruction, new Date().toISOString());
     return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
-      { collectDiffs, freezeContext, newTask: true, autoReview, fileReferenceInput, clientSubmittedAt });
+      { collectDiffs, freezeContext, newTask: true, fileReferenceInput, clientSubmittedAt });
   }
 
   previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
@@ -1236,8 +1194,6 @@ export class Store {
   enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
     resume?: ResumeTarget, settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string,
     sourceRange?: SourceRange, options?: EnqueueOptions) {
-    if (options?.autoReview && !this.db.isTransaction) return writeTransaction(this.db, () =>
-      this.enqueue(taskId, toolId, instruction, sourceResultId, resume, settings, defaultTimeoutMs, imageId, sourceRange, options));
     const task = this.writableTask(taskId);
     const { projectId } = task;
     const { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled } =
@@ -1279,14 +1235,6 @@ export class Store {
         options?.collectDiffs ? 1 : 0,
         composerSettings ? 1 : 0,
       );
-    }
-    const plan = options?.autoReview;
-    if (plan) {
-      const now = new Date().toISOString();
-      this.db.prepare(`INSERT INTO assignment_review_plans
-        (source_assignment_id, critic_tool_id, model_id, reasoning_effort, session_options, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'armed', ?, ?)`).run(assignmentId, plan.toolId, plan.modelId ?? null, plan.reasoningEffort ?? null,
-        plan.sessionOptions ? JSON.stringify(plan.sessionOptions) : null, now, now);
     }
     return { taskId, assignmentId };
   }
@@ -1724,7 +1672,6 @@ export class Store {
       RETURNING task_id AS taskId
     `).get(cancelledAt, id);
     if (updated) {
-      this.skipReviewPlan(id);
       this.releaseImage(id);
       return { taskId: updated.taskId, assignmentId: id, cancelledAt };
     }

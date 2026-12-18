@@ -157,25 +157,10 @@ export function initializeSchema(db: DatabaseSync) {
         prompt_attempted_at TEXT, delivered_at TEXT, prompt_attempt_order INTEGER,
         project_identity TEXT CHECK (project_identity IS NULL OR json_valid(project_identity))
       );
-      CREATE TABLE IF NOT EXISTS assignment_review_plans (
-        source_assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
-        critic_tool_id TEXT NOT NULL,
-        model_id TEXT,
-        reasoning_effort TEXT,
-        session_options TEXT,
-        status TEXT NOT NULL CHECK (status IN ('armed', 'pending_enqueue', 'enqueued', 'skipped', 'failed')),
-        review_assignment_id TEXT UNIQUE REFERENCES assignments(id) ON DELETE SET NULL,
-        failure_reason TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS assignment_review_plans_pending
-        ON assignment_review_plans(status) WHERE status = 'pending_enqueue';
       CREATE TABLE IF NOT EXISTS assignment_reviews (
         assignment_id TEXT PRIMARY KEY REFERENCES assignments(id) ON DELETE CASCADE,
         source_assignment_id TEXT NOT NULL REFERENCES assignments(id) ON DELETE CASCADE,
         source_result_id TEXT NOT NULL REFERENCES results(id) ON DELETE CASCADE,
-        trigger_kind TEXT NOT NULL CHECK (trigger_kind IN ('manual', 'auto')),
         evidence_kind TEXT NOT NULL CHECK (evidence_kind IN ('git', 'tool_reported', 'text_only')),
         diff_truncated INTEGER NOT NULL DEFAULT 0 CHECK (diff_truncated IN (0, 1)),
         changed_files TEXT,
@@ -238,10 +223,10 @@ export function initializeSchema(db: DatabaseSync) {
     )`);
     // Keep the version in the same transaction even for changes from another connection.
     for (const table of ["assignments", "assignment_sessions", "results", "assignment_metrics", "assignment_memory_projects",
-      "assignment_review_plans", "assignment_reviews", "assignment_verdicts"]) {
+      "assignment_reviews", "assignment_verdicts"]) {
       for (const [operation, row] of [["INSERT", "NEW"], ["UPDATE", "NEW"], ["DELETE", "OLD"]]) {
         const task = table === "assignments" ? `${row}.task_id`
-          : `(SELECT task_id FROM assignments WHERE id = ${row}.${table === "assignment_review_plans" ? "source_assignment_id" : "assignment_id"})`;
+          : `(SELECT task_id FROM assignments WHERE id = ${row}.assignment_id)`;
         db.exec(`CREATE TRIGGER IF NOT EXISTS task_revision_${table}_${operation}
           AFTER ${operation} ON ${table}
           BEGIN

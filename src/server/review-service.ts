@@ -47,10 +47,10 @@ export function createReviewService({ config, store, projects, getMemory, requir
     return { toolId, modelId, reasoningEffort, sessionOptions: options.sessionOptions ?? override?.sessionOptions };
   }
 
-  async function prepare(source: ReviewSource, selected: ReviewSelection, triggerKind: "manual" | "auto",
+  async function prepare(source: ReviewSource, selected: ReviewSelection,
     focus?: string, context?: ContextOptions) {
     // Reject explicit context while the index is unavailable, before collecting review evidence.
-    if (triggerKind === "manual" && context) getMemory(true);
+    if (context) getMemory(true);
     const project = projects.requireActive(source.projectId);
     const tool = requireTool(selected.toolId);
     const directorySettings = projectDirectorySettings(project);
@@ -69,16 +69,16 @@ export function createReviewService({ config, store, projects, getMemory, requir
     const input = { project, toolId: selected.toolId, mode: "review" as const, prompt, query: [goal, focus].filter(Boolean).join("\n"),
       taskId: source.taskId, reviewChangedPaths: evidence.changedFiles, context };
     let compiled: CompiledContext | undefined;
-    const memory = getMemory(triggerKind === "manual" && context !== undefined);
+    const memory = getMemory(context !== undefined);
     if (memory) {
       try { compiled = memory.compile(input); }
       catch (error) {
-        if (triggerKind === "manual" && error instanceof RequestError &&
+        if (error instanceof RequestError &&
             ["CONTEXT_PIN_INVALID", "CONTEXT_PREVIEW_STALE"].includes(error.errorCode ?? "")) throw error;
         onMemoryError(error);
       }
     }
-    if (triggerKind === "manual" && context?.pinIds?.some(id => !compiled?.manifest.included.some(item => item.id === id))) {
+    if (context?.pinIds?.some(id => !compiled?.manifest.included.some(item => item.id === id))) {
       throw new RequestError(422, "无法挂载手动审稿指定的固定记忆", "CONTEXT_PIN_INVALID");
     }
     compiled ??= {
@@ -102,20 +102,17 @@ export function createReviewService({ config, store, projects, getMemory, requir
       requireTool(selected.toolId);
       return store.enqueueReview(source, {
         toolId: selected.toolId, settings: selected, timeoutMs: store.toolPreferences(project.id, selected.toolId).timeoutMs ?? config.timeoutMs,
-        instruction: focus ?? "独立审稿", compiled: frozen, triggerKind, evidenceKind: evidence.evidenceKind,
+        instruction: focus ?? "独立审稿", compiled: frozen, evidenceKind: evidence.evidenceKind,
         diffTruncated: evidence.diffTruncated, changedFiles: evidence.changedFiles, workspace,
       });
     };
   }
 
   return {
-    defaults, resolveSelection,
+    defaults,
     async prepareManual(source: ReviewSource, options: Options, instruction?: string, context?: ContextOptions) {
-      const commit = await prepare(source, resolveSelection(source.projectId, source.toolId, options), "manual", instruction, context);
-      return { commit: () => commit()! };
-    },
-    async prepareAuto(taskId: string, sourceAssignmentId: string, selected: ReviewSelection) {
-      return prepare(store.reviewSource(taskId, sourceAssignmentId), selected, "auto");
+      const commit = await prepare(source, resolveSelection(source.projectId, source.toolId, options), instruction, context);
+      return { commit };
     },
   };
 }
