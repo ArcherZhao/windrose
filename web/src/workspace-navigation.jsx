@@ -60,8 +60,12 @@ export function WorkstationPicker({ entries, value, onChange, disabled }) {
   </div>;
 }
 
-export function matchesSidebarTask(search, objective, project, tool) {
-  return !search || [objective, project, tool].some(value => value?.toLocaleLowerCase().includes(search));
+export function taskDisplayTitle(task) {
+  return task?.title ?? task?.objective;
+}
+
+export function matchesSidebarTask(search, task, project, tool) {
+  return !search || [task.title, task.objective, project, tool].some(value => value?.toLocaleLowerCase().includes(search));
 }
 
 export function TaskStatusIndicator({ store, status }) {

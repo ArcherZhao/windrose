@@ -670,7 +670,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     const serverTime = new Date(now).toISOString();
     return {
-      type: "snapshot", version: state.version, active: state.active,
+      type: "snapshot", version: state.version, resumeVersion: state.resumeVersion, active: state.active,
       resumeRevision: access.revision,
       liveAssignments: taskLiveSnapshots(taskId, serverTime, "parts", undefined, includeApproval),
       ...(terminal ? { terminalAssignments: [liveSnapshot(terminal, serverTime, "parts")] } : {}),
@@ -1258,6 +1258,30 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
+  for (const path of [taskTitlePath, boundWorkstationPath(taskTitlePath)]) {
+    app.post<{ Params: { id: string } }>(path, (request, reply) => {
+      requireTrustedRead(request);
+      if (path === taskTitlePath && request.headers[expectedWorkstationHeader] === undefined) {
+        throw new RequestError(400, "修改任务标题需要绑定工作机 UUID");
+      }
+      const id = text(request.params.id, "任务 ID", 128);
+      const input = body(request);
+      const { expectedTitle } = input;
+      if (Object.keys(input).length !== 2 || (expectedTitle !== null && typeof expectedTitle !== "string")) {
+        throw new RequestError(400, "需要标题和原自定义标题");
+      }
+      const title = typeof input.title === "string" ? input.title.trim() : input.title;
+      if (typeof title === "string" && /[\x00-\x1f\x7f\u0085\u2028\u2029]/u.test(title)) {
+        throw new RequestError(400, "任务标题必须为单行");
+      }
+      const normalized = { title: text(title, "任务标题", 160), expectedTitle };
+      const receipt = write(request, taskTitlePath.replace(":id", encodeURIComponent(id)), normalized, () => ({
+        status: 200, body: store.renameTask(id, normalized.title, expectedTitle),
+      }));
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
+
   app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string } }>(
     "/api/tasks/:id/status", async (request, reply) => {
       requireTrustedRead(request);
@@ -1271,7 +1295,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         state = store.taskStatus(id);
         access = taskResumeAccess(state.projectId);
       }
-      const status = { version: state.version, active: state.active, resumeRevision: access.resumeRevision };
+      const status = { version: state.version, resumeVersion: state.resumeVersion, active: state.active, resumeRevision: access.resumeRevision };
       const { liveRevisions, liveParts } = request.query;
       const projection = typeof liveParts === "string" ? "parts" : "legacy";
       const revisions = projection === "parts" ? liveParts : liveRevisions;
@@ -1629,7 +1653,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (expectedTaskVersion && resumeFromAssignmentId) {
       const requestId = preview ? undefined : text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       // Replays need no tool access. The transaction still verifies the receipt digest.
-      if ((!requestId || !store.receipt(actor, requestId)) && store.taskVersion(id) === expectedTaskVersion) {
+      if ((!requestId || !store.receipt(actor, requestId)) && store.resumeVersion(id) === expectedTaskVersion) {
         const projectId = store.writableTask(id).projectId;
         let access = taskResumeAccess(projectId);
         let selectedUnverified = false;
@@ -1672,7 +1696,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const action = () => {
       const project = projectForFileReferences(store.writableTask(id).projectId, fileReferenceInput?.fileReferenceBinding);
       if (expectedTaskVersion) {
-        const changed = store.taskVersion(id) !== expectedTaskVersion;
+        const changed = store.resumeVersion(id) !== expectedTaskVersion;
         if (!changed && recentUnverified) throw new RequestError(503, "暂时无法确认会话恢复能力，请稍后重试", "AUTO_RESUME_UNVERIFIED");
         if (changed || !recentScopes) throw new RequestError(409, "任务已更新，请确认当前会话后再发送", "AUTO_RESUME_STALE");
       }

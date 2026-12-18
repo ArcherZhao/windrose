@@ -27,7 +27,7 @@ import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryS
 import { WorkspaceContext } from "./workspace-context.js";
 import { createWorkspaceClient } from "./workspace-client.js";
 import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyFromLocation, historyLabel, matchesSidebarTask,
-  newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, TaskStatusIndicator, uuidPattern, WorkstationPicker,
+  newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, TaskStatusIndicator, uuidPattern, WorkstationPicker,
   workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
 import { WorkspaceNotice } from "./workspace-notice.jsx";
@@ -58,18 +58,19 @@ function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getL
       };
       const project = item.projectName ?? item.projectId;
       const tool = statusPending ? "" : item.toolName ?? item.toolId;
-      if (!matchesSidebarTask(taskSearch, item.objective, project, tool)) continue;
+      if (!matchesSidebarTask(taskSearch, item, project, tool)) continue;
       const pin = taskPins.row(workstation.key, item.taskId);
       const anchor = statusPending ? "" : item.resultId ? `result-${item.resultId}`
         : item.assignmentId ? `assignment-${item.assignmentId}` : "";
-      const label = pin.pinned ? `${item.objective} · ${project} · ${workstation.name}` : item.objective;
+      const taskTitle = taskDisplayTitle(item);
+      const label = pin.pinned ? `${taskTitle} · ${project} · ${workstation.name}` : taskTitle;
       const title = stale ? `${label} · 状态待刷新` : label;
       const actions = archiveRow("sidebar", workstation, item);
       const row = <TaskListRow key={pin.pinId} title={title} {...actions} {...pin}
         canArchive={statusPending ? undefined : actions.canArchive}
         href={taskHref(workstation.key, item.taskId, anchor)}
         onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
-        <span className="task-link-title">{item.objective}</span>
+        <span className="task-link-title">{taskTitle}</span>
         {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
         {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
       </TaskListRow>;
@@ -570,7 +571,7 @@ export function Workspace() {
       open: openArchiveRow === row,
       onOpenChange: expanded => setOpenArchiveRow(expanded ? row : null),
       onArchive: () => {
-        if (!confirmTaskArchive(item.objective)) return;
+        if (!confirmTaskArchive(taskDisplayTitle(item))) return;
         setOpenArchiveRow(null);
         void changeLifecycle(workstation, item, "archive", snapshot.workstationUuid);
       },

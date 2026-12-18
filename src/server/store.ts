@@ -471,7 +471,7 @@ export class Store {
   private sidebarTaskRows(taskIds?: readonly string[]) {
     const scope = taskIds ? `t.id IN (${taskIds.map(() => "?").join(", ")})` : "t.lifecycle = 'active'";
     return this.db.prepare(`
-      SELECT t.id AS taskId, t.lifecycle, t.project_id AS projectId, substr(t.objective, 1, 160) AS objective,
+      SELECT t.id AS taskId, t.lifecycle, t.project_id AS projectId, t.title, substr(t.objective, 1, 160) AS objective,
         t.created_at AS createdAt, coalesce(v.revision, 0) AS taskRevision,
         a.id AS latestAssignmentId, a.tool_id AS latestToolId, a.state AS latestState,
         a.cancelled_at AS latestCancelledAt, m.finished_at AS latestFinishedAt,
@@ -483,7 +483,7 @@ export class Store {
       WHERE ${scope}
       ORDER BY t.rowid DESC ${taskIds ? "" : "LIMIT 50"}
     `).all(...(taskIds ?? [])) as (Task & {
-      lifecycle: TaskLifecycle; taskRevision: number; latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
+      title: string | null; lifecycle: TaskLifecycle; taskRevision: number; latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
       latestCancelledAt: string | null; latestFinishedAt: string | null; canArchive: number;
     })[];
   }
@@ -526,7 +526,7 @@ export class Store {
     const recent = this.db.prepare(`
       SELECT a.id AS assignmentId, a.task_id AS taskId, a.state, a.error, a.started_at AS startedAt,
         a.cancelled_at AS cancelledAt,
-        substr(t.objective, 1, 160) AS objective, t.project_id AS projectId,
+        substr(t.objective, 1, 160) AS objective, t.title, t.project_id AS projectId,
         m.finished_at AS finishedAt, m.telemetry, o.model_id AS modelId,
         o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions
       FROM assignments a JOIN tasks t ON t.id = a.task_id
@@ -573,9 +573,9 @@ export class Store {
   }
 
   task(taskId: string) {
-    const row = this.db.prepare(`SELECT ${TASK_FIELDS}, lifecycle FROM tasks WHERE id = ? AND lifecycle <> 'deleted'`).get(taskId);
+    const row = this.db.prepare(`SELECT ${TASK_FIELDS}, title, lifecycle FROM tasks WHERE id = ? AND lifecycle <> 'deleted'`).get(taskId);
     if (!row) throw new RequestError(404, "找不到任务", "TASK_NOT_FOUND");
-    return row as Task & { lifecycle: "active" | "archived" };
+    return row as Task & { title: string | null; lifecycle: "active" | "archived" };
   }
 
   private taskCanArchive(taskId: string) {
@@ -596,10 +596,30 @@ export class Store {
     const next: TaskLifecycle = action === "archive" ? "archived" : action === "delete" ? "deleted" : "active";
     this.db.prepare("UPDATE tasks SET lifecycle = ? WHERE id = ?").run(next, taskId);
     if (next === "deleted") this.push.discardTask(taskId);
+    return { taskId, lifecycle: next, taskRevision: this.advanceTaskRevision(taskId) };
+  }
+
+  private advanceTaskRevision(taskId: string) {
     const { revision } = this.db.prepare(`INSERT INTO task_revisions (task_id, revision) VALUES (?, 1)
       ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1
       RETURNING revision`).get(taskId) as { revision: number };
-    return { taskId, lifecycle: next, taskRevision: revision };
+    return revision;
+  }
+
+  renameTask(taskId: string, title: string, expectedTitle: string | null): {
+    taskId: string; title: string; taskRevision: number; version: string;
+  } {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.renameTask(taskId, title, expectedTitle));
+    const current = this.writableTask(taskId).title;
+    if (current !== title && current !== expectedTitle) {
+      throw new RequestError(409, "任务标题已变化，请刷新后再编辑", "TASK_TITLE_CHANGED");
+    }
+    let taskRevision: number;
+    if (current !== title) {
+      this.db.prepare("UPDATE tasks SET title = ?, title_revision = title_revision + 1 WHERE id = ?").run(title, taskId);
+      taskRevision = this.advanceTaskRevision(taskId);
+    } else taskRevision = this.taskRevision(taskId);
+    return { taskId, title, taskRevision, version: taskVersionToken(taskId, taskRevision) };
   }
 
   writableTask(taskId: string) {
@@ -740,14 +760,15 @@ export class Store {
         if (bodyIds.length > taskBodiesLimit) bodyIds.pop();
       }
       const bodies = includeBodies ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
+      const taskRevision = this.taskRevision(taskId);
       return {
         ...task, canArchive: task.lifecycle === "active" && this.taskCanArchive(taskId),
-        version: this.taskVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
+        taskRevision, version: taskVersionToken(taskId, taskRevision), resumeVersion: this.resumeVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
-          checkpointPromptAttempted, checkpointStopReason, reviewPlanJson, reviewJson, verdictJson, ...item }, index) => {
+          checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson, ...item }, index) => {
           const recovery = task.lifecycle === "active" && forkAccess?.toolId === item.toolId &&
             (item.state === "failed" || item.state === "interrupted")
             ? this.forkRecovery(taskId, item.toolId, item.assignmentId, forkAccess) : undefined;
@@ -798,18 +819,29 @@ export class Store {
   }
 
   taskVersion(taskId: string) {
-    const row = this.db.prepare("SELECT revision FROM task_revisions WHERE task_id = ?").get(taskId);
+    return taskVersionToken(taskId, this.taskRevision(taskId));
+  }
+
+  resumeVersion(taskId: string) {
+    const row = this.db.prepare(`SELECT coalesce(v.revision, 0) - t.title_revision AS revision
+      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ?`).get(taskId);
     return taskVersionToken(taskId, Number(row?.revision ?? 0));
+  }
+
+  private taskRevision(taskId: string) {
+    const row = this.db.prepare("SELECT revision FROM task_revisions WHERE task_id = ?").get(taskId);
+    return Number(row?.revision ?? 0);
   }
 
   taskStatus(taskId: string) {
     const row = this.db.prepare(`
-      SELECT t.project_id AS projectId, coalesce(v.revision, 0) AS revision,
+      SELECT t.project_id AS projectId, coalesce(v.revision, 0) AS revision, t.title_revision AS titleRevision,
         EXISTS(SELECT 1 FROM assignments WHERE task_id = t.id AND state IN (${activeAssignmentStates})) AS active
       FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ? AND t.lifecycle <> 'deleted'
     `).get(taskId);
     if (!row) throw new RequestError(404, "找不到任务", "TASK_NOT_FOUND");
-    return { projectId: String(row.projectId), version: taskVersionToken(taskId, Number(row.revision)), active: Boolean(row.active) };
+    return { projectId: String(row.projectId), version: taskVersionToken(taskId, Number(row.revision)),
+      resumeVersion: taskVersionToken(taskId, Number(row.revision) - Number(row.titleRevision)), active: Boolean(row.active) };
   }
 
   hasDeliveredSession(taskId: string, toolId: string) {
@@ -822,7 +854,7 @@ export class Store {
 
   recentResumeMatches(taskId: string, expectedVersion: string, toolId: string, assignmentId: string,
     resumeAccess: ResumeAccess) {
-    if (this.taskVersion(taskId) !== expectedVersion) return false;
+    if (this.resumeVersion(taskId) !== expectedVersion) return false;
     const sessionFields = "a.state, a.tool_id AS toolId, s.session_id AS sessionId, s.scope AS sessionScope";
     const source = this.db.prepare(`
       SELECT ${sessionFields} FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id

@@ -1,5 +1,6 @@
 import { expectedWorkstationHeader } from "./memory-client.js";
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { taskDisplayTitle } from "./workspace-navigation.jsx";
 
 export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback, workstationPicker, workstationUuid, historyQueue }) {
   const dialog = useRef(null);
@@ -68,13 +69,13 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
       {page && (page.items.length ? <ul aria-label="已归档任务列表">
         {page.items.map(item => <li key={item.taskId} className="task-history-item archived-task">
           <div className="archived-task-title">
-            <a href={taskHref(item.taskId)} onClick={event => onNavigate(event, item.taskId)}>{item.objective || "未命名任务"}</a>
+            <a href={taskHref(item.taskId)} onClick={event => onNavigate(event, item.taskId)}>{taskDisplayTitle(item) || "未命名任务"}</a>
             <p className="muted">{projectNames.get(item.projectId) ?? item.projectId}</p>
           </div>
           <div className="archived-task-actions">
             <button type="button" className="quiet" disabled={busy} onClick={() => onChange(item, "unarchive")}>恢复</button>
             <button type="button" className="quiet archived-task-delete" disabled={busy} onClick={() => {
-              if (window.confirm(`删除「${item.objective || "未命名任务"}」？删除后无法在 Windrose 恢复。`)) onChange(item, "delete");
+              if (window.confirm(`删除「${taskDisplayTitle(item) || "未命名任务"}」？删除后无法在 Windrose 恢复。`)) onChange(item, "delete");
             }}>删除</button>
           </div>
         </li>)}

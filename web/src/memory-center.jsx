@@ -6,6 +6,7 @@ import { TextPages } from "./handoff-preview.jsx";
 import { abandonPendingMemoryWrite, checkMemoryWrite, expectedWorkstationHeader, memoryPendingChanged, pendingMemoryWrites, retryPendingMemoryWrite,
   useMemoryResource, writeMemory } from "./memory-client.js";
 import "./memory.css";
+import { taskDisplayTitle } from "./workspace-navigation.jsx";
 
 const intentionsPath = "intentions/active.yaml";
 
@@ -530,11 +531,11 @@ function MemoryWorkingState({ access, tasks, revision, changed }) {
   return <section aria-label="任务工作记忆">
     <label>任务 <select value={taskId} onChange={event => setTaskId(event.currentTarget.value)}>
       <option value="">请选择任务</option>
-      {tasks.map(task => <option key={task.taskId} value={task.taskId}>{task.objective}</option>)}
+      {tasks.map(task => <option key={task.taskId} value={task.taskId}>{taskDisplayTitle(task)}</option>)}
     </select></label>
     {taskId && <LoadState result={result} onRetry={changed} />}
     {data && <>
-      <p><a href={access.workstation.taskLink(taskId)}>{data.objective ?? "打开任务"}</a></p>
+      <p><a href={access.workstation.taskLink(taskId)}>{taskDisplayTitle(data) ?? "打开任务"}</a></p>
       {workingSections.map(([key, label]) => <details key={key} open>
         <summary>{label} · {data[key]?.length ?? 0}</summary>
         <ul className="memory-items">{data[key]?.map(item => <li key={item.assignmentId}>
@@ -613,7 +614,7 @@ function MemoryClip({ access, tasks, changed }) {
           setRange(null);
         }}>
           <option value="">请选择任务</option>
-          {tasks.map(item => <option key={item.taskId} value={item.taskId}>{item.objective}</option>)}
+          {tasks.map(item => <option key={item.taskId} value={item.taskId}>{taskDisplayTitle(item)}</option>)}
         </select></label>
         {taskId && <LoadState result={task} />}
         {task?.data && <label>结果 <select value={resultId} disabled={pending} onChange={event => {

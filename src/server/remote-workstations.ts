@@ -8,11 +8,11 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { RequestError } from "./request-error.ts";
-import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath, taskLifecyclePath } from "./request-input.ts";
+import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath, taskLifecyclePath, taskTitlePath } from "./request-input.ts";
 import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewPath, memoryMutationPaths,
   memoryReadPaths, newContextPath } from "./routes/memory.ts";
 
-import { assignmentVerdictPath, manualReviewPath, newReviewablePath } from "./routes/review.ts";
+import { assignmentVerdictPath, manualReviewPath } from "./routes/review.ts";
 
 type FileConnection = { origin: string; credentialsFile: string };
 export type ManagedDeviceConnection = { origin: string; token: string };
@@ -29,9 +29,9 @@ const taskEventsPath = "/api/tasks/:id/events";
 const approvalSubscriptionPath = "/api/push/subscriptions";
 const eventStreamType = /^text\/event-stream(?:\s*;|$)/i;
 
-const dispatchRoutes = ["/api/tasks", newContextPath, newReviewablePath, manualReviewPath, assignmentVerdictPath, ...assignmentModes.flatMap(mode => {
+const dispatchRoutes = ["/api/tasks", newContextPath, manualReviewPath, assignmentVerdictPath, ...assignmentModes.flatMap(mode => {
   const path = assignmentPath(":id", mode);
-  return [path, path + "/context", path + "/reviewable"];
+  return [path, path + "/context"];
 })];
 
 // The relay forwards explicit browser routes, including aliases the receiving workstation must verify.
@@ -44,8 +44,8 @@ const workspaceRoutes = {
     "/api/tasks/:id/assignments/:assignmentId/material",
     "/api/tasks/:id/results/:resultId/material-candidates", assignmentContextPath, ...memoryReadPaths],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
-    taskLifecyclePath, boundWorkstationPath(taskLifecyclePath),
-    "/api/assignments/:id/cancel", "/api/assignments/:id/stop", "/api/assignments/:id/resolve",
+    taskLifecyclePath, boundWorkstationPath(taskLifecyclePath), taskTitlePath, boundWorkstationPath(taskTitlePath),
+    "/api/assignments/:id/cancel", "/api/assignments/:id/stop",
     approvalSubscriptionPath, "/api/push/subscriptions/revoke", "/api/project-management/projects",
     "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths],
 } as const;

@@ -1,13 +1,15 @@
 const legacyPendingPrefix = "tessera.pending.";
+const retiredCommandPath = /^\/api\/assignments\/[^/]+\/resolve$/;
+export const taskTitlePath = /^\/api\/tasks\/([^/]+)\/title$/;
 
 export function canRestoreCommand(command) {
-  return ["review-downgraded", "review-context-downgraded", "review-action-downgraded", "downgraded", "references-downgraded", "identity-changed", "preview-stale"]
+  return ["review-action-downgraded", "downgraded", "references-downgraded", "identity-changed", "preview-stale"]
     .includes(command.contextRecovery) ||
     command.imageRecovery === "unavailable" || command.imageRecovery === "rejected";
 }
 
 export function blocksDispatch(command) {
-  return command.receiptMissing !== true && !canRestoreCommand(command);
+  return !taskTitlePath.test(command.path) && command.receiptMissing !== true && !canRestoreCommand(command);
 }
 
 export function pendingCommandStore(scope, storage) {
@@ -35,7 +37,7 @@ export function pendingCommandStore(scope, storage) {
     try {
       const command = JSON.parse(area.getItem(key));
       if (!scope.matchesTarget(command) || typeof command?.key !== "string" || !command.key || key !== prefix + command.key ||
-          typeof command.path !== "string" || !command.path.startsWith("/api/")) return;
+          typeof command.path !== "string" || !command.path.startsWith("/api/") || retiredCommandPath.test(command.path)) return;
       if (area.getItem(receiptMissingPrefix + command.key) !== null) command.receiptMissing = true;
       for (const [field, recoveryPrefix] of Object.entries(recoveryPrefixes)) {
         const value = area.getItem(recoveryPrefix + command.key);
