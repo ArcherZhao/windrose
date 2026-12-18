@@ -79,11 +79,11 @@ export function DispatchStage({ store, taskId, assignmentId, fallback }) {
   </span>;
 }
 
-export function StopExecution({ store, taskId, assignmentId, disabled, submitting, onStop }) {
+export function StopExecution({ store, taskId, assignmentId, disabled, submitting, label = "停止执行", onStop }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
   const stopping = submitting || feedback?.stopRequested === true;
   return <button type="button" className="quiet" disabled={disabled || stopping} onClick={onStop}>
-    {stopping ? "正在停止…" : "停止执行"}
+    {stopping ? "正在停止…" : label}
   </button>;
 }
 

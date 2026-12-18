@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { realpathSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -25,6 +26,9 @@ import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, vali
 import { decodeSessionCursor } from "./session-list-cursor.ts";
 import { ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
 import { toolEnvironment } from "./tool-environment.ts";
+import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, sameManagedProcess,
+  stopCleanupBudgetMs, stopGraceMs, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
+import { createStopAttempt } from "./stop-attempt.ts";
 import { isSupportedCodex, readCommandApproval, type ApprovalDecision, type ToolApproval } from "./approval.ts";
 
 export interface ToolCommand {
@@ -44,7 +48,11 @@ export function toolLaunchIdentity(tool: ToolCommand & { id: string }, environme
 interface ProcessOptions {
   cwd: string;
   timeoutMs: number;
-  onSpawn?(pid: number): void;
+  executionToken?: string;
+  onSpawn?(pid: number, identity?: ManagedProcess): void;
+  onObservedProcesses?(processes: readonly ManagedProcess[]): void | Promise<void>;
+  /** Persists the stop intent of a timed-out execution before any cleanup signal. */
+  onTimeout?(): void | Promise<void>;
 }
 
 export type { ToolFailureStage, ToolStage } from "./tool-failure.ts";
@@ -106,6 +114,7 @@ type Execution = {
   needsInteraction: boolean;
   promptAttempted: boolean;
   turnEnded: boolean;
+  timedOut?: true;
   preparationDeadlineAt?: number;
   resumeProgress?: ResumeProgress;
   beginPrompt(sessionId: string, cwd: string): void;
@@ -134,6 +143,12 @@ export class UnconfirmedExitError extends Error {
   readonly mayStillBeRunning = true;
   readonly requiresCheck = true;
   readonly stage = "finishing";
+  readonly descendantIdentities: readonly ManagedProcess[];
+
+  constructor(message: string, descendantIdentities: readonly ManagedProcess[] = []) {
+    super(message);
+    this.descendantIdentities = descendantIdentities;
+  }
 }
 
 export class ToolAbortError extends ToolFailure {}
@@ -207,10 +222,11 @@ function groupExists(pid: number): boolean {
   return processExists(-pid);
 }
 
-async function stopGroup(pid: number | undefined): Promise<void> {
+async function stopGroup(pid: number | undefined, ownsLeader: () => boolean): Promise<void> {
   if (pid === undefined) return;
   for (const signal of ["SIGTERM", "SIGKILL"] as const) {
     if (!groupExists(pid)) return;
+    if (!ownsLeader()) throw new UnconfirmedExitError("无法确认工具进程组归属");
     try {
       process.kill(-pid, signal);
     } catch {
@@ -224,6 +240,81 @@ async function stopGroup(pid: number | undefined): Promise<void> {
   throw new UnconfirmedExitError("无法确认工具进程组已经停止");
 }
 
+async function cleanupManagedExecution(token: string | undefined, pid: number, root: ManagedProcess | undefined,
+  close: () => void, stopRequested: boolean, onObservedProcesses?: ProcessOptions["onObservedProcesses"]) {
+  const execution = { pid, executionToken: token ?? null, rootIdentity: root, observedProcesses: [] as readonly ManagedProcess[] };
+  const deadline = performance.now() + stopCleanupBudgetMs;
+  const attempt = createStopAttempt();
+  let snapshot: ManagedSnapshot | undefined;
+  let lastSnapshot: ManagedSnapshot | undefined;
+  let assessment: ReturnType<typeof assessExecution> | undefined;
+  let missing = false;
+
+  async function scan(until: number) {
+    const remaining = until - performance.now();
+    snapshot = remaining > 0 ? await managedProcesses(token ? [token] : [], [execution],
+      AbortSignal.timeout(Math.max(1, Math.floor(remaining))), until).catch(() => undefined) : undefined;
+    assessment = undefined;
+    if (snapshot) {
+      lastSnapshot = snapshot;
+      assessment = assessExecution(execution, snapshot);
+      execution.observedProcesses = assessment.observedProcesses;
+      if (assessment.observationsChanged && onObservedProcesses) {
+        try { await onObservedProcesses(execution.observedProcesses); }
+        catch {
+          // Preserve this authoritative observation for the failure transaction. No
+          // signal or successful-exit decision may follow an uncommitted observation.
+          throw new UnconfirmedExitError("无法保存工具进程停止证据", execution.observedProcesses);
+        }
+      }
+    }
+    const absent = assessment?.presence === "absent";
+    const confirmed = absent && missing;
+    missing = absent;
+    return confirmed;
+  }
+
+  async function signalTargets() {
+    let nextAt: number | undefined;
+    const targets = assessment?.stopTargets ?? [...(root ? [root] : []), ...execution.observedProcesses];
+    for (const process of targets) {
+      if (performance.now() >= deadline) break;
+      // Normal turns preserve the existing contract for detached helpers. An explicit
+      // stop may also terminate known descendants that moved out of the original group.
+      if (stopRequested || process.pid === pid || process.group === (root?.group ?? pid)) {
+        const step = await attempt.advance(process, stopRequested || process.pid === pid ? undefined : (root?.group ?? pid));
+        if (step.nextAt !== undefined) nextAt = Math.min(nextAt ?? step.nextAt, step.nextAt);
+      }
+    }
+    return nextAt;
+  }
+
+  // Identify descendants before closing the transport. A stalled inventory gets only
+  // a short slice of the budget; saved identities remain eligible for direct signals.
+  try { await scan(Math.min(deadline, performance.now() + stopGraceMs)); }
+  finally { close(); }
+  while (performance.now() < deadline) {
+    const nextAt = await signalTargets();
+    const until = Math.min(deadline, nextAt ?? deadline);
+    const remaining = Math.max(0, until - performance.now());
+    await delay(!snapshot && nextAt !== undefined ? remaining : Math.min(50, remaining));
+    // An expired per-process grace period takes precedence over a new inventory.
+    if (performance.now() >= until) continue;
+    if (await scan(until)) return;
+    if (!snapshot && nextAt === undefined) break;
+  }
+
+  const known = execution.observedProcesses;
+  const stillKnown = lastSnapshot && known.filter(process => {
+    const current = lastSnapshot!.identities.get(process.pid);
+    return current && sameManagedProcess(process, current);
+  });
+  const escaped = stillKnown?.filter(process => process.group !== (root?.group ?? pid)).map(process => process.pid) ?? [];
+  throw new UnconfirmedExitError(escaped.length
+    ? `未确认工具的脱组子进程已停止，PID ${escaped.slice(0, 10).join("、")}${escaped.length > 10 ? " 等" : ""}`
+    : "无法确认工具或其后代进程已停止", known);
+}
+
 async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
   "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
   "onPromptTerminal" | "onApproval" | "isApprovalAvailable">, operation: (
@@ -232,6 +323,10 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
   if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
   const environment = toolEnvironment(tool);
+  const identitySupported = Number(process.versions.node.split(".")[0]) >= 26 && ["darwin", "linux"].includes(process.platform);
+  const executionToken = options.executionToken;
+  if (executionToken) environment[executionTokenVariable] = executionToken;
+  else delete environment[executionTokenVariable];
   const processHandle = spawn(tool.command, tool.args, {
     cwd: options.cwd,
     env: environment,
@@ -246,6 +341,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     });
   });
 
+  let rootIdentity: ManagedProcess | undefined;
   let connection: ReturnType<ReturnType<typeof client>["connect"]> | undefined;
   let timer: NodeJS.Timeout | undefined;
   let promptSessionId: string | undefined;
@@ -255,7 +351,9 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   const execution: Execution = {
     phase: "初始化", finishing: false, needsInteraction: false, promptAttempted: false, turnEnded: false,
     beginPrompt(sessionId, cwd) {
-      if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
+      if (signal?.aborted || gracefulStopSignal?.aborted || this.finishing || this.timedOut) {
+        throw new ToolAbortError("工具执行已中止");
+      }
       options.onPromptAttempt?.(cwd);
       this.promptAttempted = true;
       promptSessionId = sessionId;
@@ -301,10 +399,16 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   function armDeadline() {
     clearTimeout(timer);
     const deadlineAt = performance.now() + options.timeoutMs;
-    timer = setTimeout(() => rejectDeadline(new ToolFailure(
-      execution.needsInteraction ? "工具需要人工处理" :
-        execution.phase === "执行" ? "工具执行超时" : `工具${execution.phase}超时`,
-    )), options.timeoutMs);
+    timer = setTimeout(() => {
+      if (execution.finishing) return;
+      // Settle synchronously: no prompt may be sent and no result may win after the timeout.
+      // The stop intent is persisted in cleanup, before any signal.
+      execution.timedOut = true;
+      rejectDeadline(new ToolFailure(
+        execution.needsInteraction ? "工具需要人工处理" :
+          execution.phase === "执行" ? "工具执行超时" : `工具${execution.phase}超时`,
+      ));
+    }, options.timeoutMs);
     return deadlineAt;
   }
   function requireInteraction() {
@@ -347,7 +451,15 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   execution.preparationDeadlineAt = armDeadline();
 
   const execute = async () => {
-    if (processHandle.pid !== undefined) options.onSpawn?.(processHandle.pid);
+    if (processHandle.pid !== undefined) {
+      if (identitySupported) {
+        const identity = await readManagedProcess(processHandle.pid);
+        if (identity?.parent === process.pid && identity.group === processHandle.pid &&
+          processHandle.exitCode === null && processHandle.signalCode === null) rootIdentity = identity;
+      }
+      if (execution.finishing) throw new ToolFailure("工具启动已结束");
+      options.onSpawn?.(processHandle.pid, rootIdentity);
+    }
     const stream = ndJsonStream(
       new WritableStream<Uint8Array>({
         start(controller) {
@@ -401,9 +513,12 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   try {
     return await Promise.race([execute(), childError, deadline, stopped]);
   } catch (error) {
+    // The losing operation keeps running until the transport closes. It must not send a prompt.
+    execution.finishing = true;
     const requiresCheck = execution.promptAttempted && !execution.turnEnded;
     const stage = (error instanceof ToolFailure ? error.stage : undefined) ?? failureStageByPhase[execution.phase];
-    if (error instanceof ToolAbortError) throw new ToolAbortError(error.message, requiresCheck, stage);
+    // An exception from the finally block supersedes these errors if cleanup fails.
+    if (error instanceof ToolAbortError) throw new ToolAbortError(error.message, requiresCheck, stage, true);
     const { needsInteraction, resumeProgress } = execution;
     const resumeFailure = stage === "resuming_session" && resumeProgress && options.onResumeFailure
       ? { ...resumeProgress, failureTime: performance.now() } : undefined;
@@ -429,36 +544,49 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
         // Diagnostics must not prevent cleanup or change the dispatch result.
       }
     }
-    if (needsInteraction) throw new ToolFailure("工具需要人工处理", requiresCheck, stage);
-    if (error instanceof ToolFailure) throw new ToolFailure(error.message, requiresCheck, stage);
+    if (needsInteraction) throw new ToolFailure("工具需要人工处理", requiresCheck, stage, true);
+    if (error instanceof ToolFailure) throw new ToolFailure(error.message, requiresCheck, stage, true);
     const reason = exitCode !== null ? `退出码 ${exitCode}` : signal ? `信号 ${signal}` : "ACP 通信失败";
-    throw new ToolFailure(`工具${execution.phase}失败（${authentication ? "需要身份认证" : reason}）`, requiresCheck, stage);
+    throw new ToolFailure(`工具${execution.phase}失败（${authentication ? "需要身份认证" : reason}）`, requiresCheck, stage, true);
   } finally {
     execution.finishing = true;
     approvalLifetime.abort();
     clearTimeout(timer);
-    let escaped: number[] = [];
-    let inspectionFailed = false;
-    if (processHandle.pid !== undefined && groupExists(processHandle.pid)) {
-      try {
-        escaped = await detachedDescendants(processHandle.pid);
-      } catch {
-        inspectionFailed = true;
+    const close = () => {
+      connection?.close();
+      processHandle.stdin.destroy();
+      processHandle.stdout.destroy();
+    };
+    // A timeout is a stop request: record it before any signal, so recovery keeps stopping after a restart.
+    if (execution.timedOut) {
+      try { await options.onTimeout?.(); } catch { /* Cleanup still stops this execution in memory. */ }
+    }
+    if (identitySupported && processHandle.pid !== undefined) {
+      await cleanupManagedExecution(executionToken, processHandle.pid, rootIdentity, close,
+        Boolean(signal?.aborted || gracefulStopSignal?.aborted || execution.timedOut), options.onObservedProcesses);
+    } else {
+      // Non-managed probes (and test runners without the native reader) can only signal a group
+      // while its original child handle is still live. Never signal a bare group after it exits.
+      let escaped: number[] = [];
+      let inspectionFailed = false;
+      if (processHandle.pid !== undefined && processHandle.exitCode === null && processHandle.signalCode === null &&
+          groupExists(processHandle.pid)) {
+        try { escaped = await detachedDescendants(processHandle.pid); }
+        catch { inspectionFailed = true; }
       }
-    }
-    connection?.close();
-    processHandle.stdin.destroy();
-    processHandle.stdout.destroy();
-    await stopGroup(processHandle.pid);
-    if (inspectionFailed) throw new UnconfirmedExitError("无法核对工具的后代进程");
-    // An adapter may start a helper in another process group that exits when its parent closes.
-    for (let check = 0; escaped.length && check < 10; check++) {
+      close();
+      await stopGroup(processHandle.pid, () => processHandle.exitCode === null && processHandle.signalCode === null);
+      for (let check = 0; escaped.length && check < 10; check++) {
+        escaped = escaped.filter(processExists);
+        if (escaped.length) await delay(50);
+      }
       escaped = escaped.filter(processExists);
-      if (escaped.length) await delay(50);
-    }
-    escaped = escaped.filter(processExists);
-    if (escaped.length) {
-      throw new UnconfirmedExitError(`发现工具的脱组子进程 PID ${escaped.slice(0, 10).join("、")}${escaped.length > 10 ? " 等" : ""}，请核对是否已停止`);
+      if (inspectionFailed || (executionToken && !execution.turnEnded && execution.promptAttempted)) {
+        throw new UnconfirmedExitError("无法确认工具的后代进程是否停止");
+      }
+      if (escaped.length) {
+        throw new UnconfirmedExitError(`工具的脱组子进程仍在运行，PID ${escaped.slice(0, 10).join("、")}${escaped.length > 10 ? " 等" : ""}`);
+      }
     }
   }
 }
@@ -733,7 +861,10 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   let promptSettings: ToolTelemetry["sessionSettings"];
   let imageSettingsApplied = false;
   const onPromptSent = options.onPromptSent;
-  const transportOptions = onPromptSent ? { ...options, onPromptSent: () => onPromptSent(promptSettings) } : options;
+  const transportOptions = { ...options,
+    executionToken: options.executionToken ?? (Number(process.versions.node.split(".")[0]) >= 26 ? randomUUID() : undefined),
+    ...(onPromptSent ? { onPromptSent: () => onPromptSent(promptSettings) } : {}),
+  };
   return withAgent(tool, transportOptions, async (agent, capabilities, execution) => {
     function observeSettings(current: SessionSetup, initial = false) {
       const previousModel = telemetry.sessionSettings?.modelId;

@@ -59,7 +59,12 @@ export function initializeSchema(db: DatabaseSync) {
       updated_at TEXT NOT NULL,
       stage TEXT,
       prompt_attempted INTEGER,
-      stop_reason TEXT
+      stop_reason TEXT,
+      execution_token TEXT,
+      launch_pending INTEGER NOT NULL DEFAULT 0,
+      root_identity TEXT,
+      observed_processes TEXT,
+      stop_requested INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS assignments_task ON assignments(task_id);
     CREATE INDEX IF NOT EXISTS assignments_task_active ON assignments(task_id)
@@ -137,11 +142,35 @@ export function initializeSchema(db: DatabaseSync) {
   `);
   writeTransaction(db, () => {
     initializeMemoryWrites(db);
-    if (!db.prepare("PRAGMA table_info(tasks)").all().some(column => column.name === "lifecycle")) {
+    const checkpoints = db.prepare("PRAGMA table_info(assignment_execution_checkpoints)").all();
+    if (!checkpoints.some(column => column.name === "execution_token")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN execution_token TEXT");
+    }
+    if (!checkpoints.some(column => column.name === "stop_requested")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN stop_requested INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!checkpoints.some(column => column.name === "launch_pending")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN launch_pending INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!checkpoints.some(column => column.name === "root_identity")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN root_identity TEXT");
+    }
+    if (!checkpoints.some(column => column.name === "observed_processes")) {
+      db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN observed_processes TEXT");
+    }
+    const taskColumns = db.prepare("PRAGMA table_info(tasks)").all();
+    if (!taskColumns.some(column => column.name === "title")) {
+      db.exec("ALTER TABLE tasks ADD COLUMN title TEXT");
+    }
+    if (!taskColumns.some(column => column.name === "title_revision")) {
+      db.exec("ALTER TABLE tasks ADD COLUMN title_revision INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!taskColumns.some(column => column.name === "lifecycle")) {
       db.exec(`ALTER TABLE tasks ADD COLUMN lifecycle TEXT NOT NULL DEFAULT 'active'
         CHECK (lifecycle IN ('active', 'archived', 'deleted'))`);
     }
     db.exec(`
+      DROP TABLE IF EXISTS assignment_review_plans;
       CREATE INDEX IF NOT EXISTS tasks_archived_created_id ON tasks(created_at, id) WHERE lifecycle = 'archived';
       CREATE TABLE IF NOT EXISTS workstation_identity (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -190,6 +219,13 @@ export function initializeSchema(db: DatabaseSync) {
       );
     `);
     db.prepare("INSERT OR IGNORE INTO workstation_identity VALUES (1, ?, ?)").run(randomUUID(), randomUUID());
+    const reviewColumns = db.prepare("PRAGMA table_info(assignment_reviews)").all();
+    if (reviewColumns.some(column => column.name === "trigger_kind")) {
+      db.exec("ALTER TABLE assignment_reviews DROP COLUMN trigger_kind");
+    }
+    if (!reviewColumns.some(column => column.name === "workspace")) {
+      db.exec("ALTER TABLE assignment_reviews ADD COLUMN workspace TEXT");
+    }
     const forkColumns = db.prepare("PRAGMA table_info(session_forks)").all();
     if (!forkColumns.some(column => column.name === "inherited_result_rowid")) {
       db.exec("ALTER TABLE session_forks ADD COLUMN inherited_result_rowid INTEGER");
@@ -234,10 +270,6 @@ export function initializeSchema(db: DatabaseSync) {
             ON CONFLICT(task_id) DO UPDATE SET revision = task_revisions.revision + 1;
           END`);
       }
-    }
-    const reviews = db.prepare("PRAGMA table_info(assignment_reviews)").all();
-    if (!reviews.some(column => column.name === "workspace")) {
-      db.exec("ALTER TABLE assignment_reviews ADD COLUMN workspace TEXT");
     }
     const metrics = db.prepare("PRAGMA table_info(assignment_metrics)").all();
     if (!metrics.some(column => column.name === "delivery_evidence")) {

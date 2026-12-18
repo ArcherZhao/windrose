@@ -58,6 +58,36 @@ test("材料容量淘汰较早候选组，保留原结果", t => {
   assert.equal(store.materialCandidates(next.taskId, next.resultId)?.candidates[0].id, "diff-1");
 });
 
+test("核对旧执行停止后可按原来源和范围复用固定材料，取消排队不允许复用", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { taskId, assignmentId } = store.createTask("project", "codex", "目标");
+  store.succeed(assignmentId, "原答复");
+  const resultId = store.taskDetail(taskId).assignments[0].result!.resultId;
+  const range = { start: 0, end: 2 };
+  const enqueue = (material: { text: string } | { reuseFromAssignmentId: string }) =>
+    store.enqueue(taskId, "codex", "交接", resultId, undefined, undefined, undefined, undefined, range, { material });
+
+  for (const note of [undefined, "本机确认已停止"]) {
+    const stopped = enqueue({ text: "固定材料" });
+    assert.equal(store.claim(true)?.assignmentId, stopped.assignmentId);
+    store.recordExecutionCheckpoint(stopped.assignmentId, { executionToken: "test-execution-token" });
+    store.fail(stopped.assignmentId, "暂无法确认退出", true);
+    store.requestCheckedExecutionStop(stopped.assignmentId);
+    const checked = store.checkedExecutions(stopped.assignmentId)[0];
+    assert.ok(store.finishCheckedExecution(checked, note));
+    assert.equal(store.requestCheckedExecutionStop(stopped.assignmentId).status, 200);
+    assert.equal(store.taskDetail(taskId).assignments.find(item => item.assignmentId === stopped.assignmentId)?.state, "interrupted");
+    assert.throws(() => store.enqueue(taskId, "codex", "交接", resultId, undefined, undefined, undefined, undefined,
+      { start: 1, end: 2 }, { material: { reuseFromAssignmentId: stopped.assignmentId } }), /失败派发的材料与当前交接来源不一致/);
+    const retried = enqueue({ reuseFromAssignmentId: stopped.assignmentId });
+    assert.deepEqual(store.material(taskId, retried.assignmentId), store.material(taskId, stopped.assignmentId));
+    store.cancelQueued(retried.assignmentId);
+    assert.throws(() => enqueue({ reuseFromAssignmentId: retried.assignmentId }), /失败派发的材料与当前交接来源不一致/);
+    assert.throws(() => store.requestCheckedExecutionStop(retried.assignmentId), /派发当前未执行/);
+  }
+});
+
 test("执行检查点不刷新任务版本，重启后保留已知阶段和发送状态", t => {
   const store = new Store(":memory:");
   t.after(() => store.close());
@@ -117,18 +147,109 @@ test("队列和总览按同工具同原生会话显示占用，保留待核对�
     }
   }
   verify("starting");
+  store.recordExecutionCheckpoint(original.assignmentId, { executionToken: "original-token" });
+  store.setExecutionSession(original.assignmentId, parentScope.sessionId, parentScope.scope);
   store.setRunning(original.assignmentId);
   verify("running");
   // A legacy record only has the requested session ID and still takes precedence.
   const legacy = store.createTask("alpha", "codex", "旧的待核对派发", parentScope);
   store.fail(legacy.assignmentId, "执行结果未知", true);
   verify("needs_check", legacy);
-  store.resolve(legacy.assignmentId, "已核对");
+  assert.throws(() => store.requestCheckedExecutionStop(legacy.assignmentId), /没有可验证的进程归属/);
+  // Stand in for a historical record resolved by the old route before the upgrade.
+  store.memoryWriteDatabase().prepare("UPDATE assignments SET state = 'interrupted', resolution = '已核对' WHERE id = ?")
+    .run(legacy.assignmentId);
   verify("running");
   store.recover();
   verify("needs_check");
-  store.resolve(original.assignmentId, "已核对");
+  store.finishCheckedExecution(store.checkedExecutions(original.assignmentId)[0]!);
   verify();
+  assert.equal(store.sessionTelemetry("alpha", "codex", parentScope.scope, parentScope.sessionId).telemetry?.contextInvalidated, true);
+});
+
+test("恢复只释放明确未启动的轮次，未知旧记录保留核对", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const beforeLaunch = store.createTask("project", "codex", "启动前中断");
+  const afterLaunch = store.createTask("project", "codex", "开始启动后中断");
+  const legacy = store.createTask("project", "codex", "未记录启动阶段");
+  assert.equal(store.claim(true)?.assignmentId, beforeLaunch.assignmentId);
+  assert.equal(store.claim(true)?.assignmentId, afterLaunch.assignmentId);
+  store.recordExecutionCheckpoint(afterLaunch.assignmentId, { executionToken: "known" });
+  assert.equal(store.claim()?.assignmentId, legacy.assignmentId);
+  store.recover();
+
+  const interrupted = store.taskDetail(beforeLaunch.taskId).assignments[0];
+  assert.equal(interrupted.state, "failed");
+  assert.equal(interrupted.error, "工作机在启动工具前中断");
+  assert.equal(store.taskDetail(afterLaunch.taskId).assignments[0].state, "needs_check");
+  assert.equal(store.taskDetail(legacy.taskId).assignments[0].state, "needs_check");
+});
+
+test("停止意图与回执同事务落库，进入待核对后保留启动及后代身份", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { taskId, assignmentId } = store.createTask("project", "codex", "目标");
+  assert.equal(store.claim(true)?.assignmentId, assignmentId);
+  store.recordExecutionCheckpoint(assignmentId, { executionToken: "test-execution-token" });
+  const credentials = { uid: 501, effectiveUid: 501 };
+  const root = { ...credentials, pid: 100, group: 100, boot: "boot", started: "10" };
+  store.setPid(assignmentId, root.pid, root);
+  store.setRunning(assignmentId);
+  const stop = () => store.command("owner", "stop-key", "/stop", {}, () => {
+    store.recordLiveStop(assignmentId);
+    return { status: 202, body: { assignmentId, taskId } };
+  });
+  assert.equal(stop().status, 202);
+  const child = { ...credentials, pid: 101, group: 101, boot: "boot", started: "11" };
+  const laterChild = { ...credentials, pid: 102, group: 102, boot: "boot", started: "12" };
+  const finalChild = { ...credentials, pid: 103, group: 103, boot: "boot", started: "13" };
+  store.replaceExecutionProcesses(assignmentId, "test-execution-token", "active", [child]);
+  store.fail(assignmentId, "暂无法确认退出", true, undefined, "finishing", "failed", false, undefined,
+    undefined, undefined, false, [child, finalChild]);
+  assert.equal(stop().status, 202);
+  const checked = store.checkedExecutions(assignmentId)[0];
+  assert.equal(checked.stopRequested, 1);
+  assert.deepEqual(checked.rootIdentity, root);
+  assert.deepEqual(checked.observedProcesses, [child, finalChild]);
+  store.replaceExecutionProcesses(checked.assignmentId, checked.executionToken, "needs_check", [child, finalChild, laterChild]);
+  store.reportCheckedExecutionError(assignmentId, "暂时不可读");
+  store.recover();
+  assert.equal(store.checkedExecutions(assignmentId)[0].stopRequested, 1);
+  assert.deepEqual(store.checkedExecutions(assignmentId)[0].observedProcesses, [child, finalChild, laterChild]);
+  assert.ok(store.finishCheckedExecution(checked));
+  assert.equal(store.taskDetail(taskId).assignments[0].state, "interrupted");
+});
+
+test("评估完整替换观察记录，旧阶段及旧执行标识不能覆盖", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { assignmentId } = store.createTask("project", "codex", "核对执行");
+  store.claim(true);
+  const token = "test-opaque-upgrade";
+  store.recordExecutionCheckpoint(assignmentId, { executionToken: token });
+  const opaque = { pid: 101, group: 100, started: "", blockingOnly: true as const };
+  const verified = { pid: 101, group: 100, started: "11", boot: "boot", uid: 501, effectiveUid: 501 };
+  store.replaceExecutionProcesses(assignmentId, token, "active", [opaque]);
+  store.replaceExecutionProcesses(assignmentId, token, "active", [verified]);
+  store.fail(assignmentId, "旧执行待核对", true, undefined, "finishing", "failed", false, undefined,
+    undefined, undefined, false, [verified]);
+  const saved = store.checkedExecutions(assignmentId)[0].observedProcesses;
+  assert.deepEqual(saved, [verified]);
+  assert.throws(() => store.replaceExecutionProcesses(assignmentId, token, "active", [opaque]), /核对阶段/);
+  assert.throws(() => store.replaceExecutionProcesses(assignmentId, "old-token", "needs_check", []), /执行标识/);
+  store.replaceExecutionProcesses(assignmentId, token, "needs_check", []);
+  assert.deepEqual(store.checkedExecutions(assignmentId)[0].observedProcesses, []);
+});
+
+test("停止意图在工具启动前崩溃后仍归入主动停止", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { taskId, assignmentId } = store.createTask("project", "codex", "目标");
+  store.claim(true);
+  store.recordLiveStop(assignmentId);
+  store.recover();
+  assert.equal(store.taskDetail(taskId).assignments[0].state, "interrupted");
 });
 
 test("紧凑详情保留完整轮次和结果索引，按需读取深链正文和最新失败原因", t => {
@@ -171,4 +292,38 @@ test("紧凑详情保留完整轮次和结果索引，按需读取深链正文�
   assert.equal(latest.bodies[0].error, "已失败");
   assert.equal(store.taskDetail(taskId).assignments[0].result!.text, oldText);
   assert.deepEqual(store.taskDetail(taskId).assignments[0].deliveryEvidence, evidence);
+});
+
+test("超时停止意图转入待核对后结算为失败，手动停止优先", t => {
+  for (const manual of [false, true]) {
+    const store = new Store(":memory:");
+    t.after(() => store.close());
+    const { taskId, assignmentId } = store.createTask("project", "codex", "目标");
+    store.claim(true);
+    store.recordExecutionCheckpoint(assignmentId, { executionToken: assignmentId });
+    store.recordTimeoutStop(assignmentId);
+    if (manual) store.recordLiveStop(assignmentId);
+    store.recordTimeoutStop(assignmentId);
+    store.fail(assignmentId, "工具执行超时", true);
+    assert.ok(store.checkedExecutions(assignmentId)[0].stopRequested);
+    assert.ok(store.finishCheckedExecution({ assignmentId, executionToken: assignmentId }));
+    assert.equal(store.taskDetail(taskId).assignments[0].state, manual ? "interrupted" : "failed");
+  }
+});
+
+test("超时停止意图写入失败时，转入待核对的结算事务补写停止意图", t => {
+  for (const manual of [false, true]) {
+    const store = new Store(":memory:");
+    t.after(() => store.close());
+    const { taskId, assignmentId } = store.createTask("project", "codex", "目标");
+    store.claim(true);
+    store.recordExecutionCheckpoint(assignmentId, { executionToken: assignmentId });
+    if (manual) store.recordLiveStop(assignmentId);
+    // The adapter's recordTimeoutStop never committed.
+    store.fail(assignmentId, "工具执行超时", true, undefined, undefined, "failed", false, undefined, undefined, undefined,
+      false, undefined, true);
+    assert.ok(store.checkedExecutions(assignmentId)[0].stopRequested, "恢复器须继续停止旧执行");
+    assert.ok(store.finishCheckedExecution({ assignmentId, executionToken: assignmentId }));
+    assert.equal(store.taskDetail(taskId).assignments[0].state, manual ? "interrupted" : "failed");
+  }
 });

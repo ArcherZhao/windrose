@@ -1,6 +1,102 @@
-import { expect, type Locator } from "@playwright/test";
+import { expect, type Locator, type Request } from "@playwright/test";
 import { projectId, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, openWorkstationPanel, submit, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, isBoundRequest, openWorkstationPanel, submit, taskAssignments } from "./helpers.ts";
+
+test("点击编辑任务标题，失焦保存并保留原始目标", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const objective = "原始目标保留用于派发";
+  const title = "新的显示标题";
+  const taskId = await createDeliveredTask(origin, request, objective);
+  const path = `/api/tasks/${taskId}/title`;
+  const writes: unknown[] = [];
+  const isTitleWrite = (req: Request) => req.method() === "POST" && isBoundRequest(req.url(), path);
+  page.on("request", req => {
+    if (isTitleWrite(req)) writes.push(req.postDataJSON());
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const heading = page.locator("main.task-workspace:not([hidden]) h1.workspace-title");
+  const edit = heading.getByRole("button", { name: objective, exact: true });
+  const editor = heading.getByRole("textbox", { name: "任务标题", exact: true });
+  await expect(heading).toHaveText(objective);
+
+  await edit.click();
+  await expect(editor).toBeFocused();
+  await expect(editor).toHaveValue(objective);
+  await input(page).click();
+  await expect(heading).toHaveText(objective);
+  expect(writes).toEqual([]);
+
+  await edit.click();
+  await editor.fill("取消这次修改");
+  await editor.press("Escape");
+  await expect(heading).toHaveText(objective);
+  expect(writes).toEqual([]);
+
+  await edit.click();
+  await editor.fill("   ");
+  await input(page).click();
+  await expect(editor).toHaveAttribute("aria-invalid", "true");
+  await expect(heading.getByRole("alert")).toContainText("任务标题不能为空");
+  expect(writes).toEqual([]);
+
+  await editor.fill(title);
+  const saved = page.waitForResponse(response => isTitleWrite(response.request()));
+  await input(page).click();
+  expect((await saved).status()).toBe(200);
+  await expect(heading).toHaveText(title);
+  await expect(page.getByRole("complementary", { name: "任务侧栏" })
+    .getByRole("link", { name: new RegExp(`^${title}`) })).toBeVisible();
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  expect(detail).toMatchObject({ objective, title });
+  expect(detail.assignments[0].instruction).toBe(objective);
+
+  await page.reload();
+  await expect(heading).toHaveText(title);
+  expect(writes).toEqual([{ title, expectedTitle: null }]);
+});
+
+test("标题回执丢失时，失焦不吞掉派发且核对后可以继续改名", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const objective = "验证默认续聊 title-race";
+  const taskId = await createDeliveredTask(origin, request, objective);
+  const path = `/api/tasks/${taskId}/title`;
+  const sentTitle = Promise.withResolvers<void>();
+  const releaseReply = Promise.withResolvers<void>();
+  let titleWrites = 0;
+  await page.route(url => isBoundRequest(url, path), async route => {
+    if (++titleWrites !== 1) return route.continue();
+    const response = await route.fetch();
+    expect(response.status()).toBe(200);
+    sentTitle.resolve();
+    await releaseReply.promise;
+    await route.abort("connectionreset");
+  });
+  try {
+    await page.goto(`${origin}/?task=${taskId}`);
+    const heading = page.locator("main.task-workspace:not([hidden]) h1.workspace-title");
+    await input(page).fill("改名时仍然续聊");
+    await heading.getByRole("button", { name: objective, exact: true }).click();
+    const editor = heading.getByRole("textbox", { name: "任务标题", exact: true });
+    await editor.fill("第一次改名");
+    const sent = page.waitForResponse(response => isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/recent`) &&
+      response.request().method() === "POST");
+    await page.getByRole("button", { name: "发送消息", exact: true }).click();
+    await sentTitle.promise;
+    expect((await sent).status()).toBe(201);
+    releaseReply.resolve();
+    await expect(editor).toHaveCount(0);
+    await heading.getByRole("button", { name: "第一次改名", exact: true }).click();
+    await editor.fill("第二次改名");
+    const saved = page.waitForResponse(response => isBoundRequest(response.url(), path) && response.request().method() === "POST");
+    await editor.press("Enter");
+    expect((await saved).status()).toBe(200);
+    await expect(heading).toHaveText("第二次改名");
+    expect(titleWrites).toBe(2);
+  } finally {
+    releaseReply.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
 
 async function expectPickerLayout(group: Locator, width: number) {
   const layout = await group.evaluate(strip => {
@@ -549,10 +645,17 @@ memoryTest("900px 收起侧栏后，交付核对面板铺满内容区", async ({
   await page.addInitScript(() => localStorage.setItem("windrose.sidebar-collapsed", "1"));
   await page.setViewportSize({ width: 900, height: 800 });
   await page.goto(`${origin}/?task=${taskId}`);
-  await page.locator(".assignment").getByRole("button", { name: "交付核对", exact: true }).click();
+  const assignment = page.locator(".assignment");
+  await expect(assignment.getByRole("button", { name: "交付核对", exact: true })).toHaveCount(0);
+  const more = assignment.getByRole("button", { name: "更多", exact: true });
+  await more.click();
+  await page.getByRole("menuitem", { name: "交付核对", exact: true }).click();
   const audit = page.getByRole("complementary", { name: "交付核对" });
   await expect(audit).toBeVisible();
+  await expect(audit.getByRole("heading")).toBeFocused();
   expect((await audit.boundingBox())!.width).toBeGreaterThanOrEqual(899);
+  await audit.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(more).toBeFocused();
 });
 
 const touchOverviewTest = test.extend({ hasTouch: true });

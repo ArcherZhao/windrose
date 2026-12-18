@@ -1,9 +1,6 @@
-import React, { useContext, useRef } from "react";
-import ArrowRight from "lucide-react/icons/arrow-right";
-import ClipboardCheck from "lucide-react/icons/clipboard-check";
+import React, { useContext } from "react";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
-import Quote from "lucide-react/icons/quote";
 import { Bubble, Message, MessageContent } from "./ai-elements.jsx";
 import { imageSize } from "./composer-input.jsx";
 import { extraOptionLabels } from "./composer-model-settings.js";
@@ -12,8 +9,8 @@ import { MessageFooter } from "./components/ui/message.tsx";
 import { DispatchApproval, DispatchFailureStage, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
-import { CopyHandoffMaterial, HandoffHistory } from "./handoff-preview.jsx";
-import { ManualReview, ReviewHeader, ReviewPlan, VerdictControls } from "./review-controls.jsx";
+import { AssignmentMoreMenu, HandoffHistory } from "./handoff-preview.jsx";
+import { ManualReview, ReviewHeader, ReviewVerdictControls } from "./review-controls.jsx";
 import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
 import { CancelQueued, StatusBadge, stopPath } from "./task-controls.jsx";
@@ -48,40 +45,28 @@ function executionDuration(ms) {
   return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
 }
 
-export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, canQuote, onQuote, selectionFor, onResume, onSubmit, busy, onCopyText, onRestoreFailed,
-  feedbackStore, taskId, onCancel, onStop, cancellingPath, cancelDisabled, dispatchUnavailable,
+export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, selectionFor, busy, onCopyText, onRestoreFailed,
+  feedbackStore, taskId, onCancel, onStop, onConfirmStopped, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate,
-  reviewEnabled, reviewDefaults, reviewTools, reviewSource, reviewSubmit, reviseFromReview }) {
+  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
   const showLive = !item.result && liveStates.has(item.state);
   const statusBadge = <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} />;
-  const quoteRange = useRef(null);
   const succeeded = item.state === "succeeded";
   const elapsed = Date.parse(item.finishedAt) - Date.parse(item.startedAt);
   const showUsage = !item.cancelledAt && (item.telemetry || ["succeeded", "failed", "interrupted"].includes(item.state));
   const usage = showUsage && <MessageUsage><UsageSummary telemetry={item.telemetry} /></MessageUsage>;
   const replyActions = menu => <MessageFooter className="reply-toolbar" role="group" aria-label="回复操作">
-    {succeeded && !item.review && item.sessionId && item.canResume !== false &&
-      <ReplyAction icon={ArrowRight} label="继续此会话" text="继续" disabled={busy || dispatchUnavailable}
-        onClick={() => onResume(item.assignmentId)} />}
     <ReplyAction icon={Forward} label="用此结果交接" text="交接" disabled={busy || dispatchUnavailable}
       onClick={() => onSelect(item.result.resultId)} />
     {succeeded && typeof item.result.text === "string" && <ReplyAction icon={Copy} label="复制结果" text="复制"
       onClick={() => onCopyText(item.result.text, "已复制结果。")} />}
-    {succeeded && <ReplyAction icon={Quote} label="引用选段" data-quote-result={item.result.resultId}
-      disabled={busy || dispatchUnavailable || !canQuote} onMouseDown={event => event.preventDefault()}
-      onPointerDown={event => {
-        quoteRange.current = event.isPrimary && event.button === 0 ? selectionFor(item.result.resultId) : null;
-      }}
-      onPointerCancel={() => { quoteRange.current = null; }}
-      onClick={event => {
-        const range = selectionFor(item.result.resultId) ?? (event.detail > 0 ? quoteRange.current : null);
-        quoteRange.current = null;
-        if (range) onQuote(item.result.resultId, range);
-      }} />}
-    <ReplyAction icon={ClipboardCheck} label="交付核对" aria-expanded={evidenceOpen} onClick={onOpenEvidence} />
+    {reviewEnabled && succeeded && !item.review &&
+      <ManualReview projectId={reviewProjectId} workstationUuid={workstationUuid}
+        defaults={reviewDefaults} tools={reviewTools} preference={reviewPreference} item={item}
+        disabled={busy || dispatchUnavailable} send={reviewSubmit} />}
     {usage}
     {menu}
   </MessageFooter>;
@@ -107,7 +92,6 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
       </Message>}
       <Message><MessageContent className="agent-turn">
         {reviewEnabled && item.review && <ReviewHeader review={item.review} source={reviewSource} />}
-        {reviewEnabled && item.reviewPlan && <ReviewPlan plan={item.reviewPlan} tools={reviewTools} />}
         {(item.state !== "succeeded" || item.cancelledAt) && <div className="message-status">
         {showLive ? <DispatchStage store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           fallback={statusBadge} /> : statusBadge}
@@ -166,32 +150,18 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             onStop={() => onStop(item.assignmentId, taskId)} />
         </MessageFooter>}
         {item.result && <div className="reply-actions">
-          {succeeded
-            ? <CopyHandoffMaterial result={item.result}
-              sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
-              selectionFor={selectionFor}>{replyActions}</CopyHandoffMaterial>
-            : replyActions()}
-          {reviewEnabled && succeeded && !item.review && <MessageFooter className="reply-toolbar review-toolbar"
-            role="group" aria-label="审稿与裁决">
-            <ManualReview defaults={reviewDefaults} tools={reviewTools} item={item}
-              disabled={busy || dispatchUnavailable} send={reviewSubmit} />
-            <VerdictControls item={item} disabled={busy} send={reviewSubmit} />
-          </MessageFooter>}
+          <AssignmentMoreMenu result={succeeded ? item.result : undefined}
+            sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
+            selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen}>
+            {replyActions}
+          </AssignmentMoreMenu>
         </div>}
         {reviewEnabled && succeeded && item.result && item.review &&
-          <VerdictControls item={item} source={reviewSource} disabled={busy}
+          <ReviewVerdictControls item={item} source={reviewSource} disabled={busy}
             revise={reviseFromReview} send={reviewSubmit} />}
         {item.state === "needs_check" && (
-          <form className="resolve" onSubmit={event => {
-            event.preventDefault();
-            const fields = new FormData(event.currentTarget);
-            onSubmit(`/api/assignments/${encodeURIComponent(item.assignmentId)}/resolve`, {
-              confirmedStopped: fields.has("confirmedStopped"),
-              note: fields.get("note"),
-            }, "人工核对");
-          }}>
-            <p className="muted">本轮执行结果未知。请在工作机核对旧执行。核对完成前，受影响的派发将继续等待。</p>
-            {item.pid && <p className="muted">工作机记录的进程 PID {item.pid}</p>}
+          <>
+            <p className="muted">工作机尚未确认旧执行已停止。同一会话的后续派发会继续等待。</p>
             {item.executionCheckpoint && <>
               {item.executionCheckpoint.stage && item.executionCheckpoint.stage !== item.failureStage &&
                 <DispatchFailureStage stage={item.executionCheckpoint.stage} />}
@@ -202,19 +172,23 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
               </p>
               {item.executionCheckpoint.processGroupStatus && <p className="muted">进程组观测 · {({
                 exists: "发现对应编号的进程组", missing: "未发现对应编号的进程组",
-              })[item.executionCheckpoint.processGroupStatus] ?? "无法确定"}。仍需核实进程归属。</p>}
+              })[item.executionCheckpoint.processGroupStatus] ?? "无法确定"}</p>}
             </>}
-            <label className="check">
-              <input type="checkbox" name="confirmedStopped" required />
-              已在工作机核对旧执行及其写操作均已停止
-            </label>
-            <label>核对备注<input name="note" required maxLength={4096} /></label>
-            <button disabled={busy}>记录核对</button>
-          </form>
+            <MessageFooter className="actions px-0">
+              {onStop && <StopExecution store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+                disabled={cancelDisabled} submitting={cancellingPath === stopPath(item.assignmentId)}
+                label="停止旧执行" onStop={() => onStop(item.assignmentId, taskId, "停止旧执行")} />}
+              {onConfirmStopped && <button type="button" className="quiet" disabled={busy || cancelDisabled}
+                onClick={() => onConfirmStopped(item.assignmentId, taskId)}>在本机确认已停止</button>}
+              {!item.review && <button type="button" className="quiet" disabled={busy}
+                onClick={() => onRestoreFailed(item)}>取回派发草稿</button>}
+            </MessageFooter>
+          </>
         )}
         {!item.result && usage}
-        {!item.result && item.hasContext &&
-          <ReplyAction icon={ClipboardCheck} label="交付核对" aria-expanded={evidenceOpen} onClick={onOpenEvidence} />}
+        {!item.result && item.hasContext && <AssignmentMoreMenu onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen}>
+          {menu => <MessageFooter className="reply-toolbar" role="group" aria-label="执行操作">{menu}</MessageFooter>}
+        </AssignmentMoreMenu>}
         {(item.startedAt || item.finishedAt) && <MessageFooter className="message-meta message-execution muted">
           {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
           {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}

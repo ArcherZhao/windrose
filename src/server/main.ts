@@ -45,14 +45,15 @@ import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
 import { createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
+import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
 import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
-  taskLifecyclePath, text } from "./request-input.ts";
+  taskLifecyclePath, taskTitlePath, text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, resolveResultEvidence, type AssignmentRouteMode } from "./routes/memory.ts";
-import { newReviewablePath, readAutoReview, registerReviewRoutes, requireReviewBinding } from "./routes/review.ts";
+import { registerReviewRoutes } from "./routes/review.ts";
 import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
@@ -514,6 +515,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const resumeCapabilities = new Map<string, { supported: boolean; expiresAt: number; retryAt: number }>();
   const handshakeProbes = new Map<string, Promise<HandshakeSnapshot>>();
   let candidateSweep: NodeJS.Timeout | undefined;
+  let executionSweep: NodeJS.Timeout | undefined;
   let memorySweep: NodeJS.Timeout | undefined;
   const reviews = createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable: available,
     isPrivatePath: isPrivateWorkstationFile,
@@ -526,14 +528,21 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
-    prepareAutoReview: reviews.prepareAuto, isPrivateReviewPath: isPrivateWorkstationFile,
+    isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing, isRemoteClosing: () => !activeRemote?.listener.listening,
-    notifyTaskEvent, stopAfterStorageFailure, onSettled: taskId => {
+    notifyTaskEvent, stopAfterStorageFailure, onSettled: (taskId, unconfirmed) => {
       memory?.scheduleTask(taskId);
       memoryWriter?.noteDispatchActivity();
+      if (unconfirmed) executionRecovery.wake(true);
     },
   });
   const { assignments: live, schedule } = dispatch;
+  const executionRecovery = createExecutionRecovery(store, taskId => {
+    notifyTaskEvent(taskId);
+    memory?.scheduleTask(taskId);
+    schedule();
+    push.wake();
+  }, () => closing);
   memoryIdle = () => Boolean(memory) && recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
@@ -1025,7 +1034,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, ...(memory ? {
+      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
+        assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request), ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: {
@@ -1783,16 +1793,48 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (Object.keys(input).length) throw new RequestError(400, "停止执行请求需要空 JSON 对象");
     const current = live.get(id);
     const receipt = write(request, `/api/assignments/${id}/stop`, input, () => {
-      if (!current?.stopController) {
-        if (!store.hasAssignment(id)) throw new RequestError(404, "找不到派发");
-        throw new RequestError(409, "派发当前未执行，无法停止");
-      }
+      if (!current?.stopController) return store.requestCheckedExecutionStop(id);
+      store.recordLiveStop(id);
       return { status: 202, body: { taskId: current.taskId, assignmentId: id } };
     });
     // Stop only after the receipt commits, and only signal this exact execution.
     dispatch.requestStop(current);
+    executionRecovery.wake(true);
     return reply.code(receipt.status).send(receipt.body);
   });
+
+  const executionConfirmationPath = "/api/assignments/:id/confirm-stopped";
+  for (const path of [executionConfirmationPath, boundWorkstationPath(executionConfirmationPath)]) {
+    app.post<{ Params: { id: string } }>(path, async (request, reply) => {
+      requireTrustedRead(request);
+      if (!isLocalRequest(request)) throw new RequestError(403, "请在该工作机本机核对旧执行");
+      if (path === executionConfirmationPath && request.headers[expectedWorkstationHeader] === undefined) {
+        throw new RequestError(400, "核对旧执行需要绑定工作机 UUID");
+      }
+      const id = text(request.params.id, "派发 ID", 128);
+      const value = body(request);
+      if (Object.keys(value).length !== 2 || value.confirmedStopped !== true) throw new RequestError(400, "请确认旧执行及其写操作已停止");
+      const note = text(value.note, "本机核对备注", 4_096).trim();
+      const input = { confirmedStopped: true, note };
+      const target = executionConfirmationPath.replace(":id", encodeURIComponent(id));
+      const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      const prior = store.commandReplay(actor, requestId, target, input);
+      if (prior) return reply.code(prior.status).send(prior.body);
+      const execution = store.checkedExecutions(id)[0];
+      if (!execution) throw new RequestError(409, "派发当前不在待核对状态");
+      const receipt = await executionRecovery.confirmStopped(execution, () => write(request, target, input, () => {
+        const result = store.finishCheckedExecution(execution, note);
+        if (!result) throw new RequestError(409, "待核对派发状态已变化，请刷新");
+        return { status: 200, body: result };
+      })).catch(error => {
+        const replayed = store.commandReplay(actor, requestId, target, input);
+        if (replayed) return replayed;
+        throw error;
+      });
+      push.wake();
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
 
   app.post<{ Params: { id: string; requestId: string } }>("/api/assignments/:id/approvals/:requestId", async (request, reply) => {
     if (!canApprove(request)) throw new RequestError(403, "此入口未启用工具审批");
@@ -1812,18 +1854,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
       return { status: 202, body: { taskId: current.taskId, assignmentId: id, requestId } };
     });
     settle?.(decision);
-    return reply.code(receipt.status).send(receipt.body);
-  });
-
-  app.post<{ Params: { id: string } }>("/api/assignments/:id/resolve", async (request, reply) => {
-    const { id } = request.params;
-    const value = body(request);
-    const note = text(value.note, "note", 4_096);
-    if (value.confirmedStopped !== true) throw new RequestError(400, "请确认旧执行已停止");
-    const receipt = write(request, `/api/assignments/${id}/resolve`, { note }, () => ({
-      status: 200, body: store.resolve(id, note),
-    }));
-    push.wake();
     return reply.code(receipt.status).send(receipt.body);
   });
 
@@ -1858,9 +1888,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
           });
         }, candidateSweepMs).unref();
         startMemorySweep();
+        executionRecovery.wake();
+        executionSweep = setInterval(executionRecovery.wake, 2000).unref();
         push.wake();
         schedule();
-        dispatch.scheduleAutoReviews();
         options.onAvailable?.(Boolean(activeRemote?.listener.listening));
       }
     } catch (error) {
@@ -1870,6 +1901,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   app.addHook("preClose", async () => {
     closing = true;
     clearInterval(candidateSweep);
+    clearInterval(executionSweep);
     clearInterval(memorySweep);
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
@@ -1884,6 +1916,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     try {
       await closingRemote;
       await dispatch.waitForIdle();
+      await executionRecovery.close();
       await Promise.allSettled(settingsProbes.values());
     } finally {
       try { memory?.close(); } finally {

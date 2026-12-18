@@ -9,6 +9,7 @@ import type { FileReferenceInput } from "../project-file-references.ts";
 import { latestSessionTelemetry } from "../session-telemetry.ts";
 import type { MessageBoundary } from "../tools/adapter.ts";
 import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidence.ts";
+import { observeProcessGroup, type ManagedProcess } from "../tools/managed-execution.ts";
 import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
@@ -79,7 +80,14 @@ function parseFileReferenceInput(value?: string | null): FileReferenceInput | un
   return { instructionParts, fileReferenceBinding };
 }
 type ExecutionCheckpoint = {
-  stage?: ToolFailureStage; promptAttempted?: true; stopReason?: string;
+  stage?: ToolFailureStage; promptAttempted?: true; stopReason?: string; executionToken?: string;
+  rootIdentity?: ManagedProcess;
+};
+
+export type CheckedExecution = {
+  assignmentId: string; taskId: string; pid: number | null; executionToken: string | null;
+  rootIdentity?: ManagedProcess | null; observedProcesses?: readonly ManagedProcess[];
+  stopRequested: number;
 };
 
 function assignmentResult(resultId: string | null, text: string | null, boundaries: string | null): Result | null;
@@ -89,16 +97,6 @@ function assignmentResult(resultId: string | null, text?: string | null, boundar
   return text === undefined || text === null ? { resultId } : {
     resultId, text, ...(boundaries ? { messageBoundaries: JSON.parse(boundaries) as MessageBoundary[] } : {}),
   };
-}
-
-function observeProcessGroup(pid: number | null) {
-  if (pid === null || !Number.isInteger(pid) || pid <= 1) return "unknown";
-  try {
-    process.kill(-pid, 0);
-    return "exists";
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ESRCH" ? "missing" : "unknown";
-  }
 }
 
 function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
@@ -1048,7 +1046,7 @@ export class Store {
   sessionTelemetry(projectId: string, toolId: string, scope: string, sessionId: string, previousScope?: string) {
     const rows = this.db.prepare(`
       WITH executions AS (
-        SELECT a.id, a.rowid AS ordinal, a.started_at, 0 AS manuallyResolved
+        SELECT a.id, a.rowid AS ordinal, a.started_at, 0 AS resolvedWithoutResult
         FROM assignment_sessions s JOIN assignments a ON s.assignment_id = a.id
         JOIN tasks t ON t.id = a.task_id
         WHERE t.project_id = $project AND a.tool_id = $tool AND a.state = 'succeeded'
@@ -1061,7 +1059,7 @@ export class Store {
           AND a.execution_session_id = $session
           AND s.scope IN ($scope, $previous, $fork, $previousFork)
       )
-      SELECT m.telemetry, (e.manuallyResolved AND m.finished_at IS NULL) AS unobserved,
+      SELECT m.telemetry, e.resolvedWithoutResult AS unobserved,
         COALESCE(m.finished_at, e.started_at) AS finishedAt
       FROM executions e LEFT JOIN assignment_metrics m ON m.assignment_id = e.id
       WHERE unobserved OR json_type(m.telemetry, '$.context') = 'object'
@@ -1096,7 +1094,8 @@ export class Store {
       const reuse = selection.reuseFromAssignmentId;
       const assignmentId = reuse ?? source.assignmentId;
       if (reuse && !this.db.prepare(`SELECT 1 FROM assignments
-        WHERE id = ? AND task_id = ? AND state = 'failed' AND source_result_id = ?
+        WHERE id = ? AND task_id = ? AND source_result_id = ?
+          AND (state IN ('failed', 'needs_check') OR (state = 'interrupted' AND resolution IS NOT NULL AND cancelled_at IS NULL))
           AND source_start IS ? AND source_end IS ?
       `).get(reuse, taskId, sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null)) {
         throw new RequestError(400, "失败派发的材料与当前交接来源不一致");
@@ -1477,9 +1476,10 @@ export class Store {
       sessionId, scope, previousScope ?? null, taskId, toolId));
   }
 
-  claim() {
+  claim(trackLaunch = false) {
     // Pick the oldest eligible row and reserve its session in the same write transaction.
-    return writeTransaction(this.db, () => this.db.prepare(`
+    return writeTransaction(this.db, () => {
+      const assignment = this.db.prepare(`
       WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
         SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
         FROM assignments a ${dispatchSessionJoins}
@@ -1495,7 +1495,13 @@ export class Store {
         source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
         cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
         material_text AS materialText, material_source_result_id AS materialSourceResultId
-    `).get(new Date().toISOString()) as Assignment | undefined);
+      `).get(new Date().toISOString()) as Assignment | undefined;
+      if (assignment && trackLaunch) {
+        this.db.prepare(`INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, launch_pending)
+          VALUES (?, ?, 1)`).run(assignment.assignmentId, new Date().toISOString());
+      }
+      return assignment;
+    });
   }
 
   setExecutionSession(id: string, sessionId: string, scope: string) {
@@ -1520,8 +1526,10 @@ export class Store {
     this.db.prepare("UPDATE assignments SET execution_session_id = ? WHERE id = ?").run(sessionId, id);
   }
 
-  setPid(id: string, pid: number) {
+  setPid(id: string, pid: number, rootIdentity?: ManagedProcess) {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.setPid(id, pid, rootIdentity));
     this.db.prepare("UPDATE assignments SET pid = ? WHERE id = ? AND state = 'starting'").run(pid, id);
+    if (rootIdentity) this.recordExecutionCheckpoint(id, { rootIdentity });
   }
 
   setRunning(id: string) {
@@ -1529,16 +1537,20 @@ export class Store {
   }
 
   recordExecutionCheckpoint(id: string, checkpoint: ExecutionCheckpoint) {
-    const { stage, promptAttempted, stopReason } = checkpoint;
+    const { stage, promptAttempted, stopReason, executionToken, rootIdentity } = checkpoint;
     this.db.prepare(`INSERT INTO assignment_execution_checkpoints
-      (assignment_id, updated_at, stage, prompt_attempted, stop_reason)
-      SELECT id, ?, ?, ?, ? FROM assignments WHERE id = ? AND state IN ('starting', 'running')
+      (assignment_id, updated_at, stage, prompt_attempted, stop_reason, execution_token, root_identity)
+      SELECT id, ?, ?, ?, ?, ?, ? FROM assignments WHERE id = ? AND state IN ('starting', 'running')
       ON CONFLICT(assignment_id) DO UPDATE SET
         updated_at = excluded.updated_at,
         stage = coalesce(excluded.stage, stage),
         prompt_attempted = coalesce(excluded.prompt_attempted, prompt_attempted),
-        stop_reason = coalesce(excluded.stop_reason, stop_reason)
-    `).run(new Date().toISOString(), stage ?? null, promptAttempted ? 1 : null, stopReason ?? null, id);
+        stop_reason = coalesce(excluded.stop_reason, stop_reason),
+        execution_token = coalesce(excluded.execution_token, execution_token),
+        root_identity = coalesce(excluded.root_identity, root_identity),
+        launch_pending = CASE WHEN excluded.execution_token IS NOT NULL THEN 0 ELSE launch_pending END
+    `).run(new Date().toISOString(), stage ?? null, promptAttempted ? 1 : null, stopReason ?? null, executionToken ?? null,
+      rootIdentity ? JSON.stringify(rootIdentity) : null, id);
   }
 
   recordAssignmentMemoryProject(id: string, identity: ProjectIdentity | null) {
@@ -1643,27 +1655,32 @@ export class Store {
       const deliveredAt = new Date().toISOString();
       this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence, undefined, false, processFeedback);
       this.recordReviewCompletion(id, review);
-      const plan = this.db.prepare(`UPDATE assignment_review_plans SET status = 'pending_enqueue', updated_at = ?
-        WHERE source_assignment_id = ? AND status = 'armed'`).run(deliveredAt, id);
       this.db.prepare("UPDATE assignments SET state = 'succeeded' WHERE id = ?").run(id);
       this.db.prepare("UPDATE assignment_contexts SET delivered_at = ? WHERE assignment_id = ? AND delivered_at IS NULL")
         .run(deliveredAt, id);
       this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
       this.releaseImage(id);
-      return Number(plan.changes) > 0;
     });
   }
 
   fail(id: string, error: string, unconfirmed: boolean, telemetry?: ToolTelemetry, failureStage?: ToolFailureStage,
     completedState: "failed" | "interrupted" = "failed", resumeConflict = false, projectIdentity?: ProjectIdentity | null,
-    review?: ReviewCompletion, processFeedback?: ProcessFeedback) {
+    review?: ReviewCompletion, processFeedback?: ProcessFeedback, resultUnknown = false, descendantIdentities?: readonly ManagedProcess[],
+    timedOut = false) {
     writeTransaction(this.db, () => {
+      // The adapter's own write may have failed. Recovery only keeps stopping with a saved intent.
+      if (unconfirmed && timedOut) this.recordTimeoutStop(id);
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       this.finishMetrics(id, unconfirmed ? null : new Date().toISOString(), telemetry, undefined, failureStage, resumeConflict, processFeedback);
       this.recordReviewCompletion(id, review);
-      this.skipReviewPlan(id);
-      this.db.prepare("UPDATE assignments SET state = ?, error = ? WHERE id = ?")
-        .run(unconfirmed ? "needs_check" : completedState, error, id);
+      // Empty resolution marks a machine settlement. Historical resolutions contain the operator's note.
+      this.db.prepare("UPDATE assignments SET state = ?, error = ?, resolution = ? WHERE id = ?")
+        .run(unconfirmed ? "needs_check" : completedState, error, resultUnknown ? "" : null, id);
+      if (unconfirmed && descendantIdentities !== undefined) {
+        const checkpoint = this.db.prepare("SELECT execution_token AS executionToken FROM assignment_execution_checkpoints WHERE assignment_id = ?")
+          .get(id) as { executionToken: string | null } | undefined;
+        if (checkpoint) this.replaceExecutionProcesses(id, checkpoint.executionToken, "needs_check", descendantIdentities);
+      }
       if (!unconfirmed) {
         this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
         this.releaseImage(id);
@@ -1671,19 +1688,27 @@ export class Store {
     });
   }
 
-  private skipReviewPlan(id: string) {
-    this.db.prepare(`UPDATE assignment_review_plans SET status = 'skipped', updated_at = ?
-      WHERE source_assignment_id = ? AND status = 'armed'`).run(new Date().toISOString(), id);
-  }
-
   recover() {
     writeTransaction(this.db, () => {
-      this.db.prepare(`UPDATE assignment_review_plans SET status = 'skipped', updated_at = ?
-        WHERE status = 'armed' AND source_assignment_id IN (
-          SELECT id FROM assignments WHERE state IN ('starting', 'running', 'needs_check', 'failed', 'interrupted')
-        )`).run(new Date().toISOString());
+      const unlaunched = this.db.prepare(`
+        UPDATE assignments SET state = CASE WHEN EXISTS (
+          SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
+        ) THEN 'interrupted' ELSE 'failed' END, error = '工作机在启动工具前中断'
+        WHERE state = 'starting' AND EXISTS (
+          SELECT 1 FROM assignment_execution_checkpoints
+          WHERE assignment_id = assignments.id AND launch_pending = 1 AND execution_token IS NULL
+        )
+        RETURNING id
+      `).all() as { id: string }[];
+      for (const { id } of unlaunched) {
+        this.finishMetrics(id, new Date().toISOString(), undefined, undefined, "starting");
+        this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
+        this.releaseImage(id);
+      }
       this.db.prepare(`
-        UPDATE assignments SET state = 'needs_check', error = '服务中断，请先核对旧执行是否停止'
+        UPDATE assignments SET state = 'needs_check', error = CASE WHEN EXISTS (
+          SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND execution_token IS NOT NULL
+        ) THEN '服务中断，工作机正在检查旧执行是否停止' ELSE '服务中断，暂无法确认旧执行是否停止' END
         WHERE state IN ('starting','running')
       `).run();
       this.discardExpiredImages(Date.now());
@@ -1714,19 +1739,85 @@ export class Store {
     throw new RequestError(409, "派发已离开队列，无法取消排队");
   }
 
-  resolve(id: string, note: string) {
-    const row = this.db.prepare(`SELECT a.task_id AS taskId, a.state, a.pid
-      FROM assignments a JOIN tasks t ON t.id = a.task_id WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(id);
-    if (!row) throw new RequestError(404, "找不到派发");
-    if (row.state !== "needs_check") throw new RequestError(409, "仅可处理待核对派发");
-    if (typeof row.pid === "number") {
-      const status = observeProcessGroup(row.pid);
-      if (status === "exists") throw new RequestError(409, "派发的进程组仍存在，请在工作机确认停止");
-      if (status === "unknown") throw new RequestError(409, "无法确认派发的进程组已停止");
+  checkedExecutions(id?: string): CheckedExecution[] {
+    const rows = this.db.prepare(`SELECT a.id AS assignmentId, a.task_id AS taskId, a.pid, c.execution_token AS executionToken,
+      c.root_identity AS rootIdentity, c.observed_processes AS observedProcesses,
+      COALESCE(c.stop_requested, 0) AS stopRequested
+      FROM assignments a JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id
+      WHERE a.state = 'needs_check' AND t.lifecycle <> 'deleted' AND ${id === undefined ? "c.execution_token IS NOT NULL" : "a.id = ?"}`)
+      .all(...(id === undefined ? [] : [id])) as (Omit<CheckedExecution, "rootIdentity" | "observedProcesses"> & {
+        rootIdentity: string | null; observedProcesses: string | null;
+      })[];
+    return rows.map(row => ({ ...row,
+      rootIdentity: row.rootIdentity ? JSON.parse(row.rootIdentity) : null,
+      observedProcesses: row.observedProcesses ? JSON.parse(row.observedProcesses) : [] }));
+  }
+
+  replaceExecutionProcesses(assignmentId: string, executionToken: string | null, phase: "active" | "needs_check", observed: readonly ManagedProcess[]) {
+    const states = phase === "active" ? "'starting', 'running'" : "'needs_check'";
+    const updated = this.db.prepare(`UPDATE assignment_execution_checkpoints SET observed_processes = ?
+      WHERE assignment_id = ? AND execution_token IS ? AND EXISTS (
+        SELECT 1 FROM assignments a WHERE a.id = assignment_execution_checkpoints.assignment_id AND a.state IN (${states})
+      )`).run(JSON.stringify(observed), assignmentId, executionToken);
+    // Records from before execution checkpoints keep only a PID. Their evidence still needs a row.
+    if (!updated.changes && executionToken === null && phase === "needs_check" && this.db.prepare(`
+      INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, observed_processes)
+      SELECT id, ?, ? FROM assignments WHERE id = ? AND state = 'needs_check'
+      ON CONFLICT(assignment_id) DO NOTHING`).run(new Date().toISOString(), JSON.stringify(observed), assignmentId).changes) return;
+    if (!updated.changes) throw new Error("派发的进程核对阶段或执行标识已变化");
+  }
+
+  finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string) {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.finishCheckedExecution({ assignmentId, executionToken }, confirmedNote));
+    const row = this.db.prepare(`UPDATE assignments SET state = CASE WHEN EXISTS (
+          SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
+        ) THEN 'interrupted' ELSE 'failed' END, resolution = ?,
+        error = '旧执行已停止，本轮结果未知'
+        WHERE id = ? AND state = 'needs_check' AND (? IS NOT NULL OR ? IS NOT NULL) AND
+          (SELECT execution_token FROM assignment_execution_checkpoints WHERE assignment_id = ?) IS ?
+        RETURNING task_id AS taskId`).get(confirmedNote ?? "", assignmentId, executionToken, confirmedNote ?? null,
+        assignmentId, executionToken);
+    if (!row) return;
+    this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, finished_at) VALUES (?, ?)
+        ON CONFLICT(assignment_id) DO UPDATE SET finished_at = coalesce(finished_at, excluded.finished_at)`)
+        .run(assignmentId, new Date().toISOString());
+    this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(assignmentId);
+    this.releaseImage(assignmentId);
+    return { taskId: String(row.taskId), assignmentId };
+  }
+
+  reportCheckedExecutionError(assignmentId: string, error: string) {
+    return this.db.prepare("UPDATE assignments SET error = ? WHERE id = ? AND state = 'needs_check' AND error IS NOT ?")
+      .run(error, assignmentId, error).changes > 0;
+  }
+
+  recordLiveStop(assignmentId: string) {
+    this.db.prepare(`INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, stop_requested)
+      SELECT id, ?, 1 FROM assignments WHERE id = ? AND state IN ('starting', 'running')
+      ON CONFLICT(assignment_id) DO UPDATE SET stop_requested = 1`).run(new Date().toISOString(), assignmentId);
+  }
+
+  /** Stop intent from a timeout: 2 settles as failed. A manual stop (1) takes precedence. */
+  recordTimeoutStop(assignmentId: string) {
+    this.db.prepare(`INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, stop_requested)
+      SELECT id, ?, 2 FROM assignments WHERE id = ? AND state IN ('starting', 'running')
+      ON CONFLICT(assignment_id) DO UPDATE SET stop_requested = CASE WHEN stop_requested = 1 THEN 1 ELSE 2 END`)
+      .run(new Date().toISOString(), assignmentId);
+  }
+
+  requestCheckedExecutionStop(assignmentId: string) {
+    const execution = this.checkedExecutions(assignmentId)[0];
+    if (!execution) {
+      const stopped = this.db.prepare(`SELECT a.task_id AS taskId FROM assignments a JOIN tasks t ON t.id = a.task_id
+        WHERE a.id = ? AND a.state IN ('failed', 'interrupted') AND a.resolution IS NOT NULL
+          AND a.cancelled_at IS NULL AND t.lifecycle <> 'deleted'`).get(assignmentId);
+      if (stopped) return { status: 200, body: { taskId: String(stopped.taskId), assignmentId } };
+      if (!this.hasAssignment(assignmentId)) throw new RequestError(404, "找不到派发");
+      throw new RequestError(409, "派发当前未执行，无法停止");
     }
-    this.db.prepare("UPDATE assignments SET state = 'interrupted', resolution = ? WHERE id = ?").run(note, id);
-    this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
-    this.releaseImage(id);
-    return { taskId: row.taskId, assignmentId: id };
+    if (!execution.executionToken) throw new RequestError(409, "旧执行没有可验证的进程归属，可以取回派发草稿");
+    this.db.prepare("UPDATE assignment_execution_checkpoints SET stop_requested = 1 WHERE assignment_id = ?").run(assignmentId);
+    return { status: 202, body: { taskId: execution.taskId, assignmentId } };
   }
 }
