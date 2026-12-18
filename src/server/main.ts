@@ -1419,8 +1419,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const { projectId, toolId, sessionId } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
     const tool = requireTool(text(toolId, "toolId", 128));
-    const { scope, previousScope } = sessionScopes(project, tool);
-    return { preview: store.sessionPreview(project.id, tool.id, scope, text(sessionId, "sessionId", 1024), previousScope) };
+    const { scope, previousScopes } = sessionScopes(project, tool);
+    return { preview: store.sessionPreview(project.id, tool.id, scope, text(sessionId, "sessionId", 1024), previousScopes) };
   });
 
   app.get<{ Querystring: Record<string, unknown> }>("/api/sessions/telemetry", async (request, reply) => {
@@ -1429,15 +1429,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const { projectId, toolId, sessionId } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
     const tool = requireTool(text(toolId, "toolId", 128));
-    const { scope, previousScope } = sessionScopes(project, tool);
+    const { scope, previousScopes } = sessionScopes(project, tool);
     const id = text(sessionId, "sessionId", 1024);
     const state = store.queueSessionState(tool.id, id, true) ?? null;
     const active = state === "running" || state === "starting" ? [...live.values()].find(item => {
       const target = item.session;
       return target?.id === id && target.projectId === project.id && target.toolId === tool.id &&
-        (target.scope === scope || target.scope === previousScope);
+        (target.scope === scope || previousScopes.includes(target.scope));
     }) : undefined;
-    return { ...store.sessionTelemetry(project.id, tool.id, scope, id, previousScope), state,
+    return { ...store.sessionTelemetry(project.id, tool.id, scope, id, previousScopes), state,
       ...(active ? { live: active.telemetry ?? null, liveStartedAt: active.startedAt } : {}) };
   });
 

@@ -1,10 +1,9 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { readProviderStatus, type StatusSection } from "./status-providers.ts";
 
 function value(result: StatusSection | undefined, label: string) {
@@ -50,11 +49,38 @@ for await (const line of createInterface({input: process.stdin})) {
  console.log(JSON.stringify({id:request.id, result}));
 }
 `, { mode: 0o700 });
-    const adapter = fileURLToPath(new URL("../../node_modules/.bin/codex-acp", import.meta.url));
-    const tool = { id: "codex", command: adapter, args: [], privateEnvKeys: ["WINDROSE_TEST_PROVIDER_KEY"], env: {
-      CODEX_PATH: command, CODEX_CONFIG: "", MODEL_PROVIDER: "", DEFAULT_AUTH_REQUEST: "",
+    const fixtureRoot = join(cwd, "adapter-fixture");
+    const adapterPkg = join(fixtureRoot, "node_modules/@agentclientprotocol/codex-acp");
+    const adapterEntry = join(adapterPkg, "dist/index.js");
+    const adapterBinDir = join(fixtureRoot, "node_modules/.bin");
+    const adapter = join(adapterBinDir, "codex-acp");
+    mkdirSync(join(adapterPkg, "dist"), { recursive: true });
+    mkdirSync(adapterBinDir, { recursive: true });
+    writeFileSync(join(adapterPkg, "package.json"), JSON.stringify({
+      name: "@agentclientprotocol/codex-acp",
+      version: "2.9.0",
+    }));
+    writeFileSync(adapterEntry, `#!/bin/sh\nexit 1\n`, { mode: 0o700 });
+    symlinkSync("../@agentclientprotocol/codex-acp/dist/index.js", adapter);
+
+    const cliPkg = join(fixtureRoot, "node_modules/@openai/codex");
+    const cliEntry = join(cliPkg, "bin/codex.js");
+    mkdirSync(join(cliPkg, "bin"), { recursive: true });
+    writeFileSync(join(cliPkg, "package.json"), JSON.stringify({
+      name: "@openai/codex",
+      version: "0.171.0",
+    }));
+    writeFileSync(cliEntry, `import { pathToFileURL } from "node:url";
+await import(pathToFileURL(${JSON.stringify(command)}).href);
+`, { mode: 0o700 });
+
+    const baseEnv = {
+      CODEX_PATH: "", CODEX_CONFIG: "", MODEL_PROVIDER: "", DEFAULT_AUTH_REQUEST: "",
       TESSERA_PROXY_SECRET: "old-private-proxy", WINDROSE_PROXY_SECRET: "new-private-proxy",
       WINDROSE_DREAM_API_KEY: "fixture-only", WINDROSE_TEST_PROVIDER_KEY: "fixture-only",
+    };
+    const tool = { id: "codex", command: adapter, args: [], privateEnvKeys: ["WINDROSE_TEST_PROVIDER_KEY"], env: {
+      ...baseEnv, CODEX_PATH: command,
     } };
     const result = await readProviderStatus(tool, cwd);
     assert.equal(result.length, 4);
@@ -65,6 +91,10 @@ for await (const line of createInterface({input: process.stdin})) {
     assert.equal(value(result[3], "MCP 配置数"), 1);
     assert.doesNotMatch(JSON.stringify(result), /private-|person@|personal/);
     assert.ok(result.every(section => Number.isFinite(Date.parse(section.checkedAt ?? ""))));
+
+    const viaNestedCli = await readProviderStatus({ ...tool, env: baseEnv }, cwd);
+    assert.equal(value(viaNestedCli[0], "认证方式"), "chatgpt");
+    assert.equal(value(viaNestedCli[1], "codex · 主窗口剩余 %"), 40);
 
     const switched = await readProviderStatus({ ...tool, env: { ...tool.env, WINDROSE_TEST_ACCOUNT_SWITCHED: "1" } }, cwd);
     assert.equal(value(switched[0], "套餐"), "plus");

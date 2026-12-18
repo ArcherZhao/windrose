@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { activePreviousCwd, toolLaunchIdentity } from "../tools/adapter.ts";
 import type { Project } from "./project-management.ts";
-import type { Tool } from "./service-config.ts";
+import type { PreviousLaunchPathMap, Tool } from "./service-config.ts";
 import { RequestError } from "./request-error.ts";
 
 export function sessionDirectory(project: Project) {
@@ -11,15 +11,37 @@ export function sessionDirectory(project: Project) {
   return { cwd, previousCwd: activePreviousCwd(cwd, project.previousCwd) };
 }
 
-export function sessionScopes(project: Project, tool: Tool, { cwd, previousCwd } = sessionDirectory(project)) {
+export type SessionScopeSet = {
+  scope: string;
+  previousScopes: string[];
+};
+
+function previousLaunchMappings(paths: Tool["previousLaunchPaths"]): readonly PreviousLaunchPathMap[] {
+  if (!paths) return [];
+  return Array.isArray(paths) ? paths : [paths];
+}
+
+export function sessionScopes(project: Project, tool: Tool, { cwd, previousCwd } = sessionDirectory(project)): SessionScopeSet {
   const scopeFor = (directory: string, command: string, args: string[]) =>
     createHash("sha256").update(JSON.stringify([directory, ...toolLaunchIdentity({ ...tool, command, args })])).digest("hex");
   const scope = scopeFor(cwd, tool.command, tool.args);
-  if ((project.previousCwd && !previousCwd) || (!previousCwd && !tool.previousLaunchPaths)) return { scope };
-  const formerPath = (value: string) => {
-    const paths = tool.previousLaunchPaths;
-    return paths && Object.hasOwn(paths, value) ? paths[value]! : value;
+  const priorLaunches = previousLaunchMappings(tool.previousLaunchPaths).map(mapping => {
+    const mapPath = (value: string) => Object.hasOwn(mapping, value) ? mapping[value]! : value;
+    return { command: mapPath(tool.command), args: tool.args.map(mapPath) };
+  });
+  const previous = new Set<string>();
+  const record = (directory: string, command: string, args: string[]) => {
+    const candidate = scopeFor(directory, command, args);
+    if (candidate !== scope) previous.add(candidate);
   };
-  const previousScope = scopeFor(previousCwd ?? cwd, formerPath(tool.command), tool.args.map(formerPath));
-  return { scope, previousScope };
+  for (const launch of priorLaunches) {
+    record(cwd, launch.command, launch.args);
+  }
+  if (previousCwd) {
+    record(previousCwd, tool.command, tool.args);
+    for (const launch of priorLaunches) {
+      record(previousCwd, launch.command, launch.args);
+    }
+  }
+  return { scope, previousScopes: [...previous] };
 }

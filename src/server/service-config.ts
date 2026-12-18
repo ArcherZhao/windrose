@@ -17,10 +17,13 @@ export type ReviewConfig = Pick<DispatchSettings, "modelId" | "reasoningEffort">
   toolOverrides?: Record<string, Pick<DispatchSettings, "modelId" | "reasoningEffort" | "sessionOptions">>;
 };
 
+export type PreviousLaunchPathMap = Record<string, string>;
+export type PreviousLaunchPaths = PreviousLaunchPathMap | readonly PreviousLaunchPathMap[];
+
 export type Tool = ToolCommand & {
   id: string;
   name: string;
-  previousLaunchPaths?: Record<string, string>;
+  previousLaunchPaths?: PreviousLaunchPaths;
 };
 
 export type ServiceConfig = {
@@ -100,8 +103,7 @@ function previousProjectPath(value: unknown) {
   return resolve(path);
 }
 
-function readPreviousLaunchPaths(input: unknown, launch: string[]) {
-  if (input === undefined) return;
+function readPreviousLaunchPathMap(input: unknown, launch: string[]): PreviousLaunchPathMap {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new Error("tool.previousLaunchPaths 必须是工具启动路径映射");
   }
@@ -111,7 +113,18 @@ function readPreviousLaunchPaths(input: unknown, launch: string[]) {
     !isAbsolute(former) || path === former)) {
     throw new Error("tool.previousLaunchPaths 需要明确对应当前启动命令或参数中的绝对路径及原路径");
   }
-  return Object.fromEntries(entries) as Record<string, string>;
+  return Object.fromEntries(entries) as PreviousLaunchPathMap;
+}
+
+function readPreviousLaunchPaths(input: unknown, launch: string[]): PreviousLaunchPaths | undefined {
+  if (input === undefined) return;
+  if (Array.isArray(input)) {
+    if (!input.length) {
+      throw new Error("tool.previousLaunchPaths 需要明确对应当前启动命令或参数中的绝对路径及原路径");
+    }
+    return input.map(item => readPreviousLaunchPathMap(item, launch));
+  }
+  return readPreviousLaunchPathMap(input, launch);
 }
 
 export function loadConfig(filename: string): ServiceConfig {

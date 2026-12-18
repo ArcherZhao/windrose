@@ -17,14 +17,13 @@
     "memory:migrate-legacy": "node scripts/memory-migrate-legacy.ts",
     "memory:rekey-workstation": "node scripts/memory-rekey-workstation.ts",
     "smoke:tools": "node scripts/smoke-tools.ts",
-    "smoke:workstation": "node scripts/smoke-workstation.ts"
+    "smoke:workstation": "node scripts/smoke-workstation.ts",
+    "tools:install": "node scripts/install-tools.ts"
   },
   "engines": {
     "node": ">=26.9.0 <27"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.117.1",
-    "@agentclientprotocol/codex-acp": "2.9.0",
     "@agentclientprotocol/sdk": "2.9.1",
     "@fastify/static": "10.1.12",
     "ai": "7.0.187",

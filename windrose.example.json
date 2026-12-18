@@ -48,7 +48,7 @@
     {
       "id": "codex",
       "name": "Codex",
-      "command": "./node_modules/.bin/codex-acp",
+      "command": "./adapters/codex/node_modules/.bin/codex-acp",
       "args": []
     },
     {
@@ -72,7 +72,7 @@
     {
       "id": "claude",
       "name": "Claude Agent",
-      "command": "./node_modules/.bin/claude-agent-acp",
+      "command": "./adapters/claude/node_modules/.bin/claude-agent-acp",
       "args": []
     }
   ]

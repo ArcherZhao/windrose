@@ -285,10 +285,8 @@ export function createDispatchRuntime({
       const { timeoutMs, collectDiffs: requestedDiffs, ...settings } = store.assignmentSettings(assignmentId) ?? {};
       collectDiffs = requestedDiffs === true && tool.id === "codex";
       const forkRoot = session?.forkFromAssignmentId;
-      const requestedScope = forkRoot ? forkSessionScope(scope) : scope;
-      const requestedPreviousScope = forkRoot && scopes.previousScope
-        ? forkSessionScope(scopes.previousScope) : scopes.previousScope;
-      if (session && session.scope !== requestedScope && session.scope !== requestedPreviousScope) {
+      const validScopes = [scopes.scope, ...scopes.previousScopes].map(item => forkRoot ? forkSessionScope(item) : item);
+      if (session && !validScopes.includes(session.scope)) {
         throw new Error("会话所属的项目目录或工具配置已变更");
       }
       if (forkRoot && tool.id !== "codex") throw new Error("此工具尚未开放复制会话历史");

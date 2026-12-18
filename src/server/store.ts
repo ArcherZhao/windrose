@@ -50,7 +50,7 @@ type ResumeTarget = {
   resumeFromAssignmentId: string | null;
   forkFromAssignmentId?: string;
   scope: string;
-  previousScope?: string;
+  previousScopes?: readonly string[];
 };
 type AssignmentSession = {
   requestedSessionId: string | null;
@@ -59,7 +59,11 @@ type AssignmentSession = {
   forkDeliveredFromAssignmentId: string | null;
   scope: string;
 };
-type SessionScopes = Pick<ResumeTarget, "scope" | "previousScope">;
+type SessionScopes = Pick<ResumeTarget, "scope" | "previousScopes">;
+
+function allSessionScopes({ scope, previousScopes }: SessionScopes) {
+  return previousScopes?.length ? [...new Set([scope, ...previousScopes])] : [scope];
+}
 type ResumeAccess = (toolId: string) => SessionScopes | undefined;
 type SessionAssignment = Pick<Assignment, "state" | "toolId"> & { sessionId: string | null; sessionScope: string | null };
 // An older worker only knows the ordinary session scope and must reject queued forks before starting ACP.
@@ -198,7 +202,7 @@ const imageUploadTtlMs = 24 * 60 * 60 * 1000;
 function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, "sessionScope">,
   sessionScope: string | null, resumeAccess?: ResumeAccess) {
   const access = state === "succeeded" && sessionId && sessionScope ? resumeAccess?.(toolId) : undefined;
-  return Boolean(access && (sessionScope === access.scope || sessionScope === access.previousScope));
+  return Boolean(access && (sessionScope === access.scope || access.previousScopes?.includes(sessionScope)));
 }
 
 function taskVersionToken(taskId: string, revision: number) {
@@ -1032,17 +1036,19 @@ export class Store {
     )`).run(materialCandidateGroupLimit);
   }
 
-  sessionPreview(projectId: string, toolId: string, scope: string, sessionId: string, previousScope?: string) {
+  sessionPreview(projectId: string, toolId: string, scope: string, sessionId: string, previousScopes?: readonly string[]) {
     const limit = 4096;
+    const scopes = JSON.stringify(allSessionScopes({ scope, previousScopes }));
     const row = this.db.prepare(`
       SELECT substr(CAST(r.text AS BLOB), 1, ?) AS bytes, a.task_id AS taskId, a.id AS assignmentId, m.finished_at AS finishedAt
       FROM assignment_sessions s JOIN assignments a ON s.assignment_id = a.id
       JOIN tasks t ON t.id = a.task_id JOIN results r ON r.assignment_id = a.id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE t.project_id = ? AND t.lifecycle <> 'deleted' AND a.tool_id = ? AND s.scope IN (?, ?)
+      WHERE t.project_id = ? AND t.lifecycle <> 'deleted' AND a.tool_id = ?
+        AND s.scope IN (SELECT value FROM json_each(?))
         AND s.session_id = ? AND a.state = 'succeeded'
       ORDER BY COALESCE(m.finished_at, a.started_at) DESC, a.rowid DESC LIMIT 1
-    `).get((limit + 1) * 4, projectId, toolId, scope, previousScope ?? null, sessionId) as
+    `).get((limit + 1) * 4, projectId, toolId, scopes, sessionId) as
       { bytes: Uint8Array; taskId: string; assignmentId: string; finishedAt: string | null } | undefined;
     if (!row) return null;
     const { bytes, ...source } = row;
@@ -1050,21 +1056,24 @@ export class Store {
     return { ...source, text: characters.slice(0, limit).join(""), truncated: characters.length > limit };
   }
 
-  sessionTelemetry(projectId: string, toolId: string, scope: string, sessionId: string, previousScope?: string) {
+  sessionTelemetry(projectId: string, toolId: string, scope: string, sessionId: string, previousScopes?: readonly string[]) {
+    const ordinary = allSessionScopes({ scope, previousScopes });
+    const scopes = JSON.stringify(ordinary);
+    const allScopes = JSON.stringify([...ordinary, ...ordinary.map(forkSessionScope)]);
     const rows = this.db.prepare(`
       WITH executions AS (
         SELECT a.id, a.rowid AS ordinal, a.started_at, 0 AS resolvedWithoutResult
         FROM assignment_sessions s JOIN assignments a ON s.assignment_id = a.id
         JOIN tasks t ON t.id = a.task_id
         WHERE t.project_id = $project AND a.tool_id = $tool AND a.state = 'succeeded'
-          AND s.session_id = $session AND s.scope IN ($scope, $previous)
+          AND s.session_id = $session AND s.scope IN (SELECT value FROM json_each($scopes))
         UNION ALL
         SELECT a.id, a.rowid AS ordinal, a.started_at, a.resolution IS NOT NULL
         FROM assignments a JOIN tasks t ON t.id = a.task_id
         JOIN assignment_sessions s ON s.assignment_id = a.id
         WHERE t.project_id = $project AND a.tool_id = $tool AND a.state IN ('failed', 'interrupted')
           AND a.execution_session_id = $session
-          AND s.scope IN ($scope, $previous, $fork, $previousFork)
+          AND s.scope IN (SELECT value FROM json_each($allScopes))
       )
       SELECT m.telemetry, e.resolvedWithoutResult AS unobserved,
         COALESCE(m.finished_at, e.started_at) AS finishedAt
@@ -1072,8 +1081,7 @@ export class Store {
       WHERE unobserved OR json_type(m.telemetry, '$.context') = 'object'
         OR json_type(m.telemetry, '$.sessionSettings') = 'object' OR json_extract(m.telemetry, '$.contextInvalidated') = 1
       ORDER BY finishedAt DESC, e.ordinal DESC
-    `).iterate({ $project: projectId, $tool: toolId, $session: sessionId, $scope: scope, $previous: previousScope ?? null,
-      $fork: forkSessionScope(scope), $previousFork: previousScope ? forkSessionScope(previousScope) : null });
+    `).iterate({ $project: projectId, $tool: toolId, $session: sessionId, $scopes: scopes, $allScopes: allScopes });
     let finishedAt: string | null = null;
     let modelId: string | null = null;
     let newest = true;
@@ -1180,12 +1188,14 @@ export class Store {
     }
     let requestedSessionId = resume?.sessionId;
     if (resume?.resumeFromAssignmentId) {
+      const scopes = JSON.stringify(allSessionScopes(resume));
       const row = this.db.prepare(`
         SELECT s.session_id AS sessionId FROM assignments a
         JOIN assignment_sessions s ON s.assignment_id = a.id
         WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ?
-          AND a.state = 'succeeded' AND s.scope IN (?, ?) AND s.session_id IS NOT NULL AND ${ordinaryAssignment}
-      `).get(resume.resumeFromAssignmentId, taskId, toolId, resume.scope, resume.previousScope ?? null);
+          AND a.state = 'succeeded' AND s.scope IN (SELECT value FROM json_each(?))
+          AND s.session_id IS NOT NULL AND ${ordinaryAssignment}
+      `).get(resume.resumeFromAssignmentId, taskId, toolId, scopes);
       if (!row) throw new RequestError(400, "续聊来源必须是本任务同一工具已交付的可恢复会话");
       requestedSessionId = String(row.sessionId);
     }
@@ -1208,8 +1218,9 @@ export class Store {
         throw new RequestError(400, "只有沿用已有会话模型并指定档位时才可核对会话模型");
       }
       const state = this.queueSessionState(toolId, target, true);
-      const model = state ? undefined : this.sessionTelemetry(projectId, toolId, resume.scope, target, resume.previousScope)
-        .modelId;
+      const model = state ? undefined : this.sessionTelemetry(
+        projectId, toolId, resume.scope, target, resume.previousScopes,
+      ).modelId;
       if (model !== settings.expectedSessionModelId) {
         throw new RequestError(409, state ? "当前会话仍有派发，请等它结束后核对设置。"
           : "会话模型已变更或无法确认，请重新核对档位。", "SESSION_SETTINGS_CHANGED");
@@ -1277,8 +1288,9 @@ export class Store {
     return { taskId, assignmentId };
   }
 
-  private memorySessionHistory(projectId: string, toolId: string, { scope, previousScope }: SessionScopes, sessionId: string) {
-    const scopes = [scope, previousScope ?? null, forkSessionScope(scope), previousScope ? forkSessionScope(previousScope) : null];
+  private memorySessionHistory(projectId: string, toolId: string, scopeSet: SessionScopes, sessionId: string) {
+    const ordinary = allSessionScopes(scopeSet);
+    const scopes = JSON.stringify([...ordinary, ...ordinary.map(forkSessionScope)]);
     const context = this.db.prepare(`WITH observed AS (
       SELECT json_extract(c.manifest, '$.included') AS included,
         c.delivered_at IS NOT NULL AND r.rowid <= ? AS delivered,
@@ -1287,7 +1299,7 @@ export class Store {
       JOIN assignments a ON a.id = c.assignment_id JOIN tasks t ON t.id = a.task_id
       JOIN assignment_sessions s ON s.assignment_id = a.id
       LEFT JOIN results r ON r.assignment_id = a.id
-      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (?, ?, ?, ?)
+      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (SELECT value FROM json_each(?))
         AND coalesce(s.session_id, a.execution_session_id,
           CASE WHEN s.fork_from_assignment_id IS NULL THEN s.requested_session_id END) = ?
         AND a.rowid < ?
@@ -1299,7 +1311,7 @@ export class Store {
         f.inherited_result_rowid AS resultCutoff, f.inherited_prompt_attempt_order AS attemptCutoff
       FROM session_forks f JOIN assignments a ON a.id = f.attempted_assignment_id
       JOIN assignment_sessions s ON s.assignment_id = a.id JOIN tasks t ON t.id = a.task_id
-      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (?, ?, ?, ?) AND f.branch_session_id = ?
+      WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND f.branch_session_id = ?
       ORDER BY a.rowid DESC LIMIT 1`);
     const history: ContextHistory[] = [];
     const visited = new Set<string>();
@@ -1309,13 +1321,13 @@ export class Store {
     let attemptThrough = Number.MAX_SAFE_INTEGER;
     let attemptBefore: string | null = null;
     while (current && !visited.has(current)) {
-      const observed = context.all(resultThrough, projectId, toolId, ...scopes, current,
+      const observed = context.all(resultThrough, projectId, toolId, scopes, current,
         assignmentBefore, attemptThrough, attemptBefore, attemptBefore);
       for (const row of observed) {
         if (typeof row.included === "string") history.push({ included: JSON.parse(row.included), uncertain: Boolean(row.uncertain) });
       }
       visited.add(current);
-      const parent = ancestor.get(projectId, toolId, ...scopes, current) as
+      const parent = ancestor.get(projectId, toolId, scopes, current) as
         { parentId: string | null; forkRowid: number; resultCutoff: number | null;
           attemptCutoff: number | null; startedAt: string | null } | undefined;
       if (!parent) break;
@@ -1391,7 +1403,10 @@ export class Store {
     `).get(id) as AssignmentSession | undefined;
   }
 
-  private forkRecovery(taskId: string, toolId: string, sourceId: string, { scope, previousScope }: SessionScopes) {
+  private forkRecovery(taskId: string, toolId: string, sourceId: string, scopeSet: SessionScopes) {
+    const ordinary = allSessionScopes(scopeSet);
+    const ordinaryScopes = JSON.stringify(ordinary);
+    const forkScopes = JSON.stringify(ordinary.map(forkSessionScope));
     const candidate = this.db.prepare(`
       SELECT s.requested_session_id AS parentSessionId, s.fork_from_assignment_id AS rootId, (
         SELECT delivered.id FROM assignments delivered
@@ -1399,18 +1414,17 @@ export class Store {
         WHERE delivered.id = CASE WHEN s.fork_from_assignment_id IS NULL THEN s.resume_from_assignment_id
           ELSE s.fork_delivered_from_assignment_id END AND delivered.state = 'succeeded'
           AND delivered.task_id = a.task_id AND delivered.tool_id = a.tool_id
-          AND prior.scope IN (?, ?) AND prior.session_id = s.requested_session_id
+          AND prior.scope IN (SELECT value FROM json_each(?)) AND prior.session_id = s.requested_session_id
       ) AS deliveredFromId
       FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ?
-        AND ((s.fork_from_assignment_id IS NULL AND s.scope IN (?, ?))
-          OR (s.fork_from_assignment_id IS NOT NULL AND s.scope IN (?, ?)))
+        AND ((s.fork_from_assignment_id IS NULL AND s.scope IN (SELECT value FROM json_each(?)))
+          OR (s.fork_from_assignment_id IS NOT NULL AND s.scope IN (SELECT value FROM json_each(?))))
         AND s.requested_session_id IS NOT NULL AND a.cancelled_at IS NULL
         AND ((a.state = 'failed' AND m.failure_stage = 'resuming_session')
           OR (a.state IN ('failed', 'interrupted') AND s.fork_from_assignment_id IS NOT NULL))
-    `).get(scope, previousScope ?? null, sourceId, taskId, toolId, scope, previousScope ?? null,
-      forkSessionScope(scope), previousScope ? forkSessionScope(previousScope) : null) as {
+    `).get(ordinaryScopes, sourceId, taskId, toolId, ordinaryScopes, forkScopes) as {
       parentSessionId: string; rootId: string | null; deliveredFromId: string | null;
     } | undefined;
     if (!candidate) return;
@@ -1420,10 +1434,10 @@ export class Store {
     const first = candidate.rootId ? undefined : this.db.prepare(`
       SELECT a.id AS rootId FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
       JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE a.task_id = ? AND a.tool_id = ? AND s.scope IN (?, ?) AND s.requested_session_id = ?
+      WHERE a.task_id = ? AND a.tool_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND s.requested_session_id = ?
         AND s.fork_from_assignment_id IS NULL AND a.state = 'failed' AND m.failure_stage = 'resuming_session'
       ORDER BY a.rowid LIMIT 1
-    `).get(taskId, toolId, scope, previousScope ?? null, parentSessionId) as { rootId: string } | undefined;
+    `).get(taskId, toolId, ordinaryScopes, parentSessionId) as { rootId: string } | undefined;
     const rootId = candidate.rootId ?? first?.rootId ?? sourceId;
     const active = Boolean(this.db.prepare(`
       SELECT 1 FROM assignment_sessions s JOIN assignments a ON a.id = s.assignment_id
@@ -1462,7 +1476,8 @@ export class Store {
   }
 
   hasLocallyStartedSession(taskId: string, toolId: string, sessionId: string, sourceId: string,
-    { scope, previousScope }: { scope: string; previousScope?: string }) {
+    scopeSet: SessionScopes) {
+    const scopes = JSON.stringify(allSessionScopes(scopeSet));
     return Boolean(this.db.prepare(`
       WITH RECURSIVE ancestry(id) AS (
         SELECT ?
@@ -1471,16 +1486,16 @@ export class Store {
         JOIN assignment_sessions s ON s.assignment_id = ancestry.id
         JOIN assignments current ON current.id = s.assignment_id
         JOIN assignments prior ON prior.id = s.resume_from_assignment_id AND prior.rowid < current.rowid
-        WHERE s.session_id = ? AND s.scope IN (?, ?) AND current.state = 'succeeded'
+        WHERE s.session_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND current.state = 'succeeded'
           AND current.task_id = ? AND current.tool_id = ?
       )
       SELECT 1 FROM ancestry JOIN assignment_sessions s ON s.assignment_id = ancestry.id
       JOIN assignments a ON a.id = s.assignment_id
-      WHERE s.session_id = ? AND s.scope IN (?, ?) AND s.requested_session_id IS NULL
+      WHERE s.session_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND s.requested_session_id IS NULL
         AND a.task_id = ? AND a.tool_id = ? AND a.state = 'succeeded'
       LIMIT 1
-    `).get(sourceId, sessionId, scope, previousScope ?? null, taskId, toolId,
-      sessionId, scope, previousScope ?? null, taskId, toolId));
+    `).get(sourceId, sessionId, scopes, taskId, toolId,
+      sessionId, scopes, taskId, toolId));
   }
 
   claim(trackLaunch = false) {

@@ -9,7 +9,7 @@ let retainDirectory = false;
 
 try {
   const codex = await runTool({
-    command: process.env.WINDROSE_SMOKE_CODEX ?? resolve("node_modules/.bin/codex-acp"),
+    command: process.env.WINDROSE_SMOKE_CODEX ?? resolve("adapters/codex/node_modules/.bin/codex-acp"),
     args: [],
   }, {
     ...toolOptions,

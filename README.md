@@ -99,11 +99,12 @@ pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --
 首版目标为 macOS、Linux，以及通过 WSL 2 运行的 Windows。Linux 和 WSL 2 使用带 `procps` 的环境，供 Windrose 核对工具进程。在 Windows 上，将项目、Node.js 和执行工具都装在同一个 WSL 2 发行版内，并在该环境完成工具登录。Windows 浏览器通过 `http://localhost:4317` 访问，默认使用 WSL 2 的本机端口转发。[Microsoft WSL 网络说明](https://learn.microsoft.com/windows/wsl/networking)
 
 1. 获取项目源码，在目标电脑安装 Node.js 26.9.0 及以上版本（26.x）和 pnpm 10.11.0，然后进入项目目录。
-2. 运行 `pnpm install --frozen-lockfile` 和 `pnpm run build`。各电脑用同一份锁文件安装当前系统的依赖。
-3. 复制 `windrose.example.json` 为 `windrose.local.json`，登记准备使用的工具。示例项目默认指向当前项目目录。可以启动后从「项目管理」添加项目，也可以在配置中登记，相对路径以配置文件所在目录为基准。
-4. 在该电脑完成工具认证。运行 `pnpm start`，打开 `http://127.0.0.1:4317`。
+2. 运行 `pnpm install --frozen-lockfile` 安装核心与前端构建依赖。
+3. 复制 `windrose.example.json` 为 `windrose.local.json`，按该工作机实际需求登记准备使用的工具（如配置了 `review.defaultToolId`、`review.fallbackToolId` 或 `review.toolOverrides`，需与已登记工具一致）。示例项目默认指向当前项目目录，也可启动后从「项目管理」添加项目，相对路径以配置文件所在目录为基准。
+4. 运行 `pnpm tools:install`（按配置自动冻结安装所选的项目管理适配器，也可手动运行 `pnpm --dir adapters/codex install --frozen-lockfile` 或 `pnpm --dir adapters/claude install --frozen-lockfile`）并执行 `pnpm run build`。
+5. 在该电脑完成工具认证。运行 `pnpm start`，打开 `http://127.0.0.1:4317`。
 
-Codex 和 Claude Agent 使用项目依赖提供的 ACP 适配器。Claude Code 的认证在工作机完成，可使用 `pnpm exec claude-agent-acp --cli auth login` 走原生登录流程，或为工作机配置用户自己的 `ANTHROPIC_API_KEY`。Hermes 使用当前电脑安装的 `hermes-acp`。SQLite 默认写入 `var/windrose.sqlite`。实际配置、任务数据库和工具凭据由每台工作机单独管理。
+Codex 和 Claude Agent 使用各自独立的项目适配器包（`adapters/codex` 与 `adapters/claude`），每台工作机只需安装自己用到的适配器。Claude Code 的认证在工作机完成，可使用 `pnpm --dir adapters/claude exec claude-agent-acp --cli auth login` 走原生登录流程，或为工作机配置用户自己的 `ANTHROPIC_API_KEY`。Hermes 使用当前电脑安装的 `hermes-acp`。SQLite 默认写入 `var/windrose.sqlite`。实际配置、任务数据库和工具凭据由每台工作机单独管理。
 
 ### Claude 订阅使用说明
 
@@ -121,7 +122,7 @@ Windrose 按个人自用设计，同一所有者管理自己的多台工作机�
 ## 从 Tessera 升级
 
 1. 等任务空闲并停止旧工作机服务。备份旧配置与任务数据库。SQLite 若仍有 `-wal` 文件，请使用 SQLite 的 `.backup`，或连同数据库及其边车文件一起备份。
-2. 更新源码，运行 `pnpm install --frozen-lockfile` 和 `pnpm run build`。保留原配置内容，可将 `tessera.local.json` 改为 `windrose.local.json`，并同步工作机服务中的 `WINDROSE_CONFIG` 和脚本路径。新配置不存在时，`pnpm start` 仍会读取同目录的旧配置。
+2. 更新源码，若工作机配置仍使用早期根目录适配器路径（`./node_modules/.bin/codex-acp` 或 `./node_modules/.bin/claude-agent-acp`），将其更新为 `./adapters/codex/node_modules/.bin/codex-acp` 或 `./adapters/claude/node_modules/.bin/claude-agent-acp`，并在 `tools[].previousLaunchPaths` 中登记新到旧的绝对路径映射（单次迁移填映射对象，多次迁移填映射对象数组）。随后运行 `pnpm install --frozen-lockfile`、`pnpm tools:install` 和 `pnpm run build`。保留原配置内容，可将 `tessera.local.json` 改为 `windrose.local.json`，并同步工作机服务中的 `WINDROSE_CONFIG` 和脚本路径。新配置不存在时，`pnpm start` 仍会读取同目录的旧配置。
 3. **保留 `databasePath` 和现有项目 ID。** 即使数据库文件名还是 `tessera.sqlite`，也会继续读取原任务、派发、结果及命令回执。如果移动了配置目录，核对数据库的实际路径。不要用示例配置覆盖旧配置。
 4. 若项目工作目录移动，更新 `projects[].cwd` 及受影响的工具路径，并把移动前的绝对路径填到该项目的 `previousCwd`。仅在旧路径已不存在，或仍指向同一项目时匹配旧会话。工具启动路径也变更时，用 `tools[].previousLaunchPaths` 逐项登记「当前绝对路径: 原绝对路径」，例如适配器可执行文件或覆盖文件。相对工具命令以配置目录解析，映射键填写解析后的路径。仅映射仍使用同一工具账号与档案的文件移动，切换账号、档案、环境或非路径参数时不能沿用旧会话。若此前已将数据库中的项目 ID 改名，可用 `previousId` 填旧 ID，使老浏览器的 pending 请求仍能指向该项目。单独修改配置 ID 不会迁移数据库。
 5. 启动工作机后检查原任务、派发与回执。保留原浏览器地址，包括协议、主机和端口。关闭旧页面后在同一浏览器重新打开，核对页面中的旧待提交请求。启用了公网入口时，按该入口的部署说明同步升级两端。
@@ -162,14 +163,15 @@ Windrose 按个人自用设计，同一所有者管理自己的多台工作机�
 
 ## 验证
 
-- `pnpm test` 运行本地测试。
+- `pnpm test` 运行本地测试（仅依赖核心安装及模拟工具，无需安装真实适配器）。
 - 首次执行 `pnpm exec playwright install chromium --only-shell`，之后用 `pnpm run test:browser` 验证工作机选机布局和派发恢复。测试用生产前端、临时 SQLite 和受控执行器，在回环地址运行。
-- `pnpm run smoke:workstation` 通过本机 HTTP 派给 Codex 并交给 Hermes，验证重复请求、交接来源和重开服务后能查回结果。使用临时目录和 SQLite。
-- `pnpm run smoke:workstation --materials` 在临时项目验证 Codex 报告差异、Hermes 根据固定材料复审，以及重开服务后将复审结果和原材料交回 Codex。
-- `pnpm run smoke:workstation codex --image` 使用生成的随机色块检查模型实际识图。加 `--model <模型 ID>` 可验证指定的会话模型。实测结论只覆盖该次隔离项目、工具配置和输入模态。
-- `pnpm run smoke:workstation claude --resume` 验证 Claude 真实派发、结果入库，以及重开工作机服务后续接同一会话。
-- `pnpm run smoke:workstation deepseek` 或 `pnpm run smoke:workstation antigravity` 验证该工具的真实答复能通过 HTTP 入库。可用 `WINDROSE_CONFIG` 读取本机工具配置，或通过 `WINDROSE_SMOKE_CODEX`、`WINDROSE_SMOKE_HERMES`、`WINDROSE_SMOKE_DEEPSEEK`、`WINDROSE_SMOKE_ANTIGRAVITY` 覆盖对应工具路径。
-- `pnpm run smoke:tools` 仅验证 Codex 和 Hermes 的 ACP 调用，便于隔离定位工具问题。
+- 以下真实工具冒烟需先在当前工作机安装并认证对应适配器（例如运行 `pnpm tools:install` 或 `pnpm --dir adapters/codex install --frozen-lockfile` / `pnpm --dir adapters/claude install --frozen-lockfile`）：
+  - `pnpm run smoke:workstation` 通过本机 HTTP 派给 Codex 并交给 Hermes，验证重复请求、交接来源和重开服务后能查回结果。使用临时目录和 SQLite。
+  - `pnpm run smoke:workstation --materials` 在临时项目验证 Codex 报告差异、Hermes 根据固定材料复审，以及重开服务后将复审结果和原材料交回 Codex。
+  - `pnpm run smoke:workstation codex --image` 使用生成的随机色块检查模型实际识图。加 `--model <模型 ID>` 可验证指定的会话模型。实测结论只覆盖该次隔离项目、工具配置和输入模态。
+  - `pnpm run smoke:workstation claude --resume` 验证 Claude 真实派发、结果入库，以及重开工作机服务后续接同一会话。
+  - `pnpm run smoke:workstation deepseek` 或 `pnpm run smoke:workstation antigravity` 验证该工具的真实答复能通过 HTTP 入库。可用 `WINDROSE_CONFIG` 读取本机工具配置，或通过 `WINDROSE_SMOKE_CODEX`、`WINDROSE_SMOKE_HERMES`、`WINDROSE_SMOKE_DEEPSEEK`、`WINDROSE_SMOKE_ANTIGRAVITY`、`WINDROSE_SMOKE_CLAUDE` 覆盖对应工具路径。
+  - `pnpm run smoke:tools` 仅验证 Codex 和 Hermes 的 ACP 调用，便于隔离定位工具问题。
 
 [架构与目录](docs/architecture.md) · [接口和状态](docs/workstation-service.md) · [发展路线图与双工作机远程验收](docs/roadmap.md)
 

@@ -4883,6 +4883,92 @@ test("工具安装目录和覆盖文件改名后，项目 cwd 不变时仍可续
   }
 });
 
+test("项目目录迁移后再拆分工具路径，且支持连续多次工具路径迁移而不丢历史会话", async t => {
+  const config = await fixture(t);
+  const location = config.projects[0]!.cwd;
+  const cwd1 = join(location, "proj-old");
+  const cwd2 = join(location, "proj-new");
+  const cmd0 = join(location, "legacy/node_modules/.bin/codex-acp");
+  const cmd1 = join(location, "root/node_modules/.bin/codex-acp");
+  const cmd2 = join(location, "root/adapters/codex/node_modules/.bin/codex-acp");
+  await mkdir(cwd1);
+  for (const bin of [cmd0, cmd1, cmd2]) {
+    await mkdir(dirname(bin), { recursive: true });
+    await symlink(process.execPath, bin);
+  }
+  const project = { ...config.projects[0]!, cwd: cwd1 };
+  const baseTool = { id: "codex", name: "Codex", command: cmd0, args: [] };
+
+  // Step 1: session created at (cwd1, cmd0).
+  config.projects = [project];
+  config.tools = [baseTool];
+  const step1 = await launch(config, { execute: async () => ({ text: "最旧答复", sessionId: "session-v0" }) });
+  let firstTask;
+  try {
+    const response = await step1.request("/api/tasks", {
+      projectId: project.id, toolId: "codex", instruction: "初始任务",
+    }, "stack-v0");
+    assert.equal(response.status, 201);
+    firstTask = await response.json();
+    await readState(step1, firstTask.taskId, 0, "succeeded");
+  } finally {
+    await step1.close();
+  }
+
+  // Step 2: move project cwd1 -> cwd2 and tool cmd0 -> cmd1, then create a second session at (cwd2, cmd1).
+  await rename(cwd1, cwd2);
+  config.projects = [{ ...project, cwd: cwd2, previousCwd: cwd1 }];
+  config.tools = [{ ...baseTool, command: cmd1, previousLaunchPaths: { [cmd1]: cmd0 } }];
+  const step2 = await launch(config, { execute: async () => ({ text: "中间答复", sessionId: "session-v1" }) });
+  let secondTask;
+  try {
+    const response = await step2.request("/api/tasks", {
+      projectId: project.id, toolId: "codex", instruction: "搬目录后任务",
+    }, "stack-v1");
+    assert.equal(response.status, 201);
+    secondTask = await response.json();
+    await readState(step2, secondTask.taskId, 0, "succeeded");
+  } finally {
+    await step2.close();
+  }
+
+  // Step 3: Phase 0A splits adapter to cmd2 with chained previousLaunchPaths snapshots.
+  const filename = join(location, "windrose.stacked.json");
+  await writeFile(filename, JSON.stringify({
+    ...config,
+    port: 4317,
+    tools: [{ ...baseTool, command: cmd2, previousLaunchPaths: [] }],
+  }));
+  assert.throws(() => loadConfig(filename), /previousLaunchPaths/);
+  await writeFile(filename, JSON.stringify({
+    ...config,
+    port: 4317,
+    tools: [{ ...baseTool, command: cmd2, previousLaunchPaths: [{ [cmd2]: cmd1 }, { [cmd2]: cmd0 }] }],
+  }));
+  const loaded = loadConfig(filename);
+  const step3 = await launch({ ...config, tools: loaded.tools }, {
+    execute: async (_tool, options) => ({ text: `续聊-${options.resume?.sessionId}`, sessionId: options.resume?.sessionId }),
+  });
+  try {
+    for (const [sessionId, expectedPreview, task] of [
+      ["session-v0", "最旧答复", firstTask],
+      ["session-v1", "中间答复", secondTask],
+    ] as const) {
+      const preview = await step3.request(`/api/sessions/preview?projectId=${project.id}&toolId=codex&sessionId=${sessionId}`);
+      assert.equal(preview.status, 200);
+      assert.equal((await preview.json()).preview.text, expectedPreview);
+      const resumed = await step3.request(`/api/tasks/${task.taskId}/assignments`, {
+        toolId: "codex", instruction: "升级后续聊", resumeFromAssignmentId: task.assignmentId,
+      }, `resume-${sessionId}`);
+      assert.equal(resumed.status, 201);
+      const result = await readState(step3, task.taskId, 1, "succeeded");
+      assert.equal(result.result.text, `续聊-${sessionId}`);
+    }
+  } finally {
+    await step3.close();
+  }
+});
+
 test("旧默认配置保留数据库路径，适用于从未迁移配置的工作机", async t => {
   const config = await fixture(t);
   const directory = dirname(config.databasePath);
