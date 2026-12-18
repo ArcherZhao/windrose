@@ -105,6 +105,15 @@ pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --
 
 Codex 和 Claude Agent 使用项目依赖提供的 ACP 适配器。Claude Code 的认证在工作机完成，可使用 `pnpm exec claude-agent-acp --cli auth login` 走原生登录流程，或为工作机配置用户自己的 `ANTHROPIC_API_KEY`。Hermes 使用当前电脑安装的 `hermes-acp`。SQLite 默认写入 `var/windrose.sqlite`。实际配置、任务数据库和工具凭据由每台工作机单独管理。
 
+### Claude 订阅使用说明
+
+Windrose 按个人自用设计，同一所有者管理自己的多台工作机。使用 Claude Pro、Max 等订阅登录时，遵守以下约定：
+
+- **只用官方程序登录。** Windrose 通过 ACP 适配器启动 Claude Agent SDK 自带的官方 Claude Code，不读取、保存或转发 Claude.ai 的登录凭据。请用上面的原生登录命令在工作机上登录，不要从 `~/.claude` 等位置取出令牌给其他程序使用。
+- **订阅只给自己的任务用。** 邀请码和跨机派单只用于自己的工作机。不要让他人通过派单使用你的订阅。多人使用时，每人使用自己的工作机和自己的账号，或各自配置 API Key。
+- **注意用量。** 订阅额度按个人日常使用设计。长时间无人值守或大批量自动派单可能触及限额，这类场景建议改用 `ANTHROPIC_API_KEY`。
+- 规则以 Anthropic 官方条款为准，见 [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance) 和 [Agent SDK 概览](https://code.claude.com/docs/en/agent-sdk/overview)。
+
 每个项目保留一个主工作目录 `cwd`。配置项目可附加 `"additionalDirectories": ["../shared", "../docs"]`，相对路径以配置文件所在目录为基准。网页登记的项目可在「项目管理」添加或编辑额外目录，每行填一个工作机上的绝对路径。支持额外目录的 ACP 工具会在新建和恢复会话时收到完整列表。
 
 示例配置也包含 DeepSeek Harness 与 Antigravity。安装、授权和验证方法见[额外工具接入](docs/extra-tools.md)。
