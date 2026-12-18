@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
-import { darwinEnvironment, executionTokenVariable, managedProcesses, assessExecution, stopAttributedProcess, checkKnownExecution, listing, startedBefore, type ManagedProcess } from "./managed-execution.ts";
+import { darwinEnvironment, executionTokenVariable, managedProcesses, assessExecution, stopAttributedProcess, checkKnownExecution, listing, startedBefore, supportsManagedProcessIdentity, verifyProcessReader, createScanCoalescer, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 
 test("Darwin 进程环境由 argc 划分，不把伪装成环境变量的命令参数算入", () => {
   const argc = Buffer.alloc(4);
@@ -20,7 +20,7 @@ test("Darwin 进程环境由 argc 划分，不把伪装成环境变量的命令�
 });
 
 test("只停止已核验归属且进程身份仍一致的测试子进程", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26,
+  skip: !supportsManagedProcessIdentity(),
 }, async t => {
   const owner = randomUUID();
   const otherOwner = randomUUID();
@@ -298,7 +298,7 @@ test("返回身份失败的标记证据仍保存，重新读取换组身份不�
 });
 
 test("冲突的真实执行标记清除后，同一存活 PID 仍是阻塞证据", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26 ||
+  skip: !supportsManagedProcessIdentity() ||
     spawnSync("python3", ["--version"], { stdio: "ignore", timeout: 1000 }).status !== 0,
   timeout: 8_000,
 }, async t => {
@@ -353,7 +353,7 @@ test("定点组枚举发现的活成员即使换组也保留线索，混合组�
 });
 
 test("真实无标记子进程原组长退出后换组，仍保留阻塞身份", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26,
+  skip: !supportsManagedProcessIdentity(),
   timeout: 8_000,
 }, async t => {
   const token = randomUUID();
@@ -426,7 +426,7 @@ test("真实无标记子进程原组长退出后换组，仍保留阻塞身份",
 });
 
 test("macOS 仅有僵尸进程的自领组无需等待父进程回收", {
-  skip: process.platform !== "darwin" || Number(process.versions.node.split(".")[0]) < 26,
+  skip: process.platform !== "darwin" || !supportsManagedProcessIdentity(),
   timeout: 8_000,
 }, async t => {
   const script = String.raw`
@@ -538,7 +538,7 @@ test("早于组长、但晚于本轮根进程启动的同组成员仍属于本�
 });
 
 test("组长存活时，较早启动、后加入该组的无标记成员可获得停止权限", {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform) ||
+  skip: !supportsManagedProcessIdentity() ||
     spawnSync("perl", ["-e", "1"]).status !== 0,
   timeout: 10_000,
 }, async t => {
@@ -693,4 +693,76 @@ test("历史 PID 被无关的非组长僵尸复用时，不把它所在的组纳
   const assessed = assessExecution({ ...execution, rootIdentity: linuxRoot }, { ...rootReused, exited: new Set([root.pid]) });
   assert.equal(assessed.presence, "absent");
   assert.ok(!assessed.observedProcesses.some(item => item.pid === unrelatedLeader.pid));
+});
+
+test("macOS 进程核验要求 Node 26.9.0+，启动自检在 FFI 不可用或读回异常时直接报错", async () => {
+  assert.equal(supportsManagedProcessIdentity("26.0.0", "darwin"), false);
+  assert.equal(supportsManagedProcessIdentity("26.8.9", "darwin"), false);
+  assert.equal(supportsManagedProcessIdentity("26.9.0", "darwin"), true);
+  assert.equal(supportsManagedProcessIdentity("27.0.0", "darwin"), true);
+  assert.equal(supportsManagedProcessIdentity("26.0.0", "linux"), true);
+  assert.equal(supportsManagedProcessIdentity("25.9.0", "linux"), false);
+  assert.equal(supportsManagedProcessIdentity("26.14.0", "win32"), false);
+
+  await assert.rejects(() => verifyProcessReader({ platform: "darwin", nodeVersion: "26.0.0" }), /Node\.js 26\.9\.0/);
+  await assert.rejects(() => verifyProcessReader({ platform: "darwin", nodeVersion: "26.8.0" }), /Node\.js 26\.9\.0/);
+  await assert.rejects(() => verifyProcessReader({
+    platform: "darwin",
+    nodeVersion: "26.14.0",
+    loadReader: async () => { throw new Error("No such built-in module: node:ffi"); },
+  }), /node:ffi/);
+  await assert.rejects(() => verifyProcessReader({
+    platform: "darwin",
+    nodeVersion: "26.14.0",
+    loadReader: async () => ({
+      boot: "boot",
+      identity: () => ({ pid: process.pid, group: process.pid, started: "u:1", boot: "boot", uid: -1, effectiveUid: -1, zombie: false }),
+      environment: () => Buffer.from("A=1\0"),
+    }),
+  }), /node:ffi/);
+  await assert.rejects(() => verifyProcessReader({ platform: "win32", nodeVersion: "26.14.0" }), /仅支持 macOS 与 Linux/);
+
+  if (supportsManagedProcessIdentity()) {
+    await verifyProcessReader();
+  }
+});
+
+test("并发进程盘点会合并为单次批次扫描，顺序两次确认保持独立扫描", async () => {
+  const calls: Array<{ tokens: readonly string[]; pids: Array<number | null> }> = [];
+  const gates: Array<ReturnType<typeof Promise.withResolvers<ManagedSnapshot>>> = [];
+  const emptySnapshot = (): ManagedSnapshot => ({ matches: new Map(), identities: new Map(), unreadable: new Set() });
+  const coalesced = createScanCoalescer(async (tokens, executions = []) => {
+    calls.push({ tokens, pids: executions.map(item => item.pid) });
+    const gate = Promise.withResolvers<ManagedSnapshot>();
+    gates.push(gate);
+    return gate.promise;
+  });
+
+  const first = coalesced(["t1"], [{ pid: 101, executionToken: "t1" }]);
+  assert.equal(calls.length, 1);
+
+  const aborted = new AbortController();
+  const second = coalesced(["t2"], [{ pid: 102, executionToken: "t2" }]);
+  const third = coalesced(["t3"], [{ pid: 103, executionToken: "t3" }], aborted.signal);
+  const fourth = coalesced(["t2", "t4"], [{ pid: 104, executionToken: "t4" }]);
+  aborted.abort(new Error("caller aborted"));
+  await assert.rejects(third, /caller aborted/);
+  assert.equal(calls.length, 1);
+
+  const snap1 = emptySnapshot();
+  gates[0].resolve(snap1);
+  assert.equal(await first, snap1);
+
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1], { tokens: ["t2", "t4"], pids: [102, 104] });
+  const snap2 = emptySnapshot();
+  gates[1].resolve(snap2);
+  assert.deepEqual(await Promise.all([second, fourth]), [snap2, snap2]);
+
+  // Sequential confirming scan after the first settles must trigger a new independent scan.
+  const confirm = coalesced(["t1"], [{ pid: 101, executionToken: "t1" }]);
+  assert.equal(calls.length, 3);
+  const snap3 = emptySnapshot();
+  gates[2].resolve(snap3);
+  assert.equal(await confirm, snap3);
 });

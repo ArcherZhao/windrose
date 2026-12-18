@@ -98,7 +98,7 @@ pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --
 
 首版目标为 macOS、Linux，以及通过 WSL 2 运行的 Windows。Linux 和 WSL 2 使用带 `procps` 的环境，供 Windrose 核对工具进程。在 Windows 上，将项目、Node.js 和执行工具都装在同一个 WSL 2 发行版内，并在该环境完成工具登录。Windows 浏览器通过 `http://localhost:4317` 访问，默认使用 WSL 2 的本机端口转发。[Microsoft WSL 网络说明](https://learn.microsoft.com/windows/wsl/networking)
 
-1. 获取项目源码，在目标电脑安装 Node.js 26 和 pnpm 10.11.0，然后进入项目目录。
+1. 获取项目源码，在目标电脑安装 Node.js 26.9.0 及以上版本（26.x）和 pnpm 10.11.0，然后进入项目目录。
 2. 运行 `pnpm install --frozen-lockfile` 和 `pnpm run build`。各电脑用同一份锁文件安装当前系统的依赖。
 3. 复制 `windrose.example.json` 为 `windrose.local.json`，登记准备使用的工具。示例项目默认指向当前项目目录。可以启动后从「项目管理」添加项目，也可以在配置中登记，相对路径以配置文件所在目录为基准。
 4. 在该电脑完成工具认证。运行 `pnpm start`，打开 `http://127.0.0.1:4317`。
@@ -154,7 +154,7 @@ Windrose 按个人自用设计，同一所有者管理自己的多台工作机�
 
 ## 本地开发
 
-用 Node.js 26 安装依赖并准备 `windrose.local.json` 后，运行 `pnpm dev`，打开 `http://127.0.0.1:5173`。保存前端 CSS 或 React 组件即可看到更新，无需预先构建。修改后端代码或工作机配置后，重启 `pnpm dev`。
+用 Node.js 26.9.0+ 安装依赖并准备 `windrose.local.json` 后，运行 `pnpm dev`，打开 `http://127.0.0.1:5173`。保存前端 CSS 或 React 组件即可看到更新，无需预先构建。修改后端代码或工作机配置后，重启 `pnpm dev`。
 
 开发服务只监听本机。文件数据库与显式配置的派生索引使用 `.dev` 后缀，默认派生索引从实际开发数据库路径生成。可写记忆根同样使用 `.dev` 后缀。只读开发实例可以查看配置的记忆根。
 

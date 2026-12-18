@@ -1851,3 +1851,70 @@ test("快速模式档位已读到但当前值未知时明确显示由工具决�
   await speed.selectOption("off");
   await expect(trigger).toHaveAccessibleName(/快速模式 关闭/);
 });
+
+test("恢复已有会话草稿时，目标会话不在首页或列表失败可在发送区直接重试和加载更多", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("button", { name: "派发选项" }).click();
+  await page.getByRole("checkbox", { name: "保留派发设置" }).check();
+  await page.keyboard.press("Escape");
+  await input(page).fill("需要从第二页恢复已有会话");
+  let phase = "save";
+  await page.route("**/api/sessions?**", route => {
+    const cursor = new URL(route.request().url()).searchParams.get("cursor");
+    if (phase === "save") {
+      return route.fulfill({ json: { sessions: [{ sessionId: "session-page-2", title: "第二页会话" }] } });
+    }
+    if (phase === "fail") {
+      phase = "paged";
+      return route.fulfill({ status: 502, json: { error: "会话列表暂时不可用" } });
+    }
+    if (cursor === "page-2") {
+      return route.fulfill({ json: { sessions: [{ sessionId: "session-page-2", title: "第二页会话" }] } });
+    }
+    return route.fulfill({ json: {
+      sessions: [{ sessionId: "session-page-1", title: "首页会话" }],
+      nextCursor: "page-2",
+    } });
+  });
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("session-page-2");
+  await page.keyboard.press("Escape");
+  await expect.poll(() => page.evaluate(async () => {
+    return await new Promise<boolean>((resolve, reject) => {
+      const request = indexedDB.open("windrose-text-drafts", 1);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const saved = db.transaction("drafts").objectStore("drafts").get('windrose.dispatch-draft.v2.["project","browser"]');
+        saved.onsuccess = () => { db.close(); resolve(saved.result?.some(item => item.dispatch.sessionId === "session-page-2") === true); };
+        saved.onerror = () => { db.close(); reject(saved.error); };
+      };
+    });
+  })).toBe(true);
+
+  phase = "fail";
+  await page.reload();
+  await page.getByRole("button", { name: "派发选项" }).click();
+  const saved = page.locator(".pwa-draft-version").filter({ hasText: "需要从第二页恢复已有会话" });
+  await saved.getByRole("button", { name: "恢复", exact: true }).click();
+  await page.keyboard.press("Escape");
+
+  const resume = page.getByRole("button", { name: "发送消息", exact: true });
+  await expect(resume).toBeDisabled();
+  await expect(page.locator(".composer-input-note")).toContainText("无法读取已有会话：会话列表暂时不可用");
+  await page.getByRole("button", { name: "重试", exact: true }).click();
+
+  await expect(resume).toBeDisabled();
+  await expect(page.locator(".composer-input-note")).toContainText("当前列表未显示原会话");
+  await page.getByRole("button", { name: "加载更多", exact: true }).click();
+
+  await expect(resume).toBeEnabled();
+  await expect(page.locator(".composer-input-note")).toHaveCount(0);
+  const posted = page.waitForResponse(response => response.request().method() === "POST" &&
+    isBoundRequest(response.url(), "/api/tasks"));
+  await resume.click();
+  const dispatched = await posted;
+  expect(dispatched.status()).toBe(201);
+  expect(dispatched.request().postDataJSON()).toMatchObject({ sessionId: "session-page-2" });
+});

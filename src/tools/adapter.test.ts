@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { discoverToolDirectories, listToolSessions, readToolSettings, runTool, toolLaunchIdentity, UnconfirmedExitError,
   type ResumeFailureDiagnostic, type ToolActivity } from "./adapter.ts";
 import { readHermesSessions } from "./hermes-sessions.ts";
+import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
 import { identifyProjectDirectory } from "./working-directory.ts";
 
@@ -1454,7 +1455,7 @@ test("requires review when a still-attributable descendant detached from the too
 });
 
 test("明确停止时已确认的脱组无标记子进程也被终止", {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform),
+  skip: !supportsManagedProcessIdentity(),
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-stop-"));
   const pidFile = join(directory, "pid");
@@ -1476,7 +1477,7 @@ test("明确停止时已确认的脱组无标记子进程也被终止", {
 });
 
 test("超时先保存停止意图，再按停止处理已确认的脱组子进程", {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform),
+  skip: !supportsManagedProcessIdentity(),
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-timeout-"));
   const pidFile = join(directory, "pid");
@@ -1517,7 +1518,7 @@ test("等待保存超时停止意图期间不再发送正文，也不会成功�
 });
 
 test("停止证据写入失败时保留完整证据并移交待核对", {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform),
+  skip: !supportsManagedProcessIdentity(),
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-observation-"));
   const pidFile = join(directory, "pid");
@@ -1550,7 +1551,7 @@ test("同组已确认子进程不再保留执行标记时仍可正常清理", as
 });
 
 test("停止期间新发现的真实子进程仍先获得 TERM 退出机会", {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform),
+  skip: !supportsManagedProcessIdentity(),
   timeout: 6_000,
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "windrose-adapter-late-stop-"));
@@ -1591,7 +1592,7 @@ test("停止期间新发现的真实子进程仍先获得 TERM 退出机会", {
 });
 
 for (const scanDelay of [100, 5000]) test(`进程扫描失败或超时(${scanDelay}ms)也按时间预算升级停止信号并进入待核对`, {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform),
+  skip: !supportsManagedProcessIdentity(),
   timeout: 9_000,
 }, async () => {
   const script = `

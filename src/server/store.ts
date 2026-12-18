@@ -759,10 +759,11 @@ export class Store {
         if (bodyIds.length > taskBodiesLimit) bodyIds.pop();
       }
       const bodies = includeBodies ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
-      const taskRevision = this.taskRevision(taskId);
+      const { revision: taskRevision, resumeRevision } = this.taskVersionNumbers(taskId);
       return {
         ...task, canArchive: task.lifecycle === "active" && this.taskCanArchive(taskId),
-        taskRevision, version: taskVersionToken(taskId, taskRevision), resumeVersion: this.resumeVersion(taskId), ...(compact ? { view: "compact" as const } : {}),
+        taskRevision, version: taskVersionToken(taskId, taskRevision),
+        resumeVersion: taskVersionToken(taskId, resumeRevision), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
@@ -822,9 +823,14 @@ export class Store {
   }
 
   resumeVersion(taskId: string) {
-    const row = this.db.prepare(`SELECT coalesce(v.revision, 0) - t.title_revision AS revision
+    return taskVersionToken(taskId, this.taskVersionNumbers(taskId).resumeRevision);
+  }
+
+  private taskVersionNumbers(taskId: string) {
+    const row = this.db.prepare(`SELECT coalesce(v.revision, 0) AS revision, t.title_revision AS titleRevision
       FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ?`).get(taskId);
-    return taskVersionToken(taskId, Number(row?.revision ?? 0));
+    const revision = Number(row?.revision ?? 0);
+    return { revision, resumeRevision: revision - Number(row?.titleRevision ?? 0) };
   }
 
   private taskRevision(taskId: string) {

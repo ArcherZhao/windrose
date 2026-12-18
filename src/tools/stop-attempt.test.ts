@@ -3,11 +3,11 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { readManagedProcess, stopGraceMs } from "./managed-execution.ts";
+import { readManagedProcess, stopGraceMs, supportsManagedProcessIdentity } from "./managed-execution.ts";
 import { createStopAttempt } from "./stop-attempt.ts";
 
 test("晚发现的真实目标独立获得 TERM 退出窗口", {
-  skip: Number(process.versions.node.split(".")[0]) < 26 || !["darwin", "linux"].includes(process.platform),
+  skip: !supportsManagedProcessIdentity(),
   timeout: 6_000,
 }, async t => {
   async function child(exitOnTerm: boolean) {

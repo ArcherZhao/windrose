@@ -3,9 +3,17 @@ import { readdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual, promisify } from "node:util";
 
 export const executionTokenVariable = "WINDROSE_EXECUTION_TOKEN";
+const executionTokenPrefix = Buffer.from(`${executionTokenVariable}=`);
 export const stopGraceMs = 500;
 export const stopCleanupBudgetMs = 3000;
 const listProcesses = promisify(execFile);
+
+export function supportsManagedProcessIdentity(nodeVersion = process.versions.node, platform = process.platform) {
+  const [major = 0, minor = 0] = nodeVersion.split(".").map(Number);
+  if (platform === "linux") return major >= 26;
+  if (platform === "darwin") return major > 26 || (major === 26 && minor >= 9);
+  return false;
+}
 
 export type ManagedProcess = { pid: number; group: number; started: string; boot?: string; parent?: number; session?: number; uid?: number; effectiveUid?: number; blockingOnly?: true; confirmedOwner?: true; ledGroup?: true; unresolved?: true; exitedGroupLeader?: true };
 type ProcessListing = { pid: number; parent: number; group: number; uid: number; zombie: boolean; session?: number };
@@ -241,10 +249,51 @@ const linuxReader = {
 };
 let darwinReader: ReturnType<typeof loadDarwinReader> | undefined;
 
+type ProcessReader = {
+  boot?: string;
+  identity(pid: number): ReadIdentity;
+  environment(pid: number): Buffer;
+};
+
 function processReader() {
   if (process.platform === "darwin") return darwinReader ??= loadDarwinReader();
   if (process.platform === "linux") return Promise.resolve(linuxReader);
   throw new Error("工作机平台无法核对进程归属");
+}
+
+export async function verifyProcessReader({
+  platform = process.platform,
+  nodeVersion = process.versions.node,
+  loadReader = processReader,
+}: {
+  platform?: NodeJS.Platform;
+  nodeVersion?: string;
+  loadReader?: () => Promise<ProcessReader>;
+} = {}) {
+  if (platform !== "darwin" && platform !== "linux") {
+    throw new Error(`工作机仅支持 macOS 与 Linux 平台（当前为 ${platform}）`);
+  }
+  if (!supportsManagedProcessIdentity(nodeVersion, platform)) {
+    throw new Error(platform === "darwin"
+      ? `macOS 进程核验需要 Node.js 26.9.0 及以上版本（当前为 ${nodeVersion}）`
+      : `Linux 进程核验需要 Node.js 26 及以上版本（当前为 ${nodeVersion}）`);
+  }
+  try {
+    const reader = await loadReader();
+    const self = reader.identity(process.pid);
+    if (self.zombie || self.pid !== process.pid || !self.boot || !identityScheme(self) ||
+      self.uid !== process.getuid?.() || self.effectiveUid !== process.geteuid?.()) {
+      throw new Error("工作机自身进程身份核验结果无效");
+    }
+    if (platform === "darwin") {
+      const environment = reader.environment(process.pid);
+      if (!Buffer.isBuffer(environment)) throw new Error("工作机自身进程环境读取结果无效");
+    }
+  } catch (error) {
+    throw new Error(platform === "darwin"
+      ? "工作机启动失败：macOS 进程核验需要启用 node:ffi（请使用 Node.js 26.9.0 及以上版本，且不要传入 --no-experimental-ffi）"
+      : "工作机启动失败：无法读取 Linux /proc 进程身份信息", { cause: error });
+  }
 }
 
 export async function readManagedProcess(pid: number): Promise<ManagedProcess | undefined> {
@@ -255,6 +304,7 @@ export async function readManagedProcess(pid: number): Promise<ManagedProcess | 
 }
 
 function matchedToken(environment: Buffer, tokens: ReadonlySet<string>) {
+  if (!environment.includes(executionTokenPrefix)) return;
   const prefix = executionTokenVariable + "=";
   const matches = new Set<string>();
   let count = 0;
@@ -356,7 +406,7 @@ function indexListing(processes: ManagedSnapshot["processes"]): RelationIndex {
   return { children, members };
 }
 
-export async function managedProcesses(tokens: readonly string[], executions: readonly ExecutionIdentity[] = [],
+async function runManagedProcesses(tokens: readonly string[], executions: readonly ExecutionIdentity[] = [],
   signal?: AbortSignal, deadline = performance.now() + 1500): Promise<ManagedSnapshot> {
   function checkDeadline() {
     signal?.throwIfAborted();
@@ -571,6 +621,124 @@ export async function managedProcesses(tokens: readonly string[], executions: re
   snapshot.relations = relations;
   return snapshot;
 }
+
+type ProcessScanner = (tokens: readonly string[], executions?: readonly ExecutionIdentity[],
+  signal?: AbortSignal, deadline?: number) => Promise<ManagedSnapshot>;
+
+/**
+ * Coalesces concurrent scans arriving while an earlier scan is in flight into one shared batch.
+ * Sequential scans never share a snapshot, preserving independent consecutive-absent checks.
+ */
+export function createScanCoalescer(scan: ProcessScanner): ProcessScanner {
+  type PendingScan = {
+    tokens: readonly string[];
+    executions: readonly ExecutionIdentity[];
+    signal?: AbortSignal;
+    deadline: number;
+    settled: boolean;
+    resolve(snapshot: ManagedSnapshot): void;
+    reject(error: unknown): void;
+    cleanup(): void;
+  };
+  let inFlight = false;
+  const queued: PendingScan[] = [];
+
+  function runBatch(batch: PendingScan[]) {
+    inFlight = true;
+    const active = batch.filter(item => !item.settled && !item.signal?.aborted && performance.now() < item.deadline);
+    for (const item of batch) {
+      if (!active.includes(item) && !item.settled) {
+        item.settled = true;
+        item.cleanup();
+        item.reject(item.signal?.aborted ? item.signal.reason : new Error("进程核验超时"));
+      }
+    }
+    if (!active.length) {
+      inFlight = false;
+      drain();
+      return;
+    }
+    const tokens = [...new Set(active.flatMap(item => item.tokens))];
+    const executions = active.flatMap(item => item.executions);
+    const deadline = Math.min(...active.map(item => item.deadline));
+    let controller: AbortController | undefined;
+    const abortListeners: Array<() => void> = [];
+    if (active.every(item => item.signal)) {
+      controller = new AbortController();
+      for (const item of active) {
+        const onAbort = () => {
+          if (active.every(entry => entry.signal?.aborted)) controller!.abort(item.signal?.reason);
+        };
+        item.signal!.addEventListener("abort", onAbort, { once: true });
+        abortListeners.push(() => item.signal!.removeEventListener("abort", onAbort));
+      }
+    }
+    function finish(settle: (item: PendingScan) => void) {
+      for (const remove of abortListeners) remove();
+      inFlight = false;
+      drain();
+      for (const item of active) {
+        if (item.settled) continue;
+        item.settled = true;
+        item.cleanup();
+        settle(item);
+      }
+    }
+    void scan(tokens, executions, controller?.signal, deadline).then(
+      snapshot => finish(item => item.resolve(snapshot)),
+      error => finish(item => item.reject(error)),
+    );
+  }
+
+  function drain() {
+    if (inFlight || !queued.length) return;
+    const batch = queued.splice(0, queued.length);
+    runBatch(batch);
+  }
+
+  return function coalescedScan(tokens, executions = [], signal, deadline = performance.now() + 1500) {
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    if (performance.now() >= deadline) return Promise.reject(new Error("进程核验超时"));
+    return new Promise<ManagedSnapshot>((resolve, reject) => {
+      let timer: NodeJS.Timeout | undefined;
+      const entry: PendingScan = {
+        tokens, executions, signal, deadline, settled: false, resolve, reject,
+        cleanup() {
+          if (timer) clearTimeout(timer);
+          if (signal) signal.removeEventListener("abort", onAbort);
+        },
+      };
+      function removeFromQueue() {
+        const index = queued.indexOf(entry);
+        if (index >= 0) queued.splice(index, 1);
+      }
+      function onAbort() {
+        if (entry.settled) return;
+        entry.settled = true;
+        removeFromQueue();
+        entry.cleanup();
+        reject(signal!.reason);
+      }
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      const remaining = deadline - performance.now();
+      timer = setTimeout(() => {
+        if (entry.settled) return;
+        // Only time out while still waiting in the queue; an active scan returns a partial snapshot at its deadline.
+        const index = queued.indexOf(entry);
+        if (index < 0) return;
+        entry.settled = true;
+        queued.splice(index, 1);
+        entry.cleanup();
+        reject(new Error("进程核验超时"));
+      }, Math.max(1, Math.ceil(remaining)));
+      timer.unref?.();
+      if (!inFlight) runBatch([entry]);
+      else queued.push(entry);
+    });
+  };
+}
+
+export const managedProcesses = createScanCoalescer(runManagedProcesses);
 
 function isNewBoot(execution: ExecutionIdentity, snapshot: ManagedSnapshot) {
   const boot = snapshot.boot ?? [...snapshot.identities.values()].find(item => item.boot)?.boot;

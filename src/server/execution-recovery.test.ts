@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { assessExecution, readManagedProcess, type ExecutionIdentity, type ManagedProcess, type ManagedSnapshot } from "../tools/managed-execution.ts";
+import { assessExecution, readManagedProcess, supportsManagedProcessIdentity, type ExecutionIdentity, type ManagedProcess, type ManagedSnapshot } from "../tools/managed-execution.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { Store } from "./store.ts";
 
@@ -62,7 +62,7 @@ test("有明确归属疑点的进程仍阻止释放", () => {
 });
 
 test("全局扫描失败仍拒绝核对存活根进程，可定点停止且等待有效扫描才释放", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26,
+  skip: !supportsManagedProcessIdentity(),
   timeout: 10_000,
 }, async t => {
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" });
@@ -105,7 +105,7 @@ test("全局扫描失败仍拒绝核对存活根进程，可定点停止且等�
 });
 
 test("后台扫描慢且失败时已知根进程仍按停止预算升级信号", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26,
+  skip: !supportsManagedProcessIdentity(),
   timeout: 10_000,
 }, async t => {
   const child = spawn(process.execPath, ["-e", `process.on("SIGTERM", () => {});
@@ -306,7 +306,7 @@ test("关闭途中完成的扫描保留证据，SQLite 暂时忙时当轮重试"
 });
 
 test("部分扫描已确认标记且身份存活时拒绝人工结算", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26,
+  skip: !supportsManagedProcessIdentity(),
   timeout: 10_000,
 }, async t => {
   const child = spawn(process.execPath, ["-e", 'console.log("ready"); setInterval(() => {}, 1000)'],
@@ -344,7 +344,7 @@ test("部分扫描已确认标记且身份存活时拒绝人工结算", {
 });
 
 test("后台停止后发现的进程独立获得 TERM 退出时间", {
-  skip: !["darwin", "linux"].includes(process.platform) || Number(process.versions.node.split(".")[0]) < 26,
+  skip: !supportsManagedProcessIdentity(),
   timeout: 10_000,
 }, async t => {
   const store = new Store(":memory:");

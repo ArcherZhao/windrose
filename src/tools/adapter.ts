@@ -27,7 +27,7 @@ import { decodeSessionCursor } from "./session-list-cursor.ts";
 import { ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
 import { toolEnvironment } from "./tool-environment.ts";
 import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, sameManagedProcess,
-  stopCleanupBudgetMs, stopGraceMs, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
+  stopCleanupBudgetMs, stopGraceMs, supportsManagedProcessIdentity, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 import { createStopAttempt } from "./stop-attempt.ts";
 import { isSupportedCodex, readCommandApproval, type ApprovalDecision, type ToolApproval } from "./approval.ts";
 
@@ -325,7 +325,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
   if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
   const environment = toolEnvironment(tool);
-  const identitySupported = Number(process.versions.node.split(".")[0]) >= 26 && ["darwin", "linux"].includes(process.platform);
+  const identitySupported = supportsManagedProcessIdentity();
   const executionToken = options.executionToken;
   if (executionToken) environment[executionTokenVariable] = executionToken;
   else delete environment[executionTokenVariable];
@@ -875,7 +875,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   let imageSettingsApplied = false;
   const onPromptSent = options.onPromptSent;
   const transportOptions = { ...options,
-    executionToken: options.executionToken ?? (Number(process.versions.node.split(".")[0]) >= 26 ? randomUUID() : undefined),
+    executionToken: options.executionToken ?? (supportsManagedProcessIdentity() ? randomUUID() : undefined),
     ...(onPromptSent ? { onPromptSent: () => onPromptSent(promptSettings) } : {}),
   };
   return withAgent(tool, transportOptions, async (agent, capabilities, execution) => {

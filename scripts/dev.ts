@@ -5,7 +5,9 @@ import react from "@vitejs/plugin-react";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { serviceConfigPath } from "../src/config-path.ts";
 import { createApp, loadConfig } from "../src/server/main.ts";
+import { verifyProcessReader } from "../src/tools/managed-execution.ts";
 
+await verifyProcessReader();
 const root = fileURLToPath(new URL("../web", import.meta.url));
 const port = 5173;
 const config = loadConfig(serviceConfigPath());

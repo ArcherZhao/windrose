@@ -107,47 +107,68 @@ function sessionLabel({ sessionId, title, updatedAt }) {
   return [title?.trim() || "未命名会话", time, sessionId.slice(-12)].filter(Boolean).join(" · ");
 }
 
-function SessionPicker({ projectId, toolId, scope, busy, selectedSessionId, onSelect, onListed, canPreview, popup }) {
-  const { api, workstation } = useContext(WorkspaceContext);
-  const select = useRef(null);
-  const [page, setPage] = useState({ cursor: "" });
-  const [catalog, setCatalog] = useState({ sessions: [], nextCursor: "", loading: true, error: "" });
-  const selectedIsListed = catalog.sessions.some(session => session.sessionId === selectedSessionId);
-  useLayoutEffect(() => {
-    onListed(selectedIsListed ? { scope, sessionId: selectedSessionId } : null);
-  }, [onListed, selectedIsListed, scope, selectedSessionId]);
+const emptySessionCatalog = { sessions: [], nextCursor: "", loading: true, error: "" };
+
+function useSessionCatalog(active, projectId, toolId, scope) {
+  const { api } = useContext(WorkspaceContext);
+  const [request, setRequest] = useState(null);
+  const [catalog, setCatalog] = useState(null);
+  const cursor = active && request?.scope === scope ? request.cursor : "";
+  const attempt = active && request?.scope === scope ? request.attempt : 0;
+  const current = active && catalog?.scope === scope ? catalog : emptySessionCatalog;
 
   useEffect(() => {
+    if (!active) {
+      setCatalog(null);
+      setRequest(null);
+      return;
+    }
     const controller = new AbortController();
     const query = new URLSearchParams({ projectId, toolId });
-    if (page.cursor) query.set("cursor", page.cursor);
+    if (cursor) query.set("cursor", cursor);
     api(`/api/sessions?${query}`, {
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     }).then(data => {
       if (controller.signal.aborted) return;
       if (!Array.isArray(data.sessions)) throw new Error("工作机未返回会话列表。");
       setCatalog(previous => {
-        const sessions = new Map(previous.sessions.map(session => [session.sessionId, session]));
+        const base = previous?.scope === scope ? previous.sessions : [];
+        const sessions = new Map(base.map(session => [session.sessionId, session]));
         for (const session of data.sessions) sessions.set(session.sessionId, session);
         return {
-          sessions: [...sessions.values()], loading: false, error: "",
-          nextCursor: data.nextCursor !== page.cursor ? data.nextCursor : "",
+          scope, sessions: [...sessions.values()], loading: false, error: "",
+          nextCursor: data.nextCursor && data.nextCursor !== cursor ? data.nextCursor : "",
         };
       });
     }).catch(error => {
       if (!controller.signal.aborted) {
-        setCatalog(previous => ({ ...previous, loading: false, error: error.message }));
+        setCatalog(previous => {
+          const base = previous?.scope === scope ? previous : { scope, sessions: [], nextCursor: "" };
+          return { ...base, loading: false, error: error.message };
+        });
       }
     });
     return () => controller.abort();
-  }, [projectId, toolId, page]);
+  }, [active, projectId, toolId, scope, cursor, attempt]);
 
-  function load(cursor) {
-    setCatalog(previous => ({ ...previous, loading: true, error: "" }));
-    setPage({ cursor });
+  function load(nextCursor, nextAttempt = 0) {
+    setCatalog(previous => {
+      const base = previous?.scope === scope ? previous : { scope, sessions: [], nextCursor: "" };
+      return { ...base, loading: true, error: "" };
+    });
+    setRequest({ scope, cursor: nextCursor, attempt: nextAttempt });
   }
 
-  if (!popup) return null;
+  return {
+    ...current,
+    loadMore: () => load(current.nextCursor, 0),
+    retry: () => load(cursor, attempt + 1),
+  };
+}
+
+function SessionPicker({ projectId, toolId, catalog, busy, selectedSessionId, selectedIsListed, onSelect, canPreview, popup }) {
+  const { api, workstation } = useContext(WorkspaceContext);
+  const select = useRef(null);
   return (
     <ComposerPopover {...popup} className="session-picker" label="选择已有会话" kind="model" initialFocus={select}>
       <label>已有会话
@@ -166,11 +187,11 @@ function SessionPicker({ projectId, toolId, scope, busy, selectedSessionId, onSe
       {catalog.loading ? <p className="muted" role="status">正在读取会话…</p> :
         catalog.error ? <>
           <p className="notice" role="alert">{catalog.error}</p>
-          <button className="quiet" type="button" disabled={busy} onClick={() => load(page.cursor)}>重试</button>
+          <button className="quiet" type="button" disabled={busy} onClick={catalog.retry}>重试</button>
         </> : <>
           {!catalog.sessions.length && <p className="muted" role="status">这个项目暂无可恢复的会话。</p>}
           {catalog.nextCursor && <button className="quiet" type="button" disabled={busy}
-            onClick={() => load(catalog.nextCursor)}>加载更多</button>}
+            onClick={catalog.loadMore}>加载更多</button>}
         </>}
       <button type="button" className="quiet" onClick={() => popup.onClose(true)}>关闭</button>
     </ComposerPopover>
@@ -279,7 +300,6 @@ export function DispatchForm({
   const [savedDrafts, setSavedDrafts] = useState(null);
   const [savedDispatchDrafts, setSavedDispatchDrafts] = useState(null);
   const [draftModel, setDraftModel] = useState(null);
-  const [listedSession, setListedSession] = useState(null);
   const [draftError, setDraftError] = useState("");
   const activeDraftKey = useRef(draftKey);
   activeDraftKey.current = draftKey;
@@ -502,8 +522,12 @@ export function DispatchForm({
     });
   }, [overlayScope, sessionScope, canChooseExisting]);
   const sessionsOpen = canChooseExisting && activeOverlay === "sessions";
-  const verifiedSessionId = pickingSession && listedSession?.scope === sessionScope && listedSession.sessionId === sessionId
-    ? sessionId : undefined;
+  const sessionCatalogActive = (sessionsOpen || pickingSession) && projectAvailable && toolAvailable;
+  const sessionCatalog = useSessionCatalog(sessionCatalogActive, projectId, toolId, sessionScope);
+  const selectedSessionIsListed = Boolean(pickingSession && sessionId &&
+    sessionCatalog.sessions.some(session => session.sessionId === sessionId));
+  const verifiedSessionId = selectedSessionIsListed ? sessionId : undefined;
+  const sessionSelectionBlocked = pickingSession && !verifiedSessionId && projectAvailable && toolAvailable;
 
   function closeSessions(restoreFocus) {
     setOverlay(null);
@@ -1008,8 +1032,14 @@ export function DispatchForm({
   }
 
   const pendingInstruction = matchesPendingDraft(draftContent);
+  const sessionBlockedHint = !sessionSelectionBlocked ? null
+    : sessionCatalog.loading ? "正在核对已有会话"
+    : sessionCatalog.error ? "已有会话列表读取失败，请重试或改用新会话"
+    : sessionId ? "当前列表未显示原会话，请加载更多或重新选择"
+    : "请先选择已有会话";
   const sendHint = submitting ? "正在提交" : identityPreparing ? "正在核对截图或交接材料"
-    : pendingInstruction ? "这条原指令仍待核对，请使用卡片中的重试原请求" : [
+    : pendingInstruction ? "这条原指令仍待核对，请使用卡片中的重试原请求"
+    : sessionBlockedHint ?? [
     occupied && statusNames[occupied], sendLabel, shortcutLabel(shortcuts.dispatch), `${shortcutLabel(shortcuts.controlNewline)} 换行`,
   ].filter(Boolean).join(" · ");
 
@@ -1091,6 +1121,24 @@ export function DispatchForm({
         最近会话已变化，草稿已保留。
         <button className="quiet" type="button" onClick={continueRecent} disabled={busy}>继续最新会话</button>
       </> : waitingForRecent ? "等待最近一轮确认会话。也可使用上沿按钮切换。" : "暂无可续会话。可在上沿改用新会话或选择已有会话。"}</p>}
+      {sessionSelectionBlocked && !sessionsOpen && <p className="composer-input-note"
+        role={sessionCatalog.error ? "alert" : "status"}>
+        {sessionCatalog.loading ? "正在核对已有会话…" : sessionCatalog.error ? <>
+          无法读取已有会话：{sessionCatalog.error}
+          <button className="quiet" type="button" disabled={busy} onClick={sessionCatalog.retry}>重试</button>
+          <button className="quiet" type="button" disabled={busy} onClick={removeSource}>切换为新会话</button>
+        </> : sessionId ? <>
+          当前列表未显示原会话 {sessionId.slice(-12)}。
+          {sessionCatalog.nextCursor && <button className="quiet" type="button" disabled={busy}
+            onClick={sessionCatalog.loadMore}>加载更多</button>}
+          <button className="quiet" type="button" disabled={busy} onClick={openSessions}>打开会话列表</button>
+          <button className="quiet" type="button" disabled={busy} onClick={removeSource}>切换为新会话</button>
+        </> : <>
+          请选择已有会话，或改用新会话。
+          <button className="quiet" type="button" disabled={busy} onClick={openSessions}>打开会话列表</button>
+          <button className="quiet" type="button" disabled={busy} onClick={removeSource}>切换为新会话</button>
+        </>}
+      </p>}
       {!!importFiles?.length && importControl}
       {referenceProblem && <InlineNotice>{referenceProblem}</InlineNotice>}
       {draftInstructionParts && <p className="composer-input-note">
@@ -1102,10 +1150,12 @@ export function DispatchForm({
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
       {identityError && <InlineNotice>无法核对截图或交接材料。请移除后重新添加。</InlineNotice>}
       {verifiedSessionId && <input type="hidden" name="sessionId" value={verifiedSessionId} />}
-      {(sessionsOpen || pickingSession) && projectAvailable && toolAvailable && <SessionPicker key={sessionScope}
-        projectId={projectId} toolId={toolId} scope={sessionScope} busy={busy} selectedSessionId={pickingSession ? sessionId : ""} canPreview={canPreviewSession}
-        onSelect={value => chooseSession({ sessionMode: "existing", sessionId: value })} onListed={setListedSession}
-        popup={sessionsOpen ? { anchor: sessionsTrigger, id: sessionsId, onClose: closeSessions } : null} />}
+      {sessionsOpen && projectAvailable && toolAvailable && <SessionPicker
+        projectId={projectId} toolId={toolId} catalog={sessionCatalog} busy={busy}
+        selectedSessionId={pickingSession ? sessionId : ""} selectedIsListed={selectedSessionIsListed}
+        canPreview={canPreviewSession}
+        onSelect={value => chooseSession({ sessionMode: "existing", sessionId: value })}
+        popup={{ anchor: sessionsTrigger, id: sessionsId, onClose: closeSessions }} />}
       {sessionsOpen && (!projectAvailable || !toolAvailable) && <ComposerPopover anchor={sessionsTrigger} id={sessionsId}
         label="选择已有会话" kind="model" onClose={closeSessions}>
         <p className="muted">请先选择项目和可用工具。</p>
