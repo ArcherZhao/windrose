@@ -12,7 +12,7 @@ export type ToolTelemetry = {
   cost?: { amount: number; currency: string; scope: "session" };
   toolCalls?: number;
   firstOutputMs?: number;
-  sessionSettings?: { modelId?: string; reasoningEffort?: string; fastMode?: string; source: "ACP" };
+  sessionSettings?: { modelId?: string; reasoningEffort?: string; fastMode?: string; mode?: string; source: "ACP" };
 };
 
 export type LiveToolTelemetry = Pick<ToolTelemetry, "context" | "contextInvalidated" | "sessionSettings">;
@@ -23,16 +23,18 @@ function safeSettingId(value: unknown) {
   return value;
 }
 
-export function observeSessionSettings(sample: ToolTelemetry, model: unknown, reasoning: unknown, speed: unknown) {
+export function observeSessionSettings(sample: ToolTelemetry, model: unknown, reasoning: unknown, speed: unknown,
+  sessionMode?: unknown) {
   const modelId = safeSettingId(model);
   const reasoningEffort = safeSettingId(reasoning);
   const fastMode = safeSettingId(speed);
+  const mode = safeSettingId(sessionMode);
   const previous = sample.sessionSettings;
   if (previous?.modelId === modelId && previous?.reasoningEffort === reasoningEffort &&
-      previous?.fastMode === fastMode) return;
-  if (modelId || reasoningEffort || fastMode) sample.sessionSettings = {
+      previous?.fastMode === fastMode && previous?.mode === mode) return;
+  if (modelId || reasoningEffort || fastMode || mode) sample.sessionSettings = {
     ...(modelId ? { modelId } : {}), ...(reasoningEffort ? { reasoningEffort } : {}),
-    ...(fastMode ? { fastMode } : {}), source: "ACP",
+    ...(fastMode ? { fastMode } : {}), ...(mode ? { mode } : {}), source: "ACP",
   };
   else delete sample.sessionSettings;
 }

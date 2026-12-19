@@ -1060,3 +1060,147 @@ test("材料派发晚于首次回执查询到达时，仍能自动核对原提�
   expect(detail.assignments).toHaveLength(2);
   expect(submissions).toBe(1);
 });
+
+forkTest("已打开任务卡片随状态轮询更新账户告警，首次分叉预检确认模型后调整推理不触发额外探测", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  let alertActive = true;
+  const optionRequests: string[] = [];
+
+  const matchPath = (url: URL, path: string) => isBoundRequest(url, path) || url.pathname === path;
+  await page.route(url => matchPath(url, `/api/tasks/${taskId}`), async route => {
+    const response = await route.fetch();
+    const detail = await response.json();
+    if (alertActive) {
+      detail.accountAlerts = {
+        codex: {
+          authState: "authenticated",
+          quotaExhausted: true,
+          quotaRemainingSummary: "5小时窗口剩余 0%",
+          quotaCheckedAt: "2026-12-19T10:00:00.000Z",
+          authCheckedAt: "2026-12-19T12:00:00.000Z",
+          checkedAt: "2026-12-19T12:00:00.000Z",
+        },
+      };
+    }
+    return route.fulfill({ response, json: detail });
+  });
+  await page.route(url => matchPath(url, `/api/tasks/${taskId}/status`), async route => {
+    const response = await route.fetch();
+    const status = await response.json();
+    if (alertActive) {
+      status.accountAlerts = {
+        codex: {
+          authState: "authenticated",
+          quotaExhausted: true,
+          quotaRemainingSummary: "5小时窗口剩余 0%",
+          quotaCheckedAt: "2026-12-19T10:00:00.000Z",
+          authCheckedAt: "2026-12-19T12:00:00.000Z",
+          checkedAt: "2026-12-19T12:00:00.000Z",
+        },
+      };
+    } else {
+      delete status.accountAlerts;
+    }
+    return route.fulfill({ response, json: status });
+  });
+  await page.route("**/api/tool-options?**", async route => {
+    optionRequests.push(route.request().url());
+    await route.fulfill({
+      json: {
+        sessionScoped: true,
+        model: {
+          currentValue: "gpt-5.4",
+          choices: [
+            { value: "gpt-5.4", label: "GPT-5.4" },
+            { value: "o3", label: "o3" },
+          ],
+        },
+        reasoning: {
+          currentValue: "high",
+          choices: [
+            { value: "medium", label: "中等" },
+            { value: "high", label: "高" },
+            { value: "xhigh", label: "极高" },
+          ],
+        },
+        extras: [],
+      },
+    });
+  });
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  const failed = page.locator(`#assignment-${assignmentId}`);
+  await expect(failed).toContainText("当前工具账户额度已用尽");
+
+  // Account recovers without task version changing -> status poll clears the open card's alert.
+  alertActive = false;
+  const refreshed = page.waitForResponse(response => response.url().includes(`/api/tasks/${taskId}/status`) && response.status() === 200);
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await refreshed;
+  await expect(failed).not.toContainText("当前工具账户额度已用尽");
+
+  // First-time fork preflight passes parent sessionId, unlocks reasoning immediately, and avoids extra /api/tool-options probe.
+  await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
+  await page.locator(".model-picker-toggle").click();
+  await expect.poll(() => optionRequests.length).toBe(1);
+  expect(new URL(optionRequests[0]).searchParams.get("sessionId")).toBe("original-session");
+  expect(new URL(optionRequests[0]).searchParams.get("modelId")).toBeNull();
+  const reasoningGroup = page.getByRole("group", { name: "推理强度" });
+  await expect(reasoningGroup).toBeVisible();
+  await expect(reasoningGroup).not.toContainText("先选模型");
+  const xhigh = page.getByRole("radio", { name: "极高" });
+  await expect(xhigh).toBeEnabled();
+  await xhigh.click();
+  await page.waitForTimeout(150);
+  expect(optionRequests).toHaveLength(1);
+});
+
+test("普通续聊已有模型记录时，仅调整推理强度保留 sessionId 缓存且不触发额外探测", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 resume-preflight");
+
+  const optionRequests: string[] = [];
+  await page.route("**/api/sessions/telemetry?**", route => route.fulfill({
+    json: {
+      state: "succeeded",
+      telemetry: { sessionSettings: { modelId: "gpt-5.4", reasoningEffort: "high" } },
+    },
+  }));
+  await page.route("**/api/tool-options?**", async route => {
+    optionRequests.push(route.request().url());
+    await route.fulfill({
+      json: {
+        sessionScoped: true,
+        model: {
+          currentValue: "gpt-5.4",
+          choices: [
+            { value: "gpt-5.4", label: "GPT-5.4" },
+            { value: "o3", label: "o3" },
+          ],
+        },
+        reasoning: {
+          currentValue: "high",
+          choices: [
+            { value: "medium", label: "中等" },
+            { value: "high", label: "高" },
+            { value: "xhigh", label: "极高" },
+          ],
+        },
+        extras: [],
+      },
+    });
+  });
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.locator(".model-picker-toggle").click();
+  await expect.poll(() => optionRequests.length).toBe(1);
+  const firstUrl = new URL(optionRequests[0]);
+  expect(firstUrl.searchParams.get("sessionId")).toBeTruthy();
+  expect(firstUrl.searchParams.get("modelId")).toBe("gpt-5.4");
+  const xhigh = page.getByRole("radio", { name: "极高" });
+  await expect(xhigh).toBeEnabled();
+  await xhigh.click();
+  await page.waitForTimeout(150);
+  expect(optionRequests).toHaveLength(1);
+});

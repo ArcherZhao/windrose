@@ -700,6 +700,7 @@ export function DispatchForm({
       initialSettings={modelRecovery?.input}
       composerSettings={composerSettings} resuming={action === "续聊" || forkRequested || missingRecentSession} busy={busy} open={activeOverlay === "model"} setOverlay={setOverlay}
       editorAnchor={editorAnchor} feedbackStore={feedbackStore} task={task} sessionId={telemetrySessionId}
+      preflightSessionId={!missingSource ? targetSessionId : null}
       pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
       statusHost={modelStatusHost} contextHost={contextHost}
       onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined} />;

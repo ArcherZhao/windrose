@@ -12,9 +12,16 @@ import { projectInstruction } from "../instruction-parts.ts";
 import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
 import {
-  normalizeSpeedOptionValue, optionFromSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
-  type DispatchSettings, type Selector, type SessionSetup, type SettingsOption,
+  authStatusSection, isAuthRequiredError, isQuotaExceededError, normalizeAuthStatus, normalizeQuotaStatus,
+  quotaExceededResetsAt, quotaStatusSection, summarizeAcpAccount,
+  type AcpAccountSummary, type AcpAuthStatus, type AcpQuotaStatus,
+} from "./acp-status.ts";
+import {
+  buildInitialConfigOptions, isAllowedCollaborationModeValue, isAllowedModeValue, normalizeSpeedOptionValue,
+  optionFromSelector, sessionModeSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
+  type DispatchSettings, type InitialConfigOption, type Selector, type SessionSetup, type SettingsOption,
 } from "./session-settings.ts";
+import type { StatusSection } from "./status-providers.ts";
 import {
   observePromptUsage, observeSessionSettings, observeToolUpdate, type LiveToolTelemetry, type ToolTelemetry,
 } from "./telemetry.ts";
@@ -63,13 +70,32 @@ type SessionOptions = ProcessOptions & { previousCwd?: string };
 type AdditionalDirectories = { directories: readonly string[]; assertCurrent: () => void };
 type SessionWorkspaceOptions = { additionalDirectories?: readonly string[] | (() => Promise<AdditionalDirectories>) };
 
+export type AvailableCommandSummary = {
+  name: string;
+  description: string;
+  hint?: string;
+};
+
+export type SessionNoticeSummary = {
+  severity: "info" | "warning" | "error";
+  title: string;
+  description?: string;
+};
+
+export type SessionCompactionSummary = {
+  compactionId: string;
+  status: string;
+  summary?: string;
+  error?: string;
+};
+
 export type ResumeFailureDiagnostic = Omit<SessionLookupProgress, "methodStartedAt"> & {
   elapsedMs: number;
   methodElapsedMs: number | null;
   kind: "resume_unsupported" | "lookup_unsupported" | "lookup_limit" | "session_not_listed" |
-    "session_mismatch" | "lookup_invalid" | "authentication_required" | "interaction_required" |
-    "resume_timeout" | "thread_active_writer" | "request_rejected" | "connection_closed" |
-    "process_exited" | "unexpected_error";
+    "session_mismatch" | "lookup_invalid" | "authentication_required" | "quota_exceeded" |
+    "interaction_required" | "resume_timeout" | "thread_active_writer" | "request_rejected" |
+    "connection_closed" | "process_exited" | "unexpected_error";
   rpcCode: number | null;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -79,6 +105,7 @@ type ResumeProgress = SessionLookupProgress & { startedAt: number };
 type PromptFileReferences = FileReferenceInput & { instructionSuffix: string };
 
 export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
+  toolId?: string;
   prompt: string;
   onSessionWorkspace?: (additionalDirectories: readonly string[]) => void;
   unlimitedExecution?: boolean;
@@ -99,6 +126,13 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   isApprovalAvailable?(): boolean;
   onStage?(stage: ToolStage): void;
   onVisibleText?(text: string, messageId?: string | null): void;
+  onThought?(text: string): void;
+  onSessionInfo?(info: { title?: string }): void;
+  onAvailableCommands?(commands: AvailableCommandSummary[]): void;
+  onNotice?(notice: SessionNoticeSummary): void;
+  onCompaction?(compaction: SessionCompactionSummary): void;
+  onAuthStatusUpdate?(status: AcpAuthStatus): void;
+  onQuotaStatusUpdate?(status: AcpQuotaStatus): void;
   onActivity?(activity: ToolActivity): void;
   onActivitiesTruncated?(): void;
   onTelemetry?(telemetry: ToolTelemetry): void;
@@ -155,9 +189,10 @@ export class UnconfirmedExitError extends Error {
 
 export class ToolAbortError extends ToolFailure {}
 
-function resumeFailureKind(error: unknown, authentication: boolean, needsInteraction: boolean,
+function resumeFailureKind(error: unknown, authentication: boolean, quotaExceeded: boolean, needsInteraction: boolean,
   exitCode: number | null, signal: NodeJS.Signals | null): ResumeFailureDiagnostic["kind"] {
   if (needsInteraction) return "interaction_required";
+  if (quotaExceeded) return "quota_exceeded";
   if (authentication) return "authentication_required";
   if (error instanceof ToolFailure) {
     switch (error.message) {
@@ -317,9 +352,16 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
     : "无法确认工具或其后代进程已停止", known);
 }
 
+type AgentClientCapabilities = Record<string, unknown>;
+
 async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
   "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
-  "onPromptTerminal" | "onApproval" | "isApprovalAvailable">, operation: (
+  "onPromptTerminal" | "onApproval" | "isApprovalAvailable"> & {
+  clientCapabilities?: AgentClientCapabilities;
+  onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
+  onQuotaStatusUpdate?: (status: AcpQuotaStatus) => void;
+  onSessionMetadataUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
+}, operation: (
   agent: Agent, capabilities: AgentCapabilities, execution: Execution,
 ) => Promise<T>): Promise<T> {
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
@@ -450,6 +492,29 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
       return { action: "decline" };
     });
 
+  if (options.onAuthStatusUpdate) {
+    app.onNotification(methods.client.auth.statusUpdate, (raw: unknown) => raw, context => {
+      const parsed = normalizeAuthStatus(context.params);
+      if (parsed) options.onAuthStatusUpdate?.(parsed);
+    });
+  }
+  if (options.onQuotaStatusUpdate) {
+    app.onNotification("quota/status_update", (raw: unknown) => raw, context => {
+      const parsed = normalizeQuotaStatus(context.params);
+      if (parsed) options.onQuotaStatusUpdate?.(parsed);
+    });
+  }
+  if (options.onSessionMetadataUpdate) {
+    app.onNotification(methods.client.session.update, (raw: unknown) => raw, context => {
+      const params = context.params as { sessionId?: unknown; update?: unknown } | undefined;
+      if (typeof params?.sessionId !== "string" || !params.update || typeof params.update !== "object") return;
+      const update = params.update as Record<string, unknown>;
+      if (update.sessionUpdate === "available_commands_update" || update.sessionUpdate === "session_info_update") {
+        options.onSessionMetadataUpdate?.(params.sessionId, update);
+      }
+    });
+  }
+
   execution.preparationDeadlineAt = armDeadline();
 
   const execute = async () => {
@@ -497,7 +562,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     const initialized = await agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: { name: "windrose", version: "0.1.0" },
-      clientCapabilities: {},
+      clientCapabilities: (options.clientCapabilities ?? {}) as Record<string, never>,
     });
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (initialized.protocolVersion !== PROTOCOL_VERSION) {
@@ -531,8 +596,10 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     if (!needsInteraction && !(error instanceof ToolFailure)) await Promise.race([childExit, delay(50)]);
     const exitCode = processHandle.exitCode;
     const signal = processHandle.signalCode;
-    const authentication = error instanceof Error &&
-      /authentication required|not authenticated|unauthenticated|no API key for provider/i.test(error.message);
+    const quotaExceeded = isQuotaExceededError(error);
+    const quotaResetsAt = quotaExceeded ? quotaExceededResetsAt(error) : undefined;
+    const authentication = isAuthRequiredError(error) || (error instanceof Error &&
+      /authentication required|not authenticated|unauthenticated|no API key for provider/i.test(error.message));
     if (resumeFailure && options.onResumeFailure) {
       const { startedAt, methodStartedAt, failureTime, ...progress } = resumeFailure;
       try {
@@ -540,7 +607,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
           ...progress,
           elapsedMs: Math.round(failureTime - startedAt),
           methodElapsedMs: methodStartedAt === undefined ? null : Math.round(failureTime - methodStartedAt),
-          kind: resumeFailureKind(error, authentication, needsInteraction, exitCode, signal),
+          kind: resumeFailureKind(error, authentication, quotaExceeded, needsInteraction, exitCode, signal),
           rpcCode: error instanceof RequestError && Number.isSafeInteger(error.code) ? error.code : null,
           exitCode,
           signal,
@@ -551,6 +618,12 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     }
     if (needsInteraction) throw new ToolFailure("工具需要人工处理", requiresCheck, stage, true);
     if (error instanceof ToolFailure) throw new ToolFailure(error.message, requiresCheck, stage, true);
+    if (quotaExceeded) {
+      throw new ToolFailure(
+        `工具${execution.phase}失败（账户额度已用尽${quotaResetsAt ? `，预计重置时间 ${quotaResetsAt}` : ""}）`,
+        requiresCheck, stage, true,
+      );
+    }
     const reason = exitCode !== null ? `退出码 ${exitCode}` : signal ? `信号 ${signal}` : "ACP 通信失败";
     throw new ToolFailure(`工具${execution.phase}失败（${authentication ? "需要身份认证" : reason}）`, requiresCheck, stage, true);
   } finally {
@@ -642,8 +715,82 @@ function beforeSessionRequest(workspace: Awaited<ReturnType<typeof sessionWorksp
   workspace.assertCurrent?.();
 }
 
+type ActiveSessionSetup = SessionSetup & { sessionId: string };
+
+function supportsSessionOptions(capabilities: AgentCapabilities) {
+  return Boolean((capabilities.sessionCapabilities as { options?: unknown } | undefined)?.options);
+}
+
+function sanitizeAvailableCommands(raw: unknown): AvailableCommandSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const commands: AvailableCommandSummary[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const entry = item as Record<string, unknown>;
+    const rawName = typeof entry.name === "string" ? entry.name.trim().replace(/^\/+/, "") : "";
+    if (!rawName || rawName.length > 64 || seen.has(rawName)) continue;
+    const description = typeof entry.description === "string" ? entry.description.trim().replace(/\s+/g, " ").slice(0, 240) : "";
+    const input = entry.input && typeof entry.input === "object" ? entry.input as Record<string, unknown> : undefined;
+    const hint = typeof input?.hint === "string" ? input.hint.trim().replace(/\s+/g, " ").slice(0, 120) : "";
+    seen.add(rawName);
+    commands.push({ name: rawName, description, ...(hint ? { hint } : {}) });
+    if (commands.length >= 64) break;
+  }
+  return commands;
+}
+
+function sanitizeSessionTitle(raw: unknown) {
+  if (typeof raw !== "string") return;
+  const title = raw.trim().replace(/\s+/g, " ").slice(0, 160);
+  return title || undefined;
+}
+
+function sanitizeSessionNotice(update: Record<string, unknown>): SessionNoticeSummary | undefined {
+  const title = typeof update.title === "string" ? update.title.trim().replace(/\s+/g, " ").slice(0, 200) : "";
+  if (!title) return;
+  const severity = update.severity === "warning" || update.severity === "error" ? update.severity : "info";
+  const description = typeof update.description === "string" ? update.description.trim().replace(/\s+/g, " ").slice(0, 400) : "";
+  return { severity, title, ...(description ? { description } : {}) };
+}
+
+const compactionSummaryLimit = 4096;
+
+function extractContentBlockText(blocks: unknown): string | undefined {
+  if (!Array.isArray(blocks)) return;
+  let text = "";
+  for (const item of blocks) {
+    if (!item || typeof item !== "object") continue;
+    const block = item as Record<string, unknown>;
+    if (block.type === "text" && typeof block.text === "string") {
+      text += block.text;
+      if (text.length >= compactionSummaryLimit) break;
+    }
+  }
+  return text.slice(0, compactionSummaryLimit);
+}
+
+function sanitizeSessionCompaction(update: Record<string, unknown>): {
+  compactionId: string; status?: string; summary?: string; error?: string | null;
+} | undefined {
+  const compactionId = typeof update.compactionId === "string" ? update.compactionId.trim() : "";
+  if (!compactionId || compactionId.length > 128) return;
+  const status = typeof update.status === "string" ? update.status.trim() : "";
+  if (status.length > 32) return;
+  const summary = update.summary === null ? ""
+    : Array.isArray(update.summary) ? extractContentBlockText(update.summary) : undefined;
+  const error = update.error === null ? null
+    : typeof update.error === "string" ? (update.error.trim().replace(/\s+/g, " ").slice(0, 240) || null) : undefined;
+  return {
+    compactionId,
+    ...(status ? { status } : {}),
+    ...(summary !== undefined ? { summary } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
 async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, options: ToolOptions, execution: Execution, cwd: string,
-  beforeRestore?: () => void) {
+  beforeRestore?: () => void, initialConfigOptions: InitialConfigOption[] = []) {
   const resume = options.resume!;
   const progress = execution.resumeProgress;
   const { previousCwd } = options;
@@ -658,7 +805,11 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   const workspace = await sessionWorkspace(cwd, capabilities, options);
   beforeRestore?.();
   beforeSessionRequest(workspace, execution, options);
-  const params = { ...workspace.params, sessionId: resume.sessionId };
+  const params = {
+    ...workspace.params,
+    sessionId: resume.sessionId,
+    ...(initialConfigOptions.length ? { configOptions: initialConfigOptions } : {}),
+  };
   if (options.fork) {
     if (execution.finishing || options.signal?.aborted) throw new ToolAbortError("工具执行已中止");
     if (progress) {
@@ -675,7 +826,7 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
       throw new ToolFailure("工具未确认创建独立的分叉会话");
     }
     options.fork.onCreated(response.sessionId);
-    return { setup: response as SessionSetup, additionalDirectories: params.additionalDirectories };
+    return { setup: response as ActiveSessionSetup, additionalDirectories: params.additionalDirectories };
   }
   if (progress) {
     progress.method = sessionCapabilities?.resume ? "session/resume" : "session/load";
@@ -691,10 +842,10 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   if (reportedId !== undefined && reportedId !== resume.sessionId) {
     throw new ToolFailure("工具恢复了不同的会话");
   }
-  return { setup: { ...response, sessionId: resume.sessionId }, additionalDirectories: params.additionalDirectories };
+  return { setup: { ...response, sessionId: resume.sessionId } as ActiveSessionSetup, additionalDirectories: params.additionalDirectories };
 }
 
-async function setSessionOption(agent: Agent, setup: SessionSetup, selector: Selector, value: string, beforeChange?: () => void) {
+async function setSessionOption(agent: Agent, setup: ActiveSessionSetup, selector: Selector, value: string, beforeChange?: () => void) {
   if (selector.currentValue === value) return setup;
   beforeChange?.();
   const { configOptions } = await agent.request(methods.agent.session.setConfigOption, {
@@ -706,7 +857,25 @@ async function setSessionOption(agent: Agent, setup: SessionSetup, selector: Sel
   return { ...setup, configOptions };
 }
 
-async function setSessionModel(agent: Agent, setup: SessionSetup, execution: Execution, modelId: string, beforeChange?: () => void) {
+async function setSessionMode(agent: Agent, setup: ActiveSessionSetup, execution: Execution, value: string, beforeChange?: () => void) {
+  const selector = sessionModeSelector(setup);
+  if (selector) {
+    const choices = optionFromSelector(selector).choices;
+    if (!choices.some(choice => choice.value === value)) throw new ToolFailure("所选会话选项在当前工具中不可用");
+    return setSessionOption(agent, setup, selector, value, beforeChange);
+  }
+  if (setup.modes?.availableModes?.some(mode => mode.id === value)) {
+    if (setup.modes.currentModeId === value) return setup;
+    beforeChange?.();
+    await agent.request(methods.agent.session.setMode, { sessionId: setup.sessionId, modeId: value });
+    if (execution.finishing) throw new ToolFailure("工具启动已结束");
+    if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+    return { ...setup, modes: { ...setup.modes, currentModeId: value } };
+  }
+  throw new ToolFailure("所选会话选项在当前工具中不可用");
+}
+
+async function setSessionModel(agent: Agent, setup: ActiveSessionSetup, execution: Execution, modelId: string, beforeChange?: () => void) {
   const { model } = settingsCatalog(setup);
   if (!model?.choices.some(choice => choice.value === modelId)) throw new ToolFailure("所选模型在当前工具会话中不可用");
   const selector = sessionSelector(setup, "model");
@@ -749,21 +918,21 @@ function hermesModelLabel(modelId: string, name: string) {
   return model && modelId.endsWith(`:${model}`) ? `${model}${separator}${name.slice(0, boundary)}` : name;
 }
 
-async function hermesControl(agent: Agent, setup: SessionSetup, command: string) {
+async function hermesControl(agent: Agent, setup: ActiveSessionSetup, command: string) {
   using control = agent.attachSession(setup);
   const [result, text] = await Promise.all([control.prompt(command), control.readText()]);
   if (result.stopReason !== "end_turn") throw new ToolFailure("Hermes 未正常响应会话配置");
   return text;
 }
 
-async function readHermesReasoning(agent: Agent, setup: SessionSetup): Promise<SettingsOption | null> {
+async function readHermesReasoning(agent: Agent, setup: ActiveSessionSetup): Promise<SettingsOption | null> {
   const status = await hermesControl(agent, setup, "/reasoning");
   const current = status.match(/\*\*Effort:\*\* `([a-z]+)(?: \(disabled\))?`/)?.[1];
   if (!current || !status.includes("/reasoning <none|minimal|low|medium|high|xhigh|max|ultra|")) return null;
   return { currentValue: current, choices: hermesEfforts.map(value => ({ value, label: value })) };
 }
 
-async function setSessionReasoning(agent: Agent, setup: SessionSetup, execution: Execution, value: string, beforeChange?: () => void) {
+async function setSessionReasoning(agent: Agent, setup: ActiveSessionSetup, execution: Execution, value: string, beforeChange?: () => void) {
   const selector = sessionSelector(setup, "thought_level");
   if (selector && settingsCatalog(setup).reasoning?.choices.some(choice => choice.value === value)) {
     return setSessionOption(agent, setup, selector, value, beforeChange);
@@ -787,17 +956,43 @@ async function setSessionReasoning(agent: Agent, setup: SessionSetup, execution:
   throw new ToolFailure("所选推理强度在当前会话模型中不可用");
 }
 
-export function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & { modelId?: string }) {
+export function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & {
+  toolId?: string; modelId?: string; sessionId?: string;
+}) {
   return withProbeStorage(tool, options.cwd, entry => withAgent(entry, options, async (agent, capabilities, execution) => {
     execution.phase = "读取模型选项";
     const workspace = await sessionWorkspace(options.cwd, capabilities, options);
     beforeSessionRequest(workspace, execution);
-    const initial = await agent.request(methods.agent.session.new, workspace.params);
+    const canRestore = Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume || capabilities.sessionCapabilities?.fork);
+    if (supportsSessionOptions(capabilities) && !supportsHermesControls(execution)) {
+      if (options.sessionId && canRestore) {
+        const requestParams = {
+          cwd: workspace.params.cwd,
+          ...(workspace.params.additionalDirectories ? { additionalDirectories: workspace.params.additionalDirectories } : {}),
+          sessionId: options.sessionId,
+        };
+        const setup = await agent.request("session/options", requestParams) as SessionSetup;
+        if (execution.finishing) throw new ToolFailure("工具启动已结束");
+        if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+        const catalog = settingsCatalog(setup, execution.agentName, options.toolId);
+        if (!options.modelId || catalog.model?.currentValue === options.modelId) return { ...catalog, sessionScoped: true };
+      } else if (!options.modelId) {
+        const requestParams = {
+          cwd: workspace.params.cwd,
+          ...(workspace.params.additionalDirectories ? { additionalDirectories: workspace.params.additionalDirectories } : {}),
+        };
+        const setup = await agent.request("session/options", requestParams) as SessionSetup;
+        if (execution.finishing) throw new ToolFailure("工具启动已结束");
+        if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+        return settingsCatalog(setup, execution.agentName, options.toolId);
+      }
+    }
+    const initial = await agent.request(methods.agent.session.new, workspace.params) as ActiveSessionSetup;
     try {
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       const setup = options.modelId ? await setSessionModel(agent, initial, execution, options.modelId) : initial;
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
-      const catalog = settingsCatalog(setup);
+      const catalog = settingsCatalog(setup, execution.agentName, options.toolId);
       if (execution.agentName === "hermes-agent" && catalog.model && !sessionSelector(setup, "model")) {
         catalog.model.choices = catalog.model.choices.map(choice => ({
           ...choice, label: hermesModelLabel(choice.value, choice.label),
@@ -816,19 +1011,142 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
   }));
 }
 
-export function readToolHandshake(tool: ToolCommand, options: ProcessOptions) {
-  return withAgent(tool, options, async (_agent, capabilities, execution) => ({
-    agent: execution.agentName?.slice(0, 100),
-    version: execution.agentVersion?.slice(0, 60),
-    protocolVersion: PROTOCOL_VERSION,
-    authMethods: execution.authMethods ?? 0,
-    sessionList: Boolean(capabilities.sessionCapabilities?.list),
-    ...(capabilities.sessionCapabilities?.additionalDirectories ? { additionalDirectories: true } : {}),
-    sessionResume: Boolean(capabilities.sessionCapabilities?.resume || capabilities.loadSession),
-    sessionClose: Boolean(capabilities.sessionCapabilities?.close),
-    sessionFork: Boolean(capabilities.sessionCapabilities?.fork),
-    imagePrompt: Boolean(capabilities.promptCapabilities?.image),
-  }));
+export type ToolHandshakeResult = {
+  agent?: string;
+  version?: string;
+  protocolVersion: number;
+  authMethods: number;
+  sessionList: boolean;
+  additionalDirectories?: true;
+  sessionResume: boolean;
+  sessionClose: boolean;
+  sessionFork: boolean;
+  sessionOptions?: true;
+  authStatus?: true;
+  quotaStatus?: true;
+  imagePrompt: boolean;
+  auth?: AcpAuthStatus;
+  quota?: AcpQuotaStatus;
+  accountSections?: StatusSection[];
+  accountSummary?: AcpAccountSummary;
+};
+
+export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & { includeAccountStatus?: boolean }): Promise<ToolHandshakeResult> {
+  let latestAuthUpdate: AcpAuthStatus | undefined;
+  let resolveAuthUpdate: ((status: AcpAuthStatus) => void) | undefined;
+  return withAgent(tool, {
+    ...options,
+    ...(options.includeAccountStatus ? {
+      onAuthStatusUpdate: (status: AcpAuthStatus) => {
+        latestAuthUpdate = status;
+        if (status.state !== "unknown" && resolveAuthUpdate) {
+          const resolve = resolveAuthUpdate;
+          resolveAuthUpdate = undefined;
+          resolve(status);
+        }
+      },
+    } : {}),
+  }, async (agent, capabilities, execution) => {
+    const capRecord = capabilities as AgentCapabilities & { auth?: { status?: unknown }; quota?: unknown };
+    const hasSessionOptions = supportsSessionOptions(capabilities);
+    const hasAuthStatus = Boolean(capRecord.auth?.status);
+    const hasQuotaStatus = Boolean(capRecord.quota);
+    const accountSections: StatusSection[] = [];
+    let auth: AcpAuthStatus | undefined;
+    let quota: AcpQuotaStatus | undefined;
+
+    if (options.includeAccountStatus && !execution.finishing) {
+      const remainingBudget = (capMs: number, reserveMs: number) =>
+        Math.min(capMs, Math.floor((execution.preparationDeadlineAt ?? performance.now() + capMs) - performance.now()) - reserveMs);
+      if (hasQuotaStatus) {
+        const quotaBudget = remainingBudget(3000, 300);
+        if (quotaBudget >= 150) {
+          try {
+            const rawQuota = await agent.request("quota/status", {}, {
+              cancellationSignal: AbortSignal.timeout(quotaBudget), stopWaitingOnCancel: true,
+            });
+            quota = normalizeQuotaStatus(rawQuota);
+            const checkedAt = new Date().toISOString();
+            accountSections.push(quota
+              ? quotaStatusSection(quota, checkedAt)
+              : { title: "ACP 账户额度", source: "ACP quota/status", state: "unavailable", checkedAt, metrics: [] });
+          } catch {
+            accountSections.push({
+              title: "ACP 账户额度", source: "ACP quota/status", state: "failed", checkedAt: new Date().toISOString(), metrics: [],
+            });
+          }
+        } else {
+          accountSections.push({
+            title: "ACP 账户额度", source: "ACP quota/status", state: "failed", checkedAt: new Date().toISOString(), metrics: [],
+          });
+        }
+      }
+      if (hasAuthStatus && !execution.finishing) {
+        const authBudget = remainingBudget(3000, 300);
+        if (authBudget >= 150) {
+          try {
+            const rawAuth = await agent.request(methods.agent.auth.status, {}, {
+              cancellationSignal: AbortSignal.timeout(authBudget), stopWaitingOnCancel: true,
+            });
+            auth = normalizeAuthStatus(rawAuth);
+            if (auth?.state === "unknown") {
+              if (latestAuthUpdate && latestAuthUpdate.state !== "unknown") {
+                auth = latestAuthUpdate;
+              } else {
+                const waitMs = remainingBudget(1200, 250);
+                if (waitMs > 50) {
+                  const waitAbort = new AbortController();
+                  try {
+                    const pushed = await Promise.race([
+                      new Promise<AcpAuthStatus>(resolve => { resolveAuthUpdate = resolve; }),
+                      delay(waitMs, undefined, { signal: waitAbort.signal }).then(() => undefined, () => undefined),
+                    ]);
+                    if (pushed) auth = pushed;
+                  } finally {
+                    resolveAuthUpdate = undefined;
+                    waitAbort.abort();
+                  }
+                }
+              }
+            }
+            const checkedAt = new Date().toISOString();
+            accountSections.push(auth
+              ? authStatusSection(auth, checkedAt)
+              : { title: "ACP 认证状态", source: "ACP auth/status", state: "unavailable", checkedAt, metrics: [] });
+          } catch {
+            accountSections.push({
+              title: "ACP 认证状态", source: "ACP auth/status", state: "failed", checkedAt: new Date().toISOString(), metrics: [],
+            });
+          }
+        } else {
+          accountSections.push({
+            title: "ACP 认证状态", source: "ACP auth/status", state: "failed", checkedAt: new Date().toISOString(), metrics: [],
+          });
+        }
+      }
+    }
+
+    const accountSummary = auth || quota ? summarizeAcpAccount(auth, quota) : undefined;
+    return {
+      agent: execution.agentName?.slice(0, 100),
+      version: execution.agentVersion?.slice(0, 60),
+      protocolVersion: PROTOCOL_VERSION,
+      authMethods: execution.authMethods ?? 0,
+      sessionList: Boolean(capabilities.sessionCapabilities?.list),
+      ...(capabilities.sessionCapabilities?.additionalDirectories ? { additionalDirectories: true as const } : {}),
+      sessionResume: Boolean(capabilities.sessionCapabilities?.resume || capabilities.loadSession),
+      sessionClose: Boolean(capabilities.sessionCapabilities?.close),
+      sessionFork: Boolean(capabilities.sessionCapabilities?.fork),
+      ...(hasSessionOptions ? { sessionOptions: true as const } : {}),
+      ...(hasAuthStatus ? { authStatus: true as const } : {}),
+      ...(hasQuotaStatus ? { quotaStatus: true as const } : {}),
+      imagePrompt: Boolean(capabilities.promptCapabilities?.image),
+      ...(auth ? { auth } : {}),
+      ...(quota ? { quota } : {}),
+      ...(accountSections.length ? { accountSections } : {}),
+      ...(accountSummary ? { accountSummary } : {}),
+    };
+  });
 }
 
 export type MessageBoundary = { id: string; start: number; end: number };
@@ -874,7 +1192,35 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   let promptSettings: ToolTelemetry["sessionSettings"];
   let imageSettingsApplied = false;
   const onPromptSent = options.onPromptSent;
+  const sessionClientCapabilities: Record<string, unknown> = {
+    ...(options.onNotice ? { notices: {} } : {}),
+    ...(options.onCompaction ? { compaction: {} } : {}),
+  };
+  const clientCapabilities: AgentClientCapabilities = Object.keys(sessionClientCapabilities).length
+    ? { session: sessionClientCapabilities } : {};
+  let activeSessionId: string | undefined;
+  let finishingRun = false;
+  const bufferedMetadata: { sessionId: string; update: Record<string, unknown> }[] = [];
+  const deliverSessionMetadata = (update: Record<string, unknown>) => {
+    if (finishingRun) return;
+    if (update.sessionUpdate === "session_info_update") {
+      const title = sanitizeSessionTitle(update.title);
+      if (title) options.onSessionInfo?.({ title });
+    } else if (update.sessionUpdate === "available_commands_update") {
+      options.onAvailableCommands?.(sanitizeAvailableCommands(update.availableCommands));
+    }
+  };
   const transportOptions = { ...options,
+    clientCapabilities,
+    ...(options.onSessionInfo || options.onAvailableCommands ? {
+      onSessionMetadataUpdate: (sessionId: string, update: Record<string, unknown>) => {
+        if (activeSessionId === undefined) {
+          if (bufferedMetadata.length < 32) bufferedMetadata.push({ sessionId, update });
+        } else if (sessionId === activeSessionId) {
+          deliverSessionMetadata(update);
+        }
+      },
+    } : {}),
     executionToken: options.executionToken ?? (supportsManagedProcessIdentity() ? randomUUID() : undefined),
     ...(onPromptSent ? { onPromptSent: () => onPromptSent(promptSettings) } : {}),
   };
@@ -886,13 +1232,15 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       const reasoning = sessionSelector(current, "thought_level")?.currentValue ?? execution.confirmedHermesReasoning;
       const speed = current.configOptions?.find(option => option.id === "fast-mode" && option.type === "select");
       const fastMode = speed?.type === "select" ? speed.currentValue : undefined;
-      observeSessionSettings(telemetry, model, reasoning, fastMode);
+      const mode = sessionModeSelector(current)?.currentValue ?? current.modes?.currentModeId;
+      const safeMode = mode && isAllowedModeValue(mode, execution.agentName, options.toolId) ? mode : undefined;
+      observeSessionSettings(telemetry, model, reasoning, fastMode, safeMode);
       const observedModel = telemetry.sessionSettings?.modelId;
       if ((!initial && observedModel !== previousModel) || (initial && options.resume && !observedModel)) {
         delete telemetry.context;
         telemetry.contextInvalidated = true;
       }
-      return { model, reasoning, fastMode };
+      return { model, reasoning, fastMode, mode };
     }
     if (options.image && capabilities.promptCapabilities?.image !== true) {
       throw new ToolFailure("当前工具连接未声明支持图片输入，请移除截图或选择其他工具");
@@ -910,23 +1258,67 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const { fileReferences } = options;
     const referenceSessionRoot = fileReferences ? realpathSync.native(cwd) : cwd;
     const verifyReferences = fileReferences && (() => requirePromptFiles(options.cwd, referenceSessionRoot, fileReferences));
-    let setup: SessionSetup;
+    const requested = options.settings;
+    const initialConfigOptions = supportsSessionOptions(capabilities)
+      ? buildInitialConfigOptions(requested, execution.agentName, options.toolId)
+      : [];
+    let setup: ActiveSessionSetup;
     let additionalDirectories: readonly string[] | undefined;
     if (options.resume) {
-      ({ setup, additionalDirectories } = await resumeToolSession(agent, capabilities, options, execution, cwd, verifyReferences));
+      ({ setup, additionalDirectories } = await resumeToolSession(agent, capabilities, options, execution, cwd, verifyReferences,
+        initialConfigOptions));
     } else {
       const workspace = await sessionWorkspace(cwd, capabilities, options);
       verifyReferences?.();
       beforeSessionRequest(workspace, execution, options);
-      setup = await agent.request(methods.agent.session.new, workspace.params);
+      const newParams = {
+        ...workspace.params,
+        ...(initialConfigOptions.length ? { configOptions: initialConfigOptions } : {}),
+      };
+      setup = await agent.request(methods.agent.session.new, newParams) as ActiveSessionSetup;
       additionalDirectories = workspace.params.additionalDirectories;
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.resumeProgress = undefined;
-    if (sessionIdIsValid(setup.sessionId)) options.onSession?.(setup.sessionId);
-    const requested = options.settings;
+    if (sessionIdIsValid(setup.sessionId)) {
+      activeSessionId = setup.sessionId;
+      options.onSession?.(setup.sessionId);
+      for (const item of bufferedMetadata.splice(0)) {
+        if (item.sessionId === activeSessionId) deliverSessionMetadata(item.update);
+      }
+    }
     let actual = observeSettings(setup, true);
+    if (options.resume && initialConfigOptions.some(item => item.configId === "model") &&
+        actual.model && actual.model !== requested?.expectedSessionModelId) {
+      delete telemetry.context;
+      telemetry.contextInvalidated = true;
+    }
+    // Verify every initial configOption whose configId exists on setup before allowing follow-up writes or prompt.
+    // Upstream ACP allows silent ignores of invalid/stale initial configOptions; block instead of retrying silently.
+    if (initialConfigOptions.length > 0) {
+      const initialLabels: Record<string, string> = {
+        model: "模型",
+        reasoning_effort: "推理强度",
+        effort: "推理强度",
+        thought_level: "推理强度",
+        ...sessionOptionLabels,
+      };
+      for (const entry of initialConfigOptions) {
+        const matched = setup.configOptions?.find(option => option.id === entry.configId && option.type === "select");
+        if (!matched) continue;
+        const choices = optionFromSelector(matched).choices;
+        const expected = entry.configId === "fast-mode" ? normalizeSpeedOptionValue(entry.value, choices) : entry.value;
+        // Legacy fast-mode "on" normalized to "fast" cannot be pre-normalized before setup; allow follow-up write.
+        if (entry.configId === "fast-mode" && entry.value === "on" && expected === "fast" && matched.currentValue !== "fast") {
+          continue;
+        }
+        if (matched.currentValue !== expected) {
+          const label = initialLabels[entry.configId] ?? entry.configId;
+          throw new ToolFailure(`工具未确认初始${label}配置，已阻止发送任务`, false, "configuring_session");
+        }
+      }
+    }
     // Restoring or forking an existing session can take time. Recheck before its first settings write.
     let pendingSettingsCheck = options.resume ? verifyReferences : undefined;
     const beforeSettingsChange = pendingSettingsCheck && (() => {
@@ -953,15 +1345,32 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     let expectedFastMode = requested?.sessionOptions?.["fast-mode"];
+    let expectedMode = requested?.sessionOptions?.mode;
+    const expectedExtraOptions: [string, string][] = [];
     for (const [id, rawValue] of Object.entries(options.settings?.sessionOptions ?? {})) {
       execution.phase = "设置会话选项";
+      if (!Object.hasOwn(sessionOptionLabels, id)) throw new ToolFailure("所选会话选项在当前工具中不可用");
+      if (id === "mode") {
+        if (!isAllowedModeValue(rawValue, execution.agentName, options.toolId)) {
+          throw new ToolFailure("所选会话选项在当前工具中不可用");
+        }
+        expectedMode = rawValue;
+        setup = await setSessionMode(agent, setup, execution, rawValue, beforeSettingsChange);
+        actual = observeSettings(setup);
+        if (execution.finishing) throw new ToolFailure("工具启动已结束");
+        if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+        continue;
+      }
+      if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(rawValue)) {
+        throw new ToolFailure("所选会话选项在当前工具中不可用");
+      }
       const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
       const choices = selector?.type === "select" ? optionFromSelector(selector).choices : [];
       const value = id === "fast-mode" ? normalizeSpeedOptionValue(rawValue, choices) : rawValue;
       if (id === "fast-mode") expectedFastMode = value;
+      else expectedExtraOptions.push([id, value]);
       if (requested?.composerSettings && id === "fast-mode" && selector?.currentValue === value) continue;
-      if (!Object.hasOwn(sessionOptionLabels, id) || selector?.type !== "select" ||
-          !choices.some(choice => choice.value === value)) {
+      if (selector?.type !== "select" || !choices.some(choice => choice.value === value)) {
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
       setup = await setSessionOption(agent, setup, selector, value, beforeSettingsChange);
@@ -969,12 +1378,17 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     }
-    if (requested?.composerSettings) {
-      const checks = [
-        ["模型", requested.modelId, actual.model],
-        ["推理强度", requested.reasoningEffort, actual.reasoning],
+    if (requested?.composerSettings || initialConfigOptions.length > 0) {
+      const checks: [string, string | undefined, string | undefined][] = [
+        ["模型", requested?.modelId, actual.model],
+        ["推理强度", requested?.reasoningEffort, actual.reasoning],
         ["速度档", expectedFastMode, actual.fastMode],
+        ["权限模式", expectedMode, actual.mode],
       ];
+      for (const [id, expected] of expectedExtraOptions) {
+        const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
+        checks.push([sessionOptionLabels[id as keyof typeof sessionOptionLabels] ?? id, expected, selector?.currentValue]);
+      }
       for (const [label, expected, observed] of checks) {
         if (expected !== undefined && expected !== observed) {
           throw new ToolFailure(`工具未确认本轮${label}，请重新选择后发送`, false, "configuring_session");
@@ -1009,6 +1423,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const startedAt = performance.now();
     const boundaries: MessageBoundary[] = [];
     const seenIds = new Set<string>();
+    const compactions = new Map<string, { status: string; summary: string; error?: string }>();
     let reliableBoundaries = true;
     const [result, text] = await Promise.all([
       session.prompt(blocks).then(result => {
@@ -1024,7 +1439,21 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
           const { update } = message;
           const { context, contextInvalidated, sessionSettings } = telemetry;
           observeToolUpdate(telemetry, update, startedAt);
-          if (update.sessionUpdate === "config_option_update") observeSettings({ ...setup, configOptions: update.configOptions });
+          if (update.sessionUpdate === "config_option_update") {
+            setup = { ...setup, configOptions: update.configOptions };
+            observeSettings(setup);
+          } else if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
+            const nextModeId = update.currentModeId;
+            setup = {
+              ...setup,
+              modes: setup.modes ? { ...setup.modes, currentModeId: nextModeId } : { currentModeId: nextModeId, availableModes: [] },
+              ...(setup.configOptions ? {
+                configOptions: setup.configOptions.map(option =>
+                  option.type === "select" && option.category === "mode" ? { ...option, currentValue: nextModeId } : option),
+              } : {}),
+            };
+            observeSettings(setup);
+          }
           if (!execution.finishing && (context !== telemetry.context || contextInvalidated !== telemetry.contextInvalidated ||
               sessionSettings !== telemetry.sessionSettings)) {
             options.onLiveTelemetry?.({ context: telemetry.context, contextInvalidated: telemetry.contextInvalidated,
@@ -1034,6 +1463,48 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
           if (latestActivity && !execution.finishing) {
             const activity = latestActivity(update);
             if (activity) options.onActivity?.(activity);
+          }
+          if (!execution.finishing) {
+            const rawUpdate = update as Record<string, unknown>;
+            if (update.sessionUpdate === "agent_thought_chunk" && update.content.type === "text" && update.content.text) {
+              options.onThought?.(update.content.text);
+            } else if (rawUpdate.sessionUpdate === "notice") {
+              const notice = sanitizeSessionNotice(rawUpdate);
+              if (notice) options.onNotice?.(notice);
+            } else if (rawUpdate.sessionUpdate === "compaction_update") {
+              const patch = sanitizeSessionCompaction(rawUpdate);
+              if (patch && (compactions.has(patch.compactionId) || compactions.size < 16)) {
+                const previous = compactions.get(patch.compactionId);
+                const status = patch.status ?? previous?.status ?? "in_progress";
+                const summary = patch.summary !== undefined ? patch.summary : (previous?.summary ?? "");
+                const error = patch.error === null ? undefined : (patch.error ?? previous?.error);
+                compactions.set(patch.compactionId, { status, summary, ...(error ? { error } : {}) });
+                options.onCompaction?.({
+                  compactionId: patch.compactionId,
+                  status,
+                  ...(summary ? { summary } : {}),
+                  ...(error ? { error } : {}),
+                });
+              }
+            } else if (rawUpdate.sessionUpdate === "compaction_summary_chunk") {
+              const compactionId = typeof rawUpdate.compactionId === "string" ? rawUpdate.compactionId.trim() : "";
+              const content = rawUpdate.content as { type?: unknown; text?: unknown } | undefined;
+              const chunk = content?.type === "text" && typeof content.text === "string" ? content.text : "";
+              if (compactionId && compactionId.length <= 128 && chunk && (compactions.has(compactionId) || compactions.size < 16)) {
+                const previous = compactions.get(compactionId) ?? { status: "in_progress", summary: "" };
+                const remaining = compactionSummaryLimit - previous.summary.length;
+                if (remaining > 0) {
+                  previous.summary += chunk.slice(0, remaining);
+                  compactions.set(compactionId, previous);
+                  options.onCompaction?.({
+                    compactionId,
+                    status: previous.status,
+                    ...(previous.summary ? { summary: previous.summary } : {}),
+                    ...(previous.error ? { error: previous.error } : {}),
+                  });
+                }
+              }
+            }
           }
           if (update.sessionUpdate === "agent_message_chunk" && update.content.type === "text") {
             const messageId = typeof update.messageId === "string" && update.messageId.length > 0 &&
@@ -1057,6 +1528,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
         }
       })(),
     ]);
+    finishingRun = true;
     if (!execution.finishing) {
       execution.phase = "收尾";
       options.onStage?.("finishing");
@@ -1064,23 +1536,31 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     if (execution.cancelSent && result.stopReason === "cancelled") throw new ToolAbortError("工具执行已中止");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     if (result.stopReason !== "end_turn") throw new ToolFailure(`工具未正常交付（${result.stopReason}）`);
-    if (!text.trim()) throw new ToolFailure("工具未返回可交付文字");
+    const explicitCompactCommand = /^\s*\/compact(?:\s|$)/i.test(options.prompt);
+    const completedCompaction = explicitCompactCommand && !text.trim()
+      ? [...compactions.values()].findLast(item => item.status === "completed")
+      : undefined;
+    const deliveredText = text.trim() ? text
+      : completedCompaction ? (completedCompaction.summary.trim() || "已完成上下文压缩。") : "";
+    if (!deliveredText.trim()) throw new ToolFailure("工具未返回可交付文字");
     const deliveryEvidence = evidence.finish();
     const diffCandidates = options.collectDiffs ? evidence.finishDiffCandidates() : undefined;
     const resultEvidence = deliveryEvidence.files.length || deliveryEvidence.tests.length || deliveryEvidence.truncated
       ? { deliveryEvidence } : {};
     const resultCandidates = diffCandidates ? { diffCandidates } : {};
-    const messageBoundaries = reliableBoundaries && boundaries.length ? { messageBoundaries: boundaries } : {};
+    const messageBoundaries = text.trim() && reliableBoundaries && boundaries.length ? { messageBoundaries: boundaries } : {};
     if (sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession)) {
-      return { text, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
+      return { text: deliveredText, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
     }
-    return { text, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
+    return { text: deliveredText, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
   }).catch(error => {
+    finishingRun = true;
     if (imageSettingsApplied && error instanceof Error) {
       error.message += "。发送图片前已应用本次会话设置";
     }
     throw error;
   }).finally(() => {
+    finishingRun = true;
     if (Object.keys(telemetry).length) options.onTelemetry?.(telemetry);
   });
 }

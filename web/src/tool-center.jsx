@@ -60,6 +60,7 @@ export function UsageSummary({ telemetry, compact = false }) {
     {sessionSettings && <p className="muted">会话设置（{sessionSettings.source}）
       {sessionSettings.modelId && ` · 模型 ${sessionSettings.modelId}`}
       {sessionSettings.reasoningEffort && ` · 推理强度 ${sessionSettings.reasoningEffort}`}
+      {sessionSettings.mode && ` · 模式 ${sessionSettings.mode}`}
     </p>}
     {!compact && <p className="muted">实际运行路由未知</p>}
   </div>;
@@ -218,6 +219,15 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
       </div>
     </div>
     {error && <div className="notice" role="alert">{error}</div>}
+    {snapshot?.accountSummary?.authState === "unauthenticated" && <InlineNotice>
+      当前工具未登录，请在本机完成认证后再派发或刷新状态。
+    </InlineNotice>}
+    {snapshot?.accountSummary?.quotaExhausted && <InlineNotice>
+      当前工具账户额度已用尽{snapshot.accountSummary.quotaResetsAt ? `，预计重置时间 ${date(snapshot.accountSummary.quotaResetsAt)}` : ""}。
+    </InlineNotice>}
+    {!snapshot?.accountSummary?.quotaExhausted && snapshot?.accountSummary?.partialQuotaExhausted && <InlineNotice>
+      当前工具有部分额度池已用尽{snapshot.accountSummary.quotaResetsAt ? `（预计重置时间 ${date(snapshot.accountSummary.quotaResetsAt)}）` : ""}，其他可用额度池仍可继续使用。
+    </InlineNotice>}
     {!snapshot && saveError && <InlineNotice>{saveError}</InlineNotice>}
     {refreshing && !snapshot && <p className="muted" role="status">正在读取工具状态…</p>}
     <div className="tool-grid">

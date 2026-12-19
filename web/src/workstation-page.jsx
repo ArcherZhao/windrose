@@ -770,6 +770,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           active = data.assignments.some(pollFast);
         } else {
           publishFeedback(next);
+          const nextAlerts = status.accountAlerts && typeof status.accountAlerts === "object" &&
+            Object.keys(status.accountAlerts).length ? status.accountAlerts : undefined;
+          const serialized = JSON.stringify(nextAlerts ?? {});
+          setTask(current => {
+            if (current?.data?.taskId !== taskId) return current;
+            if (JSON.stringify(current.data.accountAlerts ?? {}) === serialized) return current;
+            return { ...current, data: { ...current.data, accountAlerts: nextAlerts } };
+          });
         }
         feedback = next;
         setTaskError(null);
@@ -2312,6 +2320,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
     const reviewSource = assignmentsById.get(item.review?.sourceAssignmentId);
     return <Assignment key={item.assignmentId} item={item}
+    accountAlert={task.accountAlerts?.[item.toolId]}
     reviewEnabled={bootstrap?.capabilities?.independentReview === true}
     reviewDefaults={bootstrap?.reviewDefaults} reviewTools={tools} reviewSource={reviewSource}
     reviewPreference={taskReviewPreference}

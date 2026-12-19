@@ -304,8 +304,9 @@ pnpm --dir adapters/claude install --frozen-lockfile
 1. **`session/options` 预检 + 初始 `configOptions`（保留确认契约）**：
    - `readToolSettings()` 区分两条探测路径：无 `modelId`（默认模型）或带 `sessionId` 预检时，在 `capabilities.sessionCapabilities?.options` 存在下调用 `session/options`（不建空会话）；指定**非默认 `modelId`** 探测其推理强度与速度档位时，保留原有 `session/new` + `setSessionModel` + `session/close` 路径（未声明 `options` 能力时同理回退）。
    - `session/new` / `resume` / `fork` 按依赖顺序（`model` → `reasoning_effort` → `fast-mode` 及其他受控选项）合并传入初始 `configOptions`，减少串行 `set_config_option` 往返；**严禁仅凭 RPC 成功即放行**，必须在收到 setup 响应后逐项核对实际返回值，确认失败或发现被静默跳过时报错并阻止发送 `session/prompt`。
-2. **账户额度 `quota/status`、认证状态 `auth/status` 与 `-32003` 诊断**：
-   - 工具状态探测接入 `quota/status` 与 `auth/status`，在工具中心和任务阻塞卡片前置暴露掉登录与额度余量，派发失败链路识别 `-32003` 与 `resetsAt`。
+2. **账户额度 `quota/status` / `quota/status_update`、认证状态 `auth/status` 与 `-32003` 诊断**：
+   - 工具状态探测接入 `auth/status` 与 `quota/status`（Codex 等支持无会话直查的工具可实时读取）；针对 Claude Code 等仅在活跃会话期间产出额度的适配器（无活跃会话时 `quota/status` 返回空池），保留单 turn 进程生命周期，改为在运行中消费 `quota/status_update`（及 `auth/status_update`）并缓存最近一次观测快照（首次运行观测前允许显示暂无数据/未知）。
+   - 在工具中心和任务阻塞卡片前置暴露掉登录与额度余量（基于已缓存快照，不阻塞任务详情加载），派发失败链路识别 `-32003` 与 `resetsAt`。
 3. **开放 Claude Code 会话分叉（完整多工具改造）**：
    - 不只是去掉 [main.ts](../src/server/main.ts) 与 [dispatch-runtime.ts](../src/server/dispatch-runtime.ts) 的 `toolId !== "codex"` 检查，还需同步重构：
      - [main.ts](../src/server/main.ts) 的 `taskResumeAccess()`：将单工具 `forkAccess` 改为按 `toolId` 索引的映射，不再写死 `if (tool.id === "codex")`。

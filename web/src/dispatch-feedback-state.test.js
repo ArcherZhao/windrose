@@ -74,3 +74,22 @@ test("纯阶段更新复用已收到的部件，正文更新后用新部件替�
   });
   assert.equal(updated.parts, updatedParts);
 });
+
+test("仅会话权限模式变化时更新实时遥测对象，不复用旧快照", () => {
+  const initial = reconcileDispatchFeedback(null, "current", {
+    ...live,
+    telemetry: { sessionSettings: { modelId: "m1", mode: "read-only", source: "ACP" } },
+  });
+  const unchanged = reconcileDispatchFeedback(initial, "current", {
+    ...live,
+    telemetry: { sessionSettings: { modelId: "m1", mode: "read-only", source: "ACP" } },
+  });
+  assert.equal(unchanged, initial);
+  const changed = reconcileDispatchFeedback(initial, "current", {
+    ...live,
+    revision: 1,
+    telemetry: { sessionSettings: { modelId: "m1", mode: "workspace-write", source: "ACP" } },
+  });
+  assert.notEqual(changed, initial);
+  assert.equal(changed.telemetry.sessionSettings.mode, "workspace-write");
+});

@@ -5,7 +5,12 @@ import type { FastifyBaseLogger } from "fastify";
 import { contextInstructionSuffix } from "../memory/dialects.ts";
 import type { ProjectIdentity } from "../memory/types.ts";
 import { FileReferenceBindingChanged } from "../project-file-references.ts";
-import { runTool, ToolAbortError, UnconfirmedExitError, type ToolActivity, type ToolFailureStage, type ToolStage } from "../tools/adapter.ts";
+import type { AcpAuthStatus, AcpQuotaStatus } from "../tools/acp-status.ts";
+import {
+  runTool, ToolAbortError, UnconfirmedExitError,
+  type AvailableCommandSummary, type SessionCompactionSummary, type SessionNoticeSummary,
+  type ToolActivity, type ToolFailureStage, type ToolStage,
+} from "../tools/adapter.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
@@ -22,6 +27,9 @@ import { retryBusy } from "./sqlite-retry.ts";
 import { forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
 
 const livePreviewLimit = 24 * 1024;
+const liveThoughtLimit = 8 * 1024;
+const liveNoticeLimit = 16;
+const liveCompactionLimit = 16;
 const livePartLimit = 128;
 const maxConcurrentExecutions = 4;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
@@ -32,7 +40,10 @@ const reviewWorkspaceChanged = "审稿的工作目录已变化，请重新发起
 type ExecutionMemoryProject = { projectId: string; identity: ProjectIdentity; cwd: string };
 
 type LivePart = (TextUIPart & { id: string; messageId: string }) |
-  (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string });
+  (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string }) |
+  (DataUIPart<{ thought: { text: string } }> & { id: string }) |
+  (DataUIPart<{ notice: SessionNoticeSummary }> & { id: string }) |
+  (DataUIPart<{ compaction: SessionCompactionSummary }> & { id: string });
 
 type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
 export type ProcessFeedback = { parts: ProcessPart[]; truncated?: true; activitiesTruncated?: true };
@@ -54,6 +65,8 @@ export type LiveDispatch = {
   stopRequested?: true;
   approval?: ReturnType<typeof createDispatchApproval> & { projectId: string; toolId: string; objective: string };
   bytes: number;
+  thoughtBytes: number;
+  thoughtTruncated?: true;
   pendingSurrogate: string;
   pendingMessageId?: string;
   parts: LivePart[];
@@ -127,13 +140,73 @@ function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivit
   live.revision++;
 }
 
+function appendLiveThought(live: LiveDispatch, chunk: string) {
+  if (!chunk || live.thoughtTruncated) return;
+  const remaining = liveThoughtLimit - live.thoughtBytes;
+  if (remaining <= 0) {
+    live.thoughtTruncated = true;
+    return;
+  }
+  let text = chunk.slice(0, remaining + 1);
+  let bytes = Buffer.byteLength(text);
+  if (bytes > remaining) {
+    let chars = 0;
+    bytes = 0;
+    for (const char of text) {
+      const size = Buffer.byteLength(char);
+      if (bytes + size > remaining) break;
+      chars += char.length;
+      bytes += size;
+    }
+    text = text.slice(0, chars);
+    live.thoughtTruncated = true;
+  }
+  const safe = text.toWellFormed();
+  if (!safe) return;
+  const lastPart = live.parts.at(-1);
+  if (lastPart?.type === "data-thought") {
+    live.parts[live.parts.length - 1] = { ...lastPart, data: { text: lastPart.data.text + safe } };
+  } else {
+    if (live.parts.length >= livePartLimit) {
+      live.thoughtTruncated = true;
+      return;
+    }
+    live.parts.push({ type: "data-thought", id: `thought:${live.parts.length}`, data: { text: safe } });
+  }
+  live.thoughtBytes += bytes;
+  live.partsRevision++;
+  live.revision++;
+}
+
+function appendLiveNotice(live: LiveDispatch, notice: SessionNoticeSummary) {
+  if (live.parts.length >= livePartLimit || live.parts.filter(item => item.type === "data-notice").length >= liveNoticeLimit) return;
+  live.parts.push({ type: "data-notice", id: `notice:${live.parts.length}`, data: notice });
+  live.partsRevision++;
+  live.revision++;
+}
+
+function appendLiveCompaction(live: LiveDispatch, compaction: SessionCompactionSummary) {
+  const partId = `compaction:${compaction.compactionId}`;
+  const index = live.parts.findIndex(part => part.id === partId);
+  const part: LivePart = { type: "data-compaction", id: partId, data: compaction };
+  if (index !== -1) {
+    live.parts[index] = part;
+    live.partsRevision++;
+    live.revision++;
+  } else if (live.parts.length < livePartLimit && live.parts.filter(item => item.type === "data-compaction").length < liveCompactionLimit) {
+    live.parts.push(part);
+    live.partsRevision++;
+    live.revision++;
+  }
+}
+
 function completedProcessFeedback({ parts, preview, truncated, activitiesTruncated }: LiveDispatch,
   deliveredText?: string): ProcessFeedback | undefined {
-  const hasActivities = activitiesTruncated || parts.some(part => part.type === "data-activity");
+  const hasProcessParts = activitiesTruncated || parts.some(part => part.type !== "text");
   const matchesResult = deliveredText?.startsWith(preview);
   const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
-  if (!hasActivities && !hasUndeliveredText) return;
-  // Keep activity positions without storing a second copy of the result prefix.
+  if (!hasProcessParts && !hasUndeliveredText) return;
+  // Keep activity/thought/notice positions without storing a second copy of the result prefix.
   let offset = 0;
   const processParts = matchesResult ? parts.map<ProcessPart>(part => {
     if (part.type !== "text") return part;
@@ -167,6 +240,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
+  onToolCommands, onToolAccountStatus,
 }: {
   config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "memory">;
   store: Store;
@@ -182,6 +256,8 @@ export function createDispatchRuntime({
   onSettled?: (taskId: string, unconfirmed?: boolean) => void;
   memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
   isPrivateReviewPath?: PrivatePathCheck;
+  onToolCommands?: (projectId: string, toolId: string, commands: AvailableCommandSummary[]) => void;
+  onToolAccountStatus?: (toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus }) => void;
 }) {
   const live = new Map<string, LiveDispatch>();
   const executions = new Set<Promise<void>>();
@@ -207,7 +283,7 @@ export function createDispatchRuntime({
     const stopController = new AbortController();
     const current: LiveDispatch = {
       taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
-      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, pendingSurrogate: "", parts: [], stopController,
+      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, thoughtBytes: 0, pendingSurrogate: "", parts: [], stopController,
     };
     live.set(assignmentId, current);
     const notify = () => notifyTaskEvent(assignment.taskId);
@@ -289,7 +365,6 @@ export function createDispatchRuntime({
       if (session && !validScopes.includes(session.scope)) {
         throw new Error("会话所属的项目目录或工具配置已变更");
       }
-      if (forkRoot && tool.id !== "codex") throw new Error("此工具尚未开放复制会话历史");
       const attempt = forkRoot ? store.forkAttempt(forkRoot) : undefined;
       if (attempt && !attempt.branchSessionId) throw new Error(forkUnknownMessage);
       const fork = forkRoot && !attempt ? {
@@ -346,6 +421,7 @@ export function createDispatchRuntime({
       const executionToken = execute === runTool ? randomUUID() : undefined;
       if (executionToken) await retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { executionToken }));
       result = await execute(tool, {
+        toolId: tool.id,
         cwd: project.cwd, previousCwd: project.previousCwd,
         executionToken,
         additionalDirectories: readAdditionalDirectories,
@@ -439,6 +515,42 @@ export function createDispatchRuntime({
           const revision = current.revision;
           appendLiveText(current, chunk, messageId);
           if (current.revision !== revision) notify();
+        },
+        onThought: chunk => {
+          if (!accepting) return;
+          const revision = current.revision;
+          appendLiveThought(current, chunk);
+          if (current.revision !== revision) notify();
+        },
+        onSessionInfo: ({ title }) => {
+          if (!accepting || !title) return;
+          try {
+            if (store.setAutoTaskTitle(assignment.taskId, title)) notifyTaskEvent(assignment.taskId);
+          } catch (error) {
+            log.warn({ err: error, assignmentId }, "无法更新自动会话标题");
+          }
+        },
+        onAvailableCommands: commands => {
+          if (!accepting) return;
+          onToolCommands?.(project.id, tool.id, commands);
+        },
+        onNotice: notice => {
+          if (!accepting) return;
+          const revision = current.revision;
+          appendLiveNotice(current, notice);
+          if (current.revision !== revision) notify();
+        },
+        onCompaction: compaction => {
+          if (!accepting) return;
+          const revision = current.revision;
+          appendLiveCompaction(current, compaction);
+          if (current.revision !== revision) notify();
+        },
+        onAuthStatusUpdate: status => {
+          onToolAccountStatus?.(tool.id, { auth: status });
+        },
+        onQuotaStatusUpdate: status => {
+          onToolAccountStatus?.(tool.id, { quota: status });
         },
         onActivity: activity => { if (accepting) { appendLiveActivity(current, activity); notify(); } },
         onActivitiesTruncated: () => {

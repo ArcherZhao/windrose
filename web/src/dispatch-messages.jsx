@@ -31,14 +31,47 @@ function resultParts(result) {
   return result.messageBoundaries.map(({ id, start, end }) => ({ type: "text", id, start, text: result.text.slice(start, end) }));
 }
 
+const compactionStatuses = {
+  pending: "等待", running: "进行中", in_progress: "进行中", completed: "已完成", cancelled: "已取消", failed: "失败",
+};
+
+function isProcessDataPart(part) {
+  return part?.type === "data-activity" || part?.type === "data-thought" ||
+    part?.type === "data-notice" || part?.type === "data-compaction";
+}
+
+function SessionNotice({ notice }) {
+  if (!notice?.title) return null;
+  const status = notice.severity === "error" ? "error" : notice.severity === "warning" ? "running" : "completed";
+  return <TraceLine className="muted message-trace" role="status" status={status}>
+    提示 · {notice.title}{notice.description ? ` — ${notice.description}` : ""}
+  </TraceLine>;
+}
+
+function SessionCompaction({ compaction }) {
+  if (!compaction?.status) return null;
+  const label = compactionStatuses[compaction.status] ?? compaction.status;
+  const status = compaction.status === "failed" ? "error"
+    : compaction.status === "completed" || compaction.status === "cancelled" ? "completed" : "running";
+  return <>
+    <TraceLine className="muted message-trace" role="status" status={status}>
+      上下文压缩 · {label}{compaction.error ? `（${compaction.error}）` : ""}
+    </TraceLine>
+    {compaction.summary && <details className="message-thought muted">
+      <summary>压缩摘要</summary>
+      <div className="message-markdown-fallback">{compaction.summary}</div>
+    </details>}
+  </>;
+}
+
 function deliveredTimeline(parts, messages, showActivities, truncated) {
-  // A trailing activity may follow text that did not fit in the preview.
-  if (truncated && parts.at(-1)?.type === "data-activity") return null;
+  // A trailing process part may follow text that did not fit in the preview.
+  if (truncated && isProcessDataPart(parts.at(-1))) return null;
   const timeline = showActivities ? [] : null;
   let observedEnd = 0;
   let messageIndex = 0;
   for (const part of parts) {
-    if (part.type === "data-activity") {
+    if (isProcessDataPart(part)) {
       const previous = messages[messageIndex - 1];
       // A single Markdown document cannot be split at an activity without changing its meaning.
       if (previous && observedEnd < previous.start + previous.text.length) return null;
@@ -58,6 +91,16 @@ function renderMessageParts(parts, streaming, resultText, resultId) {
   return parts.map(part => {
     if (part.type === "data-activity") return <div key={`activity-${part.id}`} data-activity-id={part.id}>
       <ToolActivity activity={part.data} />
+    </div>;
+    if (part.type === "data-thought") return <details className="message-thought muted" key={`thought-${part.id}`} data-thought-id={part.id}>
+      <summary>思考过程</summary>
+      <div className="message-markdown-fallback">{part.data?.text}</div>
+    </details>;
+    if (part.type === "data-notice") return <div key={`notice-${part.id}`} data-notice-id={part.id}>
+      <SessionNotice notice={part.data} />
+    </div>;
+    if (part.type === "data-compaction") return <div key={`compaction-${part.id}`} data-compaction-id={part.id}>
+      <SessionCompaction compaction={part.data} />
     </div>;
     let text;
     if (part.type === "text") text = part.text;
@@ -97,7 +140,7 @@ export function DispatchMessages({ store, taskId, assignmentId, live, processFee
   const recentActivity = !feedback?.parts && feedback?.activity;
   const previewTruncated = !delivered && feedback?.truncated;
   const processNotes = recentActivity || feedback?.activitiesTruncated || previewTruncated;
-  const hasProcess = (delivered ? parts.some(part => part.type === "data-activity") : parts.length > 0) || processNotes;
+  const hasProcess = (delivered ? parts.some(isProcessDataPart) : parts.length > 0) || processNotes;
   const process = (live || processOpen) && (!delivered || processNotes) && <>
     {recentActivity && <ToolActivity activity={recentActivity} recent />}
     {!delivered && renderMessageParts(parts, live, result?.text)}

@@ -1,7 +1,7 @@
 import { latestSessionTelemetry } from "../../src/session-telemetry.ts";
 import { expectedWorkstationHeader } from "./memory-client.js";
 
-export const extraOptionLabels = { "fast-mode": "速度档", collaboration_mode: "协作模式" };
+export const extraOptionLabels = { "fast-mode": "速度档", mode: "权限模式", collaboration_mode: "协作模式" };
 
 export function optionAllows(option, value) {
   return option?.choices.some(choice => choice.value === value) ?? false;

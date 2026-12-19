@@ -24,8 +24,14 @@ import { FileReferenceBindingChanged, identifyFileReferenceDirectory, ProjectFil
   type FileReferenceInput } from "../project-file-references.ts";
 import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
   validRemotePort } from "../remote-config.ts";
-import { listToolSessions, readToolHandshake, readToolSettings, runTool } from "../tools/adapter.ts";
-import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
+import { listToolSessions, readToolHandshake, readToolSettings, runTool, type AvailableCommandSummary } from "../tools/adapter.ts";
+import {
+  authStatusSection, quotaStatusSection, summarizeAcpAccount,
+  type AcpAccountSummary, type AcpAuthStatus, type AcpQuotaStatus,
+} from "../tools/acp-status.ts";
+import {
+  isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings,
+} from "../tools/session-settings.ts";
 import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
 import type { ApprovalDecision } from "../tools/approval.ts";
@@ -65,10 +71,23 @@ const candidateSweepMs = 60 * 60_000;
 const memoryReconcileMs = 60_000;
 const taskSidebarLimit = 50;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-type ToolStatusSnapshot = { checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number };
+type ToolStatusSnapshot = {
+  checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number;
+  accountSummary?: AcpAccountSummary;
+};
 type HandshakeSnapshot = {
   section: StatusSection; imagePrompt?: boolean; sessionList?: boolean; sessionFork?: boolean; sessionResume?: boolean;
-  additionalDirectories?: boolean;
+  additionalDirectories?: boolean; sessionOptions?: boolean; authStatus?: boolean; quotaStatus?: boolean;
+  accountStatusChecked?: boolean; accountSeq?: number; auth?: AcpAuthStatus; quota?: AcpQuotaStatus;
+  accountSections?: StatusSection[]; accountSummary?: AcpAccountSummary;
+};
+type ObservedAccountSnapshot = {
+  auth?: AcpAuthStatus;
+  authCheckedAt?: string;
+  authSeq?: number;
+  quota?: AcpQuotaStatus;
+  quotaCheckedAt?: string;
+  quotaSeq?: number;
 };
 const toolStatusTtlMs = 60_000;
 type ToolSettingsSnapshot = Awaited<ReturnType<typeof readToolSettings>>;
@@ -182,7 +201,7 @@ function readHandoffMaterial(value: unknown): HandoffMaterialSelection {
   };
 }
 
-function readSettings(input: Record<string, unknown>): DispatchSettings {
+function readSettings(input: Record<string, unknown>, toolId?: string): DispatchSettings {
   const settings: DispatchSettings = {};
   if (input.modelId != null) settings.modelId = text(input.modelId, "modelId", settingLimit);
   if (input.expectedSessionModelId != null) {
@@ -200,7 +219,14 @@ function readSettings(input: Record<string, unknown>): DispatchSettings {
     const selected: Record<string, string> = {};
     for (const key of Object.keys(sessionOptionLabels)) {
       if (Object.hasOwn(raw, key)) {
-        selected[key] = text((raw as Record<string, unknown>)[key], "sessionOptions." + key, settingLimit);
+        const value = text((raw as Record<string, unknown>)[key], "sessionOptions." + key, settingLimit);
+        if (key === "mode" && !isAllowedDispatchMode(value, toolId)) {
+          throw new RequestError(400, "不允许的权限模式");
+        }
+        if (key === "collaboration_mode" && !isAllowedCollaborationModeValue(value)) {
+          throw new RequestError(400, "不允许的协作模式");
+        }
+        selected[key] = value;
       }
     }
     if (Object.keys(selected).length) settings.sessionOptions = selected;
@@ -223,14 +249,14 @@ function mediaType(request: FastifyRequest) {
   return request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
 }
 
-function readDispatchSettings(request: FastifyRequest, input: Record<string, unknown>, preview: boolean): DispatchSettings {
+function readDispatchSettings(request: FastifyRequest, input: Record<string, unknown>, preview: boolean, toolId?: string): DispatchSettings {
   if (Object.hasOwn(input, "composerSettings") && input.composerSettings !== true) {
     throw new RequestError(400, "无效的 composerSettings");
   }
   if (!preview && (input.composerSettings === true) !== (mediaType(request) === composerSettingsMediaType)) {
     throw new RequestError(415, "输入框派发需要匹配的设置协议", "COMPOSER_SETTINGS_MEDIA_TYPE_REQUIRED");
   }
-  return { ...readSettings(input), ...(input.composerSettings === true ? { composerSettings: true } : {}) };
+  return { ...readSettings(input, toolId), ...(input.composerSettings === true ? { composerSettings: true } : {}) };
 }
 
 function available(tool: Tool) {
@@ -501,6 +527,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const execute = options.execute ?? runTool;
   const settingsProbes = new Map<string, Promise<TimedToolSettings>>();
   const settingsSnapshots = new Map<string, TimedToolSettings>();
+  const toolCommandsCache = new Map<string, AvailableCommandSummary[]>();
+  const observedAccountCache = new Map<string, ObservedAccountSnapshot>();
   const sessionListProbes = new Map<string, ReturnType<typeof listToolSessions>>();
   const discoveryCwd = process.cwd();
   let closing = false;
@@ -526,11 +554,122 @@ export function createApp(inputConfig: ServiceConfig, options: {
     },
     onMemoryError: error => app.log.warn({ err: error }, "无法编译审稿记忆上下文"),
   });
+  let accountObservationSeq = 0;
+
+  function recordObservedAccount(toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus },
+    source: "probe" | "update", fixedSeq?: number) {
+    const previous = observedAccountCache.get(toolId) ?? {};
+    const now = new Date().toISOString();
+    const seq = fixedSeq ?? ++accountObservationSeq;
+    const next: ObservedAccountSnapshot = { ...previous };
+    let changed = false;
+    if (update.auth && (source === "update" || (update.auth.state !== "unknown" && (previous.authSeq ?? 0) <= seq))) {
+      next.auth = update.auth;
+      next.authCheckedAt = now;
+      next.authSeq = seq;
+      changed = true;
+      if (update.auth.state === "unauthenticated" && (source === "update" || (previous.quotaSeq ?? 0) <= seq)) {
+        next.quota = { pools: [] };
+        next.quotaCheckedAt = now;
+        next.quotaSeq = seq;
+      }
+    }
+    if (update.quota && (source === "update" || (update.quota.pools.length > 0 && (previous.quotaSeq ?? 0) <= seq))) {
+      next.quota = update.quota;
+      next.quotaCheckedAt = now;
+      next.quotaSeq = seq;
+      changed = true;
+    }
+    if (changed) cacheToolSnapshot(observedAccountCache, toolId, next);
+    return seq;
+  }
+
+  function mergedToolAccount(toolId: string, local?: HandshakeSnapshot): {
+    sections: StatusSection[];
+    summary?: AcpAccountSummary;
+  } {
+    const observed = observedAccountCache.get(toolId);
+    const localSeq = local?.accountSeq ?? 0;
+    const localCheckedAt = local?.section.checkedAt;
+    const useObservedAuth = Boolean(observed?.auth && observed.auth.state !== "unknown" &&
+      (!local?.auth || local.auth.state === "unknown" || (observed.authSeq ?? 0) >= localSeq));
+    const useObservedQuota = Boolean(observed?.quota && (
+      (observed.quotaSeq ?? 0) > localSeq ||
+      ((observed.quotaSeq ?? 0) === localSeq && !local?.quota?.pools.length) ||
+      (!local?.quota?.pools.length && observed.quota.pools.length > 0)
+    ));
+    const effectiveAuth = useObservedAuth ? observed!.auth : local?.auth;
+    const effectiveQuota = useObservedQuota ? observed!.quota : local?.quota;
+    const effectiveAuthAt = useObservedAuth ? observed!.authCheckedAt : localCheckedAt;
+    const effectiveQuotaAt = useObservedQuota ? observed!.quotaCheckedAt : localCheckedAt;
+
+    const localSections = local?.accountSections ?? [];
+    const sections: StatusSection[] = [];
+    let hasAuthSection = false;
+    let hasQuotaSection = false;
+    for (const item of localSections) {
+      if (item.title === "ACP 账户额度") {
+        hasQuotaSection = true;
+        if (useObservedQuota && observed?.quota && observed.quotaCheckedAt) {
+          sections.push(quotaStatusSection(observed.quota, observed.quotaCheckedAt, "ACP quota/status_update · 最近运行观测"));
+          continue;
+        }
+        if (local?.quota && localCheckedAt) {
+          sections.push(quotaStatusSection(local.quota, localCheckedAt, item.source));
+          continue;
+        }
+      }
+      if (item.title === "ACP 认证状态") {
+        hasAuthSection = true;
+        if (useObservedAuth && observed?.auth && observed.authCheckedAt) {
+          sections.push(authStatusSection(observed.auth, observed.authCheckedAt, "ACP auth/status_update · 最近运行观测"));
+          continue;
+        }
+      }
+      sections.push(item);
+    }
+    if (!hasQuotaSection && useObservedQuota && observed?.quota?.pools.length && observed.quotaCheckedAt) {
+      sections.push(quotaStatusSection(observed.quota, observed.quotaCheckedAt, "ACP quota/status_update · 最近运行观测"));
+    }
+    if (!hasAuthSection && useObservedAuth && observed?.auth && observed.authCheckedAt) {
+      sections.push(authStatusSection(observed.auth, observed.authCheckedAt, "ACP auth/status_update · 最近运行观测"));
+    }
+    const summary = effectiveAuth || effectiveQuota
+      ? summarizeAcpAccount(effectiveAuth, effectiveQuota, {
+        authCheckedAt: effectiveAuthAt,
+        quotaCheckedAt: effectiveQuotaAt,
+      })
+      : local?.accountSummary;
+    return { sections, summary };
+  }
+
+  function cachedTaskAccountAlerts(toolIds: readonly string[], project?: Project): Record<string, AcpAccountSummary> {
+    const alerts: Record<string, AcpAccountSummary> = {};
+    const now = Date.now();
+    for (const toolId of toolIds) {
+      const cached = project ? handshakeSnapshots.get(handshakeKey(toolId, project.cwd, project.id)) : undefined;
+      const local = cached && cached.expiresAt > now ? cached.snapshot : undefined;
+      const { summary } = mergedToolAccount(toolId, local);
+      if (summary && (summary.authState === "unauthenticated" || summary.quotaExhausted ||
+          summary.partialQuotaExhausted || summary.quotaRemainingSummary)) {
+        alerts[toolId] = summary;
+      }
+    }
+    return alerts;
+  }
+
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing, isRemoteClosing: () => !activeRemote?.listener.listening,
-    notifyTaskEvent, stopAfterStorageFailure, onSettled: (taskId, unconfirmed) => {
+    notifyTaskEvent, stopAfterStorageFailure,
+    onToolCommands: (projectId, toolId, commands) => {
+      cacheToolSnapshot(toolCommandsCache, JSON.stringify([projectId, toolId]), commands);
+    },
+    onToolAccountStatus: (toolId, update) => {
+      recordObservedAccount(toolId, update, "update");
+    },
+    onSettled: (taskId, unconfirmed) => {
       memory?.scheduleTask(taskId);
       memoryWriter?.noteDispatchActivity();
       if (unconfirmed) executionRecovery.wake(true);
@@ -547,22 +686,39 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
 
-  function toolHandshake(tool: Tool, cwd: string, projectId?: string, refresh = false): Promise<HandshakeSnapshot> {
+  function toolHandshake(tool: Tool, cwd: string, projectId?: string, refresh = false,
+    includeAccountStatus = false): Promise<HandshakeSnapshot> {
     const key = handshakeKey(tool.id, cwd, projectId);
-    const ongoing = handshakeProbes.get(key);
+    const probeKey = includeAccountStatus ? `${key}:account` : key;
+    const ongoing = handshakeProbes.get(probeKey) ?? (!includeAccountStatus ? handshakeProbes.get(`${key}:account`) : undefined);
     if (ongoing) return ongoing;
     const cached = handshakeSnapshots.get(key);
-    if (!refresh && cached && cached.expiresAt > Date.now()) return Promise.resolve(cached.snapshot);
+    if (!refresh && cached && cached.expiresAt > Date.now() && (!includeAccountStatus || cached.snapshot.accountStatusChecked)) {
+      return Promise.resolve(cached.snapshot);
+    }
     const handshake: StatusSection = { title: "工具握手", source: "ACP initialize", state: "unavailable", metrics: [] };
     const failed = (): HandshakeSnapshot => ({
       section: { ...handshake, state: "failed", checkedAt: new Date().toISOString() },
     });
     if (handshakeProbes.size >= 4) return Promise.resolve(failed());
-    const probe = (options.readHandshake ?? readToolHandshake)(tool, { cwd, timeoutMs: Math.min(config.timeoutMs, 8000) }).then(result => {
+    const probeStartedSeq = includeAccountStatus ? ++accountObservationSeq : undefined;
+    const probe = (options.readHandshake ?? readToolHandshake)(tool, {
+      cwd, timeoutMs: Math.min(config.timeoutMs, 8000), ...(includeAccountStatus ? { includeAccountStatus: true } : {}),
+    }).then(result => {
       const now = Date.now();
+      const accountSeq = includeAccountStatus && (result.auth || result.quota)
+        ? recordObservedAccount(tool.id, { auth: result.auth, quota: result.quota }, "probe", probeStartedSeq)
+        : probeStartedSeq;
       const snapshot: HandshakeSnapshot = {
         imagePrompt: result.imagePrompt, sessionFork: result.sessionFork, sessionResume: result.sessionResume,
         sessionList: result.sessionList, additionalDirectories: result.additionalDirectories,
+        sessionOptions: result.sessionOptions, authStatus: result.authStatus, quotaStatus: result.quotaStatus,
+        ...(includeAccountStatus ? { accountStatusChecked: true } : {}),
+        ...(accountSeq !== undefined ? { accountSeq } : {}),
+        ...(result.auth ? { auth: result.auth } : {}),
+        ...(result.quota ? { quota: result.quota } : {}),
+        ...(result.accountSections ? { accountSections: result.accountSections } : {}),
+        ...(result.accountSummary ? { accountSummary: result.accountSummary } : {}),
         section: { ...handshake, state: "available", checkedAt: new Date(now).toISOString(), metrics: [
           ...(result.version ? [{ label: "适配器版本", value: result.version }] : []),
           { label: "ACP 版本", value: String(result.protocolVersion) },
@@ -571,6 +727,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
           { label: "会话恢复", value: result.sessionResume ? "支持" : "未声明" },
           { label: "会话关闭", value: result.sessionClose ? "支持" : "未声明" },
           { label: "会话分叉", value: result.sessionFork ? "支持" : "未声明" },
+          ...(result.sessionOptions ? [{ label: "会话选项预检", value: "支持" }] : []),
+          ...(result.authStatus ? [{ label: "ACP 认证状态", value: "支持" }] : []),
+          ...(result.quotaStatus ? [{ label: "ACP 额度查询", value: "支持" }] : []),
           { label: "图像输入", value: result.imagePrompt ? "支持" : "未声明" },
         ] },
       };
@@ -582,8 +741,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }, () => {
       handshakeSnapshots.delete(key);
       return failed();
-    }).finally(() => handshakeProbes.delete(key));
-    handshakeProbes.set(key, probe);
+    }).finally(() => handshakeProbes.delete(probeKey));
+    handshakeProbes.set(probeKey, probe);
     return probe;
   }
 
@@ -972,17 +1131,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (!(error instanceof RequestError)) throw error;
       project = undefined;
     }
-    let forkAccess: (ReturnType<typeof sessionScopes> & { toolId: string }) | undefined;
     if (project && directory) {
       for (const tool of config.tools) {
         if (!available(tool) || resumeCapabilities.get(handshakeKey(tool.id, project.cwd, project.id))?.supported === false) continue;
         const scope = sessionScopes(project, tool, directory);
         scopes.set(tool.id, scope);
-        if (tool.id === "codex") forkAccess = { toolId: tool.id, ...scope };
       }
     }
     const resumeRevision = createHash("sha256").update(JSON.stringify([...scopes])).digest("hex");
-    return { project, directory, forkAccess, resumeRevision, scopes };
+    return { project, directory, resumeRevision, scopes };
   }
 
   function unconfirmedResumeTools(taskId: string, project: Project) {
@@ -1215,17 +1372,21 @@ export function createApp(inputConfig: ServiceConfig, options: {
         const ongoing = statusProbes.get(key);
         if (ongoing) return ongoing;
         if (statusProbes.size >= 4) throw new RequestError(409, "正在读取工具状态，请稍后重试");
-        const transport = toolHandshake(tool, cwd, project?.id, request.query.refresh === "1");
+        const transport = toolHandshake(tool, cwd, project?.id, request.query.refresh === "1", true);
         // The account behind a native tool can change without changing its launch arguments.
         const provider = readProviderStatus(tool, cwd).catch((): StatusSection[] => [
           { title: "提供商状态", source: "原生工具接口", state: "failed", checkedAt: new Date().toISOString(), metrics: [] },
         ]);
-        const probe = Promise.all([transport, provider]).then(([local, native]): ToolStatusSnapshot => ({
-          checkedAt: new Date().toISOString(), sections: [local.section, ...native],
-          ...(typeof local.imagePrompt === "boolean" && local.section.checkedAt ? {
-            imagePrompt: local.imagePrompt, imagePromptExpiresAt: Date.parse(local.section.checkedAt) + toolStatusTtlMs,
-          } : {}),
-        })).finally(() => statusProbes.delete(key));
+        const probe = Promise.all([transport, provider]).then(([local, native]): ToolStatusSnapshot => {
+          const account = mergedToolAccount(tool.id, local);
+          return {
+            checkedAt: new Date().toISOString(), sections: [local.section, ...account.sections, ...native],
+            ...(account.summary ? { accountSummary: account.summary } : {}),
+            ...(typeof local.imagePrompt === "boolean" && local.section.checkedAt ? {
+              imagePrompt: local.imagePrompt, imagePromptExpiresAt: Date.parse(local.section.checkedAt) + toolStatusTtlMs,
+            } : {}),
+          };
+        }).finally(() => statusProbes.delete(key));
         statusProbes.set(key, probe);
         return probe;
       };
@@ -1305,7 +1466,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
         state = store.taskStatus(id);
         access = taskResumeAccess(state.projectId);
       }
-      const status = { version: state.version, resumeVersion: state.resumeVersion, active: state.active, resumeRevision: access.resumeRevision };
+      const accountAlerts = cachedTaskAccountAlerts(store.taskToolIds(id), access.project);
+      const status = {
+        version: state.version,
+        resumeVersion: state.resumeVersion,
+        active: state.active,
+        resumeRevision: access.resumeRevision,
+        ...(Object.keys(accountAlerts).length ? { accountAlerts } : {}),
+      };
       const { liveRevisions, liveParts } = request.query;
       const projection = typeof liveParts === "string" ? "parts" : "legacy";
       const revisions = projection === "parts" ? liveParts : liveRevisions;
@@ -1372,19 +1540,39 @@ export function createApp(inputConfig: ServiceConfig, options: {
     } else if (view !== undefined) throw new RequestError(400, "无效的任务读取方式");
     const projectId = store.task(id).projectId;
     const access = taskResumeAccess(projectId);
-    const tool = config.tools.find(item => item.id === "codex");
-    const detail = { ...store.taskDetail(id, access.forkAccess, toolId => access.scopes.get(toolId), compact),
-      resumeRevision: access.resumeRevision };
-    if (!tool || !access.project || !detail.assignments.some(item => item.canFork)) return detail;
+    const scopeLookup = (toolId: string) => access.scopes.get(toolId);
+    const rawDetail = store.taskDetail(id, scopeLookup, scopeLookup, compact);
+    const taskToolIds = [...new Set(rawDetail.assignments.map(item => item.toolId))];
+    const accountAlerts = cachedTaskAccountAlerts(taskToolIds, access.project);
+    const detail = {
+      ...rawDetail,
+      resumeRevision: access.resumeRevision,
+      ...(Object.keys(accountAlerts).length ? { accountAlerts } : {}),
+    };
+    const forkToolIds = [...new Set(detail.assignments.filter(item => item.canFork).map(item => item.toolId))];
+    if (!access.project || !forkToolIds.length) return detail;
     requireTrustedRead(request);
-    const capabilities = await toolHandshake(tool, access.project.cwd, projectId);
+    const projectCwd = access.project.cwd;
+    const checked = new Map(await Promise.all(forkToolIds.map(async toolId => {
+      const tool = config.tools.find(item => item.id === toolId);
+      const capabilities = tool ? await toolHandshake(tool, projectCwd, projectId) : undefined;
+      return [toolId, capabilities] as const;
+    })));
     const updated = taskResumeAccess(projectId);
-    const current = store.taskDetail(id, updated.forkAccess, toolId => updated.scopes.get(toolId), compact);
+    const updatedLookup = (toolId: string) => updated.scopes.get(toolId);
+    const current = store.taskDetail(id, updatedLookup, updatedLookup, compact);
+    const updatedAlerts = cachedTaskAccountAlerts([...new Set(current.assignments.map(item => item.toolId))], updated.project);
     return {
-      ...current, resumeRevision: updated.resumeRevision, assignments: current.assignments.map(item => item.canFork &&
-        (!capabilities?.sessionList || !capabilities.sessionResume ||
-          (item.forkStatus !== "created" && !capabilities.sessionFork))
-        ? { ...item, canFork: undefined } : item),
+      ...current,
+      resumeRevision: updated.resumeRevision,
+      ...(Object.keys(updatedAlerts).length ? { accountAlerts: updatedAlerts } : {}),
+      assignments: current.assignments.map(item => {
+        if (!item.canFork) return item;
+        const capabilities = checked.get(item.toolId);
+        return (!capabilities?.sessionList || !capabilities.sessionResume ||
+            (item.forkStatus !== "created" && !capabilities.sessionFork))
+          ? { ...item, canFork: undefined } : item;
+      }),
     };
   });
   app.get<{ Params: { id: string; assignmentId: string } }>(
@@ -1475,19 +1663,23 @@ export function createApp(inputConfig: ServiceConfig, options: {
   app.get<{ Querystring: Record<string, unknown> }>("/api/tool-options", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
-    const { projectId, toolId, modelId, useProjectDefaults, prefetch, refresh } = request.query;
+    const { projectId, toolId, modelId, sessionId, useProjectDefaults, prefetch, refresh } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
     const tool = requireTool(text(toolId, "toolId", 128));
     const explicitModel = modelId == null ? undefined : text(modelId, "modelId", settingLimit);
+    const explicitSessionId = sessionId == null ? undefined : text(sessionId, "sessionId", 1024);
     const defaults = useProjectDefaults === "1" ? store.toolPreferences(project.id, tool.id) : undefined;
     const defaultModel = explicitModel === undefined ? defaults?.modelId : undefined;
     const model = explicitModel ?? defaultModel;
     const projectReasoningEffort = model === defaults?.modelId ? defaults?.reasoningEffort : undefined;
+    const cachedCommands = toolCommandsCache.get(JSON.stringify([project.id, tool.id]));
     const response = ({ snapshot, checkedAt }: TimedToolSettings) => ({
-      ...snapshot, catalogCheckedAt: checkedAt, ...(projectReasoningEffort === undefined ? {} : { projectReasoningEffort }),
+      ...snapshot, catalogCheckedAt: checkedAt,
+      ...(projectReasoningEffort === undefined ? {} : { projectReasoningEffort }),
+      ...(cachedCommands?.length ? { availableCommands: cachedCommands } : {}),
     });
     const directorySettings = projectDirectorySettings(project);
-    const key = JSON.stringify([project.id, tool.id, model, directorySettings]);
+    const key = JSON.stringify([project.id, tool.id, model, explicitSessionId, directorySettings]);
     const forceRefresh = refresh === "1";
     const cached = forceRefresh ? undefined : settingsSnapshots.get(key);
     const now = Date.now();
@@ -1498,7 +1690,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const speculative = !forceRefresh && (prefetch === "1" || Boolean(stale));
     if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
       probe = readToolSettings(tool, {
-        cwd: project.cwd, modelId: model, timeoutMs: Math.min(config.timeoutMs, 8000),
+        toolId: tool.id, cwd: project.cwd, modelId: model, sessionId: explicitSessionId,
+        timeoutMs: Math.min(config.timeoutMs, 8000),
         additionalDirectories: () => projects.additionalDirectoriesForSession(project.id, directorySettings),
       }).then(snapshot => {
         const observed = { checkedAt: Date.now(), snapshot };
@@ -1589,7 +1782,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(400, "新任务可以选择已有会话，派发记录与结果来源限当前任务");
     }
     const session = sessionId ? { sessionId } : {};
-    const settings = readDispatchSettings(request, value, Boolean(preview));
+    const settings = readDispatchSettings(request, value, Boolean(preview), toolId);
     const action = () => {
       const project = projectForFileReferences(projectId, fileReferenceInput?.fileReferenceBinding, true);
       const tool = requireTool(toolId);
@@ -1636,7 +1829,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(400, "分叉来源只用于分叉续聊入口");
     }
     const forkFromAssignmentId = mode === "fork" ? text(value.forkFromAssignmentId, "forkFromAssignmentId", 128) : undefined;
-    if (mode === "fork" && toolId !== "codex") throw new RequestError(400, "此工具尚未开放复制会话历史");
     let sourceRange;
     if (mode === "excerpt" || (mode === "material" && Object.hasOwn(value, "sourceRange"))) {
       if (!sourceResultId || !isSourceRange(value.sourceRange)) {
@@ -1656,7 +1848,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const material = mode === "material" ? readHandoffMaterial(value.material) : undefined;
     const session = sessionId ? { sessionId } : resumeFromAssignmentId ? { resumeFromAssignmentId }
       : forkFromAssignmentId ? { forkFromAssignmentId } : {};
-    const settings = readDispatchSettings(request, value, Boolean(preview));
+    const settings = readDispatchSettings(request, value, Boolean(preview), toolId);
     const target = assignmentPath(id, mode) + dispatchSuffix(variant);
     let recentScopes: ReturnType<typeof sessionScopes> | undefined;
     let recentUnverified = false;

@@ -7773,3 +7773,368 @@ test("未交付的待核对派发不能以保留后台进程的方式释放", as
   assert.match((await response.json()).error, /只有已交付的派发/);
   await readState(service, task.taskId, 0, "needs_check");
 });
+
+test("多工具会话分叉：Claude 声明 sessionFork 后开放分叉且按工具分别校验能力", async t => {
+  const config = await fixture(t);
+  config.tools = [
+    { id: "claude", name: "Claude", command: process.execPath, args: [] },
+    { id: "hermes", name: "Hermes", command: process.execPath, args: [] },
+  ];
+  let forkEnabled = true;
+  const service = await launch(config, {
+    readHandshake: async tool => ({
+      agent: tool.id, version: "0.118.1", protocolVersion: 1, authMethods: 1,
+      sessionList: true, sessionResume: true, sessionClose: true,
+      sessionFork: tool.id === "claude" ? forkEnabled : false, imagePrompt: false,
+    }),
+    execute: async (tool, opts) => {
+      if (opts.fork) {
+        opts.fork.onRequest();
+        opts.fork.onCreated(`${tool.id}-branch`);
+        return { text: "分叉继续完成", sessionId: `${tool.id}-branch` };
+      }
+      if (opts.resume) throw new ToolFailure("恢复会话失败", false, "resuming_session");
+      return { text: "首轮完成", sessionId: `${tool.id}-parent` };
+    },
+  });
+  t.after(() => service.close());
+
+  const first = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "claude", instruction: "首轮",
+  }, "c1")).json();
+  await readState(service, first.taskId, 0, "succeeded");
+  await service.request(`/api/tasks/${first.taskId}/assignments`, {
+    toolId: "claude", instruction: "续聊失败", resumeFromAssignmentId: first.assignmentId,
+  }, "c2");
+  const failed = await readState(service, first.taskId, 1, "failed");
+  assert.equal(failed.canFork, true);
+
+  // Fork succeeds for Claude (no longer restricted to codex only).
+  const forked = await service.request(`/api/tasks/${first.taskId}/assignments/fork`, {
+    toolId: "claude", instruction: "分叉继续", forkFromAssignmentId: failed.assignmentId,
+  }, "c3");
+  assert.equal(forked.status, 201);
+  const done = await readState(service, first.taskId, 2, "succeeded");
+  assert.equal(done.result.text, "分叉继续完成");
+  assert.equal(done.sessionId, "claude-branch");
+
+  // When handshake lacks sessionFork, canFork is masked per tool.
+  forkEnabled = false;
+  const second = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "hermes", instruction: "hermes 首轮",
+  }, "h1")).json();
+  await readState(service, second.taskId, 0, "succeeded");
+  const hermesResume = await service.request(`/api/tasks/${second.taskId}/assignments`, {
+    toolId: "hermes", instruction: "hermes 失败", resumeFromAssignmentId: second.assignmentId,
+  }, "h2");
+  assert.equal(hermesResume.status, 201);
+  const hermesFailed = await readState(service, second.taskId, 1, "failed");
+  assert.equal(hermesFailed.canFork, undefined);
+});
+
+test("工具状态暴露 ACP 认证与额度摘要，且模式切换在 HTTP 边界拦截高危与 plan 模式", async t => {
+  const config = await fixture(t);
+  config.tools = [
+    { id: "codex", name: "Codex", command: process.execPath, args: [] },
+    { id: "claude", name: "Claude", command: process.execPath, args: [] },
+  ];
+  const service = await launch(config, {
+    readHandshake: async (_tool, opts) => ({
+      agent: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", protocolVersion: 1, authMethods: 1,
+      sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
+      sessionOptions: true, authStatus: true, quotaStatus: true, imagePrompt: true,
+      ...(opts.includeAccountStatus ? {
+        accountSections: [
+          { title: "ACP 认证状态", source: "ACP auth/status", state: "available" as const,
+            checkedAt: "2026-12-19T00:00:00.000Z", metrics: [{ label: "登录状态", value: "未登录" }] },
+          { title: "ACP 账户额度", source: "ACP quota/status", state: "available" as const,
+            checkedAt: "2026-12-19T00:00:00.000Z", metrics: [{ label: "Plan · 状态", value: "已用尽" }] },
+        ],
+        accountSummary: { authState: "unauthenticated" as const, quotaExhausted: true, quotaResetsAt: "2099-01-01T00:00:00.000Z" },
+      } : {}),
+    }),
+    execute: async (_tool, opts) => ({ text: JSON.stringify(opts.settings?.sessionOptions ?? {}), sessionId: "m1" }),
+  });
+  t.after(() => service.close());
+
+  const status = await (await service.request("/api/tools/claude/status?projectId=test")).json();
+  assert.deepEqual(status.accountSummary, {
+    authState: "unauthenticated", quotaExhausted: true, quotaResetsAt: "2099-01-01T00:00:00.000Z",
+  });
+  assert.ok(status.sections.some((s: { title: string }) => s.title === "ACP 认证状态"));
+  assert.ok(status.sections.some((s: { title: string }) => s.title === "ACP 账户额度"));
+
+  // Safe mode passes HTTP boundary; dangerous/plan modes are rejected with 400.
+  const allowed = await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "安全模式", sessionOptions: { mode: "workspace-write" },
+  }, "mode-ok");
+  assert.equal(allowed.status, 201);
+  const settled = await readState(service, (await allowed.json()).taskId, 0, "succeeded");
+  assert.equal(settled.result.text, JSON.stringify({ mode: "workspace-write" }));
+
+  for (const [toolId, badMode] of [
+    ["codex", "agent-full-access"],
+    ["codex", "plan"],
+    ["claude", "bypassPermissions"],
+    ["claude", "plan"],
+  ]) {
+    const blocked = await service.request("/api/tasks", {
+      projectId: "test", toolId, instruction: "拒绝", sessionOptions: { mode: badMode },
+    }, `bad-${toolId}-${badMode}`);
+    assert.equal(blocked.status, 400, `${toolId} should reject ${badMode}`);
+  }
+});
+
+test("自动会话标题不覆盖人工标题，思考/提示/压缩进入过程反馈而不混入正式正文", async t => {
+  const config = await fixture(t);
+  let emitTitle = "自动标题一";
+  const service = await launch(config, {
+    execute: async (_tool, opts) => {
+      opts.onThought?.("第一段思考");
+      opts.onThought?.("第二段思考");
+      opts.onNotice?.({ severity: "warning", title: "策略提示", description: "已降级" });
+      opts.onCompaction?.({ compactionId: "cmp-1", status: "completed" });
+      opts.onSessionInfo?.({ title: emitTitle });
+      opts.onAvailableCommands?.([{ name: "compact", description: "压缩上下文" }]);
+      opts.onVisibleText?.("正式正文");
+      return { text: "正式正文", sessionId: "obs-session" };
+    },
+  });
+  t.after(() => service.close());
+
+  const created = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction: "开始",
+  }, "obs-1")).json();
+  const done = await readState(service, created.taskId, 0, "succeeded");
+  assert.equal(done.result.text, "正式正文");
+  assert.ok(done.processFeedback?.parts.some((p: { type: string; data?: { text?: string } }) =>
+    p.type === "data-thought" && p.data?.text === "第一段思考第二段思考"));
+  assert.ok(done.processFeedback?.parts.some((p: { type: string; data?: { title?: string } }) =>
+    p.type === "data-notice" && p.data?.title === "策略提示"));
+  assert.ok(done.processFeedback?.parts.some((p: { type: string; data?: { status?: string } }) =>
+    p.type === "data-compaction" && p.data?.status === "completed"));
+
+  const detail = await (await service.request(`/api/tasks/${created.taskId}`)).json();
+  assert.equal(detail.title, "自动标题一");
+
+  // Manual rename must not be overwritten by a subsequent auto title.
+  const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+  const renamed = await service.request(`/api/tasks/${created.taskId}/title`, {
+    title: "人工标题", expectedTitle: "自动标题一",
+  }, "obs-rename", { "x-windrose-expected-workstation": workstationUuid });
+  assert.equal(renamed.status, 200);
+  emitTitle = "自动标题二";
+  await service.request(`/api/tasks/${created.taskId}/assignments`, {
+    toolId: "one", instruction: "继续", resumeFromAssignmentId: created.assignmentId,
+  }, "obs-2");
+  await readState(service, created.taskId, 1, "succeeded");
+  const after = await (await service.request(`/api/tasks/${created.taskId}`)).json();
+  assert.equal(after.title, "人工标题");
+
+  // Cached availableCommands are exposed via /api/tool-options (not duplicated on live snapshots).
+  const liveStatus = await (await service.request(`/api/tasks/${created.taskId}/status`)).json();
+  assert.equal(liveStatus.live?.[0]?.availableCommands, undefined);
+});
+
+test("Claude 运行期观测的 quota/status_update 补充工具中心与任务阻塞卡片，且 HTTP 边界拦截 collaboration_mode=plan", async t => {
+  const config = await fixture(t);
+  config.tools = [
+    { id: "claude", name: "Claude", command: process.execPath, args: [] },
+    { id: "codex", name: "Codex", command: process.execPath, args: [] },
+  ];
+  let handshakes = 0;
+  const service = await launch(config, {
+    readHandshake: async (_tool, opts) => {
+      handshakes++;
+      return {
+        agent: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", protocolVersion: 1, authMethods: 1,
+        sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
+        sessionOptions: true, authStatus: true, quotaStatus: true, imagePrompt: true,
+        ...(opts.includeAccountStatus ? {
+          auth: { state: "authenticated" as const, accounts: [{ label: "Claude Max", active: true }] },
+          quota: { pools: [] },
+          accountSections: [
+            { title: "ACP 账户额度", source: "ACP quota/status", state: "unavailable" as const,
+              checkedAt: "2026-12-19T00:00:00.000Z", metrics: [] },
+            { title: "ACP 认证状态", source: "ACP auth/status", state: "available" as const,
+              checkedAt: "2026-12-19T00:00:00.000Z", metrics: [{ label: "登录状态", value: "已认证" }] },
+          ],
+          accountSummary: { authState: "authenticated" as const },
+        } : {}),
+      };
+    },
+    execute: async (_tool, opts) => {
+      opts.onQuotaStatusUpdate?.({
+        pools: [{
+          poolId: "claude", label: "Plan usage", state: "exhausted",
+          meters: [{ meterId: "5h", label: "5小时窗口", usedPercent: 100, status: "exceeded", resetsAt: "2099-04-01T00:00:00.000Z" }],
+        }],
+      });
+      throw new ToolFailure("工具执行失败（账户额度已用尽）");
+    },
+  });
+  t.after(() => service.close());
+
+  // HTTP boundary blocks collaboration_mode=plan in Phase 1.
+  const planBlocked = await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "计划", sessionOptions: { collaboration_mode: "plan" },
+  }, "collab-plan");
+  assert.equal(planBlocked.status, 400);
+
+  // Before any live turn, Claude stateless quota/status has no pools -> unavailable, no false alarm.
+  const initialStatus = await (await service.request("/api/tools/claude/status?projectId=test")).json();
+  assert.equal(initialStatus.accountSummary?.quotaExhausted, undefined);
+
+  // A live turn observes quota/status_update; both tool center and task blocker card reflect it without extra probes.
+  const failed = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "claude", instruction: "触发限额",
+  }, "claude-quota")).json();
+  await readState(service, failed.taskId, 0, "failed");
+
+  const handshakesBeforeTask = handshakes;
+  const detail = await (await service.request(`/api/tasks/${failed.taskId}`)).json();
+  assert.equal(handshakes, handshakesBeforeTask);
+  assert.equal(detail.accountAlerts?.claude?.authState, "authenticated");
+  assert.equal(detail.accountAlerts?.claude?.quotaExhausted, true);
+  assert.equal(detail.accountAlerts?.claude?.quotaResetsAt, "2099-04-01T00:00:00.000Z");
+  assert.equal(detail.accountAlerts?.claude?.quotaRemainingSummary, "5小时窗口剩余 0%");
+  assert.ok(typeof detail.accountAlerts?.claude?.checkedAt === "string");
+
+  await new Promise(resolve => setTimeout(resolve, 10));
+  const updatedStatus = await (await service.request("/api/tools/claude/status?projectId=test&refresh=1")).json();
+  assert.equal(updatedStatus.accountSummary?.quotaExhausted, true);
+  assert.equal(updatedStatus.accountSummary?.quotaResetsAt, "2099-04-01T00:00:00.000Z");
+  assert.equal(updatedStatus.accountSummary?.quotaCheckedAt, detail.accountAlerts?.claude?.quotaCheckedAt);
+  assert.ok(typeof updatedStatus.accountSummary?.authCheckedAt === "string");
+  assert.notEqual(updatedStatus.accountSummary?.authCheckedAt, updatedStatus.accountSummary?.quotaCheckedAt);
+  const quotaSection = updatedStatus.sections.find((s: { title: string }) => s.title === "ACP 账户额度");
+  assert.equal(quotaSection.state, "available");
+  assert.match(quotaSection.source, /quota\/status_update/);
+});
+
+test("新观测的掉登录/耗尽与空池重置不被旧缓存握手覆盖", async t => {
+  const config = await fixture(t);
+  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, args: [] }];
+  let phase = "exhaust";
+  const service = await launch(config, {
+    readHandshake: async (_tool, opts) => ({
+      agent: "@agentclientprotocol/codex-acp", version: "2.16.1", protocolVersion: 1, authMethods: 1,
+      sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
+      authStatus: true, quotaStatus: true, imagePrompt: true,
+      ...(opts.includeAccountStatus ? {
+        auth: { state: "authenticated" as const, accounts: [{ label: "ChatGPT Pro", active: true }] },
+        quota: {
+          pools: [{ poolId: "codex", state: "available" as const,
+            meters: [{ meterId: "primary", label: "周窗口", usedPercent: 20, resetsAt: "2099-05-01T00:00:00.000Z" }] }],
+        },
+        accountSections: [
+          { title: "ACP 账户额度", source: "ACP quota/status", state: "available" as const,
+            checkedAt: "2026-12-19T00:00:00.000Z", metrics: [{ label: "codex · 状态", value: "可用" }] },
+          { title: "ACP 认证状态", source: "ACP auth/status", state: "available" as const,
+            checkedAt: "2026-12-19T00:00:00.000Z", metrics: [{ label: "登录状态", value: "已认证" }] },
+        ],
+        accountSummary: { authState: "authenticated" as const, quotaExhausted: false },
+      } : {}),
+    }),
+    execute: async (_tool, opts) => {
+      if (phase === "exhaust") {
+        opts.onAuthStatusUpdate?.({ state: "unauthenticated", accounts: [] });
+        opts.onQuotaStatusUpdate?.({
+          pools: [{ poolId: "codex", state: "exhausted",
+            meters: [{ meterId: "primary", label: "周窗口", usedPercent: 100, status: "exceeded", resetsAt: "2099-05-01T00:00:00.000Z" }] }],
+        });
+        throw new ToolFailure("需要身份认证");
+      }
+      opts.onAuthStatusUpdate?.({ state: "authenticated", accounts: [{ label: "ChatGPT Pro", active: true }] });
+      opts.onQuotaStatusUpdate?.({ pools: [] });
+      return { text: "recovered", sessionId: "s-ok" };
+    },
+  });
+  t.after(() => service.close());
+
+  // 1. Prime cached handshake with authenticated + available (valid for 60s).
+  const initial = await (await service.request("/api/tools/codex/status?projectId=test")).json();
+  assert.equal(initial.accountSummary?.authState, "authenticated");
+  assert.equal(initial.accountSummary?.quotaExhausted, false);
+
+  // 2. Newer runtime observation reports unauthenticated + exhausted -> MUST beat the older cached handshake!
+  const first = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "失败",
+  }, "stale-1")).json();
+  await readState(service, first.taskId, 0, "failed");
+  const detail = await (await service.request(`/api/tasks/${first.taskId}`)).json();
+  assert.equal(detail.accountAlerts?.codex?.authState, "unauthenticated");
+  assert.equal(detail.accountAlerts?.codex?.quotaExhausted, true);
+  const statusBeforeClear = await (await service.request(`/api/tasks/${first.taskId}/status`)).json();
+  assert.equal(statusBeforeClear.accountAlerts?.codex?.authState, "unauthenticated");
+  assert.equal(statusBeforeClear.accountAlerts?.codex?.quotaExhausted, true);
+
+  // 3. Newer runtime empty-pool quota/status_update clears the exhausted alert, and /status reflects it without version change.
+  phase = "clear";
+  const second = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "恢复",
+  }, "stale-2")).json();
+  await readState(service, second.taskId, 0, "succeeded");
+  const statusAfterClear = await (await service.request(`/api/tasks/${first.taskId}/status`)).json();
+  assert.equal(statusAfterClear.version, statusBeforeClear.version);
+  assert.equal(statusAfterClear.accountAlerts, undefined);
+  const afterClear = await (await service.request(`/api/tasks/${first.taskId}`)).json();
+  assert.equal(afterClear.accountAlerts?.codex, undefined);
+});
+
+test("握手进行期间到达的运行期 quota/status_update 不被后返回的旧握手覆盖", async t => {
+  const config = await fixture(t);
+  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, args: [] }];
+  let releaseHandshake!: () => void;
+  const handshakeGate = new Promise<void>(resolve => { releaseHandshake = resolve; });
+  let handshakeStarted!: () => void;
+  const startedGate = new Promise<void>(resolve => { handshakeStarted = resolve; });
+  const service = await launch(config, {
+    readHandshake: async (_tool, opts) => {
+      if (opts.includeAccountStatus) {
+        handshakeStarted();
+        await handshakeGate;
+      }
+      return {
+        agent: "@agentclientprotocol/codex-acp", version: "2.16.1", protocolVersion: 1, authMethods: 1,
+        sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
+        authStatus: true, quotaStatus: true, imagePrompt: true,
+        ...(opts.includeAccountStatus ? {
+          auth: { state: "authenticated" as const, accounts: [{ label: "ChatGPT Pro", active: true }] },
+          quota: {
+            pools: [{ poolId: "codex", state: "available" as const,
+              meters: [{ meterId: "5h", label: "5小时窗口", usedPercent: 10, resetsAt: "2099-05-01T00:00:00.000Z" }] }],
+          },
+          accountSections: [
+            { title: "ACP 账户额度", source: "ACP quota/status", state: "available" as const,
+              checkedAt: "2026-12-19T00:00:00.000Z", metrics: [{ label: "codex · 状态", value: "可用" }] },
+          ],
+          accountSummary: { authState: "authenticated" as const, quotaExhausted: false },
+        } : {}),
+      };
+    },
+    execute: async (_tool, opts) => {
+      opts.onQuotaStatusUpdate?.({
+        pools: [{ poolId: "codex", state: "exhausted",
+          meters: [{ meterId: "5h", label: "5小时窗口", usedPercent: 100, status: "exceeded", resetsAt: "2099-05-01T00:00:00.000Z" }] }],
+      });
+      throw new ToolFailure("额度用尽");
+    },
+  });
+  t.after(() => service.close());
+
+  // Start status handshake (captures earlier probeStartedSeq) and hold it in flight.
+  const slowHandshake = service.request("/api/tools/codex/status?projectId=test&refresh=1");
+  await startedGate;
+  // While the handshake is in flight, a live turn observes quota exhausted.
+  const failed = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "触发耗尽",
+  }, "race-1")).json();
+  await readState(service, failed.taskId, 0, "failed");
+  // Now let the earlier handshake complete; its older "available" quota must NOT overwrite the newer exhausted observation.
+  releaseHandshake();
+  const status = await (await slowHandshake).json();
+  assert.equal(status.accountSummary?.quotaExhausted, true);
+  const taskStatus = await (await service.request(`/api/tasks/${failed.taskId}/status`)).json();
+  assert.equal(taskStatus.accountAlerts?.codex?.quotaExhausted, true);
+});

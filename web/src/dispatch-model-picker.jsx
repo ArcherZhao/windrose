@@ -168,7 +168,7 @@ function useNewSessionDefaults({ api, workstationUuid, projectId, toolId, enable
 }
 
 export function ModelPicker({ workstationUuid, projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
-  feedbackStore, task, sessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
+  feedbackStore, task, sessionId, preflightSessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
   const choice = remembered?.scope === scope ? remembered : null;
@@ -184,14 +184,26 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
     pendingAssignmentId, projectId, canReadSessionTelemetry, pollWhileVisible, subscribe });
   const defaults = useNewSessionDefaults({ api, workstationUuid, projectId, toolId,
     enabled: composerSettings && !resuming && !skipDefaults, retry });
+  const optionsSessionId = preflightSessionId ?? sessionId;
+  const sessionPreflightQuery = resuming && optionsSessionId
+    ? new URLSearchParams({ projectId, toolId, sessionId: optionsSessionId }).toString()
+    : "";
+  const sessionEntry = useSyncExternalStore(modelCatalogs.subscribe, () =>
+    sessionPreflightQuery ? modelCatalogs.get(workstationUuid, sessionPreflightQuery) : undefined);
+  const preflightCatalog = !skipDefaults && sessionEntry?.data?.sessionScoped ? sessionEntry.data : undefined;
+  const preflightModelId = preflightCatalog?.model?.currentValue;
   const baseline = skipDefaults ? undefined : resuming ? settings : defaults?.settings;
-  const baselineModelId = composerSettings ? baseline?.modelId : resuming ? settings?.modelId : undefined;
+  const baselineModelId = composerSettings
+    ? (baseline?.modelId ?? preflightModelId)
+    : resuming ? settings?.modelId : undefined;
   const catalogModelId = modelId || baselineModelId;
   const query = new URLSearchParams({ projectId, toolId });
   const discoveryQuery = query.toString();
   if (!resuming && !composerSettings) query.set("useProjectDefaults", "1");
   const baseCatalogQuery = query.toString();
-  if (catalogModelId) query.set("modelId", catalogModelId);
+  const reusePreflightQuery = Boolean(resuming && optionsSessionId && (!modelId || modelId === baselineModelId));
+  if (reusePreflightQuery) query.set("sessionId", optionsSessionId);
+  if (catalogModelId && !(reusePreflightQuery && catalogModelId === preflightModelId)) query.set("modelId", catalogModelId);
   const catalogQuery = query.toString();
   const catalogGeneration = useSyncExternalStore(modelCatalogs.subscribe, modelCatalogs.getGeneration);
   const entry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(workstationUuid, catalogQuery));
@@ -278,11 +290,14 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
     ? baselineModelId ?? (!resuming && !modelId && useCatalogDefaults ? catalog?.model?.currentValue : undefined)
     : resuming ? settings?.modelId : catalog?.model?.currentValue;
   const observedReasoning = composerSettings
-    ? ((!changingModel ? baseline?.reasoningEffort : undefined) ?? (useCatalogDefaults ? reasoning?.currentValue : undefined))
+    ? ((!changingModel ? (baseline?.reasoningEffort ?? preflightCatalog?.reasoning?.currentValue) : undefined) ??
+      (useCatalogDefaults ? reasoning?.currentValue : undefined))
     : resuming && !changingSessionModel ? settings?.reasoningEffort : catalog?.projectReasoningEffort || reasoning?.currentValue;
   const explicitSpeed = normalizedExtraValues["fast-mode"];
+  const preflightSpeed = preflightCatalog?.extras?.find(item => item.id === "fast-mode")?.currentValue;
   const observedSpeed = normalizeSpeedChoice(speed, composerSettings
-    ? ((!changingModel ? baseline?.fastMode : undefined) ?? (useCatalogDefaults ? speed?.currentValue : undefined))
+    ? ((!changingModel ? (baseline?.fastMode ?? preflightSpeed) : undefined) ??
+      (useCatalogDefaults ? speed?.currentValue : undefined))
     : resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue);
   const speedValue = explicitSpeed || observedSpeed;
   const binarySpeed = speed?.choices.length === 2 && optionAllows(speed, "fast") && optionAllows(speed, "off");
@@ -438,6 +453,12 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
         {!models && !reasoning && <p className="muted">工具未提供模型与推理选项。</p>}
         {models && !reasoning && <p className="muted">推理不可调。</p>}
         {!models && reasoning && <p className="muted">模型不可调。</p>}
+        {catalog?.availableCommands?.length > 0 && <details className="muted">
+          <summary>可用命令（{catalog.availableCommands.length}）</summary>
+          <ul>{catalog.availableCommands.map(command => <li key={command.name}>
+            <code>/{command.name}</code>{command.description ? ` · ${command.description}` : ""}
+          </li>)}</ul>
+        </details>}
       </>}
     </ComposerPopover>}
   </div>;

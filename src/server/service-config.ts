@@ -7,7 +7,7 @@ import { text } from "./request-input.ts";
 import { readAdditionalDirectoryPaths, type Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
-import { sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
+import { isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
 
 export const defaultReviewDiffByteLimit = 48 * 1024;
 export type ReviewConfig = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & {
@@ -85,7 +85,12 @@ function readReviewConfig(input: unknown, tools: Tool[]): ReviewConfig | undefin
       const sessionOptions = options.sessionOptions === undefined ? undefined
         : Object.fromEntries(Object.entries(reviewObject(options.sessionOptions, `${name}.sessionOptions`)).map(([key, entry]) => {
           if (!Object.hasOwn(sessionOptionLabels, key)) throw new Error(`${name}.sessionOptions 含未知选项`);
-          return [key, text(entry, `${name}.sessionOptions.${key}`, settingLimit)];
+          const parsed = text(entry, `${name}.sessionOptions.${key}`, settingLimit);
+          if (key === "mode" && !isAllowedDispatchMode(parsed, id)) throw new Error(`${name}.sessionOptions.mode 含不允许的模式`);
+          if (key === "collaboration_mode" && !isAllowedCollaborationModeValue(parsed)) {
+            throw new Error(`${name}.sessionOptions.collaboration_mode 含不允许的模式`);
+          }
+          return [key, parsed];
         }));
       return [id, { ...settings(options, name), ...(sessionOptions ? { sessionOptions } : {}) }];
     }));

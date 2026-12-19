@@ -7,8 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { discoverToolDirectories, listToolSessions, readToolSettings, runTool, toolLaunchIdentity, UnconfirmedExitError,
-  type ResumeFailureDiagnostic, type ToolActivity } from "./adapter.ts";
+import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings, runTool, toolLaunchIdentity,
+  UnconfirmedExitError, type AvailableCommandSummary, type ResumeFailureDiagnostic, type SessionCompactionSummary,
+  type SessionNoticeSummary, type ToolActivity } from "./adapter.ts";
 import { readHermesSessions } from "./hermes-sessions.ts";
 import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
@@ -1683,4 +1684,851 @@ test("原组长身份仍存活时可清理已重挂且无标记的同组进程",
 
 test("publishes the answer after a detached helper closes with the tool", async () => {
   assert.deepEqual(await runTool(fakeTool("helper"), options), { text: "Hello world" });
+});
+
+test("session/options 预检默认模型与已有会话时不建空会话，指定非默认模型保留切模型路径", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-session-options-"));
+  try {
+    const log = join(root, "rpc.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log] = process.argv;
+      let model = "m-default";
+      let reasoning = "medium";
+      const optionsFor = () => [
+        { id: "model", name: "Model", category: "model", type: "select", currentValue: model,
+          options: [{ value: "m-default", name: "Default" }, { value: "m-deep", name: "Deep" }] },
+        { id: "reasoning_effort", name: "Reasoning", category: "thought_level", type: "select", currentValue: reasoning,
+          options: (model === "m-deep" ? ["high", "xhigh"] : ["low", "medium"]).map(v => ({ value: v, name: v })) },
+      ];
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, JSON.stringify({ method, params }) + "\n");
+        const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        if (method === "initialize") reply({
+          protocolVersion: 1,
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: { sessionCapabilities: { options: {}, resume: {}, close: {} } },
+        });
+        else if (method === "session/options") {
+          if (params.sessionId === "existing-s") model = "m-deep";
+          reply({ configOptions: optionsFor() });
+        } else if (method === "session/new") {
+          reply({ sessionId: "probe-s", configOptions: optionsFor() });
+        } else if (method === "session/set_config_option") {
+          if (params.configId === "model") {
+            model = params.value;
+            reasoning = model === "m-deep" ? "high" : "medium";
+          }
+          reply({ configOptions: optionsFor() });
+        } else if (method === "session/close") {
+          reply({});
+        }
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+
+    // 1. Default model preflight uses session/options without session/new or session/close.
+    const defaultCatalog = await readToolSettings(tool, options);
+    assert.equal(defaultCatalog.model?.currentValue, "m-default");
+    assert.deepEqual(defaultCatalog.reasoning?.choices.map(c => c.value), ["low", "medium"]);
+    const firstCalls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(firstCalls.map(c => c.method), ["initialize", "session/options"]);
+    assert.equal(firstCalls[1].params.sessionId, undefined);
+
+    // 2. Existing sessionId preflight passes sessionId to session/options.
+    writeFileSync(log, "");
+    const sessionCatalog = await readToolSettings(tool, { ...options, sessionId: "existing-s" });
+    assert.equal(sessionCatalog.model?.currentValue, "m-deep");
+    assert.deepEqual(sessionCatalog.reasoning?.choices.map(c => c.value), ["high", "xhigh"]);
+    const secondCalls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(secondCalls.map(c => c.method), ["initialize", "session/options"]);
+    assert.equal(secondCalls[1].params.sessionId, "existing-s");
+
+    // 3. Explicit non-default modelId keeps session/new + set_config_option + session/close.
+    writeFileSync(log, "");
+    const deepCatalog = await readToolSettings(tool, { ...options, modelId: "m-deep" });
+    assert.equal(deepCatalog.model?.currentValue, "m-deep");
+    assert.deepEqual(deepCatalog.reasoning?.choices.map(c => c.value), ["high", "xhigh"]);
+    const thirdCalls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(thirdCalls.map(c => c.method), ["initialize", "session/new", "session/set_config_option", "session/close"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("初始 configOptions 按依赖顺序提交并跳过冗余写入，静默忽略时阻止发送 prompt", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-initial-config-"));
+  try {
+    const log = join(root, "rpc.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log, behavior] = process.argv;
+      let model = "m1", reasoning = "low", fast = "off", mode = "agent";
+      const config = () => [
+        { id: "model", name: "Model", category: "model", type: "select", currentValue: model,
+          options: [{ value: "m1", name: "M1" }, { value: "m2", name: "M2" }] },
+        { id: "reasoning_effort", name: "Reasoning", category: "thought_level", type: "select", currentValue: reasoning,
+          options: (model === "m2" ? ["high", "xhigh"] : ["low"]).map(v => ({ value: v, name: v })) },
+        { id: "fast-mode", name: "Speed", type: "select", currentValue: fast,
+          options: ["off", "fast", "ultrafast"].map(v => ({ value: v, name: v })) },
+        { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: mode,
+          options: ["read-only", "workspace-write", "agent", "agent-full-access"].map(v => ({ value: v, name: v })) },
+      ];
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, JSON.stringify({ method, params }) + "\n");
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        const reply = result => send({ id, result });
+        if (method === "initialize") reply({
+          protocolVersion: 1,
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: { sessionCapabilities: { options: {}, resume: {} } },
+        });
+        else if (method === "session/new") {
+          if (behavior === "apply" && Array.isArray(params.configOptions)) {
+            for (const item of params.configOptions) {
+              if (item.configId === "model") { model = item.value; reasoning = model === "m2" ? "high" : "low"; }
+              if (item.configId === "reasoning_effort") reasoning = item.value;
+              if (item.configId === "fast-mode") fast = item.value;
+              if (item.configId === "mode") mode = item.value;
+            }
+          }
+          reply({ sessionId: "s-init", configOptions: config() });
+        } else if (method === "session/set_config_option") {
+          // In "silent-ignore" mode, reject/ignore changes without raising RPC error.
+          reply({ configOptions: config() });
+        } else if (method === "session/prompt") {
+          send({ method: "session/update", params: { sessionId: "s-init",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: [model, reasoning, fast, mode].join("/") } } } });
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `;
+
+    // 1. Accepted initial configOptions: zero set_config_option calls needed, exact dependency order verified.
+    let telemetry: ToolTelemetry | undefined;
+    const applyTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "apply"] };
+    const result = await runTool(applyTool, {
+      ...options,
+      settings: {
+        modelId: "m2", reasoningEffort: "xhigh",
+        sessionOptions: { "fast-mode": "fast", mode: "workspace-write" },
+      },
+      onTelemetry: sample => { telemetry = sample; },
+    });
+    assert.deepEqual(result, { text: "m2/xhigh/fast/workspace-write", sessionId: "s-init" });
+    assert.equal(telemetry?.sessionSettings?.mode, "workspace-write");
+    const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(c => c.method), ["initialize", "session/new", "session/prompt"]);
+    assert.deepEqual(calls[1].params.configOptions, [
+      { configId: "model", value: "m2" },
+      { configId: "reasoning_effort", value: "xhigh" },
+      { configId: "fast-mode", value: "fast" },
+      { configId: "mode", value: "workspace-write" },
+    ]);
+
+    // 2. Silently ignored initial configOptions: blocks immediately WITHOUT serial set_config_option fallback or session/prompt.
+    writeFileSync(log, "");
+    const ignoreTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "silent-ignore"] };
+    await assert.rejects(runTool(ignoreTool, {
+      ...options,
+      settings: { modelId: "m2", reasoningEffort: "xhigh" },
+    }), /工具未确认初始模型配置，已阻止发送任务/);
+    const ignoredCalls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(ignoredCalls.map(c => c.method), ["initialize", "session/new"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readToolHandshake 读取 ACP auth/status 与 quota/status（含标准 auth/status_update 推送）并区分部分池耗尽与整户耗尽", async () => {
+  const script = String.raw`
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      const reply = result => send({ id, result });
+      if (method === "initialize") {
+        reply({
+          protocolVersion: 1,
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: {
+            auth: { status: {} },
+            quota: {},
+            sessionCapabilities: { options: {}, list: {}, resume: {}, fork: {} },
+          },
+        });
+      } else if (method === "quota/status") {
+        reply({
+          pools: [
+            {
+              poolId: "codex", label: "订阅额度", state: "exhausted",
+              meters: [
+                { meterId: "5h", label: "5小时窗口", usedPercent: 100, status: "exceeded", resetsAt: "2099-01-01T05:00:00.000Z" },
+                { meterId: "primary", label: "周窗口", usedPercent: 100, status: "exceeded", window: "P7D", resetsAt: "2099-01-02T03:04:05.000Z" },
+              ],
+            },
+            {
+              poolId: "credits", label: "Credits", state: "available",
+              meters: [{ meterId: "balance", remaining: 12.5, unit: "USD" }],
+            },
+          ],
+        });
+      } else if (method === "auth/status") {
+        reply({ state: "unknown" });
+        setTimeout(() => {
+          send({
+            method: "auth/status_update",
+            params: {
+              state: "authenticated",
+              accounts: [
+                { label: "ChatGPT Pro", description: "OAuth", active: true },
+                { label: "sk-secret-must-drop", active: true },
+              ],
+            },
+          });
+        }, 40);
+      }
+    }
+  `;
+  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000, includeAccountStatus: true });
+  assert.equal(handshake.sessionOptions, true);
+  assert.equal(handshake.authStatus, true);
+  assert.equal(handshake.quotaStatus, true);
+  // Credits pool is still available -> partialQuotaExhausted (not whole-account quotaExhausted),
+  // and within the exhausted pool the LATEST exceeded meter reset time wins.
+  assert.deepEqual(handshake.accountSummary, {
+    authState: "authenticated",
+    quotaExhausted: false,
+    partialQuotaExhausted: true,
+    quotaResetsAt: "2099-01-02T03:04:05.000Z",
+    quotaRemainingSummary: "5小时窗口剩余 0% · 周窗口剩余 0% · Credits剩余 12.5 USD",
+  });
+  const authSection = handshake.accountSections?.find(s => s.title === "ACP 认证状态");
+  const quotaSection = handshake.accountSections?.find(s => s.title === "ACP 账户额度");
+  assert.ok(authSection && quotaSection);
+  assert.ok(authSection.metrics.some(m => m.label === "登录状态" && m.value === "已认证"));
+  assert.ok(authSection.metrics.some(m => m.label === "当前账户" && m.value === "ChatGPT Pro（OAuth）"));
+  assert.ok(!JSON.stringify(authSection).includes("sk-secret-must-drop"));
+  assert.ok(quotaSection.metrics.some(m => m.label === "订阅额度 · 状态" && m.value === "已用尽"));
+  assert.ok(quotaSection.metrics.some(m => m.label === "Credits · balance剩余" && m.value === "12.5 USD"));
+});
+
+test("派发遇到 ACP -32003 额度用尽和 -32000 未认证错误时返回准确诊断与重置时间", async () => {
+  const makeErrorTool = (code: number, data?: unknown) => ({
+    command: process.execPath,
+    args: ["--input-type=module", "-e", `
+      import { createInterface } from "node:readline";
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+        else if (method === "session/new") send({ id, result: { sessionId: "s1" } });
+        else send({ id, error: { code: ${code}, message: "raw provider detail", ...( ${JSON.stringify(data ?? null)} ? { data: ${JSON.stringify(data ?? null)} } : {}) } });
+      }
+    `],
+  });
+
+  await assert.rejects(runTool(makeErrorTool(-32003, { poolId: "codex", resetsAt: "2099-05-06T07:08:09Z" }), options),
+    /账户额度已用尽，预计重置时间 2099-05-06T07:08:09\.000Z/);
+  await assert.rejects(runTool(makeErrorTool(-32000), options), /需要身份认证/);
+
+  const diagnostics: ResumeFailureDiagnostic[] = [];
+  await assert.rejects(runTool(makeErrorTool(-32003, { poolId: "codex" }), {
+    ...options,
+    resume: { sessionId: "s1", requireListed: false },
+    onResumeFailure: diagnostic => diagnostics.push(diagnostic),
+  }), /账户额度已用尽/);
+  assert.equal(diagnostics.length, 1);
+  assert.equal(diagnostics[0].kind, "quota_exceeded");
+  assert.equal(diagnostics[0].rpcCode, -32003);
+});
+
+test("受控模式切换按工具白名单过滤高危与 plan 模式，并支持 session/set_mode 回退路径", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-mode-switch-"));
+  try {
+    const log = join(root, "rpc.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log, variant] = process.argv;
+      let currentMode = variant === "codex" ? "agent-full-access" : "default";
+      const agentName = variant === "codex" ? "@agentclientprotocol/codex-acp"
+        : variant === "claude-modes-only" ? "@agentclientprotocol/claude-agent-acp"
+        : "Antigravity ACP Server";
+      const codexModes = ["read-only", "workspace-write", "agent", "agent-full-access"];
+      const claudeModes = ["default", "acceptEdits", "plan", "auto", "bypassPermissions"];
+      const agyModes = ["default", "accept-edits", "auto", "plan"];
+      const modeIds = variant === "codex" ? codexModes : variant === "claude-modes-only" ? claudeModes : agyModes;
+      const setup = () => variant === "claude-modes-only"
+        ? { modes: { currentModeId: currentMode, availableModes: modeIds.map(id => ({ id, name: id })) } }
+        : { configOptions: [{ id: "mode", name: "Mode", category: "mode", type: "select", currentValue: currentMode,
+            options: modeIds.map(v => ({ value: v, name: v })) }] };
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, JSON.stringify({ method, params }) + "\n");
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        const reply = result => send({ id, result });
+        if (method === "initialize") reply({ protocolVersion: 1, agentInfo: { name: agentName, version: "1.0.0" },
+          agentCapabilities: { sessionCapabilities: { close: {} } } });
+        else if (method === "session/new") reply({ sessionId: "m-s", ...setup() });
+        else if (method === "session/close") reply({});
+        else if (method === "session/set_config_option") {
+          currentMode = params.value;
+          reply({ configOptions: setup().configOptions });
+        } else if (method === "session/set_mode") {
+          currentMode = params.modeId;
+          reply({});
+        } else if (method === "session/prompt") {
+          send({ method: "session/update", params: { sessionId: "m-s",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "mode:" + currentMode } } } });
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `;
+
+    // 1. Codex exposes only safe modes (excludes agent-full-access) and rejects agent-full-access & plan.
+    const codexTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "codex"] };
+    const codexCatalog = await readToolSettings(codexTool, options);
+    const codexModeExtra = codexCatalog.extras.find(e => e.id === "mode");
+    assert.deepEqual(codexModeExtra?.choices.map(c => c.value), ["read-only", "workspace-write", "agent"]);
+    await assert.rejects(runTool(codexTool, { ...options, settings: { sessionOptions: { mode: "agent-full-access" } } }),
+      /所选会话选项在当前工具中不可用/);
+    await assert.rejects(runTool(codexTool, { ...options, settings: { sessionOptions: { mode: "plan" } } }),
+      /所选会话选项在当前工具中不可用/);
+
+    // 2. Claude without category:"mode" configOption falls back to session/set_mode and excludes bypassPermissions & plan.
+    writeFileSync(log, "");
+    const claudeTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "claude-modes-only"] };
+    const claudeCatalog = await readToolSettings(claudeTool, options);
+    assert.deepEqual(claudeCatalog.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "acceptEdits", "auto"]);
+    let telemetry: ToolTelemetry | undefined;
+    writeFileSync(log, "");
+    const claudeRes = await runTool(claudeTool, {
+      ...options, settings: { sessionOptions: { mode: "acceptEdits" } },
+      onTelemetry: sample => { telemetry = sample; },
+    });
+    assert.equal(claudeRes.text, "mode:acceptEdits");
+    assert.equal(telemetry?.sessionSettings?.mode, "acceptEdits");
+    const claudeCalls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.ok(claudeCalls.some(c => c.method === "session/set_mode" && c.params.modeId === "acceptEdits"));
+    await assert.rejects(runTool(claudeTool, { ...options, settings: { sessionOptions: { mode: "bypassPermissions" } } }),
+      /所选会话选项在当前工具中不可用/);
+    await assert.rejects(runTool(claudeTool, { ...options, settings: { sessionOptions: { mode: "plan" } } }),
+      /所选会话选项在当前工具中不可用/);
+
+    // 3. Antigravity exposes default/accept-edits/auto and defers plan.
+    const agyTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "antigravity"] };
+    const agyCatalog = await readToolSettings(agyTool, options);
+    assert.deepEqual(agyCatalog.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "accept-edits", "auto"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("按需声明 notices/compaction 能力并消费思考、自动标题、命令列表、提示与压缩事件", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-observability-"));
+  try {
+    const capFile = join(root, "caps.json");
+    const script = String.raw`
+      import { writeFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, capFile] = process.argv;
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        const reply = result => send({ id, result });
+        if (method === "initialize") {
+          writeFileSync(capFile, JSON.stringify(params.clientCapabilities));
+          reply({ protocolVersion: 1, agentCapabilities: {} });
+        } else if (method === "session/new") {
+          reply({ sessionId: "obs-s" });
+        } else if (method === "session/prompt") {
+          const update = u => send({ method: "session/update", params: { sessionId: "obs-s", update: u } });
+          update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "内部思考" } });
+          update({ sessionUpdate: "session_info_update", title: "  自动生成的标题  " });
+          update({ sessionUpdate: "available_commands_update", availableCommands: [
+            { name: "/compact", description: "压缩上下文" },
+            { name: "review", description: "发起代码审查", input: { hint: "分支名" } },
+          ] });
+          update({ sessionUpdate: "notice", severity: "warning", title: "模型回退", description: "已切换备用模型" });
+          update({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" });
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "正式答复" } });
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, capFile] };
+
+    // Without onNotice/onCompaction, clientCapabilities stays empty {}.
+    await runTool(tool, options);
+    assert.deepEqual(JSON.parse(readFileSync(capFile, "utf8")), {});
+
+    // With callbacks wired, clientCapabilities declares only consumed capabilities and delivers every update.
+    const thoughts: string[] = [];
+    const titles: string[] = [];
+    let commands: AvailableCommandSummary[] = [];
+    const notices: SessionNoticeSummary[] = [];
+    const compactions: SessionCompactionSummary[] = [];
+    const res = await runTool(tool, {
+      ...options,
+      onThought: chunk => thoughts.push(chunk),
+      onSessionInfo: info => { if (info.title) titles.push(info.title); },
+      onAvailableCommands: list => { commands = list; },
+      onNotice: notice => notices.push(notice),
+      onCompaction: compaction => compactions.push(compaction),
+    });
+    assert.equal(res.text, "正式答复");
+    assert.deepEqual(JSON.parse(readFileSync(capFile, "utf8")), { session: { notices: {}, compaction: {} } });
+    assert.deepEqual(thoughts, ["内部思考"]);
+    assert.deepEqual(titles, ["自动生成的标题"]);
+    assert.deepEqual(commands, [
+      { name: "compact", description: "压缩上下文" },
+      { name: "review", description: "发起代码审查", hint: "分支名" },
+    ]);
+    assert.deepEqual(notices, [{ severity: "warning", title: "模型回退", description: "已切换备用模型" }]);
+    assert.deepEqual(compactions, [{ compactionId: "c1", status: "completed" }]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("readToolHandshake 动态重算状态预算，auth/status 卡住不拖垮主握手与已成功额度，且优先取超限重置时间", async () => {
+  const script = String.raw`
+    import { createInterface } from "node:readline";
+    import { setTimeout as delay } from "node:timers/promises";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") {
+        reply({
+          protocolVersion: 1,
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: { auth: { status: {} }, quota: {}, sessionCapabilities: { resume: {} } },
+        });
+      } else if (method === "quota/status") {
+        await delay(500);
+        reply({
+          pools: [{
+            poolId: "codex", state: "exhausted",
+            meters: [
+              { meterId: "expired", usedPercent: 100, resetsAt: "2020-01-01T00:00:00.000Z" },
+              { meterId: "short", usedPercent: 20, status: "ok", resetsAt: "2099-01-01T00:00:00.000Z" },
+              { meterId: "weekly", usedPercent: 100, status: "exceeded", resetsAt: "2099-02-01T00:00:00.000Z" },
+            ],
+          }],
+        });
+      } else if (method === "auth/status") {
+        // Stall intentionally past remaining budget.
+      }
+    }
+  `;
+  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 1400, includeAccountStatus: true });
+  assert.equal(handshake.version, "2.16.1");
+  assert.equal(handshake.accountSections?.find(s => s.title === "ACP 账户额度")?.state, "available");
+  assert.equal(handshake.accountSections?.find(s => s.title === "ACP 认证状态")?.state, "failed");
+  assert.deepEqual(handshake.accountSummary, {
+    quotaExhausted: true,
+    quotaResetsAt: "2099-02-01T00:00:00.000Z",
+    quotaRemainingSummary: "codex short剩余 80% · codex weekly剩余 0%",
+  });
+});
+
+test("同时返回 configOptions 与 modes 时，轮次中的 current_mode_update 仍实时更新遥测模式", async () => {
+  const script = String.raw`
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      const reply = result => send({ id, result });
+      if (method === "initialize") {
+        reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, agentCapabilities: {} });
+      } else if (method === "session/new") {
+        reply({
+          sessionId: "cm-1",
+          modes: { currentModeId: "read-only", availableModes: [{ id: "read-only", name: "Read-only" }, { id: "workspace-write", name: "Workspace" }] },
+          configOptions: [{
+            id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "read-only",
+            options: [{ value: "read-only", name: "Read-only" }, { value: "workspace-write", name: "Workspace" }],
+          }],
+        });
+      } else if (method === "session/prompt") {
+        send({ method: "session/update", params: { sessionId: "cm-1", update: { sessionUpdate: "current_mode_update", currentModeId: "workspace-write" } } });
+        send({ method: "session/update", params: { sessionId: "cm-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } } } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const liveModes: (string | undefined)[] = [];
+  let finalTelemetry: ToolTelemetry | undefined;
+  await runTool(tool, {
+    ...options,
+    onLiveTelemetry: sample => liveModes.push(sample.sessionSettings?.mode),
+    onTelemetry: sample => { finalTelemetry = sample; },
+  });
+  assert.deepEqual(liveModes, ["read-only", "workspace-write"]);
+  assert.equal(finalTelemetry?.sessionSettings?.mode, "workspace-write");
+});
+
+test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex collaboration_mode=plan 在 Phase 1 被拦截", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-claude-effort-"));
+  try {
+    const log = join(root, "rpc.log");
+    const claudeScript = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log] = process.argv;
+      let model = "sonnet", effort = "medium";
+      const config = () => [
+        { id: "model", name: "Model", category: "model", type: "select", currentValue: model,
+          options: [{ value: "sonnet", name: "Sonnet" }, { value: "opus", name: "Opus" }] },
+        { id: "effort", name: "Effort", category: "thought_level", type: "select", currentValue: effort,
+          options: ["low", "medium", "high"].map(v => ({ value: v, name: v })) },
+      ];
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, JSON.stringify({ method, params }) + "\n");
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        const reply = result => send({ id, result });
+        if (method === "initialize") reply({
+          protocolVersion: 1,
+          agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+          agentCapabilities: { sessionCapabilities: { options: {}, resume: {} } },
+        });
+        else if (method === "session/new") {
+          for (const item of params.configOptions ?? []) {
+            if (item.configId === "model") model = item.value;
+            if (item.configId === "effort") effort = item.value;
+          }
+          reply({ sessionId: "c-s", configOptions: config() });
+        } else if (method === "session/prompt") {
+          send({ method: "session/update", params: { sessionId: "c-s",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: model + "/" + effort } } } });
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `;
+    const claudeTool = { command: process.execPath, args: ["--input-type=module", "-e", claudeScript, log] };
+    const result = await runTool(claudeTool, { ...options, settings: { modelId: "opus", reasoningEffort: "high" } });
+    assert.deepEqual(result, { text: "opus/high", sessionId: "c-s" });
+    const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(calls.map(c => c.method), ["initialize", "session/new", "session/prompt"]);
+    assert.deepEqual(calls[1].params.configOptions, [
+      { configId: "model", value: "opus" },
+      { configId: "effort", value: "high" },
+    ]);
+
+    // Codex collaboration_mode=plan must be excluded from catalog and rejected at runtime.
+    const codexScript = String.raw`
+      import { createInterface } from "node:readline";
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        const cfg = [{ id: "collaboration_mode", name: "Collaboration", category: "collaboration_mode", type: "select",
+          currentValue: "default", options: [{ value: "default", name: "Default" }, { value: "plan", name: "Plan" }] }];
+        if (method === "initialize") reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: { sessionCapabilities: { options: {}, close: {} } } });
+        else if (method === "session/options") reply({ configOptions: cfg });
+        else if (method === "session/new") reply({ sessionId: "cx-s", configOptions: cfg });
+        else if (method === "session/close") reply({});
+        else if (method === "session/prompt") {
+          console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "cx-s",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "collab:default" } } } }));
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `;
+    const codexTool = { command: process.execPath, args: ["--input-type=module", "-e", codexScript] };
+    const catalog = await readToolSettings(codexTool, options);
+    assert.deepEqual(catalog.extras.find(e => e.id === "collaboration_mode")?.choices.map(c => c.value), ["default"]);
+    // Legal collaboration_mode=default must succeed (regression for out-of-scope rawValue bug).
+    const okCollab = await runTool(codexTool, {
+      ...options, settings: { sessionOptions: { collaboration_mode: "default" } },
+    });
+    assert.equal(okCollab.text, "collab:default");
+    await assert.rejects(runTool(codexTool, {
+      ...options, settings: { sessionOptions: { collaboration_mode: "plan" } },
+    }), /所选会话选项在当前工具中不可用/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("建会阶段发出的 available_commands_update 与 session_info_update 不会在 attachSession 前丢失，且不混入建会期正文", async () => {
+  const script = String.raw`
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: {} });
+      else if (method === "session/new") {
+        // Emit commands, title, and a setup-time message BEFORE replying to session/new!
+        send({ method: "session/update", params: { sessionId: "early-s",
+          update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact", description: "压缩" }] } } });
+        send({ method: "session/update", params: { sessionId: "early-s",
+          update: { sessionUpdate: "session_info_update", title: "建会期标题" } } });
+        send({ method: "session/update", params: { sessionId: "early-s",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "不应混入正文" } } } });
+        reply({ sessionId: "early-s" });
+      } else if (method === "session/prompt") {
+        send({ method: "session/update", params: { sessionId: "early-s",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "本轮答复" } } } });
+        reply({ stopReason: "end_turn" });
+      }
+    }
+  `;
+  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const titles: string[] = [];
+  let commands: AvailableCommandSummary[] = [];
+  const res = await runTool(tool, {
+    ...options,
+    onSessionInfo: info => { if (info.title) titles.push(info.title); },
+    onAvailableCommands: list => { commands = list; },
+  });
+  assert.equal(res.text, "本轮答复");
+  assert.deepEqual(titles, ["建会期标题"]);
+  assert.deepEqual(commands, [{ name: "compact", description: "压缩" }]);
+});
+
+test("/compact 仅返回压缩完成与摘要流（无正文）时正常交付，且运行期消费 quota/status_update", async () => {
+  const makeCompactTool = (withSummary: boolean) => ({
+    command: process.execPath,
+    args: ["--input-type=module", "-e", `
+      import { createInterface } from "node:readline";
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        const reply = result => send({ id, result });
+        if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { quota: {} } });
+        else if (method === "session/new") reply({ sessionId: "cmp-s" });
+        else if (method === "session/prompt") {
+          send({ method: "quota/status_update", params: {
+            pools: [{ poolId: "claude", state: "exhausted",
+              meters: [{ meterId: "5h", usedPercent: 100, status: "exceeded", resetsAt: "2099-03-01T00:00:00.000Z" }] }],
+          } });
+          send({ method: "session/update", params: { sessionId: "cmp-s",
+            update: { sessionUpdate: "compaction_update", compactionId: "c1", status: "in_progress" } } });
+          if (${JSON.stringify(withSummary)}) {
+            send({ method: "session/update", params: { sessionId: "cmp-s",
+              update: { sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: { type: "text", text: "压缩摘要：" } } } });
+            send({ method: "session/update", params: { sessionId: "cmp-s",
+              update: { sessionUpdate: "compaction_summary_chunk", compactionId: "c1", content: { type: "text", text: "保留关键结论" } } } });
+          }
+          send({ method: "session/update", params: { sessionId: "cmp-s",
+            update: { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" } } });
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `],
+  });
+
+  const observedCompactions: SessionCompactionSummary[] = [];
+  let observedQuotaPools = 0;
+  const withSum = await runTool(makeCompactTool(true), {
+    ...options,
+    prompt: "/compact",
+    onCompaction: item => observedCompactions.push(item),
+    onQuotaStatusUpdate: status => { observedQuotaPools = status.pools.length; },
+  });
+  assert.equal(withSum.text, "压缩摘要：保留关键结论");
+  assert.equal(observedQuotaPools, 1);
+  assert.equal(observedCompactions.at(-1)?.summary, "压缩摘要：保留关键结论");
+
+  const withoutSum = await runTool(makeCompactTool(false), {
+    ...options,
+    prompt: "/compact",
+    onCompaction: () => {},
+  });
+  assert.equal(withoutSum.text, "已完成上下文压缩。");
+
+  // Ordinary prompt that auto-compacts with empty visible text MUST still fail (not treat compaction summary as answer).
+  await assert.rejects(runTool(makeCompactTool(true), {
+    ...options,
+    prompt: "重构认证模块",
+    onCompaction: () => {},
+  }), /工具未返回可交付文字/);
+
+  // Explicit null on compaction_update.summary / error clears previously observed values.
+  const clearTool = {
+    command: process.execPath,
+    args: ["--input-type=module", "-e", `
+      import { createInterface } from "node:readline";
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method } = JSON.parse(line);
+        if (id === undefined) continue;
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        if (method === "initialize") send({ id, result: { protocolVersion: 1, agentCapabilities: {} } });
+        else if (method === "session/new") send({ id, result: { sessionId: "cl-s" } });
+        else if (method === "session/prompt") {
+          send({ method: "session/update", params: { sessionId: "cl-s",
+            update: { sessionUpdate: "compaction_update", compactionId: "c1", status: "failed",
+              summary: [{ type: "text", text: "旧摘要" }], error: "旧错误" } } });
+          send({ method: "session/update", params: { sessionId: "cl-s",
+            update: { sessionUpdate: "compaction_update", compactionId: "c1", status: "completed",
+              summary: null, error: null } } });
+          send({ method: "session/update", params: { sessionId: "cl-s",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+          send({ id, result: { stopReason: "end_turn" } });
+        }
+      }
+    `],
+  };
+  const cleared: SessionCompactionSummary[] = [];
+  await runTool(clearTool, { ...options, onCompaction: item => cleared.push(item) });
+  assert.deepEqual(cleared.at(-1), { compactionId: "c1", status: "completed" });
+});
+
+test("已过期重置窗口的耗尽池不再误报账户耗尽，工具中心状态也同步为等待新窗口读数", async () => {
+  const script = String.raw`
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { quota: {} } });
+      else if (method === "quota/status") reply({
+        pools: [{ poolId: "codex", state: "exhausted",
+          meters: [{ meterId: "5h", usedPercent: 100, remaining: 0, used: 100, limit: 100, unit: "credits", status: "exceeded", resetsAt: "2020-01-01T00:00:00.000Z" }] }],
+      });
+    }
+  `;
+  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000, includeAccountStatus: true });
+  assert.equal(handshake.accountSummary?.quotaExhausted, false);
+  assert.equal(handshake.accountSummary?.quotaResetsAt, undefined);
+  assert.equal(handshake.accountSummary?.quotaRemainingSummary, undefined);
+  const quotaSection = handshake.accountSections?.find(section => section.title === "ACP 账户额度");
+  assert.ok(quotaSection);
+  assert.ok(quotaSection.metrics.some(metric => metric.label === "codex · 状态" && metric.value === "等待新窗口读数"));
+  assert.ok(!quotaSection.metrics.some(metric => metric.value === "已用尽"));
+  assert.ok(!quotaSection.metrics.some(metric => metric.label.endsWith("剩余") || metric.label.endsWith("用量")));
+
+  // Multi-pool: one pool still exhausted + another pool only expired (pending reset) MUST NOT claim available pools exist.
+  const multiScript = String.raw`
+    import { createInterface } from "node:readline";
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line);
+      if (id === undefined) continue;
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { quota: {} } });
+      else if (method === "quota/status") reply({
+        pools: [
+          { poolId: "active-exhausted", state: "exhausted",
+            meters: [{ meterId: "5h", usedPercent: 100, status: "exceeded", resetsAt: "2099-01-01T00:00:00.000Z" }] },
+          { poolId: "pending-reset", state: "exhausted",
+            meters: [{ meterId: "5h", usedPercent: 100, status: "exceeded", resetsAt: "2020-01-01T00:00:00.000Z" }] },
+        ],
+      });
+    }
+  `;
+  const multi = await readToolHandshake(
+    { command: process.execPath, args: ["--input-type=module", "-e", multiScript] },
+    { cwd: process.cwd(), timeoutMs: 5000, includeAccountStatus: true },
+  );
+  assert.equal(multi.accountSummary?.quotaExhausted, true);
+  assert.equal(multi.accountSummary?.partialQuotaExhausted, undefined);
+});
+
+test("readToolSettings 传入 sessionId 且命中会话当前模型时不建空会话，切换其他模型时回退到切模型路径", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-session-preflight-"));
+  try {
+    const log = join(root, "rpc.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log] = process.argv;
+      let model = "m-default";
+      const cfg = () => [{ id: "model", name: "Model", category: "model", type: "select", currentValue: model,
+        options: [{ value: "m-default", name: "Default" }, { value: "m-session", name: "Session" }, { value: "m-other", name: "Other" }] }];
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, method + "\n");
+        const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        if (method === "initialize") reply({ protocolVersion: 1,
+          agentCapabilities: { sessionCapabilities: { options: {}, resume: {}, close: {} } } });
+        else if (method === "session/options") {
+          if (params.sessionId === "s-active") model = "m-session";
+          reply({ configOptions: cfg() });
+        } else if (method === "session/new") reply({ sessionId: "probe", configOptions: cfg() });
+        else if (method === "session/set_config_option") { model = params.value; reply({ configOptions: cfg() }); }
+        else if (method === "session/close") reply({});
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    // Matching session model returns directly from session/options without session/new.
+    const same = await readToolSettings(tool, { ...options, sessionId: "s-active", modelId: "m-session" });
+    assert.equal(same.model?.currentValue, "m-session");
+    assert.equal(same.sessionScoped, true);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["initialize", "session/options"]);
+
+    // Switching to another model falls back to session/new + set_config_option + session/close.
+    writeFileSync(log, "");
+    const switched = await readToolSettings(tool, { ...options, sessionId: "s-active", modelId: "m-other" });
+    assert.equal(switched.model?.currentValue, "m-other");
+    assert.equal(switched.sessionScoped, undefined);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"),
+      ["initialize", "session/options", "session/new", "session/set_config_option", "session/close"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex 历史 fast-mode=on 在初始 configOptions 中提前归一化为 fast，避免额外 set_config_option", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-codex-fast-norm-"));
+  try {
+    const log = join(root, "rpc.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log] = process.argv;
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, JSON.stringify({ method, configOptions: params?.configOptions }) + "\n");
+        const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+        if (method === "initialize") send({ id, result: { protocolVersion: 1,
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: { sessionCapabilities: { options: {} } } } });
+        else if (method === "session/new") {
+          const fast = params.configOptions?.find(c => c.configId === "fast-mode")?.value ?? "off";
+          send({ id, result: { sessionId: "s-fast", configOptions: [
+            { id: "fast-mode", name: "Service Tier", type: "select", currentValue: fast,
+              options: [{ value: "off", name: "Standard" }, { value: "fast", name: "Fast" }, { value: "flex", name: "Flex" }] },
+          ] } });
+        } else if (method === "session/prompt") {
+          send({ method: "session/update", params: { sessionId: "s-fast",
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+          send({ id, result: { stopReason: "end_turn" } });
+        }
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    await runTool(tool, { ...options, toolId: "codex", settings: { composerSettings: true, sessionOptions: { "fast-mode": "on" } } });
+    const entries = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const sessionNew = entries.find(entry => entry.method === "session/new");
+    assert.deepEqual(sessionNew?.configOptions, [{ configId: "fast-mode", value: "fast" }]);
+    assert.ok(!entries.some(entry => entry.method === "session/set_config_option"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

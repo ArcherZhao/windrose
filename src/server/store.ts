@@ -625,6 +625,19 @@ export class Store {
     return { taskId, title, taskRevision, version: taskVersionToken(taskId, taskRevision) };
   }
 
+  /** Applies an adapter-reported title only when the task still has no manual title. */
+  setAutoTaskTitle(taskId: string, title: string): boolean {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.setAutoTaskTitle(taskId, title));
+    const trimmed = title.trim().replace(/\s+/g, " ").slice(0, 160);
+    if (!trimmed) return false;
+    const row = this.db.prepare("SELECT title, title_revision AS titleRevision, lifecycle FROM tasks WHERE id = ?")
+      .get(taskId) as { title: string | null; titleRevision: number; lifecycle: string } | undefined;
+    if (!row || row.lifecycle !== "active" || row.title !== null || row.titleRevision !== 0) return false;
+    this.db.prepare("UPDATE tasks SET title = ?, title_revision = title_revision + 1 WHERE id = ?").run(trimmed, taskId);
+    this.advanceTaskRevision(taskId);
+    return true;
+  }
+
   writableTask(taskId: string) {
     const task = this.task(taskId);
     if (task.lifecycle === "archived") throw new RequestError(409, "任务已归档，请恢复后再操作", "TASK_ARCHIVED");
@@ -687,7 +700,7 @@ export class Store {
     }
   }
 
-  taskDetail(taskId: string, forkAccess?: SessionScopes & { toolId: string }, resumeAccess?: ResumeAccess,
+  taskDetail(taskId: string, forkAccess?: ResumeAccess, resumeAccess?: ResumeAccess,
     compact?: { anchorId?: string; includeBodies?: boolean }) {
     this.db.exec("BEGIN");
     try {
@@ -773,9 +786,10 @@ export class Store {
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson, ...item }, index) => {
-          const recovery = task.lifecycle === "active" && forkAccess?.toolId === item.toolId &&
-            (item.state === "failed" || item.state === "interrupted")
-            ? this.forkRecovery(taskId, item.toolId, item.assignmentId, forkAccess) : undefined;
+          const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
+            ? forkAccess?.(item.toolId) : undefined;
+          const recovery = toolFork
+            ? this.forkRecovery(taskId, item.toolId, item.assignmentId, toolFork) : undefined;
           const status = recovery?.attempt
             ? recovery.attempt.branchSessionId ? "created" as const : !recovery.active ? "unknown" as const : undefined
             : undefined;
@@ -851,6 +865,11 @@ export class Store {
     if (!row) throw new RequestError(404, "找不到任务", "TASK_NOT_FOUND");
     return { projectId: String(row.projectId), version: taskVersionToken(taskId, Number(row.revision)),
       resumeVersion: taskVersionToken(taskId, Number(row.revision) - Number(row.titleRevision)), active: Boolean(row.active) };
+  }
+
+  taskToolIds(taskId: string) {
+    return this.db.prepare("SELECT DISTINCT tool_id AS toolId FROM assignments WHERE task_id = ?").all(taskId)
+      .map(row => String(row.toolId));
   }
 
   hasDeliveredSession(taskId: string, toolId: string) {

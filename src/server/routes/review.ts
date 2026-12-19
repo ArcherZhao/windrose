@@ -30,7 +30,7 @@ export function registerReviewRoutes(app: FastifyInstance, dependencies: {
   store: Store;
   write: Write;
   replay: (request: FastifyRequest, target: string, input: object) => ReturnType<Store["commandReplay"]>;
-  readSettings: (input: Record<string, unknown>) => DispatchSettings;
+  readSettings: (input: Record<string, unknown>, toolId?: string) => DispatchSettings;
   prepare: (source: ReturnType<Store["reviewSource"]>, options: ReviewOptions, instruction?: string,
     context?: ContextOptions) => Promise<{ commit: () => Record<string, unknown> }>;
 }) {
@@ -46,7 +46,8 @@ export function registerReviewRoutes(app: FastifyInstance, dependencies: {
       const { id, assignmentId, path } = target(request, "review");
       const input = body(request);
       assertFields(input, [...settingFields, "instruction", "context"]);
-      const options = { ...readSettings(input), ...(input.toolId === undefined ? {} : { toolId: text(input.toolId, "toolId", 128) }) };
+      const selectedToolId = input.toolId === undefined ? undefined : text(input.toolId, "toolId", 128);
+      const options = { ...readSettings(input, selectedToolId), ...(selectedToolId === undefined ? {} : { toolId: selectedToolId }) };
       const instruction = input.instruction === undefined ? undefined : text(input.instruction, "instruction", 4_096);
       const context = readContextOptions(input, Object.hasOwn(input, "context"));
       const normalized = { ...options, instruction, context };

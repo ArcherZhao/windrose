@@ -7,7 +7,8 @@ function reconcileTelemetry(previous, telemetry) {
       context?.used === priorContext?.used && context?.size === priorContext?.size &&
       sessionSettings?.modelId === priorSettings?.modelId &&
       sessionSettings?.reasoningEffort === priorSettings?.reasoningEffort &&
-      sessionSettings?.fastMode === priorSettings?.fastMode && sessionSettings?.source === priorSettings?.source) {
+      sessionSettings?.fastMode === priorSettings?.fastMode &&
+      sessionSettings?.mode === priorSettings?.mode && sessionSettings?.source === priorSettings?.source) {
     return previous;
   }
   return telemetry;

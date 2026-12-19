@@ -48,7 +48,8 @@ function executionDuration(ms) {
 export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, selectionFor, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate,
-  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview }) {
+  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview,
+  accountAlert }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -121,6 +122,29 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
           renderSourceText={text => highlightMatch(text, query)} />
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
+        {accountAlert && (item.state === "failed" || item.state === "interrupted" || item.state === "needs_check") && (() => {
+          const authAt = accountAlert.authCheckedAt ?? accountAlert.checkedAt;
+          const quotaAt = accountAlert.quotaCheckedAt ?? accountAlert.checkedAt;
+          return <>
+            {accountAlert.authState === "unauthenticated" && <InlineNotice>
+              当前工具未登录，重试前请先在本机完成认证{authAt ? `（观测于 ${messageTime.format(new Date(authAt))}）` : ""}。
+            </InlineNotice>}
+            {accountAlert.quotaExhausted && <InlineNotice>
+              当前工具账户额度已用尽{accountAlert.quotaResetsAt ? `，预计重置时间 ${messageTime.format(new Date(accountAlert.quotaResetsAt))}` : ""}
+              {accountAlert.quotaRemainingSummary ? `（${accountAlert.quotaRemainingSummary}）` : ""}
+              {quotaAt ? ` · 观测于 ${messageTime.format(new Date(quotaAt))}` : ""}。
+            </InlineNotice>}
+            {!accountAlert.quotaExhausted && accountAlert.partialQuotaExhausted && <InlineNotice>
+              当前工具有部分额度池已用尽{accountAlert.quotaResetsAt ? `（预计重置时间 ${messageTime.format(new Date(accountAlert.quotaResetsAt))}）` : ""}，其他可用额度池仍可继续使用
+              {accountAlert.quotaRemainingSummary ? `（${accountAlert.quotaRemainingSummary}）` : ""}
+              {quotaAt ? ` · 观测于 ${messageTime.format(new Date(quotaAt))}` : ""}。
+            </InlineNotice>}
+            {!accountAlert.quotaExhausted && !accountAlert.partialQuotaExhausted && accountAlert.quotaRemainingSummary && <p className="muted">
+              额度余量 · {accountAlert.quotaRemainingSummary}
+              {quotaAt && <> · 采集于 <time dateTime={quotaAt}>{messageTime.format(new Date(quotaAt))}</time></>}
+            </p>}
+          </>;
+        })()}
         {item.forkStatus === "unknown" && <p className="muted">
           分叉结果待核对。找到已建立的分支后可从已有会话继续。
         </p>}
