@@ -15,7 +15,7 @@ defaultToolTest("新任务直接使用默认工具发送，也可改选其他工
       model: { currentValue: "base", choices: [{ value: "base", label: "默认工具模型" }] },
       reasoning: { currentValue: "medium", choices: [{ value: "medium", label: "中" }, { value: "high", label: "高" }] },
       extras: [{ id: "fast-mode", currentValue: "off", choices: [
-        { value: "off", label: "普通" }, { value: "on", label: "快速" },
+        { value: "off", label: "普通" }, { value: "fast", label: "快速" },
       ] }],
     } });
     if (requestedTool === "hermes") return route.fulfill({ json: {
@@ -1138,7 +1138,7 @@ test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档
       { value: "medium", label: "中" }, { value: "xhigh", label: "极高" },
     ] },
     extras: [{ id: "fast-mode", currentValue: "off", choices: [
-      { value: "off", label: "普通" }, { value: "on", label: "快速" },
+      { value: "off", label: "普通" }, { value: "fast", label: "快速" },
     ] }],
   } }));
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1179,7 +1179,7 @@ test("自选模型目录不改变默认模型标签，桌面操作栏显示派�
     extras: [{ id: "collaboration_mode", currentValue: "default", choices: [
       { value: "default", label: "常规" }, { value: "plan", label: "计划" },
     ] }, { id: "fast-mode", currentValue: "off", choices: [
-      { value: "off", label: "普通" }, { value: "on", label: "快速" }, { value: "turbo", label: "极速" },
+      { value: "off", label: "普通" }, { value: "fast", label: "快速" }, { value: "ultrafast", label: "极速" },
     ] }],
   } }));
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -1195,7 +1195,7 @@ test("自选模型目录不改变默认模型标签，桌面操作栏显示派�
   await expect(page.getByRole("combobox", { name: "协作模式" })).toBeVisible();
   await expect(defaultOption).toHaveText("默认");
   await page.getByRole("combobox", { name: "协作模式" }).selectOption("plan");
-  await page.getByRole("combobox", { name: "速度档" }).selectOption("turbo");
+  await page.getByRole("combobox", { name: "速度档" }).selectOption("ultrafast");
   await page.getByRole("button", { name: "关闭模型设置" }).click();
   for (const label of ["协作模式 计划", "速度 极速"]) {
     const option = trigger.getByText(label);
@@ -1496,7 +1496,7 @@ test("模型方案回归：直接开启快速模式时保留已显示的推理�
   await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
     model: { currentValue: "base", choices: [{ value: "base", label: "默认模型" }] },
     reasoning: { currentValue: "high", choices: [{ value: "high", label: "高" }] },
-    extras: [{ id: "fast-mode", currentValue: "off", choices: [{ value: "off", label: "普通" }, { value: "on", label: "快速" }] }],
+    extras: [{ id: "fast-mode", currentValue: "off", choices: [{ value: "off", label: "普通" }, { value: "fast", label: "快速" }] }],
   } }));
   await page.goto(`${workstation.origin}/?new`);
   await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
@@ -1508,7 +1508,7 @@ test("模型方案回归：直接开启快速模式时保留已显示的推理�
   await input(page).fill("只切换快速模式");
   const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
     isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
-  expect(submitted.postDataJSON()).toMatchObject({ modelId: "base", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" } });
+  expect(submitted.postDataJSON()).toMatchObject({ modelId: "base", reasoningEffort: "high", sessionOptions: { "fast-mode": "fast" } });
 });
 
 for (const source of ["recent", "project"]) {
@@ -1653,7 +1653,7 @@ test("模型证据回归：开启 Fast 保留同模型较新的基础目录档�
       reasoning: { currentValue: !model && refreshed ? "high" : "medium", choices: [
         { value: "medium", label: "中" }, { value: "high", label: "高" },
       ] },
-      extras: [{ id: "fast-mode", currentValue: "off", choices: [{ value: "off", label: "普通" }, { value: "on", label: "快速" }] }],
+      extras: [{ id: "fast-mode", currentValue: "off", choices: [{ value: "off", label: "普通" }, { value: "fast", label: "快速" }] }],
     } });
   });
   try {
@@ -1678,7 +1678,7 @@ test("模型证据回归：开启 Fast 保留同模型较新的基础目录档�
     await input(page).fill("开启快速模式并保留高档");
     const [submitted] = await Promise.all([page.waitForRequest(candidate => candidate.method() === "POST" &&
       isBoundRequest(candidate.url(), "/api/tasks")), send(page).click()]);
-    expect(submitted.postDataJSON()).toMatchObject({ modelId: "a", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" } });
+    expect(submitted.postDataJSON()).toMatchObject({ modelId: "a", reasoningEffort: "high", sessionOptions: { "fast-mode": "fast" } });
   } finally {
     await page.goto("about:blank");
     await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -1693,7 +1693,7 @@ test("等待默认设置和目录时可立即提交，未显示的值不随请�
   await page.route("**/api/composer-defaults?**", async route => {
     readingDefaults = true;
     await defaults.promise;
-    await route.fulfill({ json: { source: "recent", settings: { modelId: "delayed", fastMode: "on" } } });
+    await route.fulfill({ json: { source: "recent", settings: { modelId: "delayed", fastMode: "fast" } } });
   });
   await page.route("**/api/tool-options?**", async route => {
     await catalog.promise;
@@ -1836,8 +1836,8 @@ test("快速模式档位已读到但当前值未知时明确显示由工具决�
   } }));
   await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
     model: { currentValue: "single", choices: [{ value: "single", label: "唯一模型" }] },
-    extras: [{ id: "fast-mode", currentValue: "on", choices: [
-      { value: "off", label: "普通" }, { value: "on", label: "快速" },
+    extras: [{ id: "fast-mode", currentValue: "fast", choices: [
+      { value: "off", label: "普通" }, { value: "fast", label: "快速" },
     ] }],
   } }));
   await page.goto(`${origin}/?new`);
@@ -1850,6 +1850,54 @@ test("快速模式档位已读到但当前值未知时明确显示由工具决�
   await expect(page.getByRole("button", { name: "开启快速模式" })).toHaveCount(0);
   await speed.selectOption("off");
   await expect(trigger).toHaveAccessibleName(/快速模式 关闭/);
+});
+
+test("三档速度自动切为下拉框，且历史 fastMode on 归一为 fast 提交", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  await page.route("**/api/composer-defaults?**", route => route.fulfill({ json: {
+    source: "recent", settings: { modelId: "codex-5", reasoningEffort: "high", fastMode: "on" },
+  } }));
+  await page.route("**/api/tool-options?**", route => route.fulfill({ json: {
+    model: { currentValue: "codex-5", choices: [{ value: "codex-5", label: "Codex 5" }] },
+    reasoning: { currentValue: "high", choices: [{ value: "high", label: "高" }] },
+    extras: [{ id: "fast-mode", currentValue: "off", choices: [
+      { value: "off", label: "Standard" }, { value: "fast", label: "Fast" }, { value: "ultrafast", label: "Ultrafast" },
+    ] }],
+  } }));
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  const trigger = page.getByRole("button", { name: /^模型与推理/ });
+  await trigger.click();
+  await expect(page.getByRole("button", { name: /快速模式/ })).toHaveCount(0);
+  const speed = page.getByRole("combobox", { name: "速度档", exact: true });
+  await expect(speed).toBeVisible();
+  await expect(speed.locator("option[value='']")).toHaveText("默认 · Fast");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  // Submitting default inherits normalized "fast" (not legacy "on").
+  await input(page).fill("沿用归一后的快速档");
+  const [firstSubmitted] = await Promise.all([
+    page.waitForRequest(candidate => candidate.method() === "POST" && isBoundRequest(candidate.url(), "/api/tasks")),
+    send(page).click(),
+  ]);
+  expect(firstSubmitted.postDataJSON()).toMatchObject({
+    composerSettings: true, modelId: "codex-5", reasoningEffort: "high", sessionOptions: { "fast-mode": "fast" },
+  });
+
+  // Choosing ultrafast submits "ultrafast".
+  await page.goto(`${origin}/?new`);
+  await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
+  await trigger.click();
+  await speed.selectOption("ultrafast");
+  await expect(trigger).toHaveAccessibleName(/速度 Ultrafast/);
+  await input(page).fill("切换到极速档");
+  const [secondSubmitted] = await Promise.all([
+    page.waitForRequest(candidate => candidate.method() === "POST" && isBoundRequest(candidate.url(), "/api/tasks")),
+    send(page).click(),
+  ]);
+  expect(secondSubmitted.postDataJSON()).toMatchObject({
+    composerSettings: true, modelId: "codex-5", reasoningEffort: "high", sessionOptions: { "fast-mode": "ultrafast" },
+  });
 });
 
 test("恢复已有会话草稿时，目标会话不在首页或列表失败可在发送区直接重试和加载更多", async ({ page, workstation }) => {

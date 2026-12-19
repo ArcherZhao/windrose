@@ -1893,7 +1893,7 @@ test("工具偏好在入队时快照，状态页按项目查询并保留用量�
     assert.equal(saved.status, 200);
     assert.deepEqual(await saved.json(), { preferences: selected });
     assert.equal((await service.request(base + "/preferences", { ...setPreferences, timeoutMs: 0 }, "bad")).status, 400);
-    const draft = { ...payload, instruction: "排队", sessionOptions: { "fast-mode": "on" } };
+    const draft = { ...payload, instruction: "排队", sessionOptions: { "fast-mode": "fast" } };
     const created = await (await service.request("/api/tasks", draft, "snapshot")).json();
     await readState(service, created.taskId, 0, "queued");
     const next = { ...setPreferences, modelId: "changed", timeoutMs: 8_000 };
@@ -1922,7 +1922,7 @@ test("工具偏好在入队时快照，状态页按项目查询并保留用量�
     resolve();
     const item = await readState(service, created.taskId, 0, "succeeded");
     assert.deepEqual(JSON.parse(item.result.text), {
-      settings: { modelId: "alpha", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" } },
+      settings: { modelId: "alpha", reasoningEffort: "high", sessionOptions: { "fast-mode": "fast" } },
       timeoutMs: 7_000,
     });
     assert.ok(Date.parse(item.finishedAt) >= Date.parse(item.startedAt));

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createModelCatalogs, latestCatalogEntry, unavailableDispatchSettings } from "./composer-model-settings.js";
+import { createModelCatalogs, fallbackSpeedLabel, latestCatalogEntry, normalizeSpeedChoice, unavailableDispatchSettings } from "./composer-model-settings.js";
 
 const baseQuery = "projectId=project&toolId=tool";
 
@@ -103,4 +103,17 @@ test("工作机持续繁忙时最终报告错误", async t => {
   await read;
   assert.equal(calls, 4);
   assert.equal(cache.get("uuid", baseQuery).error.status, 409);
+});
+
+test("历史 fast-mode 值 on 在目标目录仅提供 fast 时归一为 fast，兜底标签覆盖三档速度", () => {
+  const threeTiers = { choices: [{ value: "off" }, { value: "fast" }, { value: "ultrafast" }] };
+  const ultrafastOnly = { choices: [{ value: "off" }, { value: "ultrafast" }] };
+  assert.equal(normalizeSpeedChoice(threeTiers, "on"), "fast");
+  assert.equal(normalizeSpeedChoice(threeTiers, "ultrafast"), "ultrafast");
+  assert.equal(normalizeSpeedChoice(ultrafastOnly, "on"), "on");
+  assert.equal(normalizeSpeedChoice(undefined, "on"), "on");
+  assert.equal(fallbackSpeedLabel("off"), "普通");
+  assert.equal(fallbackSpeedLabel("fast"), "快速");
+  assert.equal(fallbackSpeedLabel("on"), "快速");
+  assert.equal(fallbackSpeedLabel("ultrafast"), "极速");
 });

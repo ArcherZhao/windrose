@@ -58,7 +58,7 @@ for await (const line of createInterface({input: process.stdin})) {
     mkdirSync(adapterBinDir, { recursive: true });
     writeFileSync(join(adapterPkg, "package.json"), JSON.stringify({
       name: "@agentclientprotocol/codex-acp",
-      version: "2.9.0",
+      version: "2.16.1",
     }));
     writeFileSync(adapterEntry, `#!/bin/sh\nexit 1\n`, { mode: 0o700 });
     symlinkSync("../@agentclientprotocol/codex-acp/dist/index.js", adapter);
@@ -68,7 +68,7 @@ for await (const line of createInterface({input: process.stdin})) {
     mkdirSync(join(cliPkg, "bin"), { recursive: true });
     writeFileSync(join(cliPkg, "package.json"), JSON.stringify({
       name: "@openai/codex",
-      version: "0.171.0",
+      version: "0.178.0",
     }));
     writeFileSync(cliEntry, `import { pathToFileURL } from "node:url";
 await import(pathToFileURL(${JSON.stringify(command)}).href);

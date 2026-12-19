@@ -12,7 +12,7 @@ import { projectInstruction } from "../instruction-parts.ts";
 import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
 import {
-  optionFromSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
+  normalizeSpeedOptionValue, optionFromSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
   type DispatchSettings, type Selector, type SessionSetup, type SettingsOption,
 } from "./session-settings.ts";
 import {
@@ -952,12 +952,16 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
-    for (const [id, value] of Object.entries(options.settings?.sessionOptions ?? {})) {
+    let expectedFastMode = requested?.sessionOptions?.["fast-mode"];
+    for (const [id, rawValue] of Object.entries(options.settings?.sessionOptions ?? {})) {
       execution.phase = "设置会话选项";
       const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
+      const choices = selector?.type === "select" ? optionFromSelector(selector).choices : [];
+      const value = id === "fast-mode" ? normalizeSpeedOptionValue(rawValue, choices) : rawValue;
+      if (id === "fast-mode") expectedFastMode = value;
       if (requested?.composerSettings && id === "fast-mode" && selector?.currentValue === value) continue;
       if (!Object.hasOwn(sessionOptionLabels, id) || selector?.type !== "select" ||
-          !optionFromSelector(selector).choices.some(choice => choice.value === value)) {
+          !choices.some(choice => choice.value === value)) {
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
       setup = await setSessionOption(agent, setup, selector, value, beforeSettingsChange);
@@ -969,7 +973,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       const checks = [
         ["模型", requested.modelId, actual.model],
         ["推理强度", requested.reasoningEffort, actual.reasoning],
-        ["快速模式", requested.sessionOptions?.["fast-mode"], actual.fastMode],
+        ["速度档", expectedFastMode, actual.fastMode],
       ];
       for (const [label, expected, observed] of checks) {
         if (expected !== undefined && expected !== observed) {

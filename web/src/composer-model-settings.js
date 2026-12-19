@@ -7,6 +7,18 @@ export function optionAllows(option, value) {
   return option?.choices.some(choice => choice.value === value) ?? false;
 }
 
+export function normalizeSpeedChoice(option, value) {
+  if (value === "on" && !optionAllows(option, "on") && optionAllows(option, "fast")) return "fast";
+  return value;
+}
+
+export function fallbackSpeedLabel(value) {
+  if (value === "fast" || value === "on") return "快速";
+  if (value === "ultrafast") return "极速";
+  if (value === "off") return "普通";
+  return value;
+}
+
 export function unavailableDispatchSettings(settings, catalog, modelEvidence) {
   return {
     model: Boolean(settings.modelId && modelEvidence && !optionAllows(modelEvidence.model, settings.modelId)),

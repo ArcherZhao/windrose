@@ -4,8 +4,8 @@ import ChevronDown from "lucide-react/icons/chevron-down";
 import Zap from "lucide-react/icons/zap";
 import { createPortal } from "react-dom";
 import { validSessionContext } from "../../src/session-telemetry.ts";
-import { extraOptionLabels, latestCatalogEntry, liveComposerTelemetry, optionAllows, savedComposerTelemetry,
-  unavailableDispatchSettings } from "./composer-model-settings.js";
+import { extraOptionLabels, fallbackSpeedLabel, latestCatalogEntry, liveComposerTelemetry, normalizeSpeedChoice, optionAllows,
+  savedComposerTelemetry, unavailableDispatchSettings } from "./composer-model-settings.js";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { expectedWorkstationHeader } from "./memory-client.js";
 import { liveStates } from "./task-status.js";
@@ -208,12 +208,17 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   const models = modelEvidence?.model;
   const reasoning = catalog?.reasoning;
   const extras = catalog?.extras ?? [];
+  const speed = extras.find(item => item.id === "fast-mode");
   const identityError = defaults?.identityError ?? [entry?.error, baseEntry?.error, discoveryEntry?.error]
     .find(error => error?.errorCode === "WORKSTATION_IDENTITY_CHANGED");
   const catalogError = identityError ?? entry?.error;
   const loading = !catalog && !catalogError;
   const needsModel = resuming && !catalogModelId;
-  const chosenExtras = useMemo(() => Object.entries(extraValues).filter(([, value]) => value), [extraValues]);
+  const chosenExtras = useMemo(() => Object.entries(extraValues)
+    .filter(([, value]) => value)
+    .map(([id, value]) => [id, id === "fast-mode" ? normalizeSpeedChoice(speed, value) : value]),
+    [extraValues, speed]);
+  const normalizedExtraValues = useMemo(() => Object.fromEntries(chosenExtras), [chosenExtras]);
   const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
   const validatingInheritedSettings = !composerSettings && resuming && !modelId && explicitSettings;
   const expectedSessionModelId = validatingInheritedSettings ? guardedModelId : undefined;
@@ -239,15 +244,15 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
 
   useLayoutEffect(() => {
     if (modelId || reasoningEffort || chosenExtras.length || skipDefaults) {
-      modelChoices.set(draftKey, { scope, modelId, reasoningEffort, extraValues, skipDefaults, labels: selectionLabels });
+      modelChoices.set(draftKey, { scope, modelId, reasoningEffort, extraValues: normalizedExtraValues, skipDefaults, labels: selectionLabels });
     } else {
       modelChoices.delete(draftKey);
     }
-  }, [modelChoices, draftKey, scope, modelId, reasoningEffort, extraValues, chosenExtras, skipDefaults, selectionLabels]);
+  }, [modelChoices, draftKey, scope, modelId, reasoningEffort, normalizedExtraValues, chosenExtras, skipDefaults, selectionLabels]);
 
   useLayoutEffect(() => {
-    onDraftSettings?.({ scope, modelId, reasoningEffort, expectedSessionModelId, sessionOptions: extraValues, skipDefaults });
-  }, [onDraftSettings, scope, modelId, reasoningEffort, expectedSessionModelId, extraValues, skipDefaults]);
+    onDraftSettings?.({ scope, modelId, reasoningEffort, expectedSessionModelId, sessionOptions: normalizedExtraValues, skipDefaults });
+  }, [onDraftSettings, scope, modelId, reasoningEffort, expectedSessionModelId, normalizedExtraValues, skipDefaults]);
 
   useEffect(() => {
     if (busy || (!open && !needsLegacyValidation)) return;
@@ -275,16 +280,15 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   const observedReasoning = composerSettings
     ? ((!changingModel ? baseline?.reasoningEffort : undefined) ?? (useCatalogDefaults ? reasoning?.currentValue : undefined))
     : resuming && !changingSessionModel ? settings?.reasoningEffort : catalog?.projectReasoningEffort || reasoning?.currentValue;
-  const speed = extras.find(item => item.id === "fast-mode");
-  const explicitSpeed = extraValues["fast-mode"];
-  const observedSpeed = composerSettings
+  const explicitSpeed = normalizeSpeedChoice(speed, extraValues["fast-mode"]);
+  const observedSpeed = normalizeSpeedChoice(speed, composerSettings
     ? ((!changingModel ? baseline?.fastMode : undefined) ?? (useCatalogDefaults ? speed?.currentValue : undefined))
-    : resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue;
+    : resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue);
   const speedValue = explicitSpeed || observedSpeed;
-  const binarySpeed = speed?.choices.length === 2 && optionAllows(speed, "on") && optionAllows(speed, "off");
-  const useSpeedToggle = binarySpeed && (!composerSettings || speedValue === "on" || speedValue === "off");
+  const binarySpeed = speed?.choices.length === 2 && optionAllows(speed, "fast") && optionAllows(speed, "off");
+  const useSpeedToggle = binarySpeed && (!composerSettings || speedValue === "fast" || speedValue === "off");
   const canSwitchSpeed = Boolean(!needsModel && useSpeedToggle);
-  const fastEnabled = speedValue === "on" && binarySpeed;
+  const fastEnabled = speedValue === "fast" && binarySpeed;
   // Displayed new-session defaults and explicit changes use the same settings for validation and submission.
   const useNewDefaults = composerSettings && !resuming;
   const dispatchSettings = {
@@ -325,10 +329,10 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   const reasoningShort = shortReasoning(reasoningValue, reasoningLabel);
   const customSpeedLabel = speed && !binarySpeed && speedValue ? optionLabel(speed, speedValue) ?? speedValue : null;
   const dispatchOptionLabels = [customSpeedLabel && `速度 ${customSpeedLabel}`,
-    composerSettings && !speed && speedValue && `速度 ${speedValue === "on" ? "快速" : speedValue === "off" ? "普通" : speedValue}`,
+    composerSettings && !speed && speedValue && `速度 ${fallbackSpeedLabel(speedValue)}`,
     ...chosenExtras.filter(([id]) => id !== "fast-mode").map(([id]) => selectionLabels.extras[id])].filter(Boolean);
   const fastModeSummary = composerSettings && binarySpeed
-    ? `快速模式 ${speedValue === "on" ? "开启" : speedValue === "off" ? "关闭" : speedValue || missingValue}` : null;
+    ? `快速模式 ${speedValue === "fast" ? "开启" : speedValue === "off" ? "关闭" : speedValue || missingValue}` : null;
   const label = ["模型与推理", `推理 ${reasoningLabel || missingValue}`, modelLabel, fastModeSummary, ...dispatchOptionLabels]
     .filter(Boolean).join(" · ");
   const speedDetail = canSwitchSpeed
@@ -349,7 +353,7 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   }
   function changeFastMode(enabled) {
     pinModelForOption();
-    setExtraValues(previous => ({ ...previous, "fast-mode": enabled ? "on" : "off" }));
+    setExtraValues(previous => ({ ...previous, "fast-mode": enabled ? "fast" : "off" }));
     close(true);
   }
   function toggleToolSettings() {
@@ -412,7 +416,7 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
           defaultLabel={changingSessionModel ? "默认" : defaultLabel} />}
         {extras.filter(item => item.id !== "fast-mode" || !useSpeedToggle).map(item => <ConfigurationSelect key={item.id}
           label={extraOptionLabels[item.id] ?? item.label} option={item}
-          value={extraValues[item.id] ?? ""}
+          value={item.id === "fast-mode" ? (explicitSpeed ?? "") : (extraValues[item.id] ?? "")}
           defaultLabel={item.id === "fast-mode" && composerSettings
             ? observedSpeed ? `${defaultLabel} · ${optionLabel(item, observedSpeed) ?? observedSpeed}` : "由工具决定"
             : defaultLabel}

@@ -931,7 +931,7 @@ for (const width of [320, 390, 768, 1280]) {
         model: { currentValue: "default", choices: [{ value: "requested", label: "测试模型" }] },
         reasoning: { currentValue: "normal", choices: [{ value: "high", label: "高" }] },
         extras: [{ id: "fast-mode", currentValue: "off", choices: [
-          { value: "off", label: "普通" }, { value: "on", label: "快速" },
+          { value: "off", label: "普通" }, { value: "fast", label: "快速" },
         ] }],
       } });
     });
@@ -1129,7 +1129,7 @@ for (const width of [320, 390, 768, 1280]) {
       const response = await accepted;
       expect(response.status()).toBe(201);
       expect(response.request().postDataJSON()).toMatchObject({
-        modelId: "requested", reasoningEffort: "high", sessionOptions: { "fast-mode": "on" },
+        modelId: "requested", reasoningEffort: "high", sessionOptions: { "fast-mode": "fast" },
       });
 
       await page.goto(`${origin}/?new`);

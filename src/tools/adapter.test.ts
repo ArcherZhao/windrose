@@ -145,14 +145,15 @@ function codexApprovalFixture(mode: "allow" | "disabled" | "unknown-range" | "st
     for await (const line of createInterface({ input: process.stdin })) {
       const request = JSON.parse(line);
       if (request.method === "initialize") send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: {},
-        agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.9.0" } } });
+        agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" } } });
       if (request.method === "session/new") send({ id: request.id, result: { sessionId: "session" } });
       if (request.method === "session/prompt") {
         prompt = request.id;
         send({ method: "session/request_permission", id: "permit", params: { sessionId: "session", toolCall: {
-          toolCallId: "one", kind: "execute", status: "pending", rawInput: { command: "pwd", cwd: process.cwd() },
+          toolCallId: "one", kind: "execute", status: "pending",
+          title: "pwd", rawInput: { command: "/bin/zsh -lc 'pwd'", cwd: process.cwd() },
           ...(mode === "unknown-range" ? { unknownScope: "outside" } : {}),
-        }, options: [{ optionId: "allow_once", kind: "allow_once", name: "一次" }] } });
+        }, options: [{ optionId: "allow_once", kind: "allow_once", name: "Yes, proceed" }] } });
       }
       if (request.method === "session/cancel" && request.params.sessionId === "session") turnCancelled = true;
       if (request.id === "permit") {
@@ -180,7 +181,7 @@ test("锁定 Codex ACP 原样校验许可请求，允许一次后同轮完成", 
   const allowed = await runTool(codexApprovalFixture("allow"), {
     ...options, unlimitedExecution: true,
     onApproval: async details => {
-      assert.deepEqual(details, { command: "pwd", cwd: options.cwd });
+      assert.deepEqual(details, { command: "/bin/zsh -lc 'pwd'", cwd: options.cwd });
       return "allow";
     },
     onPromptTerminal: reason => terminal.push(reason),
@@ -683,7 +684,7 @@ function codexResumeFixture(scenario: "cold" | "paged" | "stalled", previousCwd 
       const send = packet => console.log(JSON.stringify({jsonrpc:"2.0",...packet}));
       const reply = result => send({id,result});
       if (method === "initialize") reply({protocolVersion:1,
-        agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.9.0"},
+        agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.16.1"},
         agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
       if (method === "session/list") {
         if (scenario === "cold" && params.cwd) {
@@ -1046,7 +1047,7 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
       { id: "thinking", name:"Thinking", category: "thought_level", type: "select", currentValue: reasoning,
         options: choices(model === "quick" ? ["low"] : ["high", "max"]) },
       ...(mode === "telemetry" || mode === "speed-resets-effort" ? [
-        { id:"fast-mode", name:"Fast", type:"select", currentValue:fast, options:choices(["off","on"]) },
+        { id:"fast-mode", name:"Speed", type:"select", currentValue:fast, options:choices(["off","fast","ultrafast"]) },
         { id:"mode", name:"权限", type:"select", currentValue:"normal", options:choices(["normal","full"]) },
       ] : []),
     ];
@@ -1068,7 +1069,7 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
       if (log) appendFileSync(log, method + " " + (params?.value ?? params?.prompt?.[0]?.text ?? "") + "\n");
       if (method === "initialize") reply({
         protocolVersion:1, agentInfo:isHermes ? {name:"hermes-agent",version:"0.22.3"}
-          : mode === "telemetry" ? {name:"@agentclientprotocol/codex-acp",version:"2.9.0"} : undefined,
+          : mode === "telemetry" ? {name:"@agentclientprotocol/codex-acp",version:"2.16.1"} : undefined,
         agentCapabilities:{sessionCapabilities:{list:{},resume:{},close:{}}},
       });
       if (method === "session/new") reply({sessionId,...setup()});
@@ -1210,15 +1211,15 @@ test("额外会话选择只暴露允许项，实际应用后采集轮次用量�
   const tool = settingsTool("telemetry");
   const { extras } = await readToolSettings(tool, options);
   assert.deepEqual(extras, [{
-    id: "fast-mode", label: "快速模式", currentValue: "off",
-    choices: [{ value: "off", label: "off" }, { value: "on", label: "on" }],
+    id: "fast-mode", label: "速度档", currentValue: "off",
+    choices: [{ value: "off", label: "off" }, { value: "fast", label: "fast" }, { value: "ultrafast", label: "ultrafast" }],
   }]);
   let telemetry: ToolTelemetry | undefined;
   assert.deepEqual(await runTool(tool, {
     ...options,
-    settings: { sessionOptions: { "fast-mode": "on" } },
+    settings: { sessionOptions: { "fast-mode": "fast" } },
     onTelemetry: sample => { telemetry = sample; },
-  }), { text: "on", sessionId: "fresh" });
+  }), { text: "fast", sessionId: "fresh" });
   assert.ok(telemetry);
   const { firstOutputMs, ...usage } = telemetry;
   assert.ok(firstOutputMs !== undefined && firstOutputMs >= 0);
@@ -1227,8 +1228,20 @@ test("额外会话选择只暴露允许项，实际应用后采集轮次用量�
     cost: { amount: 0.02, currency: "USD", scope: "session" },
     toolCalls: 1, tokenScope: "turn",
     tokens: { inputTokens: 100, outputTokens: 25, totalTokens: 125, cachedReadTokens: 80, thoughtTokens: 3 },
-    sessionSettings: { modelId: "quick", reasoningEffort: "low", fastMode: "on", source: "ACP" },
+    sessionSettings: { modelId: "quick", reasoningEffort: "low", fastMode: "fast", source: "ACP" },
   });
+  // Legacy "on" value smoothly normalizes to "fast" when the catalog exposes off/fast/ultrafast.
+  let legacyTelemetry: ToolTelemetry | undefined;
+  assert.deepEqual(await runTool(tool, {
+    ...options,
+    settings: { composerSettings: true, modelId: "quick", reasoningEffort: "low", sessionOptions: { "fast-mode": "on" } },
+    onTelemetry: sample => { legacyTelemetry = sample; },
+  }), { text: "fast", sessionId: "fresh" });
+  assert.equal(legacyTelemetry?.sessionSettings?.fastMode, "fast");
+  assert.deepEqual(await runTool(tool, {
+    ...options,
+    settings: { sessionOptions: { "fast-mode": "ultrafast" } },
+  }), { text: "ultrafast", sessionId: "fresh" });
   await assert.rejects(runTool(tool, {
     ...options, settings: { sessionOptions: { mode: "full" } },
   }), /所选会话选项在当前工具中不可用/);
@@ -1298,7 +1311,7 @@ test("输入框派发在最后一次写入后核对具体选项，并在真正�
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const log = join(directory, "calls");
   const settings = { composerSettings: true as const, modelId: "think", reasoningEffort: "max",
-    sessionOptions: { "fast-mode": "on" } };
+    sessionOptions: { "fast-mode": "fast" } };
   const sent: (ToolTelemetry["sessionSettings"] | undefined)[] = [];
   await assert.rejects(runTool(settingsTool("speed-resets-effort", log), {
     ...options, settings, onPromptSent: applied => sent.push(applied),
@@ -1315,7 +1328,7 @@ test("输入框派发在最后一次写入后核对具体选项，并在真正�
     ...options, settings: { composerSettings: true }, onPromptSent: applied => sent.push(applied),
   });
   assert.deepEqual(sent, [
-    { source: "ACP", modelId: "think", reasoningEffort: "high", fastMode: "on" },
+    { source: "ACP", modelId: "think", reasoningEffort: "high", fastMode: "fast" },
     { source: "ACP", modelId: "quick", reasoningEffort: "low" },
   ]);
 });

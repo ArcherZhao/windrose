@@ -4,7 +4,7 @@ export type ApprovalDecision = "allow" | "cancel";
 export type ToolApproval = { command: string; cwd: string };
 
 export function isSupportedCodex(name: unknown, version: unknown) {
-  return name === "@agentclientprotocol/codex-acp" && version === "2.9.0";
+  return name === "@agentclientprotocol/codex-acp" && version === "2.16.1";
 }
 
 function record(value: unknown, fields: string[]): value is Record<string, unknown> {

@@ -9,7 +9,7 @@ export interface DispatchSettings {
 }
 
 export const sessionOptionLabels = {
-  "fast-mode": "快速模式",
+  "fast-mode": "速度档",
   collaboration_mode: "协作模式",
 } as const;
 export type SessionOptionId = keyof typeof sessionOptionLabels;
@@ -57,6 +57,13 @@ export function optionFromSelector(selector: Selector): SettingsOption {
       ? option.options.map(item => ({ value: item.value, label: `${item.name} · ${option.name}` }))
       : [{ value: option.value, label: option.name }])),
   };
+}
+
+export function normalizeSpeedOptionValue(value: string, choices: readonly SettingsChoice[]) {
+  if (value === "on" && !choices.some(choice => choice.value === "on") && choices.some(choice => choice.value === "fast")) {
+    return "fast";
+  }
+  return value;
 }
 
 export function settingsCatalog(setup: SessionSetup): ToolSettingsCatalog {
