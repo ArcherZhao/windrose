@@ -36,7 +36,14 @@ import { toolEnvironment } from "./tool-environment.ts";
 import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, sameManagedProcess,
   stopCleanupBudgetMs, stopGraceMs, supportsManagedProcessIdentity, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 import { createStopAttempt } from "./stop-attempt.ts";
-import { isSupportedCodex, readCommandApproval, type ApprovalDecision, type ToolApproval } from "./approval.ts";
+import {
+  isSupportedCodex, readPermissionApproval, resolveApprovalOutcome,
+  type ApprovalDecision, type ApprovalPolicy, type ToolApproval,
+} from "./approval.ts";
+import {
+  readFormElicitation, validateElicitationContent,
+  type ElicitationDecision, type ToolElicitation,
+} from "./elicitation.ts";
 
 export interface ToolCommand {
   command: string;
@@ -104,6 +111,23 @@ export type ResumeFailureDiagnostic = Omit<SessionLookupProgress, "methodStarted
 type ResumeProgress = SessionLookupProgress & { startedAt: number };
 type PromptFileReferences = FileReferenceInput & { instructionSuffix: string };
 
+export type SessionCursorUpdate = {
+  cursorId: string;
+  position: "before" | "after";
+};
+
+export type SteerResult =
+  | { outcome: "injected" }
+  | { outcome: "promptRequired"; reason?: string }
+  | { outcome: "failed"; message?: string }
+  | { outcome: "unknown"; message?: string };
+
+export type ActiveTurnHandle = {
+  sessionId: string;
+  steeringSupported: boolean;
+  steer(prompt: string, signal?: AbortSignal): Promise<SteerResult>;
+};
+
 export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   toolId?: string;
   prompt: string;
@@ -113,10 +137,11 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   gracefulStopSignal?: AbortSignal;
   image?: { mimeType: "image/png" | "image/jpeg"; data: Uint8Array };
   fileReferences?: PromptFileReferences;
-  resume?: { sessionId: string; requireListed: boolean; previouslyDelivered?: boolean };
+  resume?: { sessionId: string; requireListed: boolean; previouslyDelivered?: boolean; cursorId?: string };
   fork?: { onRequest(): void; onCreated(sessionId: string): void };
   settings?: DispatchSettings;
   collectDiffs?: boolean;
+  approvalPolicy?: ApprovalPolicy;
   onSession?(sessionId: string): void;
   onReady?(): void;
   onPromptAttempt?(cwd?: string): void;
@@ -124,6 +149,9 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onPromptTerminal?(stopReason: string): void;
   onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
   isApprovalAvailable?(): boolean;
+  onElicitation?(elicitation: ToolElicitation, signal: AbortSignal): Promise<ElicitationDecision>;
+  onTurnHandle?(handle: ActiveTurnHandle | undefined): void;
+  onCursor?(cursor: SessionCursorUpdate): void;
   onStage?(stage: ToolStage): void;
   onVisibleText?(text: string, messageId?: string | null): void;
   onThought?(text: string): void;
@@ -157,6 +185,7 @@ type Execution = {
   agentName?: string;
   agentVersion?: string;
   authMethods?: number;
+  steeringSupported?: boolean;
   hermesDatabase?: string;
   unconfirmedLegacyModel?: boolean;
   confirmedHermesReasoning?: string;
@@ -355,12 +384,13 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
 type AgentClientCapabilities = Record<string, unknown>;
 
 async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
-  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
-  "onPromptTerminal" | "onApproval" | "isApprovalAvailable"> & {
+  "toolId" | "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
+  "onPromptTerminal" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
   clientCapabilities?: AgentClientCapabilities;
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
   onQuotaStatusUpdate?: (status: AcpQuotaStatus) => void;
   onSessionMetadataUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
+  onCursorUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
 }, operation: (
   agent: Agent, capabilities: AgentCapabilities, execution: Execution,
 ) => Promise<T>): Promise<T> {
@@ -390,6 +420,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   let timer: NodeJS.Timeout | undefined;
   let promptSessionId: string | undefined;
   let waitingApproval = false;
+  let waitingElicitation = false;
   const approvalLifetime = new AbortController();
   const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
   const execution: Execution = {
@@ -467,9 +498,10 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
       if (approvalLifetime.signal.aborted || signal?.aborted || waitingApproval || context.signal.aborted) {
         return cancelledApproval;
       }
-      const approval = options.onApproval && (options.isApprovalAvailable?.() ?? true) && promptSessionId &&
-        isSupportedCodex(execution.agentName, execution.agentVersion)
-        ? readCommandApproval(context.params, promptSessionId) : undefined;
+      const approval = options.onApproval && (options.isApprovalAvailable?.() ?? true) && promptSessionId
+        ? readPermissionApproval(context.params, promptSessionId, execution.agentName, execution.agentVersion,
+          options.toolId, options.approvalPolicy)
+        : undefined;
       if (!approval || !options.onApproval) {
         requireInteraction();
         return cancelledApproval;
@@ -480,16 +512,41 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
         const pending = AbortSignal.any([context.signal, approvalLifetime.signal]);
         const decision = await options.onApproval(approval, pending);
         if (pending.aborted || signal?.aborted) return cancelledApproval;
-        if (decision === "allow") return { outcome: { outcome: "selected", optionId: "allow_once" } };
+        const resolved = resolveApprovalOutcome(approval, decision);
+        if (resolved.outcome === "selected") return { outcome: resolved };
         if (unlimitedExecution) armDeadline();
         return cancelledApproval;
       } finally {
         waitingApproval = false;
       }
     })
-    .onRequest(methods.client.elicitation.create, () => {
-      requireInteraction();
-      return { action: "decline" };
+    .onRequest(methods.client.elicitation.create, (raw: unknown) => raw, async context => {
+      if (!options.onElicitation) {
+        requireInteraction();
+        return { action: "decline" };
+      }
+      if (approvalLifetime.signal.aborted || signal?.aborted || waitingElicitation || context.signal.aborted) {
+        return { action: "cancel" };
+      }
+      const elicitation = promptSessionId ? readFormElicitation(context.params, promptSessionId) : undefined;
+      if (!elicitation) {
+        return { action: "cancel" };
+      }
+      waitingElicitation = true;
+      if (unlimitedExecution && !execution.needsInteraction) clearTimeout(timer);
+      try {
+        const pending = AbortSignal.any([context.signal, approvalLifetime.signal]);
+        const decision = await options.onElicitation(elicitation, pending);
+        if (pending.aborted || signal?.aborted) return { action: "cancel" };
+        if (decision.action === "accept") {
+          const checked = validateElicitationContent(elicitation, decision.content);
+          if (checked.ok) return { action: "accept", content: checked.content };
+          return { action: "cancel" };
+        }
+        return { action: decision.action === "decline" ? "decline" : "cancel" };
+      } finally {
+        waitingElicitation = false;
+      }
     });
 
   if (options.onAuthStatusUpdate) {
@@ -541,23 +598,37 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
       Readable.toWeb(processHandle.stdout),
     );
     const onPromptSent = options.onPromptSent;
-    connection = app.connect(onPromptSent ? {
-      readable: stream.readable,
-      writable: new WritableStream<AnyMessage>({
-        async write(message) {
-          const isTurnPrompt = promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
-          const writer = stream.writable.getWriter();
-          try {
-            await writer.write(message);
-            if (isTurnPrompt) onPromptSent();
-          } finally {
-            writer.releaseLock();
+    const onCursorUpdate = options.onCursorUpdate;
+    const readable = onCursorUpdate
+      ? stream.readable.pipeThrough(new TransformStream<AnyMessage, AnyMessage>({
+        transform(message, controller) {
+          if (!("id" in message) && "method" in message && message.method === methods.client.session.update) {
+            const params = (message as { params?: { sessionId?: unknown; update?: unknown } }).params;
+            const update = params?.update as Record<string, unknown> | undefined;
+            if (typeof params?.sessionId === "string" && update?.sessionUpdate === "cursor_update") {
+              onCursorUpdate(params.sessionId, update);
+              return;
+            }
           }
+          controller.enqueue(message);
         },
-        close: () => stream.writable.close(),
-        abort: reason => stream.writable.abort(reason),
-      }),
-    } : stream);
+      }))
+      : stream.readable;
+    const writable = onPromptSent ? new WritableStream<AnyMessage>({
+      async write(message) {
+        const isTurnPrompt = promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
+        const writer = stream.writable.getWriter();
+        try {
+          await writer.write(message);
+          if (isTurnPrompt) onPromptSent();
+        } finally {
+          writer.releaseLock();
+        }
+      },
+      close: () => stream.writable.close(),
+      abort: reason => stream.writable.abort(reason),
+    }) : stream.writable;
+    connection = app.connect(onPromptSent || onCursorUpdate ? { readable, writable } : stream);
     const { agent } = connection;
     const initialized = await agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
@@ -571,6 +642,8 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
     execution.agentName = initialized.agentInfo?.name;
     execution.agentVersion = initialized.agentInfo?.version;
     execution.authMethods = initialized.authMethods?.length ?? 0;
+    const initMeta = initialized._meta as { steering?: { supported?: unknown } } | null | undefined;
+    execution.steeringSupported = initMeta?.steering?.supported === true;
     if (execution.agentName === "hermes-agent") {
       execution.hermesDatabase = hermesSessionDatabase(environment, tool.args);
     }
@@ -818,7 +891,11 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
     }
     options.fork.onRequest();
     // ACP v1 exposes this as an unstable method, so the stable binding does not validate its response.
-    const response: unknown = await agent.request("session/fork", params);
+    const forkParams = {
+      ...params,
+      ...(resume.cursorId ? { cursorId: resume.cursorId } : {}),
+    };
+    const response: unknown = await agent.request("session/fork", forkParams);
     if (execution.finishing || options.signal?.aborted) throw new ToolAbortError("工具执行已中止");
     if (!response || typeof response !== "object" || !("sessionId" in response) ||
         !sessionIdIsValid(response.sessionId) || response.sessionId !== response.sessionId.trim() ||
@@ -957,7 +1034,7 @@ async function setSessionReasoning(agent: Agent, setup: ActiveSessionSetup, exec
 }
 
 export function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & {
-  toolId?: string; modelId?: string; sessionId?: string;
+  toolId?: string; modelId?: string; sessionId?: string; allowPlanMode?: boolean;
 }) {
   return withProbeStorage(tool, options.cwd, entry => withAgent(entry, options, async (agent, capabilities, execution) => {
     execution.phase = "读取模型选项";
@@ -974,7 +1051,7 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
         const setup = await agent.request("session/options", requestParams) as SessionSetup;
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
         if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
-        const catalog = settingsCatalog(setup, execution.agentName, options.toolId);
+        const catalog = settingsCatalog(setup, execution.agentName, options.toolId, options.allowPlanMode);
         if (!options.modelId || catalog.model?.currentValue === options.modelId) return { ...catalog, sessionScoped: true };
       } else if (!options.modelId) {
         const requestParams = {
@@ -984,7 +1061,7 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
         const setup = await agent.request("session/options", requestParams) as SessionSetup;
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
         if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
-        return settingsCatalog(setup, execution.agentName, options.toolId);
+        return settingsCatalog(setup, execution.agentName, options.toolId, options.allowPlanMode);
       }
     }
     const initial = await agent.request(methods.agent.session.new, workspace.params) as ActiveSessionSetup;
@@ -992,7 +1069,7 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       const setup = options.modelId ? await setSessionModel(agent, initial, execution, options.modelId) : initial;
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
-      const catalog = settingsCatalog(setup, execution.agentName, options.toolId);
+      const catalog = settingsCatalog(setup, execution.agentName, options.toolId, options.allowPlanMode);
       if (execution.agentName === "hermes-agent" && catalog.model && !sessionSelector(setup, "model")) {
         catalog.model.choices = catalog.model.choices.map(choice => ({
           ...choice, label: hermesModelLabel(choice.value, choice.label),
@@ -1024,6 +1101,7 @@ export type ToolHandshakeResult = {
   sessionOptions?: true;
   authStatus?: true;
   quotaStatus?: true;
+  steering?: true;
   imagePrompt: boolean;
   auth?: AcpAuthStatus;
   quota?: AcpQuotaStatus;
@@ -1140,6 +1218,7 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
       ...(hasSessionOptions ? { sessionOptions: true as const } : {}),
       ...(hasAuthStatus ? { authStatus: true as const } : {}),
       ...(hasQuotaStatus ? { quotaStatus: true as const } : {}),
+      ...(execution.steeringSupported ? { steering: true as const } : {}),
       imagePrompt: Boolean(capabilities.promptCapabilities?.image),
       ...(auth ? { auth } : {}),
       ...(quota ? { quota } : {}),
@@ -1186,7 +1265,7 @@ function fileReferencePromptBlocks(projectCwd: string, sessionRoot: string, prom
 
 export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   text: string; sessionId?: string; deliveryEvidence?: DeliveryEvidence; diffCandidates?: DiffCandidates;
-  messageBoundaries?: MessageBoundary[];
+  messageBoundaries?: MessageBoundary[]; cursor?: SessionCursorUpdate;
 }> {
   const telemetry: ToolTelemetry = {};
   let promptSettings: ToolTelemetry["sessionSettings"];
@@ -1195,11 +1274,16 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   const sessionClientCapabilities: Record<string, unknown> = {
     ...(options.onNotice ? { notices: {} } : {}),
     ...(options.onCompaction ? { compaction: {} } : {}),
+    ...(options.onCursor ? { cursors: {} } : {}),
   };
-  const clientCapabilities: AgentClientCapabilities = Object.keys(sessionClientCapabilities).length
-    ? { session: sessionClientCapabilities } : {};
+  const clientCapabilities: AgentClientCapabilities = {
+    ...(Object.keys(sessionClientCapabilities).length ? { session: sessionClientCapabilities } : {}),
+    ...(options.onElicitation ? { elicitation: { form: {} } } : {}),
+  };
   let activeSessionId: string | undefined;
   let finishingRun = false;
+  let latestCursor: SessionCursorUpdate | undefined;
+  const cursors = new Map<string, { cursorId: string; position: "before" | "after"; canFork: boolean }>();
   const bufferedMetadata: { sessionId: string; update: Record<string, unknown> }[] = [];
   const deliverSessionMetadata = (update: Record<string, unknown>) => {
     if (finishingRun) return;
@@ -1209,6 +1293,30 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     } else if (update.sessionUpdate === "available_commands_update") {
       options.onAvailableCommands?.(sanitizeAvailableCommands(update.availableCommands));
     }
+  };
+  const deliverCursorUpdate = (sessionId: string, update: Record<string, unknown>) => {
+    if (finishingRun || !activeSessionId || sessionId !== activeSessionId) return;
+    const cursorId = typeof update.cursorId === "string" ? update.cursorId.trim() : "";
+    if (!cursorId || cursorId.length > 256) return;
+    const previous = cursors.get(cursorId);
+    let canFork = previous?.canFork ?? false;
+    if (Object.hasOwn(update, "capabilities")) {
+      const caps = update.capabilities;
+      canFork = caps !== null && typeof caps === "object" && !Array.isArray(caps)
+        ? Boolean((caps as Record<string, unknown>).fork) : false;
+    }
+    let position: "before" | "after" = previous?.position ?? "after";
+    const anchor = update.anchor as Record<string, unknown> | null | undefined;
+    if (anchor && typeof anchor === "object") {
+      if (anchor.position === "before") position = "before";
+      else if (anchor.position === "after") position = "after";
+    }
+    if (cursors.has(cursorId) || cursors.size < 256) {
+      cursors.set(cursorId, { cursorId, position, canFork });
+    }
+    const nextLatest = [...cursors.values()].findLast(item => item.canFork);
+    latestCursor = nextLatest ? { cursorId: nextLatest.cursorId, position: nextLatest.position } : undefined;
+    if (latestCursor) options.onCursor?.(latestCursor);
   };
   const transportOptions = { ...options,
     clientCapabilities,
@@ -1221,9 +1329,11 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
         }
       },
     } : {}),
+    ...(options.onCursor ? { onCursorUpdate: deliverCursorUpdate } : {}),
     executionToken: options.executionToken ?? (supportsManagedProcessIdentity() ? randomUUID() : undefined),
     ...(onPromptSent ? { onPromptSent: () => onPromptSent(promptSettings) } : {}),
   };
+  const allowPlanMode = Boolean(options.onApproval && (options.isApprovalAvailable?.() ?? true));
   return withAgent(tool, transportOptions, async (agent, capabilities, execution) => {
     function observeSettings(current: SessionSetup, initial = false) {
       const previousModel = telemetry.sessionSettings?.modelId;
@@ -1233,7 +1343,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       const speed = current.configOptions?.find(option => option.id === "fast-mode" && option.type === "select");
       const fastMode = speed?.type === "select" ? speed.currentValue : undefined;
       const mode = sessionModeSelector(current)?.currentValue ?? current.modes?.currentModeId;
-      const safeMode = mode && isAllowedModeValue(mode, execution.agentName, options.toolId) ? mode : undefined;
+      const safeMode = mode && isAllowedModeValue(mode, execution.agentName, options.toolId, allowPlanMode) ? mode : undefined;
       observeSessionSettings(telemetry, model, reasoning, fastMode, safeMode);
       const observedModel = telemetry.sessionSettings?.modelId;
       if ((!initial && observedModel !== previousModel) || (initial && options.resume && !observedModel)) {
@@ -1260,7 +1370,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const verifyReferences = fileReferences && (() => requirePromptFiles(options.cwd, referenceSessionRoot, fileReferences));
     const requested = options.settings;
     const initialConfigOptions = supportsSessionOptions(capabilities)
-      ? buildInitialConfigOptions(requested, execution.agentName, options.toolId)
+      ? buildInitialConfigOptions(requested, execution.agentName, options.toolId, allowPlanMode)
       : [];
     let setup: ActiveSessionSetup;
     let additionalDirectories: readonly string[] | undefined;
@@ -1351,7 +1461,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       execution.phase = "设置会话选项";
       if (!Object.hasOwn(sessionOptionLabels, id)) throw new ToolFailure("所选会话选项在当前工具中不可用");
       if (id === "mode") {
-        if (!isAllowedModeValue(rawValue, execution.agentName, options.toolId)) {
+        if (!isAllowedModeValue(rawValue, execution.agentName, options.toolId, allowPlanMode)) {
           throw new ToolFailure("所选会话选项在当前工具中不可用");
         }
         expectedMode = rawValue;
@@ -1361,7 +1471,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
         if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
         continue;
       }
-      if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(rawValue)) {
+      if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(rawValue, allowPlanMode)) {
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
       const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
@@ -1420,14 +1530,63 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     execution.phase = "执行";
     promptSettings = telemetry.sessionSettings;
     execution.beginPrompt(session.sessionId, cwd);
+    const pendingSteers = new Set<Promise<SteerResult>>();
+    const turnHandle: ActiveTurnHandle = {
+      sessionId: session.sessionId,
+      steeringSupported: Boolean(execution.steeringSupported),
+      steer(steerPrompt: string, steerSignal?: AbortSignal): Promise<SteerResult> {
+        if (!execution.steeringSupported) return Promise.resolve({ outcome: "promptRequired", reason: "unsupported" });
+        if (finishingRun || execution.finishing || execution.turnEnded || execution.cancelSent || options.signal?.aborted) {
+          return Promise.resolve({ outcome: "failed", message: "当前轮次已结束或正在停止" });
+        }
+        const signals: AbortSignal[] = [AbortSignal.timeout(15_000)];
+        if (steerSignal) signals.push(steerSignal);
+        if (options.signal) signals.push(options.signal);
+        const request = (async (): Promise<SteerResult> => {
+          try {
+            const raw = await agent.request("_session/steering" as never, {
+              sessionId: session.sessionId,
+              prompt: [{ type: "text", text: steerPrompt }],
+              _meta: { steering: { idleBehavior: "promptRequired" } },
+            } as never, {
+              cancellationSignal: AbortSignal.any(signals),
+              stopWaitingOnCancel: true,
+            }) as Record<string, unknown> | null | undefined;
+            if (!raw || typeof raw !== "object") return { outcome: "unknown", message: "工具返回了无法识别的纠偏结果" };
+            if (raw.outcome === "injected") return { outcome: "injected" };
+            if (raw.outcome === "promptRequired") {
+              return {
+                outcome: "promptRequired",
+                ...(typeof raw.reason === "string" && raw.reason.trim() ? { reason: raw.reason.trim() } : {}),
+              };
+            }
+            if (raw.outcome === "failed") return { outcome: "failed", message: "工具未能应用该条纠偏" };
+            return { outcome: "unknown", message: "工具返回了未知纠偏状态" };
+          } catch (error) {
+            if (error instanceof RequestError && (error.code === -32601 || error.code === -32602)) {
+              return { outcome: "failed", message: "工具拒绝了运行中纠偏请求" };
+            }
+            return { outcome: "unknown", message: error instanceof Error ? error.message : "纠偏请求结果未知" };
+          }
+        })();
+        pendingSteers.add(request);
+        void request.finally(() => pendingSteers.delete(request));
+        return request;
+      },
+    };
+    options.onTurnHandle?.(turnHandle);
     const startedAt = performance.now();
     const boundaries: MessageBoundary[] = [];
     const seenIds = new Set<string>();
     const compactions = new Map<string, { status: string; summary: string; error?: string }>();
     let reliableBoundaries = true;
-    const [result, text] = await Promise.all([
+    let result!: Awaited<ReturnType<typeof session.prompt>>;
+    let text = "";
+    try {
+      [result, text] = await Promise.all([
       session.prompt(blocks).then(result => {
         execution.endPrompt(result.stopReason);
+        options.onTurnHandle?.(undefined);
         observePromptUsage(telemetry, result, execution.agentName);
         return result;
       }),
@@ -1527,8 +1686,19 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
           }
         }
       })(),
-    ]);
-    finishingRun = true;
+      ]);
+    } finally {
+      // Stop accepting new steers immediately, then let already-sent in-flight _session/steering
+      // requests receive their outcome (e.g. promptRequired) before tearing down the adapter transport.
+      options.onTurnHandle?.(undefined);
+      if (pendingSteers.size > 0 && !execution.cancelSent && !options.signal?.aborted) {
+        await Promise.race([
+          Promise.allSettled([...pendingSteers]),
+          delay(15_000, undefined, { signal: options.signal, ref: false }).catch(() => {}),
+        ]);
+      }
+      finishingRun = true;
+    }
     if (!execution.finishing) {
       execution.phase = "收尾";
       options.onStage?.("finishing");
@@ -1549,18 +1719,21 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       ? { deliveryEvidence } : {};
     const resultCandidates = diffCandidates ? { diffCandidates } : {};
     const messageBoundaries = text.trim() && reliableBoundaries && boundaries.length ? { messageBoundaries: boundaries } : {};
+    const cursorResult = latestCursor ? { cursor: latestCursor } : {};
     if (sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession)) {
-      return { text: deliveredText, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
+      return { text: deliveredText, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult };
     }
-    return { text: deliveredText, ...resultEvidence, ...resultCandidates, ...messageBoundaries };
+    return { text: deliveredText, ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult };
   }).catch(error => {
     finishingRun = true;
+    options.onTurnHandle?.(undefined);
     if (imageSettingsApplied && error instanceof Error) {
       error.message += "。发送图片前已应用本次会话设置";
     }
     throw error;
   }).finally(() => {
     finishingRun = true;
+    options.onTurnHandle?.(undefined);
     if (Object.keys(telemetry).length) options.onTelemetry?.(telemetry);
   });
 }

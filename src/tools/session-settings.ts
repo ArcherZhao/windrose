@@ -15,26 +15,26 @@ export const sessionOptionLabels = {
 } as const;
 export type SessionOptionId = keyof typeof sessionOptionLabels;
 
-// Phase 1 allowlists exclude unrestricted/bypass modes (e.g. Codex agent-full-access,
-// Claude bypassPermissions) and defer `plan` mode until Phase 2 plan approval lands.
+// Allowlists exclude unrestricted/bypass modes (Codex agent-full-access, Claude bypassPermissions).
+// Phase 2 unlocks `plan` mode synchronously with optionId-bound plan approval.
 const allowedModesByAgent = new Map<string, readonly string[]>([
   ["@agentclientprotocol/codex-acp", ["read-only", "workspace-write", "agent"]],
   ["codex-acp", ["read-only", "workspace-write", "agent"]],
-  ["@agentclientprotocol/claude-agent-acp", ["default", "acceptEdits", "auto"]],
-  ["claude-agent-acp", ["default", "acceptEdits", "auto"]],
-  ["Antigravity ACP Server", ["default", "accept-edits", "auto"]],
+  ["@agentclientprotocol/claude-agent-acp", ["default", "acceptEdits", "auto", "plan"]],
+  ["claude-agent-acp", ["default", "acceptEdits", "auto", "plan"]],
+  ["Antigravity ACP Server", ["default", "accept-edits", "auto", "plan"]],
 ]);
 
 const allowedModesByToolId = new Map<string, readonly string[]>([
   ["codex", ["read-only", "workspace-write", "agent"]],
-  ["claude", ["default", "acceptEdits", "auto"]],
-  ["antigravity", ["default", "accept-edits", "auto"]],
+  ["claude", ["default", "acceptEdits", "auto", "plan"]],
+  ["antigravity", ["default", "accept-edits", "auto", "plan"]],
 ]);
 
 const allSafeModeValues = new Set([...allowedModesByToolId.values()].flat());
 
-// Phase 1 also excludes `collaboration_mode=plan` until Phase 2 plan approval lands.
-const allowedCollaborationModes = new Set(["default"]);
+// Codex exposes `plan` through `collaboration_mode` (`default` | `plan`).
+const allowedCollaborationModes = new Set(["default", "plan"]);
 
 const reasoningConfigIdByAgent = new Map<string, string>([
   ["@agentclientprotocol/claude-agent-acp", "effort"],
@@ -53,22 +53,24 @@ export function initialReasoningConfigId(agentName?: string, toolId?: string) {
   return "reasoning_effort";
 }
 
-export function isAllowedCollaborationModeValue(value: string) {
+export function isAllowedCollaborationModeValue(value: string, allowPlanMode = false) {
+  if (value === "plan") return allowPlanMode;
   return allowedCollaborationModes.has(value);
 }
 
-export function allowedModeValues(agentName?: string, toolId?: string): readonly string[] {
-  if (agentName) return allowedModesByAgent.get(agentName) ?? [];
-  if (toolId) return allowedModesByToolId.get(toolId) ?? [];
-  return [];
+export function allowedModeValues(agentName?: string, toolId?: string, allowPlanMode = false): readonly string[] {
+  const raw = agentName ? (allowedModesByAgent.get(agentName) ?? [])
+    : toolId ? (allowedModesByToolId.get(toolId) ?? []) : [];
+  return allowPlanMode ? raw : raw.filter(value => value !== "plan");
 }
 
-export function isAllowedModeValue(value: string, agentName?: string, toolId?: string) {
-  return allowedModeValues(agentName, toolId).includes(value);
+export function isAllowedModeValue(value: string, agentName?: string, toolId?: string, allowPlanMode = false) {
+  return allowedModeValues(agentName, toolId, allowPlanMode).includes(value);
 }
 
 /** Validates mode values at the HTTP boundary before agentName is known; runtime still enforces agentName allowlist. */
-export function isAllowedDispatchMode(value: string, toolId?: string) {
+export function isAllowedDispatchMode(value: string, toolId?: string, allowPlanMode = false) {
+  if (value === "plan" && !allowPlanMode) return false;
   const known = toolId ? allowedModesByToolId.get(toolId) : undefined;
   return known ? known.includes(value) : allSafeModeValues.has(value);
 }
@@ -134,8 +136,8 @@ export function optionFromSelector(selector: Selector): SettingsOption {
   };
 }
 
-export function modeOption(setup: SessionSetup, agentName?: string, toolId?: string): SettingsOption | null {
-  const allowed = new Set(allowedModeValues(agentName, toolId));
+export function modeOption(setup: SessionSetup, agentName?: string, toolId?: string, allowPlanMode = false): SettingsOption | null {
+  const allowed = new Set(allowedModeValues(agentName, toolId, allowPlanMode));
   if (!allowed.size) return null;
   const selector = sessionModeSelector(setup);
   if (selector) {
@@ -158,7 +160,7 @@ export function normalizeSpeedOptionValue(value: string, choices: readonly Setti
   return value;
 }
 
-export function buildInitialConfigOptions(requested?: DispatchSettings, agentName?: string, toolId?: string): InitialConfigOption[] {
+export function buildInitialConfigOptions(requested?: DispatchSettings, agentName?: string, toolId?: string, allowPlanMode = false): InitialConfigOption[] {
   if (!requested) return [];
   const entries: InitialConfigOption[] = [];
   const seen = new Set<string>();
@@ -173,14 +175,14 @@ export function buildInitialConfigOptions(requested?: DispatchSettings, agentNam
   const isCodex = agentName === "@agentclientprotocol/codex-acp" || agentName === "codex-acp" || toolId === "codex";
   for (const [id, value] of Object.entries(requested.sessionOptions ?? {})) {
     if (!Object.hasOwn(sessionOptionLabels, id)) continue;
-    if (id === "mode" && !isAllowedModeValue(value, agentName, toolId)) continue;
-    if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(value)) continue;
+    if (id === "mode" && !isAllowedModeValue(value, agentName, toolId, allowPlanMode)) continue;
+    if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(value, allowPlanMode)) continue;
     add(id, id === "fast-mode" && isCodex && value === "on" ? "fast" : value);
   }
   return entries;
 }
 
-export function settingsCatalog(setup: SessionSetup, agentName?: string, toolId?: string): ToolSettingsCatalog {
+export function settingsCatalog(setup: SessionSetup, agentName?: string, toolId?: string, allowPlanMode = false): ToolSettingsCatalog {
   const model = sessionSelector(setup, "model");
   const reasoning = sessionSelector(setup, "thought_level");
   return {
@@ -191,14 +193,14 @@ export function settingsCatalog(setup: SessionSetup, agentName?: string, toolId?
     reasoning: reasoning ? optionFromSelector(reasoning) : null,
     extras: (Object.keys(sessionOptionLabels) as SessionOptionId[]).flatMap(id => {
       if (id === "mode") {
-        const mode = modeOption(setup, agentName, toolId);
+        const mode = modeOption(setup, agentName, toolId, allowPlanMode);
         return mode ? [{ id, label: sessionOptionLabels[id], ...mode }] : [];
       }
       const selector = setup.configOptions?.find(option => option.type === "select" && option.id === id);
       if (selector?.type !== "select") return [];
       const option = optionFromSelector(selector);
       if (id === "collaboration_mode") {
-        const choices = option.choices.filter(choice => isAllowedCollaborationModeValue(choice.value));
+        const choices = option.choices.filter(choice => isAllowedCollaborationModeValue(choice.value, allowPlanMode));
         return choices.length ? [{ id, label: sessionOptionLabels[id], currentValue: option.currentValue, choices }] : [];
       }
       return [{ id, label: sessionOptionLabels[id], ...option }];

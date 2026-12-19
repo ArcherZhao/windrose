@@ -93,3 +93,28 @@ test("仅会话权限模式变化时更新实时遥测对象，不复用旧快�
   assert.notEqual(changed, initial);
   assert.equal(changed.telemetry.sessionSettings.mode, "workspace-write");
 });
+
+test("保留 optionId 计划审批、表单提问与运行中纠偏标记", () => {
+  const approval = {
+    requestId: "req-plan-1",
+    kind: "plan",
+    title: "Implement this plan?",
+    plan: "Step 1",
+    options: [{ optionId: "implement_plan", name: "Yes", kind: "allow_once", scope: "plan_default" }],
+    expiresAt: "2099-01-01T00:00:00Z",
+  };
+  const elicitation = {
+    requestId: "req-form-1",
+    message: "请选择目标环境",
+    fields: [{ name: "env", type: "string", required: true, options: [{ value: "staging", label: "预发" }] }],
+    expiresAt: "2099-01-01T00:00:00Z",
+  };
+  const first = reconcileDispatchFeedback(null, "current", { ...live, canSteer: true, approval, elicitation });
+  assert.equal(first.canSteer, true);
+  assert.equal(first.approval?.requestId, "req-plan-1");
+  assert.equal(first.elicitation?.requestId, "req-form-1");
+  const updated = reconcileDispatchFeedback(first, "current", { ...live, canSteer: false, approval });
+  assert.notEqual(updated, first);
+  assert.equal(updated.canSteer, false);
+  assert.equal(updated.elicitation, undefined);
+});

@@ -43,6 +43,7 @@ export type ServiceConfig = {
   pushVapidSubject?: string;
   pushDnsServer?: string;
   remoteToolApprovals?: boolean;
+  allowPersistentToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
   memory?: Partial<MemoryConfig>;
@@ -153,7 +154,7 @@ export function loadConfig(filename: string): ServiceConfig {
   if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
     throw new Error("taskEvents 必须是布尔值");
   }
-  for (const option of ["remoteToolApprovals", "approvalPushNotifications", "codexGracefulStop"] as const) {
+  for (const option of ["remoteToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
   }
   const database = text(raw.databasePath, "databasePath");

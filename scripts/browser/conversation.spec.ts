@@ -1204,3 +1204,74 @@ test("普通续聊已有模型记录时，仅调整推理强度保留 sessionId 
   await page.waitForTimeout(150);
   expect(optionRequests).toHaveLength(1);
 });
+
+test("原轮结束后迟到返回纠偏结果未知时，页面仍保留告警提示", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证 Steer 结果未知提示不被卸载");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const initialStatus = await (await request.get(`${origin}/api/tasks/${taskId}/status`)).json();
+  const assignmentId = detail.assignments[0].assignmentId;
+
+  let running = true;
+  let releaseSteer!: () => void;
+  const steerGate = new Promise<void>(resolve => { releaseSteer = resolve; });
+  const steerReceived = new Promise<void>(resolve => {
+    page.route(url => isBoundRequest(url, `/api/assignments/${assignmentId}/steer`) || url.pathname === `/api/assignments/${assignmentId}/steer`, async route => {
+      resolve();
+      await steerGate;
+      await route.fulfill({
+        status: 503,
+        json: { outcome: "unknown", error: "中途纠偏结果未知", errorCode: "STEER_OUTCOME_UNKNOWN" },
+      });
+    });
+  });
+
+  await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}`) || url.pathname === `/api/tasks/${taskId}`, async route => {
+    const body = running ? {
+      ...detail,
+      assignments: [{ ...detail.assignments[0], state: "running", result: null }, ...detail.assignments.slice(1)],
+    } : detail;
+    await route.fulfill({ json: body });
+  });
+  await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}/status`) || url.pathname === `/api/tasks/${taskId}/status`, async route => {
+    const body = running ? {
+      ...initialStatus,
+      version: "v-running",
+      liveAssignments: [{
+        assignmentId,
+        stage: "running",
+        startedAt: new Date().toISOString(),
+        revision: 1,
+        partsRevision: 1,
+        truncated: false,
+        serverTime: new Date().toISOString(),
+        canSteer: true,
+        parts: [],
+      }],
+    } : {
+      ...initialStatus,
+      version: "v-done",
+      liveAssignments: [],
+    };
+    await route.fulfill({ json: body });
+  });
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  const turn = page.locator(`#assignment-${assignmentId}`);
+  const steerInput = turn.getByLabel("中途纠偏内容");
+  await expect(steerInput).toBeVisible();
+  await steerInput.fill("改成只修改接口层");
+  await turn.getByRole("button", { name: "发送纠偏" }).click();
+  await steerReceived;
+
+  // Original turn finishes BEFORE steer responds!
+  running = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(steerInput).toHaveCount(0);
+  await expect(turn).toContainText("正在确认纠偏结果");
+
+  // Steer later returns 503 STEER_OUTCOME_UNKNOWN -> alert MUST stay visible after turn finished!
+  releaseSteer();
+  await expect(turn.getByRole("alert")).toContainText("纠偏结果未知，已停止自动重发");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});

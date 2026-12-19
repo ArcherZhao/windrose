@@ -37,7 +37,7 @@ const compactionStatuses = {
 
 function isProcessDataPart(part) {
   return part?.type === "data-activity" || part?.type === "data-thought" ||
-    part?.type === "data-notice" || part?.type === "data-compaction";
+    part?.type === "data-notice" || part?.type === "data-compaction" || part?.type === "data-steer";
 }
 
 function SessionNotice({ notice }) {
@@ -102,6 +102,11 @@ function renderMessageParts(parts, streaming, resultText, resultId) {
     if (part.type === "data-compaction") return <div key={`compaction-${part.id}`} data-compaction-id={part.id}>
       <SessionCompaction compaction={part.data} />
     </div>;
+    if (part.type === "data-steer") return <div key={`steer-${part.id}`} data-steer-id={part.id}>
+      <TraceLine className="muted message-trace" role="status" status="completed">
+        中途纠偏 · {part.data?.text}{part.data?.truncated ? "（内容已截断）" : ""}
+      </TraceLine>
+    </div>;
     let text;
     if (part.type === "text") text = part.text;
     else if (part.type === "result-text") text = resultText.slice(part.start, part.end);
@@ -139,7 +144,7 @@ export function DispatchMessages({ store, taskId, assignmentId, live, processFee
   const showSeparateResult = Boolean(result && !delivered);
   const recentActivity = !feedback?.parts && feedback?.activity;
   const previewTruncated = !delivered && feedback?.truncated;
-  const processNotes = recentActivity || feedback?.activitiesTruncated || previewTruncated;
+  const processNotes = recentActivity || feedback?.activitiesTruncated || feedback?.steersTruncated || previewTruncated;
   const hasProcess = (delivered ? parts.some(isProcessDataPart) : parts.length > 0) || processNotes;
   const process = (live || processOpen) && (!delivered || processNotes) && <>
     {recentActivity && <ToolActivity activity={recentActivity} recent />}
@@ -148,6 +153,7 @@ export function DispatchMessages({ store, taskId, assignmentId, live, processFee
       {live ? "预览已截断，完成后查看完整结果。" : "本轮预览已截断。"}
     </p>}
     {feedback?.activitiesTruncated && <p className="muted">工具活动已截断。</p>}
+    {feedback?.steersTruncated && <p className="muted">部分中途纠偏记录已省略。</p>}
   </>;
   if (!result && !hasProcess && !(live && feedback?.stale)) return null;
   const resultAnchor = result ? `result-${result.resultId}` : undefined;

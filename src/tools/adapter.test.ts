@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings, runTool, toolLaunchIdentity,
-  UnconfirmedExitError, type AvailableCommandSummary, type ResumeFailureDiagnostic, type SessionCompactionSummary,
+  UnconfirmedExitError, type ActiveTurnHandle, type AvailableCommandSummary, type ResumeFailureDiagnostic, type SessionCompactionSummary,
   type SessionNoticeSummary, type ToolActivity } from "./adapter.ts";
 import { readHermesSessions } from "./hermes-sessions.ts";
 import { supportsManagedProcessIdentity } from "./managed-execution.ts";
@@ -182,7 +182,10 @@ test("锁定 Codex ACP 原样校验许可请求，允许一次后同轮完成", 
   const allowed = await runTool(codexApprovalFixture("allow"), {
     ...options, unlimitedExecution: true,
     onApproval: async details => {
-      assert.deepEqual(details, { command: "/bin/zsh -lc 'pwd'", cwd: options.cwd });
+      assert.equal(details.kind, "command");
+      assert.equal(details.command, "/bin/zsh -lc 'pwd'");
+      assert.equal(details.cwd, options.cwd);
+      assert.deepEqual(details.options?.map(o => o.optionId), ["allow_once"]);
       return "allow";
     },
     onPromptTerminal: reason => terminal.push(reason),
@@ -2006,11 +2009,15 @@ test("受控模式切换按工具白名单过滤高危与 plan 模式，并支�
     await assert.rejects(runTool(codexTool, { ...options, settings: { sessionOptions: { mode: "plan" } } }),
       /所选会话选项在当前工具中不可用/);
 
-    // 2. Claude without category:"mode" configOption falls back to session/set_mode and excludes bypassPermissions & plan.
+    // 2. Claude without category:"mode" configOption falls back to session/set_mode, gates plan behind allowPlanMode, and excludes bypassPermissions.
     writeFileSync(log, "");
     const claudeTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "claude-modes-only"] };
-    const claudeCatalog = await readToolSettings(claudeTool, options);
-    assert.deepEqual(claudeCatalog.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "acceptEdits", "auto"]);
+    const claudeCatalogNoApproval = await readToolSettings(claudeTool, options);
+    assert.deepEqual(claudeCatalogNoApproval.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "acceptEdits", "auto"]);
+    await assert.rejects(runTool(claudeTool, { ...options, settings: { sessionOptions: { mode: "plan" } } }),
+      /所选会话选项在当前工具中不可用/);
+    const claudeCatalogWithApproval = await readToolSettings(claudeTool, { ...options, allowPlanMode: true });
+    assert.deepEqual(claudeCatalogWithApproval.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "acceptEdits", "plan", "auto"]);
     let telemetry: ToolTelemetry | undefined;
     writeFileSync(log, "");
     const claudeRes = await runTool(claudeTool, {
@@ -2023,13 +2030,13 @@ test("受控模式切换按工具白名单过滤高危与 plan 模式，并支�
     assert.ok(claudeCalls.some(c => c.method === "session/set_mode" && c.params.modeId === "acceptEdits"));
     await assert.rejects(runTool(claudeTool, { ...options, settings: { sessionOptions: { mode: "bypassPermissions" } } }),
       /所选会话选项在当前工具中不可用/);
-    await assert.rejects(runTool(claudeTool, { ...options, settings: { sessionOptions: { mode: "plan" } } }),
-      /所选会话选项在当前工具中不可用/);
 
-    // 3. Antigravity exposes default/accept-edits/auto and defers plan.
+    // 3. Antigravity gates plan behind allowPlanMode as well.
     const agyTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "antigravity"] };
-    const agyCatalog = await readToolSettings(agyTool, options);
-    assert.deepEqual(agyCatalog.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "accept-edits", "auto"]);
+    const agyCatalogNoApproval = await readToolSettings(agyTool, options);
+    assert.deepEqual(agyCatalogNoApproval.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "accept-edits", "auto"]);
+    const agyCatalogWithApproval = await readToolSettings(agyTool, { ...options, allowPlanMode: true });
+    assert.deepEqual(agyCatalogWithApproval.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "accept-edits", "auto", "plan"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2233,37 +2240,51 @@ test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex coll
       { configId: "effort", value: "high" },
     ]);
 
-    // Codex collaboration_mode=plan must be excluded from catalog and rejected at runtime.
+    // Codex collaboration_mode unlocks plan in Phase 2 while rejecting unknown values.
     const codexScript = String.raw`
       import { createInterface } from "node:readline";
+      let collab = "default";
       for await (const line of createInterface({ input: process.stdin })) {
-        const { id, method } = JSON.parse(line);
+        const { id, method, params } = JSON.parse(line);
         if (id === undefined) continue;
         const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
-        const cfg = [{ id: "collaboration_mode", name: "Collaboration", category: "collaboration_mode", type: "select",
-          currentValue: "default", options: [{ value: "default", name: "Default" }, { value: "plan", name: "Plan" }] }];
+        const cfg = () => [{ id: "collaboration_mode", name: "Collaboration", category: "collaboration_mode", type: "select",
+          currentValue: collab, options: [{ value: "default", name: "Default" }, { value: "plan", name: "Plan" }] }];
         if (method === "initialize") reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
           agentCapabilities: { sessionCapabilities: { options: {}, close: {} } } });
-        else if (method === "session/options") reply({ configOptions: cfg });
-        else if (method === "session/new") reply({ sessionId: "cx-s", configOptions: cfg });
-        else if (method === "session/close") reply({});
+        else if (method === "session/options") reply({ configOptions: cfg() });
+        else if (method === "session/new") {
+          collab = params.configOptions?.find(c => c.configId === "collaboration_mode")?.value ?? "default";
+          reply({ sessionId: "cx-s", configOptions: cfg() });
+        } else if (method === "session/close") reply({});
         else if (method === "session/prompt") {
           console.log(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "cx-s",
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "collab:default" } } } }));
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "collab:" + collab } } } }));
           reply({ stopReason: "end_turn" });
         }
       }
     `;
     const codexTool = { command: process.execPath, args: ["--input-type=module", "-e", codexScript] };
-    const catalog = await readToolSettings(codexTool, options);
-    assert.deepEqual(catalog.extras.find(e => e.id === "collaboration_mode")?.choices.map(c => c.value), ["default"]);
-    // Legal collaboration_mode=default must succeed (regression for out-of-scope rawValue bug).
+    const catalogNoApproval = await readToolSettings(codexTool, options);
+    assert.deepEqual(catalogNoApproval.extras.find(e => e.id === "collaboration_mode")?.choices.map(c => c.value), ["default"]);
+    await assert.rejects(runTool(codexTool, {
+      ...options, settings: { sessionOptions: { collaboration_mode: "plan" } },
+    }), /所选会话选项在当前工具中不可用/);
+    const catalogWithApproval = await readToolSettings(codexTool, { ...options, allowPlanMode: true });
+    assert.deepEqual(catalogWithApproval.extras.find(e => e.id === "collaboration_mode")?.choices.map(c => c.value), ["default", "plan"]);
+    // Legal collaboration_mode=default succeeds always; collaboration_mode=plan succeeds only when approval is active.
     const okCollab = await runTool(codexTool, {
       ...options, settings: { sessionOptions: { collaboration_mode: "default" } },
     });
     assert.equal(okCollab.text, "collab:default");
-    await assert.rejects(runTool(codexTool, {
+    const okPlan = await runTool(codexTool, {
       ...options, settings: { sessionOptions: { collaboration_mode: "plan" } },
+      onApproval: async () => ({ outcome: "cancelled" }),
+    });
+    assert.equal(okPlan.text, "collab:plan");
+    await assert.rejects(runTool(codexTool, {
+      ...options, settings: { sessionOptions: { collaboration_mode: "bypass" } },
+      onApproval: async () => ({ outcome: "cancelled" }),
     }), /所选会话选项在当前工具中不可用/);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -2528,6 +2549,214 @@ test("Codex 历史 fast-mode=on 在初始 configOptions 中提前归一化为 fa
     const sessionNew = entries.find(entry => entry.method === "session/new");
     assert.deepEqual(sessionNew?.configOptions, [{ configId: "fast-mode", value: "fast" }]);
     assert.ok(!entries.some(entry => entry.method === "session/set_config_option"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2：握手识别 _meta.steering，运行中句柄固定携带 idleBehavior=promptRequired 并精确区分 injected / promptRequired / unknown", async () => {
+  const script = String.raw`
+    import { createInterface } from "node:readline";
+    let promptId = null;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) continue;
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      if (method === "initialize") {
+        send({ id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentCapabilities: { sessionCapabilities: { resume: {} } }, _meta: { steering: { supported: true } } } });
+      } else if (method === "session/new") {
+        send({ id, result: { sessionId: "steer-s1" } });
+      } else if (method === "session/prompt") {
+        promptId = id;
+        send({ method: "session/update", params: { sessionId: "steer-s1",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "running..." } } } });
+      } else if (method === "_session/steering") {
+        const text = params.prompt?.[0]?.text;
+        if (params._meta?.steering?.idleBehavior !== "promptRequired") {
+          send({ id, error: { code: -32602, message: "missing idleBehavior" } });
+          continue;
+        }
+        if (text === "inject-me") {
+          send({ id, result: { outcome: "injected" } });
+        } else if (text === "queue-me") {
+          send({ id, result: { outcome: "promptRequired", reason: "noRunningTurn" } });
+        } else if (text === "unknown-me") {
+          send({ id, result: { outcome: "mystery" } });
+        } else if (text === "finish-now") {
+          send({ id, result: { outcome: "injected" } });
+          send({ id: promptId, result: { stopReason: "end_turn" } });
+        } else if (text === "finish-before-steer") {
+          // Turn finishes BEFORE _session/steering responds 25ms later with promptRequired.
+          send({ id: promptId, result: { stopReason: "end_turn" } });
+          setTimeout(() => send({ id, result: { outcome: "promptRequired", reason: "noRunningTurn" } }), 25);
+        }
+      }
+    }
+  `;
+  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000 });
+  assert.equal(handshake.steering, true);
+
+  let activeHandle: ActiveTurnHandle | undefined;
+  const ready = Promise.withResolvers<ActiveTurnHandle>();
+  const runPromise = runTool(tool, {
+    ...options,
+    onTurnHandle: handle => {
+      activeHandle = handle;
+      if (handle) ready.resolve(handle);
+    },
+  });
+  const handle = await ready.promise;
+  assert.equal(handle.steeringSupported, true);
+  assert.deepEqual(await handle.steer("inject-me"), { outcome: "injected" });
+  assert.deepEqual(await handle.steer("queue-me"), { outcome: "promptRequired", reason: "noRunningTurn" });
+  assert.equal((await handle.steer("unknown-me")).outcome, "unknown");
+  assert.deepEqual(await handle.steer("finish-before-steer"), { outcome: "promptRequired", reason: "noRunningTurn" });
+  const result = await runPromise;
+  assert.equal(result.text, "running...");
+  assert.equal(activeHandle, undefined);
+});
+
+test("Phase 2：按 optionId 精准回传计划审批、按需声明 elicitation.form 表单问答与 cursor_update 定点分叉", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-phase2-acp-"));
+  try {
+    const log = join(root, "rpc.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log] = process.argv;
+      let nextClientReq = 100;
+      const pending = new Map();
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      const askClient = (method, params) => new Promise((resolve, reject) => {
+        const id = nextClientReq++;
+        pending.set(id, { resolve, reject });
+        send({ id, method, params });
+      });
+      for await (const line of createInterface({ input: process.stdin })) {
+        const msg = JSON.parse(line);
+        if (msg.method === undefined && pending.has(msg.id)) {
+          const { resolve } = pending.get(msg.id);
+          pending.delete(msg.id);
+          resolve(msg.result);
+          continue;
+        }
+        const { id, method, params } = msg;
+        if (id === undefined) continue;
+        appendFileSync(log, JSON.stringify({ method, params }) + "\n");
+        if (method === "initialize") {
+          send({ id, result: { protocolVersion: 1,
+            agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+            agentCapabilities: { sessionCapabilities: { list: {}, resume: {}, fork: {} } } } });
+        } else if (method === "session/list") {
+          send({ id, result: { sessions: [{ sessionId: "s-parent", cwd: process.cwd() }] } });
+        } else if (method === "session/new") {
+          send({ id, result: { sessionId: "s-parent" } });
+        } else if (method === "session/fork") {
+          send({ id, result: { sessionId: "s-forked" } });
+        } else if (method === "session/prompt") {
+          (async () => {
+            if (params.sessionId === "s-parent") {
+              const perm = await askClient("session/request_permission", {
+                sessionId: "s-parent",
+                toolCall: { toolCallId: "ep-1", name: "ExitPlanMode", kind: "switch_mode", status: "pending",
+                  title: "Approve plan?", rawInput: { plan: "Plan body" } },
+                options: [
+                  { optionId: "exit-plan-bypass", name: "Bypass", kind: "allow_always" },
+                  { optionId: "exit-plan-accept-edits", name: "Auto-accept edits", kind: "allow_always" },
+                  { optionId: "exit-plan-default", name: "Manual", kind: "allow_once" },
+                  { optionId: "reject", name: "Keep planning", kind: "reject_once" },
+                ],
+              });
+              const form = await askClient("elicitation/create", {
+                sessionId: "s-parent",
+                mode: "form",
+                message: "Confirm target",
+                requestedSchema: {
+                  type: "object",
+                  properties: {
+                    env: { type: "string", enum: ["dev", "staging"] },
+                    dryRun: { type: "boolean" },
+                  },
+                  required: ["env"],
+                },
+              });
+              const urlRes = await askClient("elicitation/create", {
+                sessionId: "s-parent", mode: "url", elicitationId: "u1", url: "https://example.test", message: "Open URL",
+              });
+              // Incremental cursor_update:
+              // 1. New cursor omitting capabilities defaults to non-forkable (canFork = false).
+              // 2. Omit anchor on follow-up preserves "before".
+              // 3. Capabilities revocation falls back to earlier forkable cursor.
+              send({ method: "session/update", params: { sessionId: "s-parent",
+                update: { sessionUpdate: "cursor_update", cursorId: "before:msg-1", capabilities: { fork: {} },
+                  anchor: { type: "agent_message", position: "before" } } } });
+              send({ method: "session/update", params: { sessionId: "s-parent",
+                update: { sessionUpdate: "cursor_update", cursorId: "before:msg-1", capabilities: { fork: {} } } } });
+              send({ method: "session/update", params: { sessionId: "s-parent",
+                update: { sessionUpdate: "cursor_update", cursorId: "after:no-caps",
+                  anchor: { type: "agent_message", position: "after" } } } });
+              send({ method: "session/update", params: { sessionId: "s-parent",
+                update: { sessionUpdate: "cursor_update", cursorId: "after:msg-revoked", capabilities: { fork: {} },
+                  anchor: { type: "agent_message", position: "after" } } } });
+              send({ method: "session/update", params: { sessionId: "s-parent",
+                update: { sessionUpdate: "cursor_update", cursorId: "after:msg-revoked", capabilities: {} } } });
+              send({ method: "session/update", params: { sessionId: "s-parent",
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text",
+                  text: JSON.stringify({ perm: perm.outcome, form, urlRes }) } } } });
+            } else {
+              send({ method: "session/update", params: { sessionId: params.sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "forked-ok" } } } });
+            }
+            send({ id, result: { stopReason: "end_turn" } });
+          })();
+        }
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    const seenApprovalOptions: string[][] = [];
+    const res = await runTool(tool, {
+      ...options,
+      toolId: "claude",
+      onApproval: async approval => {
+        seenApprovalOptions.push(approval.options?.map(o => o.optionId) ?? []);
+        return { outcome: "selected", optionId: "exit-plan-accept-edits" };
+      },
+      onElicitation: async elicitation => {
+        assert.equal(elicitation.message, "Confirm target");
+        return { action: "accept", content: { env: "staging", dryRun: true } };
+      },
+      onCursor: () => {},
+    });
+    assert.deepEqual(seenApprovalOptions, [["exit-plan-accept-edits", "exit-plan-default", "reject"]]);
+    const payload = JSON.parse(res.text);
+    assert.deepEqual(payload.perm, { outcome: "selected", optionId: "exit-plan-accept-edits" });
+    assert.deepEqual(payload.form, { action: "accept", content: { env: "staging", dryRun: true } });
+    assert.deepEqual(payload.urlRes, { action: "cancel" });
+    assert.deepEqual(res.cursor, { cursorId: "before:msg-1", position: "before" });
+
+    const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const initCall = calls.find(c => c.method === "initialize");
+    assert.deepEqual(initCall.params.clientCapabilities.elicitation, { form: {} });
+    assert.deepEqual(initCall.params.clientCapabilities.session?.cursors, {});
+
+    writeFileSync(log, "");
+    let createdBranch = "";
+    const forked = await runTool(tool, {
+      ...options,
+      toolId: "claude",
+      resume: { sessionId: "s-parent", requireListed: true, cursorId: "before:msg-1" },
+      fork: { onRequest: () => {}, onCreated: id => { createdBranch = id; } },
+    });
+    assert.equal(createdBranch, "s-forked");
+    assert.equal(forked.text, "forked-ok");
+    const forkCalls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    const initNoCallbacks = forkCalls.find(c => c.method === "initialize");
+    assert.equal(initNoCallbacks.params.clientCapabilities.elicitation, undefined);
+    assert.equal(initNoCallbacks.params.clientCapabilities.session?.cursors, undefined);
+    const forkReq = forkCalls.find(c => c.method === "session/fork");
+    assert.equal(forkReq.params.cursorId, "before:msg-1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

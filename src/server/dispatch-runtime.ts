@@ -8,14 +8,14 @@ import { FileReferenceBindingChanged } from "../project-file-references.ts";
 import type { AcpAuthStatus, AcpQuotaStatus } from "../tools/acp-status.ts";
 import {
   runTool, ToolAbortError, UnconfirmedExitError,
-  type AvailableCommandSummary, type SessionCompactionSummary, type SessionNoticeSummary,
-  type ToolActivity, type ToolFailureStage, type ToolStage,
+  type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary, type SessionCursorUpdate,
+  type SessionNoticeSummary, type SteerResult, type ToolActivity, type ToolFailureStage, type ToolStage,
 } from "../tools/adapter.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
-import { createDispatchApproval } from "./dispatch-approvals.ts";
+import { createDispatchApproval, createDispatchElicitation } from "./dispatch-approvals.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { projectDirectoryBinding, type Project, type ProjectCatalog } from "./project-management.ts";
 import type { createPushService } from "./push-service.ts";
@@ -30,6 +30,7 @@ const livePreviewLimit = 24 * 1024;
 const liveThoughtLimit = 8 * 1024;
 const liveNoticeLimit = 16;
 const liveCompactionLimit = 16;
+const liveSteerLimit = 32;
 const livePartLimit = 128;
 const maxConcurrentExecutions = 4;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
@@ -43,14 +44,16 @@ type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string }) |
   (DataUIPart<{ thought: { text: string } }> & { id: string }) |
   (DataUIPart<{ notice: SessionNoticeSummary }> & { id: string }) |
-  (DataUIPart<{ compaction: SessionCompactionSummary }> & { id: string });
+  (DataUIPart<{ compaction: SessionCompactionSummary }> & { id: string }) |
+  (DataUIPart<{ steer: { text: string; at: string; truncated?: true } }> & { id: string });
 
 type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
-export type ProcessFeedback = { parts: ProcessPart[]; truncated?: true; activitiesTruncated?: true };
+export type ProcessFeedback = { parts: ProcessPart[]; truncated?: true; activitiesTruncated?: true; steersTruncated?: true };
 
 export type LiveDispatch = {
   taskId: string;
   assignmentId: string;
+  toolId: string;
   stage: ToolStage;
   startedAt: string;
   revision: number;
@@ -63,7 +66,11 @@ export type LiveDispatch = {
   stopController?: AbortController;
   gracefulStopController?: AbortController;
   stopRequested?: true;
+  turnHandle?: ActiveTurnHandle;
+  steerInFlight?: Promise<unknown>;
+  steerOutcomes?: Map<string, { digest: string; result: SteerResult; liveAppended?: true }>;
   approval?: ReturnType<typeof createDispatchApproval> & { projectId: string; toolId: string; objective: string };
+  elicitation?: ReturnType<typeof createDispatchElicitation> & { projectId: string; toolId: string; objective: string };
   bytes: number;
   thoughtBytes: number;
   thoughtTruncated?: true;
@@ -71,6 +78,7 @@ export type LiveDispatch = {
   pendingMessageId?: string;
   parts: LivePart[];
   activitiesTruncated?: true;
+  steersTruncated?: true;
 };
 
 function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: string | null) {
@@ -200,9 +208,26 @@ function appendLiveCompaction(live: LiveDispatch, compaction: SessionCompactionS
   }
 }
 
-function completedProcessFeedback({ parts, preview, truncated, activitiesTruncated }: LiveDispatch,
+export function appendLiveSteer(live: LiveDispatch, text: string, at = new Date().toISOString()) {
+  if (!text) return;
+  if (live.parts.length >= livePartLimit || live.parts.filter(item => item.type === "data-steer").length >= liveSteerLimit) {
+    live.steersTruncated = true;
+    live.revision++;
+    return;
+  }
+  const truncated = text.length > 2000;
+  live.parts.push({
+    type: "data-steer",
+    id: `steer:${live.parts.length}`,
+    data: { text: truncated ? text.slice(0, 2000) : text, at, ...(truncated ? { truncated: true } : {}) },
+  });
+  live.partsRevision++;
+  live.revision++;
+}
+
+function completedProcessFeedback({ parts, preview, truncated, activitiesTruncated, steersTruncated }: LiveDispatch,
   deliveredText?: string): ProcessFeedback | undefined {
-  const hasProcessParts = activitiesTruncated || parts.some(part => part.type !== "text");
+  const hasProcessParts = activitiesTruncated || steersTruncated || parts.some(part => part.type !== "text");
   const matchesResult = deliveredText?.startsWith(preview);
   const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
   if (!hasProcessParts && !hasUndeliveredText) return;
@@ -214,7 +239,12 @@ function completedProcessFeedback({ parts, preview, truncated, activitiesTruncat
     offset += part.text.length;
     return { type: "result-text", id: part.id, start, end: offset };
   }) : parts;
-  return { parts: processParts, ...(truncated ? { truncated: true } : {}), ...(activitiesTruncated ? { activitiesTruncated } : {}) };
+  return {
+    parts: processParts,
+    ...(truncated ? { truncated: true } : {}),
+    ...(activitiesTruncated ? { activitiesTruncated } : {}),
+    ...(steersTruncated ? { steersTruncated } : {}),
+  };
 }
 
 export type LiveProjection = "legacy" | "parts";
@@ -222,17 +252,21 @@ export type LiveProjection = "legacy" | "parts";
 export function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
   includeApproval = false) {
   const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
-    stopRequested, activitiesTruncated } = current;
+    stopRequested, activitiesTruncated, steersTruncated } = current;
   const legacy = projection === "legacy";
   const unchanged = knownRevision === (legacy ? revision : partsRevision);
+  const canSteer = Boolean(current.turnHandle?.steeringSupported && !stopRequested);
   return {
     assignmentId, stage, startedAt, revision, truncated, serverTime,
     ...(legacy ? {} : { partsRevision }),
     ...(activity ? { activity } : {}),
     ...(activitiesTruncated ? { activitiesTruncated } : {}),
+    ...(steersTruncated ? { steersTruncated } : {}),
     ...(telemetry ? { telemetry } : {}),
     ...(stopRequested ? { stopRequested } : {}),
+    ...(canSteer ? { canSteer: true } : {}),
     ...(includeApproval && current.approval?.active() ? { approval: current.approval.notice } : {}),
+    ...(current.elicitation?.active() ? { elicitation: current.elicitation.notice } : {}),
     ...(unchanged ? {} : legacy ? { preview } : { parts: parts.slice() }),
   };
 }
@@ -282,7 +316,7 @@ export function createDispatchRuntime({
     const { assignmentId } = assignment;
     const stopController = new AbortController();
     const current: LiveDispatch = {
-      taskId: assignment.taskId, assignmentId, stage: "starting", startedAt: assignment.startedAt!,
+      taskId: assignment.taskId, assignmentId, toolId: assignment.toolId, stage: "starting", startedAt: assignment.startedAt!,
       revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, thoughtBytes: 0, pendingSurrogate: "", parts: [], stopController,
     };
     live.set(assignmentId, current);
@@ -388,6 +422,7 @@ export function createDispatchRuntime({
         requireListed: Boolean(forkRoot) || !session.resumeFromAssignmentId ||
           !store.hasLocallyStartedSession(task.taskId, tool.id, requestedSessionId,
             session.resumeFromAssignmentId, scopes),
+        ...(session.forkCursorId && !attempt?.branchSessionId ? { cursorId: session.forkCursorId } : {}),
       } : undefined;
       const image = store.assignmentImage(assignmentId);
       const fileReferences = store.assignmentFileReferences(assignmentId);
@@ -480,12 +515,14 @@ export function createDispatchRuntime({
           }
         },
         onPromptTerminal: stopReason => {
+          current.turnHandle = undefined;
           current.approval?.settle("cancel");
+          current.elicitation?.settle({ action: "cancel" });
           recordCheckpoint({ stage: "finishing", stopReason });
         },
+        approvalPolicy: { allowPersistentOptions: config.allowPersistentToolApprovals === true },
         isApprovalAvailable: typeof approvalEnabled === "function" ? approvalEnabled : undefined,
-        onApproval: !reviewing && approvalEnabled !== false &&
-          tool.id === "codex" ? (details, signal) => {
+        onApproval: !reviewing && approvalEnabled !== false ? (details, signal) => {
           if (!accepting || typeof approvalEnabled === "function" && !approvalEnabled() ||
               isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted || current.approval) {
             return Promise.resolve("cancel");
@@ -500,6 +537,29 @@ export function createDispatchRuntime({
           push.queueApproval({ requestId: approval.notice.requestId, assignmentId, taskId: assignment.taskId,
             expiresAt: approval.expiresAt }, approval.active);
           return approval.promise;
+        } : undefined,
+        onElicitation: !reviewing ? (details, signal) => {
+          if (!accepting || isClosing() || current.stopRequested || signal.aborted || current.elicitation) {
+            return Promise.resolve({ action: "cancel" });
+          }
+          const elicitation = createDispatchElicitation(details, signal, () => {
+            current.elicitation = undefined;
+            reportChange();
+          });
+          current.elicitation = { ...elicitation, projectId: project.id, toolId: tool.id, objective: task.objective.slice(0, 240).toWellFormed() };
+          reportChange();
+          return elicitation.promise;
+        } : undefined,
+        onTurnHandle: !reviewing ? handle => {
+          if (!accepting) {
+            current.turnHandle = undefined;
+            return;
+          }
+          current.turnHandle = handle;
+          reportChange();
+        } : undefined,
+        onCursor: !reviewing ? (_cursor: SessionCursorUpdate) => {
+          // Declaring onCursor enables clientCapabilities.session.cursors; final cursor is returned on completion.
         } : undefined,
         onStage: stage => {
           if (accepting && current.stage !== stage) {
@@ -574,7 +634,9 @@ export function createDispatchRuntime({
         lingering = error.descendantIdentities;
       } else {
         accepting = false;
+        current.turnHandle = undefined;
         current.approval?.settle("cancel");
+        current.elicitation?.settle({ action: "cancel" });
         current.stopController = undefined;
         const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
         const resultUnknown = error instanceof ToolFailure && error.processCleanupConfirmed && error.requiresCheck;
@@ -607,14 +669,16 @@ export function createDispatchRuntime({
       }
     }
     accepting = false;
+    current.turnHandle = undefined;
     current.approval?.settle("cancel");
+    current.elicitation?.settle({ action: "cancel" });
     current.stopController = undefined;
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     const outcome = await reviewOutcome(result.text);
     await retryBusy(() => {
       store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
         collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
-        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text), lingering);
+        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text), lingering, result.cursor);
       live.delete(assignmentId);
     });
     notifyTaskEvent(assignment.taskId, current);
@@ -650,7 +714,9 @@ export function createDispatchRuntime({
   function requestStop(current: LiveDispatch | undefined) {
     if (current?.stopController && !current.stopRequested) {
       current.stopRequested = true;
+      current.turnHandle = undefined;
       current.approval?.settle("cancel");
+      current.elicitation?.settle({ action: "cancel" });
       current.revision++;
       notifyTaskEvent(current.taskId);
       (current.gracefulStopController ?? current.stopController).abort();
@@ -658,12 +724,17 @@ export function createDispatchRuntime({
   }
 
   function cancelApprovals() {
-    for (const current of live.values()) current.approval?.settle("cancel");
+    for (const current of live.values()) {
+      current.approval?.settle("cancel");
+      current.elicitation?.settle({ action: "cancel" });
+    }
   }
 
   function abort() {
     for (const current of live.values()) {
+      current.turnHandle = undefined;
       current.approval?.settle("cancel");
+      current.elicitation?.settle({ action: "cancel" });
       current.stopController?.abort();
     }
   }

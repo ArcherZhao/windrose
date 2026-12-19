@@ -291,6 +291,15 @@ export function initializeSchema(db: DatabaseSync) {
     if (!sessions.some(column => column.name === "fork_delivered_from_assignment_id")) {
       db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_delivered_from_assignment_id TEXT REFERENCES assignments(id)");
     }
+    if (!sessions.some(column => column.name === "cursor_id")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN cursor_id TEXT");
+    }
+    if (!sessions.some(column => column.name === "cursor_position")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN cursor_position TEXT");
+    }
+    if (!sessions.some(column => column.name === "fork_cursor_id")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_cursor_id TEXT");
+    }
     db.exec(`
       CREATE INDEX IF NOT EXISTS assignment_sessions_fork_source ON assignment_sessions(fork_from_assignment_id)
         WHERE fork_from_assignment_id IS NOT NULL;

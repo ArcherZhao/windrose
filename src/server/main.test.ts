@@ -4602,6 +4602,13 @@ test("远端工作台按原字节上传大截图，派单断线后按原目标�
   const running = await background.json();
   await readState(target, running.taskId, 0, "running");
   const stopPath = `/api/assignments/${running.assignmentId}/stop`;
+  const steerPath = `/api/assignments/${running.assignmentId}/steer`;
+  const elicitPath = `/api/assignments/${running.assignmentId}/elicitations/00000000-0000-4000-8000-000000000001`;
+  // Relay forwards steer & elicitation routes to the target workstation (business 409, NOT relay 404).
+  assert.equal((await local.request("/w/pc" + steerPath, { instruction: "远端纠偏" }, "remote-steer", headers)).status, 409);
+  assert.equal((await local.request("/w/pc" + elicitPath, { action: "cancel" }, "remote-elicit", headers)).status, 409);
+  assert.ok(forwarded.includes(steerPath));
+  assert.ok(forwarded.includes(elicitPath));
   const stopped = await local.request("/w/pc" + stopPath, {}, "remote-stop", headers);
   assert.equal(stopped.status, 202);
   assert.deepEqual(await stopped.json(), running);
@@ -7881,8 +7888,12 @@ test("工具状态暴露 ACP 认证与额度摘要，且模式切换在 HTTP 边
     const blocked = await service.request("/api/tasks", {
       projectId: "test", toolId, instruction: "拒绝", sessionOptions: { mode: badMode },
     }, `bad-${toolId}-${badMode}`);
-    assert.equal(blocked.status, 400, `${toolId} should reject ${badMode}`);
+    assert.equal(blocked.status, 400, `${toolId} should reject ${badMode} when approvals are disabled`);
   }
+  const blockedCollabPlan = await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "拒绝协作计划", sessionOptions: { collaboration_mode: "plan" },
+  }, "bad-codex-collab-plan");
+  assert.equal(blockedCollabPlan.status, 400);
 });
 
 test("自动会话标题不覆盖人工标题，思考/提示/压缩进入过程反馈而不混入正式正文", async t => {
@@ -7975,11 +7986,11 @@ test("Claude 运行期观测的 quota/status_update 补充工具中心与任务�
   });
   t.after(() => service.close());
 
-  // HTTP boundary blocks collaboration_mode=plan in Phase 1.
-  const planBlocked = await service.request("/api/tasks", {
-    projectId: "test", toolId: "codex", instruction: "计划", sessionOptions: { collaboration_mode: "plan" },
-  }, "collab-plan");
-  assert.equal(planBlocked.status, 400);
+  // HTTP boundary rejects unknown collaboration_mode while allowing plan in Phase 2.
+  const badCollab = await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "非法协作", sessionOptions: { collaboration_mode: "bypass" },
+  }, "collab-bad");
+  assert.equal(badCollab.status, 400);
 
   // Before any live turn, Claude stateless quota/status has no pools -> unavailable, no false alarm.
   const initialStatus = await (await service.request("/api/tools/claude/status?projectId=test")).json();
@@ -8137,4 +8148,403 @@ test("握手进行期间到达的运行期 quota/status_update 不被后返回�
   assert.equal(status.accountSummary?.quotaExhausted, true);
   const taskStatus = await (await service.request(`/api/tasks/${failed.taskId}/status`)).json();
   assert.equal(taskStatus.accountAlerts?.codex?.quotaExhausted, true);
+});
+
+test("Phase 2：运行中 Steer 严格按 outcome 分流，处理 injected、promptRequired 串行补发、停止竞态与结果未知", async t => {
+  const config = await fixture(t);
+  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, args: [] }];
+  const firstRelease = Promise.withResolvers<void>();
+  const steerStarted = Promise.withResolvers<void>();
+  let mode: "injected" | "promptRequired" | "promptRequiredDuringStop" | "unknown" = "injected";
+  const prompts: string[] = [];
+  let injectedSteerCalls = 0;
+  let unknownSteerCalls = 0;
+  const steerGate = Promise.withResolvers<void>();
+  const service = await launch(config, {
+    execute: async (_tool, opts) => {
+      prompts.push(opts.prompt);
+      if (prompts.length === 1) {
+        opts.onSession?.("steer-s1");
+        opts.onReady?.();
+        opts.onTurnHandle?.({
+          sessionId: "steer-s1",
+          steeringSupported: true,
+          async steer(text) {
+            if (mode === "injected") {
+              injectedSteerCalls++;
+              return { outcome: "injected" };
+            }
+            if (mode === "promptRequired") return { outcome: "promptRequired", reason: "noRunningTurn" };
+            if (mode === "promptRequiredDuringStop") {
+              steerStarted.resolve();
+              await steerGate.promise;
+              return { outcome: "promptRequired", reason: "noRunningTurn" };
+            }
+            unknownSteerCalls++;
+            await delay(30);
+            return { outcome: "unknown", message: "timeout" };
+          },
+        });
+        await Promise.race([firstRelease.promise, delay(5000, undefined, { signal: opts.signal, ref: false })]);
+        opts.onTurnHandle?.(undefined);
+        if (opts.signal?.aborted) throw new ToolAbortError("工具执行已中止");
+        return { text: "turn-1", sessionId: "steer-s1" };
+      }
+      return { text: `follow:${opts.prompt}`, sessionId: "steer-s1" };
+    },
+  });
+  t.after(() => service.close());
+
+  const created = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "codex", instruction: "初始任务",
+  }, "steer-task-1")).json();
+  await readState(service, created.taskId, 0, "running");
+
+  // 1. injected (including Claude deferred injected during pending approval): 200, recorded in live parts, NO new assignment.
+  const injected = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "改成用 vitest" }, "steer-inj-1");
+  assert.equal(injected.status, 200);
+  assert.equal((await injected.json()).outcome, "injected");
+  // Idempotent replay does not re-send.
+  const replay = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "改成用 vitest" }, "steer-inj-1");
+  assert.equal(replay.status, 200);
+  assert.equal((await (await service.request(`/api/tasks/${created.taskId}`)).json()).assignments.length, 1);
+
+  // 1b. Long injected steer records truncation flag on data-steer.
+  const longText = "x".repeat(2500);
+  const injectedLong = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: longText }, "steer-inj-long");
+  assert.equal(injectedLong.status, 200);
+
+  // 1c. SQLite write lock causes receipt save failure (503) AFTER handle.steer succeeded -> retry with same key MUST NOT call handle.steer twice!
+  const beforeLockCalls = injectedSteerCalls;
+  const locker = new DatabaseSync(config.databasePath);
+  locker.exec("BEGIN IMMEDIATE");
+  let lockAttemptStatus = 0;
+  try {
+    const lockedRes = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "锁冲突重试一次" }, "steer-lock-1");
+    lockAttemptStatus = lockedRes.status;
+  } finally {
+    locker.exec("ROLLBACK");
+    locker.close();
+  }
+  assert.equal(lockAttemptStatus, 503);
+  assert.equal(injectedSteerCalls, beforeLockCalls + 1);
+  // 65 subsequent persisted steers MUST NOT evict the unpersisted steer-lock-1 outcome!
+  for (let i = 0; i < 65; i++) {
+    const ok = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: `正常纠偏-${i}` }, `steer-ok-${i}`);
+    assert.equal(ok.status, 200);
+  }
+  assert.equal(injectedSteerCalls, beforeLockCalls + 1 + 65);
+  const afterLockRes = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "锁冲突重试一次" }, "steer-lock-1");
+  assert.equal(afterLockRes.status, 200);
+  assert.equal((await afterLockRes.json()).outcome, "injected");
+  assert.equal(injectedSteerCalls, beforeLockCalls + 1 + 65);
+
+  // 2. unknown outcome: 503 STEER_OUTCOME_UNKNOWN, NO fallback queued, AND concurrent/retried same key MUST NOT execute steer twice!
+  mode = "unknown";
+  const [unknownA, unknownB] = await Promise.all([
+    service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "未知结果" }, "steer-unk-1"),
+    service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "未知结果" }, "steer-unk-1"),
+  ]);
+  assert.equal(unknownA.status, 503);
+  assert.equal(unknownB.status, 503);
+  assert.equal((await unknownA.json()).errorCode, "STEER_OUTCOME_UNKNOWN");
+  assert.equal((await unknownB.json()).errorCode, "STEER_OUTCOME_UNKNOWN");
+  assert.equal(unknownSteerCalls, 1);
+  const unknownRetry = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "未知结果" }, "steer-unk-1");
+  assert.equal(unknownRetry.status, 503);
+  assert.equal(unknownSteerCalls, 1);
+  assert.equal((await (await service.request(`/api/tasks/${created.taskId}`)).json()).assignments.length, 1);
+
+  // 3. promptRequired: queues follow-up that waits for turn 1 to finish before running on steer-s1.
+  mode = "promptRequired";
+  const queuedRes = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "下一轮再做" }, "steer-q-1");
+  assert.equal(queuedRes.status, 202);
+  const queuedBody = await queuedRes.json();
+  assert.equal(queuedBody.outcome, "queued");
+  // Still queued while turn 1 is running!
+  await delay(50);
+  const whileRunning = await (await service.request(`/api/tasks/${created.taskId}`)).json();
+  assert.equal(whileRunning.assignments[1].state, "queued");
+  // Release turn 1 -> turn 2 runs serially on the same session.
+  firstRelease.resolve();
+  const secondSettled = await readState(service, created.taskId, 1, "succeeded");
+  assert.equal(secondSettled.result.text, "follow:下一轮再做");
+  const detailAfter = await (await service.request(`/api/tasks/${created.taskId}`)).json();
+  assert.ok(detailAfter.assignments[0].processFeedback?.parts?.some((p: { type: string; data?: { text?: string } }) =>
+    p.type === "data-steer" && p.data?.text === "改成用 vitest"));
+  assert.ok(detailAfter.assignments[0].processFeedback?.parts?.some((p: { type: string; data?: { text?: string; truncated?: boolean } }) =>
+    p.type === "data-steer" && p.data?.text?.length === 2000 && p.data?.truncated === true));
+
+  // 4. Stop race: stop requested while _session/steering is in flight returning promptRequired MUST NOT enqueue a fallback!
+  const stopRelease = Promise.withResolvers<void>();
+  const service2 = await launch(await fixture(t), {
+    execute: async (_tool, opts) => {
+      opts.onSession?.("steer-s2");
+      opts.onReady?.();
+      opts.onTurnHandle?.({
+        sessionId: "steer-s2",
+        steeringSupported: true,
+        async steer() {
+          steerStarted.resolve();
+          await steerGate.promise;
+          return { outcome: "promptRequired", reason: "noRunningTurn" };
+        },
+      });
+      await Promise.race([stopRelease.promise, delay(5000, undefined, { signal: opts.signal, ref: false })]);
+      opts.onTurnHandle?.(undefined);
+      throw new ToolAbortError("工具执行已中止");
+    },
+  });
+  t.after(() => service2.close());
+  const task2 = await (await service2.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction: "将被停止",
+  }, "steer-stop-task")).json();
+  await readState(service2, task2.taskId, 0, "running");
+  mode = "promptRequiredDuringStop";
+  const steerPromise = service2.request(`/api/assignments/${task2.assignmentId}/steer`, { instruction: "不要复活" }, "steer-stop-1");
+  await steerStarted.promise;
+  const stopRes = await service2.request(`/api/assignments/${task2.assignmentId}/stop`, {}, "stop-it");
+  assert.equal(stopRes.status, 202);
+  steerGate.resolve();
+  const racedSteer = await steerPromise;
+  assert.equal(racedSteer.status, 409);
+  assert.equal((await racedSteer.json()).errorCode, "ASSIGNMENT_STOPPING");
+  await readState(service2, task2.taskId, 0, "interrupted");
+  assert.equal((await (await service2.request(`/api/tasks/${task2.taskId}`)).json()).assignments.length, 1);
+});
+
+test("Phase 2：审批绑定具体 optionId 拦截越权选项，且表单 elicitation 校验并回传内容", async t => {
+  const config = await fixture(t);
+  const tls = await tlsFixture(config.projects[0].cwd);
+  const remote = await reservePort();
+  const proxySecret = "s".repeat(64);
+  config.publicOrigin = "https://windrose.example.test";
+  config.remotePort = remote.port;
+  config.remoteToolApprovals = true;
+  config.tools = [{ id: "claude", name: "Claude", command: process.execPath, args: [] }];
+  await remote.close();
+  const decisions: unknown[] = [];
+  const elicitations: unknown[] = [];
+  const service = await launch(config, {
+    remoteTls: tls,
+    proxySecret,
+    execute: async (_tool, opts) => {
+      opts.onSession?.("cl-s1");
+      opts.onReady?.();
+      const decision = await opts.onApproval!({
+        kind: "plan",
+        title: "Exit plan mode?",
+        plan: "1. Update module",
+        options: [
+          { optionId: "exit-plan-accept-edits", name: "Auto-accept edits", kind: "allow_always", scope: "plan_accept_edits", elevated: true },
+          { optionId: "exit-plan-default", name: "Manual", kind: "allow_once", scope: "plan_default" },
+          { optionId: "reject", name: "Keep planning", kind: "reject_once", scope: "reject" },
+        ],
+      }, opts.signal!);
+      decisions.push(decision);
+      const formReply = await opts.onElicitation!({
+        message: "选择发布环境",
+        fields: [
+          { name: "env", type: "string", required: true, options: [{ value: "staging", label: "预发" }] },
+          { name: "retries", type: "integer", required: false, minimum: 1, maximum: 5 },
+        ],
+      }, opts.signal!);
+      elicitations.push(formReply);
+      return { text: "plan-and-form-done", sessionId: "cl-s1" };
+    },
+  });
+  t.after(() => service.close());
+  const secured = remoteRequests(remote.port, tls.cert);
+  const authenticated = { "x-windrose-proxy-secret": proxySecret, origin: config.publicOrigin };
+  const remoteReq = (path: string, body?: object, key?: string) => secured(path, body, key, authenticated);
+
+  const createdRes = await remoteReq("/api/tasks", {
+    projectId: "test", toolId: "claude", instruction: "先规划后提问", sessionOptions: { mode: "plan" },
+  }, "phase2-perm-form");
+  assert.equal(createdRes.status, 201);
+  const created = await createdRes.json();
+  // Wait for pending approval on remote status.
+  let approvalReqId = "";
+  for (let i = 0; i < 40; i++) {
+    const st = await (await remoteReq(`/api/tasks/${created.taskId}/status?liveParts={}`)).json();
+    if (st.liveAssignments?.[0]?.approval?.requestId) {
+      approvalReqId = st.liveAssignments[0].approval.requestId;
+      break;
+    }
+    await delay(25);
+  }
+  assert.ok(approvalReqId);
+  // Forbidden bypass optionId is rejected with 400 and does NOT settle the approval.
+  const forbidden = await remoteReq(`/api/assignments/${created.assignmentId}/approvals/${approvalReqId}`, {
+    decision: "select", optionId: "exit-plan-bypass",
+  }, "perm-bad");
+  assert.equal(forbidden.status, 400);
+  assert.equal((await forbidden.json()).errorCode, "TOOL_APPROVAL_OPTION_FORBIDDEN");
+  // Allowed optionId succeeds and passes exact optionId.
+  const accepted = await remoteReq(`/api/assignments/${created.assignmentId}/approvals/${approvalReqId}`, {
+    decision: "select", optionId: "exit-plan-accept-edits",
+  }, "perm-ok");
+  assert.equal(accepted.status, 202);
+
+  // Wait for pending elicitation on local status.
+  let elicitReqId = "";
+  for (let i = 0; i < 40; i++) {
+    const st = await (await service.request(`/api/tasks/${created.taskId}/status?liveParts={}`)).json();
+    if (st.liveAssignments?.[0]?.elicitation?.requestId) {
+      elicitReqId = st.liveAssignments[0].elicitation.requestId;
+      break;
+    }
+    await delay(25);
+  }
+  assert.ok(elicitReqId);
+  // Invalid content (unknown field / missing required) rejected with 400.
+  const badForm = await service.request(`/api/assignments/${created.assignmentId}/elicitations/${elicitReqId}`, {
+    action: "accept", content: { extra: "nope" },
+  }, "form-bad");
+  assert.equal(badForm.status, 400);
+  const goodForm = await service.request(`/api/assignments/${created.assignmentId}/elicitations/${elicitReqId}`, {
+    action: "accept", content: { env: "staging", retries: 2 },
+  }, "form-ok");
+  assert.equal(goodForm.status, 202);
+
+  const final = await readState(service, created.taskId, 0, "succeeded");
+  assert.equal(final.result.text, "plan-and-form-done");
+  assert.deepEqual(decisions, [{ outcome: "selected", optionId: "exit-plan-accept-edits" }]);
+  assert.deepEqual(elicitations, [{ action: "accept", content: { env: "staging", retries: 2 } }]);
+});
+
+test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次建立记忆继承截止点，不漏注游标之后的 delta 记忆", async t => {
+  const config = await fixture(t);
+  const root = join(dirname(config.databasePath), "memory");
+  config.memory = { enabled: true, readOnly: true, root };
+  await mkdir(join(root, "system"), { recursive: true });
+  await mkdir(join(root, "intentions"), { recursive: true });
+  await writeFile(join(root, "system", "USER.md"), "关于 alpha 协议的关键约束 ALPHA_TOKEN_111\n");
+  await writeFile(join(root, "intentions", "active.yaml"),
+    "- id: beta-rule\n  intent: 关于 beta 模块的关键约束 BETA_TOKEN_222\n  scope: global\n  status: active\n  trigger: {type: project_open}\n");
+  config.tools = [{ id: "claude", name: "Claude", command: process.execPath, args: [] }];
+  const prompts: string[] = [];
+  const forkCursors: (string | undefined)[] = [];
+  let branchCount = 0;
+  let handshakeCalls = 0;
+  let failNextCursorFork = false;
+  const parallelRelease = Promise.withResolvers<void>();
+  const service = await launch(config, {
+    readHandshake: async () => {
+      handshakeCalls++;
+      return {
+        agent: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", protocolVersion: 1, authMethods: 1,
+        sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true, imagePrompt: true,
+      };
+    },
+    execute: async (_tool, opts) => {
+      if (opts.prompt.includes("并行干扰任务")) {
+        opts.onReady?.();
+        await parallelRelease.promise;
+        return { text: "parallel-done", sessionId: "parallel-s" };
+      }
+      if (opts.fork && failNextCursorFork) {
+        failNextCursorFork = false;
+        throw new ToolFailure("首次定点分叉前连接失败", false, "starting");
+      }
+      opts.onPromptAttempt?.();
+      prompts.push(opts.prompt);
+      if (opts.fork) {
+        forkCursors.push(opts.resume?.cursorId);
+        const branchId = `branch-from-turn1-${++branchCount}`;
+        opts.fork.onRequest();
+        opts.fork.onCreated(branchId);
+        return { text: `branch-${branchCount}-ok`, sessionId: branchId, cursor: { cursorId: `after:b${branchCount}`, position: "after" } };
+      }
+      if (!opts.resume) {
+        return { text: "turn1-ok", sessionId: "parent-s", cursor: { cursorId: "after:t1", position: "after" } };
+      }
+      if (opts.resume.sessionId === "parent-s") {
+        return { text: "turn2-ok", sessionId: "parent-s", cursor: { cursorId: "after:t2", position: "after" } };
+      }
+      return { text: "branch-follow-ok", sessionId: opts.resume.sessionId };
+    },
+  });
+  t.after(() => service.close());
+
+  const items = (await (await service.request("/api/memory/items")).json()).items as { id: string; path: string }[];
+  const alphaId = items.find(item => item.path === "system/USER.md")?.id;
+  const betaId = items.find(item => item.id === "beta-rule")?.id;
+  assert.ok(alphaId && betaId);
+
+  // Start an independent parallel task BEFORE Turn 1 (lower assignments.rowid), then let it finish AFTER Turn 2 (higher results.rowid)!
+  const parallel = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "claude", instruction: "并行干扰任务",
+  }, "cf-parallel")).json();
+  await readState(service, parallel.taskId, 0, "running");
+
+  // Turn 1: injects ONLY alphaId (exclude betaId), records cursor after:t1.
+  const t1 = await (await service.request("/api/tasks/context", {
+    projectId: "test", toolId: "claude", instruction: "第一轮只看 alpha",
+    context: { pinIds: [alphaId], excludeIds: [betaId] },
+  }, "cf-t1")).json();
+  await readState(service, t1.taskId, 0, "succeeded");
+  assert.ok(prompts[0].includes("ALPHA_TOKEN_111"));
+  assert.ok(!prompts[0].includes("BETA_TOKEN_222"));
+
+  // Turn 2 on parent-s: injects betaId AFTER after:t1.
+  const t2 = await (await service.request(`/api/tasks/${t1.taskId}/assignments/context`, {
+    toolId: "claude", instruction: "第二轮引入 beta", resumeFromAssignmentId: t1.assignmentId,
+    context: { pinIds: [betaId] },
+  }, "cf-t2")).json();
+  await readState(service, t1.taskId, 1, "succeeded");
+  assert.ok(prompts[1].includes("BETA_TOKEN_222"));
+
+  // Now finish the earlier-started parallel task AFTER Turn 2 so its results.rowid > Turn 2's results.rowid!
+  parallelRelease.resolve();
+  await readState(service, parallel.taskId, 0, "succeeded");
+
+  // Verify task detail exposes cursorId and canCursorFork on Turn 1 WITHOUT triggering any cold handshake!
+  const detail = await (await service.request(`/api/tasks/${t1.taskId}`)).json();
+  assert.equal(detail.assignments[0].cursorId, "after:t1");
+  assert.equal(detail.assignments[0].canCursorFork, true);
+  assert.equal(handshakeCalls, 0);
+
+  // Fork 1 from Turn 1's earlier cursor (after:t1) asking for betaId -> MUST inject BETA_TOKEN_222 (NOT treat Turn 2's beta as seen),
+  // while alphaId from Turn 1 IS inherited and deduplicated!
+  const forked = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
+    toolId: "claude", instruction: "从第一轮分叉后处理 beta",
+    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: { pinIds: [alphaId, betaId] },
+  }, "cf-fork")).json();
+  assert.ok(forked.assignmentId);
+  await readState(service, t1.taskId, 2, "succeeded");
+  assert.deepEqual(forkCursors, ["after:t1"]);
+  assert.ok(prompts[2].includes("BETA_TOKEN_222"), "首次定点分叉不得将游标后轮次的记忆B误判为已见过");
+  assert.ok(!prompts[2].includes("ALPHA_TOKEN_111"), "首次定点分叉应正确继承游标前轮次的记忆A");
+
+  // Fork 2 from Turn 1 WITHOUT betaId, then resume branch asking for betaId -> STILL injects BETA_TOKEN_222!
+  const forked2 = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
+    toolId: "claude", instruction: "先整理一下目录结构",
+    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: { excludeIds: [betaId] },
+  }, "cf-fork-2")).json();
+  await readState(service, t1.taskId, 3, "succeeded");
+  const branchFollowUp = await (await service.request(`/api/tasks/${t1.taskId}/assignments/context`, {
+    toolId: "claude", instruction: "现在检查 beta 模块约束",
+    resumeFromAssignmentId: forked2.assignmentId, context: { pinIds: [betaId] },
+  }, "cf-fork-2-next")).json();
+  await readState(service, t1.taskId, 4, "succeeded");
+  assert.ok(prompts[4].includes("BETA_TOKEN_222"), "新分支后续轮次也不得把父会话游标后的记忆B误判为已继承");
+  assert.ok(branchFollowUp.assignmentId);
+
+  // Fork 3 fails before session/fork, then retries via forkRecovery WITHOUT passing cursorId -> MUST preserve cursorId & memory cutoff!
+  failNextCursorFork = true;
+  const failedFork = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
+    toolId: "claude", instruction: "失败后重试定点分叉",
+    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: { pinIds: [alphaId, betaId] },
+  }, "cf-fork-fail")).json();
+  await readState(service, t1.taskId, 5, "failed");
+  const retriedFork = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
+    toolId: "claude", instruction: "重试定点分叉处理 beta",
+    forkFromAssignmentId: failedFork.assignmentId, context: { pinIds: [alphaId, betaId] },
+  }, "cf-fork-retry")).json();
+  assert.ok(retriedFork.assignmentId);
+  await readState(service, t1.taskId, 6, "succeeded");
+  assert.deepEqual(forkCursors, ["after:t1", "after:t1", "after:t1"]);
+  assert.ok(prompts[5].includes("BETA_TOKEN_222"), "定点分叉失败重试后仍不得把游标后的记忆B误判为已见过");
+  assert.ok(!prompts[5].includes("ALPHA_TOKEN_111"), "定点分叉失败重试后仍应继承游标前轮次的记忆A");
 });

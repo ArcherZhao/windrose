@@ -6,7 +6,9 @@ import { imageSize } from "./composer-input.jsx";
 import { extraOptionLabels } from "./composer-model-settings.js";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { MessageFooter } from "./components/ui/message.tsx";
-import { DispatchApproval, DispatchFailureStage, DispatchStage, StopExecution } from "./dispatch-feedback.jsx";
+import {
+  DispatchApproval, DispatchElicitation, DispatchFailureStage, DispatchStage, DispatchSteer, StopExecution,
+} from "./dispatch-feedback.jsx";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
 import { AssignmentMoreMenu, HandoffHistory } from "./handoff-preview.jsx";
@@ -101,6 +103,10 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
           store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={showLive} requested={requestedApproval}
           api={api} allowed={approvalsAvailable && !workstation.targetBinding} onUpdate={onApprovalUpdate}
           publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${item.assignmentId}`, location.origin, id) : undefined} />}
+        {showLive && <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+          running={showLive} api={api} onUpdate={onApprovalUpdate} />}
+        <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+          running={showLive} api={api} onUpdate={onApprovalUpdate} />
         {source && <>
           <p className="muted">交接来源 <a href={`#result-${source.resultId}`}>{source.label}</a>
             {" · "}{item.sourceRange ? "所选片段" : item.sourceRange === null ? "整段结果" : "当前版本无法核对范围"}</p>

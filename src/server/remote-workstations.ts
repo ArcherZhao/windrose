@@ -46,6 +46,8 @@ const workspaceRoutes = {
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
     taskLifecyclePath, boundWorkstationPath(taskLifecyclePath), taskTitlePath, boundWorkstationPath(taskTitlePath),
     "/api/assignments/:id/cancel", "/api/assignments/:id/stop",
+    "/api/assignments/:id/steer", boundWorkstationPath("/api/assignments/:id/steer"),
+    "/api/assignments/:id/elicitations/:requestId", boundWorkstationPath("/api/assignments/:id/elicitations/:requestId"),
     approvalSubscriptionPath, "/api/push/subscriptions/revoke", "/api/project-management/projects",
     "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths],
 } as const;

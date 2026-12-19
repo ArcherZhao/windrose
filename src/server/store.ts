@@ -7,7 +7,7 @@ import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, han
   handoffSourceText, isValidSourceRange, type SourceRange } from "../handoff.ts";
 import type { FileReferenceInput } from "../project-file-references.ts";
 import { latestSessionTelemetry } from "../session-telemetry.ts";
-import type { MessageBoundary } from "../tools/adapter.ts";
+import type { MessageBoundary, SessionCursorUpdate } from "../tools/adapter.ts";
 import type { DeliveryEvidence, DiffCandidates } from "../tools/delivery-evidence.ts";
 import { observeProcessGroup, type ManagedProcess } from "../tools/managed-execution.ts";
 import type { DispatchSettings } from "../tools/session-settings.ts";
@@ -49,6 +49,7 @@ type ResumeTarget = {
   sessionId: string | null;
   resumeFromAssignmentId: string | null;
   forkFromAssignmentId?: string;
+  forkCursorId?: string;
   scope: string;
   previousScopes?: readonly string[];
 };
@@ -57,6 +58,7 @@ type AssignmentSession = {
   resumeFromAssignmentId: string | null;
   forkFromAssignmentId: string | null;
   forkDeliveredFromAssignmentId: string | null;
+  forkCursorId: string | null;
   scope: string;
 };
 type SessionScopes = Pick<ResumeTarget, "scope" | "previousScopes">;
@@ -716,6 +718,8 @@ export class Store {
               THEN f.branch_session_id END)
             ELSE coalesce(s.session_id, a.execution_session_id, s.requested_session_id) END AS conversationSessionId,
           s.fork_from_assignment_id AS forkFromAssignmentId,
+          s.cursor_id AS cursorId,
+          s.fork_cursor_id AS forkCursorId,
           a.state IN (${activeAssignmentStates}) AND s.fork_from_assignment_id IS NOT NULL
             AND f.branch_session_id IS NULL AS sessionTargetUnconfirmed,
           s.requested_session_id IS NOT NULL AS resumed,
@@ -754,6 +758,7 @@ export class Store {
         resultId: string | null; sessionId: string | null; sessionScope: string | null;
         targetSessionId: string | null; conversationSessionId: string | null;
         resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
+        cursorId: string | null; forkCursorId: string | null;
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null; composerSettings: 0 | 1 | null;
         timeoutMs: number | null; clientSubmittedAt: string | null; promptSentAt: string | null;
@@ -784,12 +789,16 @@ export class Store {
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
-          failureStage, resumeConflict, forkFromAssignmentId, sessionScope, checkpointUpdatedAt, checkpointStage,
+          failureStage, resumeConflict, forkFromAssignmentId, cursorId, forkCursorId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson, ...item }, index) => {
           const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
             ? forkAccess?.(item.toolId) : undefined;
           const recovery = toolFork
             ? this.forkRecovery(taskId, item.toolId, item.assignmentId, toolFork) : undefined;
+          const canCursorFork = Boolean(
+            task.lifecycle === "active" && !reviewJson && item.state === "succeeded" && cursorId &&
+            canResumeSession(item, sessionScope, forkAccess),
+          );
           const status = recovery?.attempt
             ? recovery.attempt.branchSessionId ? "created" as const : !recovery.active ? "unknown" as const : undefined
             : undefined;
@@ -797,6 +806,9 @@ export class Store {
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           return {
             ...item, ...(hasContext ? { hasContext: true } : {}),
+            ...(cursorId ? { cursorId } : {}),
+            ...(forkCursorId ? { forkCursorId } : {}),
+            ...(canCursorFork ? { canCursorFork: true } : {}),
             ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
             ...(body ? { instruction: body.instruction, error: body.error } : {}),
             ...(body?.instructionParts ? { instructionParts: body.instructionParts, fileReferenceBinding: body.fileReferenceBinding }
@@ -1220,19 +1232,34 @@ export class Store {
     }
     let forkRootId: string | null = null;
     let forkDeliveredFromId: string | null = null;
+    let forkCursorId: string | null = null;
     let existingBranchId: string | null = null;
+    let memoryCutoff: { resultCutoff: number; attemptCutoff: number; assignmentBefore: number } | undefined;
     if (resume?.forkFromAssignmentId) {
-      const recovery = this.forkRecovery(taskId, toolId, resume.forkFromAssignmentId, resume);
-      if (!recovery) throw new RequestError(400, "分叉来源必须是本任务同一工具恢复失败的会话或其已保存分支");
-      if (recovery.active) throw new RequestError(409, "该会话已有分叉派发在排队、执行或待核对", "FORK_REJECTED");
-      if (recovery.attempt && !recovery.attempt.branchSessionId) throw new RequestError(409, forkUnknownMessage, "FORK_REJECTED");
-      requestedSessionId = recovery.parentSessionId;
-      forkRootId = recovery.rootId;
-      forkDeliveredFromId = recovery.deliveredFromId;
-      existingBranchId = recovery.attempt?.branchSessionId ?? null;
+      if (resume.forkCursorId) {
+        const cursorSource = this.cursorForkSource(taskId, toolId, resume.forkFromAssignmentId, resume.forkCursorId, resume);
+        if (!cursorSource) throw new RequestError(400, "定点分叉来源必须是本任务同一工具带有匹配游标的已交付会话");
+        requestedSessionId = cursorSource.parentSessionId;
+        forkDeliveredFromId = cursorSource.cutoffAssignmentId;
+        forkCursorId = resume.forkCursorId;
+        memoryCutoff = this.forkMemoryCutoff(cursorSource.cutoffAssignmentId, cursorSource.cursorPosition);
+      } else {
+        const recovery = this.forkRecovery(taskId, toolId, resume.forkFromAssignmentId, resume);
+        if (!recovery) throw new RequestError(400, "分叉来源必须是本任务同一工具恢复失败的会话或其已保存分支");
+        if (recovery.active) throw new RequestError(409, "该会话已有分叉派发在排队、执行或待核对", "FORK_REJECTED");
+        if (recovery.attempt && !recovery.attempt.branchSessionId) throw new RequestError(409, forkUnknownMessage, "FORK_REJECTED");
+        requestedSessionId = recovery.parentSessionId;
+        forkRootId = recovery.rootId;
+        forkDeliveredFromId = recovery.deliveredFromId;
+        forkCursorId = recovery.forkCursorId;
+        existingBranchId = recovery.attempt?.branchSessionId ?? null;
+        if (recovery.forkCursorId && recovery.deliveredFromId && !existingBranchId) {
+          memoryCutoff = this.forkMemoryCutoff(recovery.deliveredFromId, recovery.cursorPosition);
+        }
+      }
     }
     if (settings?.expectedSessionModelId) {
-      const target = forkRootId ? existingBranchId : requestedSessionId;
+      const target = (forkRootId || forkCursorId) ? existingBranchId : requestedSessionId;
       if (!resume || !target || settings.modelId || (!settings.reasoningEffort && !settings.sessionOptions)) {
         throw new RequestError(400, "只有沿用已有会话模型并指定档位时才可核对会话模型");
       }
@@ -1247,16 +1274,16 @@ export class Store {
     }
     let compiled: CompiledContext | undefined;
     if (options?.freezeContext) {
-      const mode = options.review ? "review" : forkRootId ? "fork" : requestedSessionId ? "resume" : sourceResultId ? "handoff" : "new";
+      const mode = options.review ? "review" : (forkRootId || forkCursorId) ? "fork" : requestedSessionId ? "resume" : sourceResultId ? "handoff" : "new";
       const prompt = requestedSessionId || options.review ? instruction : this.prompt({ taskId, instruction, sourceResultId,
         sourceStart: sourceRange?.start ?? null, sourceEnd: sourceRange?.end ?? null,
         materialText: material?.text ?? null, materialSourceResultId: material?.sourceResultId ?? null }, objective);
       const history = resume && requestedSessionId
-        ? this.memorySessionHistory(projectId, toolId, resume, existingBranchId ?? requestedSessionId) : undefined;
+        ? this.memorySessionHistory(projectId, toolId, resume, existingBranchId ?? requestedSessionId, memoryCutoff) : undefined;
       compiled = options.freezeContext({ mode, prompt, taskId: options.newTask ? undefined : taskId,
         hasMaterial: Boolean(material), history });
     }
-    return { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled };
+    return { material, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, compiled };
   }
 
   enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
@@ -1264,9 +1291,10 @@ export class Store {
     sourceRange?: SourceRange, options?: EnqueueOptions) {
     const task = this.writableTask(taskId);
     const { projectId } = task;
-    const { material, requestedSessionId, forkRootId, forkDeliveredFromId, compiled } =
+    const { material, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, compiled } =
       this.prepareDispatch(task, toolId, instruction, sourceResultId, resume, settings, sourceRange, options);
     const assignmentId = randomUUID();
+    const resolvedForkRootId = forkRootId ?? (forkCursorId ? assignmentId : null);
     this.db.prepare(`
       INSERT INTO assignments (id, task_id, tool_id, instruction, file_reference_input, source_result_id, source_start, source_end,
         material_text, material_source_result_id, state, client_submitted_at)
@@ -1282,10 +1310,11 @@ export class Store {
     if (resume && requestedSessionId) {
       this.db.prepare(`
         INSERT INTO assignment_sessions (assignment_id, scope, requested_session_id, resume_from_assignment_id,
-          fork_from_assignment_id, fork_delivered_from_assignment_id)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(assignmentId, forkRootId ? forkSessionScope(resume.scope) : resume.scope,
-        requestedSessionId, forkRootId ? null : resume.resumeFromAssignmentId, forkRootId, forkDeliveredFromId);
+          fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(assignmentId, resolvedForkRootId ? forkSessionScope(resume.scope) : resume.scope,
+        requestedSessionId, resolvedForkRootId ? null : resume.resumeFromAssignmentId, resolvedForkRootId,
+        forkDeliveredFromId, forkCursorId);
     }
     const defaults = options?.review ? undefined : this.toolPreferences(projectId, toolId);
     const composerSettings = settings?.composerSettings === true;
@@ -1307,7 +1336,13 @@ export class Store {
     return { taskId, assignmentId };
   }
 
-  private memorySessionHistory(projectId: string, toolId: string, scopeSet: SessionScopes, sessionId: string) {
+  private memorySessionHistory(
+    projectId: string,
+    toolId: string,
+    scopeSet: SessionScopes,
+    sessionId: string,
+    initialCutoff?: { resultCutoff: number; attemptCutoff: number; assignmentBefore: number },
+  ) {
     const ordinary = allSessionScopes(scopeSet);
     const scopes = JSON.stringify([...ordinary, ...ordinary.map(forkSessionScope)]);
     const context = this.db.prepare(`WITH observed AS (
@@ -1327,17 +1362,22 @@ export class Store {
       WHERE delivered OR (attempt_order <= ? AND (? IS NULL OR attempted_at < ?))
       ORDER BY assignment_order`);
     const ancestor = this.db.prepare(`SELECT s.requested_session_id AS parentId, a.rowid AS forkRowid, a.started_at AS startedAt,
-        f.inherited_result_rowid AS resultCutoff, f.inherited_prompt_attempt_order AS attemptCutoff
+        f.inherited_result_rowid AS resultCutoff, f.inherited_prompt_attempt_order AS attemptCutoff,
+        CASE WHEN s.fork_cursor_id IS NOT NULL AND cutoff_a.rowid IS NOT NULL THEN
+          CASE WHEN cutoff_s.cursor_position = 'before' THEN cutoff_a.rowid ELSE cutoff_a.rowid + 1 END
+        END AS cursorAssignmentBefore
       FROM session_forks f JOIN assignments a ON a.id = f.attempted_assignment_id
       JOIN assignment_sessions s ON s.assignment_id = a.id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN assignments cutoff_a ON cutoff_a.id = s.fork_delivered_from_assignment_id
+      LEFT JOIN assignment_sessions cutoff_s ON cutoff_s.assignment_id = s.fork_delivered_from_assignment_id
       WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND f.branch_session_id = ?
       ORDER BY a.rowid DESC LIMIT 1`);
     const history: ContextHistory[] = [];
     const visited = new Set<string>();
     let current: string | null = sessionId;
-    let assignmentBefore = Number.MAX_SAFE_INTEGER;
-    let resultThrough = Number.MAX_SAFE_INTEGER;
-    let attemptThrough = Number.MAX_SAFE_INTEGER;
+    let assignmentBefore = initialCutoff ? initialCutoff.assignmentBefore : Number.MAX_SAFE_INTEGER;
+    let resultThrough = initialCutoff ? initialCutoff.resultCutoff : Number.MAX_SAFE_INTEGER;
+    let attemptThrough = initialCutoff ? initialCutoff.attemptCutoff : Number.MAX_SAFE_INTEGER;
     let attemptBefore: string | null = null;
     while (current && !visited.has(current)) {
       const observed = context.all(resultThrough, projectId, toolId, scopes, current,
@@ -1348,8 +1388,11 @@ export class Store {
       visited.add(current);
       const parent = ancestor.get(projectId, toolId, scopes, current) as
         { parentId: string | null; forkRowid: number; resultCutoff: number | null;
-          attemptCutoff: number | null; startedAt: string | null } | undefined;
+          attemptCutoff: number | null; startedAt: string | null; cursorAssignmentBefore: number | null } | undefined;
       if (!parent) break;
+      if (parent.cursorAssignmentBefore !== null) {
+        assignmentBefore = Math.min(assignmentBefore, parent.cursorAssignmentBefore);
+      }
       // Old forks did not record their delivery watermark. The queued fork row is a conservative fallback.
       if (parent.resultCutoff === null) assignmentBefore = Math.min(assignmentBefore, parent.forkRowid);
       else resultThrough = Math.min(resultThrough, parent.resultCutoff);
@@ -1417,9 +1460,48 @@ export class Store {
     return this.db.prepare(`
       SELECT scope, requested_session_id AS requestedSessionId,
         resume_from_assignment_id AS resumeFromAssignmentId, fork_from_assignment_id AS forkFromAssignmentId,
-        fork_delivered_from_assignment_id AS forkDeliveredFromAssignmentId
+        fork_delivered_from_assignment_id AS forkDeliveredFromAssignmentId,
+        fork_cursor_id AS forkCursorId
       FROM assignment_sessions WHERE assignment_id = ?
     `).get(id) as AssignmentSession | undefined;
+  }
+
+  private cursorForkSource(taskId: string, toolId: string, sourceId: string, cursorId: string, scopeSet: SessionScopes) {
+    const ordinaryScopes = JSON.stringify(allSessionScopes(scopeSet));
+    const row = this.db.prepare(`
+      SELECT s.session_id AS parentSessionId, s.cursor_position AS cursorPosition
+      FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
+      WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ? AND a.state = 'succeeded'
+        AND s.scope IN (SELECT value FROM json_each(?))
+        AND s.session_id IS NOT NULL AND s.cursor_id = ? AND ${ordinaryAssignment}
+    `).get(sourceId, taskId, toolId, ordinaryScopes, cursorId) as {
+      parentSessionId: string; cursorPosition: string | null;
+    } | undefined;
+    if (!row) return;
+    return {
+      parentSessionId: row.parentSessionId,
+      cutoffAssignmentId: sourceId,
+      cursorPosition: row.cursorPosition === "before" ? "before" as const : "after" as const,
+    };
+  }
+
+  private forkMemoryCutoff(cutoffAssignmentId: string, position: "before" | "after") {
+    const row = this.db.prepare("SELECT rowid FROM assignments WHERE id = ?").get(cutoffAssignmentId) as { rowid: number } | undefined;
+    if (!row) return { resultCutoff: 0, attemptCutoff: 0, assignmentBefore: 0 };
+    const assignmentBefore = position === "before" ? row.rowid : row.rowid + 1;
+    const resultRow = this.db.prepare(`
+      SELECT coalesce(max(r.rowid), 0) AS maxRowid FROM results r
+      JOIN assignments a ON a.id = r.assignment_id WHERE a.rowid < ?
+    `).get(assignmentBefore) as { maxRowid: number };
+    const attemptRow = this.db.prepare(`
+      SELECT coalesce(max(c.prompt_attempt_order), 0) AS maxOrder FROM assignment_contexts c
+      JOIN assignments a ON a.id = c.assignment_id WHERE a.rowid < ?
+    `).get(assignmentBefore) as { maxOrder: number };
+    return {
+      resultCutoff: Number(resultRow.maxRowid),
+      attemptCutoff: Number(attemptRow.maxOrder),
+      assignmentBefore,
+    };
   }
 
   private forkRecovery(taskId: string, toolId: string, sourceId: string, scopeSet: SessionScopes) {
@@ -1427,14 +1509,18 @@ export class Store {
     const ordinaryScopes = JSON.stringify(ordinary);
     const forkScopes = JSON.stringify(ordinary.map(forkSessionScope));
     const candidate = this.db.prepare(`
-      SELECT s.requested_session_id AS parentSessionId, s.fork_from_assignment_id AS rootId, (
+      SELECT s.requested_session_id AS parentSessionId, s.fork_from_assignment_id AS rootId,
+        s.fork_cursor_id AS forkCursorId, (
         SELECT delivered.id FROM assignments delivered
         JOIN assignment_sessions prior ON prior.assignment_id = delivered.id
         WHERE delivered.id = CASE WHEN s.fork_from_assignment_id IS NULL THEN s.resume_from_assignment_id
           ELSE s.fork_delivered_from_assignment_id END AND delivered.state = 'succeeded'
           AND delivered.task_id = a.task_id AND delivered.tool_id = a.tool_id
           AND prior.scope IN (SELECT value FROM json_each(?)) AND prior.session_id = s.requested_session_id
-      ) AS deliveredFromId
+      ) AS deliveredFromId, (
+        SELECT prior.cursor_position FROM assignment_sessions prior
+        WHERE prior.assignment_id = s.fork_delivered_from_assignment_id
+      ) AS cursorPosition
       FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ?
@@ -1444,7 +1530,8 @@ export class Store {
         AND ((a.state = 'failed' AND m.failure_stage = 'resuming_session')
           OR (a.state IN ('failed', 'interrupted') AND s.fork_from_assignment_id IS NOT NULL))
     `).get(ordinaryScopes, sourceId, taskId, toolId, ordinaryScopes, forkScopes) as {
-      parentSessionId: string; rootId: string | null; deliveredFromId: string | null;
+      parentSessionId: string; rootId: string | null; forkCursorId: string | null;
+      deliveredFromId: string | null; cursorPosition: string | null;
     } | undefined;
     if (!candidate) return;
 
@@ -1462,7 +1549,12 @@ export class Store {
       SELECT 1 FROM assignment_sessions s JOIN assignments a ON a.id = s.assignment_id
       WHERE s.fork_from_assignment_id = ? AND a.state IN ('queued', 'starting', 'running', 'needs_check')
     `).get(rootId));
-    return { rootId, parentSessionId, deliveredFromId: candidate.deliveredFromId, attempt: this.forkAttempt(rootId), active };
+    return {
+      rootId, parentSessionId, deliveredFromId: candidate.deliveredFromId,
+      forkCursorId: candidate.forkCursorId,
+      cursorPosition: candidate.cursorPosition === "before" ? "before" as const : "after" as const,
+      attempt: this.forkAttempt(rootId), active,
+    };
   }
 
   forkAttempt(rootId: string) {
@@ -1473,13 +1565,30 @@ export class Store {
   }
 
   beginFork(rootId: string, assignmentId: string) {
-    const result = this.db.prepare(`
-      INSERT INTO session_forks (source_assignment_id, attempted_assignment_id, inherited_result_rowid,
-        inherited_prompt_attempt_order)
-      VALUES (?, ?, (SELECT coalesce(max(rowid), 0) FROM results),
-        (SELECT coalesce(max(prompt_attempt_order), 0) FROM assignment_contexts))
-      ON CONFLICT(source_assignment_id) DO NOTHING
-    `).run(rootId, assignmentId);
+    const sessionRow = this.db.prepare(`
+      SELECT fork_cursor_id AS forkCursorId, fork_delivered_from_assignment_id AS cutoffId
+      FROM assignment_sessions WHERE assignment_id = ?
+    `).get(assignmentId) as { forkCursorId: string | null; cutoffId: string | null } | undefined;
+    let result: { changes: number | bigint };
+    if (sessionRow?.forkCursorId && sessionRow.cutoffId) {
+      const source = this.db.prepare("SELECT cursor_position AS cursorPosition FROM assignment_sessions WHERE assignment_id = ?")
+        .get(sessionRow.cutoffId) as { cursorPosition: string | null } | undefined;
+      const cutoff = this.forkMemoryCutoff(sessionRow.cutoffId, source?.cursorPosition === "before" ? "before" : "after");
+      result = this.db.prepare(`
+        INSERT INTO session_forks (source_assignment_id, attempted_assignment_id, inherited_result_rowid,
+          inherited_prompt_attempt_order)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(source_assignment_id) DO NOTHING
+      `).run(rootId, assignmentId, cutoff.resultCutoff, cutoff.attemptCutoff);
+    } else {
+      result = this.db.prepare(`
+        INSERT INTO session_forks (source_assignment_id, attempted_assignment_id, inherited_result_rowid,
+          inherited_prompt_attempt_order)
+        VALUES (?, ?, (SELECT coalesce(max(rowid), 0) FROM results),
+          (SELECT coalesce(max(prompt_attempt_order), 0) FROM assignment_contexts))
+        ON CONFLICT(source_assignment_id) DO NOTHING
+      `).run(rootId, assignmentId);
+    }
     if (!result.changes) throw new Error(forkUnknownMessage);
   }
 
@@ -1667,7 +1776,7 @@ export class Store {
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
     deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates,
     projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion, processFeedback?: ProcessFeedback,
-    lingeringProcesses?: readonly ManagedProcess[]) {
+    lingeringProcesses?: readonly ManagedProcess[], cursor?: SessionCursorUpdate) {
     return writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       const resultId = randomUUID();
@@ -1687,12 +1796,14 @@ export class Store {
       }
       if (session) {
         this.db.prepare(`
-          INSERT INTO assignment_sessions (assignment_id, scope, session_id)
-          VALUES (?, ?, ?)
+          INSERT INTO assignment_sessions (assignment_id, scope, session_id, cursor_id, cursor_position)
+          VALUES (?, ?, ?, ?, ?)
           ON CONFLICT (assignment_id) DO UPDATE SET session_id = excluded.session_id,
+            cursor_id = coalesce(excluded.cursor_id, assignment_sessions.cursor_id),
+            cursor_position = coalesce(excluded.cursor_position, assignment_sessions.cursor_position),
             scope = CASE WHEN assignment_sessions.fork_from_assignment_id IS NOT NULL THEN excluded.scope
               ELSE assignment_sessions.scope END
-        `).run(id, session.scope, session.id);
+        `).run(id, session.scope, session.id, cursor?.cursorId ?? null, cursor?.position ?? null);
       }
       const deliveredAt = new Date().toISOString();
       this.finishMetrics(id, deliveredAt, telemetry, deliveryEvidence, undefined, false, processFeedback);

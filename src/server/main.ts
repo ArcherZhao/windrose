@@ -35,6 +35,7 @@ import {
 import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
 import type { ApprovalDecision } from "../tools/approval.ts";
+import { validateElicitationContent, type ElicitationDecision } from "../tools/elicitation.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
 import { projectDirectorySettings, projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
@@ -50,7 +51,7 @@ import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
+import { appendLiveSteer, createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
@@ -77,7 +78,7 @@ type ToolStatusSnapshot = {
 };
 type HandshakeSnapshot = {
   section: StatusSection; imagePrompt?: boolean; sessionList?: boolean; sessionFork?: boolean; sessionResume?: boolean;
-  additionalDirectories?: boolean; sessionOptions?: boolean; authStatus?: boolean; quotaStatus?: boolean;
+  additionalDirectories?: boolean; sessionOptions?: boolean; authStatus?: boolean; quotaStatus?: boolean; steering?: boolean;
   accountStatusChecked?: boolean; accountSeq?: number; auth?: AcpAuthStatus; quota?: AcpQuotaStatus;
   accountSections?: StatusSection[]; accountSummary?: AcpAccountSummary;
 };
@@ -201,7 +202,7 @@ function readHandoffMaterial(value: unknown): HandoffMaterialSelection {
   };
 }
 
-function readSettings(input: Record<string, unknown>, toolId?: string): DispatchSettings {
+function readSettings(input: Record<string, unknown>, toolId?: string, allowPlanMode = false): DispatchSettings {
   const settings: DispatchSettings = {};
   if (input.modelId != null) settings.modelId = text(input.modelId, "modelId", settingLimit);
   if (input.expectedSessionModelId != null) {
@@ -220,10 +221,10 @@ function readSettings(input: Record<string, unknown>, toolId?: string): Dispatch
     for (const key of Object.keys(sessionOptionLabels)) {
       if (Object.hasOwn(raw, key)) {
         const value = text((raw as Record<string, unknown>)[key], "sessionOptions." + key, settingLimit);
-        if (key === "mode" && !isAllowedDispatchMode(value, toolId)) {
+        if (key === "mode" && !isAllowedDispatchMode(value, toolId, allowPlanMode)) {
           throw new RequestError(400, "不允许的权限模式");
         }
-        if (key === "collaboration_mode" && !isAllowedCollaborationModeValue(value)) {
+        if (key === "collaboration_mode" && !isAllowedCollaborationModeValue(value, allowPlanMode)) {
           throw new RequestError(400, "不允许的协作模式");
         }
         selected[key] = value;
@@ -249,14 +250,15 @@ function mediaType(request: FastifyRequest) {
   return request.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
 }
 
-function readDispatchSettings(request: FastifyRequest, input: Record<string, unknown>, preview: boolean, toolId?: string): DispatchSettings {
+function readDispatchSettings(request: FastifyRequest, input: Record<string, unknown>, preview: boolean,
+  toolId?: string, allowPlanMode = false): DispatchSettings {
   if (Object.hasOwn(input, "composerSettings") && input.composerSettings !== true) {
     throw new RequestError(400, "无效的 composerSettings");
   }
   if (!preview && (input.composerSettings === true) !== (mediaType(request) === composerSettingsMediaType)) {
     throw new RequestError(415, "输入框派发需要匹配的设置协议", "COMPOSER_SETTINGS_MEDIA_TYPE_REQUIRED");
   }
-  return { ...readSettings(input, toolId), ...(input.composerSettings === true ? { composerSettings: true } : {}) };
+  return { ...readSettings(input, toolId, allowPlanMode), ...(input.composerSettings === true ? { composerSettings: true } : {}) };
 }
 
 function available(tool: Tool) {
@@ -713,6 +715,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         imagePrompt: result.imagePrompt, sessionFork: result.sessionFork, sessionResume: result.sessionResume,
         sessionList: result.sessionList, additionalDirectories: result.additionalDirectories,
         sessionOptions: result.sessionOptions, authStatus: result.authStatus, quotaStatus: result.quotaStatus,
+        steering: result.steering,
         ...(includeAccountStatus ? { accountStatusChecked: true } : {}),
         ...(accountSeq !== undefined ? { accountSeq } : {}),
         ...(result.auth ? { auth: result.auth } : {}),
@@ -730,6 +733,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
           ...(result.sessionOptions ? [{ label: "会话选项预检", value: "支持" }] : []),
           ...(result.authStatus ? [{ label: "ACP 认证状态", value: "支持" }] : []),
           ...(result.quotaStatus ? [{ label: "ACP 额度查询", value: "支持" }] : []),
+          ...(result.steering ? [{ label: "运行中纠偏", value: "支持" }] : []),
           { label: "图像输入", value: result.imagePrompt ? "支持" : "未声明" },
         ] },
       };
@@ -1544,8 +1548,23 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const rawDetail = store.taskDetail(id, scopeLookup, scopeLookup, compact);
     const taskToolIds = [...new Set(rawDetail.assignments.map(item => item.toolId))];
     const accountAlerts = cachedTaskAccountAlerts(taskToolIds, access.project);
+    const now = Date.now();
+    const cachedCapabilities = (toolId: string, cwd: string) => {
+      const entry = handshakeSnapshots.get(handshakeKey(toolId, cwd, projectId));
+      return entry && entry.expiresAt > now ? entry.snapshot : undefined;
+    };
+    const filterCursorFork = (assignments: typeof rawDetail.assignments, cwd?: string,
+      checked?: Map<string, HandshakeSnapshot | undefined>) => assignments.map(item => {
+      if (!item.canCursorFork) return item;
+      const capabilities = checked?.get(item.toolId) ?? (cwd ? cachedCapabilities(item.toolId, cwd) : undefined);
+      if (capabilities && (capabilities.sessionList === false || capabilities.sessionFork === false)) {
+        return { ...item, canCursorFork: undefined };
+      }
+      return item;
+    });
     const detail = {
       ...rawDetail,
+      assignments: filterCursorFork(rawDetail.assignments, access.project?.cwd),
       resumeRevision: access.resumeRevision,
       ...(Object.keys(accountAlerts).length ? { accountAlerts } : {}),
     };
@@ -1566,12 +1585,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
       ...current,
       resumeRevision: updated.resumeRevision,
       ...(Object.keys(updatedAlerts).length ? { accountAlerts: updatedAlerts } : {}),
-      assignments: current.assignments.map(item => {
+      assignments: filterCursorFork(current.assignments, updated.project?.cwd, checked).map(item => {
         if (!item.canFork) return item;
         const capabilities = checked.get(item.toolId);
-        return (!capabilities?.sessionList || !capabilities.sessionResume ||
-            (item.forkStatus !== "created" && !capabilities.sessionFork))
-          ? { ...item, canFork: undefined } : item;
+        if (!capabilities?.sessionList || !capabilities.sessionResume ||
+            (item.forkStatus !== "created" && !capabilities.sessionFork)) {
+          return { ...item, canFork: undefined };
+        }
+        return item;
       }),
     };
   });
@@ -1679,7 +1700,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       ...(cachedCommands?.length ? { availableCommands: cachedCommands } : {}),
     });
     const directorySettings = projectDirectorySettings(project);
-    const key = JSON.stringify([project.id, tool.id, model, explicitSessionId, directorySettings]);
+    const allowPlanMode = approvalEnabled();
+    const key = JSON.stringify([project.id, tool.id, model, explicitSessionId, directorySettings, allowPlanMode]);
     const forceRefresh = refresh === "1";
     const cached = forceRefresh ? undefined : settingsSnapshots.get(key);
     const now = Date.now();
@@ -1691,6 +1713,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
       probe = readToolSettings(tool, {
         toolId: tool.id, cwd: project.cwd, modelId: model, sessionId: explicitSessionId,
+        allowPlanMode,
         timeoutMs: Math.min(config.timeoutMs, 8000),
         additionalDirectories: () => projects.additionalDirectoriesForSession(project.id, directorySettings),
       }).then(snapshot => {
@@ -1782,7 +1805,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(400, "新任务可以选择已有会话，派发记录与结果来源限当前任务");
     }
     const session = sessionId ? { sessionId } : {};
-    const settings = readDispatchSettings(request, value, Boolean(preview), toolId);
+    const settings = readDispatchSettings(request, value, Boolean(preview), toolId, approvalEnabled());
     const action = () => {
       const project = projectForFileReferences(projectId, fileReferenceInput?.fileReferenceBinding, true);
       const tool = requireTool(toolId);
@@ -1828,7 +1851,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (mode !== "fork" && Object.hasOwn(value, "forkFromAssignmentId")) {
       throw new RequestError(400, "分叉来源只用于分叉续聊入口");
     }
+    if (mode !== "fork" && Object.hasOwn(value, "cursorId")) {
+      throw new RequestError(400, "分叉游标只用于分叉续聊入口");
+    }
     const forkFromAssignmentId = mode === "fork" ? text(value.forkFromAssignmentId, "forkFromAssignmentId", 128) : undefined;
+    const forkCursorId = mode === "fork" && value.cursorId !== undefined ? text(value.cursorId, "cursorId", 256) : undefined;
     let sourceRange;
     if (mode === "excerpt" || (mode === "material" && Object.hasOwn(value, "sourceRange"))) {
       if (!sourceResultId || !isSourceRange(value.sourceRange)) {
@@ -1847,8 +1874,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (mode === "material" && !sourceResultId) throw new RequestError(400, "材料交接需要来源结果");
     const material = mode === "material" ? readHandoffMaterial(value.material) : undefined;
     const session = sessionId ? { sessionId } : resumeFromAssignmentId ? { resumeFromAssignmentId }
-      : forkFromAssignmentId ? { forkFromAssignmentId } : {};
-    const settings = readDispatchSettings(request, value, Boolean(preview), toolId);
+      : forkFromAssignmentId ? { forkFromAssignmentId, ...(forkCursorId ? { cursorId: forkCursorId } : {}) } : {};
+    const settings = readDispatchSettings(request, value, Boolean(preview), toolId, approvalEnabled());
     const target = assignmentPath(id, mode) + dispatchSuffix(variant);
     let recentScopes: ReturnType<typeof sessionScopes> | undefined;
     let recentUnverified = false;
@@ -1905,7 +1932,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const tool = requireTool(toolId);
       const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId || resumeFromAssignmentId || forkFromAssignmentId ? {
-        sessionId, resumeFromAssignmentId, ...(forkFromAssignmentId ? { forkFromAssignmentId } : {}),
+        sessionId, resumeFromAssignmentId,
+        ...(forkFromAssignmentId ? { forkFromAssignmentId } : {}),
+        ...(forkCursorId ? { forkCursorId } : {}),
         ...(recentScopes ?? sessionScopes(project, tool)),
       } : undefined;
       const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences);
@@ -2038,21 +2067,206 @@ export function createApp(inputConfig: ServiceConfig, options: {
     requireTrustedRead(request);
     const { id, requestId } = request.params;
     const input = body(request);
-    const decision: unknown = input.decision;
-    if (!uuidPattern.test(id) || !uuidPattern.test(requestId) || Object.keys(input).length !== 1 ||
-        (decision !== "allow" && decision !== "cancel")) throw new RequestError(400, "无效的审批决定");
+    const keys = Object.keys(input);
+    const rawDecision: unknown = input.decision;
+    const rawOptionId: unknown = input.optionId;
+    if (!uuidPattern.test(id) || !uuidPattern.test(requestId)) throw new RequestError(400, "无效的审批决定");
+    let parsedDecision: ApprovalDecision;
+    let digestPayload: Record<string, unknown>;
+    if (keys.length === 1 && (rawDecision === "allow" || rawDecision === "cancel")) {
+      parsedDecision = rawDecision;
+      digestPayload = { decision: rawDecision };
+    } else if (keys.length === 2 && rawDecision === "select" && typeof rawOptionId === "string" &&
+        rawOptionId.trim().length > 0 && rawOptionId.length <= 128) {
+      parsedDecision = { outcome: "selected", optionId: rawOptionId };
+      digestPayload = { decision: "select", optionId: rawOptionId };
+    } else {
+      throw new RequestError(400, "无效的审批决定");
+    }
     let settle: ((decision: ApprovalDecision) => void) | undefined;
-    const receipt = write(request, `/api/assignments/${id}/approvals/${requestId}`, { decision }, () => {
+    const receipt = write(request, `/api/assignments/${id}/approvals/${requestId}`, digestPayload, () => {
       const current = live.get(id);
       if (!current || current.stopRequested || current.approval?.notice.requestId !== requestId || !current.approval.active()) {
         throw new RequestError(409, "审批已结束或已处理", "TOOL_APPROVAL_INACTIVE");
       }
+      if (typeof parsedDecision === "object" && parsedDecision.outcome === "selected") {
+        const allowed = current.approval.notice.options?.some(option => option.optionId === parsedDecision.optionId);
+        if (!allowed) throw new RequestError(400, "所选审批选项不在允许范围内", "TOOL_APPROVAL_OPTION_FORBIDDEN");
+      }
       settle = current.approval.settle;
-      return { status: 202, body: { taskId: current.taskId, assignmentId: id, requestId } };
+      return {
+        status: 202,
+        body: {
+          taskId: current.taskId, assignmentId: id, requestId,
+          ...(typeof parsedDecision === "object" && parsedDecision.outcome === "selected" ? { optionId: parsedDecision.optionId } : {}),
+        },
+      };
     });
-    settle?.(decision);
+    settle?.(parsedDecision);
     return reply.code(receipt.status).send(receipt.body);
   });
+
+  for (const path of ["/api/assignments/:id/elicitations/:requestId", boundWorkstationPath("/api/assignments/:id/elicitations/:requestId")]) {
+    app.post<{ Params: { id: string; requestId: string } }>(path, async (request, reply) => {
+      requireTrustedRead(request);
+      const { id, requestId } = request.params;
+      const input = body(request);
+      const action: unknown = input.action;
+      if (!uuidPattern.test(id) || !uuidPattern.test(requestId) ||
+          (action !== "accept" && action !== "decline" && action !== "cancel")) {
+        throw new RequestError(400, "无效的表单回复");
+      }
+      if (action !== "accept" && Object.keys(input).length !== 1) throw new RequestError(400, "无效的表单回复");
+      if (action === "accept" && (!Object.hasOwn(input, "content") || Object.keys(input).length !== 2)) {
+        throw new RequestError(400, "提交表单需要 content 对象");
+      }
+      const normalized = action === "accept" ? { action, content: input.content } : { action };
+      let settle: ((decision: ElicitationDecision) => void) | undefined;
+      let resolvedDecision: ElicitationDecision = action === "decline" ? { action: "decline" } : { action: "cancel" };
+      const receipt = write(request, `/api/assignments/${id}/elicitations/${requestId}`, normalized, () => {
+        const current = live.get(id);
+        if (!current || current.stopRequested || current.elicitation?.notice.requestId !== requestId || !current.elicitation.active()) {
+          throw new RequestError(409, "提问表单已结束或已处理", "TOOL_ELICITATION_INACTIVE");
+        }
+        if (action === "accept") {
+          const checked = validateElicitationContent(current.elicitation.notice, input.content);
+          if (!checked.ok) throw new RequestError(400, checked.error);
+          resolvedDecision = { action: "accept", content: checked.content };
+        }
+        settle = current.elicitation.settle;
+        return { status: 202, body: { taskId: current.taskId, assignmentId: id, requestId, action } };
+      });
+      settle?.(resolvedDecision);
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
+
+  for (const path of ["/api/assignments/:id/steer", boundWorkstationPath("/api/assignments/:id/steer")]) {
+    app.post<{ Params: { id: string } }>(path, async (request, reply) => {
+      requireTrustedRead(request);
+      const { id } = request.params;
+      if (!uuidPattern.test(id)) throw new RequestError(400, "无效的派发 ID");
+      const input = body(request);
+      if (Object.keys(input).length !== 1) throw new RequestError(400, "中途纠偏仅接受 instruction 字段");
+      const instruction = text(input.instruction, "instruction", 32_768);
+      const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      const target = `/api/assignments/${id}/steer`;
+      const normalized = { instruction };
+
+      const replayed = store.commandReplay(actor, requestId, target, normalized);
+      if (replayed) return reply.code(replayed.status).send(replayed.body);
+
+      const current = live.get(id);
+      if (!current) throw new RequestError(409, "当前派发已不在执行中，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
+      if (!current.steerOutcomes?.has(requestId)) {
+        if (current.stopRequested) throw new RequestError(409, "当前执行已请求停止，禁止中途纠偏或自动续排", "ASSIGNMENT_STOPPING");
+        if (!current.turnHandle?.steeringSupported) {
+          throw new RequestError(409, "当前工具连接不支持运行中纠偏", "STEERING_UNSUPPORTED");
+        }
+      }
+
+      const previous = current.steerInFlight ?? Promise.resolve();
+      const { promise: done, resolve: release } = Promise.withResolvers<void>();
+      current.steerInFlight = previous.then(() => done, () => done);
+      await previous.catch(() => {});
+      try {
+        const racedReplay = store.commandReplay(actor, requestId, target, normalized);
+        if (racedReplay) return reply.code(racedReplay.status).send(racedReplay.body);
+        const digest = JSON.stringify(normalized);
+        const cachedOutcome = current.steerOutcomes?.get(requestId);
+        if (cachedOutcome && cachedOutcome.digest !== digest) {
+          throw new RequestError(409, "同一幂等键不能用于不同的纠偏指令", "IDEMPOTENCY_KEY_CONFLICT");
+        }
+        let steerResult = cachedOutcome?.result;
+        let handle = current.turnHandle;
+        if (!steerResult) {
+          if (current.stopRequested) {
+            throw new RequestError(409, "当前执行已请求停止，禁止中途纠偏或自动续排", "ASSIGNMENT_STOPPING");
+          }
+          if (!handle || !handle.steeringSupported) {
+            throw new RequestError(409, "当前轮次已结束，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
+          }
+          steerResult = await handle.steer(instruction);
+          current.steerOutcomes ??= new Map();
+          if (current.steerOutcomes.size >= 64) {
+            const oldestKey = current.steerOutcomes.keys().next().value;
+            if (oldestKey !== undefined) current.steerOutcomes.delete(oldestKey);
+          }
+          current.steerOutcomes.set(requestId, { digest, result: steerResult });
+        }
+        const trackedOutcome = current.steerOutcomes?.get(requestId);
+        if (steerResult.outcome === "injected") {
+          if (trackedOutcome && !trackedOutcome.liveAppended) {
+            appendLiveSteer(current, instruction);
+            trackedOutcome.liveAppended = true;
+          }
+          const receipt = write(request, target, normalized, () => ({
+            status: 200,
+            body: { outcome: "injected", taskId: current.taskId, assignmentId: id },
+          }));
+          current.steerOutcomes?.delete(requestId);
+          return reply.code(receipt.status).send(receipt.body);
+        }
+        if (steerResult.outcome === "promptRequired") {
+          if (current.stopRequested) {
+            throw new RequestError(409, "原执行已停止，已取消自动排队续发", "ASSIGNMENT_STOPPING");
+          }
+          const task = store.writableTask(current.taskId);
+          const project = projects.requireActive(task.projectId);
+          const tool = requireTool(current.toolId);
+          const scopes = sessionScopes(project, tool);
+          const sessionId = current.session?.id ?? handle?.sessionId;
+          if (!sessionId) {
+            throw new RequestError(409, "当前轮次已结束，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
+          }
+          const receipt = write(request, target, normalized, () => {
+            if (current.stopRequested) {
+              throw new RequestError(409, "原执行已停止，已取消自动排队续发", "ASSIGNMENT_STOPPING");
+            }
+            const queued = store.enqueue(current.taskId, tool.id, instruction, null, {
+              sessionId, resumeFromAssignmentId: null, ...scopes,
+            }, undefined, config.timeoutMs);
+            return {
+              status: 202,
+              body: {
+                outcome: "queued",
+                reason: steerResult.reason ?? "promptRequired",
+                taskId: current.taskId,
+                assignmentId: queued.assignmentId,
+                sourceAssignmentId: id,
+              },
+            };
+          });
+          current.steerOutcomes?.delete(requestId);
+          return reply.code(receipt.status).send(receipt.body);
+        }
+        if (steerResult.outcome === "failed") {
+          const receipt = write(request, target, normalized, () => ({
+            status: 409,
+            body: {
+              outcome: "failed",
+              error: steerResult.message ?? "工具未能应用该条中途纠偏",
+              errorCode: "STEER_FAILED",
+            },
+          }));
+          current.steerOutcomes?.delete(requestId);
+          return reply.code(receipt.status).send(receipt.body);
+        }
+        const receipt = write(request, target, normalized, () => ({
+          status: 503,
+          body: {
+            outcome: "unknown",
+            error: steerResult.message ?? "中途纠偏结果未知，已停止自动重发",
+            errorCode: "STEER_OUTCOME_UNKNOWN",
+          },
+        }));
+        current.steerOutcomes?.delete(requestId);
+        return reply.code(receipt.status).send(receipt.body);
+      } finally {
+        release();
+      }
+    });
+  }
 
   app.addHook("onListen", async () => {
     if (closing) return;
