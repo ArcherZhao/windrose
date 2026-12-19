@@ -843,7 +843,7 @@ test("用量浮层随工作台加载，不单独请求可失败的脚本", async
     return route.abort();
   });
   await page.goto(`${origin}/?task=${taskId}`);
-  await page.getByRole("button", { name: "本轮信息" }).click();
+  await page.getByRole("button", { name: "本轮信息", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "本轮信息" })).toBeVisible();
   await expect(input(page)).toBeVisible();
   expect(usageRequests).toBe(0);

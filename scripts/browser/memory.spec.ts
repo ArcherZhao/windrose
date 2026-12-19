@@ -197,6 +197,11 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...(await response.json()), workstationUuid: originalWorkstation } });
     });
+    await page.route("**/api/composer-defaults?*", async route => {
+      const headers = route.request().headers();
+      delete headers["x-windrose-expected-workstation"];
+      await route.fulfill({ response: await route.fetch({ headers }) });
+    });
     await page.goto(`${workstation.origin}/?new`);
     await input(page).fill("截图只交给页面所见的工作机");
     await page.locator('input[type="file"]').setInputFiles({ name: "private.png", mimeType: "image/png",
@@ -209,6 +214,7 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     expect(rejected.status()).toBe(409);
     await expect(input(page)).toHaveText("截图只交给页面所见的工作机");
     expect(workstation.executions).toBe(0);
+    await page.unrouteAll({ behavior: "wait" });
   });
 });
 
@@ -330,6 +336,12 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
   await page.route("**/api/bootstrap", route => targetUuid === workstationUuid
     ? route.continue()
     : route.fulfill({ json: { ...bootstrap, workstationUuid: targetUuid } }));
+  await page.route("**/api/composer-defaults?*", async route => {
+    if (targetUuid === workstationUuid) return route.continue();
+    const headers = route.request().headers();
+    delete headers["x-windrose-expected-workstation"];
+    return route.fulfill({ response: await route.fetch({ headers }) });
+  });
   await page.route("**/api/tasks/context", route => route.fulfill({ status: 404, json: { error: "Route not found" } }));
   await page.route("**/api/commands/*", route => {
     receiptReads++;
@@ -365,6 +377,7 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
   expect(response.request().postDataJSON()).not.toHaveProperty("context");
   expect(response.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
   expect(legacyPosts).toBe(1);
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("绑定的工作机 UUID 变化，待确认请求停止重放", async ({ page, workstation }) => {
@@ -399,6 +412,7 @@ test("绑定的工作机 UUID 变化，待确认请求停止重放", async ({ pa
   await expect(page.getByRole("region", { name: "待恢复派发" })).toContainText("工作机身份已变化");
   expect(posts).toBe(1);
   expect(reads).toBe(0);
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 const touchMemoryTest = test.extend({ hasTouch: true });
@@ -932,6 +946,11 @@ for (const kind of ["记忆摘录", "上下文派发"]) {
     await page.route("**/api/bootstrap", async route => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...(await response.json()), workstationUuid: oldIdentity } });
+    });
+    await page.route("**/api/composer-defaults?*", async route => {
+      const headers = route.request().headers();
+      delete headers["x-windrose-expected-workstation"];
+      await route.fulfill({ response: await route.fetch({ headers }) });
     });
     const clip = kind === "记忆摘录";
     await page.goto(`${origin}/?${clip ? "memory" : "new"}`);

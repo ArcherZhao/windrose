@@ -178,6 +178,12 @@ test("同地址换工作机后恢复旧草稿，转换及撤销均保留绑定�
     const json = await response.json();
     return route.fulfill({ response, json: { ...json, workstationUuid: replacementUuid } });
   });
+  await page.route("**/api/composer-defaults?*", async route => {
+    if (!replaced) return route.continue();
+    const headers = route.request().headers();
+    delete headers["x-windrose-expected-workstation"];
+    return route.fulfill({ response: await route.fetch({ headers }) });
+  });
   const submissions: string[] = [];
   await page.route("**/api/tasks", route => {
     if (route.request().method() === "POST") submissions.push(route.request().url());
@@ -225,9 +231,10 @@ test("切换工作机保留文件引用，直到用户显式转换才可发送",
     const url = new URL(route.request().url());
     const targetBootstrap = url.pathname === "/w/beta/api/bootstrap";
     const targetFiles = url.pathname === `/w/beta/api/projects/${projectId}/files`;
+    const targetDefaults = url.pathname === "/w/beta/api/composer-defaults";
     url.pathname = url.pathname.replace(/^\/w\/[^/]+/u, "");
     const headers = route.request().headers();
-    if (targetFiles) delete headers["x-windrose-expected-workstation"];
+    if (targetFiles || targetDefaults) delete headers["x-windrose-expected-workstation"];
     const response = await route.fetch({ url: url.href, headers });
     if (!targetBootstrap && !targetFiles) return route.fulfill({ response });
     const json = await response.json();
@@ -259,6 +266,7 @@ test("切换工作机保留文件引用，直到用户显式转换才可发送",
   await expect(fileToken(page)).toHaveText(path);
   await expect(input(page)).toHaveText(instruction);
   await expect(send(page)).toBeEnabled();
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("旧工作机拒绝结构化请求后保留文件引用，用户可明确转为路径再发送", async ({ page, workstation }) => {

@@ -370,7 +370,7 @@ reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支�
   await page.goto(origin + "/?task=" + taskId);
   await page.locator(".assignment").first().getByRole("button", { name: "审稿设置", exact: true }).click();
   const settings = page.getByRole("group", { name: "独立审稿设置" });
-  await expect(settings.getByRole("status")).toHaveText("审稿选项读取失败。");
+  await expect(settings.getByRole("status")).toHaveText("审稿选项读取失败：暂时无法读取选项");
   await settings.getByRole("button", { name: "重试", exact: true }).click();
   await expect(settings.getByRole("status")).toHaveText("当前模型未提供可选推理强度。");
   await expect(settings.getByRole("combobox", { name: "审稿推理强度" })).toBeDisabled();
