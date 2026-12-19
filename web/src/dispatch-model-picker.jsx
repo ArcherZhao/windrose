@@ -280,7 +280,7 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   const observedReasoning = composerSettings
     ? ((!changingModel ? baseline?.reasoningEffort : undefined) ?? (useCatalogDefaults ? reasoning?.currentValue : undefined))
     : resuming && !changingSessionModel ? settings?.reasoningEffort : catalog?.projectReasoningEffort || reasoning?.currentValue;
-  const explicitSpeed = normalizeSpeedChoice(speed, extraValues["fast-mode"]);
+  const explicitSpeed = normalizedExtraValues["fast-mode"];
   const observedSpeed = normalizeSpeedChoice(speed, composerSettings
     ? ((!changingModel ? baseline?.fastMode : undefined) ?? (useCatalogDefaults ? speed?.currentValue : undefined))
     : resuming ? changingSessionModel ? undefined : settings?.fastMode : speed?.currentValue);

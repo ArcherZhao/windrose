@@ -97,7 +97,7 @@ export function planToolInstalls(config: Pick<ServiceConfig, "tools">, repoRoot 
         break;
       }
       if (sameCommandPath(tool.command, adapter.legacyCommandPath)) {
-        const oldPath = resolve(tool.command);
+        const oldPath = tool.command;
         legacyTools.push({
           toolId: tool.id,
           adapter,

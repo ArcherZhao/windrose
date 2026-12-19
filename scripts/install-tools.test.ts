@@ -227,6 +227,15 @@ test("tools:install 忽略 PATH 裸命令，并在仓库外配置和软链路径
     const loadedInRepo = loadConfig(appliedInRepo);
     assert.equal(loadedInRepo.tools[0]!.command, expectedRealNewCmd);
     assert.deepEqual(loadedInRepo.tools[0]!.previousLaunchPaths, expectedMerged);
+
+    // Unnormalized absolute legacy path (e.g. containing "/./") must be preserved verbatim as the historical scope value.
+    const unnormalizedOldCmd = `${realRepo}/./node_modules/.bin/codex-acp`;
+    const unnormalizedPlan = planToolInstalls({
+      tools: [{ id: "codex", name: "Codex", command: unnormalizedOldCmd, args: [] }],
+    }, realRepo);
+    assert.equal(unnormalizedPlan.legacyTools.length, 1);
+    assert.equal(unnormalizedPlan.legacyTools[0]!.oldPath, unnormalizedOldCmd);
+    assert.equal(unnormalizedPlan.legacyTools[0]!.newPath, expectedRealNewCmd);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
