@@ -671,12 +671,13 @@ test("迁移项目先定向查找当前和旧目录，旧目录不可查询时�
   }
 });
 
-function codexResumeFixture(scenario: "cold" | "paged" | "stalled", previousCwd = "", log = "") {
+function resumeLookupFixture(scenario: "cold" | "paged" | "stalled", previousCwd = "", log = "",
+  agentName = "@agentclientprotocol/codex-acp") {
   const script = String.raw`
     import { appendFileSync } from "node:fs";
     import { createInterface } from "node:readline";
     import { setTimeout as delay } from "node:timers/promises";
-    const [, scenario, previousCwd, log] = process.argv;
+    const [, scenario, previousCwd, log, agentName] = process.argv;
     for await (const line of createInterface({input:process.stdin})) {
       const {id,method,params} = JSON.parse(line);
       if (id === undefined) continue;
@@ -684,7 +685,7 @@ function codexResumeFixture(scenario: "cold" | "paged" | "stalled", previousCwd 
       const send = packet => console.log(JSON.stringify({jsonrpc:"2.0",...packet}));
       const reply = result => send({id,result});
       if (method === "initialize") reply({protocolVersion:1,
-        agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.16.1"},
+        agentInfo:{name:agentName,version:"1.0.0"},
         agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
       if (method === "session/list") {
         if (scenario === "cold" && params.cwd) {
@@ -711,14 +712,14 @@ function codexResumeFixture(scenario: "cold" | "paged" | "stalled", previousCwd 
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script, scenario, previousCwd, log] };
+  return { command: process.execPath, args: ["--input-type=module", "-e", script, scenario, previousCwd, log, agentName] };
 }
 
 test("Codex 准备总时限为 4 秒时仍能全局查找旧项目会话并续聊", async () => {
   const root = mkdtempSync(join(tmpdir(), "windrose-codex-resume-"));
   try {
     const previousCwd = join(root, "previous-project");
-    assert.deepEqual(await runTool(codexResumeFixture("paged", previousCwd), {
+    assert.deepEqual(await runTool(resumeLookupFixture("paged", previousCwd), {
       ...options, timeoutMs: 4000, previousCwd, resume: { sessionId: "existing", requireListed: true },
     }), { sessionId: "existing", text: "resumed" });
   } finally {
@@ -727,7 +728,13 @@ test("Codex 准备总时限为 4 秒时仍能全局查找旧项目会话并续�
 });
 
 test("Codex 首次项目会话查找可等待账户检查完成", async () => {
-  assert.deepEqual(await runTool(codexResumeFixture("cold"), {
+  assert.deepEqual(await runTool(resumeLookupFixture("cold"), {
+    ...options, timeoutMs: 8000, resume: { sessionId: "existing", requireListed: true },
+  }), { sessionId: "existing", text: "resumed" });
+});
+
+test("非 Codex 适配器的首次项目会话查找同样在准备总时限内享有冷启动预算", async () => {
+  assert.deepEqual(await runTool(resumeLookupFixture("cold", "", "", "Antigravity ACP Server"), {
     ...options, timeoutMs: 8000, resume: { sessionId: "existing", requireListed: true },
   }), { sessionId: "existing", text: "resumed" });
 });
@@ -737,7 +744,7 @@ test("Codex 会话查找达到准备总时限时不恢复会话或发送正文",
   try {
     const log = join(root, "requests.log");
     let promptAttempted = false;
-    await assert.rejects(runTool(codexResumeFixture("stalled", "", log), {
+    await assert.rejects(runTool(resumeLookupFixture("stalled", "", log), {
       ...options, timeoutMs: 1000, unlimitedExecution: true,
       resume: { sessionId: "existing", requireListed: true },
       onPromptAttempt: () => { promptAttempted = true; },

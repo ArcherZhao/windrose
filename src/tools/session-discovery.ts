@@ -208,7 +208,7 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
 }
 
 export async function validateListedSession(agent: Agent, execution: SessionQueryState & {
-  agentName?: string; preparationDeadlineAt?: number; resumeProgress?: SessionLookupProgress;
+  preparationDeadlineAt?: number; resumeProgress?: SessionLookupProgress;
 },
   cwd: string, previousCwd: string | undefined, resume: { sessionId: string; previouslyDelivered?: boolean }) {
   const progress = execution.resumeProgress;
@@ -253,8 +253,9 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
   // Verification holds the dispatch slot. The directed probes share one limit and the global fallback has its own.
   const lookupTimeoutMs = 1500;
   let directedTimeoutMs = lookupTimeoutMs;
-  if (execution.agentName === "@agentclientprotocol/codex-acp" && execution.preparationDeadlineAt !== undefined) {
-    // Codex's first list request waits for an account check. Leave time for the global lookup and resume.
+  if (execution.preparationDeadlineAt !== undefined) {
+    // Adapters can bootstrap auth or backend services on the first list request.
+    // Leave time for the global lookup and resume within the preparation budget.
     const remainingMs = Math.floor(execution.preparationDeadlineAt - performance.now());
     const resumeReserveMs = 1500;
     directedTimeoutMs = Math.max(lookupTimeoutMs, Math.min(5000, remainingMs - lookupTimeoutMs - resumeReserveMs));

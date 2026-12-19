@@ -51,6 +51,7 @@ const directory = await mkdtemp(join(tmpdir(), "windrose-http-smoke-"));
 const config = {
   port: 0,
   databasePath: join(directory, "smoke.sqlite"),
+  memory: { enabled: false },
   projects: [{ id: "smoke", name: "临时验收项目", cwd: directory }],
   timeoutMs: 90_000,
   tools,
