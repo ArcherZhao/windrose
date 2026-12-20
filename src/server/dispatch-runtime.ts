@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import type { DataUIPart, TextUIPart } from "ai";
 import type { FastifyBaseLogger } from "fastify";
@@ -65,6 +65,13 @@ export type LiveDispatch = {
   session?: { projectId: string; toolId: string; scope: string; id: string };
   stopController?: AbortController;
   gracefulStopController?: AbortController;
+  acpVersion?: 1 | 2;
+  promptState?: string;
+  promptStatus?: "pending" | "inserted" | "rejected";
+  promptAcceptedAt?: string;
+  messageEdits?: Map<string, { text: string; bytes: number; truncated: boolean }>;
+  lastMessageIndex?: Partial<Record<"text" | "thought", number>>;
+  messageEditsOmitted?: boolean;
   stopRequested?: true;
   turnHandle?: ActiveTurnHandle;
   steerInFlight?: Promise<unknown>;
@@ -129,6 +136,124 @@ function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: st
   }
   live.bytes += bytes;
   live.revision++;
+}
+
+function boundedText(text: string, byteLimit: number) {
+  const prefix = text.slice(0, byteLimit);
+  const prefixBytes = Buffer.byteLength(prefix);
+  if (prefixBytes <= byteLimit) {
+    return { text: prefix, bytes: prefixBytes, truncated: prefix.length < text.length };
+  }
+  let bytes = 0;
+  let length = 0;
+  for (const char of prefix) {
+    const size = Buffer.byteLength(char);
+    if (bytes + size > byteLimit) break;
+    bytes += size;
+    length += char.length;
+  }
+  return { text: prefix.slice(0, length), bytes, truncated: length < text.length };
+}
+
+export function editLiveMessage(live: LiveDispatch, kind: "text" | "thought", messageId: string, text: string, replace: boolean) {
+  // Keep untrusted upstream IDs out of oversized realtime snapshots. The namespace
+  // also separates hashed IDs from literal IDs that resemble a hash.
+  const longIdHash = messageId.length > 128 ? createHash("sha256").update(messageId, "utf16le").digest("hex") : undefined;
+  const id = longIdHash ? `message:${kind}:hash:${longIdHash}` : `message:${kind}:id:${messageId}`;
+  const edits = live.messageEdits ??= new Map();
+  const previous = edits.get(id);
+  if (!previous) {
+    if (live.parts.length >= livePartLimit) {
+      if (!live.messageEditsOmitted) {
+        live.messageEditsOmitted = true;
+        live.truncated = true;
+        live.revision++;
+      }
+      return;
+    }
+    // Parts keep their first-seen positions, even when a message is cleared.
+    (live.lastMessageIndex ??= {})[kind] = live.parts.length;
+    live.parts.push(kind === "text" ? { type: "text", id, messageId: longIdHash ? `local:${longIdHash}` : `acp:${messageId}`, text: "" }
+      : { type: "data-thought", id, data: { text: "" } });
+  }
+  const limit = kind === "text" ? livePreviewLimit : liveThoughtLimit;
+  if (!replace && previous?.truncated) return;
+  const wasTruncated = live.truncated;
+  const index = live.lastMessageIndex?.[kind] ?? -1;
+  const last = live.parts[index];
+  const previousUnit = previous?.text.charCodeAt(previous.text.length - 1) ?? 0;
+  const firstUnit = text.charCodeAt(0);
+  const joinsSurrogatePair = previousUnit >= 0xd800 && previousUnit <= 0xdbff &&
+    firstUnit >= 0xdc00 && firstUnit <= 0xdfff;
+
+  // Text and thought have independent budgets. Later parts of another kind
+  // don't affect this tail. Keep hidden bytes for later replacements.
+  if (!replace && last?.id === id && !joinsSurrogatePair && !live.messageEditsOmitted) {
+    const bytes = previous?.bytes ?? 0;
+    const addition = boundedText(text, limit - bytes);
+    edits.set(id, { text: (previous?.text ?? "") + addition.text, bytes: bytes + addition.bytes,
+      truncated: addition.truncated });
+    const textPart = last.type === "text";
+    const remaining = textPart
+      ? (live.truncated ? 0 : livePreviewLimit - live.bytes)
+      : (live.thoughtTruncated ? 0 : liveThoughtLimit - live.thoughtBytes);
+    const visible = boundedText(addition.text.toWellFormed(), remaining);
+    const truncated = addition.truncated || visible.truncated;
+    if (last.type === "text") {
+      live.preview += visible.text;
+      live.bytes += visible.bytes;
+      live.truncated ||= truncated;
+      if (visible.text) live.parts[index] = { ...last, text: last.text + visible.text };
+    } else if (last.type === "data-thought") {
+      live.thoughtBytes += visible.bytes;
+      if (truncated) live.thoughtTruncated = true;
+      if (visible.text) live.parts[index] = { ...last, data: { text: last.data.text + visible.text } };
+    }
+    if (visible.text) live.partsRevision++;
+    if (visible.text || wasTruncated !== live.truncated) live.revision++;
+    return;
+  }
+
+  edits.set(id, boundedText((replace ? "" : previous?.text ?? "") + text, limit));
+
+  // Reproject after replacements, interleaved edits or a joined surrogate
+  // pair. Earlier text can change the visible budget of later messages.
+  live.preview = "";
+  live.bytes = 0;
+  live.thoughtBytes = 0;
+  let textTruncated = false;
+  let partsChanged = false;
+  live.thoughtTruncated = undefined;
+  live.parts = live.parts.map(part => {
+    const edit = edits.get(part.id);
+    if (!edit) return part;
+    if (part.type === "text") {
+      const visible = boundedText(edit.text.toWellFormed(), textTruncated ? 0 : livePreviewLimit - live.bytes);
+      live.bytes += visible.bytes;
+      live.preview += visible.text;
+      textTruncated ||= edit.truncated || visible.truncated;
+      if (part.text === visible.text) return part;
+      partsChanged = true;
+      return { ...part, text: visible.text };
+    }
+    if (part.type === "data-thought") {
+      const visible = boundedText(edit.text.toWellFormed(), live.thoughtTruncated ? 0 : liveThoughtLimit - live.thoughtBytes);
+      live.thoughtBytes += visible.bytes;
+      if (edit.truncated || visible.truncated) live.thoughtTruncated = true;
+      if (part.data.text === visible.text) return part;
+      partsChanged = true;
+      return { ...part, data: { text: visible.text } };
+    }
+    return part;
+  });
+  live.truncated = textTruncated || Boolean(live.messageEditsOmitted);
+  if (partsChanged) live.partsRevision++;
+  if (partsChanged || wasTruncated !== live.truncated) live.revision++;
+}
+
+function visibleLiveParts(parts: LivePart[]) {
+  return parts.filter(part => part.type === "text" ? part.text.length > 0
+    : part.type === "data-thought" ? part.data.text.length > 0 : true);
 }
 
 function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
@@ -227,6 +352,7 @@ export function appendLiveSteer(live: LiveDispatch, text: string, at = new Date(
 
 function completedProcessFeedback({ parts, preview, truncated, activitiesTruncated, steersTruncated }: LiveDispatch,
   deliveredText?: string): ProcessFeedback | undefined {
+  parts = visibleLiveParts(parts);
   const hasProcessParts = activitiesTruncated || steersTruncated || parts.some(part => part.type !== "text");
   const matchesResult = deliveredText?.startsWith(preview);
   const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
@@ -252,7 +378,7 @@ export type LiveProjection = "legacy" | "parts";
 export function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
   includeApproval = false) {
   const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
-    stopRequested, activitiesTruncated, steersTruncated } = current;
+    stopRequested, activitiesTruncated, steersTruncated, acpVersion, promptStatus, promptAcceptedAt, promptState } = current;
   const legacy = projection === "legacy";
   const unchanged = knownRevision === (legacy ? revision : partsRevision);
   const canSteer = Boolean(current.turnHandle?.steeringSupported && !stopRequested);
@@ -265,9 +391,13 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
     ...(telemetry ? { telemetry } : {}),
     ...(stopRequested ? { stopRequested } : {}),
     ...(canSteer ? { canSteer: true } : {}),
-    ...(includeApproval && current.approval?.active() ? { approval: current.approval.notice } : {}),
-    ...(current.elicitation?.active() ? { elicitation: current.elicitation.notice } : {}),
-    ...(unchanged ? {} : legacy ? { preview } : { parts: parts.slice() }),
+    ...(acpVersion ? { acpVersion } : {}),
+    ...(promptStatus ? { promptStatus } : {}),
+    ...(promptAcceptedAt ? { promptAcceptedAt } : {}),
+    ...(promptState ? { promptState } : {}),
+    ...(includeApproval && !stopRequested && current.approval?.active() ? { approval: current.approval.notice } : {}),
+    ...(!stopRequested && current.elicitation?.active() ? { elicitation: current.elicitation.notice } : {}),
+    ...(unchanged ? {} : legacy ? { preview } : { parts: visibleLiveParts(parts) }),
   };
 }
 
@@ -276,7 +406,7 @@ export function createDispatchRuntime({
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
   onToolCommands, onToolAccountStatus,
 }: {
-  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "memory">;
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "memory">;
   store: Store;
   projects: ProjectCatalog;
   push: ReturnType<typeof createPushService>;
@@ -334,6 +464,31 @@ export function createDispatchRuntime({
     let unresolvedFork = false;
     let resumeConflict = false;
     let timedOut = false;
+    let promptRejection: { code: number; reason: string } | undefined;
+    let pendingPromptWrite: Promise<void> | undefined;
+    let pendingTerminalWrite: Promise<void> | undefined;
+    function persistPromptResult(write: () => void) {
+      if (pendingPromptWrite) return;
+      // Start the bounded SQLite retry immediately, even for a long-running turn.
+      // Settlement waits for this same write and storage failures follow the existing fatal path.
+      pendingPromptWrite = retryBusy(write);
+      void pendingPromptWrite.then(notify, stopAfterStorageFailure);
+    }
+    async function flushPromptEvidence() {
+      // The fatal shutdown also waits for this execution before closing SQLite.
+      // Drain both writes even if one has already failed.
+      const results = await Promise.allSettled([pendingPromptWrite, pendingTerminalWrite]);
+      for (const write of results) {
+        if (write.status === "rejected") throw write.reason;
+      }
+    }
+    function finishInteractions() {
+      accepting = false;
+      current.turnHandle = undefined;
+      current.stopController = undefined;
+      current.approval?.settle("cancel");
+      current.elicitation?.settle({ action: "cancel" });
+    }
     let reviewing = false;
     let fingerprintCwd: string | undefined;
     let reviewDirectories: readonly string[] | undefined;
@@ -386,7 +541,8 @@ export function createDispatchRuntime({
       };
       const tool = config.tools.find(tool => tool.id === assignment.toolId);
       if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
-      if (tool.id === "codex" && config.codexGracefulStop === true && execute === runTool) {
+      if (execute === runTool && (tool.id === "codex" && config.codexGracefulStop === true ||
+          tool.id === "claude" && config.claudeGracefulStop === true && tool.acpVersion !== 1)) {
         current.gracefulStopController = new AbortController();
       }
       const scopes = sessionScopes(project, tool);
@@ -457,6 +613,13 @@ export function createDispatchRuntime({
       if (executionToken) await retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { executionToken }));
       result = await execute(tool, {
         toolId: tool.id,
+        assignmentId,
+        onProtocol: version => {
+          if (!accepting) return;
+          store.recordAcpVersion(assignmentId, version);
+          current.acpVersion = version;
+          reportChange();
+        },
         cwd: project.cwd, previousCwd: project.previousCwd,
         executionToken,
         additionalDirectories: readAdditionalDirectories,
@@ -496,7 +659,7 @@ export function createDispatchRuntime({
           notify();
         },
         onReady: () => { store.setRunning(assignmentId); notify(); },
-        onPromptAttempt: cwd => {
+        onPromptAttempt: (cwd, sessionId) => {
           const candidate = observedMemoryProject && (!cwd || observedMemoryProject.cwd === cwd) ? observedMemoryProject : undefined;
           const proof = verifyMemoryProject(candidate);
           sentMemoryProject = proof ? candidate : undefined;
@@ -504,7 +667,11 @@ export function createDispatchRuntime({
           if (context?.projectProof && !sentMemoryProject) {
             throw new ToolFailure(contextIdentityChanged, false, "configuring_session");
           }
-          store.recordPromptAttempt(assignmentId, proof ?? null);
+          store.recordPromptAttempt(assignmentId, proof ?? null, sessionId);
+          if (current.acpVersion === 2) {
+            current.promptStatus = "pending";
+            reportChange();
+          }
         },
         onPromptSent: observed => {
           try {
@@ -514,11 +681,39 @@ export function createDispatchRuntime({
             log.warn({ err: error, assignmentId }, "无法记录指令发送时间");
           }
         },
+        onPromptAccepted: messageId => {
+          if (!accepting || pendingPromptWrite) return;
+          const acceptedAt = new Date().toISOString();
+          persistPromptResult(() => store.recordPromptAccepted(assignmentId, messageId, acceptedAt));
+          current.promptStatus = "inserted";
+          current.promptAcceptedAt = acceptedAt;
+          reportChange();
+        },
+        onPromptRejected: (code, reason) => {
+          if (!accepting || pendingPromptWrite) return;
+          promptRejection = { code, reason };
+          persistPromptResult(() => store.recordPromptRejected(assignmentId, code, reason));
+          current.promptStatus = "rejected";
+          reportChange();
+        },
+        onPromptState: state => {
+          if (!accepting || current.promptState === state) return;
+          current.promptState = state;
+          reportChange();
+        },
         onPromptTerminal: stopReason => {
+          if (!accepting) return;
           current.turnHandle = undefined;
-          current.approval?.settle("cancel");
-          current.elicitation?.settle({ action: "cancel" });
-          recordCheckpoint({ stage: "finishing", stopReason });
+          if (current.acpVersion !== 2 || !current.stopRequested) {
+            current.approval?.settle("cancel");
+            current.elicitation?.settle({ action: "cancel" });
+          }
+          if (current.acpVersion === 2) {
+            if (!pendingTerminalWrite) {
+              pendingTerminalWrite = retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { stage: "finishing", stopReason }));
+              void pendingTerminalWrite.then(notify, stopAfterStorageFailure);
+            }
+          } else recordCheckpoint({ stage: "finishing", stopReason });
         },
         approvalPolicy: { allowPersistentOptions: config.allowPersistentToolApprovals === true },
         isApprovalAvailable: typeof approvalEnabled === "function" ? approvalEnabled : undefined,
@@ -570,6 +765,12 @@ export function createDispatchRuntime({
             reportChange();
           }
         },
+        onMessageEdit: (kind, messageId, text, replace) => {
+          if (!accepting) return;
+          const revision = current.revision;
+          editLiveMessage(current, kind, messageId, text, replace);
+          if (current.revision !== revision) notify();
+        },
         onVisibleText: (chunk, messageId) => {
           if (!accepting) return;
           const revision = current.revision;
@@ -619,8 +820,9 @@ export function createDispatchRuntime({
           reportChange();
         },
         onLiveTelemetry: sample => { if (accepting) { current.telemetry = sample; reportChange(); } },
-        onTelemetry: sample => { telemetry = sample; },
+        onTelemetry: sample => { if (accepting) telemetry = sample; },
         onResumeFailure: diagnostic => {
+          if (!accepting) return;
           resumeConflict = diagnostic.kind === "thread_active_writer" &&
             (diagnostic.method === "session/resume" || diagnostic.method === "session/load");
           console.warn(JSON.stringify({ event: "acp_resume_failed", at: new Date().toISOString(), assignmentId, ...diagnostic }));
@@ -633,27 +835,31 @@ export function createDispatchRuntime({
         result = error.delivered as typeof result;
         lingering = error.descendantIdentities;
       } else {
-        accepting = false;
-        current.turnHandle = undefined;
-        current.approval?.settle("cancel");
-        current.elicitation?.settle({ action: "cancel" });
-        current.stopController = undefined;
+        finishInteractions();
+        await flushPromptEvidence();
         const failure = error as { mayStillBeRunning?: boolean; requiresCheck?: boolean; stage?: ToolFailureStage } | null;
-        const resultUnknown = error instanceof ToolFailure && error.processCleanupConfirmed && error.requiresCheck;
-        const unconfirmed = Boolean(failure?.mayStillBeRunning || (failure?.requiresCheck && !resultUnknown));
+        const resultUnknown = !promptRejection && error instanceof ToolFailure && error.processCleanupConfirmed && error.requiresCheck;
+        const unconfirmed = Boolean(failure?.mayStillBeRunning ||
+          (failure?.requiresCheck && !(error instanceof ToolFailure && error.processCleanupConfirmed)));
         const failureStage = failure?.stage && failureStages.includes(failure.stage) ? failure.stage : undefined;
         // An accepted manual stop (202) takes precedence over a timeout or another failure that
         // raced it, as in recovery, which settles stop_requested = 1 as interrupted.
         const stopped = current.stopRequested || stopController.signal.aborted &&
           (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
         let message = error instanceof Error ? error.message : "工具执行失败";
+        if (promptRejection && !stopped) {
+          message = `工具拒绝指令（${promptRejection.code}）：${promptRejection.reason}`;
+          if (unconfirmed) message += "。暂无法确认旧执行是否完全停止";
+        }
         if (stopped) {
           message = current.stopRequested ? "已手动停止执行" : "工作机关闭时已停止执行";
           if (unconfirmed) message += "，暂无法确认旧执行是否完全停止";
         }
         if (unresolvedFork) message = error instanceof UnconfirmedExitError
           ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
-        if (resultUnknown) message += "。旧执行已停止，本轮结果未知";
+        if (resultUnknown) message += current.promptStatus === "inserted"
+          ? "。旧执行已停止，指令已加入会话，运行结果未知"
+          : current.acpVersion === 2 ? "。旧执行已停止，指令是否加入会话未知" : "。旧执行已停止，本轮结果未知";
         const outcome = await reviewOutcome();
         await retryBusy(() => {
           store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
@@ -668,11 +874,8 @@ export function createDispatchRuntime({
         return;
       }
     }
-    accepting = false;
-    current.turnHandle = undefined;
-    current.approval?.settle("cancel");
-    current.elicitation?.settle({ action: "cancel" });
-    current.stopController = undefined;
+    finishInteractions();
+    await flushPromptEvidence();
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     const outcome = await reviewOutcome(result.text);
     await retryBusy(() => {
@@ -715,8 +918,12 @@ export function createDispatchRuntime({
     if (current?.stopController && !current.stopRequested) {
       current.stopRequested = true;
       current.turnHandle = undefined;
-      current.approval?.settle("cancel");
-      current.elicitation?.settle({ action: "cancel" });
+      if (!(current.acpVersion === 2 && current.gracefulStopController)) {
+        current.approval?.settle("cancel");
+        current.elicitation?.settle({ action: "cancel" });
+      } else if (current.approval) {
+        push.cancelApproval(current.approval.notice.requestId);
+      }
       current.revision++;
       notifyTaskEvent(current.taskId);
       (current.gracefulStopController ?? current.stopController).abort();

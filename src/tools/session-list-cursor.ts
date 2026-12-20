@@ -7,6 +7,10 @@ export type SessionListCursor =
   | { stage: "hermes"; offset: number };
 
 export function encodeSessionCursor(cursor: SessionListCursor) {
+  // Keep the existing envelope for v1 and for the alias first page.
+  if (cursor.stage !== "hermes" && cursor.token === "") {
+    return `v2:empty:${cursor.stage === "aliases" ? "aliases" : cursor.mode}`;
+  }
   switch (cursor.stage) {
     case "native": return `v1:${cursor.mode}:${cursor.token}`;
     case "aliases": return `v1:aliases:${cursor.token ?? ""}`;
@@ -15,6 +19,10 @@ export function encodeSessionCursor(cursor: SessionListCursor) {
 }
 
 export function decodeSessionCursor(value: string): SessionListCursor | undefined {
+  if (value === "v2:empty:aliases") return { stage: "aliases", token: "" };
+  if (value === "v2:empty:all" || value === "v2:empty:native-cwd") {
+    return { stage: "native", mode: value === "v2:empty:all" ? "all" : "native-cwd", token: "" };
+  }
   if (value.length > sessionCursorLimit || !value.startsWith("v1:")) return;
   const separator = value.indexOf(":", 3);
   if (separator < 0) return;

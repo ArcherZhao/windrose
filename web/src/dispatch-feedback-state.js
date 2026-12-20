@@ -1,3 +1,24 @@
+const stageLabels = {
+  starting: "启动工具",
+  creating_session: "准备新会话",
+  resuming_session: "恢复会话",
+  running: "执行中",
+  finishing: "正在收尾",
+};
+
+export function dispatchStageLabel(feedback) {
+  if (feedback.stopRequested) return "正在停止";
+  if (feedback.acpVersion === 2 && feedback.stage === "running") {
+    if (feedback.promptState === "requires_action") return "等待操作";
+    if (feedback.promptState === "running") return "执行中";
+    if (feedback.promptState === "unknown") return "运行状态未知";
+    if (feedback.promptStatus === "rejected") return "正在收尾";
+    if (feedback.promptStatus === "inserted") return "等待执行";
+    return "等待插入确认";
+  }
+  return stageLabels[feedback.stage] ?? "执行中";
+}
+
 function reconcileTelemetry(previous, telemetry) {
   if (!previous || !telemetry) return telemetry;
   const { context, sessionSettings } = telemetry;
@@ -45,7 +66,9 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   if (sameAssignment && sameActivity && telemetry === previous.telemetry && !previous.stale && previous.revision === live.revision &&
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&
     previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
-    previous.canSteer === live.canSteer &&
+    previous.canSteer === live.canSteer && previous.acpVersion === live.acpVersion &&
+    previous.promptStatus === live.promptStatus && previous.promptState === live.promptState &&
+    previous.promptAcceptedAt === live.promptAcceptedAt &&
     previous.approval?.requestId === approval?.requestId &&
     previous.elicitation?.requestId === elicitation?.requestId &&
     sameParts && (live.parts === undefined || previous.parts !== undefined) &&

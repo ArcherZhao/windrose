@@ -726,6 +726,9 @@ export class Store {
           o.model_id AS modelId, o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions,
           o.composer_settings AS composerSettings,
           o.timeout_ms AS timeoutMs, a.client_submitted_at AS clientSubmittedAt, a.prompt_sent_at AS promptSentAt,
+          a.acp_version AS acpVersion, a.prompt_session_id AS promptSessionId,
+          a.prompt_message_id AS promptMessageId, a.prompt_accepted_at AS promptAcceptedAt,
+          a.prompt_rejected_code AS promptRejectedCode, a.prompt_rejected_reason AS promptRejectedReason,
           m.finished_at AS finishedAt, m.telemetry,
           ${compact ? "NULL" : "m.delivery_evidence"} AS deliveryEvidence,
           m.failure_stage AS failureStage, m.resume_conflict AS resumeConflict,
@@ -762,6 +765,8 @@ export class Store {
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null; composerSettings: 0 | 1 | null;
         timeoutMs: number | null; clientSubmittedAt: string | null; promptSentAt: string | null;
+        acpVersion: 1 | 2 | null; promptSessionId: string | null; promptMessageId: string | null;
+        promptAcceptedAt: string | null; promptRejectedCode: number | null; promptRejectedReason: string | null;
         finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
         failureStage: ToolFailureStage | null; resumeConflict: 0 | 1 | null;
         imageName: string | null; imageMimeType: ImageSummary["mimeType"] | null; imageByteLength: number | null;
@@ -790,7 +795,8 @@ export class Store {
           resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext,
           failureStage, resumeConflict, forkFromAssignmentId, cursorId, forkCursorId, sessionScope, checkpointUpdatedAt, checkpointStage,
-          checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson, ...item }, index) => {
+          checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson,
+          acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason, ...item }, index) => {
           const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
             ? forkAccess?.(item.toolId) : undefined;
           const recovery = toolFork
@@ -806,6 +812,11 @@ export class Store {
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           return {
             ...item, ...(hasContext ? { hasContext: true } : {}),
+            ...(acpVersion ? { acpVersion } : {}),
+            ...(promptSessionId !== null ? { promptSessionId } : {}),
+            ...(promptMessageId !== null ? { promptMessageId } : {}),
+            ...(promptAcceptedAt !== null ? { promptAcceptedAt } : {}),
+            ...(promptRejectedCode !== null ? { promptRejectedCode, promptRejectedReason } : {}),
             ...(cursorId ? { cursorId } : {}),
             ...(forkCursorId ? { forkCursorId } : {}),
             ...(canCursorFork ? { canCursorFork: true } : {}),
@@ -1678,6 +1689,10 @@ export class Store {
 
   setPid(id: string, pid: number, rootIdentity?: ManagedProcess) {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.setPid(id, pid, rootIdentity));
+    this.db.prepare(`UPDATE assignment_execution_checkpoints SET root_identity = NULL, observed_processes = NULL
+      WHERE assignment_id = ? AND EXISTS (
+        SELECT 1 FROM assignments WHERE id = ? AND state = 'starting' AND pid IS NOT NULL
+      )`).run(id, id);
     this.db.prepare("UPDATE assignments SET pid = ? WHERE id = ? AND state = 'starting'").run(pid, id);
     if (rootIdentity) this.recordExecutionCheckpoint(id, { rootIdentity });
   }
@@ -1711,16 +1726,35 @@ export class Store {
       WHERE assignment_memory_projects.project_identity IS NOT excluded.project_identity`).run(proof, id);
   }
 
-  recordPromptAttempt(id: string, projectIdentity?: ProjectIdentity | null) {
+  recordAcpVersion(id: string, version: 1 | 2) {
+    this.db.prepare("UPDATE assignments SET acp_version = ? WHERE id = ? AND state IN ('starting','running')").run(version, id);
+  }
+
+  recordPromptAttempt(id: string, projectIdentity?: ProjectIdentity | null, sessionId?: string) {
     writeTransaction(this.db, () => {
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       this.recordExecutionCheckpoint(id, { stage: "running", promptAttempted: true });
+      if (sessionId !== undefined) {
+        this.db.prepare("UPDATE assignments SET prompt_session_id = ? WHERE id = ? AND acp_version = 2 AND prompt_session_id IS NULL").run(sessionId, id);
+      }
       this.db.prepare(`UPDATE assignment_contexts SET prompt_attempted_at = ?,
           prompt_attempt_order = (SELECT coalesce(max(prompt_attempt_order), 0) + 1 FROM assignment_contexts)
         WHERE assignment_id = ? AND prompt_attempted_at IS NULL
           AND EXISTS (SELECT 1 FROM assignments WHERE id = ? AND state IN ('starting', 'running'))`)
         .run(new Date().toISOString(), id, id);
     });
+  }
+
+  recordPromptAccepted(id: string, messageId: string, acceptedAt = new Date().toISOString()) {
+    this.db.prepare(`UPDATE assignments SET prompt_message_id = ?, prompt_accepted_at = ?
+      WHERE id = ? AND acp_version = 2 AND prompt_session_id IS NOT NULL
+        AND prompt_accepted_at IS NULL AND prompt_rejected_code IS NULL`).run(messageId, acceptedAt, id);
+  }
+
+  recordPromptRejected(id: string, code: number, reason: string) {
+    this.db.prepare(`UPDATE assignments SET prompt_rejected_code = ?, prompt_rejected_reason = ?
+      WHERE id = ? AND acp_version = 2 AND prompt_session_id IS NOT NULL
+        AND prompt_accepted_at IS NULL AND prompt_rejected_code IS NULL`).run(code, reason.slice(0, 4096), id);
   }
 
   recordPromptSent(id: string, observed?: ToolTelemetry["sessionSettings"]) {
@@ -1939,6 +1973,21 @@ export class Store {
             SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
           ) THEN 'interrupted' ELSE 'failed' END, resolution = ?,
         error = CASE WHEN EXISTS (SELECT 1 FROM results WHERE assignment_id = assignments.id) THEN NULL
+          WHEN acp_version = 2 AND EXISTS (
+            SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
+          ) THEN '已手动停止执行'
+          WHEN acp_version = 2 AND prompt_rejected_code IS NOT NULL THEN
+            printf('工具拒绝指令（%d）：%s', prompt_rejected_code, coalesce(prompt_rejected_reason, ''))
+          WHEN acp_version = 2 AND prompt_accepted_at IS NOT NULL AND (
+            SELECT stop_reason FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id
+          ) IN ('end_turn', 'cancelled', 'max_tokens', 'max_turn_requests', 'refusal', 'error') THEN
+            printf('旧执行已停止，指令已加入会话，工具已结束（%s），未保存交付结果',
+              (SELECT stop_reason FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id))
+          WHEN acp_version = 2 AND prompt_accepted_at IS NOT NULL THEN '旧执行已停止，指令已加入会话，运行结果未知'
+          WHEN acp_version = 2 AND prompt_session_id IS NULL AND prompt_sent_at IS NULL AND EXISTS (
+            SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND coalesce(prompt_attempted, 0) = 0
+          ) THEN '旧执行已停止，尚未发送指令'
+          WHEN acp_version = 2 THEN '旧执行已停止，指令是否加入会话未知'
           ELSE '旧执行已停止，本轮结果未知' END
         WHERE id = ? AND state = 'needs_check' AND (? IS NOT NULL OR ? IS NOT NULL) AND
           (SELECT execution_token FROM assignment_execution_checkpoints WHERE assignment_id = ?) IS ?

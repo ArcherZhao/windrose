@@ -1,12 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-const stageLabels = {
-  starting: "启动工具",
-  creating_session: "准备新会话",
-  resuming_session: "恢复会话",
-  running: "执行中",
-  finishing: "正在收尾",
-};
+import { dispatchStageLabel } from "./dispatch-feedback-state.js";
 
 export function createDispatchFeedback() {
   let snapshot = new Map();
@@ -75,7 +69,9 @@ export function DispatchStage({ store, taskId, assignmentId, fallback }) {
   if (!feedback) return fallback;
   return <span className="dispatch-stage">
     <Elapsed feedback={feedback} />
-    <span className="badge running" role="status">{stageLabels[feedback.stage] ?? "执行中"}</span>
+    {feedback.promptStatus === "rejected" && <span className="muted">指令被拒绝</span>}
+    {feedback.promptStatus === "inserted" && <span className="muted">指令已加入会话</span>}
+    <span className="badge running" role="status">{dispatchStageLabel(feedback)}</span>
   </span>;
 }
 

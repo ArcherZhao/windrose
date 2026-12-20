@@ -1,13 +1,13 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
-import { methods, RequestError, type AgentCapabilities, type client } from "@agentclientprotocol/sdk";
+import { methods, RequestError, type AgentCapabilities } from "@agentclientprotocol/sdk";
 import { hermesPageSize, readHermesSessions, readRecentHermesSessionDirectories } from "./hermes-sessions.ts";
 import { encodeSessionCursor, nativeSessionCursorLimit, type SessionListCursor } from "./session-list-cursor.ts";
 import { ToolFailure } from "./tool-failure.ts";
 import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "./working-directory.ts";
 
-type Agent = Pick<ReturnType<ReturnType<typeof client>["connect"]>["agent"], "request">;
-type SessionQueryState = { finishing: boolean; needsInteraction: boolean; hermesDatabase?: string };
+type Agent = Pick<import("./acp-protocol.ts").Agent, "request">;
+type SessionQueryState = { protocolVersion?: 1 | 2; finishing: boolean; needsInteraction: boolean; hermesDatabase?: string };
 
 export type SessionLookupProgress = {
   method: "session/list" | "session/resume" | "session/load" | "session/fork" | null;
@@ -60,16 +60,16 @@ function scopedSessions(sessions: {
     }));
 }
 
-async function sessionPage(agent: Agent, cwd: string, previousCwd: string | undefined, cursor?: string,
+async function sessionPage(agent: Agent, execution: SessionQueryState, cwd: string, previousCwd: string | undefined, cursor?: string,
   mode: "all" | "native-cwd" | "aliases" = "all", previouslyDelivered = false,
   request?: { signal: AbortSignal; listCwd?: string }) {
   const { sessions, nextCursor } = await agent.request(methods.agent.session.list, {
-    ...(cursor ? { cursor } : {}), ...(mode === "native-cwd" ? { cwd: request?.listCwd ?? cwd } : {}),
+    ...(cursor !== undefined ? { cursor } : {}), ...(mode === "native-cwd" ? { cwd: request?.listCwd ?? cwd } : {}),
   }, request ? { cancellationSignal: request.signal, stopWaitingOnCancel: true } : undefined);
   const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, previouslyDelivered);
   return {
     sessions: scopedSessions(sessions, directory => (mode !== "aliases" || directory !== cwd) && matchesDirectory(directory)),
-    nextCursor: nextCursor || undefined,
+    nextCursor: execution.protocolVersion === 2 ? (nextCursor ?? undefined) : nextCursor || undefined,
   };
 }
 
@@ -82,10 +82,11 @@ function validateNativeSessionCursor(nextCursor?: string) {
   return nextCursor;
 }
 
-async function aliasSessionPage(agent: Agent, cwd: string, cursor?: string) {
-  const page = await sessionPage(agent, cwd, undefined, cursor, "aliases");
+async function aliasSessionPage(agent: Agent, execution: SessionQueryState, cwd: string, cursor?: string) {
+  const page = await sessionPage(agent, execution, cwd, undefined, cursor, "aliases");
   const token = validateNativeSessionCursor(page.nextCursor);
-  return { ...page, nextCursor: token ? encodeSessionCursor({ stage: "aliases", token }) : undefined };
+  if (token !== undefined && token === cursor) throw new ToolFailure("工具返回了重复的会话分页");
+  return { ...page, nextCursor: token !== undefined ? encodeSessionCursor({ stage: "aliases", token }) : undefined };
 }
 
 export async function discoverSessionDirectories(agent: Agent, capabilities: AgentCapabilities,
@@ -114,13 +115,13 @@ export async function discoverSessionDirectories(agent: Agent, capabilities: Age
 
   for (let page = 0; page < pageLimit; page++) {
     const pagingBudget = Math.floor(pagingDeadline - performance.now());
-    if (cursor && pagingBudget <= 0) {
+    if (cursor !== undefined && pagingBudget <= 0) {
       truncated = true;
       break;
     }
     // Leave room before the total deadline so a slow later page cannot discard earlier results.
-    const signal = cursor ? AbortSignal.timeout(pagingBudget) : undefined;
-    const result = await agent.request(methods.agent.session.list, cursor ? { cursor } : {},
+    const signal = cursor !== undefined ? AbortSignal.timeout(pagingBudget) : undefined;
+    const result = await agent.request(methods.agent.session.list, cursor !== undefined ? { cursor } : {},
       signal ? { cancellationSignal: signal, stopWaitingOnCancel: true } : undefined).catch(error => {
       if (signal?.aborted) return null;
       throw error;
@@ -135,7 +136,7 @@ export async function discoverSessionDirectories(agent: Agent, capabilities: Age
     add(sessions.slice(0, remaining));
     truncated ||= sessions.length > remaining;
     remaining -= Math.min(sessions.length, remaining);
-    if (!nextCursor) break;
+    if (nextCursor == null || (execution.protocolVersion !== 2 && !nextCursor)) break;
     if (!remaining || page + 1 === pageLimit || cursors.has(nextCursor) || nextCursor.length > nativeSessionCursorLimit) {
       truncated = true;
       break;
@@ -179,7 +180,7 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   const searchAliases = cwd === options.cwd && !activePreviousCwd(cwd, previousCwd);
   if (cursor?.stage === "aliases") {
     if (!searchAliases) throw new ToolFailure("当前项目目录配置已变更，请重新打开会话列表");
-    const page = await aliasSessionPage(agent, cwd, cursor.token);
+    const page = await aliasSessionPage(agent, execution, cwd, cursor.token);
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     return page;
   }
@@ -190,10 +191,11 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   }
   const mode = searchAliases ? "native-cwd" : "all";
   if (cursor && cursor.mode !== mode) throw new ToolFailure("当前项目目录配置已变更，请重新打开会话列表");
-  const page = await sessionPage(agent, cwd, previousCwd, cursor?.token, mode);
+  const page = await sessionPage(agent, execution, cwd, previousCwd, cursor?.token, mode);
   if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
   const token = validateNativeSessionCursor(page.nextCursor);
-  if (token) return { ...page, nextCursor: encodeSessionCursor({ stage: "native", mode, token }) };
+  if (token !== undefined && token === cursor?.token) throw new ToolFailure("工具返回了重复的会话分页");
+  if (token !== undefined) return { ...page, nextCursor: encodeSessionCursor({ stage: "native", mode, token }) };
   if (execution.hermesDatabase) {
     const supplemental = hermesSessionPage(execution.hermesDatabase, cwd, previousCwd, 0);
     const listed = new Set(page.sessions.map(session => session.sessionId));
@@ -202,7 +204,7 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   }
   if (!searchAliases || page.nextCursor) return page;
   if (page.sessions.length || cursor) return { ...page, nextCursor: startAliasPages };
-  const aliases = await aliasSessionPage(agent, cwd);
+  const aliases = await aliasSessionPage(agent, execution, cwd);
   if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
   return aliases;
 }
@@ -227,7 +229,7 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
         progress.lookupScope = listCwd === cwd ? "project" : listCwd ? "previous_project" : "global";
         progress.methodStartedAt = performance.now();
       }
-      const page = await sessionPage(agent, cwd, previousCwd, cursor, listCwd ? "native-cwd" : "all",
+      const page = await sessionPage(agent, execution, cwd, previousCwd, cursor, listCwd ? "native-cwd" : "all",
         resume.previouslyDelivered, { signal, listCwd })
         .catch(error => {
           if (signal.aborted) {
@@ -244,7 +246,7 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
       if (!page) return;
       if (page.sessions.some(item => item.sessionId === resume.sessionId)) return true;
       cursor = validateNativeSessionCursor(page.nextCursor);
-      if (!cursor) return false;
+      if (cursor === undefined) return false;
       if (cursors.has(cursor)) throw new ToolFailure("工具返回了重复的会话分页");
       cursors.add(cursor);
     }

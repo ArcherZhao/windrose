@@ -78,3 +78,52 @@ export function observePromptUsage(sample: ToolTelemetry, response: PromptRespon
   else if (agentName === "@agentclientprotocol/codex-acp" || agentName === "codex-acp") sample.tokenScope = "turn";
   else sample.tokenScope = "unknown";
 }
+
+/** v2 usage updates patch each field independently. Keep partial context only in memory. */
+export function trackV2Usage(sample: ToolTelemetry) {
+  let used = sample.context?.used;
+  let size = sample.context?.size;
+  let context = sample.context;
+  let contextInvalidated = sample.contextInvalidated;
+  let modelId = sample.sessionSettings?.modelId;
+  return (update: { used?: number | null; size?: number | null; cost?: { amount: number; currency: string } | null }) => {
+    if (context !== sample.context || contextInvalidated !== sample.contextInvalidated ||
+      modelId !== sample.sessionSettings?.modelId) {
+      used = sample.context?.used;
+      size = sample.context?.size;
+    }
+    if (update.used === null) used = undefined;
+    else if (tokenCount(update.used)) used = update.used;
+    if (update.size === null) size = undefined;
+    else if (tokenCount(update.size) && update.size > 0) size = update.size;
+    if (used !== undefined && size !== undefined) {
+      if (sample.context?.used !== used || sample.context?.size !== size) sample.context = { used, size };
+      delete sample.contextInvalidated;
+    } else if (sample.context || update.used === null || update.size === null) {
+      delete sample.context;
+      sample.contextInvalidated = true;
+    }
+    context = sample.context;
+    contextInvalidated = sample.contextInvalidated;
+    modelId = sample.sessionSettings?.modelId;
+    const cost = update.cost;
+    if (cost === null) delete sample.cost;
+    else if (cost && typeof cost.amount === "number" && Number.isFinite(cost.amount) && cost.amount >= 0 &&
+      typeof cost.currency === "string" && /^(?:[A-Z]{3}|credits)$/.test(cost.currency)) {
+      sample.cost = { amount: cost.amount, currency: cost.currency, scope: "session" };
+    }
+  };
+}
+
+/** Called only for the resolved foreground turn, never for repeated idle snapshots. */
+export function observeV2PromptUsage(sample: ToolTelemetry, usage: unknown) {
+  if (!usage || typeof usage !== "object") return;
+  const tokens: NonNullable<ToolTelemetry["tokens"]> = {};
+  for (const field of tokenFields) {
+    const count = (usage as Record<string, unknown>)[field];
+    if (tokenCount(count)) tokens[field] = count;
+  }
+  if (!Object.keys(tokens).length) return;
+  sample.tokens = tokens;
+  sample.tokenScope = "turn";
+}

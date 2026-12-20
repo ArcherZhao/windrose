@@ -89,6 +89,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
           <MessageFooter className="message-meta message-sent muted">
             {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
             {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
+            {item.promptAcceptedAt && <Timestamp label="加入会话于" value={item.promptAcceptedAt} />}
             {item.instruction && <ReplyAction icon={Copy} label="复制本轮指令" onClick={() => onCopyText(item.instruction)} />}
           </MessageFooter>
         </MessageContent>

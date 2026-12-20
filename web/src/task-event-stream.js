@@ -9,13 +9,21 @@ const isActivity = value => isRecord(value) && typeof value.kind === "string" &&
   typeof value.status === "string" && typeof value.at === "string";
 const isPart = part => isRecord(part) && typeof part.id === "string" &&
   (part.type === "text" && typeof part.messageId === "string" && typeof part.text === "string" ||
-    part.type === "data-activity" && isActivity(part.data));
+    part.type === "data-activity" && isActivity(part.data) ||
+    part.type === "data-thought" && isRecord(part.data) && typeof part.data.text === "string" ||
+    part.type === "data-notice" && isRecord(part.data) && typeof part.data.title === "string" ||
+    part.type === "data-compaction" && isRecord(part.data) && typeof part.data.compactionId === "string" ||
+    part.type === "data-steer" && isRecord(part.data) && typeof part.data.text === "string");
 const isAssignment = entry => isRecord(entry) && typeof entry.assignmentId === "string" &&
   typeof entry.stage === "string" && typeof entry.serverTime === "string" && typeof entry.startedAt === "string" &&
   Number.isSafeInteger(entry.revision) && entry.revision >= 0 && typeof entry.truncated === "boolean" &&
   (entry.partsRevision === undefined || Number.isSafeInteger(entry.partsRevision) && entry.partsRevision >= 0) &&
   (entry.preview === undefined || typeof entry.preview === "string") &&
   (entry.stopRequested === undefined || typeof entry.stopRequested === "boolean") &&
+  (entry.acpVersion === undefined || [1, 2].includes(entry.acpVersion)) &&
+  (entry.promptStatus === undefined || ["pending", "inserted", "rejected"].includes(entry.promptStatus)) &&
+  (entry.promptState === undefined || typeof entry.promptState === "string") &&
+  (entry.promptAcceptedAt === undefined || typeof entry.promptAcceptedAt === "string") &&
   (entry.activity === undefined || isActivity(entry.activity)) &&
   (entry.telemetry === undefined || isRecord(entry.telemetry)) &&
   (entry.parts === undefined || Array.isArray(entry.parts) && entry.parts.every(isPart));

@@ -1,6 +1,15 @@
 import type { SessionUpdate, ToolCallStatus, ToolKind } from "@agentclientprotocol/sdk";
 
-export type ToolActivity = { id?: string; kind: ToolKind; status: ToolCallStatus; at: string };
+export type ToolActivity = { id?: string; kind: ToolKind; status: ToolCallStatus | "paused" | "cancelled"; at: string };
+
+export function v2ToolActivity(id: string, kind: unknown, status: unknown): ToolActivity {
+  return {
+    id, kind: typeof kind === "string" && toolKinds.has(kind as ToolKind) ? kind as ToolKind : "other",
+    status: status === "paused" || status === "cancelled" || typeof status === "string" && toolStatuses.has(status as ToolCallStatus)
+      ? status as ToolActivity["status"] : "pending",
+    at: new Date().toISOString(),
+  };
+}
 
 const toolKinds = new Set<ToolKind>(["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "switch_mode", "other"]);
 const toolStatuses = new Set<ToolCallStatus>(["pending", "in_progress", "completed", "failed"]);

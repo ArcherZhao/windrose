@@ -131,7 +131,7 @@ function fakeTool(scenario: "normal" | "truncated" | "permission" | "permission_
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
 }
 
 const options = { cwd: process.cwd(), prompt: "Say hello\n\nKeep it short.", timeoutMs: 2_000 };
@@ -175,7 +175,7 @@ function codexApprovalFixture(mode: "allow" | "disabled" | "unknown-range" | "st
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
 }
 
 test("锁定 Codex ACP 原样校验许可请求，允许一次后同轮完成", async () => {
@@ -303,7 +303,7 @@ function editFixtureTool(interrupt: boolean) {
       await reply({stopReason:fixture.stopReason});
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
 }
 
 test("用真实 Codex ACP 样本报告无正文期间的工具活动与部分状态更新", async () => {
@@ -428,7 +428,7 @@ function resumableTool(scenario: "load" | "resume" | "rejected" | "active_writer
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
 }
 
 test("列出项目匹配会话、保留分页，并验证所选会话的目录", async () => {
@@ -486,7 +486,7 @@ function workspaceTool(sessionCapabilities: object, loadSession = false) {
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
 }
 
 test("ACP 会话携带主目录和声明支持的完整额外目录列表", async () => {
@@ -579,7 +579,7 @@ test("仅显式旧目录或仍同属原项目的已交付派发可恢复符号�
         }
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script,
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script,
       cwd, linked, other, join(ancestorLink, "child")] };
     const linkedOptions = { ...options, cwd: linked };
     const movedOptions = { ...options, cwd, previousCwd: linked };
@@ -666,7 +666,7 @@ test("迁移项目先定向查找当前和旧目录，旧目录不可查询时�
       }
     `;
     for (const [sessionId, previousCwd] of [["canonical", alias], ["linked", alias], ["moved", missing]]) {
-      const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, cwd, alias, missing, sessionId] };
+      const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, cwd, alias, missing, sessionId] };
       assert.deepEqual(await runTool(tool, {
         ...options, cwd, previousCwd, resume: { sessionId, requireListed: true },
       }), { sessionId, text: sessionId });
@@ -717,7 +717,7 @@ function resumeLookupFixture(scenario: "cold" | "paged" | "stalled", previousCwd
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script, scenario, previousCwd, log, agentName] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, scenario, previousCwd, log, agentName] };
 }
 
 test("Codex 准备总时限为 4 秒时仍能全局查找旧项目会话并续聊", async () => {
@@ -786,7 +786,7 @@ test("恢复会话时限制全局分页和单次查询时间", async () => {
     `;
     for (const scenario of ["paged", "stalled"]) {
       const log = join(root, scenario);
-      const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, scenario] };
+      const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log, scenario] };
       const diagnostics: ResumeFailureDiagnostic[] = [];
       await assert.rejects(runTool(tool, {
         ...options, timeoutMs: 5000, resume: { sessionId: "missing", requireListed: true },
@@ -827,7 +827,7 @@ test("项目发现对每种原始路径只读取一次，并合并同目录别�
         });
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, cwd, alias, missing] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, cwd, alias, missing] };
     const native = realpathSync.native;
     const calls = t.mock.method(realpathSync, "native", (...args: Parameters<typeof native>) => native(...args)).mock;
     assert.deepEqual(await discoverToolDirectories(tool, options), {
@@ -1142,7 +1142,7 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
       }
     }
   `;
-  return { command: process.execPath, args: ["--input-type=module", "-e", script, mode, log ?? ""] };
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, mode, log ?? ""] };
 }
 
 test("读取分组模型和模型对应的推理强度，关闭空会话且不发送任务", async () => {
@@ -1203,13 +1203,15 @@ for await (const line of createInterface({input:process.stdin})) {
 `;
     writeFileSync(bin, script, { mode: 0o755 });
     const tool = {
-      command: bin,
+      acpVersion: 1 as const, command: bin,
       args: ["acp", "--patch", "existing.yml", "--", "inner-option"],
       env: { DSH_FIXTURE_STORAGE: storage, DSH_FIXTURE_LOG: log },
     };
-    const settings = await readToolSettings(tool, { ...options, cwd: directory });
+    // macOS may spend several seconds checking the freshly created executable.
+    const probeOptions = { ...options, cwd: directory, timeoutMs: 5000 };
+    const settings = await readToolSettings(tool, probeOptions);
     assert.equal(settings.model?.currentValue, "demo");
-    assert.deepEqual((await listToolSessions(tool, { ...options, cwd: directory })).sessions, []);
+    assert.deepEqual((await listToolSessions(tool, probeOptions)).sessions, []);
     const call = JSON.parse(readFileSync(log, "utf8"));
     assert.equal(call.cwd, directory);
     assert.deepEqual(call.args, ["acp", "--patch", "existing.yml", "--patch", call.patch, "--", "inner-option"]);
@@ -1607,7 +1609,7 @@ test("停止期间新发现的真实子进程仍先获得 TERM 退出机会", {
   `;
   const abort = new AbortController();
   try {
-    await assert.rejects(runTool({ command: process.execPath, args: ["-e", fixture, doneFile] }, {
+    await assert.rejects(runTool({ acpVersion: 1 as const, command: process.execPath, args: ["-e", fixture, doneFile] }, {
       ...options, signal: abort.signal, onVisibleText: () => abort.abort(),
     }), { name: "Error", message: "工具执行已中止" });
     assert.equal(readFileSync(doneFile, "utf8"), "graceful");
@@ -1663,7 +1665,7 @@ for (const scanDelay of [100, 5000]) test(`进程扫描失败或超时(${scanDel
       catch (error) { if (error.code === "ESRCH") gone = Date.now(); }
     }, 10);
     try {
-      await runTool({ command: process.execPath, args: ["-e", fixture, termFile] }, {
+      await runTool({ acpVersion: 1, command: process.execPath, args: ["-e", fixture, termFile] }, {
         cwd: process.cwd(), prompt: "stop", timeoutMs: 2000,
         signal: abort.signal, onSpawn(value) { pid = value; },
         onVisibleText() { aborted = Date.now(); abort.abort(); },
@@ -1732,7 +1734,7 @@ test("session/options 预检默认模型与已有会话时不建空会话，指�
         }
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log] };
 
     // 1. Default model preflight uses session/options without session/new or session/close.
     const defaultCatalog = await readToolSettings(tool, options);
@@ -1816,7 +1818,7 @@ test("初始 configOptions 按依赖顺序提交并跳过冗余写入，静默�
 
     // 1. Accepted initial configOptions: zero set_config_option calls needed, exact dependency order verified.
     let telemetry: ToolTelemetry | undefined;
-    const applyTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "apply"] };
+    const applyTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log, "apply"] };
     const result = await runTool(applyTool, {
       ...options,
       settings: {
@@ -1838,7 +1840,7 @@ test("初始 configOptions 按依赖顺序提交并跳过冗余写入，静默�
 
     // 2. Silently ignored initial configOptions: blocks immediately WITHOUT serial set_config_option fallback or session/prompt.
     writeFileSync(log, "");
-    const ignoreTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "silent-ignore"] };
+    const ignoreTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log, "silent-ignore"] };
     await assert.rejects(runTool(ignoreTool, {
       ...options,
       settings: { modelId: "m2", reasoningEffort: "xhigh" },
@@ -1901,7 +1903,7 @@ test("readToolHandshake 读取 ACP auth/status 与 quota/status（含标准 auth
       }
     }
   `;
-  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000, includeAccountStatus: true });
   assert.equal(handshake.sessionOptions, true);
   assert.equal(handshake.authStatus, true);
@@ -1927,7 +1929,7 @@ test("readToolHandshake 读取 ACP auth/status 与 quota/status（含标准 auth
 
 test("派发遇到 ACP -32003 额度用尽和 -32000 未认证错误时返回准确诊断与重置时间", async () => {
   const makeErrorTool = (code: number, data?: unknown) => ({
-    command: process.execPath,
+    acpVersion: 1 as const, command: process.execPath,
     args: ["--input-type=module", "-e", `
       import { createInterface } from "node:readline";
       for await (const line of createInterface({ input: process.stdin })) {
@@ -2001,7 +2003,7 @@ test("受控模式切换按工具白名单过滤高危与 plan 模式，并支�
     `;
 
     // 1. Codex exposes only safe modes (excludes agent-full-access) and rejects agent-full-access & plan.
-    const codexTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "codex"] };
+    const codexTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log, "codex"] };
     const codexCatalog = await readToolSettings(codexTool, options);
     const codexModeExtra = codexCatalog.extras.find(e => e.id === "mode");
     assert.deepEqual(codexModeExtra?.choices.map(c => c.value), ["read-only", "workspace-write", "agent"]);
@@ -2012,7 +2014,7 @@ test("受控模式切换按工具白名单过滤高危与 plan 模式，并支�
 
     // 2. Claude without category:"mode" configOption falls back to session/set_mode, gates plan behind allowPlanMode, and excludes bypassPermissions.
     writeFileSync(log, "");
-    const claudeTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "claude-modes-only"] };
+    const claudeTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log, "claude-modes-only"] };
     const claudeCatalogNoApproval = await readToolSettings(claudeTool, options);
     assert.deepEqual(claudeCatalogNoApproval.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "acceptEdits", "auto"]);
     await assert.rejects(runTool(claudeTool, { ...options, settings: { sessionOptions: { mode: "plan" } } }),
@@ -2033,7 +2035,7 @@ test("受控模式切换按工具白名单过滤高危与 plan 模式，并支�
       /所选会话选项在当前工具中不可用/);
 
     // 3. Antigravity gates plan behind allowPlanMode as well.
-    const agyTool = { command: process.execPath, args: ["--input-type=module", "-e", script, log, "antigravity"] };
+    const agyTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log, "antigravity"] };
     const agyCatalogNoApproval = await readToolSettings(agyTool, options);
     assert.deepEqual(agyCatalogNoApproval.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["default", "accept-edits", "auto"]);
     const agyCatalogWithApproval = await readToolSettings(agyTool, { ...options, allowPlanMode: true });
@@ -2076,7 +2078,7 @@ test("按需声明 notices/compaction 能力并消费思考、自动标题、命
         }
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, capFile] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, capFile] };
 
     // Without onNotice/onCompaction, clientCapabilities stays empty {}.
     await runTool(tool, options);
@@ -2142,7 +2144,7 @@ test("readToolHandshake 动态重算状态预算，auth/status 卡住不拖垮�
       }
     }
   `;
-  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 1400, includeAccountStatus: true });
   assert.equal(handshake.version, "2.16.1");
   assert.equal(handshake.accountSections?.find(s => s.title === "ACP 账户额度")?.state, "available");
@@ -2180,7 +2182,7 @@ test("同时返回 configOptions 与 modes 时，轮次中的 current_mode_updat
       }
     }
   `;
-  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const liveModes: (string | undefined)[] = [];
   let finalTelemetry: ToolTelemetry | undefined;
   await runTool(tool, {
@@ -2231,7 +2233,7 @@ test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex coll
         }
       }
     `;
-    const claudeTool = { command: process.execPath, args: ["--input-type=module", "-e", claudeScript, log] };
+    const claudeTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", claudeScript, log] };
     const result = await runTool(claudeTool, { ...options, settings: { modelId: "opus", reasoningEffort: "high" } });
     assert.deepEqual(result, { text: "opus/high", sessionId: "c-s" });
     const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
@@ -2265,7 +2267,7 @@ test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex coll
         }
       }
     `;
-    const codexTool = { command: process.execPath, args: ["--input-type=module", "-e", codexScript] };
+    const codexTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", codexScript] };
     const catalogNoApproval = await readToolSettings(codexTool, options);
     assert.deepEqual(catalogNoApproval.extras.find(e => e.id === "collaboration_mode")?.choices.map(c => c.value), ["default"]);
     await assert.rejects(runTool(codexTool, {
@@ -2317,7 +2319,7 @@ test("建会阶段发出的 available_commands_update 与 session_info_update �
       }
     }
   `;
-  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const titles: string[] = [];
   let commands: AvailableCommandSummary[] = [];
   const res = await runTool(tool, {
@@ -2332,7 +2334,7 @@ test("建会阶段发出的 available_commands_update 与 session_info_update �
 
 test("/compact 仅返回压缩完成与摘要流（无正文）时正常交付，且运行期消费 quota/status_update", async () => {
   const makeCompactTool = (withSummary: boolean) => ({
-    command: process.execPath,
+    acpVersion: 1 as const, command: process.execPath,
     args: ["--input-type=module", "-e", `
       import { createInterface } from "node:readline";
       for await (const line of createInterface({ input: process.stdin })) {
@@ -2391,7 +2393,7 @@ test("/compact 仅返回压缩完成与摘要流（无正文）时正常交付�
 
   // Explicit null on compaction_update.summary / error clears previously observed values.
   const clearTool = {
-    command: process.execPath,
+    acpVersion: 1 as const, command: process.execPath,
     args: ["--input-type=module", "-e", `
       import { createInterface } from "node:readline";
       for await (const line of createInterface({ input: process.stdin })) {
@@ -2433,7 +2435,7 @@ test("已过期重置窗口的耗尽池不再误报账户耗尽，工具中心�
       });
     }
   `;
-  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000, includeAccountStatus: true });
   assert.equal(handshake.accountSummary?.quotaExhausted, false);
   assert.equal(handshake.accountSummary?.quotaResetsAt, undefined);
@@ -2463,7 +2465,7 @@ test("已过期重置窗口的耗尽池不再误报账户耗尽，工具中心�
     }
   `;
   const multi = await readToolHandshake(
-    { command: process.execPath, args: ["--input-type=module", "-e", multiScript] },
+    { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", multiScript] },
     { cwd: process.cwd(), timeoutMs: 5000, includeAccountStatus: true },
   );
   assert.equal(multi.accountSummary?.quotaExhausted, true);
@@ -2496,7 +2498,7 @@ test("readToolSettings 传入 sessionId 且命中会话当前模型时不建空�
         else if (method === "session/close") reply({});
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log] };
     // Matching session model returns directly from session/options without session/new.
     const same = await readToolSettings(tool, { ...options, sessionId: "s-active", modelId: "m-session" });
     assert.equal(same.model?.currentValue, "m-session");
@@ -2544,7 +2546,7 @@ test("Codex 历史 fast-mode=on 在初始 configOptions 中提前归一化为 fa
         }
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log] };
     await runTool(tool, { ...options, toolId: "codex", settings: { composerSettings: true, sessionOptions: { "fast-mode": "on" } } });
     const entries = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line));
     const sessionNew = entries.find(entry => entry.method === "session/new");
@@ -2595,7 +2597,7 @@ test("Phase 2：握手识别 _meta.steering，运行中句柄固定携带 idleBe
       }
     }
   `;
-  const tool = { command: process.execPath, args: ["--input-type=module", "-e", script] };
+  const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000 });
   assert.equal(handshake.steering, true);
 
@@ -2715,7 +2717,7 @@ test("Phase 2：按 optionId 精准回传计划审批、按需声明 elicitation
         }
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, log] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, log] };
     const seenApprovalOptions: string[][] = [];
     const res = await runTool(tool, {
       ...options,
@@ -2846,7 +2848,7 @@ test("Hermes 支持 edit_approval_policy 模式切换、current_mode_update 映�
         }
       }
     `;
-    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, pidFile, envFile] };
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script, pidFile, envFile] };
 
     // 1. Read-only handshake & tool settings succeed cleanly despite boot-time detached housekeeping process,
     //    and default HERMES_DISABLE_LAZY_INSTALLS=1 when toolId is "hermes".
@@ -2863,7 +2865,7 @@ test("Hermes 支持 edit_approval_policy 模式切换、current_mode_update 映�
 
     // 2. Real turn applies edit_approval_policy, forwards edit approval with diff location, and maps current_mode_update.
     const cleanScript = script.replace('const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { detached: true, stdio: "ignore" });\n      bg.unref();\n      writeFileSync(pidFile, String(bg.pid));', "");
-    const cleanTool = { command: process.execPath, args: ["--input-type=module", "-e", cleanScript, pidFile, envFile] };
+    const cleanTool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", cleanScript, pidFile, envFile] };
     for (const [mode, policy] of [
       ["workspace_session", "workspace_session"],
       ["default", "ask"], ["accept_edits", "workspace_session"], ["dont_ask", "session"],

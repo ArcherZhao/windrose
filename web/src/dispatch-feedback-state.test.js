@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
+import { dispatchStageLabel, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -117,4 +117,19 @@ test("保留 optionId 计划审批、表单提问与运行中纠偏标记", () =
   assert.notEqual(updated, first);
   assert.equal(updated.canSteer, false);
   assert.equal(updated.elicitation, undefined);
+});
+
+test("v2 提交与活动乱序时只按实际前台状态显示执行中", () => {
+  const pending = { ...live, acpVersion: 2, promptStatus: "pending" };
+  const inserted = { ...pending, promptStatus: "inserted" };
+  assert.equal(dispatchStageLabel(live), "执行中");
+  assert.equal(dispatchStageLabel(pending), "等待插入确认");
+  assert.equal(dispatchStageLabel(inserted), "等待执行");
+  assert.equal(dispatchStageLabel({ ...inserted, promptState: "idle" }), "等待执行");
+  for (const status of [pending, inserted]) {
+    assert.equal(dispatchStageLabel({ ...status, promptState: "unknown" }), "运行状态未知");
+    assert.equal(dispatchStageLabel({ ...status, promptState: "running" }), "执行中");
+    assert.equal(dispatchStageLabel({ ...status, promptState: "requires_action" }), "等待操作");
+  }
+  assert.equal(dispatchStageLabel({ ...inserted, stopRequested: true }), "正在停止");
 });

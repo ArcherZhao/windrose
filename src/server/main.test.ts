@@ -27,7 +27,7 @@ import { UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { pairingFingerprint, pairingRevocationFile } from "../../scripts/remote-runtime.ts";
 
-const tools = ["one", "two"].map(id => ({ id, name: id, command: process.execPath, args: [] }));
+const tools = ["one", "two"].map(id => ({ id, name: id, command: process.execPath, args: [], acpVersion: 1 as const }));
 const tlsTestName = "windrose-workstation.internal";
 const openssl = promisify(execFile).bind(undefined, "openssl");
 
@@ -119,7 +119,8 @@ function remoteRequests(port: number, cert: Buffer, servername = tlsTestName) {
 }
 
 async function launch(config: ServiceConfig, options?: Parameters<typeof createApp>[1]) {
-  const app = createApp(config, options);
+  // Existing fixtures speak ACP v1. Tests exercising negotiation opt in explicitly.
+  const app = createApp({ ...config, tools: config.tools.map(tool => ({ acpVersion: 1, ...tool })) }, options);
   const host = await app.listen({ host: "127.0.0.1", port: 0 });
   return {
     host,
@@ -1614,6 +1615,8 @@ test("较早活跃派发不挡较新交付的续聊，任务摘要仍显示进�
 
 test("额度逐次读取，换号与窗口重置不混用已缓存的握手", async t => {
   const config = await fixture(t);
+  // macOS may spend several seconds checking the freshly created hermes-acp executable.
+  config.timeoutMs = 5000;
   const directory = config.projects[0].cwd;
   const command = join(directory, "hermes-acp");
   const native = join(directory, "hermes");
@@ -3076,7 +3079,7 @@ test("ACP 恢复失败时标准错误记录派发、查找取消和方法，省�
     }, "resume-failure");
     assert.equal(response.status, 201);
     const { taskId, assignmentId } = await response.json();
-    assert.equal((await readState(service, taskId, 0, "failed")).error, "工具恢复会话失败（ACP 通信失败）");
+    assert.equal((await readState(service, taskId, 0, "failed", 240)).error, "工具恢复会话失败（ACP 通信失败）");
     const entries = stderr.mock.calls.flatMap(call => call.arguments)
       .filter(value => typeof value === "string" && value.includes('"event":"acp_resume_failed"'));
     assert.equal(entries.length, 1);
@@ -4757,7 +4760,7 @@ test("只有旧环境的代理密钥时，本机照常直接访问", async t => 
 
 async function startWorkstationProcess(config: ServiceConfig, remoteEnv: NodeJS.ProcessEnv = {}) {
   const configPath = join(dirname(config.databasePath), "workstation.json");
-  await writeFile(configPath, JSON.stringify(config));
+  await writeFile(configPath, JSON.stringify({ ...config, tools: config.tools.map(tool => ({ acpVersion: 1, ...tool })) }));
   const env = { ...process.env, WINDROSE_CONFIG: configPath };
   delete env.WINDROSE_REMOTE_CONFIG;
   delete env.TESSERA_REMOTE_CONFIG;
@@ -8597,4 +8600,141 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
   assert.deepEqual(forkCursors, ["after:t1", "after:t1", "after:t1"]);
   assert.ok(prompts[5].includes("BETA_TOKEN_222"), "定点分叉失败重试后仍不得把游标后的记忆B误判为已见过");
   assert.ok(!prompts[5].includes("ALPHA_TOKEN_111"), "定点分叉失败重试后仍应继承游标前轮次的记忆A");
+});
+
+test("ACP v2 优雅停止等待请求级取消期间，总览和审批接口均不再受理原审批", { timeout: 15_000 }, async t => {
+  const config = await fixture(t);
+  config.timeoutMs = 5000;
+  const tls = await tlsFixture(config.projects[0].cwd);
+  const remote = await reservePort();
+  const proxySecret = "approval-stop-fixture-secret";
+  config.publicOrigin = "https://windrose.example.test";
+  config.remotePort = remote.port;
+  config.remoteToolApprovals = true;
+  config.codexGracefulStop = true;
+  const gate = join(config.projects[0].cwd, "cancel-gate");
+  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, acpVersion: 2,
+    args: ["--input-type=module", "-e", `
+    import { createInterface } from "node:readline";
+    import { existsSync } from "node:fs";
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    const notify = (method, params) => send({ method, params });
+    const update = update => notify("session/update", { sessionId: "s", update });
+    const state = (state, stopReason) => update({ sessionUpdate: "state_update", state, stopReason });
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 2,
+        info: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, capabilities: { session: {} } });
+      else if (method === "session/new") { reply({ sessionId: "s" }); state("idle"); }
+      else if (method === "session/prompt") {
+        state("running");
+        update({ sessionUpdate: "user_message", messageId: "u", content: params.prompt });
+        reply({ messageId: "u" });
+        state("requires_action");
+        send({ id: "approval", method: "session/request_permission", params: {
+          sessionId: "s", title: "运行 pwd", subject: { type: "tool_call", toolCall: {
+            toolCallId: "call", kind: "execute", status: "pending", rawInput: { command: "pwd", cwd: process.cwd() }
+          } }, options: [{ optionId: "allow_once", name: "允许本次", kind: "allow_once" }]
+        } });
+      } else if (method === "session/cancel") {
+        const timer = setInterval(() => {
+          if (!existsSync(process.argv[1])) return;
+          clearInterval(timer);
+          notify("$/cancel_request", { requestId: "approval" });
+          state("idle", "cancelled");
+        }, 10);
+      } else if (id !== undefined && method) reply({});
+    }
+  `, gate] }];
+  await remote.close();
+  const service = await launch(config, { remoteTls: tls, proxySecret });
+  try {
+    const secured = remoteRequests(remote.port, tls.cert);
+    const authenticated = { "x-windrose-proxy-secret": proxySecret, origin: config.publicOrigin };
+    const remoteCall = (path: string, body?: object, key?: string) => secured(path, body, key, authenticated);
+    const created = await remoteCall("/api/tasks", {
+      projectId: "test", toolId: "codex", instruction: "启动受控任务",
+    }, "approval-stop-start");
+    assert.equal(created.status, 201);
+    const { taskId, assignmentId } = await created.json();
+    const path = `/api/tasks/${taskId}/status`;
+    let approval;
+    for (let i = 0; i < 150; i++) {
+      approval = (await (await remoteCall(path)).json()).liveAssignments[0]?.approval;
+      if (approval) break;
+      await delay(20);
+    }
+    assert.ok(approval);
+    assert.equal((await (await remoteCall("/api/overview")).json()).pendingApprovals[0].requestId, approval.requestId);
+    assert.equal((await remoteCall(`/api/assignments/${assignmentId}/stop`, {}, "approval-stop-intent")).status, 202);
+    const stopping = (await (await remoteCall(path)).json()).liveAssignments[0];
+    assert.equal(stopping.stopRequested, true);
+    assert.equal(stopping.approval, undefined);
+    assert.deepEqual((await (await remoteCall("/api/overview")).json()).pendingApprovals, []);
+    assert.equal((await remoteCall(`/api/assignments/${assignmentId}/approvals/${approval.requestId}`, {
+      decision: "allow",
+    }, "approval-stop-rejected")).status, 409);
+    await writeFile(gate, "");
+    await readState(service, taskId, 0, "interrupted");
+  } finally {
+    await writeFile(gate, "");
+    await service.close();
+  }
+});
+
+test("ACP v2 插入前优雅停止不保存拒绝回执，执行错误保留插入证据和失败阶段", async t => {
+  const config = await fixture(t);
+  config.timeoutMs = 5000;
+  config.codexGracefulStop = true;
+  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, acpVersion: "auto",
+    args: ["--input-type=module", "-e", `
+    import { createInterface } from "node:readline";
+    const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+    const sessionId = crypto.randomUUID();
+    const update = update => send({ method: "session/update", params: { sessionId, update } });
+    let promptId;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => send({ id, result });
+      if (method === "initialize") reply({ protocolVersion: 2,
+        info: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, capabilities: { session: {} } });
+      else if (method === "session/new") { reply({ sessionId }); update({ sessionUpdate: "state_update", state: "idle" }); }
+      else if (method === "session/prompt") {
+        promptId = id;
+        if (params.prompt.some(block => block.text?.includes("ERROR_MARKER"))) {
+          reply({ messageId: "inserted" });
+          update({ sessionUpdate: "user_message", messageId: "inserted", content: params.prompt });
+          update({ sessionUpdate: "state_update", state: "running" });
+          update({ sessionUpdate: "state_update", state: "idle", stopReason: "error",
+            error: { code: -32603, message: "fixture failure" } });
+        }
+      } else if (method === "session/cancel") {
+        send({ id: promptId, error: { code: -32800, message: "cancelled before insertion" } });
+      } else if (id !== undefined && method) reply({});
+    }
+  `] }];
+  const service = await launch(config);
+  t.after(() => service.close());
+  const create = async (instruction: string) => {
+    const response = await service.request("/api/tasks", { projectId: "test", toolId: "codex", instruction }, instruction);
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const { taskId, assignmentId } = await create("STOP_MARKER");
+  for (let i = 0; i < 150; i++) {
+    if ((await (await service.request(`/api/tasks/${taskId}`)).json()).assignments[0].promptSentAt) break;
+    await delay(20);
+  }
+  assert.equal((await service.request(`/api/assignments/${assignmentId}/stop`, {}, "stop-before-insert")).status, 202);
+  const stopped = await readState(service, taskId, 0, "interrupted");
+  assert.ok(stopped.promptSentAt);
+  assert.equal(stopped.promptAcceptedAt, undefined);
+  assert.equal(stopped.promptRejectedCode, undefined);
+  assert.equal(stopped.error, "已手动停止执行");
+
+  const failed = await readState(service, (await create("ERROR_MARKER")).taskId, 0, "failed");
+  assert.equal(failed.promptMessageId, "inserted");
+  assert.equal(failed.failureStage, "running");
+  assert.match(failed.error, /-32603.*fixture failure/);
 });

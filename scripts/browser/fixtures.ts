@@ -215,6 +215,36 @@ export const test = base.extend<{
           await sessionDelivery.promise;
           return { text: markdownResult, messageBoundaries: [{ id: "acp:markdown", start: 0, end: markdownResult.length }] };
         }
+        if (timelineFixture && ["v2 消息修订", "v2 等待执行", "v2 前置处理拒绝"].includes(options.prompt)) {
+          options.onProtocol?.(2);
+          options.onSession?.("v2-session");
+          options.onReady?.();
+          options.onStage?.("running");
+          options.onPromptAttempt?.(options.cwd, "v2-session");
+          options.onPromptSent?.();
+          if (options.prompt === "v2 前置处理拒绝") {
+            options.onPromptState?.("running");
+            options.onPromptRejected?.(-32602, "无效指令");
+            await sessionDelivery.promise;
+            throw new Error("无效指令");
+          }
+          if (options.prompt === "v2 等待执行") {
+            options.onPromptAccepted?.("v2-user");
+            await sessionDelivery.promise;
+            options.onPromptState?.("running");
+            options.onPromptTerminal?.("end_turn");
+            return { text: "已完成", sessionId: "v2-session" };
+          }
+          options.onPromptState?.("requires_action");
+          options.onPromptAccepted?.("v2-user");
+          options.onMessageEdit?.("text", "reply", "已撤回正文", false);
+          options.onActivity?.({ id: "paused", kind: "read", status: "paused", at: new Date().toISOString() });
+          options.onActivity?.({ id: "cancelled", kind: "edit", status: "cancelled", at: new Date().toISOString() });
+          options.onMessageEdit?.("text", "reply", "修订后的正文", true);
+          await sessionDelivery.promise;
+          options.onPromptTerminal?.("end_turn");
+          return { text: "修订后的正文", sessionId: "v2-session" };
+        }
         if (options.prompt === betweenRepliesPrompt) {
           const first = "第一条正式回复。";
           const second = "第二条正式回复。";

@@ -733,7 +733,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
           ...(result.sessionOptions ? [{ label: "会话选项预检", value: "支持" }] : []),
           ...(result.authStatus ? [{ label: "ACP 认证状态", value: "支持" }] : []),
           ...(result.quotaStatus ? [{ label: "ACP 额度查询", value: "支持" }] : []),
-          ...(result.steering ? [{ label: "运行中纠偏", value: "支持" }] : []),
+          ...(result.steering ? [{ label: "运行中纠偏", value: "支持" }] : result.protocolVersion === 2
+            ? [{ label: "运行中纠偏", value: "当前 ACP v2 未启用扩展纠偏" }] : []),
           { label: "图像输入", value: result.imagePrompt ? "支持" : "未声明" },
         ] },
       };
@@ -1288,7 +1289,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     ]));
     const pendingApprovals = canApprove(request) && !query.section ? Array.from(live.values()).flatMap(current => {
       const approval = current.approval;
-      if (!approval?.active()) return [];
+      if (current.stopRequested || !approval?.active()) return [];
       const { requestId, requestedAt, expiresAt } = approval.notice;
       const { projectId, toolId, objective } = approval;
       return [{ taskId: current.taskId, assignmentId: current.assignmentId, requestId, projectId, toolId, objective,

@@ -46,6 +46,7 @@ export type ServiceConfig = {
   allowPersistentToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
+  claudeGracefulStop?: boolean;
   memory?: Partial<MemoryConfig>;
   review?: ReviewConfig;
 };
@@ -154,7 +155,7 @@ export function loadConfig(filename: string): ServiceConfig {
   if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
     throw new Error("taskEvents 必须是布尔值");
   }
-  for (const option of ["remoteToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop"] as const) {
+  for (const option of ["remoteToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
   }
   const database = text(raw.databasePath, "databasePath");
@@ -180,7 +181,11 @@ export function loadConfig(filename: string): ServiceConfig {
         Array.isArray(tool.env) || Object.values(tool.env).some(value => typeof value !== "string"))) {
       throw new Error("tool.env 必须是字符串映射");
     }
+    if (tool.acpVersion !== undefined && tool.acpVersion !== "auto" && tool.acpVersion !== 1 && tool.acpVersion !== 2) {
+      throw new Error("tool.acpVersion 必须是 auto、1 或 2");
+    }
     return {
+      ...(tool.acpVersion !== undefined ? { acpVersion: tool.acpVersion } : {}),
       id: text(tool.id, "tool.id", 128),
       name: text(tool.name, "tool.name", 256),
       command,

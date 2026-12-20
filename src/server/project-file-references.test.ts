@@ -70,7 +70,7 @@ async function fixture(t: TestContext) {
   const config: ServiceConfig = {
     port: 0, databasePath: join(directory, "workstation.sqlite"), timeoutMs: 5000,
     projects: [{ id: "project", name: "项目", cwd: project }],
-    tools: [{ id: "fixture", name: "受控 ACP 工具", command: process.execPath,
+    tools: [{ id: "fixture", name: "受控 ACP 工具", acpVersion: 1, command: process.execPath,
       args: ["--input-type=module", "-e", agent, capture, gate, ready, calls] }],
     pushNotifications: false, memory: { enabled: true, root: join(directory, "memory"), readOnly: true },
   };

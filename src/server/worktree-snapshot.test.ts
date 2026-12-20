@@ -503,3 +503,16 @@ test("旧库原有交付保留，审稿与裁决侧表变更推进任务 revisio
   assert.equal(db.prepare("SELECT evidence_kind FROM assignment_reviews WHERE assignment_id = 'review'").get()?.evidence_kind, "git");
   assert.ok(!db.prepare("PRAGMA table_info(assignment_reviews)").all().some(column => column.name === "trigger_kind"));
 });
+
+test("ACP 版本仅接受数字 1、2 或 auto，Claude 优雅停止独立校验", t => {
+  const { cwd, put } = setup(t, false);
+  const load = (acpVersion?: unknown, claudeGracefulStop?: unknown) => {
+    put("config.json", JSON.stringify({ port: 4317, timeoutMs: 1000, databasePath: ":memory:", projects: [],
+      tools: [{ id: "claude", name: "Claude", command: "claude-acp", args: [], acpVersion }], claudeGracefulStop }));
+    return loadConfig(join(cwd, "config.json"));
+  };
+  for (const version of [1, 2, "auto", undefined]) assert.equal(load(version, true).tools[0].acpVersion, version);
+  for (const version of ["1", "2", "v2", null, true, 3]) assert.throws(() => load(version), /acpVersion/);
+  assert.equal(load(2, true).claudeGracefulStop, true);
+  assert.throws(() => load(2, "true"), /claudeGracefulStop/);
+});

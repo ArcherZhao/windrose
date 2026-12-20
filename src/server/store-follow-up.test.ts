@@ -327,3 +327,107 @@ test("超时停止意图写入失败时，转入待核对的结算事务补写�
     assert.equal(store.taskDetail(taskId).assignments[0].state, manual ? "interrupted" : "failed");
   }
 });
+
+test("ACP v2 明确拒绝的回执在服务重启和进程核对后仍可核实", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "windrose-acp-rejection-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "service.sqlite");
+  let store = new Store(path);
+  t.after(() => store.close());
+  const { taskId, assignmentId } = store.createTask("project", "codex", "指令");
+  assert.equal(store.claim(true)?.assignmentId, assignmentId);
+  store.recordExecutionCheckpoint(assignmentId, { executionToken: "test-token" });
+  store.recordAcpVersion(assignmentId, 2);
+  store.recordPromptAttempt(assignmentId, null, "session");
+  store.recordPromptRejected(assignmentId, -32602, "不支持指定参数");
+  store.fail(assignmentId, "暂无法确认退出", true);
+  store.close();
+  store = new Store(path);
+  store.recover();
+  assert.ok(store.finishCheckedExecution(store.checkedExecutions(assignmentId)[0]!));
+  const detail = store.taskDetail(taskId).assignments[0];
+  assert.equal(detail.state, "failed");
+  assert.equal(detail.acpVersion, 2);
+  assert.equal(detail.promptSessionId, "session");
+  assert.equal(detail.promptRejectedCode, -32602);
+  assert.equal(detail.promptRejectedReason, "不支持指定参数");
+  assert.match(detail.error!, /-32602.*不支持指定参数/);
+  assert.doesNotMatch(detail.error!, /结果未知/);
+});
+
+test("ACP 重新启动工具时第二次 PID 不继承旧进程身份证据", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { assignmentId } = store.createTask("project", "codex", "目标");
+  store.claim(true);
+  store.recordExecutionCheckpoint(assignmentId, { executionToken: "token" });
+  const root = { pid: 100, group: 100, uid: 501, effectiveUid: 501, boot: "boot", started: "10" };
+  store.setPid(assignmentId, 100, root);
+  store.replaceExecutionProcesses(assignmentId, "token", "active", [{ ...root, pid: 101 }]);
+  store.setPid(assignmentId, 200);
+  store.fail(assignmentId, "暂无法确认退出", true);
+  const checked = store.checkedExecutions(assignmentId)[0]!;
+  assert.equal(checked.pid, 200);
+  assert.equal(checked.rootIdentity, null);
+  assert.deepEqual(checked.observedProcesses, []);
+});
+
+test("ACP v2 进程核对保留已知终态并区分插入未知", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "windrose-acp-terminal-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "service.sqlite");
+  let store = new Store(path);
+  t.after(() => store.close());
+  const cases = [
+    { terminal: "error", accepted: true, expected: /error/ },
+    { terminal: "max_tokens", accepted: true, expected: /max_tokens/ },
+    { terminal: "end_turn", accepted: true, expected: /end_turn/ },
+    { terminal: undefined, accepted: true, expected: /已加入会话，运行结果未知/ },
+    { terminal: undefined, accepted: false, expected: /指令是否加入会话未知/ },
+    { terminal: "refusal", accepted: true, manual: true, expected: /已手动停止执行/ },
+    { terminal: "error", accepted: true, crashed: true, expected: /error/ },
+  ];
+  const assignments = cases.map(item => {
+    const { taskId, assignmentId } = store.createTask("project", "codex", "指令");
+    assert.equal(store.claim(true)?.assignmentId, assignmentId);
+    store.recordAcpVersion(assignmentId, 2);
+    store.recordExecutionCheckpoint(assignmentId, { executionToken: assignmentId });
+    store.recordPromptAttempt(assignmentId, null, "session-" + assignmentId);
+    if (item.accepted) store.recordPromptAccepted(assignmentId, "user");
+    if (item.terminal) store.recordExecutionCheckpoint(assignmentId, { stage: "finishing", stopReason: item.terminal });
+    if (item.manual) store.recordLiveStop(assignmentId);
+    if (!item.crashed) store.fail(assignmentId, "暂无法确认退出", true);
+    return { ...item, taskId, assignmentId };
+  });
+  store.close();
+  store = new Store(path);
+  store.recover();
+  for (const item of assignments) {
+    assert.ok(store.finishCheckedExecution(store.checkedExecutions(item.assignmentId)[0]!));
+    const detail = store.taskDetail(item.taskId).assignments[0];
+    assert.equal(detail.state, item.manual ? "interrupted" : "failed");
+    assert.match(detail.error!, item.expected);
+    if (item.terminal) assert.doesNotMatch(detail.error!, /运行结果未知/);
+    assert.equal(detail.executionCheckpoint, undefined);
+  }
+});
+
+test("ACP v2 恢复核对区分尚未发送、发送意图已记录与缺少检查点", t => {
+  for (const scenario of ["before_prompt", "attempted", "without_checkpoint", "sent"]) {
+    const store = new Store(":memory:");
+    t.after(() => store.close());
+    const { taskId, assignmentId } = store.createTask("project", "codex", "指令");
+    assert.equal(store.claim(scenario !== "without_checkpoint")?.assignmentId, assignmentId);
+    store.recordAcpVersion(assignmentId, 2);
+    if (scenario !== "without_checkpoint") {
+      store.recordExecutionCheckpoint(assignmentId, { executionToken: assignmentId, stage: "creating_session" });
+      if (scenario === "attempted") store.recordPromptAttempt(assignmentId, null);
+      if (scenario === "sent") store.recordPromptSent(assignmentId);
+    }
+    store.recover();
+    assert.ok(store.finishCheckedExecution(store.checkedExecutions(assignmentId)[0]!, "确认停止"));
+    const detail = store.taskDetail(taskId).assignments[0];
+    assert.equal(detail.state, "failed");
+    assert.match(detail.error!, scenario === "before_prompt" ? /尚未发送指令/ : /指令是否加入会话未知/);
+  }
+});

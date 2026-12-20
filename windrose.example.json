@@ -6,6 +6,7 @@
   "remoteProjectManagement": false,
   "taskEvents": false,
   "codexGracefulStop": false,
+  "claudeGracefulStop": false,
   "remoteToolApprovals": false,
   "approvalPushNotifications": false,
   "review": {
@@ -47,6 +48,7 @@
   "tools": [
     {
       "id": "codex",
+      "acpVersion": "auto",
       "name": "Codex",
       "command": "./adapters/codex/node_modules/.bin/codex-acp",
       "args": []

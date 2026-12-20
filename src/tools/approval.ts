@@ -308,6 +308,11 @@ function classifyHermesOption(option: RawOption, policy?: ApprovalPolicy): Appro
   return;
 }
 
+export function isCodexCommandInput(rawInput: unknown) {
+  return record(rawInput) && ["command", "cwd", "additionalPermissions", "network", "networkApprovalContext"]
+    .some(field => Object.hasOwn(rawInput, field));
+}
+
 export function readPermissionApproval(
   value: unknown,
   sessionId: string,
@@ -315,6 +320,7 @@ export function readPermissionApproval(
   agentVersion?: unknown,
   toolId?: string,
   policy?: ApprovalPolicy,
+  protocolVersion?: 1 | 2,
 ): ToolApproval | undefined {
   if (!isSupportedApprovalAgent(agentName, agentVersion, toolId)) return;
   if (!record(value) || value.sessionId !== sessionId) return;
@@ -328,6 +334,9 @@ export function readPermissionApproval(
   const toolName = printable(toolCall.name, 128) ? toolCall.name : undefined;
   const title = printable(toolCall.title, 256) ? toolCall.title : toolName ?? "权限审批";
 
+  const description = protocolVersion === 2 && value.description != null && value.description !== "" ? value.description : undefined;
+  if (description !== undefined && !printable(description, 8192, true)) return;
+
   const isCodex = isSupportedCodex(agentName, agentVersion);
   const isClaude = isClaudeAgent(agentName, toolId);
   const isHermes = isHermesAgent(agentName, toolId);
@@ -337,8 +346,8 @@ export function readPermissionApproval(
     rawOptions.some(option => option.optionId === "implement_plan" || option.optionId.startsWith("exit-plan-"));
 
   // Preserve strict Codex execute rawInput validation so network/extra-permission escalations are rejected.
-  if (isCodex && toolKind === "execute") {
-    if (!record(value, ["sessionId", "toolCall", "options"])) return;
+  if (isCodex && (toolKind === "execute" || protocolVersion === 2 && isCodexCommandInput(rawInput))) {
+    if (!record(value, ["sessionId", "toolCall", "options", ...(protocolVersion === 2 ? ["description"] : [])])) return;
     if (!record(toolCall, ["toolCallId", "name", "kind", "status", "title", "rawInput", "locations", "content"]) ||
       (toolCall.content !== undefined && (!Array.isArray(toolCall.content) || toolCall.content.length !== 0))) return;
     const locations = parseLocations(toolCall.locations, true);
@@ -353,6 +362,7 @@ export function readPermissionApproval(
     return {
       kind: "command",
       title,
+      ...(description ? { detail: description } : {}),
       command: rawInput.command,
       cwd: rawInput.cwd,
       ...(locations ? { locations } : {}),
@@ -385,6 +395,7 @@ export function readPermissionApproval(
       kind: "plan",
       title,
       ...(planText ? { plan: planText } : {}),
+      ...(description ? { detail: description } : {}),
       ...(locations ? { locations } : {}),
       ...(toolKind ? { toolKind } : {}),
       options: allowedOptions,
@@ -403,11 +414,13 @@ export function readPermissionApproval(
     title === "MCP tool call approval" ||
     rawInput?.serverName !== undefined
   );
-  if (isOpaqueMcpPrompt && !detailInfo.hasBody) return;
+  if (isOpaqueMcpPrompt && !detailInfo.hasBody && !description) return;
+  const detail = [...new Set([description, detailInfo.detail].filter(Boolean))].join("\n");
+  if (Buffer.byteLength(detail) > 10_240) return;
   return {
     kind: command && cwd ? "command" : "tool",
     title,
-    ...(detailInfo.detail ? { detail: detailInfo.detail } : {}),
+    ...(detail ? { detail } : {}),
     ...(command ? { command } : {}),
     ...(cwd ? { cwd } : {}),
     ...(locations ? { locations } : {}),

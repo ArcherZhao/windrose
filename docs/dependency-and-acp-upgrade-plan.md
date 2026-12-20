@@ -118,11 +118,13 @@
 以下分析基于**升级完成后的目标稳定版本**：
 - **`@agentclientprotocol/codex-acp@2.16.1`** + **`@agentclientprotocol/sdk@2.15.0`**
 - **`@agentclientprotocol/claude-agent-acp@0.118.1`** + **`@agentclientprotocol/sdk@2.15.0`**
-- **Antigravity `agy acp`（本机实测 `1.5.14`，目标 `1.5.32`）**
+- **Antigravity `agy acp`（原规划基线 `1.5.14`、目标 `1.5.32`，Phase 2 实机验收版本为 `1.6.1`）**
 
 > 升级后最显著的变化是 **Codex `2.16.1` 与 Claude `0.118.1` 在标准 ACP 能力上大幅对齐**——此前只有 Claude 支持的 `session/options`、`quota/status`、`_session/read`、`session cursors`，以及此前仅限 AIR 的 `session/rewind`，在目标版本里都已实现双端支持；同时 `codex-acp` 在 `2.11.0+` 也补齐了 ACP v2 `session/prompt` 原生 steer。
 
 ### 3.1 目标版本能力矩阵（参考全景，非全部纳入近期排期）
+
+本表保留制定方案时的能力分析和 Windrose 实现基线。Phase 2 的交付与实机验证进展见下文[验收记录](#phase-2-实机验收记录2026-12-20)。
 
 | 能力域 | 协议层级 | Codex (`2.16.1`) | Claude Code (`0.118.1`) | Antigravity (`agy acp`) | Windrose 现状 | 近期排期建议 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -130,7 +132,7 @@
 | **会话选项预检 `session/options`** | ACP Unstable (v1/v2) | **支持**（`2.11.0+`） | **支持** | 未声明 | `readToolSettings` 靠建空会话再关 | **Phase 1 核心** |
 | **会话初始配置 `configOptions`** | ACP Unstable (v1/v2) | 支持在 `new`/`load`/`resume`/`fork` 直接传初始数组 | 支持在 `new`/`load`/`resume`/`fork` 直接传初始数组 | 未声明 | 建完会话后逐个调 `set_config_option` | **Phase 1 核心** |
 | **账户额度 `quota/status`** | ACP Unstable (v1/v2) | **支持**（`2.14.0+`/`2.15.0+`，含 `quota/status_update` 与 `-32003`） | **支持**（`quota/status`、`quota/status_update`） | 无标准接口（`1.5.31+` 提供 `/usage`） | 未接入 | **Phase 1 核心** |
-| **整会话分叉 `session/fork`** | ACP Unstable (v1/v2) | 支持 | 支持 | 1.5.14 未声明 `fork`（1.5.32 需复测） | 仅对 `codex` 硬编码开放 | **Phase 1 核心**（放开 Claude） |
+| **整会话分叉 `session/fork`** | ACP Unstable (v1/v2) | 支持 | 支持 | `1.6.1` 实机握手已声明 `fork`，整会话分叉实机行为待验证 | 仅对 `codex` 硬编码开放 | **Phase 1 核心**（放开 Claude） |
 | **可观测事件与命令流** | ACP Stable/Unstable | `agent_thought_chunk`、`plan_update`/`plan_removed`、`compaction_update`、`notice`、`session_info_update`、`available_commands_update` | 同左，另支持 `compaction_summary_chunk`、`prompt_suggestions_update` | 文本、思考、工具、`usage_update`、`available_commands_update` | 已消费文本、工具、`usage_update`、`config_option_update`、`diff` | **Phase 1 按需补消费**（谁消费谁开能力，含 `notice`/`compaction`/命令列表） |
 | **认证状态 `auth/status`** | ACP Unstable (v1/v2) | `auth/status`、`auth/status_update`、`authenticate`、`logout` | 同左 | `authenticate`、`logout` | 仅正则识别认证报错 | **Phase 1 核心**（前置工具掉登录诊断） |
 | **模式与受控配置项** | ACP Stable/Unstable | `session/set_mode` + `configOptions`（含 `speed` 三档；`mode` 含 `read-only`/`workspace-write`/`agent`/`agent-full-access`） | `session/set_mode` + `configOptions`（`default`/`acceptEdits`/`plan`/`auto`/`bypassPermissions` 等） | `session/set_mode`（`default`/`accept-edits`/`plan`） | 未调 `set_mode`；白名单 `fast-mode`、`collaboration_mode` | **Phase 1 按工具白名单开放非审批依赖模式**（排除 `agent-full-access` / `bypassPermissions` 等提权模式）；**`plan` 模式随 Phase 2 计划审批同步交付** |
@@ -164,7 +166,7 @@
 - **停止竞态与防重发不变量**：若当前执行已收到停止请求（`stopRequested`），禁止把 steer 自动降级为新的排队任务；若 `_session/steering` 传输失败、超时或结果未知，按“结果未知”处理，**禁止自动重排或重复发送**，交由用户确认。
 - **v2 行为说明（`2.16.1` / `0.118.1` 已对齐）**：
   - `codex-acp@2.16.1` 与 `claude-agent-acp@0.118.1` 在 ACP v2 下均由普通 `session/prompt` 直接 steer 运行中的 turn（Codex 仅斜杠命令及 review/compact 期间等待；Claude 在有未决权限/提问请求时降级为 `later` 排队）。
-- **Antigravity 策略**：继续暂缓将其纳入通用 steer，待升级 `1.5.32+` 实测后再评估。
+- **Antigravity 策略**：`agy 1.6.1` 实机握手仍未声明 `_meta.steering.supported`，继续暂缓通用 Steer，等待工具原生能力声明后再评估。
 
 #### 2. `session/options` 与初始 `configOptions`
 - **能力探测**：v1 检查 `agentCapabilities.sessionCapabilities.options`。
@@ -337,6 +339,39 @@ pnpm --dir adapters/claude install --frozen-lockfile
 - **独立小迭代（按需推进，不与 Steer 强绑定）**：
   - **基于 `cursor_update` 的定点 `session/fork(cursorId)`**：落地时再声明 `clientCapabilities.session.cursors: {}`，替代风险更高的原地 `session/rewind`。**记忆一致性约束**：当前 [store.ts](../src/server/store.ts) 的 `beginFork()` 按分叉请求发生时刻的全局最新 `results.rowid` 与 `prompt_attempt_order` 建立继承水位；定点分叉必须改为**根据目标 `cursorId` 对应的历史 assignment 确定记忆继承截止点**，避免 `memorySessionHistory()` 错误继承游标之后才注入的父会话记忆。**验收标准**：从多轮会话的早期游标分叉后，验证新分支不会把游标之后轮次的记忆误判为“已见过”而漏注 delta。
   - **子代理独立展示与取消**：落地 `subagent_update` 消费与子会话 `session/cancel` 时再声明 `clientCapabilities.subagents: {}`。
+
+#### Phase 2 实机验收记录（2026-12-20）
+
+**完成状态**
+
+核心实现及定点分叉后端已随 `93f10b4` 部署至本机与 ECS。Codex 核心交互及定点分叉真实会话历史验证通过，Antigravity 的结构化问答、一次性权限审批及跨轮计划执行流程验证通过。完整的跨工具实机验收仍有待完成项。
+
+- 验收环境为 macOS 工作机、Node.js `26.13.1`、ACP SDK `2.15.0`，使用真实账号、独立临时 Git 项目及已登录的 ECS 公网工作台。
+- 实机工具版本为 Codex ACP `2.16.1`、Antigravity `agy 1.6.1`。开启 `remoteToolApprovals`，持久化权限审批选项保持禁用。
+- 两款工具均通过实际握手和普通派发。Antigravity 另通过隔离数据库的派发、入库、重启读取与同一会话续聊冒烟测试。
+
+**已经完成的实机验收项**
+
+| 验收项 | Codex ACP `2.16.1` | Antigravity `agy 1.6.1` |
+| --- | --- | --- |
+| 能力探测 | 声明 Steer、`session/list`、`session/fork`、会话恢复及 `session/options` | 声明 `session/list`、`session/fork` 与会话恢复，未声明 Steer 或 `session/options` |
+| 运行中 Steer、幂等 | 公网设备中继提交返回 `200 injected`，同键重放返回同一结果。仅持久化一条纠偏记录，原轮返回 `CODEX_STEER_OK` | 本次执行期间未暴露纠偏入口，符合能力声明 |
+| 计划审批期间 Steer 降级 | 实际收到 `promptRequired`，原因 `noRunningTurn`。HTTP `202 queued`，同键重放未生成第二条派发，批准原计划并完成后，下一轮串行返回 `CODEX_QUEUE_OK` | 未声明 Steer，该路径不适用 |
+| 停止后禁止自动续排 | 公网设备中继停止请求返回 `202`，随后纠偏返回 `409 ASSIGNMENT_STOPPING`，原轮收敛为 `interrupted`，无新增派发 | 未声明 Steer，该路径不适用 |
+| `elicitation.form` 问答 | 真实 `request_user_input` 触发单选表单，远端提交 `BLUE` 获 `202`，随后计划使用该答案 | 真实结构化提问触发单选表单，远端提交选项值 `1` 获 `202`，随后计划使用 `BLUE` |
+| `plan` 模式与按 `optionId` 审批 | `workspace-write` + `collaboration_mode=plan`，远端卡片展示计划正文，登录后选择 `implement_plan`（`allow_once`），审批回执 `202`，同轮生成 `codex-phase2.txt` 且内容为 `BLUE`，返回 `CODEX_PLAN_OK` | `mode=plan` 生成计划并交付，要求用户通过续聊确认。确认后以 `default` 模式恢复同一会话，实际命令审批展示 `printf BLUE > agy-phase2.txt`，远端选择 `allow`（`allow_once`），回执 `202`，文件内容为 `BLUE`，返回 `AGY_PLAN_OK` |
+| 定点 `session/fork(cursorId)` | 成功记录原轮游标，父会话后续返回 `CODEX_LATE_728D`。从早期游标分叉后获得不同的会话 ID，返回 `CODEX_STEER_OK`，验证早期对话历史分叉生效 | 虽声明整会话 `session/fork`，本次成功交付未记录可用历史游标，定点分叉暂不可用 |
+
+测试完成后工作机执行中、排队、待核对数量均为 0，数据库完整性检查通过。两个文件仅在临时验收项目内生成，测试任务及回执保留以供复核。
+
+**仍待验证或按需接入的能力**
+
+- **Claude `0.118.1` 真实账号验收。** 包括 `injected`、未决审批期间延后注入且不重复派发、`ExitPlanMode` 不同权限作用域选项、表单问答、游标与定点分叉。本次未实连 Claude。模拟 ACP 与回归测试仅证明对应实现路径。
+- **Steer 其余真实竞态。** turn 刚结束时返回 `promptRequired`，RPC 超时、断连或未知结果时禁止重发，以及停止与在途 Steer 的精确竞态。已覆盖模拟 ACP 和服务端自动化，本次真实工具验收覆盖运行中注入、计划审批期间排队、幂等重放及停止后拒绝纠偏。
+- **权限及表单的补充实机验收。** 真实 Codex 普通命令审批 `allow_once`、拒绝/取消、持久化或提权选项的策略门禁、表单多选、自由文本及约束校验。当前已有自动化验证，真实账号本次覆盖单选和表中两种一次性批准路径。持久化审批和 `elicitation.url` 按原方案范围处理。
+- **Antigravity 计划交互差异。** 本次 `agy 1.6.1` 在计划轮结束后要求续聊确认，未触发同轮原生计划审批，因此暂未验证它能否通过专用计划审批 `optionId` 在原轮退出 `plan`。已实测跨轮确认计划并通过普通命令权限审批完成执行。
+- **定点分叉完整验收。** Codex 已验证真实会话历史截止及新分支身份，MemoryService 的游标后记忆 delta 不漏注已有自动化用例覆盖，真实账号结合实际记忆的继承验证尚待完成。Antigravity 整会话分叉实机验收待完成，定点分叉需等待可用游标能力。定点分叉当前通过 API 使用，网页入口按独立迭代推进。
+- **子代理独立展示与取消。** 仍属可选迭代，尚未接入 `subagent_update` 与子会话取消。
 
 ### Phase 3：远期架构储备（契合远程工作台定位，但不挤占当前排期）
 

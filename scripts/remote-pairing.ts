@@ -544,9 +544,13 @@ export function createRemotePairing(options: RemotePairingOptions) {
       Boolean(state?.enrollment && revocation?.id === state.id), portConflict, directoryReady);
   }
 
-  async function change(action: () => Promise<void>, interrupt = false) {
+  async function change(action: () => Promise<void>, interrupt = false, shouldChange?: () => boolean) {
     await load();
-    while (mutation) await mutation.catch(() => {});
+    // Recheck after existing operations settle, before disturbing a scheduled retry.
+    // A non-interrupting no-op must leave the scheduler free to retain its backoff.
+    while (mutation || (!interrupt && running)) await (mutation ?? running)!.catch(() => {});
+    shutdown.signal.throwIfAborted();
+    if (shouldChange && !shouldChange()) return;
     mutation = (async () => {
       clearTimeout(timer);
       timer = undefined;
@@ -594,7 +598,6 @@ export function createRemotePairing(options: RemotePairingOptions) {
     },
     async start(input: unknown) {
       await change(async () => {
-        if (state && state.state !== "expired" && state.state !== "cancelled") return;
         if (!await canStart()) throw new Error("当前工作机已有远程配置或无法绑定");
         const value = input as { name?: unknown; invite?: unknown } | null;
         const requestedName = value?.name;
@@ -604,7 +607,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
         }
         const invitation = parseInvitation(value?.invite);
         await newApplication(invitation.origin, requestedName?.trim() || suggestedName, invitation.invite);
-      });
+      }, false, () => !state || state.state === "expired" || state.state === "cancelled");
       return getStatus();
     },
     async restart() {

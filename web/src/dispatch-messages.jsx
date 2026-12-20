@@ -13,7 +13,7 @@ const activityKinds = {
   execute: "执行命令", think: "思考", fetch: "获取数据", switch_mode: "切换模式", other: "工具调用",
 };
 const activityStatuses = {
-  pending: "等待", in_progress: "进行中", completed: "已完成", failed: "失败",
+  pending: "等待", in_progress: "进行中", paused: "已暂停", cancelled: "已取消", completed: "已完成", failed: "失败",
 };
 const activityTime = new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 

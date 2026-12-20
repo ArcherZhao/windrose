@@ -683,9 +683,18 @@ for (const { label, width, height, keyboardOffset } of [
         await setVisualViewport(page, "scroll", 490, keyboardOffset);
         await expect(page.locator(".workspace-shell")).toHaveCSS("height", "490px");
       }
-      await viewport.evaluate(element => { element.scrollTop = 200; });
-      const readingPosition = await viewport.evaluate(element => element.scrollTop);
-      expect(readingPosition).toBeGreaterThan(0);
+      const readingPosition = 200;
+      await viewport.evaluate(async (element, { touch, top }) => {
+        // Let the keyboard resize and MessageScroller's resize callback finish.
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        // A synthetic gesture signals user intent but does not scroll the browser.
+        element.dispatchEvent(touch ? new Event("touchmove", { bubbles: true })
+          : new WheelEvent("wheel", { bubbles: true, deltaY: top - element.scrollTop }));
+        element.scrollTop = top;
+        await new Promise(requestAnimationFrame);
+      }, { touch: Boolean(keyboardOffset), top: readingPosition });
+      expect(await viewport.evaluate(element => element.scrollTop)).toBe(readingPosition);
       const before = await sendMessage.boundingBox();
 
       await page.route(url => url.pathname.endsWith(`/api/tasks/${taskId}/status`), route => route.abort("connectionreset"));

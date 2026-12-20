@@ -1275,3 +1275,45 @@ test("原轮结束后迟到返回纠偏结果未知时，页面仍保留告警�
   await expect(turn.getByRole("alert")).toContainText("纠偏结果未知，已停止自动重发");
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
+
+timelineTest("ACP v2 同时展示插入回执和等待状态，消息修订与暂停、取消活动可见", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const response = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: "v2 消息修订" },
+  });
+  expect(response.status()).toBe(201);
+  const { taskId, assignmentId } = await response.json();
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(`#assignment-${assignmentId}`);
+  await expect(assignment).toContainText("指令已加入会话");
+  await expect(assignment).toContainText("等待操作");
+  await expect(assignment).toContainText("读取已暂停");
+  await expect(assignment).toContainText("编辑已取消");
+  await expect(assignment).toContainText("修订后的正文");
+  await expect(assignment).not.toContainText("已撤回正文");
+  workstation.releaseDelivery();
+  await expect(assignment.locator('[id^="result-"]')).toContainText("修订后的正文");
+  await page.reload();
+  await expect(assignment).toContainText("修订后的正文");
+  await expect(assignment).not.toContainText("已撤回正文");
+});
+
+for (const [instruction, receipt, activity] of [
+  ["v2 等待执行", "指令已加入会话", "等待执行"],
+  ["v2 前置处理拒绝", "指令被拒绝", "执行中"],
+]) {
+  timelineTest(`ACP ${instruction} 时独立显示提交与前台状态`, async ({ page, request, workstation }) => {
+    const { origin } = workstation;
+    const response = await request.post(`${origin}/api/tasks`, {
+      headers: { "Idempotency-Key": randomUUID() }, data: { projectId, toolId, instruction },
+    });
+    expect(response.status()).toBe(201);
+    const { taskId, assignmentId } = await response.json();
+    await page.goto(`${origin}/?task=${taskId}`);
+    const stage = page.locator(`#assignment-${assignmentId} .dispatch-stage`);
+    await expect(stage).toContainText(receipt);
+    await expect(stage.getByRole("status")).toHaveText(activity);
+    workstation.releaseDelivery();
+  });
+}

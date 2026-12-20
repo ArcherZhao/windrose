@@ -380,9 +380,11 @@ test("坏地址始终无响应时可放弃尚未发送证明的申请，并在�
   assert.deepEqual(await readFile(join(paths.dir, "tunnel_key")), originalKey);
 });
 
-test("证明发出前持久化边界，放弃和重启均不能跳过认证取消", async t => {
+for (const restart of [false, true]) test(restart ? "证明发出前持久化边界，放弃和重启均不能跳过认证取消" :
+  "取消失败后重复申请保留原退避，到期按原凭据继续取消", async t => {
   const submittedProof = Promise.withResolvers<{ id: string; credential: string }>();
   const cancellation: { id: string; credential: string }[] = [];
+  const failCancellation = Promise.withResolvers<void>();
   let remoteResponds = false;
   const { pairing, reopen, paths } = await fixture(t, async (_origin, action, credential, payload, signal) => {
     if (action === "start") return { challenge: "a".repeat(64) };
@@ -393,7 +395,10 @@ test("证明发出前持久化边界，放弃和重启均不能跳过认证取�
     }
     assert.equal(action, "cancel");
     cancellation.push(receipt);
-    if (!remoteResponds) throw new Error("ECS 取消回执不可达");
+    if (!remoteResponds) {
+      await failCancellation.promise;
+      throw new Error("ECS 取消回执不可达");
+    }
     return { state: "cancelled" };
   });
   await pairing.start(invitation());
@@ -401,18 +406,38 @@ test("证明发出前持久化边界，放弃和重启均不能跳过认证取�
   const filename = join(paths.dir, "pairing.json");
   assert.equal(JSON.parse(await readFile(filename, "utf8")).proofPending, true);
   await pairing.close();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const restarted = reopen();
   assert.equal((await restarted.abandon()).state, "cancelling");
-  await until(async () => cancellation.length, Boolean);
-  assert.equal((await restarted.start(invitation("other.example.com"))).state, "cancelling");
+  t.mock.timers.tick(0);
+  const duringCancellation = restarted.start(invitation("other.example.com"));
+  // Let start reach the in-flight cancellation before making the remote request fail.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  failCancellation.resolve();
+  assert.equal((await duringCancellation).state, "cancelling");
+  t.mock.timers.tick(0);
   assert.deepEqual(cancellation, [receipt]);
-  await restarted.close();
-
+  t.mock.timers.tick(3000);
+  const duplicates = await Promise.all([
+    restarted.start(invitation("other.example.com")),
+    restarted.start(invitation("other.example.com")),
+  ]);
+  assert.ok(duplicates.every(item => item.state === "cancelling"));
+  t.mock.timers.tick(2999);
+  assert.deepEqual(cancellation, [receipt]);
   remoteResponds = true;
-  const recovered = reopen();
-  recovered.open();
-  await until(recovered.get, value => value.state === "cancelled");
+  let recovering = restarted;
+  if (restart) {
+    await restarted.close();
+    recovering = reopen();
+    assert.equal((await recovering.get()).state, "cancelling");
+    t.mock.timers.tick(0);
+  } else {
+    t.mock.timers.tick(1);
+  }
   assert.deepEqual(cancellation, [receipt, receipt]);
+  t.mock.timers.reset();
+  await until(recovering.get, value => value.state === "cancelled");
 });
 
 test("已导入的本机端口被抢占后，用原申请凭据取消并在确认终态后清理", async t => {
