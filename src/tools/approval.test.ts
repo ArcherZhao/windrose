@@ -278,4 +278,117 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
     ],
   }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
   assert.equal(bidiPlan, undefined);
+
+  // 7. Hermes edit approval extracts diff path into locations and maps allow_once / deny.
+  const hermesEdit = readPermissionApproval({
+    sessionId: "s-hm",
+    toolCall: {
+      toolCallId: "edit-approval-1",
+      kind: "edit",
+      status: "pending",
+      title: "Approve edit: /tmp/work/app.ts",
+      content: [{ type: "diff", path: "/tmp/work/app.ts", oldText: "a", newText: "b" }],
+      rawInput: { tool: "patch", arguments: { path: "/tmp/work/app.ts" } },
+    },
+    options: [
+      { optionId: "allow_once", name: "Allow edit", kind: "allow_once" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+    ],
+  }, "s-hm", "hermes-agent", "1.0.7", "hermes");
+  assert.ok(hermesEdit);
+  assert.equal(hermesEdit.kind, "tool");
+  assert.deepEqual(hermesEdit.locations, ["/tmp/work/app.ts"]);
+  assert.deepEqual(hermesEdit.options?.map(o => [o.optionId, o.scope]), [
+    ["allow_once", "once"],
+    ["deny", "reject"],
+  ]);
+
+  // Hermes dangerous command approval gates allow_session / allow_always behind allowPersistentOptions.
+  const hermesCmdPayload = {
+    sessionId: "s-hm",
+    toolCall: {
+      toolCallId: "perm-check-1",
+      kind: "execute",
+      status: "pending",
+      title: "Delete directory: rm -rf build",
+      content: [{ type: "content", content: { type: "text", text: "Delete directory\n$ rm -rf build" } }],
+      rawInput: { command: "rm -rf build", description: "Delete directory" },
+    },
+    options: [
+      { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+      { optionId: "allow_session", name: "Allow for session", kind: "allow_always" },
+      { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+      { optionId: "deny", name: "Deny", kind: "reject_once" },
+      { optionId: "deny_always", name: "Deny always", kind: "reject_always" },
+    ],
+  };
+  const hermesDefault = readPermissionApproval(hermesCmdPayload, "s-hm", "hermes-agent", "1.0.7", "hermes");
+  assert.equal(hermesDefault?.command, "rm -rf build");
+  assert.equal(hermesDefault?.detail, "Delete directory");
+  assert.deepEqual(hermesDefault?.options?.map(o => o.optionId), ["allow_once", "deny", "deny_always"]);
+  const hermesPersistent = readPermissionApproval(hermesCmdPayload, "s-hm", "hermes-agent", "1.0.7", "hermes",
+    { allowPersistentOptions: true });
+  assert.deepEqual(hermesPersistent?.options?.map(o => [o.optionId, o.scope]), [
+    ["allow_once", "once"],
+    ["allow_session", "session"],
+    ["allow_always", "persistent"],
+    ["deny", "reject"],
+    ["deny_always", "reject"],
+  ]);
+
+  // Invalid BiDi diff path in Hermes edit approval is rejected fail-closed.
+  const hermesBadDiff = readPermissionApproval({
+    sessionId: "s-hm",
+    toolCall: {
+      toolCallId: "edit-approval-2",
+      kind: "edit",
+      status: "pending",
+      title: "Approve edit",
+      content: [{ type: "diff", path: "/tmp/\u202eevil.ts", oldText: "a", newText: "b" }],
+    },
+    options: [{ optionId: "allow_once", name: "Allow edit", kind: "allow_once" }],
+  }, "s-hm", "hermes-agent", "1.0.7", "hermes");
+  assert.equal(hermesBadDiff, undefined);
+});
+
+test("Hermes 命令审批仅允许超长的已验证重复正文", () => {
+  const command = "echo " + "x".repeat(8179);
+  const description = "danger";
+  const makePayload = (commandText: string, descriptionText: string, contentText: string) => ({
+    sessionId: "s-hm",
+    toolCall: {
+      toolCallId: "perm-check-long",
+      kind: "execute",
+      status: "pending",
+      title: "Dangerous command",
+      rawInput: { command: commandText, description: descriptionText },
+      content: [{ type: "content", content: { type: "text", text: contentText } }],
+    },
+    options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+  });
+  const read = (payload: ReturnType<typeof makePayload>) =>
+    readPermissionApproval(payload, "s-hm", "hermes-agent", "1.0.7", "hermes");
+  const duplicate = `${description}\n$ ${command}`;
+  assert.equal(Buffer.byteLength(command), 8184);
+  assert.equal(Buffer.byteLength(duplicate), 8193);
+  const approval = read(makePayload(command, description, duplicate));
+  assert.equal(approval?.command, command);
+  assert.equal(approval?.detail, description);
+  assert.equal(approval?.options?.[0].optionId, "allow_once");
+
+  const commandOnly = "echo " + "x".repeat(8187);
+  assert.equal(read(makePayload(commandOnly, "", `$ ${commandOnly}`))?.command, commandOnly);
+  assert.equal(read(makePayload(command, description, `${duplicate}!`)), undefined);
+  assert.equal(read(makePayload(command, description, `${duplicate}\u202e`)), undefined);
+  const withIndependentText = makePayload(command, description, duplicate);
+  withIndependentText.toolCall.content.push({ type: "content", content: { type: "text", text: "different request" } });
+  assert.equal(read(withIndependentText), undefined);
+  const invalidCommand = command.padEnd(8193, "x");
+  assert.equal(read(makePayload(invalidCommand, description, `${description}\n$ ${invalidCommand}`)), undefined);
+  const opaqueCommand = `${command}\u202e`;
+  assert.equal(read(makePayload(opaqueCommand, description, `${description}\n$ ${opaqueCommand}`)), undefined);
+  const opaqueDescription = `${description}\u202e`;
+  assert.equal(read(makePayload(command, opaqueDescription, `${opaqueDescription}\n$ ${command}`)), undefined);
+  assert.equal(readPermissionApproval(makePayload(command, description, duplicate), "s-hm",
+    "Antigravity ACP Server", "1.6.1", "antigravity"), undefined);
 });

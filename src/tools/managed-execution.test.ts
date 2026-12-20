@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { runInNewContext } from "node:vm";
-import { darwinEnvironment, executionTokenVariable, managedProcesses, assessExecution, stopAttributedProcess, checkKnownExecution, listing, startedBefore, supportsManagedProcessIdentity, verifyProcessReader, createScanCoalescer, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
+import { darwinEnvironment, executionTokenVariable, managedProcesses, assessExecution, rootAndGroupAbsent, stopAttributedProcess, checkKnownExecution, listing, startedBefore, supportsManagedProcessIdentity, verifyProcessReader, createScanCoalescer, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 
 test("Darwin 进程环境由 argc 划分，不把伪装成环境变量的命令参数算入", () => {
   const argc = Buffer.alloc(4);
@@ -63,6 +63,29 @@ test("同组跨 UID 进程、无法直接读取身份的成员都阻止自动释
   assert.equal(assessExecution(execution, { ...snapshot, processes: new Map(), presentGroups: new Set([100]) }).presence, "unknown");
   assert.equal(assessExecution(execution, { ...snapshot, unreadable: new Set(), presentGroups: new Set([100]),
     processes: new Map([[100, { pid: 100, parent: 1, group: 100, uid: root.uid!, zombie: true }]]) }).presence, "unknown");
+});
+
+test("只读探测仅在根进程及原组消失后允许脱组维护进程继续运行", () => {
+  const root = { pid: 100, group: 100, started: "10", boot: "boot" };
+  const detached = { pid: 102, group: 102, started: "12", boot: "boot" };
+  const execution = { pid: root.pid, rootIdentity: root, observedProcesses: [detached] };
+  const row = (pid: number, group: number, zombie = false) => ({ pid, group, zombie, parent: 1, uid: 0 });
+  const snapshot: ManagedSnapshot = { matches: new Map(), identities: new Map([[102, detached]]),
+    unreadable: new Set(), processes: new Map([[102, row(102, 102)]]), presentGroups: new Set() };
+  assert.equal(rootAndGroupAbsent(execution, snapshot), true);
+  for (const pid of [100, 101]) {
+    // The census proves a live process in the original group even if native identity reads fail.
+    const unreadable = { ...snapshot, unreadable: new Set([pid]),
+      processes: new Map([...snapshot.processes!, [pid, row(pid, 100)]]) };
+    assert.equal(rootAndGroupAbsent(execution, unreadable), false);
+    assert.equal(rootAndGroupAbsent(execution, { ...unreadable, exited: new Set([pid]) }), true);
+  }
+  assert.equal(rootAndGroupAbsent(execution, { ...snapshot, unreadable: new Set([root.pid]) }), false);
+  assert.equal(rootAndGroupAbsent(execution, { ...snapshot, processes: new Map([[100, row(100, 100, true)]]) }), true);
+  assert.equal(rootAndGroupAbsent(execution, { ...snapshot, presentGroups: new Set([100]) }), false);
+  const replacement = { ...root, started: "20" };
+  assert.equal(rootAndGroupAbsent(execution, { ...snapshot, identities: new Map([[100, replacement]]),
+    processes: new Map([[100, row(100, 100)]]) }), true);
 });
 
 const trusted = { boot: "boot", uid: process.getuid?.(), effectiveUid: process.geteuid?.() };

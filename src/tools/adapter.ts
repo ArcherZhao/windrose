@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { realpathSync } from "node:fs";
+import { basename } from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -17,7 +18,7 @@ import {
   type AcpAccountSummary, type AcpAuthStatus, type AcpQuotaStatus,
 } from "./acp-status.ts";
 import {
-  buildInitialConfigOptions, isAllowedCollaborationModeValue, isAllowedModeValue, normalizeSpeedOptionValue,
+  buildInitialConfigOptions, hermesModeToPolicyValue, isAllowedCollaborationModeValue, isAllowedModeValue, normalizeSpeedOptionValue,
   optionFromSelector, sessionModeSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
   type DispatchSettings, type InitialConfigOption, type Selector, type SessionSetup, type SettingsOption,
 } from "./session-settings.ts";
@@ -33,7 +34,7 @@ import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, vali
 import { decodeSessionCursor } from "./session-list-cursor.ts";
 import { ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
 import { toolEnvironment } from "./tool-environment.ts";
-import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, sameManagedProcess,
+import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, rootAndGroupAbsent, sameManagedProcess,
   stopCleanupBudgetMs, stopGraceMs, supportsManagedProcessIdentity, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 import { createStopAttempt } from "./stop-attempt.ts";
 import {
@@ -60,6 +61,7 @@ export function toolLaunchIdentity(tool: ToolCommand & { id: string }, environme
 }
 
 interface ProcessOptions {
+  toolId?: string;
   cwd: string;
   timeoutMs: number;
   executionToken?: string;
@@ -129,7 +131,6 @@ export type ActiveTurnHandle = {
 };
 
 export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
-  toolId?: string;
   prompt: string;
   onSessionWorkspace?: (additionalDirectories: readonly string[]) => void;
   unlimitedExecution?: boolean;
@@ -307,7 +308,8 @@ async function stopGroup(pid: number | undefined, ownsLeader: () => boolean): Pr
 }
 
 async function cleanupManagedExecution(token: string | undefined, pid: number, root: ManagedProcess | undefined,
-  close: () => void, stopRequested: boolean, onObservedProcesses?: ProcessOptions["onObservedProcesses"]) {
+  close: () => void, stopRequested: boolean, onObservedProcesses?: ProcessOptions["onObservedProcesses"],
+  allowDetachedHousekeeping = false) {
   const execution = { pid, executionToken: token ?? null, rootIdentity: root, observedProcesses: [] as readonly ManagedProcess[] };
   const deadline = performance.now() + stopCleanupBudgetMs;
   const attempt = createStopAttempt();
@@ -334,7 +336,8 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
         }
       }
     }
-    const absent = assessment?.presence === "absent";
+    const absent = assessment?.presence === "absent" ||
+      (allowDetachedHousekeeping && !stopRequested && rootAndGroupAbsent(execution, snapshot));
     const confirmed = absent && missing;
     missing = absent;
     return confirmed;
@@ -384,7 +387,7 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
 type AgentClientCapabilities = Record<string, unknown>;
 
 async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<ToolOptions,
-  "toolId" | "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
+  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
   "onPromptTerminal" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
   clientCapabilities?: AgentClientCapabilities;
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
@@ -397,6 +400,12 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
   if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
   const environment = toolEnvironment(tool);
+  const commandName = basename(tool.command);
+  if ((options.toolId === "hermes" || commandName === "hermes-acp" || commandName === "hermes") &&
+      environment.HERMES_DISABLE_LAZY_INSTALLS === undefined) {
+    // Prevent Hermes boot-time detached plugin-catalog installers from outliving Windrose ACP launches.
+    environment.HERMES_DISABLE_LAZY_INSTALLS = "1";
+  }
   const identitySupported = supportsManagedProcessIdentity();
   const executionToken = options.executionToken;
   if (executionToken) environment[executionTokenVariable] = executionToken;
@@ -717,7 +726,8 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
       // has nothing managed cleanup could confirm; it takes the handle-bound path below.
       if (identitySupported && processHandle.pid !== undefined && (executionToken || rootIdentity)) {
         await cleanupManagedExecution(executionToken, processHandle.pid, rootIdentity, close,
-          Boolean(signal?.aborted || gracefulStopSignal?.aborted || execution.timedOut), options.onObservedProcesses);
+          Boolean(signal?.aborted || gracefulStopSignal?.aborted || execution.timedOut), options.onObservedProcesses,
+          !executionToken);
       } else {
         // Non-managed probes (and test runners without the native reader) can only signal a group
         // while its original child handle is still live. Never signal a bare group after it exits.
@@ -738,7 +748,7 @@ async function withAgent<T>(tool: ToolCommand, options: ProcessOptions & Pick<To
         if (inspectionFailed || (executionToken && !execution.turnEnded && execution.promptAttempted)) {
           throw new UnconfirmedExitError("无法确认工具的后代进程是否停止");
         }
-        if (escaped.length) {
+        if (escaped.length && (executionToken || signal?.aborted || gracefulStopSignal?.aborted || execution.timedOut)) {
           throw new UnconfirmedExitError(`工具的脱组子进程仍在运行，PID ${escaped.slice(0, 10).join("、")}${escaped.length > 10 ? " 等" : ""}`);
         }
       }
@@ -1034,7 +1044,7 @@ async function setSessionReasoning(agent: Agent, setup: ActiveSessionSetup, exec
 }
 
 export function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & {
-  toolId?: string; modelId?: string; sessionId?: string; allowPlanMode?: boolean;
+  modelId?: string; sessionId?: string; allowPlanMode?: boolean;
 }) {
   return withProbeStorage(tool, options.cwd, entry => withAgent(entry, options, async (agent, capabilities, execution) => {
     execution.phase = "读取模型选项";
@@ -1464,8 +1474,10 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
         if (!isAllowedModeValue(rawValue, execution.agentName, options.toolId, allowPlanMode)) {
           throw new ToolFailure("所选会话选项在当前工具中不可用");
         }
-        expectedMode = rawValue;
-        setup = await setSessionMode(agent, setup, execution, rawValue, beforeSettingsChange);
+        const isHermes = execution.agentName === "hermes-agent" || (!execution.agentName && options.toolId === "hermes");
+        expectedMode = isHermes && sessionModeSelector(setup)?.id === "edit_approval_policy"
+          ? (hermesModeToPolicyValue(rawValue) ?? rawValue) : rawValue;
+        setup = await setSessionMode(agent, setup, execution, expectedMode, beforeSettingsChange);
         actual = observeSettings(setup);
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
         if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
@@ -1607,8 +1619,12 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
               ...setup,
               modes: setup.modes ? { ...setup.modes, currentModeId: nextModeId } : { currentModeId: nextModeId, availableModes: [] },
               ...(setup.configOptions ? {
-                configOptions: setup.configOptions.map(option =>
-                  option.type === "select" && option.category === "mode" ? { ...option, currentValue: nextModeId } : option),
+                configOptions: setup.configOptions.map(option => {
+                  if (option.type !== "select" || option.category !== "mode") return option;
+                  const mapped = option.id === "edit_approval_policy" ? (hermesModeToPolicyValue(nextModeId) ?? nextModeId) : nextModeId;
+                  return optionFromSelector(option).choices.some(choice => choice.value === mapped)
+                    ? { ...option, currentValue: mapped } : option;
+                }),
               } : {}),
             };
             observeSettings(setup);

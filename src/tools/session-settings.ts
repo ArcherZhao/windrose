@@ -23,13 +23,25 @@ const allowedModesByAgent = new Map<string, readonly string[]>([
   ["@agentclientprotocol/claude-agent-acp", ["default", "acceptEdits", "auto", "plan"]],
   ["claude-agent-acp", ["default", "acceptEdits", "auto", "plan"]],
   ["Antigravity ACP Server", ["default", "accept-edits", "auto", "plan"]],
+  ["hermes-agent", ["ask", "workspace_session", "session", "default", "accept_edits", "dont_ask"]],
 ]);
 
 const allowedModesByToolId = new Map<string, readonly string[]>([
   ["codex", ["read-only", "workspace-write", "agent"]],
   ["claude", ["default", "acceptEdits", "auto", "plan"]],
   ["antigravity", ["default", "accept-edits", "auto", "plan"]],
+  ["hermes", ["ask", "workspace_session", "session", "default", "accept_edits", "dont_ask"]],
 ]);
+
+const hermesModeToPolicy = new Map<string, string>([
+  ["default", "ask"],
+  ["accept_edits", "workspace_session"],
+  ["dont_ask", "session"],
+]);
+
+export function hermesModeToPolicyValue(modeId: string): string | undefined {
+  return hermesModeToPolicy.get(modeId);
+}
 
 const allSafeModeValues = new Set([...allowedModesByToolId.values()].flat());
 
@@ -173,10 +185,15 @@ export function buildInitialConfigOptions(requested?: DispatchSettings, agentNam
   add("model", requested.modelId);
   add(initialReasoningConfigId(agentName, toolId), requested.reasoningEffort);
   const isCodex = agentName === "@agentclientprotocol/codex-acp" || agentName === "codex-acp" || toolId === "codex";
+  const isHermes = agentName === "hermes-agent" || (!agentName && toolId === "hermes");
   for (const [id, value] of Object.entries(requested.sessionOptions ?? {})) {
     if (!Object.hasOwn(sessionOptionLabels, id)) continue;
     if (id === "mode" && !isAllowedModeValue(value, agentName, toolId, allowPlanMode)) continue;
     if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(value, allowPlanMode)) continue;
+    if (id === "mode" && isHermes) {
+      add("edit_approval_policy", hermesModeToPolicyValue(value) ?? value);
+      continue;
+    }
     add(id, id === "fast-mode" && isCodex && value === "on" ? "fast" : value);
   }
   return entries;

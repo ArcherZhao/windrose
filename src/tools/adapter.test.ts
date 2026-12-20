@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings, runTool, toolLaunchIdentity,
   UnconfirmedExitError, type ActiveTurnHandle, type AvailableCommandSummary, type ResumeFailureDiagnostic, type SessionCompactionSummary,
   type SessionNoticeSummary, type ToolActivity } from "./adapter.ts";
+import type { ToolApproval } from "./approval.ts";
 import { readHermesSessions } from "./hermes-sessions.ts";
 import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
@@ -2758,6 +2759,135 @@ test("Phase 2：按 optionId 精准回传计划审批、按需声明 elicitation
     const forkReq = forkCalls.find(c => c.method === "session/fork");
     assert.equal(forkReq.params.cursorId, "before:msg-1");
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Hermes 支持 edit_approval_policy 模式切换、current_mode_update 映射、编辑审批，且只读握手不受脱组清理子进程误伤", async () => {
+  const root = mkdtempSync(join(tmpdir(), "windrose-hermes-acp-"));
+  const pidFile = join(root, "detached.pid");
+  const envFile = join(root, "env.json");
+  try {
+    const script = String.raw`
+      import { spawn } from "node:child_process";
+      import { writeFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, pidFile, envFile] = process.argv;
+      writeFileSync(envFile, JSON.stringify({ lazy: process.env.HERMES_DISABLE_LAZY_INSTALLS ?? null }));
+      // Simulate Hermes boot-time detached background housekeeping (e.g. hourly scratch prune).
+      const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { detached: true, stdio: "ignore" });
+      bg.unref();
+      writeFileSync(pidFile, String(bg.pid));
+      let policy = "ask";
+      let nextClientReq = 1;
+      const pending = new Map();
+      const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+      const askClient = (method, params) => new Promise(resolve => {
+        const id = nextClientReq++;
+        pending.set(id, resolve);
+        send({ id, method, params });
+      });
+      const cfg = () => [{
+        id: "edit_approval_policy", category: "mode", name: "Edits", type: "select", currentValue: policy,
+        options: [
+          { value: "ask", name: "Default" },
+          { value: "workspace_session", name: "Accept Edits" },
+          { value: "session", name: "Don't Ask" },
+        ],
+      }];
+      for await (const line of createInterface({ input: process.stdin })) {
+        const msg = JSON.parse(line);
+        if (msg.method === undefined && pending.has(msg.id)) {
+          const resolve = pending.get(msg.id);
+          pending.delete(msg.id);
+          resolve(msg.result);
+          continue;
+        }
+        const { id, method, params } = msg;
+        if (id === undefined) continue;
+        if (method === "initialize") {
+          send({ id, result: {
+            protocolVersion: 1,
+            agentInfo: { name: "hermes-agent", version: "1.0.7" },
+            agentCapabilities: { sessionCapabilities: { fork: {}, list: {}, resume: {} } },
+          } });
+        } else if (method === "session/new") {
+          send({ id, result: {
+            sessionId: "hm-1",
+            configOptions: cfg(),
+            modes: { currentModeId: "default", availableModes: [
+              { id: "default", name: "Default" },
+              { id: "accept_edits", name: "Accept Edits" },
+              { id: "dont_ask", name: "Don't Ask" },
+            ] },
+          } });
+        } else if (method === "session/set_config_option") {
+          if (params.configId === "edit_approval_policy") policy = params.value;
+          send({ id, result: { configOptions: cfg() } });
+        } else if (method === "session/prompt") {
+          (async () => {
+            const perm = await askClient("session/request_permission", {
+              sessionId: "hm-1",
+              toolCall: {
+                toolCallId: "edit-approval-1", kind: "edit", status: "pending", title: "Approve edit: /tmp/a.ts",
+                content: [{ type: "diff", path: "/tmp/a.ts", oldText: "old", newText: "new" }],
+              },
+              options: [
+                { optionId: "allow_once", kind: "allow_once", name: "Allow edit" },
+                { optionId: "deny", kind: "reject_once", name: "Deny" },
+              ],
+            });
+            send({ method: "session/update", params: { sessionId: "hm-1",
+              update: { sessionUpdate: "current_mode_update", currentModeId: "dont_ask" } } });
+            send({ method: "session/update", params: { sessionId: "hm-1",
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify({ policy, perm: perm.outcome }) } } } });
+            send({ id, result: { stopReason: "end_turn" } });
+          })();
+        }
+      }
+    `;
+    const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, pidFile, envFile] };
+
+    // 1. Read-only handshake & tool settings succeed cleanly despite boot-time detached housekeeping process,
+    //    and default HERMES_DISABLE_LAZY_INSTALLS=1 when toolId is "hermes".
+    const hs = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 5000, toolId: "hermes" });
+    assert.equal(hs.agent, "hermes-agent");
+    assert.equal(hs.sessionFork, true);
+    assert.deepEqual(JSON.parse(readFileSync(envFile, "utf8")), { lazy: "1" });
+    const detachedHandshakePid = Number(readFileSync(pidFile, "utf8"));
+    try { process.kill(detachedHandshakePid, "SIGTERM"); } catch {}
+
+    const catalog = await readToolSettings(tool, { ...options, toolId: "hermes" });
+    assert.deepEqual(catalog.extras.find(e => e.id === "mode")?.choices.map(c => c.value), ["ask", "workspace_session", "session"]);
+    try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch {}
+
+    // 2. Real turn applies edit_approval_policy, forwards edit approval with diff location, and maps current_mode_update.
+    const cleanScript = script.replace('const bg = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { detached: true, stdio: "ignore" });\n      bg.unref();\n      writeFileSync(pidFile, String(bg.pid));', "");
+    const cleanTool = { command: process.execPath, args: ["--input-type=module", "-e", cleanScript, pidFile, envFile] };
+    for (const [mode, policy] of [
+      ["workspace_session", "workspace_session"],
+      ["default", "ask"], ["accept_edits", "workspace_session"], ["dont_ask", "session"],
+    ]) {
+      const seenApprovals: ToolApproval[] = [];
+      let finalTelemetry: ToolTelemetry | undefined;
+      const res = await runTool(cleanTool, {
+        ...options,
+        toolId: "hermes",
+        settings: { composerSettings: true, sessionOptions: { mode } },
+        onApproval: async approval => {
+          seenApprovals.push(approval);
+          return { outcome: "selected", optionId: "allow_once" };
+        },
+        onTelemetry: sample => { finalTelemetry = sample; },
+      });
+      assert.deepEqual(JSON.parse(res.text), { policy, perm: { outcome: "selected", optionId: "allow_once" } });
+      assert.deepEqual(seenApprovals[0]?.locations, ["/tmp/a.ts"]);
+      assert.equal(finalTelemetry?.sessionSettings?.mode, "session");
+    }
+  } finally {
+    if (existsSync(pidFile)) {
+      try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGTERM"); } catch {}
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });

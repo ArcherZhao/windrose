@@ -705,7 +705,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (handshakeProbes.size >= 4) return Promise.resolve(failed());
     const probeStartedSeq = includeAccountStatus ? ++accountObservationSeq : undefined;
     const probe = (options.readHandshake ?? readToolHandshake)(tool, {
-      cwd, timeoutMs: Math.min(config.timeoutMs, 8000), ...(includeAccountStatus ? { includeAccountStatus: true } : {}),
+      toolId: tool.id, cwd, timeoutMs: Math.min(config.timeoutMs, 8000), ...(includeAccountStatus ? { includeAccountStatus: true } : {}),
     }).then(result => {
       const now = Date.now();
       const accountSeq = includeAccountStatus && (result.auth || result.quota)
@@ -1662,7 +1662,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (!probe) {
       if (sessionListProbes.size >= 4) throw new RequestError(409, "正在读取会话列表，请稍后重试");
       probe = listToolSessions(tool, {
-        cwd: project.cwd, previousCwd: project.previousCwd, cursor: page, timeoutMs: Math.min(config.timeoutMs, 8000),
+        toolId: tool.id, cwd: project.cwd, previousCwd: project.previousCwd, cursor: page, timeoutMs: Math.min(config.timeoutMs, 8000),
       }).finally(() => sessionListProbes.delete(key));
       sessionListProbes.set(key, probe);
     }

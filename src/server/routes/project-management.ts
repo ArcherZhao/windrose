@@ -89,7 +89,7 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     let probe = directoryProbes.get(tool.id);
     if (!probe) {
       if (directoryProbes.size >= 2) throw new RequestError(409, "正在发现项目目录，请稍后重试");
-      probe = discoverToolDirectories(tool, { cwd: discoveryCwd, timeoutMs: Math.min(config.timeoutMs, 6500) })
+      probe = discoverToolDirectories(tool, { toolId: tool.id, cwd: discoveryCwd, timeoutMs: Math.min(config.timeoutMs, 6500) })
         .finally(() => directoryProbes.delete(tool.id));
       directoryProbes.set(tool.id, probe);
     }

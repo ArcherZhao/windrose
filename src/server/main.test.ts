@@ -2440,6 +2440,46 @@ test("项目发现只读近期 ACP 目录，规范化去重且明确截断和不
   }
 });
 
+test("Hermes 自定义启动命令在会话列表与项目发现中均禁用惰性安装", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const discovered = join(root, "discovered");
+  await mkdir(discovered);
+  const previous = process.env.HERMES_DISABLE_LAZY_INSTALLS;
+  delete process.env.HERMES_DISABLE_LAZY_INSTALLS;
+  t.after(() => {
+    if (previous !== undefined) process.env.HERMES_DISABLE_LAZY_INSTALLS = previous;
+    else delete process.env.HERMES_DISABLE_LAZY_INSTALLS;
+  });
+  const source = String.raw`
+    import { createInterface } from "node:readline";
+    const [project, discovered] = process.argv.slice(1);
+    if (process.env.HERMES_DISABLE_LAZY_INSTALLS !== "1") process.exit(67);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      if (method === "initialize") reply({ protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } });
+      else if (method === "session/list") reply({ sessions: [
+        { sessionId: "session", cwd: params.cwd ? project : discovered },
+      ] });
+    }
+  `;
+  config.tools = [{ id: "hermes", name: "Hermes", command: process.execPath,
+    args: ["--input-type=module", "-e", source, root, discovered] }];
+  const service = await launch(config);
+  try {
+    const sessions = await service.request("/api/sessions?projectId=test&toolId=hermes");
+    assert.equal(sessions.status, 200, await sessions.clone().text());
+    assert.equal((await sessions.json()).sessions[0].sessionId, "session");
+    const directories = await service.request(projectManagement + "/discover", { toolId: "hermes" },
+      "hermes-discover", { origin: service.host });
+    assert.equal(directories.status, 200, await directories.clone().text());
+    assert.deepEqual(await directories.json(), { directories: [{ cwd: discovered }], truncated: false });
+  } finally {
+    await service.close();
+  }
+});
+
 test("项目发现后续页超时仍保留已读取的目录", async t => {
   const config = await fixture(t);
   config.timeoutMs = 900;
@@ -7844,6 +7884,7 @@ test("工具状态暴露 ACP 认证与额度摘要，且模式切换在 HTTP 边
   config.tools = [
     { id: "codex", name: "Codex", command: process.execPath, args: [] },
     { id: "claude", name: "Claude", command: process.execPath, args: [] },
+    { id: "hermes", name: "Hermes", command: process.execPath, args: [] },
   ];
   const service = await launch(config, {
     readHandshake: async (_tool, opts) => ({
@@ -7879,11 +7920,20 @@ test("工具状态暴露 ACP 认证与额度摘要，且模式切换在 HTTP 边
   const settled = await readState(service, (await allowed.json()).taskId, 0, "succeeded");
   assert.equal(settled.result.text, JSON.stringify({ mode: "workspace-write" }));
 
+  const allowedHermes = await service.request("/api/tasks", {
+    projectId: "test", toolId: "hermes", instruction: "Hermes 安全模式", sessionOptions: { mode: "workspace_session" },
+  }, "mode-hermes-ok");
+  assert.equal(allowedHermes.status, 201);
+  const settledHermes = await readState(service, (await allowedHermes.json()).taskId, 0, "succeeded");
+  assert.equal(settledHermes.result.text, JSON.stringify({ mode: "workspace_session" }));
+
   for (const [toolId, badMode] of [
     ["codex", "agent-full-access"],
     ["codex", "plan"],
     ["claude", "bypassPermissions"],
     ["claude", "plan"],
+    ["hermes", "bypassPermissions"],
+    ["hermes", "plan"],
   ]) {
     const blocked = await service.request("/api/tasks", {
       projectId: "test", toolId, instruction: "拒绝", sessionOptions: { mode: badMode },

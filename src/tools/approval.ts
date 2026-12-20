@@ -53,8 +53,13 @@ function isAntigravityAgent(name: unknown, toolId?: string) {
   return name === "Antigravity ACP Server" || (!name && toolId === "antigravity");
 }
 
+function isHermesAgent(name: unknown, toolId?: string) {
+  return name === "hermes-agent" || (!name && toolId === "hermes");
+}
+
 export function isSupportedApprovalAgent(name: unknown, version: unknown, toolId?: string) {
-  return isSupportedCodex(name, version) || isClaudeAgent(name, toolId) || isAntigravityAgent(name, toolId);
+  return isSupportedCodex(name, version) || isClaudeAgent(name, toolId) || isAntigravityAgent(name, toolId) ||
+    isHermesAgent(name, toolId);
 }
 
 function record(value: unknown, fields?: string[]): value is Record<string, unknown> {
@@ -68,6 +73,25 @@ function printable(value: unknown, limit: number, multiline = false): value is s
   // control characters and remaining format controls (including BiDi spoofing overrides/isolates).
   const displayed = (multiline ? value.replace(/[\r\n\t]/g, "") : value).replace(/\u200d/g, "");
   return !/[\p{Cc}\p{Cf}]/u.test(displayed);
+}
+
+function extractDiffPaths(value: unknown): { paths: string[]; invalid?: boolean } {
+  if (value === undefined) return { paths: [] };
+  if (!Array.isArray(value)) return { paths: [], invalid: true };
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!record(item) || item.type !== "diff") continue;
+    if (typeof item.path !== "string" || !item.path.trim() || !printable(item.path, 4096)) {
+      return { paths: [], invalid: true };
+    }
+    const normalized = item.path.trim();
+    if (!seen.has(normalized) && paths.length < 32) {
+      seen.add(normalized);
+      paths.push(normalized);
+    }
+  }
+  return { paths };
 }
 
 function extractContentText(value: unknown): { text?: string; invalid?: boolean } {
@@ -88,6 +112,16 @@ function extractContentText(value: unknown): { text?: string; invalid?: boolean 
   if (!combined) return {};
   if (Buffer.byteLength(combined) > 8192) return { invalid: true };
   return { text: combined };
+}
+
+function isOversizedHermesCommandEcho(command: string | undefined, description: unknown, content: unknown) {
+  if (!command || typeof description !== "string" ||
+    (description !== "" && !printable(description, 8192, true)) || !Array.isArray(content) || content.length !== 1) return false;
+  const [item] = content;
+  if (!record(item) || item.type !== "content" || !record(item.content) || item.content.type !== "text") return false;
+  // Hermes echoes the separately displayed command and description as one text block.
+  const expected = description ? `${description}\n$ ${command}` : `$ ${command}`;
+  return Buffer.byteLength(expected) > 8192 && item.content.text === expected;
 }
 
 function buildApprovalDetail(rawInput: Record<string, unknown> | undefined, content: unknown): {
@@ -256,6 +290,24 @@ function classifyAntigravityOption(option: RawOption, isExitPlan: boolean, polic
   return;
 }
 
+function classifyHermesOption(option: RawOption, policy?: ApprovalPolicy): ApprovalOption | undefined {
+  if (isForbiddenOption(option)) return;
+  if (option.optionId === "allow_once" && option.kind === "allow_once") {
+    return { ...option, scope: "once" };
+  }
+  if (option.optionId === "allow_session" && option.kind === "allow_always") {
+    return policy?.allowPersistentOptions ? { ...option, scope: "session", elevated: true } : undefined;
+  }
+  if (option.optionId === "allow_always" && option.kind === "allow_always") {
+    return policy?.allowPersistentOptions ? { ...option, scope: "persistent", elevated: true } : undefined;
+  }
+  if ((option.optionId === "deny" || option.optionId === "deny_always") &&
+      (option.kind === "reject_once" || option.kind === "reject_always")) {
+    return { ...option, scope: "reject" };
+  }
+  return;
+}
+
 export function readPermissionApproval(
   value: unknown,
   sessionId: string,
@@ -278,6 +330,7 @@ export function readPermissionApproval(
 
   const isCodex = isSupportedCodex(agentName, agentVersion);
   const isClaude = isClaudeAgent(agentName, toolId);
+  const isHermes = isHermesAgent(agentName, toolId);
   // Distinguish exit-plan approval (Codex implement_plan / Claude ExitPlanMode) from EnterPlanMode
   // (which also uses kind: "switch_mode" but offers ordinary allow-once / reject options).
   const isExitPlan = toolName === "ExitPlanMode" ||
@@ -308,12 +361,17 @@ export function readPermissionApproval(
     };
   }
 
-  const locations = parseLocations(toolCall.locations, false);
-  if (locations === null) return;
+  const rawLocations = parseLocations(toolCall.locations, false);
+  if (rawLocations === null) return;
+  const diffPaths = extractDiffPaths(toolCall.content);
+  if (diffPaths.invalid) return;
+  const mergedLocations = [...new Set([...(rawLocations ?? []), ...diffPaths.paths])].slice(0, 32);
+  const locations = mergedLocations.length ? mergedLocations : undefined;
 
   const allowedOptions = rawOptions.flatMap(option => {
     const classified = isCodex ? classifyCodexOption(option, isExitPlan, policy)
       : isClaude ? classifyClaudeOption(option, isExitPlan, policy)
+      : isHermes ? classifyHermesOption(option, policy)
       : classifyAntigravityOption(option, isExitPlan, policy);
     return classified ? [classified] : [];
   });
@@ -335,7 +393,9 @@ export function readPermissionApproval(
 
   const command = rawInput && printable(rawInput.command, 8192, true) ? rawInput.command : undefined;
   const cwd = rawInput && printable(rawInput.cwd, 4096) && isAbsolute(rawInput.cwd) ? rawInput.cwd : undefined;
-  const detailInfo = buildApprovalDetail(rawInput, toolCall.content);
+  const oversizedEcho = isHermes && toolKind === "execute" &&
+    isOversizedHermesCommandEcho(command, rawInput?.description, toolCall.content);
+  const detailInfo = buildApprovalDetail(rawInput, oversizedEcho ? undefined : toolCall.content);
   if (detailInfo.invalid) return;
   const isOpaqueMcpPrompt = isCodex && (
     title === "Question from MCP server" ||

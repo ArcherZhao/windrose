@@ -771,6 +771,33 @@ function groupReplaced(group: number, leader: ManagedProcess | undefined, snapsh
     compareManagedProcess(leader, current) === "replaced" && current.group === group));
 }
 
+/** Read-only probes may leave detached housekeeping, but must confirm the root and original group are gone. */
+export function rootAndGroupAbsent(execution: { pid: number; rootIdentity?: ManagedProcess; observedProcesses: readonly ManagedProcess[] },
+  snapshot: ManagedSnapshot | undefined) {
+  if (!snapshot || snapshot.partial) return false;
+  const { pid, rootIdentity: root } = execution;
+  const rootGroup = root?.group ?? pid;
+  const rootCurrent = snapshot.identities.get(pid);
+  if (rootCurrent && (!root || compareManagedProcess(root, rootCurrent) !== "replaced")) return false;
+  const rootRow = snapshot.processes?.get(pid);
+  if (!rootCurrent && !snapshot.exited?.has(pid) &&
+    (snapshot.unreadable.has(pid) || rootRow && !rootRow.zombie)) return false;
+  if (!groupReplaced(rootGroup, root?.pid === rootGroup ? root : undefined, snapshot)) {
+    if (snapshot.presentGroups?.has(rootGroup)) return false;
+    // presentGroups supplements the census when ps has missed group members.
+    // Live census rows still block cleanup even when native identity reads failed.
+    for (const row of snapshot.processes?.values() ?? []) {
+      if (row.group === rootGroup && !row.zombie && !snapshot.exited?.has(row.pid)) return false;
+    }
+  }
+  return !execution.observedProcesses.some(item => {
+    if (item.pid !== pid && item.group !== rootGroup) return false;
+    const current = snapshot.identities.get(item.pid);
+    return current ? sameManagedProcess(item, current) :
+      snapshot.unreadable.has(item.pid) && !snapshot.exited?.has(item.pid);
+  });
+}
+
 export function assessExecution(execution: ExecutionIdentity, snapshot: ManagedSnapshot) {
   const token = execution.executionToken;
   const partial = Boolean(snapshot.partial);
