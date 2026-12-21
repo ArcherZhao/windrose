@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import type { CompiledContext, ContextHistory, ContextManifest, ContextMode, MemoryIdentity, MemoryTask,
   ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
+import { tasteScanLimit, type TasteTask, type TasteTurn } from "../memory/trajectory-types.ts";
 import { hasMemoryWriteIntent, requestDigest } from "../memory/write-intent.ts";
 import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, handoffPromptByteLimit,
   handoffSourceText, isValidSourceRange, formatExternalHandoffPrompt, normalizeExternalHandoff, type ExternalHandoff, type SourceRange } from "../handoff.ts";
@@ -319,6 +320,115 @@ export class Store {
         deliveryEvidence: deliveryEvidence ? JSON.parse(deliveryEvidence) as DeliveryEvidence : null,
         ...(projectIdentity ? { projectIdentity: JSON.parse(projectIdentity) as ProjectIdentity } : {}),
       })) };
+    } finally {
+      if (ownTransaction) this.db.exec("ROLLBACK");
+    }
+  }
+
+  memoryTrajectoryCandidates(cutoff: string, allowedIds: string[]) {
+    if (!allowedIds.length) return [];
+    return this.db.prepare(`SELECT t.id AS taskId, t.project_id AS projectId, coalesce(tr.revision, 0) AS revision
+      FROM tasks t JOIN assignments a ON t.id = a.task_id
+      LEFT JOIN task_revisions tr ON tr.task_id = t.id
+      LEFT JOIN memory_dream_trajectories progress ON progress.task_id = t.id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      LEFT JOIN assignment_verdicts v ON v.assignment_id = a.id
+      WHERE t.lifecycle <> 'deleted' AND t.project_id IN (SELECT value FROM json_each(?))
+        AND progress.batch IS NULL AND coalesce(progress.processed_revision, -1) < coalesce(tr.revision, 0)
+        AND (progress.next_retry_at IS NULL OR progress.next_retry_at <= ?)
+        AND (progress.status IS NOT 'failed' OR coalesce(tr.revision, 0) > coalesce(progress.attempt_revision, -1))
+      GROUP BY t.id
+      HAVING max(a.state IN ('queued','starting','running','needs_check')) = 0
+        AND max(max(coalesce(m.finished_at, a.cancelled_at, a.started_at, t.created_at),
+          coalesce(v.updated_at, ''))) <= ?
+        AND max(a.rowid) > coalesce((SELECT max(last_assignment_rowid) FROM workstation_evidence_origins), 0)
+      ORDER BY max(max(coalesce(m.finished_at, a.cancelled_at, a.started_at, t.created_at),
+        coalesce(v.updated_at, ''))) DESC, t.id LIMIT ?`).all(JSON.stringify(allowedIds), Date.now(), cutoff, tasteScanLimit) as
+        { taskId: string; revision: number; projectId: string }[];
+  }
+
+  memoryTaskTrajectory(taskId: string, currentProject: (projectId: string) => ProjectIdentity | undefined): TasteTask | undefined {
+    const ownTransaction = !this.db.isTransaction;
+    if (ownTransaction) this.db.exec("BEGIN");
+    try {
+      const task = this.db.prepare(`SELECT project_id AS projectId FROM tasks WHERE id = ? AND lifecycle <> 'deleted'`)
+        .get(taskId) as { projectId: string } | undefined;
+      if (!task) return;
+      const project = currentProject(task.projectId);
+      if (!project) return;
+      const revision = this.memoryTaskRevision(taskId)!;
+      const rows = this.db.prepare(`SELECT a.id, a.rowid, a.instruction, a.source_result_id AS sourceResultId,
+          s.resume_from_assignment_id AS resumeFromId,
+          ar.source_assignment_id AS reviewSourceId, ar.source_result_id AS reviewResultId, ar.parsed_verdict AS parsedVerdict,
+          v.verdict, v.reason_tags AS reasonTags, v.note, m.delivery_evidence AS deliveryEvidence,
+          CASE WHEN r.rowid > origins.result_boundary AND a.state = 'succeeded' THEN r.id END AS resultId,
+          CASE WHEN r.rowid > origins.result_boundary AND a.state = 'succeeded'
+            THEN substr(r.text, 1, CASE WHEN ar.assignment_id IS NULL THEN 1500 ELSE 64000 END)
+          END AS resultText,
+          rp.project_key AS resultKey, rp.project_metadata AS resultMetadata,
+          CASE WHEN p.assignment_id IS NOT NULL THEN p.project_identity
+            WHEN rp.result_id IS NOT NULL AND r.rowid > origins.result_boundary
+              THEN json_object('key', rp.project_key, 'metadata', json(rp.project_metadata))
+            WHEN c.prompt_attempted_at IS NOT NULL AND a.state <> 'succeeded' THEN c.project_identity
+          END AS projectIdentity
+        FROM assignments a
+        CROSS JOIN (SELECT coalesce(max(last_assignment_rowid), 0) AS assignment_boundary,
+          coalesce(max(last_result_rowid), 0) AS result_boundary FROM workstation_evidence_origins) origins
+        LEFT JOIN assignment_contexts c ON c.assignment_id = a.id
+        LEFT JOIN assignment_memory_projects p ON p.assignment_id = a.id
+        LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+        LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
+        LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
+        LEFT JOIN assignment_verdicts v ON v.assignment_id = a.id
+        LEFT JOIN results r ON r.assignment_id = a.id
+        LEFT JOIN result_memory_projects rp ON rp.result_id = r.id
+        WHERE a.task_id = ? AND a.rowid > origins.assignment_boundary AND a.cancelled_at IS NULL
+          AND a.state IN ('succeeded', 'failed', 'interrupted') AND a.prompt_rejected_code IS NULL
+          AND (a.state = 'succeeded' OR a.prompt_sent_at IS NOT NULL OR a.prompt_accepted_at IS NOT NULL
+            OR c.delivered_at IS NOT NULL)
+        ORDER BY a.rowid`).all(taskId) as unknown as {
+          id: string; rowid: number; instruction: string; sourceResultId: string | null; resumeFromId: string | null;
+          reviewSourceId: string | null; reviewResultId: string | null; parsedVerdict: string | null;
+          verdict: string | null; reasonTags: string | null; note: string | null; deliveryEvidence: string | null;
+          resultId: string | null; resultText: string | null; resultKey: string | null; resultMetadata: string | null;
+          projectIdentity: string | null;
+        }[];
+      const verified = rows.filter(row => row.projectIdentity &&
+        sameMemoryProjectIdentity(JSON.parse(row.projectIdentity) as ProjectIdentity, project));
+      const byId = new Map(verified.map(row => [row.id, row]));
+      const results = new Set(verified.flatMap(row => row.resultId && row.resultKey && row.resultMetadata &&
+        sameMemoryProjectIdentity({ key: row.resultKey, metadata: JSON.parse(row.resultMetadata) as ProjectMetadata }, project)
+        ? [row.resultId] : []));
+      const validReview = (row: typeof rows[number]) => !!row.reviewSourceId && !!row.reviewResultId &&
+        byId.get(row.reviewSourceId)?.resultId === row.reviewResultId && results.has(row.reviewResultId);
+      const invalidSource = (row: typeof rows[number]) => !!((row.sourceResultId && !results.has(row.sourceResultId)) ||
+        (row.resumeFromId && !byId.has(row.resumeFromId)) || (row.reviewSourceId && !validReview(row)));
+      // Links point backward in the task. Drop unusable source results before later turns can cite them.
+      for (const row of verified) {
+        if (row.resultId && invalidSource(row)) results.delete(row.resultId);
+      }
+      const reviewed = new Set(verified.filter(row => validReview(row) && row.resultId &&
+        results.has(row.resultId)).map(row => row.reviewSourceId));
+      const turns: TasteTurn[] = verified.map(row => {
+        const reviewValid = validReview(row);
+        // Retain an invalid review's classification, but not its cross-boundary source or content.
+        const sourceInvalid = invalidSource(row);
+        const resultValid = !!row.resultId && results.has(row.resultId) && !sourceInvalid;
+        const verdictValid = row.reviewSourceId ? reviewValid : reviewed.has(row.id);
+        return {
+          id: row.id, rowid: row.rowid, instruction: sourceInvalid ? "" : row.instruction,
+          files: resultValid && row.deliveryEvidence ? (JSON.parse(row.deliveryEvidence) as DeliveryEvidence).files ?? [] : [],
+          ...(resultValid ? { resultId: row.resultId!, resultText: row.resultText ?? "" } : {}),
+          ...(!sourceInvalid && row.sourceResultId ? { sourceResultId: row.sourceResultId } : {}),
+          ...(!sourceInvalid && row.resumeFromId ? { resumeFromId: row.resumeFromId } : {}),
+          ...(row.reviewSourceId ? { review: { sourceId: reviewValid ? row.reviewSourceId : "",
+            ...(reviewValid && row.parsedVerdict ? { parsedVerdict: row.parsedVerdict } : {}) } } : {}),
+          ...(row.verdict && verdictValid && !sourceInvalid ? { verdict: { verdict: row.verdict,
+            reasonTags: row.reasonTags ? JSON.parse(row.reasonTags) as string[] : [],
+            ...(row.note ? { note: row.note } : {}) } } : {}),
+        };
+      });
+      return { taskId, revision, projectId: task.projectId, project, turns };
     } finally {
       if (ownTransaction) this.db.exec("ROLLBACK");
     }

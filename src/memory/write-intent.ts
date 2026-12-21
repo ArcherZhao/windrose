@@ -74,6 +74,21 @@ export function initializeMemoryWrites(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS memory_inbox_auto_approvals_recent
       ON memory_inbox_decisions(decided_at DESC, proposal_id DESC)
       WHERE actor = '${dreamAutoActor}';
+    CREATE TABLE IF NOT EXISTS memory_dream_trajectories (
+      task_id TEXT PRIMARY KEY,
+      processed_revision INTEGER NOT NULL DEFAULT -1,
+      last_processed_assignment_rowid INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL CHECK (status IN ('pending', 'skipped', 'extracted', 'failed')),
+      batch TEXT,
+      batch_revision INTEGER,
+      attempt_revision INTEGER,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at INTEGER,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_memory_dream_trajectories_batch
+      ON memory_dream_trajectories (updated_at) WHERE batch IS NOT NULL;
     CREATE TABLE IF NOT EXISTS memory_dream_state (
       singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
       through_revision INTEGER NOT NULL DEFAULT 0,

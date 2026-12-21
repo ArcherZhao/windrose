@@ -19,7 +19,7 @@ import { indexTempPrefix, isMemoryPrivateFile, readGit } from "./fs-store.ts";
 import { openMemoryIndex } from "./index-db.ts";
 import { corruptMemoryIndexBaseWithWal } from "./index-db.test-fixture.ts";
 import { MemoryIndexer } from "./indexer.ts";
-import { canonicalOrigin, getProjectIdentity } from "./project-key.ts";
+import { canonicalOrigin, checkProjectIdentity, checkTrajectoryProject, getProjectIdentity } from "./project-key.ts";
 import { retrieveMemory } from "./retriever.ts";
 import { MemoryService } from "./service.ts";
 import type { CompileContextInput, MemorySource, MemoryTask, ProjectIdentity } from "./types.ts";
@@ -1041,4 +1041,21 @@ test("独立审稿固定用户规则、偏好和项目公约，按改动路径�
   assert.doesNotMatch(memory.compile({ ...review, reviewChangedPaths: [] }).compiledPrompt, /改动路径命中的项目决策/u);
   assert.doesNotMatch(memory.compile(input({ query: "unrelated" })).compiledPrompt, /偏好正文不匹配查询/u);
   assert.equal(memory.compile({ ...review, context: { enabled: false } }).compiledPrompt, "待审内容");
+});
+
+test("轨迹区分暂缺或同步中的元数据和确认的项目身份漂移", t => {
+  const { config, identity, project, register, put } = setup(t);
+  const current = getProjectIdentity(project, identity.workstationUuid);
+  const check = () => checkTrajectoryProject(config.root, current);
+  const path = register();
+  assert.equal(check(), true);
+  rmSync(path);
+  assert.throws(check, { status: 503, errorCode: "MEMORY_PROJECT_UNAVAILABLE" });
+  assert.equal(checkProjectIdentity(config.root, current).valid, false);
+  put("projects/shared~mine/project.meta.json", "{");
+  assert.throws(check, { status: 503, errorCode: "MEMORY_PROJECT_UNAVAILABLE" });
+  put("projects/shared~mine/project.meta.json", JSON.stringify({ kind: "shared", memoryKey: "other" }));
+  assert.equal(check(), false);
+  register();
+  assert.equal(check(), true);
 });

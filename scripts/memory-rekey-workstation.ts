@@ -75,6 +75,7 @@ export function rekeyWorkstation(filename: string) {
           db.exec("DELETE FROM memory_inbox_decisions");
         }
         if (hasTable.get("memory_auto_approve_quota")) db.exec("DELETE FROM memory_auto_approve_quota");
+        if (hasTable.get("memory_dream_trajectories")) db.exec("DELETE FROM memory_dream_trajectories");
         if (hasTable.get("memory_dream_state")) {
           db.exec(`UPDATE memory_dream_state SET through_revision = COALESCE((SELECT MAX(rowid) FROM results), 0),
             requested = 0, last_run_at = NULL, batch = NULL WHERE singleton = 1`);

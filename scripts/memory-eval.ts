@@ -6,7 +6,7 @@ import { parseArgs } from "node:util";
 import { serviceConfigPath } from "../src/config-path.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "../src/memory/config.ts";
 import { createContextSnapshotCompiler, repeatedPinReason, reviewKindExcludedReason } from "../src/memory/context-compiler.ts";
-import { memoryRootPath } from "../src/memory/fs-store.ts";
+import { listMemoryFiles, memoryRootPath, readMemoryFile } from "../src/memory/fs-store.ts";
 import { MemoryIndexer } from "../src/memory/indexer.ts";
 import { getProjectIdentity } from "../src/memory/project-key.ts";
 import type { ContextManifest, ContextMode, MemoryIdentity, MemoryProject, MemorySource, ProjectIdentity } from "../src/memory/types.ts";
@@ -45,6 +45,8 @@ export type EvalStatsReport = {
     approve: number; reject: number; abandoned: number; acceptanceRate: number | null;
     auto: { approve: number; reject: number; superseded: number; supersededRate: number | null; excluded: number };
   };
+  trajectory: { approve: number; reject: number; abandoned: number; automatic: number;
+    acceptanceRate: number | null; pending: number | null };
   verdicts?: {
     eligibleTasks: number; annotatedTasks: number; taskCoverage: number | null;
     eligibleAssignments: number; annotatedAssignments: number; assignmentCoverage: number | null;
@@ -315,7 +317,41 @@ export function exportVerdictSamples(db: DatabaseSync, limit = 50, days?: number
     .map(({ reasonTags, ...row }) => ({ ...row, reasonTags: JSON.parse(String(reasonTags)) as string[] }));
 }
 
-export function collectStats(db: DatabaseSync, options: { days?: number; now?: number } = {}): EvalStatsReport {
+function trajectoryStats(db: DatabaseSync, cutoff: string | null, root?: string): EvalStatsReport["trajectory"] {
+  const stats: EvalStatsReport["trajectory"] = {
+    approve: 0, reject: 0, abandoned: 0, automatic: 0, pending: null, acceptanceRate: null,
+  };
+  if (!hasTable(db, "memory_inbox_decisions")) return stats;
+  const automatic = tableColumns(db, "memory_inbox_decisions").has("actor") ? "actor = 'dream-auto'" : "0";
+  const rows = db.prepare(`SELECT decision, ${automatic} AS automatic, count(*) AS n FROM memory_inbox_decisions
+    WHERE proposal_id GLOB 'dream-taste-*' AND length(proposal_id)=44 AND substr(proposal_id,13) NOT GLOB '*[^0-9a-f]*'
+    ${cutoff ? "AND decided_at >= ?" : ""} GROUP BY decision, automatic`).all(...(cutoff ? [cutoff] : []));
+  for (const { decision, automatic, n } of rows) {
+    if (automatic) stats.automatic += Number(n);
+    else if (decision === "approve" || decision === "reject" || decision === "abandoned") stats[decision] += Number(n);
+  }
+  if (stats.approve + stats.reject) stats.acceptanceRate = round(stats.approve / (stats.approve + stats.reject), 4);
+  if (root && hasTable(db, "workstation_identity")) {
+    const uuid = db.prepare("SELECT workstation_uuid FROM workstation_identity WHERE singleton=1").get()?.workstation_uuid;
+    const decided = db.prepare("SELECT 1 FROM memory_inbox_decisions WHERE proposal_id=?");
+    try {
+      let count = 0;
+      for (const name of listMemoryFiles(root, "inbox")) {
+        if (!/^dream-taste-[a-f0-9]{32}\.json$/.test(name)) continue;
+        const id = name.slice(0, -5);
+        if (decided.get(id)) continue;
+        const file = readMemoryFile(root, "inbox/" + name, 256 * 1024);
+        if (!file) continue;
+        const proposal = JSON.parse(file.content);
+        if (uuid && proposal.sourceWorkstationUuid === uuid && proposal.proposalId === id) count++;
+      }
+      stats.pending = count;
+    } catch { /* An unavailable inbox cannot be counted as empty. */ }
+  }
+  return stats;
+}
+
+export function collectStats(db: DatabaseSync, options: { days?: number; now?: number; memoryRoot?: string } = {}): EvalStatsReport {
   const cutoff = options.days !== undefined
     ? new Date((options.now ?? Date.now()) - options.days * 86_400_000).toISOString() : null;
   const evidence = contextEvidence(db);
@@ -469,6 +505,7 @@ export function collectStats(db: DatabaseSync, options: { days?: number; now?: n
         excluded: autoExcludedItems,
       },
     },
+    trajectory: trajectoryStats(db, cutoff, options.memoryRoot),
     ...(verdicts ? { verdicts } : {}),
   };
 }
@@ -845,6 +882,8 @@ export function formatStatsMarkdown(report: EvalStatsReport) {
     `- 人工审批：批准 ${report.dreaming.approve} · 驳回 ${report.dreaming.reject} · 搁置 ${report.dreaming.abandoned} · 采纳率 ${percent(report.dreaming.acceptanceRate)}`,
     `- 自动准入：入库 ${auto.approve} · 清理重复 ${auto.reject} · 事后标为过时 ${auto.superseded}（${percent(auto.supersededRate)}） · 派发中人工剔除 ${auto.excluded} 次。`,
   ];
+  const taste = report.trajectory;
+  lines.push(`- 轨迹偏好人工批准 ${taste.approve} · 驳回 ${taste.reject} · 采纳率 ${percent(taste.acceptanceRate)} · 搁置 ${taste.abandoned} · 自动处理 ${taste.automatic} · 当前待审 ${taste.pending ?? "N/A"}。`);
   if (report.verdicts) {
     const { verdicts } = report;
     const { distribution, reviews } = verdicts;
@@ -986,7 +1025,7 @@ function run() {
         }, null, 2));
         return;
       }
-      const report = collectStats(db, { days });
+      const report = collectStats(db, { days, memoryRoot: values["memory-root"] ?? config.memory?.root });
       console.log(values.json ? JSON.stringify(report, null, 2) : formatStatsMarkdown(report));
     } finally { db.close(); }
     return;

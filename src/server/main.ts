@@ -14,7 +14,7 @@ import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
 import { isIndexBusy, MemoryIndexOpenError, MemoryIndexVerificationError } from "../memory/index-db.ts";
 import { MemoryIndexRefresh } from "../memory/indexer.ts";
-import { checkProjectIdentity, getProjectIdentity, isUuid4 } from "../memory/project-key.ts";
+import { checkProjectIdentity, checkTrajectoryProject, getProjectIdentity, isUuid4 } from "../memory/project-key.ts";
 import { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions, ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
 import { MemoryWriteService } from "../memory/write-service.ts";
@@ -479,6 +479,17 @@ export function createApp(inputConfig: ServiceConfig, options: {
           }
         },
         legacyMigrationProject: id => projectIdentity(projects.requireActive(id)),
+        taste: {
+          candidates: (cutoff, allowedIds) => store.memoryTrajectoryCandidates(cutoff,
+            projects.list().filter(project => !project.archived && allowedIds.includes(project.id)).map(project => project.id)),
+          read: taskId => store.memoryTaskTrajectory(taskId, projectId => {
+            const project = projects.list().find(item => item.id === projectId && !item.archived);
+            if (!project) return;
+            const current = projectIdentity(project);
+            if (!current) throw new RequestError(503, "项目身份暂时无法核对，请稍后重试", "MEMORY_PROJECT_UNAVAILABLE");
+            return checkTrajectoryProject(effectiveMemory.root, current) ? current : undefined;
+          }),
+        },
         review: reviewIds.size ? {
           projects: () => projects.list().filter(project => !project.archived && reviewIds.has(project.id))
             .flatMap(project => verifiedProjectIdentity(project) ?? []),

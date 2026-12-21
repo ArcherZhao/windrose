@@ -1,3 +1,4 @@
+import { RequestError } from "../server/request-error.ts";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { contentHash, memoryPath, readGit, readMemoryFile } from "./fs-store.ts";
@@ -131,7 +132,12 @@ export function matchingProjectMetadata(content: string, expected: ProjectMetada
     Object.entries(expected).every(([key, value]) => fields[key] === value);
 }
 
-export function checkProjectIdentity(root: string, identity: ProjectIdentity) {
+// A transient read failure must not advance the trajectory cursor or discard a frozen batch.
+export function checkTrajectoryProject(root: string, identity: ProjectIdentity) {
+  return checkProjectIdentity(root, identity, true).valid;
+}
+
+export function checkProjectIdentity(root: string, identity: ProjectIdentity, retryUnavailable = false) {
   if (!isProjectKey(identity.key)) throw new Error("记忆项目键无效");
   const path = `projects/${identity.key}`;
   try {
@@ -145,11 +151,13 @@ export function checkProjectIdentity(root: string, identity: ProjectIdentity) {
     }
     if (directory.isDirectory()) {
       const file = readMemoryFile(root, path + "/project.meta.json", projectMetadataByteLimit);
+      if (!file && retryUnavailable) throw new Error("项目元数据暂缺");
       if (file && matchingProjectMetadata(file.content, identity.metadata)) {
         return { exists: true, valid: true, metadataEtag: file.etag };
       }
     }
   } catch {
+    if (retryUnavailable) throw new RequestError(503, "项目记忆身份暂时无法核对，请稍后重试", "MEMORY_PROJECT_UNAVAILABLE");
     // A project with malformed or unsafe metadata cannot supply project-scoped content.
   }
   return { exists: true, valid: false,

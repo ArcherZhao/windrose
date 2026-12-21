@@ -6,17 +6,19 @@ import { RequestError } from "../server/request-error.ts";
 import type { DreamingConfig } from "./config.ts";
 import { autoApprovalComparisonsCurrent, autoApprovalContent, eligibleAutoApproval, isAutoApprovalRecord,
   sameAutoRevisionMetadata } from "./dream-auto-approve.ts";
-import { reviewDreamProposal, sameReviewContent, type DreamReview, type ReadyReview } from "./dream-review.ts";
+import { reviewDreamProposal, reviewContentKey, sameReviewContent, type DreamReview, type ReadyReview } from "./dream-review.ts";
 import { Dreamer, dreamRetryInterval, type DreamProposal, type DreamSourceEvidence } from "./dreamer.ts";
 import { isRetryableDreamingError, type requestDream } from "./dreamer-runner.ts";
 import { listMemoryDirectories, listMemoryFiles, memoryPath, memoryReadByteLimit, readMemoryFile, readMemoryMarkdownHeader } from "./fs-store.ts";
 import { projectRegistrationConflicts } from "./legacy-migration.ts";
 import { ineffectiveness, intentionsPath as intentPath, memoryFileCanChangeScope, memoryMarkdownPath, parseIntention, parseIntentions,
   parseMemoryMarkdown, parseMemoryScope, parseMemoryYaml, replaceIntention, splitMemoryMarkdown, validEvidenceRef } from "./markdown-store.ts";
-import { checkProjectIdentity } from "./project-key.ts";
+import { checkProjectIdentity, checkTrajectoryProject } from "./project-key.ts";
 import { checkedPath, readBytes, rootOwner, uuidV4, withRootOwner, type WriteIdentity } from "./root-owner.ts";
 import type { MemoryItem, MemoryScope, ProjectIdentity } from "./types.ts";
-import { bytesHash, clipReceipt, dreamAutoActor, makeClip, memoryEtag, MemoryWriteIntents, readClip, requestDigest,
+import type { TasteDraft, TasteSource } from "./trajectory-types.ts";
+import { hasDirectTasteEvidence } from "./trajectory-taste.ts";
+import { bytesHash, clipReceipt, dreamAutoActor, hasMemoryWriteIntent, makeClip, memoryEtag, MemoryWriteIntents, readClip, requestDigest,
   writeMemoryCommand, type ClipSource, type FileGuard, type WritePlan } from "./write-intent.ts";
 
 export type { DreamEvidence } from "./dreamer-runner.ts";
@@ -34,6 +36,7 @@ type WriteOptions = {
   legacyMigrationProject?: (projectId: string) => ProjectIdentity | undefined;
   onError?: (error: unknown) => void;
   requestDream?: typeof requestDream;
+  taste?: TasteSource;
   review?: {
     projects: () => ProjectIdentity[];
     evidence: (ref: string, project: ProjectIdentity, allowedProjects?: ReadonlySet<string>) =>
@@ -49,11 +52,16 @@ type StoredReview = StoredReadyReview | Exclude<DreamReview, ReadyReview> |
   { status: "pending"; retryAt: number };
 type SavedReview = { model: string; raw: string; result: StoredReview };
 type InboxItem = NonNullable<ReturnType<typeof inboxRecord>>;
+type TasteBatch = {
+  lookupByProject: Map<string, (proposal: MemoryItem) => MemoryItem | undefined>;
+  pending?: Map<string, Set<string>>;
+};
 const ownerActor = "owner";
 const proposalName = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const maximumContent = 256 * 1024;
 const inboxPath = (id: string) => `inbox/${id}.json`;
 const autoRequestId = (item: InboxItem) => `auto:${item.proposalId}:${item.etag.slice(0, 16)}`;
+const isTasteProposal = (id: string) => /^dream-taste-[a-f0-9]{32}$/u.test(id);
 
 function invalid(message: string) {
   return new RequestError(422, message, "MEMORY_CONTENT_INVALID");
@@ -216,6 +224,7 @@ export class MemoryWriteService {
   private readonly rejectedAutoReviews = new WeakMap<InboxItem, string>();
   private inboxCache = new Map<string, { version: string; item: ReturnType<typeof inboxRecord> }>();
   private recoveryTimer?: ReturnType<typeof setInterval>;
+  private tasteBatch?: TasteBatch;
 
   constructor(options: WriteOptions) {
     this.options = options;
@@ -233,6 +242,12 @@ export class MemoryWriteService {
       publish: proposal => this.publish(proposal),
       onError: error => options.onError?.(error),
       request: options.requestDream,
+      taste: options.taste && {
+        ...options.taste,
+        writable: () => this.writable,
+        beginBatch: () => this.beginTasteBatch(),
+        publish: (draft, project) => this.publishTaste(draft, project),
+      },
       review: options.review && (signal => this.advanceDreamReview(signal)),
     });
   }
@@ -363,7 +378,7 @@ export class MemoryWriteService {
     const records = this.inboxRecords(true);
     const decisions = this.decisions(records);
     const pending = records.filter(item => item.sourceWorkstationUuid === this.options.identity.workstationUuid &&
-      !decisions.has(item.proposalId) && projects.has(item.projectKey));
+      !decisions.has(item.proposalId) && projects.has(item.projectKey) && !isTasteProposal(item.proposalId));
     const reviews = new Map<InboxItem, SavedReview | undefined>();
     const getReview = (item: InboxItem) => {
       if (!reviews.has(item)) reviews.set(item, this.savedReview(item));
@@ -671,6 +686,13 @@ export class MemoryWriteService {
       ? new Set(this.options.review.projects().map(project => project.key)) : undefined;
     return { items: records.map(item => {
       const decision = decisions.get(item.proposalId);
+      if (!decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && isTasteProposal(item.proposalId)) {
+        return { ...item, decision, review: {
+          status: "ready" as const, recommendation: "defer" as const, riskTier: "high" as const,
+          reason: "请核对提案直接引用的用户纠偏指令，确认它表达了可复用的项目偏好。",
+          createdAt: item.createdAt,
+        } };
+      }
       const enabled = !decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && reviewKeys?.has(item.projectKey);
       if (!enabled) return { ...item, decision };
       const saved = this.savedReview(item)?.result;
@@ -920,9 +942,123 @@ export class MemoryWriteService {
     if (item.id !== id || JSON.stringify(item.evidenceRefs) !== JSON.stringify(proposal.evidenceRefs)) {
       throw invalid("编辑提案须保留提案 ID 与原证据");
     }
+    if (isTasteProposal(id)) {
+      if (item.kind !== "preference") throw invalid("轨迹偏好提案须保留 preference 类型");
+      this.checkTasteApprovalEvidence(root, proposal);
+    }
     const target = this.itemPlan(root, { path: proposal.path, content, expectedEtag });
     if (!target) return null;
     return { ...target, ...common, resources: [...common.resources, ...target.resources] };
+  }
+
+  private checkTasteApprovalEvidence(root: string, proposal: InboxItem) {
+    const direct = /^wr:\/\/([^/]+)\/task\/([^/]+)\/assignment\/([^/]+)$/u.exec(proposal.evidenceRefs[0]);
+    const task = direct?.[1] === this.options.identity.workstationUuid ? this.options.taste?.read(direct[2]) : undefined;
+    if (!task || !direct || task.project.key !== proposal.projectKey ||
+        !checkTrajectoryProject(root, task.project) ||
+        !hasDirectTasteEvidence(task, direct[3])) {
+      throw new RequestError(409, "轨迹偏好的用户纠偏证据已失效，请核对后驳回提案", "MEMORY_EVIDENCE_MISSING");
+    }
+  }
+
+  private beginTasteBatch() {
+    const batch: TasteBatch = { lookupByProject: new Map() };
+    this.tasteBatch = batch;
+    return () => {
+      if (this.tasteBatch === batch) this.tasteBatch = undefined;
+    };
+  }
+
+  private pendingTasteKeys() {
+    const now = new Date().toISOString();
+    const pending = new Map<string, Set<string>>();
+    const records = this.inboxRecords(true);
+    const decisions = this.decisions(records);
+    for (const record of records) {
+      if (record.kind !== "preference" || decisions.has(record.proposalId)) continue;
+      const existing = approvedContent(record.path, record.content);
+      if (ineffectiveness(existing, now)) continue;
+      const key = reviewContentKey(existing);
+      let ids = pending.get(key);
+      if (!ids) pending.set(key, ids = new Set());
+      ids.add(record.proposalId);
+    }
+    return pending;
+  }
+
+  private duplicateTaste(root: string, project: ProjectIdentity, item: MemoryItem) {
+    const batch: TasteBatch = this.tasteBatch ?? { lookupByProject: new Map() };
+    let lookup = batch.lookupByProject.get(project.key);
+    if (!lookup) {
+      lookup = this.options.review?.duplicateLookup?.(project);
+      if (!lookup) throw new RequestError(503, "项目偏好索引暂不可用，请稍后重试", "MEMORY_INDEX_UNAVAILABLE");
+      batch.lookupByProject.set(project.key, lookup);
+    }
+    const now = new Date().toISOString();
+    const duplicate = lookup(item);
+    if (duplicate) {
+      const current = readMemoryFile(root, duplicate.path);
+      if (current?.etag === duplicate.etag && !ineffectiveness(duplicate, now)) return true;
+    }
+
+    // The batch shares a single snapshot. Recheck only exact matches before
+    // suppressing a proposal since an external sync may have edited the files.
+    const pending = batch.pending ??= this.pendingTasteKeys();
+    const key = reviewContentKey(item);
+    for (const id of pending.get(key) ?? []) {
+      if (this.decision(id)) continue;
+      let current: InboxItem | undefined;
+      try { current = inboxRecord(root, id); }
+      catch { continue; }
+      if (!current) continue;
+      const existing = approvedContent(current.path, current.content);
+      if (!ineffectiveness(existing, now) && sameReviewContent(existing, item)) return true;
+    }
+    return false;
+  }
+
+  private rememberTastePublication(item: MemoryItem) {
+    const pending = this.tasteBatch?.pending;
+    if (!pending) return;
+    const key = reviewContentKey(item);
+    let ids = pending.get(key);
+    if (!ids) pending.set(key, ids = new Set());
+    ids.add(item.id);
+  }
+
+  private proposalWritePlan(root: string, proposal: Omit<DreamProposal, "expectedTargetEtag">): WritePlan {
+    const path = inboxPath(proposal.proposalId);
+    const content = JSON.stringify({ ...proposal, expectedTargetEtag: memoryEtag(root, proposal.path) }, null, 2) + "\n";
+    return {
+      resources: [path, `proposal:${proposal.proposalId}`], file: { path, expectedEtag: null, content },
+      receipt: { status: 201, body: { proposalId: proposal.proposalId } },
+    };
+  }
+
+  private publishTaste(draft: TasteDraft, project: ProjectIdentity): "done" | "skip" | "review" {
+    const { requestId, directId: _directId, reviewIds: _reviewIds, ...proposal } = draft;
+    const digest = requestDigest("/internal/memory/dream/proposal", proposal);
+    const prior = this.intents.prior(ownerActor, requestId, digest);
+    if (prior) return prior.status < 300 ? "done" : "skip";
+    return this.own((root, rootUuid) => {
+      const item = approvedContent(proposal.path, proposal.content);
+      if (!isTasteProposal(proposal.proposalId) || item.id !== proposal.proposalId || item.kind !== "preference" ||
+          proposal.sourceWorkstationUuid !== this.options.identity.workstationUuid ||
+          item.scope !== `project:${project.key}` || proposal.path !== `projects/${project.key}/facts/${item.id}.md` ||
+          JSON.stringify(item.evidenceRefs) !== JSON.stringify(proposal.evidenceRefs)) throw invalid("轨迹偏好提案无效");
+      if (!hasMemoryWriteIntent(this.options.db, ownerActor, requestId)) {
+        if (!checkTrajectoryProject(root, project)) return "skip";
+        if (this.decision(proposal.proposalId)) return "done";
+        const existing = inboxRecord(root, proposal.proposalId);
+        if (existing?.sourceWorkstationUuid === proposal.sourceWorkstationUuid && existing.path === proposal.path) return "done";
+        if (existing || this.duplicateTaste(root, project, item)) return "skip";
+      }
+      const result = this.intents.run(ownerActor, requestId, digest, "dream_proposal", root, rootUuid,
+        () => this.proposalWritePlan(root, proposal));
+      if (result.status < 300) this.rememberTastePublication(item);
+      if (result.body.errorCode === "MEMORY_WRITE_NEEDS_REVIEW") return "review";
+      return result.status < 300 ? "done" : "skip";
+    });
   }
 
   private publish(draft: Omit<DreamProposal, "expectedTargetEtag"> & { requestId?: string }) {
@@ -930,7 +1066,6 @@ export class MemoryWriteService {
       const item = approvedContent(draft.path, draft.content);
       const identity = this.options.project(item.scope.slice(8));
       if (!identity || !checkProjectIdentity(root, identity).valid) return;
-      const path = inboxPath(draft.proposalId);
       if (this.decision(draft.proposalId)) return;
       const { requestId = draft.proposalId, ...proposal } = draft;
       const digest = requestDigest("/internal/memory/dream/proposal", proposal);
@@ -939,11 +1074,7 @@ export class MemoryWriteService {
         if (existing?.sourceWorkstationUuid === draft.sourceWorkstationUuid && existing.path === draft.path) {
           return { resources: [], receipt: { status: 200, body: { proposalId: draft.proposalId } } };
         }
-        const content = JSON.stringify({ ...proposal, expectedTargetEtag: memoryEtag(root, proposal.path) }, null, 2) + "\n";
-        return {
-          resources: [path, `proposal:${draft.proposalId}`], file: { path, expectedEtag: null, content },
-          receipt: { status: 201, body: { proposalId: draft.proposalId } },
-        };
+        return this.proposalWritePlan(root, proposal);
       });
       if (result.body.errorCode === "MEMORY_WRITE_NEEDS_REVIEW") {
         throw new RequestError(409, "Dreaming 提案写入待核对", "MEMORY_WRITE_NEEDS_REVIEW");

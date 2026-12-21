@@ -5,6 +5,8 @@ export type DreamingConfig = {
   enabled: boolean; idleMinutes: number; provider: "openai-compatible";
   baseUrl: string; model: string; apiKeyEnv: string;
   reviewProjectIds: string[];
+  trajectoryTasteEnabled: boolean;
+  trajectorySettleMinutes: number;
   autoApproveProjectIds: string[];
   autoApproveRevised: boolean;
   autoDismissDuplicates: boolean;
@@ -101,6 +103,8 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
       model: nonempty(dreaming.model, "qwen2.5:14b", "memory.dreaming.model"),
       apiKeyEnv,
       reviewProjectIds,
+      trajectoryTasteEnabled: boolean(dreaming.trajectoryTasteEnabled, false, "memory.dreaming.trajectoryTasteEnabled"),
+      trajectorySettleMinutes: number(dreaming.trajectorySettleMinutes, 30, 1, 1440, "memory.dreaming.trajectorySettleMinutes", true),
       autoApproveProjectIds,
       autoApproveRevised: boolean(dreaming.autoApproveRevised, false, "memory.dreaming.autoApproveRevised"),
       autoDismissDuplicates: boolean(dreaming.autoDismissDuplicates, false, "memory.dreaming.autoDismissDuplicates"),

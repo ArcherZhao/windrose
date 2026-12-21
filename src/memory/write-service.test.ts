@@ -21,6 +21,7 @@ import { rootOwner } from "./root-owner.ts";
 import { MemoryService } from "./service.ts";
 import { abandonMemoryWrite, bytesHash, inspectMemoryWrite, requestDigest } from "./write-intent.ts";
 import { MemoryWriteService } from "./write-service.ts";
+import type { TasteDraft, TasteTask } from "./trajectory-types.ts";
 
 const actor = "owner";
 const items = "/api/memory/items";
@@ -75,6 +76,207 @@ function record(id: string, ref?: string) {
   return `---\nid: ${id}\nkind: fact\nscope: project:shared~phase2\nstatus: active\ntrust: ${ref ? "tool_output" : "user_explicit"}\n` +
     (ref ? `confidence: 0.7\nevidence_refs:\n  - "${ref}"\n` : "") + "---\n# 项目事实\n\n保存已有证据。\n";
 }
+
+function tasteFixture(f: ReturnType<typeof fixture>) {
+  const task: TasteTask = {
+    taskId: "taste-task", revision: 4, projectId: "project", project: f.project,
+    turns: [
+      { id: "first", rowid: 1, instruction: "检查本次修改", files: ["src/main.ts"] },
+      { id: "correction", rowid: 2, instruction: "以后提交前都跑测试", files: ["src/main.ts"] },
+    ],
+  };
+  let readable = true;
+  const taste = {
+    candidates: () => [],
+    read: (taskId: string) => readable && taskId === task.taskId ? task : undefined,
+  };
+  const draft = (suffix: string, title = "测试惯例"): TasteDraft => {
+    const id = "dream-taste-" + suffix.repeat(32);
+    const ref = `wr://${f.identity.workstationUuid}/task/${task.taskId}/assignment/correction`;
+    return {
+      proposalId: id, requestId: "request-" + id, path: `projects/${f.project.key}/facts/${id}.md`,
+      content: record(id, ref).replace("kind: fact", "kind: preference")
+        .replace("# 项目事实", "# " + title).replace("保存已有证据。", "提交前跑测试。"),
+      sourceWorkstationUuid: f.identity.workstationUuid, evidenceRefs: [ref], createdAt: new Date().toISOString(),
+      directId: "correction", reviewIds: [],
+    };
+  };
+  const removeEvidence = () => { readable = false; };
+  return { taste, draft, removeEvidence };
+}
+
+test("轨迹偏好仅在本地去重，关闭提取后仍可审批并要求直接证据及原偏好类型", t => {
+  const f = fixture(t);
+  const { taste, draft, removeEvidence } = tasteFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const writer = f.open({ taste, review: {
+    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    duplicateLookup: project => memory.duplicateLookup(project),
+  } });
+  const first = draft("a");
+  assert.equal(writer["publishTaste"](first, f.project), "done");
+  assert.equal(writer["publishTaste"](first, f.project), "done");
+  assert.equal(writer["publishTaste"](draft("b"), f.project), "skip");
+  assert.equal(writer.inbox().items.length, 1);
+  const [item] = writer.inbox(first.proposalId).items;
+  const json = JSON.parse(file(f.root, `inbox/${first.proposalId}.json`));
+  assert.equal(json.directId, undefined);
+  assert.equal(json.reviewIds, undefined);
+  assert.ok("review" in item && item.review?.status === "ready");
+  assert.match(item.review.reason, /用户纠偏指令/);
+  const route = `/api/memory/inbox/${first.proposalId}/decide`;
+  const input = { decision: "approve", expectedProposalEtag: item.etag, expectedTargetEtag: null };
+  assert.equal(writer.execute(actor, "change-kind", route, { ...input,
+    content: first.content.replace("kind: preference", "kind: fact") }).status, 422);
+  assert.equal(writer.execute(actor, "approve-taste", route, input).status, 200);
+  assert.equal(parseMemoryMarkdown(first.path, file(f.root, first.path)).kind, "preference");
+  assert.equal(writer["publishTaste"](draft("b"), f.project), "skip");
+  const different = draft("c", "另一个表达");
+  assert.equal(writer["publishTaste"](different, f.project), "done");
+  const pending = writer.inbox(different.proposalId).items[0];
+  removeEvidence();
+  const pendingRoute = `/api/memory/inbox/${different.proposalId}/decide`;
+  const approval = writer.execute(actor, "approve-missing", pendingRoute,
+    { ...input, expectedProposalEtag: pending.etag });
+  assert.equal(approval.status, 409);
+  assert.equal(approval.body.errorCode, "MEMORY_EVIDENCE_MISSING");
+  assert.equal(existsSync(join(f.root, different.path)), false);
+  assert.equal(writer.execute(actor, "reject-missing", pendingRoute,
+    { decision: "reject", expectedProposalEtag: pending.etag }).status, 200);
+});
+
+test("轨迹发布批次内复用本地去重，新增提案参与后续检查且下批重新读取", t => {
+  const f = fixture(t);
+  const { taste, draft } = tasteFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const lookup = t.mock.method(memory, "duplicateLookup");
+  const writer = f.open({ taste, review: {
+    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    duplicateLookup: project => memory.duplicateLookup(project),
+  } });
+  const release = writer["beginTasteBatch"]();
+  const first = draft("a");
+  const second = draft("b", "不同标题");
+  try {
+    assert.equal(writer["publishTaste"](first, f.project), "done");
+    assert.equal(writer["publishTaste"](second, f.project), "done");
+    assert.equal(writer["publishTaste"](draft("c", "不同标题"), f.project), "skip");
+    assert.equal(lookup.mock.callCount(), 1);
+    assert.equal(writer.inbox().items.length, 2);
+  } finally { release(); }
+  const [pending] = writer.inbox(first.proposalId).items;
+  assert.equal(writer.execute(actor, "reject-first", `/api/memory/inbox/${first.proposalId}/decide`, {
+    decision: "reject", expectedProposalEtag: pending.etag,
+  }).status, 200);
+  const next = writer["beginTasteBatch"]();
+  try {
+    assert.equal(writer["publishTaste"](draft("d"), f.project), "done");
+    assert.equal(lookup.mock.callCount(), 2);
+  } finally { next(); }
+});
+
+test("轨迹批次缓存中的重复提案被外部移走后不再拦截新提案", t => {
+  const f = fixture(t);
+  const { taste, draft } = tasteFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const writer = f.open({ taste, review: {
+    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    duplicateLookup: project => memory.duplicateLookup(project),
+  } });
+  const release = writer["beginTasteBatch"]();
+  const first = draft("a");
+  try {
+    assert.equal(writer["publishTaste"](first, f.project), "done");
+    assert.equal(writer["publishTaste"](draft("b"), f.project), "skip");
+    unlinkSync(join(f.root, "inbox", first.proposalId + ".json"));
+    assert.equal(writer["publishTaste"](draft("c"), f.project), "done");
+    assert.equal(writer.inbox().items.length, 1);
+  } finally { release(); }
+});
+
+test("轨迹偏好审批遇项目暂不可用时保留提案和原请求供重试", t => {
+  const f = fixture(t);
+  const { taste, draft } = tasteFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const writer = f.open({ taste, review: {
+    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    duplicateLookup: project => memory.duplicateLookup(project),
+  } });
+  const proposal = draft("f");
+  assert.equal(writer["publishTaste"](proposal, f.project), "done");
+  const [pending] = writer.inbox(proposal.proposalId).items;
+  const route = `/api/memory/inbox/${proposal.proposalId}/decide`;
+  const input = { decision: "approve", expectedProposalEtag: pending.etag, expectedTargetEtag: null };
+  const initialRead = taste.read;
+  taste.read = () => { throw new RequestError(503, "暂不可用", "MEMORY_PROJECT_UNAVAILABLE"); };
+  assert.throws(() => writer.execute(actor, "retry", route, input), blocked("MEMORY_PROJECT_UNAVAILABLE"));
+  assert.equal(writer.decision(proposal.proposalId), undefined);
+  assert.equal(writer.inbox().items.length, 1);
+  taste.read = initialRead;
+  assert.equal(writer.execute(actor, "retry", route, input).status, 200);
+});
+
+test("轨迹偏好重放已有写意图优先于去重且保留人工结清冲突", t => {
+  const f = fixture(t);
+  const { taste, draft } = tasteFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const writer = f.open({ taste, review: {
+    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    duplicateLookup: project => memory.duplicateLookup(project),
+  } });
+  const proposal = draft("d");
+  abortReceipt(f.db, proposal.requestId);
+  assert.throws(() => writer["publishTaste"](proposal, f.project), /interrupted before receipt/);
+  assert.equal(existsSync(join(f.root, `inbox/${proposal.proposalId}.json`)), true);
+  f.db.exec("DROP TRIGGER hold_receipt");
+  // A refresh with the same request ID must settle the already submitted write.
+  assert.equal(writer["publishTaste"](proposal, f.project), "done");
+  assert.equal(writer.overview().writeIntents.length, 0);
+  const conflicting = draft("e", "不同标题");
+  abortReceipt(f.db, conflicting.requestId);
+  assert.throws(() => writer["publishTaste"](conflicting, f.project), /interrupted before receipt/);
+  f.db.exec("DROP TRIGGER hold_receipt");
+  const inboxPath = join(f.root, `inbox/${conflicting.proposalId}.json`);
+  writeFileSync(inboxPath, "外部内容");
+  assert.equal(writer["publishTaste"](conflicting, f.project), "review");
+  assert.equal(writer.execute(actor, "keep-taste", `/api/memory/write-intents/${conflicting.requestId}/resolve`,
+    { resolution: "keep_current" }).status, 200);
+  assert.equal(writer["publishTaste"](conflicting, f.project), "skip");
+  assert.equal(readFileSync(inboxPath, "utf8"), "外部内容");
+  assert.equal(writer.overview().writeIntents.length, 0);
+});
+
+test("轨迹偏好即使开启自动审批和重复驳回也不进入审核队列", async t => {
+  const f = fixture(t);
+  const { taste, draft } = tasteFixture(f);
+  const config = automaticDreamFixture(f);
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const writer = f.open({ taste, dreaming: { ...config.dreaming, autoDismissDuplicates: true },
+    review: {
+      ...config.review,
+      duplicateLookup: project => memory.duplicateLookup(project),
+      evidence: () => { throw new Error("轨迹偏好不应进入自动审核"); },
+    },
+  });
+  const proposal = draft("f");
+  assert.equal(writer["publishTaste"](proposal, f.project), "done");
+  const duplicateContent = proposal.content.replace(`id: ${proposal.proposalId}`, "id: existing");
+  assert.equal(writer.execute(actor, "duplicate", items,
+    { path: projectPath, content: duplicateContent, expectedEtag: null }).status, 201);
+  assert.ok(memory.duplicateLookup(f.project)(parseMemoryMarkdown(proposal.path, proposal.content)));
+  assert.equal(writer["publishTaste"](draft("9"), f.project), "skip");
+  assert.equal(writer.autoDismissDuplicatesEnabled, true);
+  await writer["advanceDreamReview"](AbortSignal.timeout(1000));
+  assert.equal(writer.decision(proposal.proposalId), undefined);
+  assert.ok(writer.inbox(proposal.proposalId).items.length);
+  assert.equal(f.db.prepare("SELECT COUNT(*) AS n FROM memory_dream_reviews").get()?.n, 0);
+});
 
 test("Dreaming 自动批准默认关闭，校验审核项目子集与日配额", () => {
   const defaults = readMemoryConfig(undefined, process.cwd()).dreaming;

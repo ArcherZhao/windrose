@@ -33,6 +33,8 @@
       "model": "qwen2.5:14b",
       "apiKeyEnv": "WINDROSE_DREAM_API_KEY",
       "reviewProjectIds": [],
+      "trajectoryTasteEnabled": false,
+      "trajectorySettleMinutes": 30,
       "autoApproveProjectIds": [],
       "autoApproveRevised": false,
       "autoDismissDuplicates": false,

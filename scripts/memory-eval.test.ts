@@ -475,3 +475,25 @@ test("实际 pnpm 入口在主库写事务期间导出纯 JSON 并正确返回�
     assert.equal(digest(), before);
   } finally { db.exec("ROLLBACK"); }
 });
+
+test("轨迹偏好按来源和人工决定统计，待审仅计本机", t => {
+  const { root } = setupMemoryRoot(t);
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const db = store.memoryWriteDatabase();
+  const id = (n: number) => "dream-taste-" + String(n).padStart(32, "0");
+  const add = db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, ?, ?, ?, ?)");
+  const now = new Date().toISOString();
+  add.run(id(1), "approve", "owner", "a", now);
+  add.run(id(2), "reject", "owner", "b", now);
+  add.run(id(3), "reject", "dream-auto", "c", now);
+  add.run(id(4), "approve", "owner", "d", "2000-01-01T00:00:00Z");
+  add.run("dream-legacy", "approve", "owner", "e", now);
+  mkdirSync(join(root, "inbox"), { recursive: true });
+  for (const n of [1, 5, 6]) writeFileSync(join(root, "inbox", id(n) + ".json"), JSON.stringify({
+    proposalId: id(n), sourceWorkstationUuid: n === 6 ? "foreign" : store.memoryIdentity().workstationUuid,
+  }));
+  const report = collectStats(db, { days: 1, memoryRoot: root });
+  assert.deepEqual(report.trajectory, { approve: 1, reject: 1, automatic: 1, abandoned: 0, acceptanceRate: 0.5, pending: 1 });
+  assert.match(formatStatsMarkdown(report), /轨迹偏好人工批准 1/);
+});
