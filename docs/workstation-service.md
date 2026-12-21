@@ -17,7 +17,11 @@
 | POST /api/tasks | projectId、toolId、instruction，可选 sessionId 用于继续所选会话。首条指令保存为原始目标。在同一事务内创建任务、排队派发和回执，提交后返回 201、taskId、assignmentId。 |
 | POST /api/tasks/{id}/lifecycle | action 为 `archive`、`unarchive` 或 `delete`。沿用工作机绑定和幂等回执，成功返回 taskId 和 lifecycle。 |
 | POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
-| POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。分叉来源限同任务、同工具和同一配置作用域的恢复失败派发。工作机使用该派发记录的原会话，支持时创建分支。已保存的分支可用于重试。受理返回 201。 |
+| POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。附 cursorId 时从同一任务、工具与作用域内的已交付来源定点分叉，游标须仍允许使用。不附时沿用恢复失败分支的重试流程。启用上下文时使用 /fork/context。 |
+| POST /api/sessions/read | projectId、toolId、sessionId 打开只读跟看，之后用 readerId 和 revision 续读。返回 replace 或 append 及已过滤的消息。附 taskId 和 assignmentId 时只补查指定轮次的 forkPoints，读完自动关闭。 |
+| POST /api/sessions/read/close | 传 readerId，释放本次跟看的只读连接，返回 204。 |
+| POST /api/assignments/{id}/subagents/{childKey}/cancel | 传 generation、幂等键和工作机绑定。202 表示受理，最终以子工作状态为准。 |
+| POST /api/assignments/{id}/subagents/{childKey}/notify-parent | 只传 generation，使用工作机绑定和独立幂等键。父轮必须仍可接收纠偏。响应 outcome 为 injected、failed、unavailable 或 unknown，不创建下一轮派发。 |
 | GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
 | POST /api/task-history/search | 按工作机检索并分页。默认查询未归档任务。传入 `lifecycle: "archived"` 查询归档任务，可用空关键字浏览。 |
 | GET /api/tasks/{id}/status | 返回 `version`、`resumeRevision`、`active` 与执行中的 `liveAssignments`。新版客户端传 `liveParts`，其值为派发 ID 到已缓存 `partsRevision` 的 JSON 对象，首次传 `{}`。响应仅在部件版本变化时发 `parts`。旧客户端收到 `preview`，可用 `liveRevisions` 省略未变化的预览。详情版本或续接能力变化时重读详情。 |
@@ -27,6 +31,8 @@
 | POST /api/assignments/{id}/confirm-stopped | 仅限工作机本机，需绑定工作机 UUID 和 Idempotency-Key。请求体为 `{"confirmedStopped": true, "note": "…"}`，表示操作者已核实旧执行及其写操作停止。工作机先重新扫描，仍有可确认归属的存活进程，或只有 PID 的历史记录其原进程组仍有存活成员时返回 409；否则以待核对派发结算并释放会话，返回 200 及 taskId、assignmentId。请求体也可为 `{"keepRunning": true, "note": "…"}`：仅用于已交付答复的派发，不再核验存活，保留后台进程并释放会话，派发结算为成功；未交付的派发返回 409。派发不在待核对状态时返回 409，非本机请求返回 403。 |
 
 任务级 SSE 默认关闭。在工作机配置设置 `"taskEvents": true` 后可试用。远端入口需要允许该路由并逐帧转发。旧入口或连续连接失败时界面自动回到轮询。可用 URL 参数 `live=poll` 强制使用轮询。正式交付与停机状态仍以工作机记录为准。
+
+客户端只为已缓存完整子树的派发传递 `liveSubagents`，值为派发 ID 到 `subagentsRevision` 的 JSON 对象。SSE 用 `?subagents=delta` 请求同一优化。首次连接、重连或子工作内容和操作权限变化时发送完整子树。字段省略时，只能复用同一派发、同一修订号的树。审批和提问继续按入口权限独立返回。旧客户端不传版本时仍可获得完整快照。
 
 总览和本机、远程工作机的任务列表均可归档。窄屏向左滑动任务行，再点「归档」。宽屏从行尾操作菜单归档。也可从任务详情归档。归档后可通过旧链接只读查看，在「已归档任务」中恢复或确认删除。从总览打开归档列表时，可按工作机查看。排队、启动、运行或待核对的派发会阻止归档。删除后，任务详情及关联正文在 Windrose 中不可访问。数据库保留记录，原生工具会话、项目文件及已发布记忆各自保留。
 
@@ -53,6 +59,18 @@
 派发统计只汇集 Windrose 记录。上下文占用保存最后一个有效快照。轮次用量与 Hermes 会话累计用量保留各自口径，界面可同时展示首段输出时间、工具调用数和适配器报告的会话费用。账单、账号状态、提供商额度和 Hermes 原生历史从对应工具单独读取。账户与原生配置管理的覆盖详情见[工具能力清单](tool-capability-inventory.md)。
 
 每条写命令带 Idempotency-Key。事务内先检查用户、键和内容摘要（含方法、目标和规范化参数），再检查操作前提。同键同内容返回原响应；同键异内容或状态已变化返回 409，无效来源结果拒绝入队。回执与业务变更同时提交，工具启动发生在提交后。
+
+### 会话操作与跨机交接
+
+Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `canNotifyParent` 表示可以手动通知父轮。仅对本次工作机发起、同一代次且已确认的取消开放。绑定原连接，复用 `_session/steering`，与普通纠偏串行。工作机根据子级登记顺序和短标题生成通知。父轮已结束、未确认取消、代次变化或工具不支持时拒绝。明确未送达后可手动重试，结果未知时不重复注入。历史记录不提供操作。
+
+任务详情的 `forkPoints` 包含可定位的历史位置。使用 `canFork` 为真的点及原派发 ID 发起分叉。`forkDeliveredFromAssignmentId` 用于追溯实际来源，分叉操作的幂等根仍用于故障恢复。历史补查须能核对项目、会话与锚点，不保证恢复工具已经省略的位置。
+
+工具明确拒绝指定游标时，工作机同时撤销该点并记录 `forkStatus: "rejected"`，可取回指令改选位置。创建结果不明时返回 `unknown`，需先核对。已经取得分支身份时返回 `created`，可复用该分支继续。
+
+`/api/bootstrap` 中 `capabilities.sessionRead` 表示入口允许读取，实际工具还需声明读取扩展。远程入口由 `remoteSessionRead` 单独开启。读游标只留在工作机内存中，连接失效时重新核验并替换视图。设备代理升级时同步使用 `node scripts/export-device-workstation-routes.ts` 导出的路由清单。
+
+目标机声明 `capabilities.externalHandoff` 后，使用绑定该机的 `/api/tasks` 或 `/api/tasks/context`，附 `material: {kind: "external", source, quote, evidence}`。引用与固定材料只注入首轮，本次指令单独作为目标。待核对时仅保留摘要和目标身份等核对信息。404 表示暂时查不到回执，恢复相同材料后只可显式按原键重试。
 
 ## 项目登记
 
@@ -111,9 +129,9 @@
 
 模型目录按需从工具读取，按模型查询强度时在临时会话中探测。Codex 与 DeepSeek Harness 使用工具公布的 ACP 会话配置选项。Hermes 0.22.3 使用其模型选择器和会话级推理命令。设置与派发正文分别处理。[ACP 会话配置](https://agentclientprotocol.com/protocol/v1/session-config-options)
 
-按连接、会话与当前 prompt 轮次归集 session/update。仅按到达顺序拼接 agent_message_chunk 中的 text 内容，保持原始换行；排除思考、工具调用和进度消息。session/prompt 的响应给出 stopReason。end_turn、非空可见正文且执行正常收尾，才发布结果。cancelled、refusal、限制截断、空正文和传输中断均保留原因；部分文字可用于诊断。使用已发布 ACP SDK 和工具入口，只有特定版本确有缺口时才为该工具验证 CLI 回退的成功、错误和输出边界。[ACP 轮次协议](https://agentclientprotocol.com/protocol/v1/prompt-turn)
+按连接、会话和当前轮次归集消息。v1 按 prompt 结果判定，v2 结合插入回执、正文归属和前台状态判定。父级成功答复可先于子工作交付。此时派发仍为 `running`，`liveAssignments` 中保留 `parentDelivered`、`subagents` 及按入口过滤的 `approvals` 和 `elicitations`。请求按各自 requestId 结算。结束后子摘要与可见正文保存在 `processFeedback.subagents`，不恢复历史控制权限。连接丢失时保留已交付结果，未确认的子工作显示已断开。
 
-工具登记限单轮前台执行。工作机管理本轮进程组及可确认归属的子进程。已经脱离并重挂的进程和工具委托给外部守护进程的活动超出此进程检查的覆盖范围。传输中断且缺少协议终态时，保留原轮结果未知的诊断。工作机按进程清理结果决定是否释放会话。
+每次派发沿用自己的工具连接，存在活跃子工作时继续保持该连接。工作机管理本轮进程组及可确认归属的子进程。已经脱离并重挂的进程和工具委托给外部守护进程的活动超出此进程检查的覆盖范围。传输中断且缺少协议终态时，保留原轮结果未知的诊断。工作机按进程清理结果决定是否释放会话。
 
 回退到全工作机只执行一条派发的版本前，先处理所有 `starting`、`running` 和 `needs_check` 派发。旧版启动时会重建全局唯一索引，多条占用记录会导致索引创建失败。
 
@@ -124,7 +142,7 @@
 ```sh
 sqlite3 -readonly /path/to/windrose.sqlite "
 SELECT id, state FROM assignments
-WHERE material_source_result_id IS NOT NULL
+WHERE (material_source_result_id IS NOT NULL OR external_handoff IS NOT NULL)
   AND state IN ('queued', 'starting', 'running', 'needs_check');"
 ```
 

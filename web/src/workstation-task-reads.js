@@ -207,14 +207,19 @@ export function startTaskUpdates({
       const query = new URLSearchParams();
       const revisions = [];
       const partsRevisions = [];
+      const subagentsRevisions = [];
       for (const entry of feedback.values()) {
         revisions.push([entry.assignmentId, entry.revision]);
         if (Number.isSafeInteger(entry.partsRevision) && Array.isArray(entry.parts)) {
           partsRevisions.push([entry.assignmentId, entry.partsRevision]);
         }
+        if (Number.isSafeInteger(entry.subagentsRevision) && Array.isArray(entry.subagents)) {
+          subagentsRevisions.push([entry.assignmentId, entry.subagentsRevision]);
+        }
       }
       if (revisions.length) query.set("liveRevisions", JSON.stringify(Object.fromEntries(revisions)));
       query.set("liveParts", JSON.stringify(Object.fromEntries(partsRevisions)));
+      if (subagentsRevisions.length) query.set("liveSubagents", JSON.stringify(Object.fromEntries(subagentsRevisions)));
       const status = await read(`${path}/status?${query}`);
       if (superseded() || document.hidden) return 2500;
       let next = streaming ? feedback : reconcileTaskDispatchFeedback(feedback, taskId, status.liveAssignments);

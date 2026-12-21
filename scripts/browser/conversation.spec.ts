@@ -328,7 +328,7 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   const { taskId, assignmentId } = await first.json();
   const eventsPath = `/api/tasks/${taskId}/events`;
   let connections = 0;
-  await page.route(`**${eventsPath}`, route => {
+  await page.route(url => url.pathname === eventsPath, route => {
     if (++connections === 1) return route.fulfill({ status: 503, json: { error: "模拟 SSE 断开" } });
     return route.continue();
   });

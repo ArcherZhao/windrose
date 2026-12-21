@@ -16,6 +16,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
   const dispatchDraftJournal = createDraftJournal(workstation, { structured: true });
   const { hasStored: hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult } = store;
   let submittedRecent = null;
+  const submittedExternalDrafts = new Map();
   let writing = false;
   let writeEpoch = 0;
   let uploadingImage = null;
@@ -42,12 +43,14 @@ export function createWorkspaceClient(workstation, allDrafts) {
   function savePending(command, { retainInTab = false } = {}) {
     store.save(command, { keepMaterialText: keepTextDrafts() });
     if (retainInTab) submittedRecent = command;
+    if (command.externalDigest && command.draft) submittedExternalDrafts.set(command.key, command.draft);
     events.dispatchEvent(new Event("pending"));
   }
 
   function removePending(key) {
     store.remove(key);
     if (submittedRecent?.key === key) submittedRecent = null;
+    submittedExternalDrafts.delete(key);
     events.dispatchEvent(new Event("pending"));
   }
 
@@ -219,6 +222,22 @@ export function createWorkspaceClient(workstation, allDrafts) {
     imageDraftIds: new WeakMap(),
     dispatchChoices: dispatchChoiceStore.current, dispatchChoiceStore,
     dispatchSources: new Map(),
+    externalDraft: null,
+    acceptExternalReceipt(key) {
+      const submitted = submittedExternalDrafts.get(key);
+      if (submitted && drafts.current.get(submitted.key)?.revision === submitted.revision &&
+        this.clearExternalDraft(submitted.key)) {
+        this.draftCleared(submitted.key);
+      }
+    },
+    clearExternalDraft(key) {
+      const external = this.externalDraft;
+      if (!external || JSON.stringify(["external", external.key, external.projectId]) !== key) return false;
+      this.externalDraft = null;
+      drafts.current.delete(key);
+      this.modelChoices.delete(key);
+      return true;
+    },
     projectMutations: projectMutationStore(workstation.storageKey("project-mutation.")),
     modelChoices: new Map(),
     modelCatalogs,

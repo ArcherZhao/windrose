@@ -8738,3 +8738,469 @@ test("ACP v2 插入前优雅停止不保存拒绝回执，执行错误保留插�
   assert.equal(failed.failureStage, "running");
   assert.match(failed.error, /-32603.*fixture failure/);
 });
+
+test("父答复先交付，子级审批、表单、幂等取消和同会话排队互不干扰", async t => {
+  const config = await fixture(t);
+  const tls = await tlsFixture(config.projects[0].cwd);
+  const port = await reservePort();
+  config.remotePort = port.port;
+  config.publicOrigin = "https://windrose.example.test";
+  config.remoteToolApprovals = true;
+  const proxySecret = "subagent-approval-test-secret";
+  const ready = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
+  const children = ["A", "B"].map(title => ({
+    childKey: randomUUID(), parentId: "parent", sessionId: title, title, text: "",
+    state: "requires_action" as const, generation: 1, cancelSupported: true,
+  }));
+  let runs = 0;
+  let cancellations = 0;
+  const decisions: unknown[] = [];
+  await port.close();
+  const service = await launch(config, { proxySecret, remoteTls: tls, execute: async (_, opts) => {
+    runs++;
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    if (runs > 1) return { text: "next", sessionId: "parent" };
+    opts.onProtocol?.(2);
+    opts.onSubagentHandle?.({ async cancel(key, generation) {
+      assert.equal(key, children[0].childKey);
+      assert.equal(generation, 1);
+      cancellations++;
+      return true;
+    } });
+    opts.onSubagents?.(children);
+    const result = { text: "parent answer", sessionId: "parent" };
+    opts.onPromptTerminal?.("end_turn");
+    await opts.onParentDelivered!(result);
+    const approval = children.map(c => opts.onApproval!({ command: "pwd", cwd: opts.cwd }, opts.signal!, c.childKey));
+    const form = opts.onElicitation!({ message: "answer", fields: [{ type: "string", name: "answer", required: true }] },
+      opts.signal!, children[1].childKey);
+    ready.resolve();
+    decisions.push(...await Promise.all([...approval, form]));
+    await done.promise;
+    opts.onSubagents?.(children.map((c, i) => ({ ...c, state: "idle", cancelSupported: false,
+      stopReason: i ? "end_turn" : "cancelled", text: i ? "only B" : "" })));
+    return result;
+  } });
+  t.after(async () => { done.resolve(); await service.close(); });
+  const secured = remoteRequests(config.remotePort, tls.cert);
+  const headers = { "x-windrose-proxy-secret": proxySecret, origin: config.publicOrigin };
+  const call = (path: string, input?: object, key?: string) => secured(path, input, key, headers);
+  const bootstrap = await (await call("/api/bootstrap")).json();
+  assert.equal(bootstrap.capabilities.sessionRead, false);
+  assert.equal((await call("/api/sessions/read", {}, "not-enabled")).status, 403);
+  const { taskId, assignmentId } = await (await service.request("/api/tasks",
+    { projectId: "test", toolId: "one", instruction: "delegate" }, "child-start")).json();
+  await ready.promise;
+  const path = "/api/tasks/" + taskId;
+  const parent = await readState(service, taskId, 0, "running");
+  assert.equal(parent.result.text, "parent answer");
+  const status = (await (await call(path + "/status")).json()).liveAssignments[0];
+  assert.equal(status.parentDelivered, true);
+  assert.equal(status.approvals.length, 2);
+  assert.equal(status.approval, undefined);
+  assert.equal(status.elicitations[0].childKey, children[1].childKey);
+  assert.equal((await (await service.request(path + "/status")).json()).liveAssignments[0].approvals, undefined);
+  assert.equal((await (await call("/api/overview")).json()).pendingApprovals.length, 2);
+  assert.equal((await service.request(path + "/assignments", { toolId: "one", instruction: "continue", sessionId: "parent" },
+    "after-parent")).status, 201);
+  await readState(service, taskId, 1, "queued");
+  const prefix = "/api/assignments/" + assignmentId;
+  for (const [i, item] of status.approvals.entries()) {
+    const url = prefix + "/approvals/" + item.requestId;
+    assert.equal((await call(url, { decision: i ? "allow" : "cancel" }, "decision-" + i)).status, 202);
+    assert.equal((await call(url, { decision: "cancel" }, "stale-" + i)).status, 409);
+  }
+  assert.equal((await call(prefix + "/elicitations/" + status.elicitations[0].requestId,
+    { action: "accept", content: { answer: "B" } }, "answer-B")).status, 202);
+  const cancel = prefix + "/subagents/" + children[0].childKey + "/cancel";
+  const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+  assert.equal((await service.request(cancel, { generation: 2 }, "wrong", binding)).status, 409);
+  for (const key of ["cancel", "cancel", "also-cancel"]) {
+    assert.equal((await service.request(cancel, { generation: 1 }, key, binding)).status, 202);
+  }
+  assert.equal(cancellations, 1);
+  assert.equal(runs, 1);
+  assert.deepEqual(decisions, ["cancel", "allow", { action: "accept", content: { answer: "B" } }]);
+  done.resolve();
+  const final = await readState(service, taskId, 0, "succeeded");
+  assert.equal(final.result.resultId, parent.result.resultId);
+  assert.equal(final.processFeedback.subagents[1].text, "only B");
+  assert.equal(final.processFeedback.subagents[0].stopReason, "cancelled");
+  assert.equal((await readState(service, taskId, 1, "succeeded")).result.text, "next");
+  assert.equal((await service.request(cancel, { generation: 1 }, "stale", binding)).status, 409);
+  assert.equal((await service.request(cancel, { generation: 1 }, "cancel", binding)).status, 202);
+  assert.equal(runs, 2);
+});
+
+test("只读跟看仅向当前项目展示已保存的正文，合并并发重读、游标过期重建和丢失响应", async t => {
+  const config = await fixture(t);
+  const cursors: (string | undefined)[] = [];
+  let opened = 0;
+  let closed = 0;
+  const gate = Promise.withResolvers<void>();
+  const first = { sessionId: "native", update: { sessionUpdate: "agent_message_chunk", messageId: "a",
+    content: { type: "text", text: "one" } } };
+  const service = await launch(config, { openReader: async (_tool, opts) => {
+    assert.equal(opts.sessionId, "native");
+    opened++;
+    return {
+      protocolVersion: 2,
+      async close() { closed++; },
+      async read(cursor) {
+        cursors.push(cursor);
+        if (cursors.length === 1) return { events: [] };
+        if (cursors.length === 2) return { events: [first,
+          { ...first, sessionId: "unrelated" }, { ...first, update: { ...first.update, sessionUpdate: "agent_thought_chunk" } }],
+          cursorId: "one" };
+        if (cursor === "one") {
+          await gate.promise;
+          return { events: [first], cursorId: "two" };
+        }
+        if (cursor === "two") throw Object.assign(new Error("expired"), { data: { reason: "invalid_cursor" } });
+        const noId = { ...first, update: { ...first.update, messageId: undefined } };
+        return { events: [noId, noId], cursorId: "rebuilt" };
+      },
+    };
+  } });
+  t.after(() => service.close());
+  const url = "/api/sessions/read";
+  const source = { projectId: "test", toolId: "one", sessionId: "native" };
+  assert.equal((await service.request(url, { ...source, projectId: "wrong" }, "bad")).status, 400);
+  const firstResponse = await service.request(url, source, "open");
+  assert.equal(firstResponse.headers.get("cache-control"), "no-store");
+  const { readerId, revision, hasCursor } = await firstResponse.json();
+  assert.equal(hasCursor, false);
+  const read = async (revision: number) => (await service.request(url, { readerId, revision }, "read")).json();
+  const next = await read(revision);
+  assert.deepEqual(next.events.map((e: { text: string }) => e.text), ["one"]);
+  const parallel = [read(next.revision), read(next.revision)];
+  gate.resolve();
+  const [a, b] = await Promise.all(parallel);
+  assert.deepEqual(a, b);
+  assert.equal(a.events[0].text, "oneone");
+  assert.deepEqual(await read(next.revision), a);
+  const reset = await read(a.revision);
+  assert.equal(reset.mode, "replace");
+  assert.equal(reset.events.length, 2);
+  assert.notEqual(reset.events[0].id, reset.events[1].id);
+  assert.deepEqual(cursors, [undefined, undefined, "one", "two", undefined]);
+  assert.equal((await read(revision)).mode, "replace");
+  assert.equal(opened, 1);
+  for (let i = 0; i < 2; i++) assert.equal((await service.request(url + "/close", { readerId }, "close")).status, 204);
+  assert.equal(closed, 1);
+  assert.equal((await service.request(url, { readerId, revision }, "expired")).status, 410);
+});
+
+const sessionFeatureFixture = String.raw`
+import { createInterface } from "node:readline";
+const v = Number(process.argv[1]);
+const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
+const update = update => send({method: "session/update", params:{sessionId:"root", update}});
+const state = (state, stopReason, background) => update({sessionUpdate:"state_update", state, stopReason, background});
+for await (const line of createInterface({input: process.stdin})) {
+  const { id, method, params } = JSON.parse(line);
+  const reply = result => send({id, result});
+  if (method === "initialize") reply(v === 1 ?
+    {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.16.1"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
+    {protocolVersion:2,info:{name:"@agentclientprotocol/codex-acp",version:"2.16.1"},capabilities:{session:{}}});
+  else if (method === "session/new") {if(v === 2) state("idle"); reply({sessionId:"root"});}
+  else if (method === "session/prompt") {
+    if(v === 2){
+      state("running");
+      update({sessionUpdate:"user_message",messageId:"prompt",content:params.prompt});
+      reply({messageId:"prompt"});
+    }
+    const value = params.prompt.map(part=>part.text).join("");
+    const waiting = value.includes("wait-for-child");
+    if(waiting) update({sessionUpdate:"subagent_update",sessionId:"worker",title:"worker",capabilities:{cancel:{}},state:{state:"running"}});
+    update({sessionUpdate:"agent_message_chunk",messageId:"result",content:{type:"text",text:waiting?"parent-saved":value}});
+    if (v === 1) reply({stopReason:"end_turn"});
+    else state("idle", "end_turn", waiting ? [{type:"subagent",sessionId:"worker"}] : []);
+  } else if(method === "session/cancel") {
+    if(params.sessionId !== "worker") throw new Error("unexpected root cancellation");
+    update({sessionUpdate:"subagent_update",sessionId:"worker",state:{state:"idle",stopReason:"cancelled"}});
+    if(v === 2) state("idle", "end_turn", []);
+  } else if(id !== undefined) reply({});
+}`;
+
+async function featureService(t: TestContext, version: number, graceful = false) {
+  const config = await fixture(t);
+  config.timeoutMs = 10_000;
+  config.codexGracefulStop = graceful;
+  config.tools = [{id: "codex", name: "fixture", command: process.execPath,
+    args: ["--input-type=module", "-e", sessionFeatureFixture, String(version)], acpVersion: "auto" }];
+  const service = await launch(config);
+  t.after(service.close);
+  const { workstationUuid } = await (await service.request("/api/bootstrap")).json();
+  return { ...service, workstationUuid, binding: { "x-windrose-expected-workstation": workstationUuid } };
+}
+
+for (const version of [1, 2]) for (const stop of ["child", "whole", "graceful"]) {
+  test(`ACP v${version} 真实子进程父答复后停止 ${stop}，原结果可读且释放会话`, async t => {
+    const service = await featureService(t, version, stop === "graceful");
+    const created = await service.request("/api/tasks", {
+      projectId: "test", toolId: "codex", instruction: "wait-for-child",
+    }, "begin");
+    const { taskId, assignmentId } = await created.json();
+    const taskPath = "/api/tasks/" + taskId;
+    const route = "/api/assignments/" + assignmentId;
+    let child;
+    for (let n = 0; n < 250; n++) {
+      const live = (await (await service.request(taskPath + "/status")).json()).liveAssignments[0];
+      if (live?.parentDelivered) { child = live.subagents[0]; break; }
+      await delay(20);
+    }
+    assert.ok(child?.cancelSupported);
+    const parent = await readState(service, taskId, 0, "running");
+    assert.equal(parent.acpVersion, version);
+    assert.equal(parent.result.text, "parent-saved");
+    const response = stop === "child" ?
+      await service.request(route + "/subagents/" + child.childKey + "/cancel", { generation: child.generation }, "stop", service.binding) :
+      await service.request(route + "/stop", {}, "stop");
+    assert.equal(response.status, 202);
+    const after = await readState(service, taskId, 0, "succeeded", 400);
+    assert.equal(after.result.resultId, parent.result.resultId);
+    const saved = after.processFeedback.subagents[0];
+    assert.equal(saved.cancelSupported, false);
+    if (stop === "child") assert.equal(saved.stopReason, "cancelled");
+    else assert.equal(saved.state, "disconnected");
+  });
+}
+
+test("独立工作机 A 和 B 在 v1/v2 四种组合下双向传递选段和证据，原键只派一次", async t => {
+  const input = { projectId: "test", toolId: "codex" };
+  for (const [left, right] of [[2, 1], [1, 2], [1, 1], [2, 2]]) {
+    const a = await featureService(t, left);
+    const b = await featureService(t, right);
+    const { taskId } = await (await a.request("/api/tasks", { ...input, instruction: "outside SELECTED" }, "create")).json();
+    const origin = await readState(a, taskId, 0, "succeeded", 300);
+    assert.equal(origin.acpVersion, left);
+    const source = { workstationUuid: a.workstationUuid, projectId: "test", taskId, assignmentId: origin.assignmentId,
+      resultId: origin.result.resultId, label: "A" };
+    const material = {kind: "external", source, quote: {text: "SELECTED", range: {start: 8, end: 16}},
+      evidence: { text: "TEST_EVIDENCE" }};
+    const target = { ...input, instruction: "review", material };
+    assert.equal((await b.request("/api/tasks", target, "key", a.binding)).status, 409);
+    const beforeReceipt = await b.request("/api/commands/key", undefined, undefined, b.binding);
+    assert.equal(beforeReceipt.status, 404);
+    assert.equal((await beforeReceipt.json()).errorCode, "COMMAND_RECEIPT_MISSING");
+    const [one, two] = await Promise.all([b.request("/api/tasks", target, "key", b.binding),
+      b.request("/api/tasks", { ...target, material: { evidence: material.evidence, quote: material.quote, source, kind: "external" } }, "key", b.binding)]);
+    assert.equal(one.status, 201);
+    assert.equal(two.status, 201);
+    const receipt = await one.json();
+    assert.deepEqual(await two.json(), receipt);
+    assert.deepEqual(await (await b.request("/api/commands/key", undefined, undefined, b.binding)).json(), receipt);
+    assert.equal((await b.request("/api/tasks", { ...target, material: { ...material, evidence: { text: "changed" } } }, "key", b.binding)).status, 409);
+    const reviewed = await readState(b, receipt.taskId, 0, "succeeded", 300);
+    assert.equal(reviewed.acpVersion, right);
+    assert.match(reviewed.result.text, /SELECTED/);
+    assert.match(reviewed.result.text, /TEST_EVIDENCE/);
+    assert.doesNotMatch(reviewed.result.text, /outside/);
+    const detail = await (await b.request("/api/tasks/" + receipt.taskId)).json();
+    assert.equal(detail.objective, "review");
+    assert.equal(detail.assignments.length, 1);
+    assert.deepEqual(reviewed.externalHandoff, material);
+    const back = await a.request("/api/tasks", { ...input, instruction: "apply", material: {
+      kind: "external", source: { workstationUuid: b.workstationUuid, projectId: "test", ...receipt, label: "B",
+        resultId: reviewed.result.resultId }, quote: { text: "reviewed" },
+    } }, "back", a.binding);
+    const returned = await readState(a, (await back.json()).taskId, 0, "succeeded", 300);
+    assert.match(returned.result.text, /reviewed/);
+    assert.doesNotMatch(returned.result.text, /TEST_EVIDENCE/);
+    assert.equal(returned.acpVersion, left);
+  }
+});
+
+test("读取超时和游标重建中断释放配额，下一次能重新打开", async t => {
+  let opened = 0;
+  let closed = 0;
+  const service = await launch(await fixture(t), { openReader: async () => {
+    const index = ++opened;
+    let reads = 0;
+    return {
+      protocolVersion: 1, async close() { closed++; },
+      async read(cursor) {
+        if (index <= 4) throw new ToolFailure("只读会话读取超时");
+        if (cursor) throw Object.assign(new Error("invalid"), {data:{reason:"invalid_cursor"}});
+        if (reads++ > 0) throw new Error("history changed");
+        return { events: [], cursorId: "next" };
+      },
+    };
+  } });
+  t.after(service.close);
+  const source = {projectId:"test", toolId:"one", sessionId:"test"};
+  const open = () => service.request("/api/sessions/read", source, randomUUID());
+  for (let index = 0; index < 4; index++) assert.equal((await open()).status, 410);
+  const { readerId, revision } = await (await open()).json();
+  assert.equal((await service.request("/api/sessions/read", {readerId,revision}, "rebuild")).status, 410);
+  assert.equal(closed, 5);
+  assert.equal((await open()).status, 200);
+});
+
+test("分叉工具明确拒绝游标后撤销位置、保留原指令，重开仍可改选其他点", async t => {
+  const config = await fixture(t);
+  let forks = 0;
+  const execute: typeof import("../tools/adapter.ts").runTool = async (_, opts) => {
+    if (opts.fork) {
+      forks++;
+      opts.fork.onRequest();
+      if (opts.resume?.cursorId === "rejected-position") {
+        opts.onInvalidForkCursor!();
+        throw new ToolFailure("cursor rejected", false, "resuming_session");
+      }
+      opts.fork.onCreated("good-branch");
+      return { text: "branch answer", sessionId: "good-branch" };
+    }
+    return { text: "original", sessionId: "parent", forkPoints: ["rejected-position", "good"].map(cursorId => ({
+      cursorId, anchor: { type: "agent_message", position: "after", messageId: "msg" },
+      boundary: "after", position: "after", canFork: true,
+    })) };
+  };
+  const first = await launch(config, { execute });
+  const { taskId, assignmentId } = await (await first.request("/api/tasks",
+    { projectId: "test", toolId: "one", instruction: "original" }, "original")).json();
+  const path = "/api/tasks/" + taskId + "/assignments/fork";
+  const input = { toolId: "one", instruction: "reusable draft", forkFromAssignmentId: assignmentId, cursorId: "rejected-position" };
+  try {
+    await readState(first, taskId, 0, "succeeded");
+    assert.equal((await first.request(path, input, "reject")).status, 201);
+    const failed = await readState(first, taskId, 1, "failed");
+    assert.equal(failed.forkStatus, "rejected");
+    assert.equal(failed.canFork, undefined);
+    assert.match(failed.error, /未创建分支/);
+  } finally { await first.close(); }
+  const next = await launch(config, { execute });
+  t.after(next.close);
+  const failed = await readState(next, taskId, 1, "failed");
+  assert.equal(failed.forkStatus, "rejected");
+  assert.equal(failed.instruction, input.instruction);
+  const parent = await readState(next, taskId, 0, "succeeded");
+  assert.deepEqual(parent.forkPoints.filter((p: {canFork:boolean}) => p.canFork).map((p: {cursorId:string}) => p.cursorId), ["good"]);
+  assert.equal((await next.request(path, input, "invalid-again")).status, 400);
+  assert.equal((await next.request(path, { toolId: "one", instruction: "no", forkFromAssignmentId: failed.assignmentId },
+    "invalid-retry")).status, 409);
+  assert.equal((await next.request(path, { ...input, cursorId: "good" }, "second")).status, 201);
+  assert.equal((await readState(next, taskId, 2, "succeeded")).result.text, "branch answer");
+  assert.equal(forks, 2);
+});
+
+for (const version of [1, 2] as const) {
+  test(`v${version} 子树未变时只发修订号，控制变化不漏报，提前交付的统计重启后不变`, async t => {
+    const config = await fixture(t);
+    const ready = Promise.withResolvers<ToolOptions>();
+    const delivered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const child = { childKey: randomUUID(), sessionId: "child", parentId: "root", state: "running" as const,
+      generation: 1, text: "child", cancelSupported: true };
+    const telemetry = { firstOutputMs: 21, tokens: { totalTokens: 7 } };
+    const service = await launch(config, { execute: async (_, opts) => {
+      opts.onProtocol?.(version);
+      opts.onSession?.("root");
+      opts.onReady?.();
+      opts.onSubagentHandle?.({ async cancel() { return true; } });
+      opts.onSubagents?.([child]);
+      ready.resolve(opts);
+      await delivered.promise;
+      const result = { text: "answer", sessionId: "root" };
+      opts.onPromptTerminal?.("end_turn");
+      await opts.onParentDelivered!(result, telemetry);
+      await finish.promise;
+      opts.onSubagents?.([{ ...child, state: "idle", stopReason: "cancelled" }]);
+      opts.onTelemetry?.({firstOutputMs: 7777, tokens: {totalTokens: 9999}});
+      return result;
+    } });
+    let taskId = "";
+    try {
+      const receipt = await (await service.request("/api/tasks", {projectId:"test",toolId:"one",instruction:"do work"},"init")).json();
+      taskId = receipt.taskId;
+      const opts = await ready.promise;
+      const status = async (revision?: number) => {
+        const query = new URLSearchParams({liveParts:"{}"});
+        if (revision !== undefined) query.set("liveSubagents", JSON.stringify({[receipt.assignmentId]:revision}));
+        return (await (await service.request("/api/tasks/"+taskId+"/status?"+query)).json()).liveAssignments[0];
+      };
+      const initial = await status();
+      assert.equal(initial.subagents[0].cancelSupported,true);
+      opts.onVisibleText?.("answer");
+      assert.equal((await status(initial.subagentsRevision)).subagents,undefined);
+      const binding = { "x-windrose-expected-workstation": (await (await service.request("/api/bootstrap")).json()).workstationUuid };
+      const cancel = "/api/assignments/"+receipt.assignmentId+"/subagents/"+child.childKey+"/cancel";
+      assert.equal((await service.request(cancel,{generation:1},"stop-child",binding)).status,202);
+      const changed = await status(initial.subagentsRevision);
+      assert.notEqual(changed.subagentsRevision,initial.subagentsRevision);
+      assert.equal(changed.subagents[0].cancelSupported,false);
+      assert.equal(changed.subagents[0].cancelling,true);
+      assert.equal((await status()).subagents[0].text,"child");
+      delivered.resolve();
+      for (let i=0; i<100 && !(await status()).parentDelivered; i++) await delay(10);
+      const early = await readState(service,taskId,0,"running");
+      assert.equal(early.result.text,"answer");
+      assert.deepEqual(early.telemetry,telemetry);
+      finish.resolve();
+      assert.deepEqual((await readState(service,taskId,0,"succeeded")).telemetry,telemetry);
+    } finally { delivered.resolve(); finish.resolve(); await service.close(); }
+    const reopened = await launch(config);
+    t.after(reopened.close);
+    assert.deepEqual((await readState(reopened,taskId,0,"succeeded")).telemetry,telemetry);
+  });
+}
+
+test("SSE 按订阅者已收到的版本省略未变子树，重连和旧客户端始终拿到完整状态", async t => {
+  const config = await fixture(t);
+  config.taskEvents = true;
+  const ready = Promise.withResolvers<ToolOptions>();
+  const finish = Promise.withResolvers<void>();
+  const child = { childKey: randomUUID(), parentId: "p", sessionId: "c", generation: 1,
+    state: "running" as const, cancelSupported: true, text: "first" };
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onReady?.();
+    opts.onSubagents?.([child]);
+    ready.resolve(opts);
+    await finish.promise;
+    return { text: "answer" };
+  } });
+  const streams: AbortController[] = [];
+  t.after(async () => { finish.resolve(); for (const signal of streams) signal.abort(); await service.close(); });
+  const { taskId } = await (await service.request("/api/tasks", {projectId:"test",toolId:"one",instruction:"SSE"}, "demo")).json();
+  const opts = await ready.promise;
+  async function connect(delta = true) {
+    const controller = new AbortController();
+    streams.push(controller);
+    const response = await fetch(service.host + "/api/tasks/" + taskId + "/events" + (delta ? "?subagents=delta" : ""),
+      { signal: AbortSignal.any([controller.signal,AbortSignal.timeout(6000)]) });
+    const lines = createInterface({ input: (await import("node:stream")).Readable.fromWeb(response.body!) });
+    const iterator = lines[Symbol.asyncIterator]();
+    return async (after = -1) => {
+      for (;;) {
+        const line = await iterator.next();
+        assert.equal(line.done, false);
+        if (!line.value.startsWith("data: ")) continue;
+        const data = JSON.parse(line.value.slice(6));
+        const current = data.liveAssignments?.[0];
+        if (current && current.revision > after) return current;
+      }
+    };
+  }
+  const read = await connect();
+  const initial = await read();
+  assert.equal(initial.subagents[0].text, "first");
+  opts.onVisibleText?.("p");
+  const delta = await read(initial.revision);
+  assert.equal(delta.subagentsRevision, initial.subagentsRevision);
+  assert.equal(delta.subagents, undefined);
+  const other = await connect();
+  assert.equal((await other()).subagents[0].text, "first");
+  const legacy = await connect(false);
+  const old = await legacy();
+  opts.onSubagents?.([{...child,text:"changed"}]);
+  opts.onVisibleText?.("q");
+  const changed = await read(delta.revision);
+  assert.equal(changed.subagents[0].text, "changed");
+  assert.equal((await other(delta.revision)).subagents[0].text, "changed");
+  const oldChanged = await legacy(old.revision);
+  opts.onVisibleText?.("r");
+  assert.equal((await legacy(oldChanged.revision)).subagents[0].text, "changed");
+});

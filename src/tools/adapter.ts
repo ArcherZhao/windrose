@@ -8,11 +8,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock,
-  type NewSessionRequest } from "@agentclientprotocol/sdk";
+  type InitializeResponse, type NewSessionRequest } from "@agentclientprotocol/sdk";
 import { handshakeObserver, type Agent } from "./acp-protocol.ts";
 import { connectV2 } from "./acp-v2.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
 import { connectV1 } from "./acp-v1.ts";
+import { asRecord, SessionCursors, Subagents, type SessionForkPoint, type SubagentSnapshot, type SessionUpdateEvent } from "./session-observations.ts";
+export type { SessionForkPoint, SubagentSnapshot, SessionUpdateEvent } from "./session-observations.ts";
+export type SubagentHandle = { cancel(childKey: string, generation: number): Promise<boolean> };
+export type ToolResult = {
+  text: string; sessionId?: string; deliveryEvidence?: DeliveryEvidence; diffCandidates?: DiffCandidates;
+  messageBoundaries?: MessageBoundary[]; cursor?: SessionCursorUpdate; forkPoints?: SessionForkPoint[];
+};
 import { projectInstruction } from "../instruction-parts.ts";
 import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
@@ -132,6 +139,7 @@ export type SteerResult =
 export type ActiveTurnHandle = {
   sessionId: string;
   steeringSupported: boolean;
+  codexParentNotification?: boolean;
   steer(prompt: string, signal?: AbortSignal): Promise<SteerResult>;
 };
 
@@ -159,11 +167,19 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onMessageEdit?(kind: "text" | "thought", messageId: string, text: string, replace: boolean): void;
   onPromptSent?(settings?: ToolTelemetry["sessionSettings"]): void;
   onPromptTerminal?(stopReason: string): void;
-  onApproval?(approval: ToolApproval, signal: AbortSignal): Promise<ApprovalDecision>;
+  onApproval?(approval: ToolApproval, signal: AbortSignal, childKey?: string): Promise<ApprovalDecision>;
   isApprovalAvailable?(): boolean;
-  onElicitation?(elicitation: ToolElicitation, signal: AbortSignal): Promise<ElicitationDecision>;
+  onElicitation?(elicitation: ToolElicitation, signal: AbortSignal, childKey?: string): Promise<ElicitationDecision>;
   onTurnHandle?(handle: ActiveTurnHandle | undefined): void;
   onCursor?(cursor: SessionCursorUpdate): void;
+  collectForkPoints?: boolean;
+  onForkPoints?(points: SessionForkPoint[]): void;
+  onHistoricalForkPoints?(sessionId: string, points: SessionForkPoint[], replace: boolean): void;
+  onForkCursorRevoked?(sessionId: string, cursorId: string): void;
+  onInvalidForkCursor?(): void;
+  onSubagents?(children: SubagentSnapshot[]): void;
+  onSubagentHandle?(handle: SubagentHandle | undefined): void;
+  onParentDelivered?(result: ToolResult, telemetry?: ToolTelemetry): void | Promise<void>;
   onStage?(stage: ToolStage): void;
   onVisibleText?(text: string, messageId?: string | null): void;
   onThought?(text: string): void;
@@ -182,6 +198,8 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
 
 type Execution = {
   protocolVersion: 1 | 2;
+  transportClosed?: Promise<unknown>;
+  cancelChild?(sessionId: string): void;
   canSteer?: boolean;
   onCanSteer?: (enabled: boolean) => void;
   rejected?: { code: number; message: string };
@@ -190,11 +208,16 @@ type Execution = {
   needsInteraction: boolean;
   promptAttempted: boolean;
   turnEnded: boolean;
+  terminalSuccess?: boolean;
   timedOut?: true;
   preparationDeadlineAt?: number;
   resumeProgress?: ResumeProgress;
   beginPrompt(sessionId: string, cwd: string): void;
   endPrompt(stopReason: string): void;
+  readerReady(): void;
+  sessionReadSupported?: boolean;
+  saveDelivered?(result: ToolResult, persistence: Promise<void>): void;
+  subagents?: Subagents;
   cancelSent?: true;
   cancelConfirmed?: true;
   agentName?: string;
@@ -408,7 +431,10 @@ type AgentOptions = ProcessOptions & Pick<ToolOptions,
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
   onQuotaStatusUpdate?: (status: AcpQuotaStatus) => void;
   onSessionMetadataUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
-  onCursorUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
+  onRawUpdate?: (sessionId: string, update: Record<string, unknown>) => void;
+  consumeRawSessionUpdates?: boolean;
+  onParentTerminalObserved?: () => void;
+  subagents?: Subagents;
 };
 type Operation<T> = (agent: Agent, capabilities: AgentCapabilities, execution: Execution) => Promise<T>;
 class RetryWithV1 extends Error {}
@@ -458,11 +484,14 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   });
 
   let rootIdentity: ManagedProcess | undefined;
-  let connection: { agent: Agent; close(): void } | undefined;
+  let connection: { agent: Agent; closed: Promise<unknown>; close(): void } | undefined;
   let timer: NodeJS.Timeout | undefined;
   let promptSessionId: string | undefined;
   let waitingApproval = false;
   let waitingElicitation = false;
+  const childApprovalLifetime = new AbortController();
+  const subagents = options.subagents;
+  const childRequests = new Map<string, Set<AbortController>>();
   const approvalLifetime = new AbortController();
   const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
   const execution: Execution = {
@@ -476,11 +505,16 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       promptSessionId = sessionId;
       if (unlimitedExecution) clearTimeout(timer);
     },
+    subagents,
+    cancelChild(id) { for (const request of childRequests.get(id) ?? []) request.abort(); },
+    readerReady() { clearTimeout(timer); },
     endPrompt(stopReason) {
       this.turnEnded = true;
+      this.terminalSuccess = stopReason === "end_turn";
+      if (stopReason === "end_turn") subagents?.parentEnded();
       approvalLifetime.abort();
       options.onPromptTerminal?.(stopReason);
-      if (unlimitedExecution && !this.finishing) {
+      if (unlimitedExecution && !this.finishing && !subagents?.hasWork()) {
         if (!(protocolVersion === 2 && stopReason === "error")) this.phase = "收尾";
         armDeadline();
       }
@@ -500,7 +534,8 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     : undefined;
   using stopListener = gracefulStopSignal ? addAbortListener(gracefulStopSignal, () => {
     if (protocolVersion === 1) approvalLifetime.abort();
-    if (execution.turnEnded || execution.finishing) return;
+    if (execution.finishing) return;
+    if (execution.turnEnded) { rejectStopped(new ToolAbortError("工具执行已中止")); return; }
     const supported = isSupportedCodex(execution.agentName, execution.agentVersion) ||
       (protocolVersion === 2 && execution.agentName === "@agentclientprotocol/claude-agent-acp" &&
         execution.agentVersion === "0.118.1");
@@ -538,7 +573,31 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   }
 
   const cancelledApproval = { outcome: { outcome: "cancelled" } } as const;
+  const childInteraction = (params: unknown, requestSignal: AbortSignal) => {
+    const id = asRecord(params) ? params.sessionId : undefined;
+    if (!subagents || (!subagents.isChild(id) && !subagents.hasFollowup(id)) || typeof id !== "string") return;
+    const controller = new AbortController();
+    const pending = childRequests.get(id) ?? new Set<AbortController>();
+    childRequests.set(id, pending);
+    pending.add(controller);
+    const finish = subagents.interaction(id);
+    const generation = subagents.generation(id);
+    return { id, key: subagents.childKey(id), current: () => generation === subagents.generation(id) && subagents.isActive(id), signal: AbortSignal.any([controller.signal, requestSignal, childApprovalLifetime.signal]),
+      finish() { pending.delete(controller); if (pending.size === 0) childRequests.delete(id); finish?.(); } };
+  };
   const permission = async (context: { params: unknown; signal: AbortSignal }) => {
+    if (asRecord(context.params) && subagents && (subagents.isChild(context.params.sessionId) || subagents.hasFollowup(context.params.sessionId))) {
+      const interaction = childInteraction(context.params, context.signal)!;
+      try {
+        if (!subagents.isActive(interaction.id) || !options.onApproval || options.isApprovalAvailable?.() === false || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || execution.finishing) return cancelledApproval;
+        const approval = readPermissionApproval(context.params, interaction.id, execution.agentName, execution.agentVersion,
+          options.toolId, options.approvalPolicy, execution.protocolVersion);
+        if (!approval) return cancelledApproval;
+        const decision = await options.onApproval(approval, interaction.signal, interaction.key);
+        return !interaction.current() || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted ? cancelledApproval : { outcome: resolveApprovalOutcome(approval, decision) };
+      } finally { interaction.finish(); }
+    }
+    if (asRecord(context.params) && promptSessionId !== undefined && context.params.sessionId !== promptSessionId && subagents) return cancelledApproval;
     if (approvalLifetime.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || waitingApproval || context.signal.aborted) {
       return cancelledApproval;
     }
@@ -565,6 +624,22 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     }
   };
   const form = async (context: { params: unknown; signal: AbortSignal }) => {
+    if (asRecord(context.params) && subagents && (subagents.isChild(context.params.sessionId) || subagents.hasFollowup(context.params.sessionId))) {
+      const interaction = childInteraction(context.params, context.signal)!;
+      try {
+        if (!subagents.isActive(interaction.id) || !options.onElicitation || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || execution.finishing) return { action: "cancel" };
+        const form = readFormElicitation(context.params, interaction.id);
+        if (!form) return { action: "cancel" };
+        const decision = await options.onElicitation(form, interaction.signal, interaction.key);
+        if (!interaction.current() || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted) return { action: "cancel" };
+        if (decision.action === "accept") {
+          const checked = validateElicitationContent(form, decision.content);
+          return checked.ok ? { action: "accept", content: checked.content } : { action: "cancel" };
+        }
+        return { action: decision.action };
+      } finally { interaction.finish(); }
+    }
+    if (asRecord(context.params) && promptSessionId !== undefined && context.params.sessionId !== promptSessionId && subagents) return { action: "cancel" };
     if (!options.onElicitation) {
       requireInteraction();
       return { action: "decline" };
@@ -619,18 +694,20 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       Readable.toWeb(processHandle.stdout),
     );
     const onPromptSent = options.onPromptSent;
-    const onCursorUpdate = protocolVersion === 1 ? options.onCursorUpdate : undefined;
-    const readable = onCursorUpdate || handshake
+    const readable = handshake || options.onRawUpdate
       ? stream.readable.pipeThrough(new TransformStream<AnyMessage, AnyMessage>({
         transform(message, controller) {
           handshake?.incoming(message);
-          if (onCursorUpdate && !("id" in message) && "method" in message && message.method === methods.client.session.update) {
+          if (options.onRawUpdate && !("id" in message) && "method" in message && message.method === methods.client.session.update) {
             const params = (message as { params?: { sessionId?: unknown; update?: unknown } }).params;
             const update = params?.update as Record<string, unknown> | undefined;
-            if (typeof params?.sessionId === "string" && update?.sessionUpdate === "cursor_update") {
-              onCursorUpdate(params.sessionId, update);
-              return;
+            if (typeof params?.sessionId === "string" && asRecord(update)) {
+              options.onRawUpdate?.(params.sessionId, update);
+              if (options.consumeRawSessionUpdates) return;
+              for (const ended of subagents?.cancelledSessionIds() ?? []) execution.cancelChild?.(ended);
             }
+            if (protocolVersion === 1 && options.onRawUpdate && typeof params?.sessionId === "string" &&
+                (update?.sessionUpdate === "subagent_update" || update?.sessionUpdate === "cursor_update" || update?.sessionUpdate === "state_update")) return;
           }
           controller.enqueue(message);
         },
@@ -652,7 +729,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       abort: reason => stream.writable.abort(reason),
     }) : stream.writable;
     const transport = { readable, writable };
-    connection = protocolVersion === 1 ? connectV1(transport, options, permission, form) :
+    connection = protocolVersion === 1 ? connectV1(transport, options, permission, form) as unknown as NonNullable<typeof connection> :
       connectV2(transport, {
         timeoutMs: options.timeoutMs, assignmentId: options.assignmentId,
         // The v2 wait timer rejects its turn. Use the same stop and recovery path as the process deadline.
@@ -677,12 +754,14 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
           execution.canSteer = enabled;
           execution.onCanSteer?.(enabled);
         },
-        onCursorUpdate: options.onCursorUpdate,
+        isChildInteraction: id => Boolean(subagents?.isActive(id) && !execution.finishing),
+        onParentTerminalObserved: options.onParentTerminalObserved,
         onAuthStatusUpdate: options.onAuthStatusUpdate,
         onQuotaStatusUpdate: options.onQuotaStatusUpdate,
         onSessionMetadataUpdate: options.onSessionMetadataUpdate,
       });
     const { agent } = connection;
+    execution.transportClosed = connection.closed;
     const initialized = await agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
       clientInfo: { name: "windrose", version: "0.1.0" },
@@ -690,7 +769,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     }).catch(error => {
       if (handshake?.selectedV1) throw new RetryWithV1();
       throw error;
-    });
+    }) as InitializeResponse;
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (handshake?.selectedV1) throw new RetryWithV1();
     if (initialized.protocolVersion !== protocolVersion) {
@@ -701,6 +780,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     execution.agentVersion = initialized.agentInfo?.version;
     execution.authMethods = initialized.authMethods?.length ?? 0;
     const initMeta = initialized._meta as { steering?: { supported?: unknown } } | null | undefined;
+    execution.sessionReadSupported = asRecord(initialized._meta) && asRecord(initialized._meta.sessionRead) && initialized._meta.sessionRead.supported === true;
     execution.steeringSupported = initMeta?.steering?.supported === true &&
       (protocolVersion === 1 || isSupportedCodex(execution.agentName, execution.agentVersion));
     if (execution.agentName === "hermes-agent") {
@@ -710,11 +790,29 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   };
 
   let delivered: { value: T } | undefined;
+  let persistingDelivery: Promise<void> | undefined;
+  const deliveryStarted = Promise.withResolvers<void>();
+  execution.saveDelivered = (result, persistence) => {
+    persistingDelivery = persistence.then(() => { delivered = { value: result as T }; });
+    void persistingDelivery.catch(() => {});
+    deliveryStarted.resolve();
+  };
+  const operationResult = execute();
   try {
-    const value = await Promise.race([execute(), childError, deadline, stopped]);
+    const value = await Promise.race([operationResult, childError, deadline, stopped]);
     delivered = { value };
     return value;
   } catch (error) {
+    // A stop can arrive inside onPromptTerminal before the result callbacks run.
+    // Wait for the already confirmed parent answer to be assembled/saved, not for children.
+    if (error instanceof ToolAbortError && execution.terminalSuccess && subagents && !persistingDelivery) {
+      await Promise.race([
+        operationResult.then(value => { delivered = { value }; }, () => {}),
+        deliveryStarted.promise,
+        delay(options.timeoutMs, undefined, { ref: false }),
+      ]);
+    }
+    if (persistingDelivery) await persistingDelivery;
     // The losing operation keeps running until the transport closes. It must not send a prompt.
     execution.finishing = true;
     if (error instanceof RetryWithV1) throw error;
@@ -775,6 +873,8 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   } finally {
     execution.finishing = true;
     approvalLifetime.abort();
+    childApprovalLifetime.abort();
+    subagents?.disconnect();
     clearTimeout(timer);
     const close = () => {
       connection?.close();
@@ -969,7 +1069,12 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
       ...params,
       ...(resume.cursorId ? { cursorId: resume.cursorId } : {}),
     };
-    const response: unknown = await agent.request("session/fork", forkParams);
+    const response: unknown = await agent.request("session/fork", forkParams).catch(error => {
+      if (resume.cursorId && error instanceof Error && asRecord(error) && error.code === -32602 &&
+          ((asRecord(error.data) && error.data.cursorId === resume.cursorId) ||
+           (error.message.includes(resume.cursorId) && /cursor/i.test(error.message)))) options.onInvalidForkCursor?.();
+      throw error;
+    });
     if (execution.finishing || options.signal?.aborted) throw new ToolAbortError("工具执行已中止");
     if (!response || typeof response !== "object" || !("sessionId" in response) ||
         !sessionIdIsValid(response.sessionId) || response.sessionId !== response.sessionId.trim() ||
@@ -1337,10 +1442,7 @@ function fileReferencePromptBlocks(projectCwd: string, sessionRoot: string, prom
   return blocks;
 }
 
-export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
-  text: string; sessionId?: string; deliveryEvidence?: DeliveryEvidence; diffCandidates?: DiffCandidates;
-  messageBoundaries?: MessageBoundary[]; cursor?: SessionCursorUpdate;
-}> {
+export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolResult> {
   const telemetry: ToolTelemetry = {};
   let promptSettings: ToolTelemetry["sessionSettings"];
   let imageSettingsApplied = false;
@@ -1348,16 +1450,59 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   const sessionClientCapabilities: Record<string, unknown> = {
     ...(options.onNotice ? { notices: {} } : {}),
     ...(options.onCompaction ? { compaction: {} } : {}),
-    ...(options.onCursor ? { cursors: {} } : {}),
+    ...(options.onCursor || options.collectForkPoints || options.onForkPoints ? { cursors: {} } : {}),
   };
   const clientCapabilities: AgentClientCapabilities = {
     ...(Object.keys(sessionClientCapabilities).length ? { session: sessionClientCapabilities } : {}),
     ...(options.onElicitation ? { elicitation: { form: {} } } : {}),
+    ...(options.onSubagents ? { subagents: {} } : {}),
   };
   let activeSessionId: string | undefined;
   let finishingRun = false;
-  let latestCursor: SessionCursorUpdate | undefined;
-  const cursors = new Map<string, { cursorId: string; position: "before" | "after"; canFork: boolean }>();
+  let deliveredParent = false;
+  const collectForkPoints = Boolean(options.collectForkPoints || options.onForkPoints);
+  const forkPoints = collectForkPoints || options.onCursor ? new SessionCursors() : undefined;
+  const subagents = options.onSubagents ? new Subagents(options.onSubagents) : undefined;
+  const buffered: SessionUpdateEvent[] = [];
+  let bufferedBytes = 0;
+  let incompleteReplay = false;
+  let historical = false;
+  const replayCompleted = new Set<string>();
+  let replaying = false;
+  const onRawUpdate = (sessionId: string, update: Record<string, unknown>) => {
+    if (!activeSessionId) {
+      if (incompleteReplay) return;
+      bufferedBytes += Buffer.byteLength(JSON.stringify(update));
+      if (buffered.length >= 50_000 || bufferedBytes > 32 * 1024 * 1024) {
+        incompleteReplay = true;
+        buffered.length = 0;
+      } else buffered.push({sessionId, update});
+      return;
+    }
+    if (update.sessionUpdate === "replay_complete") { replayCompleted.add(sessionId); return; }
+    if (sessionId === activeSessionId && update.sessionUpdate === "session_rewound") {
+      if (typeof update.cursorId === "string") {
+        const revoked = forkPoints?.rewind(update.cursorId) ?? [update.cursorId];
+        for (const id of revoked) options.onForkCursorRevoked?.(sessionId, id);
+        if (forkPoints) options.onForkPoints?.(forkPoints.snapshot(true));
+      }
+      return;
+    }
+    if (!deliveredParent && sessionId === activeSessionId && forkPoints) {
+      forkPoints.observe(update, Boolean(options.onCursor && !collectForkPoints));
+      if (update.sessionUpdate === "cursor_update" && typeof update.cursorId === "string" &&
+          Object.hasOwn(update, "capabilities") &&
+          !(asRecord(update.capabilities) && asRecord(update.capabilities.fork))) options.onForkCursorRevoked?.(sessionId, update.cursorId);
+      if (update.sessionUpdate === "cursor_update") {
+        if (options.onForkPoints) options.onForkPoints(forkPoints.snapshot(true));
+        if (options.onCursor) {
+          const latest = forkPoints.latestLegacy();
+          if (latest) options.onCursor(latest);
+        }
+      }
+    }
+    subagents?.observe(sessionId, update, historical || (replaying && !replayCompleted.has(sessionId)));
+  };
   const bufferedMetadata: { sessionId: string; update: Record<string, unknown> }[] = [];
   const deliverSessionMetadata = (update: Record<string, unknown>) => {
     if (finishingRun) return;
@@ -1368,32 +1513,11 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       options.onAvailableCommands?.(sanitizeAvailableCommands(update.availableCommands));
     }
   };
-  const deliverCursorUpdate = (sessionId: string, update: Record<string, unknown>) => {
-    if (finishingRun || !activeSessionId || sessionId !== activeSessionId) return;
-    const cursorId = typeof update.cursorId === "string" ? update.cursorId.trim() : "";
-    if (!cursorId || cursorId.length > 256) return;
-    const previous = cursors.get(cursorId);
-    let canFork = previous?.canFork ?? false;
-    if (Object.hasOwn(update, "capabilities")) {
-      const caps = update.capabilities;
-      canFork = caps !== null && typeof caps === "object" && !Array.isArray(caps)
-        ? Boolean((caps as Record<string, unknown>).fork) : false;
-    }
-    let position: "before" | "after" = previous?.position ?? "after";
-    const anchor = update.anchor as Record<string, unknown> | null | undefined;
-    if (anchor && typeof anchor === "object") {
-      if (anchor.position === "before") position = "before";
-      else if (anchor.position === "after") position = "after";
-    }
-    if (cursors.has(cursorId) || cursors.size < 256) {
-      cursors.set(cursorId, { cursorId, position, canFork });
-    }
-    const nextLatest = [...cursors.values()].findLast(item => item.canFork);
-    latestCursor = nextLatest ? { cursorId: nextLatest.cursorId, position: nextLatest.position } : undefined;
-    if (latestCursor) options.onCursor?.(latestCursor);
-  };
   const transportOptions = { ...options,
     clientCapabilities,
+    subagents,
+    ...(subagents || forkPoints ? { onRawUpdate } : {}),
+    ...(subagents ? { onParentTerminalObserved: () => subagents.parentEnded() } : {}),
     ...(options.onSessionInfo || options.onAvailableCommands ? {
       onSessionMetadataUpdate: (sessionId: string, update: Record<string, unknown>) => {
         if (activeSessionId === undefined) {
@@ -1403,7 +1527,6 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
         }
       },
     } : {}),
-    ...(options.onCursor ? { onCursorUpdate: deliverCursorUpdate } : {}),
     executionToken: options.executionToken ?? (supportsManagedProcessIdentity() ? randomUUID() : undefined),
     ...(onPromptSent ? { onPromptSent: () => onPromptSent(promptSettings) } : {}),
   };
@@ -1467,7 +1590,25 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.resumeProgress = undefined;
     if (sessionIdIsValid(setup.sessionId)) {
+      // Do not replace durable cursors or trust child state from a partial replay.
+      if (incompleteReplay) throw new ToolFailure("会话回放超出读取上限，已保留原有分叉点");
       activeSessionId = setup.sessionId;
+      subagents?.setRoot(activeSessionId);
+      historical = !!options.resume && execution.protocolVersion === 1 && !capabilities.sessionCapabilities?.resume;
+      replaying = execution.protocolVersion === 2 && buffered.some(event => event.sessionId === activeSessionId && event.update.sessionUpdate === "replay_complete");
+      for (const event of buffered.splice(0)) onRawUpdate(event.sessionId, event.update);
+      if (forkPoints && (historical || replaying)) options.onHistoricalForkPoints?.(activeSessionId, forkPoints.snapshot(), true);
+      historical = false;
+      replaying = false;
+      if (subagents) options.onSubagentHandle?.({
+        async cancel(childKey, generation) {
+          const child = subagents.canCancel(childKey, generation);
+          if (!child || execution.finishing || options.signal?.aborted || options.gracefulStopSignal?.aborted) return false;
+          if (execution.protocolVersion === 1) execution.cancelChild?.(child);
+          await agent.notify(methods.agent.session.cancel, { sessionId: child });
+          return true;
+        },
+      });
       options.onSession?.(setup.sessionId);
       for (const item of bufferedMetadata.splice(0)) {
         if (item.sessionId === activeSessionId) deliverSessionMetadata(item.update);
@@ -1604,6 +1745,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     options.onStage?.("running");
     execution.phase = "执行";
     promptSettings = telemetry.sessionSettings;
+    forkPoints?.beginTurn();
     execution.beginPrompt(session.sessionId, cwd);
     const v2 = execution.protocolVersion === 2 ? createV2Updates({
       telemetry, cwd, agentName: execution.agentName, collectDiffs: options.collectDiffs,
@@ -1615,6 +1757,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
     const turnHandle: ActiveTurnHandle = {
       sessionId: session.sessionId,
       steeringSupported: Boolean(execution.steeringSupported),
+      codexParentNotification: isSupportedCodex(execution.agentName, execution.agentVersion),
       steer(steerPrompt: string, steerSignal?: AbortSignal): Promise<SteerResult> {
         if (!execution.steeringSupported) return Promise.resolve({ outcome: "promptRequired", reason: "unsupported" });
         if ((v2 && !execution.canSteer) || finishingRun || execution.finishing || execution.turnEnded || execution.cancelSent || options.signal?.aborted) {
@@ -1786,7 +1929,6 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
           delay(15_000, undefined, { signal: options.signal, ref: false }).catch(() => {}),
         ]);
       }
-      finishingRun = true;
     }
     if (v2 && result.stopReason === "error" && "error" in result && result.error && typeof result.error === "object") {
       const { code, message, data } = result.error as { code?: number; message?: string; data?: unknown };
@@ -1817,11 +1959,29 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
       ? { deliveryEvidence } : {};
     const resultCandidates = diffCandidates ? { diffCandidates } : {};
     const messageBoundaries = finalV2?.messageBoundaries ? { messageBoundaries: finalV2.messageBoundaries } : text.trim() && reliableBoundaries && boundaries.length ? { messageBoundaries: boundaries } : {};
-    const cursorResult = latestCursor ? { cursor: latestCursor } : {};
-    if (sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession)) {
-      return { text: deliveredText, sessionId: session.sessionId, ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult };
+    forkPoints?.finishTurn();
+    const points = collectForkPoints ? forkPoints?.snapshot(true) : undefined;
+    const latestCursor = collectForkPoints
+      ? points?.findLast(point => point.canFork)
+      : forkPoints?.latestLegacy();
+    const cursorResult = latestCursor ? { cursor: { cursorId: latestCursor.cursorId, position: latestCursor.position } } : {};
+    deliveredParent = true;
+    const delivered: ToolResult = { text: deliveredText,
+      ...(sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession) ? { sessionId: session.sessionId } : {}),
+      ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult,
+      ...(points ? { forkPoints: points } : {}) };
+    if (subagents && (subagents.hasWork() || options.signal?.aborted) && options.onParentDelivered) {
+      execution.readerReady();
+      const parentTelemetry = Object.keys(telemetry).length ? structuredClone(telemetry) : undefined;
+      const persisted = Promise.resolve(options.onParentDelivered(delivered, parentTelemetry));
+      execution.saveDelivered?.(delivered, persisted);
+      await persisted;
+      if (execution.finishing) return delivered;
+      // The adapter may close stdout without exiting. No state update can arrive
+      // after EOF; release child requests and let normal managed cleanup run.
+      await Promise.race([subagents.wait(), execution.transportClosed!]);
     }
-    return { text: deliveredText, ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult };
+    return delivered;
   }).catch(error => {
     finishingRun = true;
     options.onTurnHandle?.(undefined);
@@ -1832,6 +1992,94 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<{
   }).finally(() => {
     finishingRun = true;
     options.onTurnHandle?.(undefined);
+    options.onSubagentHandle?.(undefined);
     if (Object.keys(telemetry).length) options.onTelemetry?.(telemetry);
   });
+}
+
+export type SessionReader = {
+  protocolVersion: 1 | 2;
+  read(cursor?: string): Promise<{ events: SessionUpdateEvent[]; cursorId?: string }>;
+  close(): Promise<void>;
+};
+
+export async function openSessionReader(tool: ToolCommand, options: SessionOptions & { sessionId: string; signal?: AbortSignal }): Promise<SessionReader> {
+  const lifetime = new AbortController();
+  const signal = options.signal ? AbortSignal.any([lifetime.signal, options.signal]) : lifetime.signal;
+  const ready = Promise.withResolvers<SessionReader>();
+  const done = Promise.withResolvers<void>();
+  let events: SessionUpdateEvent[] | undefined;
+  let eventBytes = 0;
+  let allowedSessions = new Set([options.sessionId]);
+  let batchSessions = new Set(allowedSessions);
+  let overflow = false;
+  let closed = false;
+  let pending = false;
+  let closeResult: Promise<void> | undefined;
+  const operation = withAgent(tool, {
+    ...options, signal, clientCapabilities: { session: { cursors: {} } },
+    consumeRawSessionUpdates: true,
+    onRawUpdate(sessionId, update) {
+      if (!events || !batchSessions.has(sessionId)) return;
+      if (update.sessionUpdate === "subagent_update" && sessionIdIsValid(update.sessionId)) batchSessions.add(update.sessionId);
+      eventBytes += Buffer.byteLength(JSON.stringify(update));
+      if (eventBytes > 32 * 1024 * 1024 || events.length >= 50_000) { overflow = true; return; }
+      events.push({ sessionId, update });
+    },
+  }, async (agent, capabilities, execution) => {
+    if (!execution.sessionReadSupported) throw new ToolFailure("工具不支持只读会话");
+    if (!capabilities.sessionCapabilities?.list) throw new ToolFailure("工具不支持验证所选会话");
+    await validateListedSession(agent, execution, options.cwd, options.previousCwd, { sessionId: options.sessionId });
+    execution.readerReady();
+    ready.resolve({
+      protocolVersion: execution.protocolVersion,
+      async read(cursor?: string) {
+        if (closed || signal.aborted || execution.finishing) throw new ToolFailure("只读会话已关闭");
+        if (pending) throw new ToolFailure("已有读取请求正在处理");
+        pending = true;
+        events = [];
+        batchSessions = cursor ? new Set(allowedSessions) : new Set([options.sessionId]);
+        eventBytes = 0;
+        overflow = false;
+        const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)]);
+        try {
+          const response: unknown = await agent.request("_session/read", { sessionId: options.sessionId, cwd: options.cwd,
+            replayFrom: cursor ? { type: "cursor", cursorId: cursor } : { type: "start" } }, { cancellationSignal: requestSignal, stopWaitingOnCancel: true });
+          if (requestSignal.aborted) throw new ToolFailure("只读会话读取超时");
+          if (overflow) throw new ToolFailure("只读会话历史超出读取上限");
+          if (!asRecord(response)) throw new ToolFailure("只读会话回复无效");
+          allowedSessions = batchSessions;
+          return { events, ...(typeof response.cursorId === "string" && response.cursorId.length > 0 ? { cursorId: response.cursorId } : {}) };
+        } catch (error) {
+          if (requestSignal.aborted) {
+            lifetime.abort();
+            done.resolve();
+            if (requestSignal.reason?.name === "TimeoutError") throw new ToolFailure("只读会话读取超时");
+          }
+          throw error;
+        } finally { pending = false; events = undefined; }
+      },
+      close() {
+        if (!closeResult) {
+          closed = true;
+          if (pending) lifetime.abort();
+          done.resolve();
+          closeResult = operation.then(() => {}, error => {
+            if (!(error instanceof ToolAbortError)) throw error;
+          });
+        }
+        return closeResult;
+      },
+    });
+    await done.promise;
+  });
+  void operation.catch(error => { closed = true; ready.reject(error); done.resolve(); });
+  return ready.promise;
+}
+
+export function collectSessionForkPoints(events: readonly SessionUpdateEvent[], sessionId: string) {
+  const cursors = new SessionCursors();
+  for (const event of events) if (event.sessionId === sessionId) cursors.observe(event.update);
+  cursors.finishTurn();
+  return cursors.snapshot();
 }

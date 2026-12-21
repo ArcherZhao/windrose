@@ -133,3 +133,36 @@ test("v2 提交与活动乱序时只按实际前台状态显示执行中", () =>
   }
   assert.equal(dispatchStageLabel({ ...inserted, stopRequested: true }), "正在停止");
 });
+
+test("并发子 Agent 请求更新和移除不复用旧快照", () => {
+  const approval = { requestId: "sub-approval", childKey: "child-a", expiresAt: "2099-01-01T00:00:00Z", command: "pwd", cwd: "/tmp" };
+  const first = reconcileDispatchFeedback(null, "current", { ...live, subagents: [{ childKey: "child-a", state: "running" }], approvals: [approval] });
+  assert.equal(first.approvals[0].childKey, "child-a");
+  const second = reconcileDispatchFeedback(first, "current", { ...live, subagents: [{ childKey: "child-a", state: "idle" }], approvals: [] });
+  assert.notEqual(first, second);
+  assert.equal(second.subagents[0].state, "idle");
+  assert.deepEqual(second.approvals, []);
+});
+
+test("父通知能力和发送状态变化会刷新相同正文版本的子 Agent 快照", () => {
+  const child = { childKey: "child-a", generation: 3, state: "idle", stopReason: "cancelled" };
+  const initial = reconcileDispatchFeedback(null, "current", { ...live, subagents: [child] });
+  const available = reconcileDispatchFeedback(initial, "current", { ...live,
+    subagents: [{ ...child, canNotifyParent: true }] });
+  assert.equal(available.subagents[0].canNotifyParent, true);
+  const delivered = reconcileDispatchFeedback(available, "current", { ...live,
+    subagents: [{ ...child, parentNotification: "injected" }] });
+  assert.equal(delivered.subagents[0].parentNotification, "injected");
+  assert.equal(delivered.subagents[0].canNotifyParent, undefined);
+});
+
+test("相同子树版本的增量保留完整正文，新版本或新派发不沿用旧树", () => {
+  const previous = reconcileDispatchFeedback(null, "current", { ...live,
+    subagentsRevision: 1, subagents: [{ childKey: "a", text: "完整答复" }] });
+  const delta = reconcileDispatchFeedback(previous, "current", { ...live, revision: 1, subagentsRevision: 1 });
+  assert.equal(delta.subagents, previous.subagents);
+  const newer = reconcileDispatchFeedback(delta, "current", { ...live, revision: 2, subagentsRevision: 2, subagents: [] });
+  assert.deepEqual(newer.subagents, []);
+  const other = reconcileDispatchFeedback(delta, "other", { ...live, assignmentId: "other", subagentsRevision: 1 });
+  assert.equal(other.subagents, undefined);
+});

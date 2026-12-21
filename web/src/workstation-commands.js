@@ -1,3 +1,4 @@
+import { externalRequestDigest } from "./pending-dispatch-identity.js";
 import { dismissToast, notifyError, notifyStatus } from "./components/ui/toast.jsx";
 import { setDraft } from "./composer-draft.js";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
@@ -74,7 +75,7 @@ export async function restorePendingDispatchCommand({
     api, beginWrite, getBindingError, workstation,
   } = client;
   const targetInstanceId = command.instanceId ?? null;
-  if (getBindingError() || !workstation.matchesTarget(command)) return;
+  if (getBindingError() || !workstation.matchesTarget(command) || command.externalDigest) return;
   const id = dispatchPath(command) === "/api/tasks" ? null : decodeURIComponent(command.path.split("/")[3]);
   const { sourceResultId, sourceRange, resumeFromAssignmentId, forkFromAssignmentId } = command.input;
   const origin = dispatchOrigin();
@@ -120,7 +121,7 @@ export async function restorePendingDispatchCommand({
     }
     const source = sourceResultId ? { resultId: sourceResultId, range: sourceRange }
       : resumeFromAssignmentId ? { assignmentId: resumeFromAssignmentId }
-      : forkFromAssignmentId ? { forkFromAssignmentId } : null;
+      : forkFromAssignmentId ? { forkFromAssignmentId, ...(command.input.cursorId ? { cursorId: command.input.cursorId } : {}) } : null;
     const unconfirmed = !canRestoreCommand(command);
     if (unconfirmed &&
       !window.confirm("原派发可能已受理或执行。取回仅结束本地核对，不会撤销原派发。继续吗？")) return;
@@ -217,7 +218,7 @@ export async function sendPendingCommand({
     if (fresh && (reviewAction || titleChange) && originStillOpen(origin)) mutationError = { message: text };
     else setMessage(text, { pendingKey: recent || automatic ? command.key : undefined });
   };
-  let checkingReceipt = automatic || checkOnly || command.materialTextMissing;
+  let checkingReceipt = automatic || checkOnly || command.materialTextMissing || (command.externalDigest && !command.input);
   let foundOriginalReceipt = false;
   let recentRouteMissing = false;
   let contextRouteMissing = false;
@@ -413,6 +414,14 @@ export async function sendPendingCommand({
       }
       return originStillOpen(origin) ? "settled" : undefined;
     }
+    if (command.externalDigest && !command.input) {
+      client.acceptExternalReceipt(command.key);
+      removePending(command.key);
+      if (originStillOpen(origin)) setAcceptance({ taskId: receipt.taskId, url: documentUrl(), visit: getRouteVisit(), message: "已查到原跨机交接任务。" });
+      setReload(value => value + 1);
+      onWorkstationUpdate();
+      return "settled";
+    }
     const stillAtOrigin = originStillOpen(origin);
     const currentDraftKey = composerInput.current?.element?.dataset.draftKey;
     const sameDraft = origin.draftKey === undefined ? !drafts.current.has(currentDraftKey)
@@ -428,16 +437,30 @@ export async function sendPendingCommand({
       client.modelChoices.delete(command.draft.key);
       const choiceKey = dispatchPath(command) === "/api/tasks" ? null : receipt.taskId;
       const choice = client.dispatchChoices.get(choiceKey);
-      if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId)) {
+      if (command.externalDigest) {
+        client.clearExternalDraft(command.draft.key);
+      } else if (command.input?.cursorId) {
+        const transient = client.dispatchSources.get(receipt.taskId);
+        if (transient?.source?.cursorId === command.input.cursorId &&
+          transient.source.forkFromAssignmentId === command.input.forkFromAssignmentId) {
+          if (transient.beforeFork) client.dispatchSources.set(receipt.taskId, transient.beforeFork);
+          else client.dispatchSources.delete(receipt.taskId);
+        }
+      } else if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId)) {
         client.dispatchChoices.delete(choiceKey);
       } else if (choiceKey !== null && choice && choice.sessionMode !== "recent") {
         if (choice.tool) client.dispatchChoices.set(choiceKey, { ...choice, sessionMode: "recent", sessionId: "" });
         else client.dispatchChoices.delete(choiceKey);
       }
-      if (choiceKey !== null) client.dispatchSources.delete(receipt.taskId);
+      if (choiceKey !== null && !command.input?.cursorId) client.dispatchSources.delete(receipt.taskId);
       client.updateDispatchRecoveries(current => {
         const next = new Map(current);
         next.delete(command.draft.key);
+        if (command.input?.cursorId && receipt.taskId) {
+          const taskKey = JSON.stringify(["task", receipt.taskId]);
+          const source = next.get(taskKey)?.source;
+          if (source?.cursorId === command.input.cursorId && source.forkFromAssignmentId === command.input.forkFromAssignmentId) next.delete(taskKey);
+        }
         return next;
       });
       client.draftCleared(command.draft.key);
@@ -513,6 +536,11 @@ export async function sendPendingCommand({
       report(`${message}。原请求仍待核对。`);
     } else if (checkingReceipt && error.fromApi && error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING") {
       const missingOnOriginalTarget = verifiedReceiptMissing && confirmedTarget;
+      if (command.externalDigest) {
+        markReceiptMissing(command.key);
+        report("暂未找到跨机交接回执。重新选择相同材料和指令可用原请求重试。");
+        return automatic ? "receipt-missing" : undefined;
+      }
       if (automatic && missingOnOriginalTarget) {
         const current = findPending(command.key);
         if (current && blocksDispatch(current)) {
@@ -609,6 +637,7 @@ export async function submitCommand({
     pendingCommands, savePending, setUploadingImage, workstation,
   } = client;
   const commands = pendingCommands();
+  const external = input.material?.kind === "external";
   const titleChange = taskTitlePath.test(path);
   if (getBindingError() || (!titleChange && (busy || commands.some(blocksDispatch)))) return;
   const preferences = preferencesPath.exec(path);
@@ -633,7 +662,7 @@ export async function submitCommand({
   const contextCommand = isContextCommand({ path, input });
   const structuredDispatch = Boolean(input.instructionParts);
   const expectedWorkstation = snapshot ? snapshot.expectedWorkstationUuid : bootstrap?.workstationUuid;
-  if ((contextCommand || structuredDispatch || reviewAction || lifecycle || titleChange) && !expectedWorkstation) {
+  if ((external || contextCommand || structuredDispatch || reviewAction || lifecycle || titleChange) && !expectedWorkstation) {
     if (reviewAction || titleChange) return { message: "暂时无法确认工作机身份，请稍后重试。" };
     if (lifecycle) notifyError("暂时无法确认工作机身份，请稍后重试。");
     else setMessage("暂时无法确认工作机身份，请稍后重试。");
@@ -665,10 +694,10 @@ export async function submitCommand({
       }
     }
     const draftWrites = [];
-    if (snapshot && keepTextDrafts()) {
+    if (!external && snapshot && keepTextDrafts()) {
       draftWrites.push(draftJournal.record(snapshot.key, snapshot.revision, input.instruction, undefined, snapshot.contextReview, input));
     }
-    if (snapshot?.dispatch && keepDispatchDrafts()) {
+    if (!external && snapshot?.dispatch && keepDispatchDrafts()) {
       draftWrites.push(dispatchDraftJournal.record(snapshot.key, snapshot.revision, input.instruction, snapshot.dispatch, snapshot.contextReview, input));
     }
     const persistentDraft = draftWrites.length ? Promise.any(draftWrites).then(() => snapshot.revision, () => null) : null;
@@ -699,10 +728,10 @@ export async function submitCommand({
           if (bindingRejected && !retained.contextReview) {
             const contextReview = { workstationUuid: expectedWorkstation };
             retained = setDraft(drafts.current, snapshot.key, { contextReview });
-            if (keepTextDrafts()) {
+            if (!external && keepTextDrafts()) {
               void draftJournal.record(snapshot.key, retained.revision, input.instruction, undefined, contextReview, input).catch(() => {});
             }
-            if (snapshot.dispatch && keepDispatchDrafts()) {
+            if (!external && snapshot.dispatch && keepDispatchDrafts()) {
               void dispatchDraftJournal.record(snapshot.key, retained.revision, input.instruction, snapshot.dispatch, contextReview, input).catch(() => {});
             }
           }
@@ -721,7 +750,11 @@ export async function submitCommand({
       }
     }
     if (getBindingError()) return;
-    const command = { key: crypto.randomUUID(), path, input, label,
+    const externalDigest = external ? await externalRequestDigest(path, expectedWorkstation, input) : undefined;
+    const original = externalDigest && pendingCommands().find(command => command.externalDigest === externalDigest && command.workstationUuid === expectedWorkstation && command.path === path);
+    if (original && !window.confirm("原跨机交接仍待核对。使用原请求标识重试？")) return;
+    const command = { key: original?.key ?? crypto.randomUUID(), path, input, label,
+      ...(externalDigest ? { externalDigest } : {}),
       ...(expectedWorkstation !== undefined ? { workstationUuid: expectedWorkstation } : {}),
       ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
       ...(workstation.targetBinding ? { targetBinding: workstation.targetBinding } : {}),

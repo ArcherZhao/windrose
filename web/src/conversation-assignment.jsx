@@ -1,3 +1,4 @@
+import { formatExternalHandoffPrompt } from "../../src/handoff.ts";
 import React, { useContext } from "react";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
@@ -7,7 +8,7 @@ import { extraOptionLabels } from "./composer-model-settings.js";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { MessageFooter } from "./components/ui/message.tsx";
 import {
-  DispatchApproval, DispatchElicitation, DispatchFailureStage, DispatchStage, DispatchSteer, StopExecution,
+  DispatchApproval, DispatchElicitation, SubagentTree, DispatchFailureStage, DispatchStage, DispatchSteer, StopExecution,
 } from "./dispatch-feedback.jsx";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
@@ -47,7 +48,7 @@ function executionDuration(ms) {
   return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
 }
 
-export function Assignment({ item, label, source, resumeSource, forkSource, onSelect, selectionFor, busy, onCopyText, onRestoreFailed,
+export function Assignment({ item, label, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, selectionFor, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview,
@@ -55,7 +56,8 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
-  const showLive = !item.result && liveStates.has(item.state);
+  const executionActive = liveStates.has(item.state);
+  const showLive = !item.result && executionActive;
   const statusBadge = <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} />;
   const succeeded = item.state === "succeeded";
   const elapsed = Date.parse(item.finishedAt) - Date.parse(item.startedAt);
@@ -97,15 +99,17 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
       <Message><MessageContent className="agent-turn">
         {reviewEnabled && item.review && <ReviewHeader review={item.review} source={reviewSource} />}
         {(item.state !== "succeeded" || item.cancelledAt) && <div className="message-status">
-        {showLive ? <DispatchStage store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+        {executionActive ? <DispatchStage store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           fallback={statusBadge} /> : statusBadge}
         </div>}
-        {approvalConnection && (approvalsAvailable || requestedApproval || workstation.targetBinding && showLive) && <DispatchApproval
-          store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={showLive} requested={requestedApproval}
+        {approvalConnection && (approvalsAvailable || requestedApproval || workstation.targetBinding && executionActive) && <DispatchApproval
+          store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive} requested={requestedApproval}
           api={api} allowed={approvalsAvailable && !workstation.targetBinding} onUpdate={onApprovalUpdate}
           publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${item.assignmentId}`, location.origin, id) : undefined} />}
-        {showLive && <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          running={showLive} api={api} onUpdate={onApprovalUpdate} />}
+        {executionActive && <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+          running={executionActive} api={api} onUpdate={onApprovalUpdate} />}
+        <SubagentTree store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
+          history={item.processFeedback?.subagents} api={api} workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
         <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           running={showLive} api={api} onUpdate={onApprovalUpdate} />
         {source && <>
@@ -113,7 +117,11 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             {" · "}{item.sourceRange ? "所选片段" : item.sourceRange === null ? "整段结果" : "当前版本无法核对范围"}</p>
           {item.sourceRange && typeof source.text === "string" && <HandoffHistory text={source.text} range={item.sourceRange} />}
         </>}
-        {item.hasMaterial && <FrozenMaterialHistory api={api} taskId={taskId} assignmentId={item.assignmentId}
+        {item.externalHandoff && <details className="handoff-history"><summary>跨机交接来源 · {item.externalHandoff.source.label}</summary>
+          <pre className="handoff-text">{formatExternalHandoffPrompt("", item.externalHandoff)}</pre>
+          <button type="button" className="quiet" onClick={() => onOpenExternalSource?.(item.externalHandoff.source)}>打开原任务</button>
+        </details>}
+        {item.hasMaterial && !item.externalHandoff && <FrozenMaterialHistory api={api} taskId={taskId} assignmentId={item.assignmentId}
           sourceLabel={materialSourceLabel} />}
         {forkSource ? <p className="muted">分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></p>
           : item.resumed && <p className="muted">{resumeSource
@@ -152,6 +160,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             </p>}
           </>;
         })()}
+        {item.forkStatus === "rejected" && <p className="muted">分叉位置已失效。请取回草稿并重新选择历史位置。</p>}
         {item.forkStatus === "unknown" && <p className="muted">
           分叉结果待核对。找到已建立的分支后可从已有会话继续。
         </p>}
@@ -164,7 +173,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
             <button type="button" className="quiet failure-recovery-action" disabled={busy || dispatchUnavailable}
               onClick={() => onRestoreFailed(item, "handoff")}>带交接新开</button>
             {!item.resumeConflict && forkAction}
-            {!item.forkFromAssignmentId && <button type="button" className="quiet"
+            {(!item.forkFromAssignmentId || item.forkStatus === "rejected") && <button type="button" className="quiet"
               disabled={busy || dispatchUnavailable} onClick={() => onRestoreFailed(item)}>取回派发草稿</button>}
           </MessageFooter>
         </>}
@@ -175,12 +184,21 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onSe
           <CancelQueued assignmentId={item.assignmentId} taskId={taskId}
             onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
         </MessageFooter>}
-        {showLive && onStop && <MessageFooter className="actions px-0">
+        {executionActive && onStop && <MessageFooter className="actions px-0">
           <StopExecution store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
             disabled={cancelDisabled} submitting={cancellingPath === stopPath(item.assignmentId)}
             onStop={() => onStop(item.assignmentId, taskId)} />
         </MessageFooter>}
+        {item.result && (onRefreshForkPoints || item.forkPoints?.some(point => point.canFork)) && <details className="handoff-history">
+          <summary>历史分叉</summary>
+          {onRefreshForkPoints && <button type="button" className="quiet" disabled={busy} onClick={onRefreshForkPoints}>补查历史分叉点</button>}
+          {(item.forkPoints ?? []).filter(point => point.canFork).map((point, index) => <div className="actions" key={point.cursorId}>
+            <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, false)}>{`位置 ${index + 1} · ${point.boundary === "before" ? "本轮问题之前" : point.boundary === "after" ? "本轮答复之后" : point.anchor?.type === "tool_call" ? "轮内工具调用" : "轮内消息"} · 从此分叉`}</button>
+            {point.boundary === "before" && <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, true)}>编辑并分叉</button>}
+          </div>)}
+        </details>}
         {item.result && <div className="reply-actions">
+          {succeeded && onExternalHandoff && <button className="quiet" type="button" onClick={() => onExternalHandoff()}>交给其他工作机</button>}
           <AssignmentMoreMenu result={succeeded ? item.result : undefined}
             sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
             selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen}>

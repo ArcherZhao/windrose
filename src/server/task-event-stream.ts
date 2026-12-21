@@ -16,7 +16,8 @@ export function createTaskEventStreams() {
   let subscriberCount = 0;
   let closed = false;
 
-  function subscribe(taskId: string, reply: FastifyReply, initial: () => unknown) {
+  function subscribe(taskId: string, reply: FastifyReply, initial: () => unknown,
+    project?: (snapshot: unknown) => unknown) {
     if (closed || subscriberCount >= maximumSubscribers) {
       void reply.code(503).header("Retry-After", "5").send({ error: "任务实时连接暂不可用" });
       return;
@@ -73,10 +74,11 @@ export function createTaskEventStreams() {
           clearTimeout(timer);
         }
         if (stopped) return;
-        if (pending.length) controller.enqueue(pending.shift());
-        else if (latest !== undefined) {
-          controller.enqueue(latest);
-          latest = undefined;
+        // Compare with the last frame actually sent, never a coalesced frame.
+        const frame = pending.length ? pending.shift() : latest;
+        if (frame !== undefined) {
+          if (frame === latest) latest = undefined;
+          controller.enqueue(project ? project(frame) : frame);
         } else if (heartbeat) controller.enqueue({ type: "heartbeat" });
       },
       cancel: stop,

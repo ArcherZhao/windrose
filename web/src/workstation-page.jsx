@@ -1,3 +1,5 @@
+import { readForkPoints } from "./session-read.jsx";
+import { ExternalHandoffDialog } from "./external-handoff.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ArrowDown from "lucide-react/icons/arrow-down";
 import ChevronLeft from "lucide-react/icons/chevron-left";
@@ -5,7 +7,7 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
-import { instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
+import { forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback } from "./dispatch-feedback.jsx";
 import { conversationGroups } from "./conversation-layout.js";
@@ -62,14 +64,14 @@ function memoryFromLocation() {
 
 function sameDispatchSource(left, right) {
   return left?.resultId === right?.resultId && left?.assignmentId === right?.assignmentId &&
-    left?.forkFromAssignmentId === right?.forkFromAssignmentId &&
+    left?.forkFromAssignmentId === right?.forkFromAssignmentId && left?.cursorId === right?.cursorId &&
     left?.range?.start === right?.range?.start && left?.range?.end === right?.range?.end &&
     Boolean(left?.unknownRange) === Boolean(right?.unknownRange);
 }
 
 function modelRecoveryTarget({ workstationUuid, toolId, sessionMode, sessionId, source }) {
   return { workstationUuid, toolId, sessionMode, sessionId,
-    assignmentId: source?.assignmentId, forkFromAssignmentId: source?.forkFromAssignmentId, resultId: source?.resultId };
+    assignmentId: source?.assignmentId, forkFromAssignmentId: source?.forkFromAssignmentId, cursorId: source?.cursorId, resultId: source?.resultId };
 }
 
 function PendingNoticeGroup({ group, count, focusTarget, children }) {
@@ -96,6 +98,7 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
     <h2 id={focusTarget ? group.anchor : undefined} tabIndex={focusTarget ? -1 : undefined}>{group.heading}</h2>
     {records.map(command => {
       const dispatch = isDispatchCommand(command);
+      const receiptOnly = Boolean(command.externalDigest && !command.input);
       const changedMutationTarget = !dispatch && command.contextRecovery === "identity-changed";
       const reviewActionRecovery = command.contextRecovery === "review-action-downgraded";
       return <div className="pending-row" key={command.key}>
@@ -123,6 +126,7 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
               : "原请求保留。请在当前工作机重新确认草稿和派发来源。"}</p>}
             {!group.recoverable && <p className="muted" role="status">
               {checkingKey === command.key ? "正在自动核对原回执…"
+                : receiptOnly ? "本机仅保留核对信息。重新选择相同材料和指令后可用原请求重试。"
                 : command.receiptMissing === true ? dispatch
                   ? "暂未找到回执。原指令已保留，可继续发送其他消息。"
                   : "暂未找到回执。原请求已保留，可继续发送其他消息。"
@@ -132,13 +136,13 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
           <div className="actions">
             {(!group.recoverable || changedMutationTarget) && <button className="quiet" disabled={disabled}
               onClick={() => onSend(command, true)}>核对回执</button>}
-            {!group.recoverable && !command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
+            {!receiptOnly && !group.recoverable && !command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
               onClick={() => onSend(command)}>重试原请求</button>}
-            {group.recoverable && dispatch && <button className="quiet" disabled={disabled}
+            {!receiptOnly && group.recoverable && dispatch && <button className="quiet" disabled={disabled}
               onClick={() => onRestorePending(command)}>取回派发草稿</button>}
             {reviewActionRecovery && <button className="quiet" disabled={disabled || !canRetryReview?.(command)}
               onClick={() => onSend(command)}>重新确认原审稿请求</button>}
-            {dispatch && <button className="quiet" disabled={disabled && !copyWhenDisabled}
+            {dispatch && !receiptOnly && <button className="quiet" disabled={disabled && !copyWhenDisabled}
               onClick={() => onCopyInstruction(command.input.instruction)}>复制原指令</button>}
             {onDiscardPending &&
               <button className="quiet" disabled={disabled} onClick={() => onDiscardPending(command)}>
@@ -214,7 +218,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   importFiles, setImportFiles, updateAction, reloadWorkspace, launchNotice, pwaLaunchFeedback,
   visible, workstationContent, overviewActive, sidebarOpen, setSidebarOpen, onOpenOverview, onNewTask,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
-  newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations,
+  newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations, onExternalHandoff, onNavigateExternal,
   newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewReachability, overviewSnapshot, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle, getSidebarFacts }) {
   const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding,
@@ -243,6 +247,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [historyBodies, setHistoryBodies] = useState(() => new Map());
   const [historyRequests, setHistoryRequests] = useState(() => new Set());
   const [forkRefreshRequest, setForkRefreshRequest] = useState(null);
+  const [externalSource, setExternalSource] = useState(null);
   const [feedbackStore] = useState(createDispatchFeedback);
   const pendingFeedback = useRef(null);
   const [taskError, setTaskError] = useState(null);
@@ -359,7 +364,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const taskReviewPreference = getReviewPreference(task?.projectId);
   const taskArchived = task?.lifecycle === "archived";
   const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
-  const taskRecovery = dispatchRecoveries.get(taskDraftKey);
+  const storedTaskRecovery = dispatchRecoveries.get(taskDraftKey);
+  const transientFork = transientSource?.source?.cursorId && !sameDispatchSource(storedTaskRecovery?.source, transientSource.source);
+  const taskRecovery = transientFork ? undefined : storedTaskRecovery;
   const sessionMode = useDraftValue(client.dispatchChoiceStore, taskId, choice => choice?.sessionMode);
   const chosenSessionMode = taskRecovery?.sessionMode ?? sessionMode ?? "recent";
   const automatic = chosenSessionMode === "recent" && (taskRecovery
@@ -804,7 +811,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         setMessage("取回期间当前草稿已修改。原派发仍可取回。");
         return false;
       }
-    } else if (keepTextDrafts()) {
+    } else if (!source?.cursorId && keepTextDrafts()) {
       void draftJournal.record(key, restored.revision, instruction, undefined, restored.contextReview, restored).catch(() => {});
     }
     // The editor's autosave must see the replacement only after its journal writes finish.
@@ -820,14 +827,20 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     fromFailed = false, fromUnconfirmed = false, reselectMaterial = false, handoff = false, unconfirmedFork = false, origin,
   } = {}) {
     const key = JSON.stringify(id ? ["task", id] : ["project", projectId]);
-    if (!await restoreDraft(command, key, { source }) || (origin && !originStillOpen(origin))) return;
+    const recoveryDraftKey = id && source?.cursorId ? forkPointDraftKey(id, source) : key;
+    if (!await restoreDraft(command, recoveryDraftKey, { source }) || (origin && !originStillOpen(origin))) return;
     const switchingTask = currentTaskId.current !== id;
     navigate(id);
+    if (source?.cursorId && id) {
+      const previous = client.dispatchSources.get(id);
+      setTransientSource({ source, explicit: true,
+        beforeFork: previous?.source?.cursorId ? previous.beforeFork : previous });
+    }
     if (isForkCommand(command) && source?.forkFromAssignmentId) {
       setForkRefreshRequest({ taskId: id, assignmentId: source.forkFromAssignmentId });
     }
     const sessionMode = isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new";
-    setDispatchRecoveries(current => new Map(current).set(key, {
+    setDispatchRecoveries(current => new Map(current).set(recoveryDraftKey, {
       key: crypto.randomUUID(), input: command.input, source, toolId: command.input.toolId, handoff,
       ...(command.input.composerSettings && { modelTarget: modelRecoveryTarget({
         workstationUuid: command.workstationUuid ?? bootstrap?.workstationUuid,
@@ -867,7 +880,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       (item.hasMaterial || item.sourceRange || item.sourceRange === undefined);
     const latestResult = handoff && !keepHandoffSource
       ? task.assignments.findLast(entry => entry.state === "succeeded" && entry.result)?.result : null;
-    const source = fork ? { forkFromAssignmentId: item.assignmentId }
+    const rejectedFork = item.forkStatus === "rejected" && !mode;
+    const source = rejectedFork && item.forkDeliveredFromAssignmentId && item.forkCursorId
+      ? { forkFromAssignmentId: item.forkDeliveredFromAssignmentId, cursorId: item.forkCursorId }
+      : fork ? { forkFromAssignmentId: item.assignmentId }
       : handoff && !keepHandoffSource ? latestResult && { resultId: latestResult.resultId }
       : originalSource;
     const reuseMaterial = item.hasMaterial && source?.resultId === item.sourceResultId &&
@@ -1168,6 +1184,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const sidebarCancelMessage = sidebarOpen ? cancelMessage : "";
 
   function chooseSource(source, targetTaskId = taskId) {
+    if (transientSource?.source?.cursorId && !source) { setTransientSource(transientSource.beforeFork); focusComposer(); return; }
     const key = JSON.stringify(["task", targetTaskId]);
     if (drafts.current.has(key)) setDraft(drafts.current, key, {});
     const recovery = dispatchRecoveries.get(key);
@@ -1364,7 +1381,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         recoveryProject={recoveryProject}
         consumeRecoveryProject={value => setRecoveryProject(current => current === value ? null : current)}
         dispatchSource={dispatchSource} importFiles={importFiles} setImportFiles={setImportFiles} targetLabel={targetLabel}
-        canHandoffMaterials={bootstrap?.handoffMaterials === true} canPreviewSession={bootstrap?.sessionPreview === true}
+        canHandoffMaterials={bootstrap?.handoffMaterials === true} canPreviewSession={bootstrap?.sessionPreview === true} canFollowSession={bootstrap?.capabilities?.sessionRead === true}
         canCompileContext={canCompileContext} memoryAccess={memoryAccess}
         canReferenceProjectFiles={bootstrap?.capabilities?.projectFileReferences === true}
         independentReview={bootstrap?.capabilities?.independentReview === true} reviewDefaults={bootstrap?.reviewDefaults}
@@ -1426,7 +1443,45 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     label={label} source={results.get(item.sourceResultId)}
     materialSourceLabel={resultId => results.get(resultId)?.label}
     resumeSource={assignmentsById.get(item.resumeFromAssignmentId)}
-    forkSource={assignmentsById.get(item.forkFromAssignmentId)}
+    forkSource={assignmentsById.get(item.forkDeliveredFromAssignmentId ?? item.forkFromAssignmentId)}
+    onRefreshForkPoints={bootstrap?.capabilities?.sessionRead === true && item.sessionId ? () => {
+      void readForkPoints(api, { projectId: task.projectId, toolId: item.toolId, sessionId: item.sessionId, taskId, assignmentId: item.assignmentId }).then(points => {
+        if (currentTaskId.current !== taskId) return;
+        setTask(previous => previous?.data.taskId === taskId ? { ...previous, data: { ...previous.data,
+          assignments: previous.data.assignments.map(record => record.assignmentId === item.assignmentId ? { ...record, forkPoints: points } : record),
+        } } : previous);
+        wakeTaskPoll.current?.();
+      }).catch(error => setMessage(error.message));
+    } : undefined}
+    onForkPoint={(point, edit) => {
+      const source = { forkFromAssignmentId: item.assignmentId, cursorId: point.cursorId };
+      const key = forkPointDraftKey(taskId, source);
+      if (!drafts.current.get(key)?.instruction) {
+        const previousSource = transientSource?.source;
+        const previousItem = previousSource?.cursorId && assignmentsById.get(previousSource.forkFromAssignmentId)?.item;
+        const previousDraft = previousItem && !previousItem.forkPoints?.some(point => point.cursorId === previousSource.cursorId && point.canFork)
+          ? drafts.current.get(forkPointDraftKey(taskId, previousSource)) : undefined;
+        if (edit && item.instruction) setDraft(drafts.current, key, { instruction: item.instruction });
+        else if (previousDraft?.instruction) setDraft(drafts.current, key, {
+          instruction: previousDraft.instruction, instructionParts: previousDraft.instructionParts, fileReferenceBinding: previousDraft.fileReferenceBinding,
+        });
+      }
+      const beforeFork = transientSource?.source?.cursorId ? transientSource.beforeFork : transientSource;
+      setTransientSource({ source, explicit: true, beforeFork });
+      focusComposer();
+    }}
+    onOpenExternalSource={source => {
+      const origin = dispatchOrigin();
+      void Promise.all(selectableWorkstations.filter(entry => entry.key !== workstation.storageKey("")).map(entry =>
+        entry.request("/api/bootstrap").then(data => ({ entry, uuid: data.workstationUuid })).catch(() => null)))
+        .then(found => {
+          if (!originStillOpen(origin)) return;
+          const matches = found.filter(entry => entry?.uuid === source.workstationUuid);
+          if (matches.length === 1) onNavigateExternal(matches[0].entry.key, source);
+          else setMessage("未能确认唯一的来源工作机。已冻结的交接材料仍可查看。");
+        });
+    }}
+    onExternalHandoff={selectableWorkstations.some(entry => entry.key !== workstation.storageKey("")) ? range => setExternalSource({ resultId: item.result.resultId, range }) : undefined}
     onSelect={id => chooseSource({ resultId: id })}
     selectionFor={selectionFor}
     busy={disableForms || taskArchived} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
@@ -1585,10 +1640,16 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         </div>}
         {taskId && composer}
       </main>
+      {externalSource && bootstrap?.workstationUuid && task && results.get(externalSource.resultId)?.text && <ExternalHandoffDialog api={api}
+        source={{ workstationUuid: bootstrap?.workstationUuid, projectId: task.projectId, taskId, resultId: externalSource.resultId,
+          assignmentId: results.get(externalSource.resultId).assignmentId, label: targetLabel }}
+        result={results.get(externalSource.resultId)} range={externalSource.range} objective={task.objective}
+        entries={selectableWorkstations.filter(entry => entry.key !== workstation.storageKey(""))}
+        onClose={() => setExternalSource(null)} onTransfer={onExternalHandoff} />}
       {visible && taskId && <ResultSelectionToolbar store={selectionStore}
         canShow={resultId => assignmentsById.get(results.get(resultId)?.assignmentId)?.item.state === "succeeded"}
         disabled={disableForms || taskArchived || projectDispatchUnavailable} canQuoteText={showComposer}
-        onQuote={quoteResultSelection} onCopy={text => void copyText(text, "已复制选段。")} />}
+        onQuote={quoteResultSelection} onExternal={selectableWorkstations.some(entry => entry.key !== workstation.storageKey("")) ? selected => { if (selected.range) setExternalSource({ resultId: selected.resultId, range: selected.range }); } : undefined} onCopy={text => void copyText(text, "已复制选段。")} />}
       {visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={event => {
         if (!matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
         event.preventDefault();

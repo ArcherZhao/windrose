@@ -47,12 +47,12 @@ function useMaterialPayload(valid, reuse, inherited, text, selectedIds, includeT
   }, [valid, reuse, inherited, text, selectedIds, includeTests]);
 }
 
-export function useHandoffMaterial(api, taskId, result, recovery) {
+export function useHandoffMaterial(api, taskId, result, recovery, suspended = false) {
   const [edited, setEdited] = useState(null);
   const scope = JSON.stringify([taskId, result?.resultId, recovery?.key]);
   useEffect(() => {
-    setEdited(previous => previous?.scope === scope ? previous : null);
-  }, [scope]);
+    if (!suspended) setEdited(previous => previous?.scope === scope ? previous : null);
+  }, [scope, suspended]);
   const initial = recovery?.input.material;
   const choice = edited?.scope === scope ? edited.choice : initial ?? {};
   const opensCandidates = edited?.scope === scope && edited.opensCandidates;

@@ -224,3 +224,20 @@ test("已移除的人工核对请求不再进入待核对队列", t => {
   assert.deepEqual(client.pendingCommands(), []);
   assert.equal(storage.getItem(key), value);
 });
+
+test("跨机交接待核对记录始终只保留摘要，刷新后仍保留原请求键", () => {
+  const storage = browserStorage();
+  const scope = workstationScope("/");
+  const first = pendingCommandStore(scope, storage);
+  first.save({ key: "external-key", path: "/api/tasks", externalDigest: "digest",
+    input: { instruction: "secret-instruction", material: { kind: "external", quote: { text: "secret-material" } } },
+    draft: { key: "hidden" } }, { keepMaterialText: true });
+  first.markReceiptMissing("external-key");
+  const refreshed = pendingCommandStore(scope, storage);
+  assert.equal(refreshed.list()[0].receiptMissing, true);
+  assert.equal(refreshed.list()[0].key, "external-key");
+  assert.equal(refreshed.list()[0].externalDigest, "digest");
+  assert.equal(refreshed.list()[0].input, undefined);
+  assert.equal(refreshed.list()[0].draft, undefined);
+  assert.doesNotMatch(storage.getItem("windrose.pending.external-key"), /secret-/);
+});

@@ -147,6 +147,8 @@ async function reloadWorkspaceSafely({ clients, updating, setLaunchNotice, updat
     if (keepText || keepSettings) {
       await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
         async ([key, draft]) => {
+          const [kind] = JSON.parse(key);
+          if (kind === "external" || kind === "fork") return;
           if (keepSettings && draft.dispatch) {
             await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch, draft.contextReview, draft);
           } else if (keepText && draft.instruction) {
@@ -161,7 +163,7 @@ async function reloadWorkspaceSafely({ clients, updating, setLaunchNotice, updat
       return;
     }
     const unsaved = Boolean(currentChooserInstruction.current || currentImportFiles.current?.length) ||
-      Array.from(clients.values()).some(client => Array.from(client.drafts.current.values())
+      Array.from(clients.values()).some(client => client.externalDraft || Array.from(client.drafts.current.values())
         .some(draft => draft.image || ((draft.instruction || draft.dispatch) && !saved.has(draft.revision))));
     if (unsaved && !window.confirm("刷新会清除未保存的输入、截图或交接预览。确定更新？")) return;
     location.reload();
@@ -475,6 +477,8 @@ export function Workspace() {
     return [...entries.values()];
   }, [localEntry, target, directory?.instances, clientFor]);
   const selectableWorkstations = workstations.map(entry => ({ ...entry, status: reachability.get(entry.key) }));
+  const handoffTargets = useRef(selectableWorkstations);
+  useLayoutEffect(() => { handoffTargets.current = selectableWorkstations; }, [selectableWorkstations]);
 
   const onReachabilityChange = useCallback(statuses => {
     setReachability(previous => previous.size === statuses.size &&
@@ -644,12 +648,25 @@ export function Workspace() {
     return reachability.get(only.key) === "online" ? only : null;
   }
 
+  function replaceTransfer(client, message) {
+    const previous = client.externalDraft;
+    if (!previous) return true;
+    if (!window.confirm(message)) return false;
+    const key = JSON.stringify(["external", previous.key, previous.projectId]);
+    if (client.clearExternalDraft(key)) client.draftCleared(key);
+    return true;
+  }
+
   function openNewTask(entry, { projectId, content, fromChooser = false } = {}) {
     if (!entry || !canOpenNewTask(entry)) {
       if (documentUrl() !== chooseWorkstationLink) pushUrl(chooseWorkstationLink);
       setSidebarOpen(false);
       return;
     }
+    // Back/forward navigation restores transfers through switchTo. A new
+    // ordinary request must not inherit a previous transfer's fixed material.
+    if (!replaceTransfer(clientFor(entry.workstation),
+      "目标机有未提交的跨机交接。放弃这份交接草稿并新建普通任务？取消会保留两份输入。")) return;
     setNewTaskSeed({ key: entry.workstation.storageKey(""), projectId, content, fromChooser });
     switchTo(entry, entry.workstation.newTaskLink);
   }
@@ -810,6 +827,28 @@ export function Workspace() {
       historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions} taskLifecycleEvents={taskLifecycleEvents} sidebarLifecycle={sidebarLifecycle} getSidebarFacts={getLifecycleFacts}
       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
+      onNavigateExternal={(key, source) => {
+        const entry = workstations.find(item => item.key === key);
+        if (entry) switchTo(entry, entry.workstation.taskLink(source.taskId, `assignment-${source.assignmentId}`));
+      }}
+      onExternalHandoff={async (key, transfer, signal) => {
+        const selected = handoffTargets.current.find(item => item.key === key);
+        if (!selected || workstationUnavailable(selected.status)) throw new Error("目标工作机不可用，交接材料已保留。");
+        const current = await selected.request("/api/bootstrap", { signal });
+        if (signal?.aborted) return;
+        const latest = handoffTargets.current.find(item => item.key === key);
+        if (!latest || workstationUnavailable(latest.status) || current.workstationUuid !== transfer.workstationUuid ||
+          current.capabilities?.externalHandoff !== true ||
+          !current.projects?.some(project => project.id === transfer.projectId && !project.archived && !project.directoryUnavailable) ||
+          !current.tools?.some(tool => tool.id === transfer.toolId && tool.available)) {
+          throw new Error("目标工作机身份或项目工具已变化，交接材料已保留。");
+        }
+        const targetClient = clientFor(latest.workstation);
+        if (!replaceTransfer(targetClient, "目标机当前窗口中还有未提交的交接草稿。是否替换它？")) return;
+        targetClient.externalDraft = { ...transfer, key: crypto.randomUUID() };
+        setNewTaskSeed({ key, projectId: transfer.projectId, content: { externalHandoff: transfer } });
+        switchTo(latest, latest.workstation.newTaskLink);
+      }}
       newTaskSeed={newTaskSeed?.key === entryKey ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
       searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entryKey)}
       onOpenOverviewArchive={openOverviewArchive}

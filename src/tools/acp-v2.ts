@@ -21,7 +21,8 @@ export type V2Hooks = {
   onAuthStatusUpdate?(status: AcpAuthStatus): void;
   onQuotaStatusUpdate?(status: AcpQuotaStatus): void;
   onSessionMetadataUpdate?(sessionId: string, update: RecordValue): void;
-  onCursorUpdate?(sessionId: string, update: RecordValue): void;
+  isChildInteraction?(sessionId: unknown): boolean;
+  onParentTerminalObserved?(): void;
 };
 
 const cancelled = { outcome: { outcome: "cancelled" } } as const;
@@ -275,8 +276,10 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       if (ctx.method !== acp.methods.client.session.requestPermission) throw acp.RequestError.methodNotFound(ctx.method);
       const params = ctx.params;
       const turn = active;
+      const child = record(params) && hooks.isChildInteraction?.(params.sessionId);
+      const root = acceptsInteraction(turn) && record(params) && params.sessionId === turn.id;
       if (!record(params) || !allowed(params, ["sessionId", "title", "description", "subject", "options", "_meta"]) ||
-          !noMeta(params._meta) || !acceptsInteraction(turn) || params.sessionId !== turn.id ||
+          !noMeta(params._meta) || (!child && !root) || !stringId(params.sessionId) ||
           ctx.signal.aborted || !record(params.subject) || params.subject.type !== "tool_call" ||
           !allowed(params.subject, ["type", "toolCall", "_meta"]) || !noMeta(params.subject._meta) ||
           !record(params.subject.toolCall) || !Array.isArray(params.options) || params.options.length === 0 ||
@@ -285,7 +288,7 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       const patch = params.subject.toolCall;
       if (!allowed(patch, ["toolCallId", "title", "name", "kind", "status", "rawInput", "rawOutput", "content", "locations", "capabilities", "_meta"]) ||
           !noMeta(patch._meta) || !stringId(patch.toolCallId)) return cancelled;
-      const observation = getSession(turn.id);
+      const observation = getSession(params.sessionId);
       const toolCallId = patch.toolCallId;
       if (oldUpdate(observation, patch) || finishedToolCall(observation, toolCallId)) return cancelled;
       const previousStatus = observation.toolCalls.get(toolCallId)?.status;
@@ -319,15 +322,15 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
           return item.changes.map(change => ({ type: "diff", path: change.path }));
         });
       }
-      enqueue(turn, { kind: "session_update", update: { ...patch, sessionUpdate: "tool_call_update" } });
-      turn.pendingInteractions++;
+      if (root && turn) enqueue(turn, { kind: "session_update", update: { ...patch, sessionUpdate: "tool_call_update" } });
+      if (turn) turn.pendingInteractions++;
       canSteer();
       try {
         const response = await hooks.onPermission({
-          sessionId: turn.id, toolCall: { ...view, title: params.title }, options: params.options,
+          sessionId: params.sessionId, toolCall: { ...view, title: params.title }, options: params.options,
           ...(params.description != null ? { description: params.description } : {}),
         }, ctx.signal);
-        if (!acceptsInteraction(turn) || finishedToolCall(observation, toolCallId) ||
+        if (!(child ? hooks.isChildInteraction?.(params.sessionId) : acceptsInteraction(turn)) || finishedToolCall(observation, toolCallId) ||
             ctx.signal.aborted || !record(response) || !record(response.outcome)) return cancelled;
         const outcome = response.outcome;
         if (outcome.outcome === "selected" && params.options.some(option => option.optionId === outcome.optionId)) {
@@ -335,23 +338,24 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
         }
         return cancelled;
       } finally {
-        turn.pendingInteractions--;
+        if (turn) turn.pendingInteractions--;
         canSteer();
       }
     })
     .onRequest(acp.methods.client.elicitation.create, async ctx => {
       const turn = active;
       const fields = ctx.params;
-      if (!acceptsInteraction(turn) || ctx.signal.aborted ||
-          !("sessionId" in fields) || fields.sessionId !== turn.id || fields.mode !== "form" ||
-          ("toolCallId" in fields && getSession(turn.id).oldCalls.has(fields.toolCallId ?? ""))) return { action: "cancel" };
-      turn.pendingInteractions++;
+      if (!("sessionId" in fields) || !stringId(fields.sessionId) || ctx.signal.aborted || fields.mode !== "form") return { action: "cancel" };
+      const child = hooks.isChildInteraction?.(fields.sessionId);
+      if ((!child && (!acceptsInteraction(turn) || fields.sessionId !== turn.id)) ||
+          ("toolCallId" in fields && getSession(fields.sessionId).oldCalls.has(fields.toolCallId ?? ""))) return { action: "cancel" };
+      if (turn) turn.pendingInteractions++;
       canSteer();
       try {
         const response = await hooks.onForm(fields, ctx.signal) as acp.CreateElicitationResponse;
-        return acceptsInteraction(turn) && !ctx.signal.aborted ? response : { action: "cancel" };
+        return (child ? hooks.isChildInteraction?.(fields.sessionId) : acceptsInteraction(turn)) && !ctx.signal.aborted ? response : { action: "cancel" };
       } finally {
-        turn.pendingInteractions--;
+        if (turn) turn.pendingInteractions--;
         canSteer();
       }
     })
@@ -378,13 +382,19 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
           if (item.type === "terminal" && stringId(item.terminalId)) observation.terminals.add(item.terminalId);
         }
         if (turn) {
-          if (observation.state === "unknown") turn.interruptedState = true;
+          if (observation.state === "unknown" && !turn.terminal) turn.interruptedState = true;
           if (running(observation.state)) {
-            if (turn.terminal) turn.ambiguous = true;
+            if (turn.terminal && (!hooks.onParentTerminalObserved || !turn.earlyEchoes.size)) turn.ambiguous = true;
             turn.activitySeen = true;
           }
           if (observation.state === "idle" && running(previous) && !turn.terminal) {
             turn.terminal = { stopReason: typeof raw.stopReason === "string" ? raw.stopReason : "", usage: raw.usage, error: raw.error };
+            if (hooks.onParentTerminalObserved && turn.earlyEchoes.size && turn.terminal.stopReason === "end_turn") {
+              // The next foreground cycle can arrive before the insertion response.
+              // Keep root work after this boundary out of the initial result.
+              for (const id of observation.calls) observation.oldCalls.add(id);
+              hooks.onParentTerminalObserved();
+            }
           }
           hooks.onPromptState?.(observation.state);
           canSteer();
@@ -415,7 +425,6 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
         return;
       }
       if (raw.sessionUpdate === "cursor_update") {
-        hooks.onCursorUpdate?.(sessionId, raw);
         return;
       }
       if (raw.sessionUpdate === "available_commands_update") {
@@ -484,6 +493,7 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       throw new ToolFailure("工具未声明支持会话");
     }
     switch (method) {
+      case "_session/read": return agent.request("_session/read", params, opts);
       case "session/list": return agent.request(acp.methods.agent.session.list, params, opts);
       case "session/options": return setupView(await agent.request(acp.methods.agent.session.options, params as acp.SessionOptionsRequest, opts));
       case "session/new":
@@ -608,5 +618,5 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       return connection.agent.notify(acp.methods.agent.session.cancel, params);
     },
   };
-  return { agent: facade as unknown as Agent, close: () => connection.close() };
+  return { agent: facade as unknown as Agent, closed: connection.closed, close: () => connection.close() };
 }

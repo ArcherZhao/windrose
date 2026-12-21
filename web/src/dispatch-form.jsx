@@ -1,3 +1,4 @@
+import { SessionReader } from "./session-read.jsx";
 import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@base-ui/react/select";
 import ArrowUp from "lucide-react/icons/arrow-up";
@@ -12,14 +13,14 @@ import MessageSquarePlus from "lucide-react/icons/message-square-plus";
 import Terminal from "lucide-react/icons/terminal";
 import Type from "lucide-react/icons/type";
 import Undo2 from "lucide-react/icons/undo-2";
-import { formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
+import { formatExternalHandoffPrompt, formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { instructionPartLimit, projectFilePaths, projectFileReferenceLimit, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
 import antigravityIcon from "./assets/tools/antigravity.png?no-inline";
 import claudeIcon from "./assets/tools/claude.png?no-inline";
 import codexIcon from "./assets/tools/codex.png?no-inline";
 import deepseekIcon from "./assets/tools/deepseek.png?no-inline";
 import hermesIcon from "./assets/tools/hermes.png?no-inline";
-import { appendDraftInstruction, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
+import { appendDraftInstruction, forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { useDraftValue } from "./use-draft.js";
 import { ComposerInput, imageSize } from "./composer-input.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
@@ -167,9 +168,10 @@ function useSessionCatalog(active, projectId, toolId, scope) {
   };
 }
 
-function SessionPicker({ projectId, toolId, catalog, busy, selectedSessionId, selectedIsListed, onSelect, canPreview, popup }) {
+function SessionPicker({ projectId, toolId, catalog, busy, selectedSessionId, selectedIsListed, onSelect, canPreview, canFollow, onFollow, popup }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const select = useRef(null);
+  const [followId, setFollowId] = useState("");
   return (
     <ComposerPopover {...popup} className="session-picker" label="选择已有会话" kind="model" initialFocus={select}>
       <label>已有会话
@@ -183,6 +185,14 @@ function SessionPicker({ projectId, toolId, catalog, busy, selectedSessionId, se
       </label>
       {canPreview && selectedIsListed && <SessionAnswerPreview key={selectedSessionId} api={api}
         projectId={projectId} toolId={toolId} sessionId={selectedSessionId} taskLink={workstation.taskLink} disabled={busy} />}
+
+      {canFollow && catalog.sessions.length > 0 && <div className="actions">
+        <label>只读跟看会话<select value={followId} onChange={event => setFollowId(event.target.value)}>
+          <option value="">请选择会话</option>
+          {catalog.sessions.map(session => <option key={session.sessionId} value={session.sessionId}>{sessionLabel(session)}</option>)}
+        </select></label>
+        <button type="button" className="quiet" disabled={!catalog.sessions.some(session => session.sessionId === followId)} onClick={() => onFollow({ projectId, toolId, sessionId: followId, title: catalog.sessions.find(session => session.sessionId === followId)?.title })}>只读跟看</button>
+      </div>}
       {!catalog.loading && selectedSessionId && !selectedIsListed &&
         <p className="muted" role="status">当前列表未显示原会话。可加载更多或重新选择。</p>}
       {catalog.loading ? <p className="muted" role="status">正在读取会话…</p> :
@@ -240,19 +250,22 @@ function useImageConnection(projectId, tool) {
 
 function selectDispatch({
   pickingSession, verifiedSessionId, toolId, taskId, projectId, resultId, sourceRange,
-  materialPayload, entryId, forkRequested, forkFromAssignmentId, sessionId, automaticResume, canCompileContext,
+  materialPayload, entryId, forkRequested, forkFromAssignmentId, cursorId, sessionId, automaticResume, canCompileContext,
 }, selectedSessionId) {
   if (pickingSession && (!verifiedSessionId || verifiedSessionId !== selectedSessionId)) return null;
   const fields = { toolId };
   if (!taskId) fields.projectId = projectId;
   if (resultId) fields.sourceResultId = resultId;
   if (resultId && sourceRange) fields.sourceRange = sourceRange;
-  if (resultId && materialPayload) fields.material = materialPayload;
+  if ((resultId || materialPayload?.kind === "external") && materialPayload) fields.material = materialPayload;
   if (entryId) fields.resumeFromAssignmentId = entryId;
-  if (forkRequested) fields.forkFromAssignmentId = forkFromAssignmentId;
+  if (forkRequested) {
+    fields.forkFromAssignmentId = forkFromAssignmentId;
+    if (cursorId) fields.cursorId = cursorId;
+  }
   if (pickingSession) fields.sessionId = sessionId;
   const actionPath = automaticResume ? "/recent"
-    : forkRequested ? "/fork" : fields.material ? "/material" : fields.sourceRange ? "/excerpt" : "";
+    : forkRequested ? "/fork" : fields.material && taskId ? "/material" : fields.sourceRange ? "/excerpt" : "";
   const base = taskId ? `/api/tasks/${encodeURIComponent(taskId)}/assignments${actionPath}` : "/api/tasks";
   return { target: base + (canCompileContext ? "/context" : ""), fields };
 }
@@ -270,7 +283,8 @@ function buildDispatchRequest({
   const { target } = selection;
   const fields = { ...selection.fields };
   if (fields.material) {
-    const body = formatHandoffPrompt(taskObjective, handoffSourceText(resultText, sourceRange), instruction, materialText);
+    const body = fields.material.kind === "external" ? formatExternalHandoffPrompt(instruction, fields.material)
+      : formatHandoffPrompt(taskObjective, handoffSourceText(resultText, sourceRange), instruction, materialText);
     if (new TextEncoder().encode(body).length > handoffPromptByteLimit) return { materialTooLarge: true };
   }
   fields.instruction = instruction;
@@ -313,15 +327,18 @@ export function DispatchForm({
   forkSourceRefreshing, refreshForkSource,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
-  newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, queueSnapshotAt,
+  newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, canFollowSession, queueSnapshotAt,
   feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
   getReviewPreference, onReviewPreference,
   canReferenceProjectFiles: fileReferenceCapability, isPendingInstruction, pendingDraftCommands, pendingContextReview,
 }) {
-  const { api, dispatchChoices, dispatchChoiceStore, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = useContext(WorkspaceContext);
+  const client = useContext(WorkspaceContext);
+  const { api, dispatchChoices, dispatchChoiceStore, draftJournal, dispatchDraftJournal, modelChoices, hasDraftImageRoom, subscribe, pollWhileVisible } = client;
   const editorAnchor = useRef(null);
+  const [readingSession, setReadingSession] = useState(null);
+  const [externalDraft, setExternalDraft] = useState(() => task ? null : client.externalDraft ?? null);
   const workstationUuid = memoryAccess.workstationUuid ?? null;
-  const canReferenceProjectFiles = fileReferenceCapability && Boolean(workstationUuid);
+  const canReferenceProjectFiles = fileReferenceCapability && Boolean(workstationUuid) && !externalDraft;
   const choiceKey = task?.taskId ?? null;
   const savedChoice = useDraftValue(dispatchChoiceStore, choiceKey);
   const savedDraftExists = useDraftValue(drafts, savedChoice?.draftKey, Boolean);
@@ -329,7 +346,7 @@ export function DispatchForm({
   const activeProjects = projects.filter(project => !project.archived);
   const runnableProjects = activeProjects.filter(project => !project.directoryUnavailable);
   const usable = availableTools.length > 0 && (task || runnableProjects.length > 0);
-  const requestedProject = activeProjects.find(project => project.id === newTaskSeed?.projectId)?.id;
+  const requestedProject = !newTaskSeed?.content?.externalHandoff ? activeProjects.find(project => project.id === newTaskSeed?.projectId)?.id : undefined;
   const remembered = (savedChoice?.draftKey && !savedDraftExists) ||
     (requestedProject && savedChoice?.project !== requestedProject) ? null : savedChoice;
   const preferredProject = requestedProject ?? (runnableProjects.length === 1 ? runnableProjects[0].id : "");
@@ -342,7 +359,9 @@ export function DispatchForm({
     sessionMode: remembered?.sessionMode ?? defaultSessionMode,
     sessionId: remembered?.sessionId ?? "",
   }));
-  const choice = !task && !dispatchChoice.tool ? { ...dispatchChoice, tool: preferredTool } : dispatchChoice;
+  const choice = externalDraft
+    ? { project: externalDraft.projectId, tool: externalDraft.toolId, sessionMode: "new", sessionId: "" }
+    : !task && !dispatchChoice.tool ? { ...dispatchChoice, tool: preferredTool } : dispatchChoice;
   const selectedProject = choice.project;
   const [modelRevision, refreshModel] = useState(0);
   const [overlay, setActiveOverlay] = useState(null);
@@ -353,7 +372,7 @@ export function DispatchForm({
   const [textCheck, setTextCheck] = useState(null);
   const [preview, setPreview] = useState(null);
   const [materialProblem, setMaterialProblem] = useState("");
-  const [diffCollection, setDiffCollection] = useState(null);
+  const [diffCollection, setDiffCollection] = useState(() => new Map());
   const [submitting, setSubmitting] = useState(false);
   const submittingDraft = useRef(null);
   const explicitSettingsDraft = useRef(null);
@@ -365,7 +384,9 @@ export function DispatchForm({
   const projectDraftKey = id => JSON.stringify(["project", id]);
   const unassignedKey = projectDraftKey("");
   const unassignedDraft = useDraftValue(drafts, unassignedKey, Boolean);
-  const draftKey = task ? JSON.stringify(["task", task.taskId]) : projectDraftKey(projectId);
+  const taskKey = task ? JSON.stringify(["task", task.taskId]) : null;
+  const pointDraft = Boolean(task && dispatchSource?.cursorId);
+  const draftKey = task ? (pointDraft ? forkPointDraftKey(task.taskId, dispatchSource) : taskKey) : externalDraft ? JSON.stringify(["external",externalDraft.key, projectId]) : projectDraftKey(projectId);
   const [keepDraft, setKeepDraft] = useState(keepTextDrafts);
   const [keepDispatch, setKeepDispatch] = useState(keepDispatchDrafts);
   const [savedDrafts, setSavedDrafts] = useState(null);
@@ -405,7 +426,7 @@ export function DispatchForm({
   }
 
   function saveTextDraft(draft, key = draftKey) {
-    if (!keepTextDrafts()) return Promise.resolve(false);
+    if (externalDraft || dispatchSource?.cursorId || !keepTextDrafts()) return Promise.resolve(false);
     return draftJournal.record(key, draft?.revision, draft?.instruction ?? "", undefined, draft?.contextReview, draft).then(versions => {
       showSavedVersions(key, versions);
       return true;
@@ -416,7 +437,7 @@ export function DispatchForm({
   }
 
   function saveDispatchDraft(draft, key, settings) {
-    if (!keepDispatchDrafts()) return Promise.resolve(false);
+    if (externalDraft || dispatchSource?.cursorId || !keepDispatchDrafts()) return Promise.resolve(false);
     return dispatchDraftJournal.record(key, draft?.revision, draft?.instruction ?? "", settings, draft?.contextReview, draft).then(versions => {
       if (activeDraftKey.current === key) setSavedDispatchDrafts({ key, versions });
       return true;
@@ -427,6 +448,7 @@ export function DispatchForm({
   }
 
   function rememberDraftChoice(hasDraft) {
+    if (pointDraft || externalDraft) return;
     onDraftSourceChange(hasDraft);
     const saved = dispatchChoices.get(choiceKey);
     if (saved && !saved.draftKey) return;
@@ -454,12 +476,21 @@ export function DispatchForm({
   useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
     if (key !== draftKey) return;
     refreshModel(revision => revision + 1);
-    setDiffCollection(null);
+    setDiffCollection(previous => {
+      const next = new Map(previous);
+      for (const scope of next.keys()) if (JSON.parse(scope)[0] === key) next.delete(scope);
+      return next;
+    });
+    if (pointDraft) return;
+    if (externalDraft) { setExternalDraft(null); return; }
     setChoice(previous => ({ ...previous, sessionMode: defaultSessionMode, sessionId: "" }));
-  }), [subscribe, choiceKey, draftKey, defaultSessionMode]);
-  const recovered = dispatchRecoveries.get(draftKey);
+  }), [subscribe, choiceKey, draftKey, defaultSessionMode, externalDraft, pointDraft]);
+  const storedRecovery = dispatchRecoveries.get(taskKey);
+  const pointRecovery = pointDraft ? dispatchRecoveries.get(draftKey) : undefined;
+  const recovered = pointDraft ? pointRecovery ?? (storedRecovery?.source?.cursorId === dispatchSource.cursorId && storedRecovery.source.forkFromAssignmentId === dispatchSource.forkFromAssignmentId ? storedRecovery : undefined) : dispatchRecoveries.get(draftKey);
+  const recoveryKey = pointDraft && recovered && !pointRecovery ? taskKey : draftKey;
   const canCompileContext = contextCapability && !recovered?.legacyContextDispatch;
-  const material = useHandoffMaterial(api, task?.taskId, selectedResult, recovered);
+  const material = useHandoffMaterial(api, task?.taskId, selectedResult, recovered, pointDraft);
   const forkRequested = Boolean(dispatchSource?.forkFromAssignmentId);
   const handoffRecovery = recovered?.handoff === true && !resumeFrom;
   const sessionMode = recovered?.sessionMode ?? choice.sessionMode;
@@ -470,10 +501,11 @@ export function DispatchForm({
   }
 
   function chooseSession(changes) {
+    if (externalDraft) return;
     const draft = drafts.current.get(draftKey);
     const modeChanged = changes.sessionMode !== undefined && changes.sessionMode !== sessionMode;
     if (draft && (modeChanged || changes.sessionId !== sessionId)) explicitSettingsDraft.current = draft;
-    if (recovered) updateRecovery(draftKey, changes);
+    if (recovered) updateRecovery(recoveryKey, changes);
     else chooseDispatch(changes);
   }
   const checkingImage = imageCheck === draftKey;
@@ -493,7 +525,9 @@ export function DispatchForm({
   const missingSource = dispatchSource?.unknownRange || (dispatchSource?.resultId && (!selectedResult ||
     (dispatchSource.range && !isValidSourceRange(selectedResult.text, dispatchSource.range)))) ||
     (dispatchSource?.assignmentId && (!resumeFrom?.item.sessionId || resumeFrom.item.state !== "succeeded" || resumeFrom.item.canResume === false)) ||
-    (forkRequested && (forkSourceRefreshing || !forkFrom?.item.canFork || forkFrom.item.forkStatus === "unknown"));
+    (forkRequested && (forkSourceRefreshing || (dispatchSource.cursorId
+      ? !forkFrom?.item.forkPoints?.some(point => point.cursorId === dispatchSource.cursorId && point.canFork)
+      : !forkFrom?.item.canFork || forkFrom.item.forkStatus === "unknown")));
   const imageConnection = <div className="composer-input-note">
     <span aria-live="polite">{checking ? "正在检查图片连接…" : imageCapability === true
       ? "连接声明支持图片。当前模型能力以执行为准。" : imageCapability === false
@@ -502,7 +536,7 @@ export function DispatchForm({
       onClick={refresh}>检查连接</button>}
   </div>;
   const entry = resumeFrom?.item;
-  const canChooseExisting = !entry && !dispatchSource?.resultId && !selectedResult && !forkRequested && !handoffRecovery;
+  const canChooseExisting = !externalDraft && !entry && !dispatchSource?.resultId && !selectedResult && !forkRequested && !handoffRecovery;
   const pickingSession = canChooseExisting && sessionMode === "existing";
   const switchToRecent = hasRecentSession && sessionMode === "new" && canChooseExisting;
   const SessionSwitchIcon = switchToRecent ? Undo2 : MessageSquarePlus;
@@ -538,7 +572,7 @@ export function DispatchForm({
     item.state === "queued" && item.toolId === toolId && item.targetSessionId === targetSessionId);
   const occupied = (sessionOccupancy?.key === occupancyKey ? sessionOccupancy.state : null) ??
     (queuedForSession ? "queued" : null);
-  const sendLabel = forkRequested ? forkFrom?.item.forkStatus === "created" ? "发送到分支" : "确认分叉并发送"
+  const sendLabel = forkRequested ? !dispatchSource?.cursorId && forkFrom?.item.forkStatus === "created" ? "发送到分支" : "确认分叉并发送"
     : action === "续聊" ? "发送消息" : `提交${action}`;
   const sendState = submitting ? "submitting" : occupied ?? "ready";
   const SendIcon = submitting ? LoaderCircle : occupied ? Clock : ArrowUp;
@@ -551,12 +585,12 @@ export function DispatchForm({
   const modelRecovery = modelTarget
     ? modelTarget.workstationUuid === workstationUuid && modelTarget.toolId === toolId && modelTarget.sessionMode === sessionMode &&
       (!modelTarget.sessionId || !targetSessionId || modelTarget.sessionId === targetSessionId) &&
-      modelTarget.assignmentId === dispatchSource?.assignmentId && modelTarget.forkFromAssignmentId === dispatchSource?.forkFromAssignmentId &&
+      modelTarget.assignmentId === dispatchSource?.assignmentId && modelTarget.forkFromAssignmentId === dispatchSource?.forkFromAssignmentId && modelTarget.cursorId === dispatchSource?.cursorId &&
       modelTarget.resultId === dispatchSource?.resultId ? recovered : null
     : recovered?.structured || forkRequested ? recovered : null;
   const modelScope = JSON.stringify([
     workstationUuid, projectId, toolId, recentAnchor ? "最近会话" : action, recentAnchor?.assignmentId ?? targetSessionId,
-    selectedResult?.resultId, modelRecovery?.key,
+    selectedResult?.resultId, draftKey, modelRecovery?.key,
   ]);
   const modelBlocked = Boolean(modelValidation?.scope === modelScope && modelValidation.message);
   const restoreGeneration = useDraftValue(draftRestoreGenerations, draftKey);
@@ -621,7 +655,7 @@ export function DispatchForm({
 
   function removeSource() {
     clearSource();
-    chooseSession({ sessionMode: "new", sessionId: "" });
+    if (!pointDraft) chooseSession({ sessionMode: "new", sessionId: "" });
   }
 
   function restoreRecentSession() {
@@ -630,6 +664,7 @@ export function DispatchForm({
   }
 
   function chooseProject(id) {
+    if (externalDraft) return;
     const draft = drafts.current.get(unassignedKey);
     const targetKey = projectDraftKey(id);
     if (!selectedProject && id && draft && !drafts.current.has(targetKey)) {
@@ -651,16 +686,15 @@ export function DispatchForm({
   }
 
 
-  const picker = <ToolPicker tools={tools} toolId={toolId} disabled={busy || !!entry || forkRequested}
+  const picker = <ToolPicker tools={tools} toolId={toolId} disabled={busy || !!entry || forkRequested || !!externalDraft}
     open={activeOverlay === "tool"} onOpenChange={open => setOverlay(open ? "tool" : null)} side={task ? "top" : "bottom"}
     onChange={value => {
       if (selectedResult) chooseHandoffTool(value);
-      else if (recovered) updateRecovery(draftKey, { toolId: value, sessionId: "" });
+      else if (recovered) updateRecovery(recoveryKey, { toolId: value, sessionId: "" });
       else chooseDispatch({ tool: value, sessionId: "" });
     }} />;
   const diffCollectionScope = JSON.stringify([draftKey, toolId, recovered?.key]);
-  const collectDiffs = canHandoffMaterials && toolId === "codex" && (diffCollection?.scope === diffCollectionScope
-    ? diffCollection.checked : recovered?.input.collectDiffs === true);
+  const collectDiffs = canHandoffMaterials && toolId === "codex" && (diffCollection.get(diffCollectionScope) ?? recovered?.input.collectDiffs === true);
 
   function draftSettings(draft) {
     const { candidateIds, includeTests, inherit, reuseFromAssignmentId, requiresReselection, requiresText, text } = material.choice;
@@ -700,6 +734,7 @@ export function DispatchForm({
 
   function applyImport({ text, image }) {
     if (!image && !text) return "没有可导入的内容。";
+    if (externalDraft && image) return "跨机交接仅接受文字材料。";
     if (image && !hasDraftImageRoom(draftKey)) return "本页最多保留 4 张待提交截图。";
     const content = appendDraftInstruction(drafts.current.get(draftKey), { instruction: text?.replace(/\r\n?/gu, "\n") });
     if (content.instruction.length > instructionLimit) return "合并后的指令超过长度上限，请缩短内容再导入。";
@@ -713,6 +748,11 @@ export function DispatchForm({
   useEffect(() => {
     if (task || !newTaskSeed) return;
     const incoming = newTaskSeed.content;
+    if (incoming?.externalHandoff) {
+      setExternalDraft(client.externalDraft);
+      onConsumeNewTaskSeed(newTaskSeed, true);
+      return;
+    }
     const existing = drafts.current.get(draftKey);
     if (incoming?.instruction && !sameDraftInstruction(existing, incoming)) {
       if (existing?.instructionParts && incoming.instructionParts &&
@@ -773,7 +813,7 @@ export function DispatchForm({
     if (updated.instruction) void saveTextDraft(updated);
     void saveDispatchDraft(updated, draftKey, updated.dispatch);
   }, [keepDispatch, draftKey, currentDraftSettings, pendingDraftCommands, submitting]);
-  const materialBlocked = material.error || (!canHandoffMaterials && material.payload
+  const materialBlocked = (externalDraft && (externalDraft.workstationUuid !== workstationUuid || externalDraft.projectId !== projectId || externalDraft.toolId !== toolId) ? "交接目标已变更，请重新确认。" : "") || material.error || (!canHandoffMaterials && material.payload
     ? "当前工作机未启用固定材料交接，请明确移除材料后再提交。" : "");
   const sessionControls = projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
       draftKey={draftKey} workstationUuid={workstationUuid} projectId={projectId} toolId={toolId}
@@ -875,7 +915,7 @@ export function DispatchForm({
     replacingImage={Boolean(draftImage)} />;
   const diffOption = canHandoffMaterials && toolId === "codex" && <label className="check composer-diff-option">
     <input type="checkbox" checked={collectDiffs} disabled={busy} onChange={event =>
-      setDiffCollection({ scope: diffCollectionScope, checked: event.currentTarget.checked })} />
+      setDiffCollection(previous => new Map(previous).set(diffCollectionScope, event.currentTarget.checked))} />
     保留本轮工具报告的 diff 片段供交接
   </label>;
   const optionsOpen = activeOverlay === "options";
@@ -903,18 +943,19 @@ export function DispatchForm({
     </div>}
     {forkRequested && <div className="source">
       <div>
-        <strong>{forkFrom?.item.forkStatus === "created" ? "继续已建立的分支" : "复制历史并继续"}</strong>
+        <strong>{!dispatchSource?.cursorId && forkFrom?.item.forkStatus === "created" ? "继续已建立的分支" : "复制历史并继续"}</strong>
         {forkFrom && <a href={`#assignment-${forkFrom.item.assignmentId}`}>{forkFrom.label}</a>}
+        {dispatchSource?.cursorId && <span> · {forkFrom?.item.forkPoints?.find(point => point.cursorId === dispatchSource.cursorId)?.boundary === "before" ? "问题之前" : forkFrom?.item.forkPoints?.find(point => point.cursorId === dispatchSource.cursorId)?.boundary === "after" ? "答复之后" : "轮内位置"}</span>}
         <p className="source-preview">{forkSourceRefreshing ? "正在核对分叉来源。"
           : missingSource ? "原分叉来源暂不可用。"
-          : forkFrom?.item.forkStatus === "created"
+          : !dispatchSource?.cursorId && forkFrom?.item.forkStatus === "created"
           ? "发送后继续已建立的分支。分支与原会话共用项目目录。"
           : "确认发送后会复制原会话历史，创建独立会话。两条会话共用项目目录。"}</p>
       </div>
       <div className="source-actions">
         {missingSource && <button type="button" className="quiet" disabled={busy}
           onClick={refreshForkSource}>重新检查分叉来源</button>}
-        <button type="button" className="quiet" disabled={busy} onClick={removeSource}>改用新会话</button>
+        <button type="button" className="quiet" disabled={busy} onClick={removeSource}>{pointDraft ? "返回原草稿" : "改用新会话"}</button>
       </div>
     </div>}
     {handoffRecovery && !selectedResult && <p className="muted">新会话会带入原任务目标。本次未选已交付结果。</p>}
@@ -946,7 +987,7 @@ export function DispatchForm({
   const [legacyContextConsent, setLegacyContextConsent] = useState(null);
   const [staleContextScope, setStaleContextScope] = useState(null);
   const contextScope = JSON.stringify([draftKey, toolId, dispatchSource?.resultId, dispatchSource?.assignmentId,
-    dispatchSource?.forkFromAssignmentId, targetSessionId, recovered?.key]);
+    dispatchSource?.forkFromAssignmentId, dispatchSource?.cursorId, targetSessionId, recovered?.key]);
   const reviewKey = memoryAccess.workstation.storageKey(`context.review.${draftKey}`);
   const activeOverrides = contextOverrides?.scope === contextScope ? contextOverrides : null;
   const contextOptions = activeOverrides?.options ?? recovered?.input.context ?? { enabled: true };
@@ -965,7 +1006,7 @@ export function DispatchForm({
   const referenceBlocked = Boolean(referenceProblem);
   const previewSessionId = !busy ? verifiedSessionId : undefined;
   const previewModel = draftModel?.scope === modelScope ? draftModel : undefined;
-  const materialPayload = material.payload;
+  const materialPayload = externalDraft?.material ?? material.payload;
   const imageFile = draftImage?.file;
   const materialHash = useDispatchDigest(materialPayload, dispatchMaterialDigest);
   const imageHash = useDispatchDigest(imageFile, dispatchImageDigest);
@@ -982,7 +1023,7 @@ export function DispatchForm({
   const selectionFields = {
     pickingSession, verifiedSessionId, toolId, taskId: task?.taskId, projectId, resultId: selectedResult?.resultId,
     sourceRange: selectionRange, materialPayload, entryId: entry?.assignmentId, forkRequested,
-    forkFromAssignmentId: dispatchSource?.forkFromAssignmentId, sessionId, automaticResume, canCompileContext,
+    forkFromAssignmentId: dispatchSource?.forkFromAssignmentId, cursorId: dispatchSource?.cursorId, sessionId, automaticResume, canCompileContext,
   };
   const requestOptions = {
     projectAvailable, toolAvailable, missingSource, missingRecentSession, materialBlocked, canReferenceProjectFiles,
@@ -1098,7 +1139,7 @@ export function DispatchForm({
       if (preview || inspectorOpen || busy || identityPreparing || identityError || draft?.image?.file !== imageFile ||
         needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
         (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || (pickingSession && !verifiedSessionId) || materialBlocked || modelBlocked || referenceBlocked ||
-        (draft?.image && imageCapability === false) || matchesPendingDraft(draft)) return;
+        (draft?.image && (externalDraft || imageCapability === false)) || matchesPendingDraft(draft)) return;
       if (!inputRef.current?.read().instruction.trim()) {
         setMissingInstruction(draftKey);
         inputRef.current?.focus({ preventScroll: true });
@@ -1148,6 +1189,12 @@ export function DispatchForm({
       });
     }}>
       {sourceContext}
+      {externalDraft && <details className="handoff-history" open>
+        <summary>跨机交接 · {externalDraft.material.source.label}</summary>
+        <pre className="handoff-text">{formatExternalHandoffPrompt("", externalDraft.material)}</pre>
+        <p className="muted">交接快照只保留在当前窗口。刷新前请确认。</p>
+        <button type="button" className="quiet" onClick={() => { client.clearExternalDraft(draftKey); setExternalDraft(null); }}>取消本次交接</button>
+      </details>}
       {project?.archived && <p className="notice" role="status">项目已归档。恢复项目后可继续派发。
         {onManageProjects && <button type="button" className="quiet" onClick={onManageProjects}>项目管理</button>}
       </p>}
@@ -1202,7 +1249,7 @@ export function DispatchForm({
       {sessionsOpen && projectAvailable && toolAvailable && <SessionPicker
         projectId={projectId} toolId={toolId} catalog={sessionCatalog} busy={busy}
         selectedSessionId={pickingSession ? sessionId : ""} selectedIsListed={selectedSessionIsListed}
-        canPreview={canPreviewSession}
+        canPreview={canPreviewSession} canFollow={canFollowSession} onFollow={source => { closeSessions(); setReadingSession({ ...source, machineLabel: targetLabel, projectLabel: project?.name, toolLabel: tool?.name }); }}
         onSelect={value => chooseSession({ sessionMode: "existing", sessionId: value })}
         popup={{ anchor: sessionsTrigger, id: sessionsId, onClose: closeSessions }} />}
       {sessionsOpen && (!projectAvailable || !toolAvailable) && <ComposerPopover anchor={sessionsTrigger} id={sessionsId}
@@ -1210,11 +1257,11 @@ export function DispatchForm({
         <p className="muted">请先选择项目和可用工具。</p>
       </ComposerPopover>}
       <div className="dispatch-targets">
-        {!task && targetControl}
+        {!task && !externalDraft && targetControl}
         <div className="dispatch-target-fields" role="group" aria-label="派发工具栏" data-session-mode={sessionMode}>
           {!task && <select className="composer-project-picker" aria-label="项目" required
             value={project && !project.archived ? selectedProject : ""}
-            title={project && !project.archived ? project.name : undefined} onChange={event => chooseProject(event.target.value)}>
+            disabled={Boolean(externalDraft)} title={project && !project.archived ? project.name : undefined} onChange={event => chooseProject(event.target.value)}>
             <option value="" disabled={!unassignedDraft}>{unassignedDraft ? "未选项目的草稿" : "请选择项目"}</option>
             {activeProjects.map(project => <option key={project.id} value={project.id} disabled={project.directoryUnavailable}>
               {project.name}{project.directoryUnavailable ? ` · ${project.needsDirectoryConfirmation ? "待确认目录" : "目录不可用"}` : ""}
@@ -1257,14 +1304,14 @@ export function DispatchForm({
           return saveDrafts(draft);
         }}
         draftRestoreGenerations={draftRestoreGenerations}
-        projectId={projectAvailable ? projectId : null} busy={busy} imageCapability={imageCapability} uploadingImage={uploadingImage === draftKey}
+        projectId={projectAvailable ? projectId : null} busy={busy} textOnly={Boolean(externalDraft)} imageCapability={externalDraft ? false : imageCapability} uploadingImage={uploadingImage === draftKey}
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
         placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
         contextControls={sessionControls}
         footer={(imageBlocked, hasImage) => <div className="composer-submit">
           {recoveryNeedsImage && !busy && !imageBlocked && !hasImage &&
             <InputGroupButton type="button" size="icon-sm" className="composer-icon-button" aria-label="改为纯文字派发" title="改为纯文字派发" onClick={() => {
-              if (!drafts.current.get(draftKey)?.image) updateRecovery(draftKey, { requireImage: false });
+              if (!drafts.current.get(draftKey)?.image) updateRecovery(recoveryKey, { requireImage: false });
             }}><Type size={18} aria-hidden="true" /></InputGroupButton>}
           {selectedResult && <InputGroupButton className="composer-icon-button" size="icon-sm" type="button" aria-label="查看交接内容" title="查看交接内容"
             disabled={busy || !projectAvailable || !toolAvailable || imageBlocked || missingSource || !!materialBlocked || (recoveryNeedsImage && !hasImage)}
@@ -1309,6 +1356,7 @@ export function DispatchForm({
           closeInspector();
         }} />}
       {preview && <HandoffPreview snapshot={preview} onClose={() => setPreview(null)} />}
+      {readingSession && <SessionReader api={api} source={readingSession} onClose={() => setReadingSession(null)} />}
       {usable && entry && !toolAvailable && <p className="muted">此会话的工具入口不可用。</p>}
       {!task && activeProjects.length === 0 && onManageProjects && !project?.archived &&
         <p className="muted">添加项目后即可派发。 <button type="button" className="quiet" onClick={onManageProjects}>项目管理</button></p>}

@@ -150,7 +150,7 @@ function DraftInstructionEditor({ drafts, draftKey, ...props }) {
   return <InstructionEditor {...props} draftKey={draftKey} initialDraft={initialDraft} />;
 }
 
-export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, editorAnchor, projectId, placeholder, busy, imageCapability, imageConnection,
+export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, editorAnchor, projectId, placeholder, busy, imageCapability, imageConnection, textOnly = false,
   uploadingImage, checkingImage, setImageCheck, setTextCheck, contextControls, footer, onDraftPresenceChange, onTextDraftChange,
   activeOverlay, setOverlay, overlayScope, workstationUuid, canReferenceProjectFiles, instructionInvalid }) {
   const [fileQuery, setFileQuery] = useState(null);
@@ -388,6 +388,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   }
 
   function attachImage(file) {
+    if (textOnly) { setError("跨机交接仅支持文字材料。"); return; }
     cancelCandidate();
     const attempt = imageAttempt.current;
     const isCurrent = () => attempt === imageAttempt.current && sameRestoredDraft();
@@ -652,11 +653,11 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
           aria-label="添加输入" title="添加输入"><Plus size={18} aria-hidden="true" /></DropdownMenuTrigger>
         <DropdownMenuContent side="top" sideOffset={8} finalFocus={() => !movingToFileSearch.current}
           aria-label="添加输入" className="windrose-prompt-menu w-max">
-          <DropdownMenuItem closeOnClick={false} onClick={() => {
+          {!textOnly && <DropdownMenuItem closeOnClick={false} onClick={() => {
             movingToFileSearch.current = true;
             startFileSearch();
-          }}><FolderOpen aria-hidden="true" />引用项目文件</DropdownMenuItem>
-          <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(screenshotMimeTypes)}><Image aria-hidden="true" />附加截图</DropdownMenuItem>
+          }}><FolderOpen aria-hidden="true" />引用项目文件</DropdownMenuItem>}
+          {!textOnly && <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(screenshotMimeTypes)}><Image aria-hidden="true" />附加截图</DropdownMenuItem>}
           <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(textFileExtensions)}><FileText aria-hidden="true" />导入文本到指令</DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>

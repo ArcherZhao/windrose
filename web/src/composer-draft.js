@@ -35,3 +35,7 @@ export function setDraft(drafts, key, changes) {
   else drafts.delete(key);
   return draft;
 }
+
+export function forkPointDraftKey(taskId, source) {
+  return JSON.stringify(["fork", taskId, source.forkFromAssignmentId, source.cursorId]);
+}

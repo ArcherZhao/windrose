@@ -5,7 +5,7 @@ import { Button } from "./components/ui/button";
 import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.js";
 import "./result-selection-toolbar.css";
 
-export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, disabled, canQuoteText }) {
+export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, onExternal, disabled, canQuoteText }) {
   const toolbar = useRef(null);
   const currentSelection = useSyncExternalStore(store.subscribe, store.getSelection);
   const selection = currentSelection && canShow(currentSelection.resultId) ? currentSelection : null;
@@ -95,6 +95,7 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, disabl
       disabled={disabled || (!selection.range && !canQuoteText)} onClick={() => onQuote(selection)}>
       <Quote aria-hidden="true" />引用选段
     </Button>
+    {onExternal && selection.range && <Button type="button" variant="ghost" size="sm" onClick={() => { onExternal(selection); store.clearSelection(); }}>交给其他工作机</Button>}
     <Button type="button" variant="ghost" size="sm" data-quote-result={selection.resultId} onClick={() => {
       onCopy(selection.text);
       store.clearSelection();

@@ -8,6 +8,7 @@ const stageLabels = {
 
 export function dispatchStageLabel(feedback) {
   if (feedback.stopRequested) return "正在停止";
+  if (feedback.parentDelivered) return "父答复已交付 · 子 Agent 仍在运行";
   if (feedback.acpVersion === 2 && feedback.stage === "running") {
     if (feedback.promptState === "requires_action") return "等待操作";
     if (feedback.promptState === "running") return "执行中";
@@ -47,6 +48,14 @@ function currentElicitation(value) {
     Array.isArray(value.fields) && Number.isFinite(Date.parse(value.expiresAt)) ? value : undefined;
 }
 
+function equalValue(left, right) {
+  if (left === right) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every(key => Object.hasOwn(right, key) && equalValue(left[key], right[key]));
+}
+
 export function reconcileDispatchFeedback(previous, taskId, live) {
   if (!live) return null;
   const sameAssignment = previous?.taskId === taskId && previous.assignmentId === live.assignmentId;
@@ -63,14 +72,24 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   const sameParts = live.partsRevision === undefined || live.partsRevision === previous?.partsRevision;
   const approval = currentApproval(live.approval);
   const elicitation = currentElicitation(live.elicitation);
+  const approvals = Array.isArray(live.approvals) ? live.approvals.map(currentApproval).filter(Boolean) : undefined;
+  const elicitations = Array.isArray(live.elicitations) ? live.elicitations.map(currentElicitation).filter(Boolean) : undefined;
+  const sameTreeRevision = sameAssignment && Number.isSafeInteger(live.subagentsRevision) &&
+    live.subagentsRevision === previous.subagentsRevision;
+  const subagents = live.subagents === undefined && sameTreeRevision && Array.isArray(previous.subagents)
+    ? previous.subagents : live.subagents;
+  // Old servers send full trees. Compare in place without allocating JSON strings.
+  const sameTree = equalValue(previous?.subagents, subagents);
   if (sameAssignment && sameActivity && telemetry === previous.telemetry && !previous.stale && previous.revision === live.revision &&
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&
     previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
     previous.canSteer === live.canSteer && previous.acpVersion === live.acpVersion &&
-    previous.promptStatus === live.promptStatus && previous.promptState === live.promptState &&
+    previous.promptStatus === live.promptStatus && previous.promptState === live.promptState && previous.parentDelivered === live.parentDelivered &&
     previous.promptAcceptedAt === live.promptAcceptedAt &&
     previous.approval?.requestId === approval?.requestId &&
     previous.elicitation?.requestId === elicitation?.requestId &&
+    equalValue(previous.approvals, approvals) && equalValue(previous.elicitations, elicitations) &&
+    sameTree && previous.subagentsRevision === live.subagentsRevision &&
     sameParts && (live.parts === undefined || previous.parts !== undefined) &&
     clockDrift < 2000) return previous;
 
@@ -78,6 +97,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     ...live,
     approval,
     elicitation,
+    approvals, elicitations, subagents,
     ...(telemetry ? { telemetry } : {}),
     taskId,
     stale: false,

@@ -60,7 +60,7 @@ async function responseError(response, workstation) {
 export async function readTaskEventStream(workstation, taskId, { signal, onSnapshot }) {
   const connection = new AbortController();
   const combinedSignal = signal ? AbortSignal.any([signal, connection.signal]) : connection.signal;
-  const request = workstation.apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/events`, {
+  const request = workstation.apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/events?subagents=delta`, {
     cache: "no-store",
     headers: { Accept: "text/event-stream" },
     signal: combinedSignal,

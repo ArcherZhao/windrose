@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { dispatchImageDigest, dispatchMaterialDigest, matchesPendingDispatch } from "./pending-dispatch-identity.js";
+import { dispatchImageDigest, dispatchMaterialDigest, externalRequestDigest, matchesPendingDispatch } from "./pending-dispatch-identity.js";
 
 const basePath = "/api/tasks/task/assignments";
 const draftKey = JSON.stringify(["task", "task"]);
@@ -89,4 +89,35 @@ test("截图按上传字节匹配，重新选择同一文件不能给原指令�
   assert.equal(matchesPendingDispatch(withImage, submit(changedDigest), []), false);
   assert.equal(matchesPendingDispatch(withImage, candidate({ sessionId: "same-session" }), []), false);
   assert.equal(matchesPendingDispatch({ ...withImage, dispatchIdentity: { sessionId: "same-session" } }, submit(changedDigest), []), true);
+});
+
+test("不同分叉位置不可匹配同一待核对请求", () => {
+  const command = { ...original, path: `${basePath}/fork`,
+    input: { toolId: "codex", instruction: "继续检查", forkFromAssignmentId: "first", cursorId: "cursor-a" } };
+  assert.equal(matchesPendingDispatch(command, candidate({ forkFromAssignmentId: "first", cursorId: "cursor-a" }, { path: command.path }), assignments), true);
+  assert.equal(matchesPendingDispatch(command, candidate({ forkFromAssignmentId: "first", cursorId: "cursor-b" }, { path: command.path }), assignments), false);
+});
+
+test("跨机交接摘要覆盖材料、来源和业务输入且忽略对象键顺序及提交时间", async () => {
+  const request = {
+    projectId: "b", toolId: "codex", instruction: "review", clientSubmittedAt: "first",
+    material: { kind: "external", source: { resultId: "a" }, quote: { text: "input" }, evidence: { text: "diff" } },
+  };
+  const digest = value => externalRequestDigest("/api/tasks", "target", value);
+  const expected = await digest(request);
+  assert.equal(await digest({ ...request, clientSubmittedAt: "later", material: {
+    evidence: request.material.evidence, quote: request.material.quote, source: request.material.source, kind: "external",
+  } }), expected);
+  for (const changed of [{ source: { resultId: "b" } }, { quote: { text: "new" } }, { evidence: { text: "test" } }]) {
+    assert.notEqual(await digest({ ...request, material: { ...request.material, ...changed } }), expected);
+  }
+  assert.notEqual(await digest({ ...request, toolId: "claude" }), expected);
+});
+
+test("同任务、同游标字符串仍按来源派发隔离草稿", async () => {
+  const { forkPointDraftKey } = await import("./composer-draft.js");
+  const first = { forkFromAssignmentId: "first", cursorId: "after:1" };
+  const second = { ...first, forkFromAssignmentId: "second" };
+  assert.notEqual(forkPointDraftKey("task", first), forkPointDraftKey("task", second));
+  assert.equal(forkPointDraftKey("task", first), forkPointDraftKey("task", { ...first }));
 });

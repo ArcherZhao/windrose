@@ -8,8 +8,8 @@ import { FileReferenceBindingChanged } from "../project-file-references.ts";
 import type { AcpAuthStatus, AcpQuotaStatus } from "../tools/acp-status.ts";
 import {
   runTool, ToolAbortError, UnconfirmedExitError,
-  type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary, type SessionCursorUpdate,
-  type SessionNoticeSummary, type SteerResult, type ToolActivity, type ToolFailureStage, type ToolStage,
+  type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary,
+  type SessionNoticeSummary, type SubagentSnapshot, type SteerResult, type ToolActivity, type ToolFailureStage, type ToolStage,
 } from "../tools/adapter.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
@@ -24,7 +24,7 @@ import type { ServiceConfig } from "./service-config.ts";
 import { captureWorktreeFingerprint, changedFingerprintPaths, worktreeFingerprintChanged,
   type PrivatePathCheck, type WorktreeFingerprint } from "./worktree-snapshot.ts";
 import { retryBusy } from "./sqlite-retry.ts";
-import { forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
+import { forkRejectedMessage, forkSessionScope, forkUnknownMessage, sameMemoryProjectIdentity, type Store } from "./store.ts";
 
 const livePreviewLimit = 24 * 1024;
 const liveThoughtLimit = 8 * 1024;
@@ -48,7 +48,14 @@ type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ steer: { text: string; at: string; truncated?: true } }> & { id: string });
 
 type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
-export type ProcessFeedback = { parts: ProcessPart[]; truncated?: true; activitiesTruncated?: true; steersTruncated?: true };
+export type ProcessFeedback = { parts: ProcessPart[]; subagents?: SubagentSnapshot[]; truncated?: true; activitiesTruncated?: true; steersTruncated?: true };
+
+type Interaction<T> = T & { childKey?: string; projectId: string; toolId: string; objective: string };
+type ParentNotification = {
+  generation: number;
+  requestId: string;
+  outcome: "sending" | "injected" | "unknown" | "failed" | "unavailable";
+};
 
 export type LiveDispatch = {
   taskId: string;
@@ -76,8 +83,16 @@ export type LiveDispatch = {
   turnHandle?: ActiveTurnHandle;
   steerInFlight?: Promise<unknown>;
   steerOutcomes?: Map<string, { digest: string; result: SteerResult; liveAppended?: true }>;
-  approval?: ReturnType<typeof createDispatchApproval> & { projectId: string; toolId: string; objective: string };
-  elicitation?: ReturnType<typeof createDispatchElicitation> & { projectId: string; toolId: string; objective: string };
+  approvals?: Map<string, Interaction<ReturnType<typeof createDispatchApproval>>>;
+  elicitations?: Map<string, Interaction<ReturnType<typeof createDispatchElicitation>>>;
+  subagents?: SubagentSnapshot[];
+  subagentsRevision?: number;
+  subagentHandle?: { cancel(childKey: string, generation: number): Promise<boolean> };
+  cancelling?: Map<string, number>;
+  parentNotifications?: Map<string, ParentNotification>;
+  unconfirmedCancels?: Map<string, number>;
+  parentEnded?: boolean;
+  parentDelivered?: boolean;
   bytes: number;
   thoughtBytes: number;
   thoughtTruncated?: true;
@@ -350,13 +365,29 @@ export function appendLiveSteer(live: LiveDispatch, text: string, at = new Date(
   live.revision++;
 }
 
-function completedProcessFeedback({ parts, preview, truncated, activitiesTruncated, steersTruncated }: LiveDispatch,
-  deliveredText?: string): ProcessFeedback | undefined {
+function archivedChildren(children: SubagentSnapshot[], disconnected: boolean) {
+  return children.map(child => ({
+    ...child, cancelSupported: false,
+    ...(disconnected && child.state !== "idle" ? { state: "disconnected" as const } : {}),
+  }));
+}
+
+function settleInteractions(live: LiveDispatch, rootOnly = false) {
+  for (const request of live.approvals?.values() ?? []) {
+    if (!rootOnly || !request.childKey) request.settle("cancel");
+  }
+  for (const request of live.elicitations?.values() ?? []) {
+    if (!rootOnly || !request.childKey) request.settle({ action: "cancel" });
+  }
+}
+
+function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): ProcessFeedback | undefined {
+  let { parts, preview, truncated, activitiesTruncated, steersTruncated, subagents } = live;
   parts = visibleLiveParts(parts);
   const hasProcessParts = activitiesTruncated || steersTruncated || parts.some(part => part.type !== "text");
   const matchesResult = deliveredText?.startsWith(preview);
   const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
-  if (!hasProcessParts && !hasUndeliveredText) return;
+  if (!hasProcessParts && !hasUndeliveredText && !subagents?.length) return;
   // Keep activity/thought/notice positions without storing a second copy of the result prefix.
   let offset = 0;
   const processParts = matchesResult ? parts.map<ProcessPart>(part => {
@@ -367,6 +398,10 @@ function completedProcessFeedback({ parts, preview, truncated, activitiesTruncat
   }) : parts;
   return {
     parts: processParts,
+    ...(subagents?.length ? { subagents: archivedChildren(subagents, true).map(child => {
+      const outcome = notificationFor(live, child)?.outcome;
+      return outcome ? { ...child, parentNotification: outcome === "sending" ? "unknown" : outcome } : child;
+    }) } : {}),
     ...(truncated ? { truncated: true } : {}),
     ...(activitiesTruncated ? { activitiesTruncated } : {}),
     ...(steersTruncated ? { steersTruncated } : {}),
@@ -375,13 +410,56 @@ function completedProcessFeedback({ parts, preview, truncated, activitiesTruncat
 
 export type LiveProjection = "legacy" | "parts";
 
+function notificationFor(live: LiveDispatch, child: SubagentSnapshot) {
+  const notification = live.parentNotifications?.get(child.childKey);
+  return notification?.generation === child.generation ? notification : undefined;
+}
+
+// The steer handle belongs to the root prompt only. A nested child must never
+// cause a message intended for its immediate parent to be sent to the root.
+export function canNotifyParent(live: LiveDispatch, child: SubagentSnapshot) {
+  const handle = live.turnHandle;
+  const prior = notificationFor(live, child);
+  return Boolean(handle?.codexParentNotification && handle.steeringSupported &&
+    !live.parentEnded && !live.parentDelivered && !live.stopRequested && live.stopController &&
+    !live.stopController.signal.aborted && !live.gracefulStopController?.signal.aborted &&
+    !child.parentKey && child.sessionId !== handle.sessionId && child.parentId === handle.sessionId &&
+    child.state === "idle" && child.stopReason === "cancelled" &&
+    live.cancelling?.get(child.childKey) === child.generation &&
+    (!prior || prior.outcome === "failed" || prior.outcome === "unavailable"));
+}
+
+// Serialize manual steer and cancellation notices on the same native connection.
+export async function acquireSteering(live: LiveDispatch) {
+  const previous = live.steerInFlight ?? Promise.resolve();
+  const { promise, resolve } = Promise.withResolvers<void>();
+  live.steerInFlight = promise;
+  await previous;
+  return resolve;
+}
+
+// All changes to the child projection, including controls, share the dispatch
+// revision clock. Parent text updates alone don't invalidate a child's snapshot.
+function childrenChanged(current: LiveDispatch) {
+  current.subagentsRevision = ++current.revision;
+}
+
 export function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
-  includeApproval = false) {
+  includeApproval = false, knownSubagents?: unknown) {
   const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
     stopRequested, activitiesTruncated, steersTruncated, acpVersion, promptStatus, promptAcceptedAt, promptState } = current;
   const legacy = projection === "legacy";
   const unchanged = knownRevision === (legacy ? revision : partsRevision);
-  const canSteer = Boolean(current.turnHandle?.steeringSupported && !stopRequested);
+  const canSteer = Boolean(current.turnHandle?.steeringSupported && !stopRequested && !current.parentEnded);
+  const childLabel = (childKey?: string) => childKey
+    ? { childKey, childTitle: current.subagents?.find(child => child.childKey === childKey)?.title }
+    : {};
+  const approvals = includeApproval && !stopRequested ? [...current.approvals?.values() ?? []]
+    .filter(request => request.active()).map(({ notice, childKey }) => ({ ...notice, ...childLabel(childKey) })) : [];
+  const elicitations = !stopRequested ? [...current.elicitations?.values() ?? []]
+    .filter(request => request.active()).map(({ notice, childKey }) => ({ ...notice, ...childLabel(childKey) })) : [];
+  const approval = approvals.find(item => !item.childKey);
+  const elicitation = elicitations.find(item => !item.childKey);
   return {
     assignmentId, stage, startedAt, revision, truncated, serverTime,
     ...(legacy ? {} : { partsRevision }),
@@ -395,8 +473,23 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
     ...(promptStatus ? { promptStatus } : {}),
     ...(promptAcceptedAt ? { promptAcceptedAt } : {}),
     ...(promptState ? { promptState } : {}),
-    ...(includeApproval && !stopRequested && current.approval?.active() ? { approval: current.approval.notice } : {}),
-    ...(!stopRequested && current.elicitation?.active() ? { elicitation: current.elicitation.notice } : {}),
+    ...(approval ? { approval } : {}),
+    ...(elicitation ? { elicitation } : {}),
+    ...(approvals.length ? { approvals } : {}),
+    ...(elicitations.length ? { elicitations } : {}),
+    ...(current.parentDelivered ? { parentDelivered: true } : {}),
+    ...(current.subagentsRevision !== undefined ? { subagentsRevision: current.subagentsRevision } : {}),
+    ...(current.subagents && (knownSubagents === undefined || knownSubagents !== current.subagentsRevision)
+      ? { subagents: current.subagents.map(child => ({
+      ...child,
+      ...(canNotifyParent(current, child) ? { canNotifyParent: true } : {}),
+      parentNotification: notificationFor(current, child)?.outcome,
+      cancelSupported: Boolean(!stopRequested && current.subagentHandle && child.cancelSupported &&
+        current.cancelling?.get(child.childKey) !== child.generation),
+      ...(current.unconfirmedCancels?.get(child.childKey) === child.generation && child.state !== "idle"
+        ? { cancelUnconfirmed: true } : current.cancelling?.get(child.childKey) === child.generation &&
+        (child.state === "running" || child.state === "requires_action") ? { cancelling: true } : {}),
+    })) } : {}),
     ...(unchanged ? {} : legacy ? { preview } : { parts: visibleLiveParts(parts) }),
   };
 }
@@ -406,7 +499,7 @@ export function createDispatchRuntime({
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
   onToolCommands, onToolAccountStatus,
 }: {
-  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "memory">;
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "allowPersistentToolApprovals" | "memory">;
   store: Store;
   projects: ProjectCatalog;
   push: ReturnType<typeof createPushService>;
@@ -449,19 +542,23 @@ export function createDispatchRuntime({
       taskId: assignment.taskId, assignmentId, toolId: assignment.toolId, stage: "starting", startedAt: assignment.startedAt!,
       revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, thoughtBytes: 0, pendingSurrogate: "", parts: [], stopController,
     };
+    const approvals = current.approvals = new Map<string, Interaction<ReturnType<typeof createDispatchApproval>>>();
+    const elicitations = current.elicitations = new Map<string, Interaction<ReturnType<typeof createDispatchElicitation>>>();
     live.set(assignmentId, current);
     const notify = () => notifyTaskEvent(assignment.taskId);
     const reportChange = () => { current.revision++; notify(); };
+    const reportChildren = () => { childrenChanged(current); notify(); };
     notify();
     let accepting = true;
     let result: Awaited<ReturnType<typeof runTool>>;
     let lingering: readonly ManagedProcess[] | undefined;
-    let scope: string;
+    let scope!: string;
     let telemetry: ToolTelemetry | undefined;
     let collectDiffs = false;
     let observedMemoryProject: ExecutionMemoryProject | undefined;
     let sentMemoryProject: ExecutionMemoryProject | undefined;
     let unresolvedFork = false;
+    let rejectedCursor = false;
     let resumeConflict = false;
     let timedOut = false;
     let promptRejection: { code: number; reason: string } | undefined;
@@ -482,12 +579,53 @@ export function createDispatchRuntime({
         if (write.status === "rejected") throw write.reason;
       }
     }
+    let feedbackWrites: Promise<void> = Promise.resolve();
+    let parentText: string | undefined;
+    // Only terminal child transitions are durable. Live deltas travel on the existing task stream.
+    function saveChildren(children: SubagentSnapshot[]) {
+      if (!accepting) return;
+      const previous = new Map(current.subagents?.map(child => [child.childKey, child]));
+      current.subagents = children;
+      reportChildren();
+      if (children.some(child => {
+        const prior = previous.get(child.childKey);
+        return child.state === "idle" && (prior?.state !== "idle" || prior.text !== child.text ||
+          prior.generation !== child.generation || prior.stopReason !== child.stopReason);
+      })) {
+        const feedback = completedProcessFeedback(current, parentText);
+        if (feedback) {
+          feedbackWrites = feedbackWrites.then(() => retryBusy(() => store.saveProcessFeedback(assignmentId, feedback)));
+          void feedbackWrites.catch(stopAfterStorageFailure);
+        }
+      }
+    }
+    let parentWrite: Promise<void> | undefined;
+    async function saveParent(delivered: Awaited<ReturnType<typeof runTool>>, parentTelemetry?: ToolTelemetry) {
+      if (!accepting || current.parentDelivered) return;
+      current.parentEnded = true;
+      current.turnHandle = undefined;
+      if (current.stopRequested) stopController.abort();
+      await flushPromptEvidence();
+      parentText = delivered.text;
+      const session = delivered.sessionId ? { id: delivered.sessionId, scope } : undefined;
+      feedbackWrites = feedbackWrites.then(() => retryBusy(() => {
+        store.succeed(assignmentId, delivered.text, session, parentTelemetry ?? telemetry, delivered.deliveryEvidence, delivered.messageBoundaries,
+          collectDiffs ? delivered.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
+          config.memory?.enabled !== false, undefined, completedProcessFeedback(current, delivered.text),
+          undefined, delivered.cursor, delivered.forkPoints, true);
+        current.parentDelivered = true;
+      }));
+      await feedbackWrites;
+      reportChildren();
+      push.wake();
+    }
     function finishInteractions() {
       accepting = false;
       current.turnHandle = undefined;
       current.stopController = undefined;
-      current.approval?.settle("cancel");
-      current.elicitation?.settle({ action: "cancel" });
+      current.subagentHandle = undefined;
+      settleInteractions(current);
+      if (current.subagents) current.subagents = archivedChildren(current.subagents, true);
     }
     let reviewing = false;
     let fingerprintCwd: string | undefined;
@@ -556,6 +694,7 @@ export function createDispatchRuntime({
         throw new Error("会话所属的项目目录或工具配置已变更");
       }
       const attempt = forkRoot ? store.forkAttempt(forkRoot) : undefined;
+      if (attempt?.cursorRejected) throw new Error(forkRejectedMessage);
       if (attempt && !attempt.branchSessionId) throw new Error(forkUnknownMessage);
       const fork = forkRoot && !attempt ? {
         onRequest: () => {
@@ -704,10 +843,10 @@ export function createDispatchRuntime({
         onPromptTerminal: stopReason => {
           if (!accepting) return;
           current.turnHandle = undefined;
-          if (current.acpVersion !== 2 || !current.stopRequested) {
-            current.approval?.settle("cancel");
-            current.elicitation?.settle({ action: "cancel" });
-          }
+          current.parentEnded = true;
+          if (current.subagents?.length) reportChildren();
+          if (current.stopRequested && current.subagents?.length) stopController.abort();
+          if (current.acpVersion !== 2 || !current.stopRequested) settleInteractions(current, true);
           if (current.acpVersion === 2) {
             if (!pendingTerminalWrite) {
               pendingTerminalWrite = retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { stage: "finishing", stopReason }));
@@ -717,31 +856,39 @@ export function createDispatchRuntime({
         },
         approvalPolicy: { allowPersistentOptions: config.allowPersistentToolApprovals === true },
         isApprovalAvailable: typeof approvalEnabled === "function" ? approvalEnabled : undefined,
-        onApproval: !reviewing && approvalEnabled !== false ? (details, signal) => {
-          if (!accepting || typeof approvalEnabled === "function" && !approvalEnabled() ||
-              isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted || current.approval) {
-            return Promise.resolve("cancel");
+        onSubagents: !reviewing ? saveChildren : undefined,
+        onSubagentHandle: !reviewing ? handle => {
+          if (accepting) {
+            current.subagentHandle = handle;
+            reportChildren();
           }
+        } : undefined,
+        onParentDelivered: !reviewing ? (delivered, usage) => parentWrite ??= saveParent(delivered, usage) : undefined,
+        onApproval: !reviewing && approvalEnabled !== false ? (details, signal, childKey) => {
+          if (!accepting || typeof approvalEnabled === "function" && !approvalEnabled() ||
+              isClosing() || isRemoteClosing() || current.stopRequested || signal.aborted ||
+              (!childKey && current.parentEnded) || approvals.size >= 64) return Promise.resolve("cancel");
           const approval = createDispatchApproval(details, signal, () => {
-            current.approval = undefined;
+            approvals.delete(approval.notice.requestId);
             push.cancelApproval(approval.notice.requestId);
             reportChange();
           });
-          current.approval = { ...approval, projectId: project.id, toolId: tool.id, objective: task.objective.slice(0, 240).toWellFormed() };
+          approvals.set(approval.notice.requestId, { ...approval, childKey, projectId: project.id, toolId: tool.id,
+            objective: task.objective.slice(0, 240).toWellFormed() });
           reportChange();
           push.queueApproval({ requestId: approval.notice.requestId, assignmentId, taskId: assignment.taskId,
             expiresAt: approval.expiresAt }, approval.active);
           return approval.promise;
         } : undefined,
-        onElicitation: !reviewing ? (details, signal) => {
-          if (!accepting || isClosing() || current.stopRequested || signal.aborted || current.elicitation) {
-            return Promise.resolve({ action: "cancel" });
-          }
+        onElicitation: !reviewing ? (details, signal, childKey) => {
+          if (!accepting || isClosing() || current.stopRequested || signal.aborted ||
+              (!childKey && current.parentEnded) || elicitations.size >= 64) return Promise.resolve({ action: "cancel" });
           const elicitation = createDispatchElicitation(details, signal, () => {
-            current.elicitation = undefined;
+            elicitations.delete(elicitation.notice.requestId);
             reportChange();
           });
-          current.elicitation = { ...elicitation, projectId: project.id, toolId: tool.id, objective: task.objective.slice(0, 240).toWellFormed() };
+          elicitations.set(elicitation.notice.requestId, { ...elicitation, childKey, projectId: project.id, toolId: tool.id,
+            objective: task.objective.slice(0, 240).toWellFormed() });
           reportChange();
           return elicitation.promise;
         } : undefined,
@@ -751,11 +898,22 @@ export function createDispatchRuntime({
             return;
           }
           current.turnHandle = handle;
-          reportChange();
+          if (current.subagents?.length) reportChildren();
+          else reportChange();
         } : undefined,
-        onCursor: !reviewing ? (_cursor: SessionCursorUpdate) => {
-          // Declaring onCursor enables clientCapabilities.session.cursors; final cursor is returned on completion.
+        onInvalidForkCursor: session?.forkCursorId && session.forkDeliveredFromAssignmentId ? () => {
+          store.rejectForkCursor(assignmentId);
+          rejectedCursor = true;
+          unresolvedFork = false;
+          notify();
         } : undefined,
+        onForkCursorRevoked: !reviewing ? (id, cursorId) => {
+          store.revokeSessionCursor(task.taskId, tool.id, id, scopes, cursorId);
+        } : undefined,
+        onHistoricalForkPoints: !reviewing ? (id, points, replace) => {
+          store.reconcileForkHistory(task.taskId, tool.id, id, scopes, points, replace);
+        } : undefined,
+        collectForkPoints: !reviewing,
         onStage: stage => {
           if (accepting && current.stage !== stage) {
             current.stage = stage;
@@ -829,6 +987,12 @@ export function createDispatchRuntime({
         },
       });
     } catch (error) {
+      await parentWrite;
+      await feedbackWrites;
+      if (current.parentDelivered) {
+        const unconfirmed = error instanceof UnconfirmedExitError || Boolean((error as { mayStillBeRunning?: boolean })?.mayStillBeRunning);
+        return finishParent(unconfirmed ? (error instanceof UnconfirmedExitError ? error.descendantIdentities : []) : undefined);
+      }
       // A delivered turn whose background processes outlived it keeps its answer;
       // the session stays occupied (needs_check) until they exit or the operator releases it.
       if (error instanceof UnconfirmedExitError && error.delivered !== undefined && !current.stopRequested && !unresolvedFork) {
@@ -857,6 +1021,7 @@ export function createDispatchRuntime({
         }
         if (unresolvedFork) message = error instanceof UnconfirmedExitError
           ? `${error.message}。${forkUnknownMessage}` : forkUnknownMessage;
+        if (rejectedCursor && !unconfirmed) message = forkRejectedMessage;
         if (resultUnknown) message += current.promptStatus === "inserted"
           ? "。旧执行已停止，指令已加入会话，运行结果未知"
           : current.acpVersion === 2 ? "。旧执行已停止，指令是否加入会话未知" : "。旧执行已停止，本轮结果未知";
@@ -874,6 +1039,8 @@ export function createDispatchRuntime({
         return;
       }
     }
+    await feedbackWrites;
+    if (current.parentDelivered) return finishParent(lingering);
     finishInteractions();
     await flushPromptEvidence();
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
@@ -881,12 +1048,24 @@ export function createDispatchRuntime({
     await retryBusy(() => {
       store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
         collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
-        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text), lingering, result.cursor);
+        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text), lingering, result.cursor, result.forkPoints);
       live.delete(assignmentId);
     });
     notifyTaskEvent(assignment.taskId, current);
     onSettled?.(assignment.taskId, lingering !== undefined);
     push.wake();
+
+    async function finishParent(remaining?: readonly ManagedProcess[]) {
+      finishInteractions();
+      await feedbackWrites;
+      await retryBusy(() => {
+        store.finishDeliveredExecution(assignmentId, completedProcessFeedback(current, parentText), remaining);
+        live.delete(assignmentId);
+      });
+      notifyTaskEvent(assignment.taskId, current);
+      onSettled?.(assignment.taskId, remaining !== undefined);
+      push.wake();
+    }
   }
 
   async function drain() {
@@ -914,34 +1093,73 @@ export function createDispatchRuntime({
     });
   }
 
+  function cancelSubagent(current: LiveDispatch, key: string, generation: number) {
+    const handle = current.subagentHandle;
+    if (!handle || current.stopRequested || current.cancelling?.get(key) === generation) return;
+    (current.cancelling ??= new Map()).set(key, generation);
+    const changed = () => { childrenChanged(current); notifyTaskEvent(current.taskId); };
+    changed();
+    function unconfirmed() {
+      if (live.get(current.assignmentId) !== current ||
+          current.subagents?.find(item => item.childKey === key)?.generation !== generation) return;
+      (current.unconfirmedCancels ??= new Map()).set(key, generation);
+      changed();
+    }
+    // A notification has no success response. Only the child's state can confirm the outcome.
+    void handle.cancel(key, generation).then(sent => {
+      if (!sent) unconfirmed();
+      else setTimeout(unconfirmed, 5000).unref();
+    }, unconfirmed);
+  }
+
+  async function notifyParent(current: LiveDispatch, child: SubagentSnapshot, requestId: string) {
+    const { childKey, generation } = child;
+    const notification: ParentNotification = { generation, requestId, outcome: "sending" };
+    (current.parentNotifications ??= new Map()).set(childKey, notification);
+    const changed = () => { childrenChanged(current); notifyTaskEvent(current.taskId); };
+    const handle = current.turnHandle!;
+    // Only use a short label. Never forward the delegated prompt, tool output,
+    // arbitrary browser input or the child's private working context.
+    const title = child.title?.trim();
+    const label = title && /^[\p{L}\p{N} _./-]{1,80}$/u.test(title) ? `「${title}」` : "";
+    // The tracker keeps children in first-announcement order for this connection.
+    const siblings = current.subagents!.filter(item => item.parentId === handle.sessionId && item.sessionId !== handle.sessionId);
+    const ordinal = siblings.findIndex(item => item.childKey === childKey) + 1;
+    const instruction = `Windrose 通知：本会话按登记顺序的第 ${ordinal} 个直接子 Agent${label} 的当前工作已取消。无需继续等待它，也不要重新启动它。请根据其余子任务的实际结果继续原任务，说明未完成的部分。`;
+    changed();
+    try {
+      const result = await handle.steer(instruction);
+      // A stale cancellation notice must never become a new queued prompt.
+      notification.outcome = result.outcome === "promptRequired" ? "unavailable" : result.outcome;
+      if (notification.outcome === "injected") appendLiveSteer(current, instruction);
+    } catch {
+      notification.outcome = "unknown";
+    }
+    changed();
+    return notification.outcome;
+  }
+
   function requestStop(current: LiveDispatch | undefined) {
     if (current?.stopController && !current.stopRequested) {
       current.stopRequested = true;
       current.turnHandle = undefined;
-      if (!(current.acpVersion === 2 && current.gracefulStopController)) {
-        current.approval?.settle("cancel");
-        current.elicitation?.settle({ action: "cancel" });
-      } else if (current.approval) {
-        push.cancelApproval(current.approval.notice.requestId);
-      }
-      current.revision++;
+      const graceful = current.parentEnded ? undefined : current.gracefulStopController;
+      if (current.acpVersion !== 2 || !graceful) settleInteractions(current);
+      else for (const key of current.approvals?.keys() ?? []) push.cancelApproval(key);
+      childrenChanged(current);
       notifyTaskEvent(current.taskId);
-      (current.gracefulStopController ?? current.stopController).abort();
+      (graceful ?? current.stopController).abort();
     }
   }
 
   function cancelApprovals() {
-    for (const current of live.values()) {
-      current.approval?.settle("cancel");
-      current.elicitation?.settle({ action: "cancel" });
-    }
+    for (const current of live.values()) settleInteractions(current);
   }
 
   function abort() {
     for (const current of live.values()) {
       current.turnHandle = undefined;
-      current.approval?.settle("cancel");
-      current.elicitation?.settle({ action: "cancel" });
+      settleInteractions(current);
       current.stopController?.abort();
     }
   }
@@ -951,5 +1169,6 @@ export function createDispatchRuntime({
     await Promise.all(executions);
   }
 
-  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, requestStop, cancelApprovals, abort, waitForIdle };
+  return { assignments: live as ReadonlyMap<string, LiveDispatch>, schedule, requestStop, cancelSubagent, notifyParent,
+    cancelApprovals, abort, waitForIdle };
 }

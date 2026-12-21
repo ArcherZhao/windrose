@@ -8,6 +8,7 @@
   "codexGracefulStop": false,
   "claudeGracefulStop": false,
   "remoteToolApprovals": false,
+  "remoteSessionRead": false,
   "approvalPushNotifications": false,
   "review": {
     "defaultToolId": "deepseek",

@@ -34,6 +34,7 @@ export function initializeSchema(db: DatabaseSync) {
       source_result_id TEXT REFERENCES results(id),
       source_start INTEGER, source_end INTEGER,
       material_text TEXT, material_source_result_id TEXT REFERENCES results(id),
+      external_handoff TEXT,
       state TEXT NOT NULL CHECK (state IN (
         'queued', 'starting', 'running', 'succeeded', 'failed', 'needs_check', 'interrupted'
       )),
@@ -229,6 +230,9 @@ export function initializeSchema(db: DatabaseSync) {
       db.exec("ALTER TABLE assignment_reviews ADD COLUMN workspace TEXT");
     }
     const forkColumns = db.prepare("PRAGMA table_info(session_forks)").all();
+    if (!forkColumns.some(column => column.name === "cursor_rejected")) {
+      db.exec("ALTER TABLE session_forks ADD COLUMN cursor_rejected INTEGER NOT NULL DEFAULT 0");
+    }
     if (!forkColumns.some(column => column.name === "inherited_result_rowid")) {
       db.exec("ALTER TABLE session_forks ADD COLUMN inherited_result_rowid INTEGER");
     }
@@ -299,6 +303,12 @@ export function initializeSchema(db: DatabaseSync) {
     if (!sessions.some(column => column.name === "cursor_position")) {
       db.exec("ALTER TABLE assignment_sessions ADD COLUMN cursor_position TEXT");
     }
+    if (!sessions.some(column => column.name === "fork_points")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_points TEXT");
+    }
+    if (!sessions.some(column => column.name === "fork_memory_cutoff")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_memory_cutoff TEXT");
+    }
     if (!sessions.some(column => column.name === "fork_cursor_id")) {
       db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_cursor_id TEXT");
     }
@@ -357,6 +367,9 @@ export function initializeSchema(db: DatabaseSync) {
     }
     if (!assignments.some(column => column.name === "material_source_result_id")) {
       db.exec("ALTER TABLE assignments ADD COLUMN material_source_result_id TEXT REFERENCES results(id)");
+    }
+    if (!assignments.some(column => column.name === "external_handoff")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN external_handoff TEXT");
     }
     if (!assignments.some(column => column.name === "file_reference_input")) {
       db.exec("ALTER TABLE assignments ADD COLUMN file_reference_input TEXT");

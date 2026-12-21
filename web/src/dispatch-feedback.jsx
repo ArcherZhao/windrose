@@ -147,7 +147,7 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
 
   const heading = approval.kind === "plan" ? "计划审批" : "等待审批";
   return <section className="notice" aria-label={heading}>
-    <strong>{heading}{approval.title ? ` · ${approval.title}` : ""}</strong>
+    <strong>{approval.childKey ? `子 Agent · ${approval.childTitle ?? approval.childKey} · ` : ""}{heading}{approval.title ? ` · ${approval.title}` : ""}</strong>
     {approval.plan && <pre className="message-live-text">{approval.plan}</pre>}
     {approval.detail && <pre className="message-live-text">{approval.detail}</pre>}
     {approval.command && <pre className="message-live-text">{approval.command}</pre>}
@@ -186,13 +186,16 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
 
 export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref, onUpdate }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const approval = running && !feedback?.stopRequested ? feedback?.approval : null;
-  if (requested && (!running || feedback && !feedback.stale && approval?.requestId !== requested)) {
-    return <p className="notice" role="status">链接中的审批请求已结束。</p>;
-  }
-  if (!approval) return null;
-  return <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}
-    publicHref={publicHref?.(approval.requestId)} />;
+  const approvals = running && !feedback?.stopRequested && feedback
+    ? feedback.approvals ?? (feedback.approval ? [feedback.approval] : []) : [];
+  const requests = requested ? approvals.filter(item => item.requestId === requested) : approvals;
+  const ended = requested && (!running || feedback && !feedback.stale && !requests.length);
+  return <>
+    {ended && <p className="notice" role="status">链接中的审批请求已结束。</p>}
+    {requests.map(approval => <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}
+      publicHref={publicHref?.(approval.requestId)} />)}
+  </>;
+
 }
 
 function initialElicitationValues(fields) {
@@ -279,6 +282,7 @@ function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate
 
   return <section className="notice" aria-label="等待表单回复">
     <strong>{elicitation.title ? `工具提问 · ${elicitation.title}` : "工具提问"}</strong>
+    {elicitation.childKey && <strong>子 Agent · {elicitation.childTitle ?? elicitation.childKey}</strong>}
     <p>{elicitation.message}</p>
     {elicitation.description && <p className="muted">{elicitation.description}</p>}
     {expired ? <p role="status">提问等待已到期。</p> : phase === "accepted" ? <p role="status">工作机已受理回复。</p>
@@ -357,11 +361,109 @@ function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate
   </section>;
 }
 
+export function SubagentTree({ store, taskId, assignmentId, running, history, api, workstationUuid, onUpdate }) {
+  const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  const children = running ? feedback?.subagents ?? history ?? [] : history ?? [];
+  if (!children.length) return null;
+  const active = children.filter(child => ["running", "requires_action"].includes(child.state)).length;
+  return <details className="handoff-history">
+    <summary>子 Agent · {active}/{children.length} 活跃</summary>
+    {children.filter(child => !child.parentKey || !children.some(parent => parent.childKey === child.parentKey)).map(child =>
+      <SubagentBranch key={child.childKey} {...{ child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
+  </details>;
+}
+
+function SubagentBranch({ child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
+  const [pending, setPending] = useState(null);
+  const [message, setMessage] = useState(null);
+  const labels = { running: "运行中", requires_action: "等待操作", idle: "已结束", unknown: "状态未知", disconnected: "已断开", cancelled: "已取消", completed: "已完成", failed: "失败" };
+  const active = ["running", "requires_action"].includes(child.state);
+  async function cancel() {
+    if (pending === child.generation) return;
+    setPending(child.generation);
+    await api(`/api/assignments/${encodeURIComponent(assignmentId)}/subagents/${encodeURIComponent(child.childKey)}/cancel`, {
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID(),
+          ...(workstationUuid ? { "X-Windrose-Expected-Workstation": workstationUuid } : {}) },
+        body: JSON.stringify({ generation: child.generation }),
+      }).then(() => setMessage({ generation: child.generation, text: "停止请求已受理，等待子 Agent 确认。" }),
+        error => setMessage({ generation: child.generation, text: error.message ?? "停止结果未确认" })).finally(() => onUpdate?.());
+  }
+  return <section className="subagent-branch">
+    <strong>{child.title || "子 Agent"}</strong> <span className="muted">{labels[child.state] ?? child.state}{child.stopReason ? ` · ${child.stopReason}` : ""}</span>
+    {child.description && <p>{child.description}</p>}
+    {child.text && <pre className="handoff-text">{child.text}</pre>}
+    {child.truncated && <p className="muted" role="status">部分正文或工具活动已省略。</p>}
+    {child.activities?.map((activity, i) => <p className="muted" key={i}>{activity.title ?? activity.kind} {activity.status}</p>)}
+    {active && running && child.cancelSupported && <button type="button" className="quiet" disabled={feedback?.stale || feedback?.stopRequested || child.cancelling || child.cancelUnconfirmed || pending === child.generation} onClick={cancel}>停止此子 Agent 的当前工作</button>}
+    {child.cancelUnconfirmed ? <p role="status">停止结果未确认。</p> : child.cancelling ? <p role="status">正在停止…</p> : message?.generation === child.generation && active ? <p role="status">{message.text}</p> : null}
+    <ParentNotification key={child.generation} {...{ child, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
+    {children.filter(item => item.parentKey === child.childKey).map(item =>
+      <SubagentBranch key={item.childKey} child={item} {...{ children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
+  </section>;
+}
+
+const parentNotificationMessages = {
+  sending: "正在通知父会话…",
+  injected: "通知已送达父会话，等待父 Agent 继续执行。",
+  failed: "通知父会话失败。",
+  unknown: "通知结果未知，请先观察父会话输出。",
+  unavailable: "当前父会话无法接收通知。",
+};
+
+function ParentNotification({ child, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
+  const [attempt, setAttempt] = useState(null);
+  const inFlight = useRef(false);
+  const server = child.parentNotification;
+  const refreshed = !attempt || feedback?.revision > attempt.revision;
+  const outcome = attempt?.outcome === "sending" || attempt?.outcome === "injected" ? attempt.outcome
+    : refreshed && server ? server : attempt?.outcome ?? server;
+  const cancelled = child.state === "idle" && child.stopReason === "cancelled";
+  const available = Boolean(running && feedback?.subagents?.includes(child) && !feedback?.parentDelivered &&
+    cancelled && child.canNotifyParent && workstationUuid && !["injected", "unknown"].includes(outcome));
+  const canSend = available && !feedback?.stale && !feedback?.stopRequested && outcome !== "sending" &&
+    refreshed;
+
+  async function notify() {
+    if (!canSend || inFlight.current) return;
+    inFlight.current = true;
+    const revision = feedback.revision;
+    setAttempt({ revision, outcome: "sending" });
+    await api(`/api/assignments/${encodeURIComponent(assignmentId)}/subagents/${encodeURIComponent(child.childKey)}/notify-parent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID(),
+        "X-Windrose-Expected-Workstation": workstationUuid },
+      body: JSON.stringify({ generation: child.generation }),
+      signal: AbortSignal.timeout(20_000),
+    }).then(result => {
+      const outcome = ["injected", "failed", "unknown", "unavailable"].includes(result?.outcome)
+        ? result.outcome : "unknown";
+      setAttempt({ revision, outcome, message: result?.message });
+    }, error => {
+      const outcome = error.fromApi && error.status < 500 ? "unavailable" : "unknown";
+      setAttempt({ revision, outcome, message: outcome === "unavailable" ? error.message : undefined });
+    }).finally(() => {
+      inFlight.current = false;
+      onUpdate?.();
+    });
+  }
+
+  if (!available && !parentNotificationMessages[outcome]) return null;
+  return <>
+    {available && <p className="muted">父会话可能仍在等待已取消的子任务。通知后，父 Agent 可以继续处理其余工作。</p>}
+    {available && <button type="button" className="quiet" disabled={!canSend} onClick={() => void notify()}>通知父会话</button>}
+    {parentNotificationMessages[outcome] && <p role={["failed", "unknown", "unavailable"].includes(outcome) ? "alert" : "status"}>
+      {outcome === "injected" && !running ? "通知已送达父会话。" : parentNotificationMessages[outcome]}
+      {attempt?.outcome === outcome && attempt.message ? ` ${attempt.message}` : ""}
+    </p>}
+  </>;
+}
+
 export function DispatchElicitation({ store, taskId, assignmentId, running, api, onUpdate }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const elicitation = running && !feedback?.stopRequested ? feedback?.elicitation : null;
-  if (!elicitation) return null;
-  return <ElicitationRequest key={elicitation.requestId} {...{ elicitation, feedback, api, assignmentId, onUpdate }} />;
+  const requests = running && !feedback?.stopRequested && feedback
+    ? feedback.elicitations ?? (feedback.elicitation ? [feedback.elicitation] : []) : [];
+  return requests.map(elicitation => <ElicitationRequest key={elicitation.requestId} {...{ elicitation, feedback, api, assignmentId, onUpdate }} />);
+
 }
 
 async function sendSteerCommand(api, assignmentId, instruction) {

@@ -1,3 +1,4 @@
+import { externalHandoffDigestInput } from "../../src/handoff.ts";
 import { sameDraftInstruction } from "./composer-draft.js";
 import { dispatchPath } from "./memory-client.js";
 import { canRestoreCommand } from "./pending-commands.js";
@@ -9,9 +10,16 @@ async function sha256(bytes) {
   return [...new Uint8Array(hash)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export function dispatchMaterialDigest({ text, candidateIds, includeTests, inherit, reuseFromAssignmentId }) {
+export function dispatchMaterialDigest(value) {
+  if (value.kind === "external") return sha256(new TextEncoder().encode(JSON.stringify(externalHandoffDigestInput(value))));
+  const { text, candidateIds, includeTests, inherit, reuseFromAssignmentId } = value;
   const material = [text, candidateIds, includeTests === true, inherit === true, reuseFromAssignmentId];
   return sha256(new TextEncoder().encode(JSON.stringify(material)));
+}
+
+export function externalRequestDigest(path, workstationUuid, input) {
+  const { clientSubmittedAt, ...business } = input;
+  return sha256(new TextEncoder().encode(JSON.stringify(externalHandoffDigestInput([path, workstationUuid, business]))));
 }
 
 export async function dispatchImageDigest(file) {
@@ -66,7 +74,7 @@ export function matchesDispatchContent(command, candidate, assignments = []) {
   const currentSession = sessionFor(input, dispatchIdentity, assignments);
   if (originalSession && currentSession) return originalSession === currentSession;
   if (original.forkFromAssignmentId || input.forkFromAssignmentId) {
-    return original.forkFromAssignmentId === input.forkFromAssignmentId;
+    return original.forkFromAssignmentId === input.forkFromAssignmentId && original.cursorId === input.cursorId;
   }
   const originalResumes = Boolean(originalSession || original.resumeFromAssignmentId || mode === "recent");
   const currentResumes = Boolean(currentSession || input.resumeFromAssignmentId || dispatchPath({ path, input }).endsWith("/recent"));

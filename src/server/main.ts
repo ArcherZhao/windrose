@@ -8,7 +8,8 @@ import type { Socket } from "node:net";
 import { basename, dirname, resolve } from "node:path";
 import { setImmediate as yieldToRequests, setTimeout as sleep } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
-import { handoffMaterialByteLimit, isSourceRange } from "../handoff.ts";
+import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
+  isSourceRange, normalizeExternalHandoff, type ExternalHandoff } from "../handoff.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
 import { isIndexBusy, MemoryIndexOpenError, MemoryIndexVerificationError } from "../memory/index-db.ts";
@@ -44,6 +45,7 @@ import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
   registerRemoteWorkstations } from "./remote-workstations.ts";
 import { isRemotePrivateFile } from "./remote-private-files.ts";
+import { registerSessionReaders } from "./routes/session-read.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { requireCurrentPairingBinding } from "../../scripts/remote-pairing.ts";
 import { sameMemoryProjectIdentity, Store, taskBodiesLimit, type FreezeContext, type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
@@ -51,7 +53,8 @@ import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { appendLiveSteer, createDispatchRuntime, liveSnapshot, type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
+import { acquireSteering, appendLiveSteer, canNotifyParent, createDispatchRuntime, liveSnapshot,
+  type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
@@ -346,6 +349,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   additionalRemoteFiles?: string[];
   execute?: typeof runTool;
   readHandshake?: typeof readToolHandshake;
+  openReader?: typeof import("../tools/adapter.ts").openSessionReader;
   sendPush?: PushTransport;
   onFatal?: () => void;
   onAvailable?: (remoteListening: boolean) => void;
@@ -392,7 +396,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const configuredRemote = remoteEndpoint(config, options.proxySecret);
   const app = Fastify({
     bodyLimit: 512 * 1024,
-    serverFactory: dev && (handler => dev.createServer(handler, isPrivateWorkstationFile)),
+    ...(dev ? { serverFactory: (handler: FastifyServerFactoryHandler) => dev.createServer(handler, isPrivateWorkstationFile) } : {}),
   });
   app.addContentTypeParser([instructionPartsMediaType, composerSettingsMediaType],
     { parseAs: "string" }, app.getDefaultJsonParser("error", "error"));
@@ -773,6 +777,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
     for (const socket of generation.sockets) socket.destroy();
     dispatch.cancelApprovals();
+    void readers.closeFor(generation);
     push.setOptions(fallbackVapidSubject, false);
     return closingRemote;
   }
@@ -825,10 +830,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   function taskLiveSnapshots(taskId: string, serverTime: string, projection: LiveProjection,
-    known: Record<string, unknown> = {}, includeApproval = false) {
+    known: Record<string, unknown> = {}, includeApproval = false, knownChildren: Record<string, unknown> = {}) {
     return Array.from(live.values())
       .filter(current => current.taskId === taskId)
-      .map(current => liveSnapshot(current, serverTime, projection, known[current.assignmentId], includeApproval));
+      .map(current => liveSnapshot(current, serverTime, projection, known[current.assignmentId], includeApproval,
+        knownChildren[current.assignmentId]));
   }
 
   const approvalEventKey = (taskId: string) => `approvals:${taskId}`;
@@ -1190,6 +1196,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return push.revoke(id);
   });
 
+  const readers = registerSessionReaders(app, {
+    projects, store, requireTool, requireTrustedRead,
+    access: request => remoteRequests.has(request.raw)
+      ? (config.remoteSessionRead && activeRemote && remoteRequests.get(request.raw) === activeRemote ? activeRemote : undefined)
+      : app,
+    openReader: options.openReader, timeoutMs: Math.min(14_000, config.timeoutMs),
+  });
+
   app.get("/api/bootstrap", async request => {
     const now = Date.now();
     const queue = store.queueSummary();
@@ -1197,6 +1211,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
       capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
+        sessionRead: readers.allowed(request), externalHandoff: true,
         assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request), ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
@@ -1288,12 +1303,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
       })) },
     ]));
     const pendingApprovals = canApprove(request) && !query.section ? Array.from(live.values()).flatMap(current => {
-      const approval = current.approval;
-      if (current.stopRequested || !approval?.active()) return [];
-      const { requestId, requestedAt, expiresAt } = approval.notice;
-      const { projectId, toolId, objective } = approval;
-      return [{ taskId: current.taskId, assignmentId: current.assignmentId, requestId, projectId, toolId, objective,
-        requestedAt, expiresAt, projectName: projectNames.get(projectId) ?? projectId, toolName: toolNames.get(toolId) ?? toolId }];
+      if (current.stopRequested || !current.approvals) return [];
+      return Array.from(current.approvals.values()).filter(approval => approval.active()).map(approval => {
+        const { requestId, requestedAt, expiresAt } = approval.notice;
+        const { projectId, toolId, objective, childKey } = approval;
+        const childTitle = childKey && current.subagents?.find(item => item.childKey === childKey)?.title;
+        return { taskId: current.taskId, assignmentId: current.assignmentId, requestId, projectId, toolId, objective,
+          ...(childKey ? { childKey, childTitle } : {}), requestedAt, expiresAt,
+          projectName: projectNames.get(projectId) ?? projectId, toolName: toolNames.get(toolId) ?? toolId };
+      });
     }) : undefined;
     return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools,
       workstationUuid: store.memoryIdentity().workstationUuid, capabilities: { taskLifecycle: true },
@@ -1458,7 +1476,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
-  app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string } }>(
+  function revisionHints(raw?: string): Record<string, unknown> {
+    if (typeof raw === "string") {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      } catch {
+        // Invalid hints request a full snapshot.
+      }
+    }
+    return {};
+  }
+
+  app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string; liveSubagents?: string } }>(
     "/api/tasks/:id/status", async (request, reply) => {
       requireTrustedRead(request);
       reply.header("Cache-Control", "no-store");
@@ -1479,28 +1509,32 @@ export function createApp(inputConfig: ServiceConfig, options: {
         resumeRevision: access.resumeRevision,
         ...(Object.keys(accountAlerts).length ? { accountAlerts } : {}),
       };
-      const { liveRevisions, liveParts } = request.query;
+      const { liveRevisions, liveParts, liveSubagents } = request.query;
       const projection = typeof liveParts === "string" ? "parts" : "legacy";
       const revisions = projection === "parts" ? liveParts : liveRevisions;
-      let known: Record<string, unknown> = {};
-      if (typeof revisions === "string") {
-        try {
-          const parsed = JSON.parse(revisions);
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) known = parsed;
-        } catch {
-          // Send the full projection when the client's revision hints are invalid.
-        }
-      }
-      return { ...status, liveAssignments: taskLiveSnapshots(id, new Date().toISOString(), projection, known, canApprove(request)) };
+      return { ...status, liveAssignments: taskLiveSnapshots(id, new Date().toISOString(), projection,
+        revisionHints(revisions), canApprove(request), revisionHints(liveSubagents)) };
     },
   );
   if (taskEvents) {
-    app.get<{ Params: { id: string } }>("/api/tasks/:id/events", { exposeHeadRoute: false }, async (request, reply) => {
+    app.get<{ Params: { id: string }; Querystring: { subagents?: string } }>("/api/tasks/:id/events", { exposeHeadRoute: false }, async (request, reply) => {
       requireTrustedRead(request);
       const { id } = request.params;
       const includeApproval = canApprove(request);
+      const sent = new Map<string, number>();
+      function delta(frame: unknown) {
+        const snapshot = frame as ReturnType<typeof taskEventSnapshot>;
+        const liveAssignments = snapshot.liveAssignments.map(item => {
+          if (item.subagentsRevision === undefined || !item.subagents) return item;
+          if (sent.get(item.assignmentId) === item.subagentsRevision) return { ...item, subagents: undefined };
+          sent.set(item.assignmentId, item.subagentsRevision);
+          return item;
+        });
+        for (const item of snapshot.terminalAssignments ?? []) sent.delete(item.assignmentId);
+        return { ...snapshot, liveAssignments };
+      }
       taskEvents.subscribe(includeApproval ? approvalEventKey(id) : id, reply,
-        () => taskEventSnapshot(id, undefined, includeApproval));
+        () => taskEventSnapshot(id, undefined, includeApproval), request.query.subagents === "delta" ? delta : undefined);
       return reply;
     });
   }
@@ -1559,7 +1593,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (!item.canCursorFork) return item;
       const capabilities = checked?.get(item.toolId) ?? (cwd ? cachedCapabilities(item.toolId, cwd) : undefined);
       if (capabilities && (capabilities.sessionList === false || capabilities.sessionFork === false)) {
-        return { ...item, canCursorFork: undefined };
+        return { ...item, canCursorFork: undefined, forkPoints: [] };
       }
       return item;
     });
@@ -1750,7 +1784,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   function contextFreezer(project: Project, toolId: string, instruction: string, context: ContextOptions,
-    preview: boolean, fileReferenceInput?: FileReferenceInput): FreezeContext {
+    preview: boolean, fileReferenceInput?: FileReferenceInput, external?: ExternalHandoff): FreezeContext {
     return draft => {
       const memory = getMemory(true);
       if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
@@ -1759,6 +1793,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
         const { previewDigest: _previewDigest, ...options } = context;
         compiled = memory.compile({ ...draft, project, toolId, query: instruction,
           context: options, deferIndexWrites: !preview });
+        if (external) {
+          const previewDigest = createHash("sha256")
+            .update(JSON.stringify(["windrose-external-v1", compiled.previewDigest, external])).digest("hex");
+          compiled = { ...compiled, previewDigest };
+        }
         if (fileReferenceInput) {
           const previewDigest = createHash("sha256")
             .update(JSON.stringify(["windrose-file-references-v1", compiled.previewDigest, fileReferenceInput])).digest("hex");
@@ -1801,8 +1840,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const { instruction, fileReferenceInput } = readDispatchInstruction(value);
     const imageId = value.imageId == null ? undefined : text(value.imageId, "imageId", 128);
     const sessionId = value.sessionId == null ? null : text(value.sessionId, "sessionId", 1024);
+    let externalHandoff: ExternalHandoff | undefined;
+    if (Object.hasOwn(value, "material")) {
+      if ((value.material as { kind?: string } | null)?.kind !== "external") {
+        throw new RequestError(400, "新任务可以选择已有会话，派发记录与结果来源限当前任务");
+      }
+      if (sessionId || imageId || fileReferenceInput) throw new RequestError(400, "跨机交接仅支持新会话和文字材料");
+      if (!request.headers[expectedWorkstationHeader] && !request.routeOptions.url?.startsWith(boundWorkstationPrefix + "/")) {
+        throw new RequestError(400, "跨机交接需要指定目标工作机");
+      }
+      try {
+        externalHandoff = normalizeExternalHandoff(value.material);
+        if (Buffer.byteLength(formatExternalHandoffPrompt(instruction, externalHandoff)) > handoffPromptByteLimit) {
+          throw new Error("交接正文超过 128 KiB");
+        }
+      } catch (error) { throw new RequestError(400, error instanceof Error ? error.message : "无效交接材料"); }
+    }
     if (value.resumeFromAssignmentId != null || value.sourceResultId != null || Object.hasOwn(value, "forkFromAssignmentId") ||
-      Object.hasOwn(value, "sourceRange") || Object.hasOwn(value, "material")) {
+      Object.hasOwn(value, "sourceRange") || Object.hasOwn(value, "cursorId")) {
       throw new RequestError(400, "新任务可以选择已有会话，派发记录与结果来源限当前任务");
     }
     const session = sessionId ? { sessionId } : {};
@@ -1812,21 +1867,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const tool = requireTool(toolId);
       const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId ? { sessionId, resumeFromAssignmentId: null, ...sessionScopes(project, tool) } : undefined;
-      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences);
+      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences, externalHandoff);
       if (preview) return { status: 200,
         body: publicContextPreview(store.previewDispatch({ projectId: project.id }, toolId, instruction, null, resume, settings,
-          undefined, { freezeContext: freezeContext! }), preview, fileReferences) };
+          undefined, { freezeContext: freezeContext!, externalHandoff }), preview, fileReferences) };
       return { status: 201,
         body: store.createTask(project.id, toolId, instruction, resume, settings, config.timeoutMs, imageId,
           collectDiffs, freezeContext, fileReferences,
-          readClientSubmittedAt(value.clientSubmittedAt)) };
+          readClientSubmittedAt(value.clientSubmittedAt), externalHandoff) };
     };
     if (preview) return action();
-    return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant), {
+    const payload = {
+      ...(externalHandoff ? { material: externalHandoff } : {}),
       projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
       ...fileReferenceInput,
       ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
-    }, action);
+    };
+    return writeDispatch(request, "/api/tasks" + dispatchSuffix(variant),
+      externalHandoff ? externalHandoffDigestInput(payload) as object : payload, action);
   }
 
   async function assign(request: FastifyRequest, id: string, value: Record<string, unknown>, mode: AssignmentRouteMode,
@@ -1856,7 +1914,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(400, "分叉游标只用于分叉续聊入口");
     }
     const forkFromAssignmentId = mode === "fork" ? text(value.forkFromAssignmentId, "forkFromAssignmentId", 128) : undefined;
-    const forkCursorId = mode === "fork" && value.cursorId !== undefined ? text(value.cursorId, "cursorId", 256) : undefined;
+    const forkCursorId = mode === "fork" && value.cursorId !== undefined ? text(value.cursorId, "cursorId", 1024) : undefined;
     let sourceRange;
     if (mode === "excerpt" || (mode === "material" && Object.hasOwn(value, "sourceRange"))) {
       if (!sourceResultId || !isSourceRange(value.sourceRange)) {
@@ -2087,14 +2145,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
     let settle: ((decision: ApprovalDecision) => void) | undefined;
     const receipt = write(request, `/api/assignments/${id}/approvals/${requestId}`, digestPayload, () => {
       const current = live.get(id);
-      if (!current || current.stopRequested || current.approval?.notice.requestId !== requestId || !current.approval.active()) {
+      const approval = current?.approvals?.get(requestId);
+      if (!current || current.stopRequested || !approval?.active()) {
         throw new RequestError(409, "审批已结束或已处理", "TOOL_APPROVAL_INACTIVE");
       }
       if (typeof parsedDecision === "object" && parsedDecision.outcome === "selected") {
-        const allowed = current.approval.notice.options?.some(option => option.optionId === parsedDecision.optionId);
+        const allowed = approval.notice.options?.some(option => option.optionId === parsedDecision.optionId);
         if (!allowed) throw new RequestError(400, "所选审批选项不在允许范围内", "TOOL_APPROVAL_OPTION_FORBIDDEN");
       }
-      settle = current.approval.settle;
+      settle = approval.settle;
       return {
         status: 202,
         body: {
@@ -2126,19 +2185,100 @@ export function createApp(inputConfig: ServiceConfig, options: {
       let resolvedDecision: ElicitationDecision = action === "decline" ? { action: "decline" } : { action: "cancel" };
       const receipt = write(request, `/api/assignments/${id}/elicitations/${requestId}`, normalized, () => {
         const current = live.get(id);
-        if (!current || current.stopRequested || current.elicitation?.notice.requestId !== requestId || !current.elicitation.active()) {
+        const elicitation = current?.elicitations?.get(requestId);
+        if (!current || current.stopRequested || !elicitation?.active()) {
           throw new RequestError(409, "提问表单已结束或已处理", "TOOL_ELICITATION_INACTIVE");
         }
         if (action === "accept") {
-          const checked = validateElicitationContent(current.elicitation.notice, input.content);
+          const checked = validateElicitationContent(elicitation.notice, input.content);
           if (!checked.ok) throw new RequestError(400, checked.error);
           resolvedDecision = { action: "accept", content: checked.content };
         }
-        settle = current.elicitation.settle;
+        settle = elicitation.settle;
         return { status: 202, body: { taskId: current.taskId, assignmentId: id, requestId, action } };
       });
       settle?.(resolvedDecision);
       return reply.code(receipt.status).send(receipt.body);
+    });
+  }
+
+  const cancelChild = "/api/assignments/:id/subagents/:childKey/cancel";
+  for (const path of [cancelChild, boundWorkstationPath(cancelChild)]) {
+    app.post<{ Params: { id: string; childKey: string } }>(path, async (request, reply) => {
+      requireTrustedRead(request);
+      const { id, childKey } = request.params;
+      const input = body(request);
+      if (path === cancelChild && !request.headers[expectedWorkstationHeader]) throw new RequestError(400, "请指定目标工作机");
+      const generation = input.generation;
+      if (!uuidPattern.test(id) || !uuidPattern.test(childKey) || Object.keys(input).length !== 1 ||
+          typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
+        throw new RequestError(400, "无效的子 Agent 停止请求");
+      }
+      let accepted: LiveDispatch | undefined;
+      const receipt = write(request, `/api/assignments/${id}/subagents/${childKey}/cancel`, { generation }, () => {
+        const current = live.get(id);
+        const child = current?.subagents?.find(item => item.childKey === childKey);
+        if (!current?.subagentHandle || current.stopRequested || child?.generation !== generation ||
+            !child.cancelSupported || (child.state !== "running" && child.state !== "requires_action")) {
+          throw new RequestError(409, "子 Agent 当前工作已变化或不支持停止");
+        }
+        accepted = current;
+        return { status: 202, body: { taskId: current.taskId, assignmentId: id, childKey, generation } };
+      });
+      if (accepted) dispatch.cancelSubagent(accepted, childKey, generation);
+      return reply.code(receipt.status).send(receipt.body);
+    });
+  }
+
+  const notifyParent = "/api/assignments/:id/subagents/:childKey/notify-parent";
+  for (const path of [notifyParent, boundWorkstationPath(notifyParent)]) {
+    app.post<{ Params: { id: string; childKey: string } }>(path, async (request, reply) => {
+      requireTrustedRead(request);
+      const { id, childKey } = request.params;
+      if (path === notifyParent && !request.headers[expectedWorkstationHeader]) throw new RequestError(400, "请指定目标工作机");
+      const input = body(request);
+      const generation = input.generation;
+      if (!uuidPattern.test(id) || !uuidPattern.test(childKey) || Object.keys(input).length !== 1 ||
+          typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) {
+        throw new RequestError(400, "无效的父会话通知请求");
+      }
+      const key = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      const target = `/api/assignments/${id}/subagents/${childKey}/notify-parent`;
+      const payload = { generation };
+      const prior = store.commandReplay(actor, key, target, payload);
+      if (prior) return reply.code(prior.status).send(prior.body);
+      const current = live.get(id);
+      if (!current) throw new RequestError(409, "父会话当前轮已结束");
+      const initial = current.parentNotifications?.get(childKey);
+      // An overlapping click joins the original attempt even if it is rejected
+      // while waiting for the shared steer lock. Only a later click can retry.
+      const joinedAttempt = initial?.outcome === "sending";
+      const release = await acquireSteering(current);
+      try {
+        const replay = store.commandReplay(actor, key, target, payload);
+        if (replay) return reply.code(replay.status).send(replay.body);
+        const child = current.subagents?.find(item => item.childKey === childKey);
+        if (!child || child.generation !== generation || current.steerOutcomes?.has(key)) {
+          throw new RequestError(409, "子 Agent 工作已变化或请求标识冲突");
+        }
+        const cached = current.parentNotifications?.get(childKey);
+        let outcome;
+        if (cached?.generation === generation && (cached.requestId === key || cached !== initial || joinedAttempt ||
+            cached.outcome === "injected" || cached.outcome === "unknown")) {
+          outcome = cached.outcome;
+        } else {
+          if (closing || live.get(id) !== current || !canNotifyParent(current, child)) {
+            throw new RequestError(409, "尚未确认子任务取消，或父会话当前不可通知");
+          }
+          outcome = await dispatch.notifyParent(current, child, key);
+        }
+        const receipt = write(request, target, payload, () => ({
+          status: 200, body: { outcome, taskId: current.taskId, assignmentId: id, childKey, generation },
+        }));
+        return reply.code(receipt.status).send(receipt.body);
+      } finally {
+        release();
+      }
     });
   }
 
@@ -2166,10 +2306,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         }
       }
 
-      const previous = current.steerInFlight ?? Promise.resolve();
-      const { promise: done, resolve: release } = Promise.withResolvers<void>();
-      current.steerInFlight = previous.then(() => done, () => done);
-      await previous.catch(() => {});
+      const release = await acquireSteering(current);
       try {
         const racedReplay = store.commandReplay(actor, requestId, target, normalized);
         if (racedReplay) return reply.code(racedReplay.status).send(racedReplay.body);
@@ -2319,6 +2456,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
     dispatch.abort();
+    await readers.closeAll();
     void closeRemote();
     await memoryWriter?.close();
     await push.close();

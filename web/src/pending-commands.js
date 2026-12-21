@@ -3,13 +3,13 @@ const retiredCommandPath = /^\/api\/assignments\/[^/]+\/resolve$/;
 export const taskTitlePath = /^\/api\/tasks\/([^/]+)\/title$/;
 
 export function canRestoreCommand(command) {
-  return ["review-action-downgraded", "downgraded", "references-downgraded", "identity-changed", "preview-stale"]
+  return !command.externalDigest && (["review-action-downgraded", "downgraded", "references-downgraded", "identity-changed", "preview-stale"]
     .includes(command.contextRecovery) ||
-    command.imageRecovery === "unavailable" || command.imageRecovery === "rejected";
+    command.imageRecovery === "unavailable" || command.imageRecovery === "rejected");
 }
 
 export function blocksDispatch(command) {
-  return !taskTitlePath.test(command.path) && command.receiptMissing !== true && !canRestoreCommand(command);
+  return !command.externalDigest && !taskTitlePath.test(command.path) && command.receiptMissing !== true && !canRestoreCommand(command);
 }
 
 export function pendingCommandStore(scope, storage) {
@@ -107,6 +107,11 @@ export function pendingCommandStore(scope, storage) {
     },
     save(command, { keepMaterialText = false } = {}) {
       if (!scope.matchesTarget(command)) throw new Error("请求不属于当前 Windrose 实例");
+      if (command.externalDigest) {
+        const { key, path, label, workstationUuid, instanceId, targetBinding, externalDigest } = command;
+        (storage ?? globalThis.localStorage).setItem(pendingPrefix + key, JSON.stringify({ key, path, label, workstationUuid, instanceId, targetBinding, externalDigest }));
+        return;
+      }
       const text = command.input?.material?.text;
       const hideMaterialText = !keepMaterialText && typeof text === "string" && text;
       if (hideMaterialText) {
