@@ -90,6 +90,14 @@ test("打开新任务自动收敛已受理请求，不跳回旧任务或重发",
   await expect(page.getByRole("link", { name: "查看已受理任务" })).toHaveAttribute("href", `/?task=${taskId}`);
   await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
   await expect(page).toHaveURL(`${origin}/?new`);
+  const receiptLink = page.getByRole("link", { name: "查看已受理任务" });
+  await receiptLink.click();
+  await expect(page).toHaveURL(`${origin}/?task=${taskId}`);
+  await expect(receiptLink).toHaveCount(0);
+  await page.goBack();
+  await expect(page).toHaveURL(`${origin}/?new`);
+  await expect(input(page)).toBeVisible();
+  await expect(receiptLink).toHaveCount(0);
   expect(writes).toBe(0);
 });
 

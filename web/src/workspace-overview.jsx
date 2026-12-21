@@ -1,10 +1,10 @@
-import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
 import { dateRange } from "./task-history.jsx";
 import {
   appendUniqueTasks, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
-  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage,
+  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage, reuseOverviewDisplaySnapshot,
 } from "./workspace-overview.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
@@ -50,18 +50,44 @@ function timeLabel(value) {
 }
 
 // Rows show a compact time; the full timestamp stays in the title tooltip.
-function shortTime(value) {
+function shortTime(value, currentDay) {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "";
-  const now = new Date();
+  const now = new Date(currentDay + "T00:00:00");
   const clock = clockFormat.format(date);
   if (date.toDateString() === now.toDateString()) return clock;
   const day = (date.getFullYear() === now.getFullYear() ? dayFormat : yearDayFormat).format(date);
   return `${day} ${clock}`;
 }
 
-function RowTime({ value }) {
-  return <time dateTime={value} title={timeLabel(value)}>{shortTime(value)}</time>;
+function RowTime({ value, currentDay }) {
+  return <time dateTime={value} title={timeLabel(value)}>{shortTime(value, currentDay)}</time>;
+}
+
+function overviewDay() {
+  const now = new Date();
+  return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
+}
+
+function subscribeOverviewDay(notify) {
+  let timer;
+  function sync() {
+    clearTimeout(timer);
+    notify();
+    const midnight = new Date();
+    midnight.setHours(24, 0, 0, 0);
+    timer = setTimeout(sync, Math.max(1, midnight.getTime() - Date.now()));
+  }
+  sync();
+  document.addEventListener("visibilitychange", sync);
+  window.addEventListener("focus", sync);
+  window.addEventListener("pageshow", sync);
+  return () => {
+    clearTimeout(timer);
+    document.removeEventListener("visibilitychange", sync);
+    window.removeEventListener("focus", sync);
+    window.removeEventListener("pageshow", sync);
+  };
 }
 
 const nextSteps = {
@@ -80,7 +106,8 @@ function unreadable(error, previous) {
   const accessLost = overviewAccessLost(error);
   const snapshot = accessLost ? undefined : previous?.snapshot;
   const needsLogin = error.status === 401 && !["TARGET_BINDING_CHANGED", "ECS_AUTH_REQUIRED"].includes(error.errorCode);
-  return { state: error.status === 429 ? "busy" : "offline", accessLost, needsLogin, message: errorMessage(error), snapshot };
+  return { state: error.status === 429 ? "busy" : "offline", accessLost, needsLogin, message: errorMessage(error), snapshot,
+    displaySnapshot: snapshot ? previous.displaySnapshot : undefined };
 }
 
 function readable(record) {
@@ -92,6 +119,79 @@ function lifecycleRevision(revisions, key, snapshot) {
   return `${uuid}:${revisions.get(uuid) ?? 0}:${revisions.get(key) ?? 0}`;
 }
 
+function createOverviewPoller({
+  active, controller, latest, refreshes, observed, depths, readQueue, needsRefresh, update, setErrors, setPaging,
+}) {
+  return async function poll(key, worker) {
+    if (controller.signal.aborted || document.hidden || worker.inFlight) return;
+    const workstation = latest.current.find(item => item.key === key);
+    if (!workstation) return;
+    worker.inFlight = true;
+    worker.wake = false;
+    const startedWith = refreshes.current;
+    const previous = observed.current.get(key)?.snapshot;
+    const requested = [...worker.requests];
+    const wanted = new Map(active ? depths.current.get(key) : undefined);
+    let delay = 12000;
+    const read = path => readQueue(async () => {
+      if (document.hidden || needsRefresh(key, previous, startedWith)) {
+        throw new DOMException("总览读取已过时", "AbortError");
+      }
+      const order = nextSidebarRequest();
+      const data = await workstation.request(path, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
+      });
+      if (!data?.sections) return data;
+      const sections = Object.fromEntries(Object.entries(data.sections).map(([section, page]) => [
+        section, Array.isArray(page?.items) ? { ...page, items: stampSidebarTasks(page.items, order) } : page,
+      ]));
+      return { ...data, sections };
+    }, controller.signal);
+    try {
+      const observedAt = performance.now();
+      const first = validateOverviewPage(await read("/api/overview"), allSections);
+      if (needsRefresh(key, first, startedWith)) {
+        worker.wake = true;
+        return;
+      }
+      const { snapshot, errors } = await readOverviewPages(first, previous, wanted,
+        (section, cursor) => read("/api/overview?" + new URLSearchParams({ section, cursor })));
+      if (controller.signal.aborted) return;
+      if (needsRefresh(key, snapshot, startedWith)) {
+        worker.wake = true;
+        return;
+      }
+      update(key, existing => ({ state: "online", snapshot, observedAt,
+        displaySnapshot: reuseOverviewDisplaySnapshot(existing?.displaySnapshot, snapshot) }));
+      if (active) {
+        setErrors(key, workstation.name, errors, wanted.keys());
+        if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
+      }
+    } catch (error) {
+      if (!controller.signal.aborted && !needsRefresh(key, previous, startedWith) && error.name !== "AbortError") {
+        update(key, existing => unreadable(error, existing));
+        if (error.status === 429) {
+          delay = Math.max(4500, (error.retryAfter ?? 0) - Date.now());
+          setErrors(key, workstation.name, new Map(requested.map(section => [section, error])), requested);
+        }
+      }
+    } finally {
+      worker.inFlight = false;
+      if (!controller.signal.aborted) {
+        for (const section of requested) worker.requests.delete(section);
+        if (requested.length) setPaging(current => {
+          const next = { ...current };
+          for (const section of requested) next[section] -= 1;
+          return next;
+        });
+        if (!document.hidden) {
+          worker.timer = setTimeout(() => void poll(key, worker), worker.wake ? 0 : delay);
+        }
+      }
+    }
+  };
+}
+
 function useSnapshots({ workstations, active, chooserActive, overviewRefreshes, lifecycleRevisions, readQueue }) {
   const [status, setStatus] = useState(new Map());
   const [paging, setPaging] = useState({});
@@ -100,11 +200,13 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes, 
   const observed = useRef(status);
   const depths = useRef(new Map());
   const latest = useRef(workstations);
-  latest.current = workstations;
   const machineKeys = JSON.stringify(workstations.map(entry => entry.key));
   const refreshes = useRef({ overviewRefreshes, lifecycleRevisions });
-  refreshes.current = { overviewRefreshes, lifecycleRevisions };
-  const appliedRefreshes = useRef(refreshes.current);
+  const appliedRefreshes = useRef({ overviewRefreshes, lifecycleRevisions });
+  useLayoutEffect(() => {
+    latest.current = workstations;
+    refreshes.current = { overviewRefreshes, lifecycleRevisions };
+  }, [workstations, overviewRefreshes, lifecycleRevisions]);
 
   function needsRefresh(key, snapshot, previous) {
     const current = refreshes.current;
@@ -143,73 +245,9 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes, 
       });
     }
 
-    async function poll(key, worker) {
-      if (controller.signal.aborted || document.hidden || worker.inFlight) return;
-      const workstation = latest.current.find(item => item.key === key);
-      if (!workstation) return;
-      worker.inFlight = true;
-      worker.wake = false;
-      const startedWith = refreshes.current;
-      const previous = observed.current.get(key)?.snapshot;
-      const requested = [...worker.requests];
-      const wanted = new Map(active ? depths.current.get(key) : undefined);
-      let delay = 12000;
-      const read = path => readQueue(async () => {
-        if (document.hidden || needsRefresh(key, previous, startedWith)) {
-          throw new DOMException("总览读取已过时", "AbortError");
-        }
-        const order = nextSidebarRequest();
-        const data = await workstation.request(path, {
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
-        });
-        if (!data?.sections) return data;
-        const sections = Object.fromEntries(Object.entries(data.sections).map(([section, page]) => [
-          section, Array.isArray(page?.items) ? { ...page, items: stampSidebarTasks(page.items, order) } : page,
-        ]));
-        return { ...data, sections };
-      }, controller.signal);
-      try {
-        const observedAt = performance.now();
-        const first = validateOverviewPage(await read("/api/overview"), allSections);
-        if (needsRefresh(key, first, startedWith)) {
-          worker.wake = true;
-          return;
-        }
-        const { snapshot, errors } = await readOverviewPages(first, previous, wanted,
-          (section, cursor) => read("/api/overview?" + new URLSearchParams({ section, cursor })));
-        if (controller.signal.aborted) return;
-        if (needsRefresh(key, snapshot, startedWith)) {
-          worker.wake = true;
-          return;
-        }
-        update(key, () => ({ state: "online", snapshot, observedAt }));
-        if (active) {
-          setErrors(key, workstation.name, errors, wanted.keys());
-          if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
-        }
-      } catch (error) {
-        if (!controller.signal.aborted && !needsRefresh(key, previous, startedWith) && error.name !== "AbortError") {
-          update(key, existing => unreadable(error, existing));
-          if (error.status === 429) {
-            delay = Math.max(4500, (error.retryAfter ?? 0) - Date.now());
-            setErrors(key, workstation.name, new Map(requested.map(section => [section, error])), requested);
-          }
-        }
-      } finally {
-        worker.inFlight = false;
-        if (!controller.signal.aborted) {
-          for (const section of requested) worker.requests.delete(section);
-          if (requested.length) setPaging(current => {
-            const next = { ...current };
-            for (const section of requested) next[section] -= 1;
-            return next;
-          });
-          if (!document.hidden) {
-            worker.timer = setTimeout(() => void poll(key, worker), worker.wake ? 0 : delay);
-          }
-        }
-      }
-    }
+    const poll = createOverviewPoller({
+      active, controller, latest, refreshes, observed, depths, readQueue, needsRefresh, update, setErrors, setPaging,
+    });
 
     function wake(key, worker) {
       clearTimeout(worker.timer);
@@ -278,11 +316,12 @@ function TaskLink({ workstation, item, anchor, query, approvalId, taskHref, open
   return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
 }
 
-function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, archiveRow }) {
+function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, currentDay,
+  archiveUuid, archiveBusy, archiveOpen, onArchive, onArchiveOpenChange }) {
   const label = overviewStatusNames[item.state] ?? item.state;
   const anchor = item.resultId ? `#result-${item.resultId}` : `#assignment-${item.assignmentId}`;
   const blocker = staleAt ? null : queuedSessionBlocker(item);
-  const reason = staleAt ? <>上次同步 · <RowTime value={staleAt} /></>
+  const reason = staleAt ? <>上次同步 · <RowTime value={staleAt} currentDay={currentDay} /></>
     : item.state === "queued" ? blocker?.reason ?? "等待调度" : nextSteps[item.state];
   const taskLink = <TaskLink {...{ workstation, item, anchor, open, taskHref }}>
     <StatusIcon state={staleAt ? undefined : item.state} />
@@ -293,12 +332,15 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, arc
     <span className="muted overview-task-meta">
       {[workstation.name, item.projectName ?? item.projectId, item.toolName ?? item.toolId].filter(Boolean).join(" · ")}
       {!staleAt && item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
-      {item.updatedAt && <> · <RowTime value={item.updatedAt} /></>}
+      {item.updatedAt && <> · <RowTime value={item.updatedAt} currentDay={currentDay} /></>}
     </span>
     {reason && <span className="overview-task-reason" data-state={staleAt ? undefined : item.state}>{reason}</span>}
   </TaskLink>;
   return <li className="overview-task">
-    <TaskListRow title={taskDisplayTitle(item)} taskLink={taskLink} {...archiveRow("card", workstation, item)} />
+    <TaskListRow title={taskDisplayTitle(item)} taskLink={taskLink}
+      canArchive={item.canArchive} busy={archiveBusy} open={archiveOpen}
+      onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
+      onOpenChange={expanded => onArchiveOpenChange("card", workstation.key, archiveUuid, item.taskId, expanded)} />
     {blocker &&
       <div className="overview-blocker" data-state={blocker.state}>
         <TaskLink workstation={workstation} item={blocker} anchor={`#${blocker.anchor}`} {...{ open, taskHref }}>
@@ -328,6 +370,13 @@ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
   </li>;
 }
 
+function validateSearchPage(page, cursor) {
+  if (!Array.isArray(page.items) || (page.nextCursor !== null
+    && (typeof page.nextCursor !== "string" || page.nextCursor === cursor))) {
+    throw new Error("工作机未返回任务历史。");
+  }
+}
+
 function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, criteria, readQueue, historyQueue, open, taskHref, lifecycleRevisions }) {
   const { query } = criteria;
   const [cachedPages, setPages] = useState(new Map());
@@ -341,8 +390,10 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
   const visible = useRef(active);
   const available = useRef(new Set());
   const previouslyAvailable = useRef(new Set());
-  visible.current = active;
-  available.current = new Set(entries.map(({ workstation }) => workstation.key));
+  useLayoutEffect(() => {
+    visible.current = active;
+    available.current = new Set(entries.map(({ workstation }) => workstation.key));
+  }, [active, entries]);
   const availableKey = JSON.stringify([...revisions]);
   const revokedKey = JSON.stringify(revokedKeys);
 
@@ -373,8 +424,9 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
     if (previous?.loading) return;
     const current = { ...previous, revision, items: previous?.items ?? [], loading: true, error: null };
     update(workstation.key, current);
+    const queueKey = snapshot.workstationUuid ?? workstation.key;
     try {
-      const page = await historyQueue(snapshot.workstationUuid ?? workstation.key, `search:${workstation.key}`, () => readQueue(() => {
+      const page = await historyQueue(queueKey, `search:${workstation.key}`, () => readQueue(() => {
         if (!live.current || !visible.current || !available.current.has(workstation.key) ||
             latestPages.current.get(workstation.key) !== current) return undefined;
         return workstation.request("/api/task-history/search", {
@@ -384,16 +436,14 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
           signal: AbortSignal.timeout(requestTimeout),
         });
       }));
-      if (!live.current || latestPages.current.get(workstation.key) !== current) return;
+      if (!live.current) return;
+      if (latestPages.current.get(workstation.key) !== current) return;
       if (page === undefined) {
         if (previous) update(workstation.key, { ...previous, loading: false });
         else update(workstation.key, null);
         return;
       }
-      if (!Array.isArray(page.items) || (page.nextCursor !== null
-        && (typeof page.nextCursor !== "string" || page.nextCursor === cursor))) {
-        throw new Error("工作机未返回任务历史。");
-      }
+      validateSearchPage(page, cursor);
       update(workstation.key, {
         revision, items: appendUniqueTasks(current.items, page.items), nextCursor: page.nextCursor, loading: false,
       });
@@ -459,9 +509,23 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
   </section>;
 }
 
+// Keep row sorting independent of unrelated shell updates and time-based approval expiry.
+function overviewScope(workstations, status, selected, active) {
+  const scoped = workstations.filter(machine => selected == null || selected === machine.key);
+  const connected = active ? scoped.flatMap(workstation => {
+    const record = status.get(workstation.key);
+    return readable(record) ? [{ workstation, snapshot: record.snapshot }] : [];
+  }) : [];
+  const displayEntries = connected.map(({ workstation, snapshot }) => ({
+    workstation, snapshot: status.get(workstation.key).displaySnapshot ?? snapshot,
+  }));
+  const sectionRows = new Map(allSections.map(key => [key, overviewRows(key, displayEntries)]));
+  return { scoped, connected, sectionRows };
+}
+
 export function WorkspaceOverview({
   workstations, active, chooserActive, onOpenTask, onNewTask, searchFocus, directoryMessage, overviewRefreshes, historyQueue,
-  selection, onSelectionChange, onReachabilityChange, onSnapshotsChange, taskHref, archiveRow, lifecycleRevisions,
+  selection, onSelectionChange, onReachabilityChange, onSnapshotsChange, taskHref, archiveState, onArchive, onArchiveOpenChange, lifecycleRevisions,
 }) {
   const [readQueue] = useState(() => createOverviewReadQueue());
   const [offline, setOffline] = useState(null);
@@ -471,6 +535,7 @@ export function WorkspaceOverview({
   const [searchTool, setSearchTool] = useState("");
   const [searchFilterError, setSearchFilterError] = useState("");
   const narrow = useSyncExternalStore(subscribeToOverviewWidth, isNarrowOverview);
+  const currentDay = useSyncExternalStore(subscribeOverviewDay, overviewDay);
   const [filtersExpanded, setFiltersExpanded] = useState({ narrow: false, wide: true });
   const filterLayout = narrow ? "narrow" : "wide";
   const filtersOpen = filtersExpanded[filterLayout];
@@ -488,11 +553,8 @@ export function WorkspaceOverview({
   const appliedFilters = !filtersOpen && searchRequest?.filterLabels.length ? searchRequest.filterLabels.join(" · ") : "";
   const { status, paging, pageErrors, loadMore, retryConnection } = useSnapshots({ workstations, active, chooserActive, overviewRefreshes, lifecycleRevisions, readQueue });
   const selected = workstations.some(machine => machine.key === selection) ? selection : null;
-  const scoped = workstations.filter(machine => selected == null || selected === machine.key);
-  const connected = active ? scoped.flatMap(workstation => {
-    const record = status.get(workstation.key);
-    return readable(record) ? [{ workstation, snapshot: record.snapshot }] : [];
-  }) : [];
+  const { scoped, connected, sectionRows } = useMemo(
+    () => overviewScope(workstations, status, selected, active), [workstations, status, selected, active]);
   const catalogMachine = selected ?? searchMachine;
   const catalog = catalogMachine ? status.get(catalogMachine)?.snapshot : null;
   const filterScope = searchRequest?.machine ?? selected;
@@ -536,16 +598,19 @@ export function WorkspaceOverview({
     }
     const snapshots = new Map();
     const paused = new Map();
+    const displaySnapshots = new Map();
     for (const { key } of workstations) {
       const current = status.get(key);
-      if (readable(current)) snapshots.set(key, current.snapshot);
-      else if (current?.snapshot && !current.accessLost) paused.set(key, current.snapshot);
+      if (readable(current)) {
+        snapshots.set(key, current.snapshot);
+        displaySnapshots.set(key, current.displaySnapshot);
+      } else if (current?.snapshot && !current.accessLost) paused.set(key, current.snapshot);
     }
     const old = latestSnapshots.current;
     const differs = (next, previous) => next.size !== previous?.size || [...next].some(([key, snapshot]) => previous.get(key) !== snapshot);
     if (differs(snapshots, old.snapshots) || differs(paused, old.paused)) {
       latestSnapshots.current = { snapshots, paused };
-      onSnapshotsChange?.(snapshots, paused);
+      onSnapshotsChange?.(snapshots, paused, displaySnapshots);
     }
   }, [workstations, status, active, chooserActive, onReachabilityChange, onSnapshotsChange]);
 
@@ -565,10 +630,10 @@ export function WorkspaceOverview({
     }
   }, [active, searchFocus]);
 
-  function open(trigger, key, taskId, anchor, match, item, approvalId) {
+  const open = useCallback((trigger, key, taskId, anchor, match, item, approvalId) => {
     focusReturned.current = { href: trigger.getAttribute("href") };
     onOpenTask(key, taskId, anchor, match, item, approvalId);
-  }
+  }, [onOpenTask]);
 
   function submitSearch(event) {
     event.preventDefault();
@@ -608,7 +673,6 @@ export function WorkspaceOverview({
       criteria: { query: value, status: state, projectId, toolId, ...dateRange(days) }, revision: (current?.revision ?? 0) + 1 }));
   }
 
-  const sectionRows = new Map(overviewSections.map(([key]) => [key, overviewRows(key, connected)]));
   const hasMore = key => connected.some(({ snapshot }) => snapshot.sections[key].nextCursor);
   const taskCount = [...sectionRows.values()].reduce((total, rows) => total + rows.length, 0);
   const noTasks = connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length));
@@ -727,7 +791,7 @@ export function WorkspaceOverview({
             <StatusIcon state="needs_check" />
             <strong className="overview-task-title">{item.objective ?? "等待工具审批"}</strong>
             <span className="overview-task-state">查看审批</span>
-            <span className="muted overview-task-meta">{workstation.name} · 截止 <RowTime value={item.expiresAt} /></span>
+            <span className="muted overview-task-meta">{workstation.name} · 截止 <RowTime value={item.expiresAt} currentDay={currentDay} /></span>
           </TaskLink>
         </li>)}</ul>
       </section>}
@@ -740,7 +804,9 @@ export function WorkspaceOverview({
             {rows.map(({ key: rowKey, ...row }) => {
               const record = status.get(row.workstation.key);
               const staleAt = record?.state === "busy" ? record.snapshot.snapshotAt : undefined;
-              return <TaskCard key={rowKey} {...row} {...{ open, taskHref, staleAt, archiveRow }} />;
+              return <TaskCard key={rowKey} {...row}
+                {...archiveState("card", row.workstation, row.item, record.snapshot.workstationUuid)}
+                {...{ open, taskHref, staleAt, currentDay, onArchive, onArchiveOpenChange }} />;
             })}
           </ul>
           {(pageErrors[key] ?? []).filter(failed => scoped.some(machine => machine.key === failed.key))

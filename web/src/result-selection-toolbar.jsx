@@ -10,7 +10,7 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, disabl
   const currentSelection = useSyncExternalStore(store.subscribe, store.getSelection);
   const selection = currentSelection && canShow(currentSelection.resultId) ? currentSelection : null;
   const selectionRef = useRef(selection);
-  selectionRef.current = selection;
+  useLayoutEffect(() => { selectionRef.current = selection; }, [selection]);
   const activeContainer = selection?.container ?? null;
 
   function position() {
@@ -46,7 +46,7 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, disabl
   }
 
   const positionRef = useRef(position);
-  positionRef.current = position;
+  useLayoutEffect(() => { positionRef.current = position; }, [position]);
 
   useLayoutEffect(() => {
     if (!selection) return;

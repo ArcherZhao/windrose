@@ -16,7 +16,8 @@ import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
 import { WorkspaceContext } from "./workspace-context.js";
-import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, TaskStatusIndicator } from "./workspace-navigation.jsx";
+import { followLink, GatewayLogout, matchesSidebarTask, newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, SidebarTaskFilter,
+  taskDisplayTitle, TaskStatusIndicator, useSidebarTaskSearch } from "./workspace-navigation.jsx";
 
 function WorkstationQueue({ queue, projectNames, toolNames, connection, onNavigate, onCancel, cancellingPath, cancelDisabled,
   open, visible, onToggle, queueCounts }) {
@@ -126,9 +127,10 @@ function RemoteWorkstations({ directory, load, onSwitch, active }) {
 export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
-  commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, taskFilter, taskSearch, queueOpen,
+  commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
   onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
+  const taskSearch = useSidebarTaskSearch();
   const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
   const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
@@ -140,7 +142,8 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   const groups = new Map();
   const pinnedRows = new Map();
   const workstationKey = workstation.storageKey("");
-  const summaries = pinnedSummaries?.uuid === bootstrap?.workstationUuid ? pinnedSummaries : undefined;
+  const summariesMatch = pinnedSummaries?.uuid === bootstrap?.workstationUuid;
+  const summaries = summariesMatch ? pinnedSummaries : undefined;
   const cached = [...(summaries?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstationKey, id));
   const recent = mergeSidebarRows(bootstrap?.tasks ?? [], cached, sidebarFacts);
   for (const { entry, stale, statusPending } of overviewTasks ? [] : recent.values()) {
@@ -221,7 +224,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
           cancellingPath={cancellingPath} cancelDisabled={cancelDisabled} />}
         </div>
         </details>}
-        <div className="sidebar-filter">{taskFilter}</div>
+        <div className="sidebar-filter"><SidebarTaskFilter /></div>
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">

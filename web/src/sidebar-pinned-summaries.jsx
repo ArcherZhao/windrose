@@ -117,12 +117,88 @@ function stop(job) {
   job.controller?.abort();
 }
 
+function startPollingJob(job, target, readQueue, lifecycleRef, publish) {
+  job.bindingChanged = false;
+  const controller = new AbortController();
+  job.controller = controller;
+  const signal = controller.signal;
+  const ids = [...job.ids];
+  let inFlight = false;
+  let wakePending = false;
+  function schedule(delay = 0) {
+    clearTimeout(job.timer);
+    if (signal.aborted || document.hidden) return;
+    const wait = Math.max(delay, job.retryAt - Date.now());
+    if (wait > 0) job.timer = setTimeout(() => void poll(), wait);
+    else void poll();
+  }
+  async function poll() {
+    if (signal.aborted || document.hidden) return;
+    inFlight = true;
+    try {
+      for (let start = 0; start < ids.length; start += batchSize) {
+        const batch = ids.slice(start, start + batchSize);
+        try {
+          const query = new URLSearchParams({ ids: batch.join(",") });
+          // Limit auxiliary requests on the shared browser origin, with cooldowns scoped to each target.
+          const { data, error, order } = await readQueue(() => {
+            const order = nextSidebarRequest();
+            return target.read(`/api/tasks/sidebar?${query}`, {
+              headers: { "X-Windrose-Expected-Workstation": job.uuid }, signal,
+            }).then(data => ({ data, order }), error => ({ error }));
+          }, signal);
+          if (signal.aborted) return;
+          if (error) throw error;
+          if (typeof data?.workstationUuid === "string" && data.workstationUuid !== job.uuid) {
+            job.tasks.clear();
+            publish(job);
+            break;
+          }
+          const result = data?.workstationUuid === job.uuid && parseBatch(data, batch);
+          if (!result) throw new Error("工作机返回了无效的置顶任务摘要。");
+          const access = lifecycleRef.current;
+          applySidebarResult(job, batch, result, order, access, access.record);
+          publish(job);
+        } catch (error) {
+          if (signal.aborted) return;
+          if (invalidAccess(error)) {
+            job.tasks.clear();
+            publish(job);
+            if (error.errorCode === "TARGET_BINDING_CHANGED") {
+              job.bindingChanged = true;
+              controller.abort();
+            }
+            break;
+          }
+          if (error.status === 429) {
+            job.retryAt = error.retryAfter ?? Date.now() + 4500;
+            markStale(job, ids.slice(start));
+            publish(job);
+            break;
+          }
+          markStale(job, batch);
+          publish(job);
+        }
+      }
+    } finally {
+      inFlight = false;
+      if (!signal.aborted) schedule(wakePending ? 0 : refreshDelay);
+      wakePending = false;
+    }
+  }
+  job.wake = () => {
+    if (inFlight) wakePending = true;
+    else schedule();
+  };
+  schedule();
+}
+
 export function usePinnedTaskSummaries({ targets, taskPins, lifecycle }) {
   const jobs = useRef(new Map());
   const [summaries, setSummaries] = useState(() => new Map());
   const [readQueue] = useState(() => createOverviewReadQueue({ spacing: 0, concurrency: 2 }));
   const lifecycleRef = useRef(lifecycle);
-  lifecycleRef.current = lifecycle;
+  useLayoutEffect(() => { lifecycleRef.current = lifecycle; }, [lifecycle]);
 
   function publish(job) {
     const snapshot = { uuid: job.uuid, tasks: new Map(job.tasks) };
@@ -190,79 +266,7 @@ export function usePinnedTaskSummaries({ targets, taskPins, lifecycle }) {
       stop(job);
       job.wake = undefined;
       if (job.paused || !job.ids.size) continue;
-      job.bindingChanged = false;
-      const controller = new AbortController();
-      job.controller = controller;
-      const signal = controller.signal;
-      const ids = [...job.ids];
-      let inFlight = false;
-      let wakePending = false;
-      function schedule(delay = 0) {
-        clearTimeout(job.timer);
-        if (signal.aborted || document.hidden) return;
-        const wait = Math.max(delay, job.retryAt - Date.now());
-        if (wait > 0) job.timer = setTimeout(() => void poll(), wait);
-        else void poll();
-      }
-      async function poll() {
-        if (signal.aborted || document.hidden) return;
-        inFlight = true;
-        try {
-          for (let start = 0; start < ids.length; start += batchSize) {
-            const batch = ids.slice(start, start + batchSize);
-            try {
-              const query = new URLSearchParams({ ids: batch.join(",") });
-              // Limit auxiliary requests on the shared browser origin, with cooldowns scoped to each target.
-              const { data, error, order } = await readQueue(() => {
-                const order = nextSidebarRequest();
-                return target.read(`/api/tasks/sidebar?${query}`, {
-                  headers: { "X-Windrose-Expected-Workstation": job.uuid }, signal,
-                }).then(data => ({ data, order }), error => ({ error }));
-              }, signal);
-              if (signal.aborted) return;
-              if (error) throw error;
-              if (typeof data?.workstationUuid === "string" && data.workstationUuid !== job.uuid) {
-                job.tasks.clear();
-                publish(job);
-                break;
-              }
-              const result = data?.workstationUuid === job.uuid && parseBatch(data, batch);
-              if (!result) throw new Error("工作机返回了无效的置顶任务摘要。");
-              const access = lifecycleRef.current;
-              applySidebarResult(job, batch, result, order, access, access.record);
-              publish(job);
-            } catch (error) {
-              if (signal.aborted) return;
-              if (invalidAccess(error)) {
-                job.tasks.clear();
-                publish(job);
-                if (error.errorCode === "TARGET_BINDING_CHANGED") {
-                  job.bindingChanged = true;
-                  controller.abort();
-                }
-                break;
-              }
-              if (error.status === 429) {
-                job.retryAt = error.retryAfter ?? Date.now() + 4500;
-                markStale(job, ids.slice(start));
-                publish(job);
-                break;
-              }
-              markStale(job, batch);
-              publish(job);
-            }
-          }
-        } finally {
-          inFlight = false;
-          if (!signal.aborted) schedule(wakePending ? 0 : refreshDelay);
-          wakePending = false;
-        }
-      }
-      job.wake = () => {
-        if (inFlight) wakePending = true;
-        else schedule();
-      };
-      schedule();
+      startPollingJob(job, target, readQueue, lifecycleRef, publish);
     }
   });
 

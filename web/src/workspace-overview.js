@@ -44,7 +44,8 @@ export function appendUniqueTasks(items, more) {
 }
 
 export function mergeOverviewSnapshot(previous, fresh) {
-  const unchanged = typeof fresh.snapshotRevision === "string" && fresh.snapshotRevision === previous?.snapshotRevision;
+  const unchanged = typeof fresh.snapshotRevision === "string" && fresh.snapshotRevision === previous?.snapshotRevision &&
+    fresh.workstationUuid === previous.workstationUuid;
   const sections = Object.fromEntries(overviewSections.map(([key]) => {
     const first = fresh.sections[key];
     const existing = previous?.sections[key];
@@ -52,6 +53,46 @@ export function mergeOverviewSnapshot(previous, fresh) {
       ? existing : { ...first, firstCursor: first.nextCursor, pageCount: 1 }];
   }));
   return { ...fresh, sections };
+}
+
+// Overview responses are JSON, with a local Symbol for sidebar request ordering.
+// Compare only the immutable JSON fields. Keep the original snapshots for observations.
+function equalOverviewDisplayItem(previous, fresh) {
+  if (Object.is(previous, fresh)) return true;
+  if (!previous || !fresh || typeof previous !== "object" || typeof fresh !== "object" ||
+      Array.isArray(previous) !== Array.isArray(fresh)) return false;
+  const keys = Object.keys(fresh);
+  return keys.length === Object.keys(previous).length &&
+    keys.every(key => Object.hasOwn(previous, key) && equalOverviewDisplayItem(previous[key], fresh[key]));
+}
+
+export function reuseOverviewDisplaySnapshot(previous, fresh) {
+  const prior = previous?.workstationUuid === fresh.workstationUuid ? previous : undefined;
+  const byTask = new Map();
+  if (prior) {
+    for (const [section] of overviewSections) {
+      for (const item of prior.sections[section].items) {
+        if (!byTask.has(item.taskId)) byTask.set(item.taskId, item);
+      }
+    }
+  }
+  // The sidebar resolves ordering on raw entries before looking up their display objects.
+  const displayByEntry = new Map();
+  const sections = Object.fromEntries(overviewSections.map(([key]) => {
+    const page = fresh.sections[key];
+    const items = page.items.map(item => {
+      // Retained continuation pages still contain the exact immutable raw entries.
+      let display = prior?.displayByEntry.get(item);
+      if (!display) {
+        const cached = byTask.get(item.taskId);
+        display = cached && equalOverviewDisplayItem(cached, item) ? cached : Object.fromEntries(Object.entries(item));
+      }
+      displayByEntry.set(item, display);
+      return display;
+    });
+    return [key, { ...page, items }];
+  }));
+  return { ...fresh, sections, displayByEntry };
 }
 
 export async function readOverviewPages(fresh, previous, depths, readPage) {

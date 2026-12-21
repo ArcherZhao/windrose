@@ -56,6 +56,30 @@ function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onN
   </li>;
 }
 
+async function pumpHistorySearch({ active, desired, dialog, historyQueue, workstationUuid, workstationKey, request, setView, localRelay }) {
+  if (active.current || !desired.current || !dialog.current?.open) return;
+  const job = desired.current;
+  active.current = job;
+  try {
+    const page = await historyQueue(workstationUuid ?? workstationKey, `history:${workstationKey}`,
+      () => dialog.current?.open && desired.current === job ? request("/api/task-history/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: job.body,
+      }) : undefined);
+    if (page === undefined) return;
+    if (!Array.isArray(page.items)) throw new Error("工作机未返回任务历史。");
+    if (desired.current === job && dialog.current?.open) setView({ status: "ready", page });
+  } catch (error) {
+    if (desired.current === job && dialog.current?.open) {
+      setView({ status: "error", message: searchFailure(error, localRelay), login: !localRelay && error.status === 401 });
+    }
+  } finally {
+    active.current = null;
+    if (desired.current !== job) void pumpHistorySearch({ active, desired, dialog, historyQueue, workstationUuid, workstationKey, request, setView, localRelay });
+  }
+}
+
 export function TaskHistory({ open, onClose, request, localRelay, title, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid }) {
   const dialog = useRef(null);
   const input = useRef(null);
@@ -70,28 +94,8 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
   const [view, setView] = useState({ status: "initial" });
   const [slow, setSlow] = useState(false);
 
-  async function pump() {
-    if (active.current || !desired.current || !dialog.current?.open) return;
-    const job = desired.current;
-    active.current = job;
-    try {
-      const page = await historyQueue(workstationUuid ?? workstationKey, `history:${workstationKey}`,
-        () => dialog.current?.open && desired.current === job ? request("/api/task-history/search", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: job.body,
-        }) : undefined);
-      if (page === undefined) return;
-      if (!Array.isArray(page.items)) throw new Error("工作机未返回任务历史。");
-      if (desired.current === job && dialog.current?.open) setView({ status: "ready", page });
-    } catch (error) {
-      if (desired.current === job && dialog.current?.open) {
-        setView({ status: "error", message: searchFailure(error, localRelay), login: !localRelay && error.status === 401 });
-      }
-    } finally {
-      active.current = null;
-      if (desired.current !== job) void pump();
-    }
+  function pump() {
+    return pumpHistorySearch({ active, desired, dialog, historyQueue, workstationUuid, workstationKey, request, setView, localRelay });
   }
 
   function load(filters, cursor) {
@@ -100,6 +104,13 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
     desired.current = running?.body === body ? running : { body };
     setView({ status: "loading" });
     void pump();
+  }
+
+  function firstPage(filters, range = dateRange(days)) {
+    const next = { ...filters, ...range };
+    setCriteria(next);
+    setCursors([undefined]);
+    load(next);
   }
 
   useLayoutEffect(() => {
@@ -130,13 +141,6 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
   useLayoutEffect(() => {
     if (view.status === "ready") list.current.scrollTop = 0;
   }, [view]);
-
-  function firstPage(filters, range = dateRange(days)) {
-    const next = { ...filters, ...range };
-    setCriteria(next);
-    setCursors([undefined]);
-    load(next);
-  }
 
   function changeFilter(name, value) {
     firstPage({ ...criteria, [name]: value || undefined });
@@ -171,6 +175,7 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
   }
 
   const page = view.status === "ready" ? view.page : null;
+  const nextCursor = page?.nextCursor;
   return <dialog ref={dialog} className="task-history" aria-labelledby={titleId}
     onKeyDown={event => {
       if (event.nativeEvent.isComposing || !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
@@ -229,8 +234,8 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
       <button type="button" className="quiet" disabled={cursors.length === 1 || view.status === "loading"}
         onClick={() => turnPage(cursors.slice(0, -1))}>上一页</button>
       <span className="muted">第 {cursors.length} 页</span>
-      <button type="button" className="quiet" disabled={!page?.nextCursor}
-        onClick={() => turnPage([...cursors, page.nextCursor])}>下一页</button>
+      <button type="button" className="quiet" disabled={!nextCursor}
+        onClick={() => { if (nextCursor) turnPage([...cursors, nextCursor]); }}>下一页</button>
     </footer>
   </dialog>;
 }

@@ -1,0 +1,265 @@
+diff --git a/web/src/main.jsx b/web/src/main.jsx
+index b914f05..3b1b017 100644
+--- a/web/src/main.jsx
++++ b/web/src/main.jsx
+@@ -9,16 +9,16 @@ import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle, toggle
+ import { ArchivedTasks } from "./archived-tasks.jsx";
+ import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
+ import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
+-import { TaskListRow } from "./task-list-row.jsx";
++import { OverviewTaskNavigation, sidebarRecentTasks } from "./overview-sidebar.jsx";
+ import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
+ import { instructionLimit } from "./composer-draft.js";
+ import { matchesShortcut, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
+ import { SidebarResize } from "./sidebar-resize.jsx";
+-import { PinnedSidebarTasks, useSidebarTaskPins } from "./sidebar-task-pins.jsx";
++import { useSidebarTaskPins } from "./sidebar-task-pins.jsx";
+ import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
+-import { compareSidebarObservations, mergeSidebarRows, nextSidebarRequest, sidebarObservation } from "./sidebar-task-order.js";
++import { compareSidebarObservations, nextSidebarRequest, sidebarObservation } from "./sidebar-task-order.js";
+ import { WorkspaceOverview } from "./workspace-overview.jsx";
+-import { createHistoryRequestQueue, equalOverviewDisplayItem } from "./workspace-overview.js";
++import { createHistoryRequestQueue } from "./workspace-overview.js";
+ import "./registry.css";
+ import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
+ import { pwaRuntime } from "./pwa-runtime.js";
+@@ -26,97 +26,19 @@ import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.
+ import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryState, workstationScope, workspaceFromHistory } from "./workstation-scope.js";
+ import { WorkspaceContext } from "./workspace-context.js";
+ import { createWorkspaceClient } from "./workspace-client.js";
+-import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyFromLocation, historyLabel, matchesSidebarTask,
+-  newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, TaskStatusIndicator, uuidPattern, WorkstationPicker,
++import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyFromLocation, historyLabel,
++  newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, uuidPattern, WorkstationPicker,
+   workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
+ import { WorkstationPage } from "./workstation-page.jsx";
+ import { WorkspaceNotice } from "./workspace-notice.jsx";
+
+-const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
+-
+-// Event handlers attached to memoized rows must use the latest committed workspace state.
++// Keep row handlers stable while reading the latest committed permissions and task state.
+ function useCommittedCallback(callback) {
+   const latest = useRef(callback);
+   useLayoutEffect(() => { latest.current = callback; }, [callback]);
+   return useCallback((...args) => latest.current(...args), []);
+ }
+
+-const OverviewSidebarRow = React.memo(function OverviewSidebarRow({
+-  workstation, item, statusPending, title, taskTitle, anchor, href, pinId, pinned, archiveUuid, archiveBusy, archiveOpen,
+-  onOpenTask, onArchive, onArchiveOpenChange, onTogglePin,
+-}) {
+-  return <TaskListRow title={title} pinId={pinId} pinned={pinned}
+-    canArchive={statusPending ? undefined : item.canArchive} busy={archiveBusy} open={archiveOpen}
+-    onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
+-    onOpenChange={expanded => onArchiveOpenChange("sidebar", workstation.key, archiveUuid, item.taskId, expanded)}
+-    onTogglePin={event => onTogglePin(workstation.key, item.taskId, event)}
+-    href={href}
+-    onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
+-    <span className="task-link-title">{taskTitle}</span>
+-    {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
+-    {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
+-  </TaskListRow>;
+-}, (previous, next) => equalOverviewDisplayItem(previous.item, next.item) &&
+-  Object.keys(next).every(key => key === "item" || Object.is(previous[key], next[key])));
+-
+-function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask,
+-  taskSearch, archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin }) {
+-  const pinnedRows = new Map();
+-  const groups = workstations.map(workstation => {
+-    const snapshot = snapshots.get(workstation.key);
+-    if (!snapshot) return null;
+-    const { projects: projectList, tools } = snapshot;
+-    const summaries = pinnedSummaries.get(workstation.key);
+-    const pinned = summaries?.uuid === snapshot.workstationUuid ? summaries : undefined;
+-    const cached = [...(pinned?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstation.key, id));
+-    const rows = mergeSidebarRows(sidebarRecentTasks(snapshot), cached, getLifecycleFacts(snapshot.workstationUuid));
+-    const projects = new Map();
+-    for (const { entry, stale, statusPending } of rows.values()) {
+-      const item = entry.assignmentId !== undefined ? { ...entry, pinnedSummaryStale: stale } : {
+-        ...entry,
+-        projectName: projectList?.find(project => project.id === entry.projectId)?.name,
+-        toolId: entry.latestToolId,
+-        toolName: tools?.find(tool => tool.id === entry.latestToolId)?.name ?? entry.latestToolId,
+-        assignmentId: entry.latestAssignmentId,
+-        state: entry.latestCancelledAt ? "cancelled" : entry.latestState,
+-        updatedAt: entry.latestFinishedAt,
+-        pinnedSummaryStale: stale,
+-      };
+-      const project = item.projectName ?? item.projectId;
+-      const tool = statusPending ? "" : item.toolName ?? item.toolId;
+-      if (!matchesSidebarTask(taskSearch, item, project, tool)) continue;
+-      const pin = taskPins.row(workstation.key, item.taskId);
+-      const anchor = statusPending ? "" : item.resultId ? `result-${item.resultId}`
+-        : item.assignmentId ? `assignment-${item.assignmentId}` : "";
+-      const taskTitle = taskDisplayTitle(item);
+-      const label = pin.pinned ? `${taskTitle} · ${project} · ${workstation.name}` : taskTitle;
+-      const title = stale ? `${label} · 状态待刷新` : label;
+-      const row = <OverviewSidebarRow key={pin.pinId} pinId={pin.pinId} pinned={pin.pinned}
+-        {...{ workstation, item, statusPending, title, taskTitle, anchor, onOpenTask, onArchive, onArchiveOpenChange, onTogglePin }}
+-        {...archiveState("sidebar", workstation, item, snapshot.workstationUuid)}
+-        href={taskHref(workstation.key, item.taskId, anchor)} />;
+-      if (pin.pinned) pinnedRows.set(pin.pinId, row);
+-      else {
+-        if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, rows: [] });
+-        projects.get(item.projectId).rows.push(row);
+-      }
+-    }
+-    if (!projects.size) return null;
+-    return <section key={workstation.key} className="sidebar-machine-group">
+-      <h2 className="sidebar-machine-heading">{workstation.name}</h2>
+-      {[...projects].map(([id, project]) => <section key={id} className="task-group">
+-        <h3 className="group-heading">{project.name}</h3>
+-        {project.rows}
+-      </section>)}
+-    </section>;
+-  });
+-  return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
+-    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && !pinnedRows.size && <p className="muted">没有匹配的任务</p>}
+-    <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
+-    {groups}
+-  </nav>;
+-}
+-
+ function OverviewPendingShortcuts({ source, onOpen }) {
+   const { client, name } = source;
+   const [commands, setCommands] = useState(client.pendingCommands);
+diff --git a/web/src/overview-sidebar.jsx b/web/src/overview-sidebar.jsx
+new file mode 100644
+index 0000000..0f834fd
+--- /dev/null
++++ b/web/src/overview-sidebar.jsx
+@@ -0,0 +1,82 @@
++import React from "react";
++import { TaskListRow } from "./task-list-row.jsx";
++import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
++import { mergeSidebarRows } from "./sidebar-task-order.js";
++import { followLink, matchesSidebarTask, taskDisplayTitle, TaskStatusIndicator } from "./workspace-navigation.jsx";
++
++export const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
++
++function OverviewSidebarRow({
++  workstation, item, statusPending, title, taskTitle, anchor, href, pinId, pinned, archiveUuid, archiveBusy, archiveOpen,
++  onOpenTask, onArchive, onArchiveOpenChange, onTogglePin,
++}) {
++  return <TaskListRow title={title} pinId={pinId} pinned={pinned}
++    canArchive={statusPending ? undefined : item.canArchive} busy={archiveBusy} open={archiveOpen}
++    onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
++    onOpenChange={expanded => onArchiveOpenChange("sidebar", workstation.key, archiveUuid, item.taskId, expanded)}
++    onTogglePin={event => onTogglePin(workstation.key, item.taskId, event)}
++    href={href}
++    onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
++    <span className="task-link-title">{taskTitle}</span>
++    {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
++    {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
++  </TaskListRow>;
++}
++
++export function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask,
++  taskSearch, archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin }) {
++  const pinnedRows = new Map();
++  const groups = workstations.map(workstation => {
++    const snapshot = snapshots.get(workstation.key);
++    if (!snapshot) return null;
++    const { projects: projectList, tools } = snapshot;
++    const summaries = pinnedSummaries.get(workstation.key);
++    const pinned = summaries?.uuid === snapshot.workstationUuid ? summaries : undefined;
++    const cached = [...(pinned?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstation.key, id));
++    const rows = mergeSidebarRows(sidebarRecentTasks(snapshot), cached, getLifecycleFacts(snapshot.workstationUuid));
++    const projects = new Map();
++    for (const { entry, stale, statusPending } of rows.values()) {
++      const item = entry.assignmentId !== undefined ? (entry.pinnedSummaryStale === stale ? entry : { ...entry, pinnedSummaryStale: stale }) : {
++        ...entry,
++        projectName: projectList?.find(project => project.id === entry.projectId)?.name,
++        toolId: entry.latestToolId,
++        toolName: tools?.find(tool => tool.id === entry.latestToolId)?.name ?? entry.latestToolId,
++        assignmentId: entry.latestAssignmentId,
++        state: entry.latestCancelledAt ? "cancelled" : entry.latestState,
++        updatedAt: entry.latestFinishedAt,
++        pinnedSummaryStale: stale,
++      };
++      const project = item.projectName ?? item.projectId;
++      const tool = statusPending ? "" : item.toolName ?? item.toolId;
++      if (!matchesSidebarTask(taskSearch, item, project, tool)) continue;
++      const pin = taskPins.row(workstation.key, item.taskId);
++      const anchor = statusPending ? "" : item.resultId ? `result-${item.resultId}`
++        : item.assignmentId ? `assignment-${item.assignmentId}` : "";
++      const taskTitle = taskDisplayTitle(item);
++      const label = pin.pinned ? `${taskTitle} · ${project} · ${workstation.name}` : taskTitle;
++      const title = stale ? `${label} · 状态待刷新` : label;
++      const row = <OverviewSidebarRow key={pin.pinId} pinId={pin.pinId} pinned={pin.pinned}
++        {...{ workstation, item, statusPending, title, taskTitle, anchor, onOpenTask, onArchive, onArchiveOpenChange, onTogglePin }}
++        {...archiveState("sidebar", workstation, item, snapshot.workstationUuid)}
++        href={taskHref(workstation.key, item.taskId, anchor)} />;
++      if (pin.pinned) pinnedRows.set(pin.pinId, row);
++      else {
++        if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, rows: [] });
++        projects.get(item.projectId).rows.push(row);
++      }
++    }
++    if (!projects.size) return null;
++    return <section key={workstation.key} className="sidebar-machine-group">
++      <h2 className="sidebar-machine-heading">{workstation.name}</h2>
++      {[...projects].map(([id, project]) => <section key={id} className="task-group">
++        <h3 className="group-heading">{project.name}</h3>
++        {project.rows}
++      </section>)}
++    </section>;
++  });
++  return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
++    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && !pinnedRows.size && <p className="muted">没有匹配的任务</p>}
++    <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
++    {groups}
++  </nav>;
++}
+diff --git a/web/src/workspace-overview.js b/web/src/workspace-overview.js
+index 88390ea..5f6cfc6 100644
+--- a/web/src/workspace-overview.js
++++ b/web/src/workspace-overview.js
+@@ -56,7 +56,7 @@ export function mergeOverviewSnapshot(previous, fresh) {
+
+ // Overview responses are JSON, with a local Symbol for sidebar request ordering.
+ // Compare only the immutable JSON fields. Keep the original snapshots for observations.
+-export function equalOverviewDisplayItem(previous, fresh) {
++function equalOverviewDisplayItem(previous, fresh) {
+   if (Object.is(previous, fresh)) return true;
+   if (!previous || !fresh || typeof previous !== "object" || typeof fresh !== "object" ||
+       Array.isArray(previous) !== Array.isArray(fresh)) return false;
+diff --git a/web/src/workspace-overview.jsx b/web/src/workspace-overview.jsx
+index bf396ed..fd4fe7f 100644
+--- a/web/src/workspace-overview.jsx
++++ b/web/src/workspace-overview.jsx
+@@ -340,8 +340,6 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, cur
+   </li>;
+ }
+
+-const OverviewTaskCard = React.memo(TaskCard);
+-
+ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
+   const { hit } = item;
+   const state = item.latestCancelledAt ? "cancelled" : item.latestState;
+@@ -778,7 +776,7 @@ export function WorkspaceOverview({
+             {rows.map(({ key: rowKey, ...row }) => {
+               const record = status.get(row.workstation.key);
+               const staleAt = record?.state === "busy" ? record.snapshot.snapshotAt : undefined;
+-              return <OverviewTaskCard key={rowKey} {...row}
++              return <TaskCard key={rowKey} {...row}
+                 {...archiveState("card", row.workstation, row.item, record.snapshot.workstationUuid)}
+                 {...{ open, taskHref, staleAt, currentDay, onArchive, onArchiveOpenChange }} />;
+             })}
+diff --git a/web/vite.config.js b/web/vite.config.js
+index f062779..ea8dfe0 100644
+--- a/web/vite.config.js
++++ b/web/vite.config.js
+@@ -3,9 +3,9 @@ import tailwindcss from "@tailwindcss/vite";
+ import babel from "@rolldown/plugin-babel";
+ import react, { reactCompilerPreset } from "@vitejs/plugin-react";
+
+-// Start with the overview and its shared task row. Keep the rest of the
++// Start with the overview, its sidebar and shared task row. Keep the rest of the
+ // workbench outside the compiler until it has its own regression coverage.
+-const overviewFiles = /\/web\/src\/(?:workspace-overview|task-list-row)\.jsx$/;
++const overviewFiles = /\/web\/src\/(?:workspace-overview|overview-sidebar|task-list-row)\.jsx$/;
+
+ export function createWorkbenchConfig({
+   compiler = process.env.WINDROSE_REACT_COMPILER !== "0",

@@ -154,6 +154,29 @@ export function ComposerReviewControl({ projectId, workstationUuid, defaults, to
   </>;
 }
 
+async function requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus, assignmentId, send, isMounted }) {
+  if (selection.modelId || selection.reasoningEffort) {
+    const { modelId } = reviewSettingDefaults(defaults, selection);
+    const { baseQuery, query } = reviewCatalogQueries(projectId, modelId, selection);
+    // A 422 refreshes the base catalogue. A transport failure supplies no new evidence.
+    await modelCatalogs.load(api, workstationUuid, baseQuery, query,
+      { recoverWith: query !== baseQuery ? baseQuery : undefined }).catch(error => {
+      if (error.errorCode === "WORKSTATION_IDENTITY_CHANGED") throw error;
+    });
+    if (!isMounted()) return;
+    if (reviewSettingsInvalid(selection, modelCatalogs.get(workstationUuid, query)?.data,
+      modelCatalogs.getModelEvidence(workstationUuid, baseQuery)?.data)) {
+      return { message: invalidReviewSettings };
+    }
+  }
+  return await send(assignmentId, "review", {
+    toolId: selection.toolId,
+    modelId: selection.modelId?.trim() || undefined,
+    reasoningEffort: selection.reasoningEffort?.trim() || undefined,
+    instruction: focus || undefined,
+  }, "独立审稿");
+}
+
 export function ManualReview({ projectId, workstationUuid, defaults, tools, preference, item, disabled, send }) {
   const [open, setOpen] = useState(false);
   const [override, setOverride] = useState(null);
@@ -179,37 +202,17 @@ export function ManualReview({ projectId, workstationUuid, defaults, tools, pref
     if (requesting.current) return;
     requesting.current = true;
     setError("");
-    try {
-      if (selection.modelId || selection.reasoningEffort) {
-        const { modelId } = reviewSettingDefaults(defaults, selection);
-        const { baseQuery, query } = reviewCatalogQueries(projectId, modelId, selection);
-        // A 422 refreshes the base catalogue. A transport failure supplies no new evidence.
-        await modelCatalogs.load(api, workstationUuid, baseQuery, query,
-          { recoverWith: query !== baseQuery ? baseQuery : undefined }).catch(error => {
-          if (error.errorCode === "WORKSTATION_IDENTITY_CHANGED") throw error;
-        });
-        if (!mounted.current) return;
-        if (reviewSettingsInvalid(selection, modelCatalogs.get(workstationUuid, query)?.data,
-          modelCatalogs.getModelEvidence(workstationUuid, baseQuery)?.data)) {
-          setError(invalidReviewSettings);
-          return;
-        }
-      }
-      const result = await send(item.assignmentId, "review", {
-        toolId: selection.toolId,
-        modelId: selection.modelId?.trim() || undefined,
-        reasoningEffort: selection.reasoningEffort?.trim() || undefined,
-        instruction: focus || undefined,
-      }, "独立审稿");
+    await requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus,
+      assignmentId: item.assignmentId, send, isMounted: () => mounted.current }).then(result => {
       if (result === "settled") {
         setOpen(false);
         setInstruction("");
       } else if (result?.message) setError(result.message);
-    } catch (error) {
+    }, error => {
       if (mounted.current) setError(error.message ?? "无法验证审稿设置。");
-    } finally {
+    }).finally(() => {
       requesting.current = false;
-    }
+    });
   }
   return <>
     <ReplyAction icon={ScanSearch} label="审稿" text="审稿" disabled={disabled || !canReview}

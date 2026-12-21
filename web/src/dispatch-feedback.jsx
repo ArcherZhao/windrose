@@ -93,6 +93,28 @@ const approvalScopeLabels = {
   reject: "拒绝",
 };
 
+// A failed transport can still have an idempotent command receipt.
+async function sendFeedbackReply(api, assignmentId, requestId, kind, key, body) {
+  const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === requestId;
+  try {
+    const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/${kind}/${encodeURIComponent(requestId)}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+    });
+    return { phase: received(receipt) ? "accepted" : "unknown" };
+  } catch (error) {
+    if (error.status === 409 || error.status === 410) return { phase: "ended" };
+    if (error.status === 429) return { phase: "unknown" };
+    if (error.status >= 400 && error.status < 500) return { phase: "rejected", error };
+    try {
+      const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
+      return { phase: received(receipt) ? "accepted" : "unknown" };
+    } catch {
+      return { phase: "unknown" };
+    }
+  }
+}
+
 function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publicHref, onUpdate }) {
   const [phase, setPhase] = useState("ready");
   const answering = useRef(false);
@@ -115,29 +137,12 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
     const { key, body } = attempt.current;
     answering.current = true;
     setPhase("sending");
-    const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === approval.requestId;
-    try {
-      const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/approvals/${encodeURIComponent(approval.requestId)}`, {
-        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
-        body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
-      });
-      setPhase(received(receipt) ? "accepted" : "unknown");
-    } catch (error) {
-      if (error.status === 409 || error.status === 410) setPhase("ended");
-      else if (error.status === 429) setPhase("unknown");
-      else if (error.status >= 400 && error.status < 500) setPhase("rejected");
-      else {
-        try {
-          const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
-          setPhase(received(receipt) ? "accepted" : "unknown");
-        } catch {
-          setPhase("unknown");
-        }
-      }
-    } finally {
+    await sendFeedbackReply(api, assignmentId, approval.requestId, "approvals", key, body).then(result => {
+      setPhase(result.phase);
+    }).finally(() => {
       answering.current = false;
       onUpdate();
-    }
+    });
   }
 
   const heading = approval.kind === "plan" ? "计划审批" : "等待审批";
@@ -260,32 +265,16 @@ function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate
     const { key, body } = attempt.current;
     answering.current = true;
     setPhase("sending");
-    const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === elicitation.requestId;
-    try {
-      const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/elicitations/${encodeURIComponent(elicitation.requestId)}`, {
-        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
-        body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
-      });
-      setPhase(received(receipt) ? "accepted" : "unknown");
-    } catch (error) {
-      if (error.status === 409 || error.status === 410) setPhase("ended");
-      else if (error.status === 429) setPhase("unknown");
-      else if (error.status >= 400 && error.status < 500) {
+    await sendFeedbackReply(api, assignmentId, elicitation.requestId, "elicitations", key, body).then(result => {
+      if (result.phase === "rejected") {
         attempt.current = null;
-        setErrorText(error.message || "表单校验未通过");
+        setErrorText(result.error.message || "表单校验未通过");
         setPhase("ready");
-      } else {
-        try {
-          const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
-          setPhase(received(receipt) ? "accepted" : "unknown");
-        } catch {
-          setPhase("unknown");
-        }
-      }
-    } finally {
+      } else setPhase(result.phase);
+    }).finally(() => {
       answering.current = false;
       onUpdate();
-    }
+    });
   }
 
   return <section className="notice" aria-label="等待表单回复">
@@ -375,6 +364,26 @@ export function DispatchElicitation({ store, taskId, assignmentId, running, api,
   return <ElicitationRequest key={elicitation.requestId} {...{ elicitation, feedback, api, assignmentId, onUpdate }} />;
 }
 
+async function sendSteerCommand(api, assignmentId, instruction) {
+  const unknown = "纠偏结果未知，已停止自动重发，请先观察当前轮次输出。";
+  try {
+    const result = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+      body: JSON.stringify({ instruction }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (result?.outcome === "injected") return { accepted: true, tone: "status", message: "已注入当前轮次。" };
+    if (result?.outcome === "queued") {
+      return { accepted: true, tone: "status", message: "当前轮次暂不能直接注入，已排队等待本轮结束后执行。" };
+    }
+    return { tone: "alert", message: unknown };
+  } catch (error) {
+    const uncertain = error.errorCode === "STEER_OUTCOME_UNKNOWN" || !error.status || error.status >= 500;
+    return { tone: "alert", message: uncertain ? unknown : error.message || "发送中途纠偏失败。" };
+  }
+}
+
 export function DispatchSteer({ store, taskId, assignmentId, running, api, onUpdate }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
   const [text, setText] = useState("");
@@ -391,37 +400,14 @@ export function DispatchSteer({ store, taskId, assignmentId, running, api, onUpd
     setSending(true);
     setStatusMessage("");
     setStatusTone("status");
-    try {
-      const result = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
-        body: JSON.stringify({ instruction }),
-        signal: AbortSignal.timeout(20000),
-      });
-      if (result?.outcome === "injected") {
-        setText("");
-        setStatusTone("status");
-        setStatusMessage("已注入当前轮次。");
-      } else if (result?.outcome === "queued") {
-        setText("");
-        setStatusTone("status");
-        setStatusMessage("当前轮次暂不能直接注入，已排队等待本轮结束后执行。");
-      } else {
-        setStatusTone("alert");
-        setStatusMessage("纠偏结果未知，已停止自动重发，请先观察当前轮次输出。");
-      }
-    } catch (error) {
-      if (error.errorCode === "STEER_OUTCOME_UNKNOWN" || !error.status || error.status >= 500) {
-        setStatusTone("alert");
-        setStatusMessage("纠偏结果未知，已停止自动重发，请先观察当前轮次输出。");
-      } else {
-        setStatusTone("alert");
-        setStatusMessage(error.message || "发送中途纠偏失败。");
-      }
-    } finally {
+    await sendSteerCommand(api, assignmentId, instruction).then(({ accepted, message, tone }) => {
+      if (accepted) setText("");
+      setStatusTone(tone);
+      setStatusMessage(message);
+    }).finally(() => {
       setSending(false);
       onUpdate?.();
-    }
+    });
   }
 
   if (!canSteer) {

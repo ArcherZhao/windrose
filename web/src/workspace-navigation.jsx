@@ -1,4 +1,5 @@
-import React, { useSyncExternalStore } from "react";
+import React, { createContext, useContext, useState, useSyncExternalStore } from "react";
+import Search from "lucide-react/icons/search";
 import { shortcutAria, shortcuts } from "./keyboard-shortcuts.js";
 import { statusNames } from "./task-status.js";
 import { canRestoreCommand } from "./pending-commands.js";
@@ -16,6 +17,28 @@ export function historyFromLocation() {
 export const overviewLink = "/";
 export const chooseWorkstationLink = "/?new=choose";
 export const newTaskKeyshortcuts = shortcutAria(shortcuts.newTask);
+
+const SidebarFilterContext = createContext(null);
+
+export function SidebarFilterProvider({ children }) {
+  const [filter, setFilter] = useState("");
+  const value = React.useMemo(() => ({ filter, setFilter }), [filter]);
+  return <SidebarFilterContext.Provider value={value}>{children}</SidebarFilterContext.Provider>;
+}
+
+export function useSidebarTaskSearch() {
+  return useContext(SidebarFilterContext).filter.trim().toLocaleLowerCase();
+}
+
+export function SidebarTaskFilter() {
+  const { filter, setFilter } = useContext(SidebarFilterContext);
+  return <label className="task-search">
+    <span className="sr-only">筛选最近任务</span>
+    <Search className="search-mark" size={14} aria-hidden="true" />
+    <input type="search" value={filter} onChange={event => setFilter(event.target.value)}
+      placeholder="筛选最近任务" />
+  </label>;
+}
 
 export function workspaceView(gateway = false) {
   const query = new URLSearchParams(location.search);

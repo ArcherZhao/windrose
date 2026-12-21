@@ -171,6 +171,26 @@ function NativeManagement({ toolId }) {
   </section>;
 }
 
+async function readToolStatus({ projectId, toolId, manualRefresh, setSnapshot, setError, setRefreshing }, read, signal) {
+  try {
+    const query = new URLSearchParams({ projectId });
+    if (manualRefresh.current) {
+      query.set("refresh", "1");
+      manualRefresh.current = false;
+    }
+    const data = await read(`/api/tools/${encodeURIComponent(toolId)}/status?${query}`);
+    if (!signal.aborted) {
+      setSnapshot(data);
+      setError("");
+    }
+  } catch (failure) {
+    if (!signal.aborted) setError(failure.message);
+  } finally {
+    if (!signal.aborted) setRefreshing(false);
+  }
+  return 60_000;
+}
+
 function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState("");
@@ -180,25 +200,7 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
 
   useEffect(() => {
     setRefreshing(true);
-    return poll(async (read, signal) => {
-      try {
-        const query = new URLSearchParams({ projectId });
-        if (manualRefresh.current) {
-          query.set("refresh", "1");
-          manualRefresh.current = false;
-        }
-        const data = await read(`/api/tools/${encodeURIComponent(tool.id)}/status?${query}`);
-        if (!signal.aborted) {
-          setSnapshot(data);
-          setError("");
-        }
-      } catch (failure) {
-        if (!signal.aborted) setError(failure.message);
-      } finally {
-        if (!signal.aborted) setRefreshing(false);
-      }
-      return 60_000;
-    });
+    return poll((read, signal) => readToolStatus({ projectId, toolId: tool.id, manualRefresh, setSnapshot, setError, setRefreshing }, read, signal));
   }, [projectId, tool.id, attempt, reload, poll]);
 
   return <>

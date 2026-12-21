@@ -1,0 +1,2794 @@
+diff --git a/web/src/archived-tasks.jsx b/web/src/archived-tasks.jsx
+index ef69304..0d42444 100644
+--- a/web/src/archived-tasks.jsx
++++ b/web/src/archived-tasks.jsx
+@@ -2,6 +2,27 @@ import { expectedWorkstationHeader } from "./memory-client.js";
+ import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+ import { taskDisplayTitle } from "./workspace-navigation.jsx";
+ 
++async function loadArchivedPage({ historyQueue, workstationUuid, titleId, request, cursor, isCurrent, setCursors, list, setView }) {
++  try {
++    const page = await historyQueue(workstationUuid, titleId, () => isCurrent()
++      ? request("/api/task-history/search", {
++        method: "POST",
++        headers: { "Content-Type": "application/json", [expectedWorkstationHeader]: workstationUuid },
++        body: JSON.stringify({ query: "", lifecycle: "archived", cursor }),
++      }) : undefined);
++    if (!isCurrent() || page === undefined) return;
++    if (!Array.isArray(page.items)) throw new Error("工作机未返回归档任务。");
++    if (!page.items.length && cursor !== undefined) {
++      setCursors(values => values.slice(0, -1));
++      return;
++    }
++    list.current.scrollTop = 0;
++    setView({ status: "ready", page });
++  } catch (error) {
++    if (isCurrent()) setView({ status: "error", message: error.message });
++  }
++}
++
+ export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback, workstationPicker, workstationUuid, historyQueue }) {
+   const dialog = useRef(null);
+   const closeButton = useRef(null);
+@@ -28,31 +49,13 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames,
+     let current = true;
+     if (list.current.contains(document.activeElement)) closeButton.current.focus();
+     setView({ status: "loading" });
+-    async function load() {
+-      try {
+-        const page = await historyQueue(workstationUuid, titleId, () => current
+-          ? request("/api/task-history/search", {
+-            method: "POST",
+-            headers: { "Content-Type": "application/json", [expectedWorkstationHeader]: workstationUuid },
+-            body: JSON.stringify({ query: "", lifecycle: "archived", cursor }),
+-          }) : undefined);
+-        if (!current || page === undefined) return;
+-        if (!Array.isArray(page.items)) throw new Error("工作机未返回归档任务。");
+-        if (!page.items.length && cursor !== undefined) {
+-          setCursors(values => values.slice(0, -1));
+-          return;
+-        }
+-        list.current.scrollTop = 0;
+-        setView({ status: "ready", page });
+-      } catch (error) {
+-        if (current) setView({ status: "error", message: error.message });
+-      }
+-    }
+-    void load();
++    void loadArchivedPage({ historyQueue, workstationUuid, titleId, request, cursor,
++      isCurrent: () => current, setCursors, list, setView });
+     return () => { current = false; };
+   }, [open, request, cursor, revision, retry, workstationUuid, historyQueue]);
+ 
+   const page = view.status === "ready" ? view.page : null;
++  const nextCursor = page?.nextCursor;
+   return <dialog ref={dialog} className="task-history archived-tasks" aria-labelledby={titleId}
+     onCancel={event => { event.preventDefault(); onClose(); }}>
+     <header className="task-history-header">
+@@ -86,8 +89,8 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames,
+       <button type="button" className="quiet" disabled={cursors.length === 1 || view.status === "loading"}
+         onClick={() => setCursors(values => values.slice(0, -1))}>上一页</button>
+       <span className="muted">第 {cursors.length} 页</span>
+-      <button type="button" className="quiet" disabled={!page?.nextCursor}
+-        onClick={() => setCursors(values => [...values, page.nextCursor])}>下一页</button>
++      <button type="button" className="quiet" disabled={!nextCursor}
++        onClick={() => { if (nextCursor) setCursors(values => [...values, nextCursor]); }}>下一页</button>
+     </footer>
+   </dialog>;
+ }
+diff --git a/web/src/composer-input.jsx b/web/src/composer-input.jsx
+index 2eeef88..140da64 100644
+--- a/web/src/composer-input.jsx
++++ b/web/src/composer-input.jsx
+@@ -88,6 +88,14 @@ function useFileSuggestions(api, scope, projectId, workstationUuid, query) {
+   return response?.scope === scope && response?.projectId === projectId && response.query === query ? response : null;
+ }
+ 
++function drawThumbnail(bitmap, context, element, disposed) {
++  try {
++    if (!disposed) context.drawImage(bitmap, (element.width - bitmap.width) / 2, (element.height - bitmap.height) / 2);
++  } finally {
++    bitmap.close();
++  }
++}
++
+ function ImageThumbnail({ image }) {
+   const canvas = useRef(null);
+ 
+@@ -101,11 +109,7 @@ function ImageThumbnail({ image }) {
+     let disposed = false;
+     context.clearRect(0, 0, element.width, element.height);
+     createImageBitmap(image.file, { resizeWidth, resizeHeight }).then(bitmap => {
+-      try {
+-        if (!disposed) context.drawImage(bitmap, (element.width - bitmap.width) / 2, (element.height - bitmap.height) / 2);
+-      } finally {
+-        bitmap.close();
+-      }
++      drawThumbnail(bitmap, context, element, disposed);
+     }).catch(() => { /* A filename remains available if preview cannot be rendered. */ });
+     return () => { disposed = true; };
+   }, [image]);
+diff --git a/web/src/composer-popover.jsx b/web/src/composer-popover.jsx
+index d66a05e..f20e6cc 100644
+--- a/web/src/composer-popover.jsx
++++ b/web/src/composer-popover.jsx
+@@ -8,7 +8,7 @@ const gap = 6;
+ export function ComposerPopover({ anchor, aboveAnchor, children, className = "", id, label, kind, onClose, initialFocus }) {
+   const panel = useRef(null);
+   const dismiss = useRef(onClose);
+-  dismiss.current = onClose;
++  useLayoutEffect(() => { dismiss.current = onClose; }, [onClose]);
+ 
+   useLayoutEffect(() => {
+     const element = panel.current;
+diff --git a/web/src/context-inspector.jsx b/web/src/context-inspector.jsx
+index 2954e1e..0c616d1 100644
+--- a/web/src/context-inspector.jsx
++++ b/web/src/context-inspector.jsx
+@@ -32,6 +32,15 @@ export function contextCapsule(manifest, enabled) {
+   return `上下文 · 静态 ${manifest.staticTokens ?? 0} + 动态 ${dynamic} 条 (${manifest.memoryTokens} tokens)`;
+ }
+ 
++async function findEvidenceWorkstation(access, uuid) {
++  try {
++    const found = await access.findWorkstation(uuid);
++    return found ?? { missing: true };
++  } catch (error) {
++    return { error: error.message };
++  }
++}
++
+ export function MemoryEvidence({ reference, access }) {
+   const [open, setOpen] = useState(false);
+   const [mapping, setMapping] = useState(null);
+@@ -42,12 +51,7 @@ export function MemoryEvidence({ reference, access }) {
+   async function expand(event) {
+     setOpen(event.currentTarget.open);
+     if (!event.currentTarget.open || local || mapping?.api || !uuid || !access?.findWorkstation) return;
+-    try {
+-      const found = await access.findWorkstation(uuid);
+-      setMapping(found ?? { missing: true });
+-    } catch (error) {
+-      setMapping({ error: error.message });
+-    }
++    setMapping(await findEvidenceWorkstation(access, uuid));
+   }
+   return <details className="memory-evidence" onToggle={expand}>
+     <summary><code>{reference}</code></summary>
+diff --git a/web/src/dispatch-feedback.jsx b/web/src/dispatch-feedback.jsx
+index faa82e8..2b32978 100644
+--- a/web/src/dispatch-feedback.jsx
++++ b/web/src/dispatch-feedback.jsx
+@@ -93,6 +93,28 @@ const approvalScopeLabels = {
+   reject: "拒绝",
+ };
+ 
++// A failed transport can still have an idempotent command receipt.
++async function sendFeedbackReply(api, assignmentId, requestId, kind, key, body) {
++  const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === requestId;
++  try {
++    const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/${kind}/${encodeURIComponent(requestId)}`, {
++      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
++      body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
++    });
++    return { phase: received(receipt) ? "accepted" : "unknown" };
++  } catch (error) {
++    if (error.status === 409 || error.status === 410) return { phase: "ended" };
++    if (error.status === 429) return { phase: "unknown" };
++    if (error.status >= 400 && error.status < 500) return { phase: "rejected", error };
++    try {
++      const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
++      return { phase: received(receipt) ? "accepted" : "unknown" };
++    } catch {
++      return { phase: "unknown" };
++    }
++  }
++}
++
+ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publicHref, onUpdate }) {
+   const [phase, setPhase] = useState("ready");
+   const answering = useRef(false);
+@@ -115,29 +137,12 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
+     const { key, body } = attempt.current;
+     answering.current = true;
+     setPhase("sending");
+-    const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === approval.requestId;
+-    try {
+-      const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/approvals/${encodeURIComponent(approval.requestId)}`, {
+-        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+-        body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+-      });
+-      setPhase(received(receipt) ? "accepted" : "unknown");
+-    } catch (error) {
+-      if (error.status === 409 || error.status === 410) setPhase("ended");
+-      else if (error.status === 429) setPhase("unknown");
+-      else if (error.status >= 400 && error.status < 500) setPhase("rejected");
+-      else {
+-        try {
+-          const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
+-          setPhase(received(receipt) ? "accepted" : "unknown");
+-        } catch {
+-          setPhase("unknown");
+-        }
+-      }
+-    } finally {
++    await sendFeedbackReply(api, assignmentId, approval.requestId, "approvals", key, body).then(result => {
++      setPhase(result.phase);
++    }).finally(() => {
+       answering.current = false;
+       onUpdate();
+-    }
++    });
+   }
+ 
+   const heading = approval.kind === "plan" ? "计划审批" : "等待审批";
+@@ -260,32 +265,16 @@ function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate
+     const { key, body } = attempt.current;
+     answering.current = true;
+     setPhase("sending");
+-    const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === elicitation.requestId;
+-    try {
+-      const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/elicitations/${encodeURIComponent(elicitation.requestId)}`, {
+-        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+-        body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
+-      });
+-      setPhase(received(receipt) ? "accepted" : "unknown");
+-    } catch (error) {
+-      if (error.status === 409 || error.status === 410) setPhase("ended");
+-      else if (error.status === 429) setPhase("unknown");
+-      else if (error.status >= 400 && error.status < 500) {
++    await sendFeedbackReply(api, assignmentId, elicitation.requestId, "elicitations", key, body).then(result => {
++      if (result.phase === "rejected") {
+         attempt.current = null;
+-        setErrorText(error.message || "表单校验未通过");
++        setErrorText(result.error.message || "表单校验未通过");
+         setPhase("ready");
+-      } else {
+-        try {
+-          const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
+-          setPhase(received(receipt) ? "accepted" : "unknown");
+-        } catch {
+-          setPhase("unknown");
+-        }
+-      }
+-    } finally {
++      } else setPhase(result.phase);
++    }).finally(() => {
+       answering.current = false;
+       onUpdate();
+-    }
++    });
+   }
+ 
+   return <section className="notice" aria-label="等待表单回复">
+@@ -375,6 +364,26 @@ export function DispatchElicitation({ store, taskId, assignmentId, running, api,
+   return <ElicitationRequest key={elicitation.requestId} {...{ elicitation, feedback, api, assignmentId, onUpdate }} />;
+ }
+ 
++async function sendSteerCommand(api, assignmentId, instruction) {
++  const unknown = "纠偏结果未知，已停止自动重发，请先观察当前轮次输出。";
++  try {
++    const result = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
++      method: "POST",
++      headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
++      body: JSON.stringify({ instruction }),
++      signal: AbortSignal.timeout(20000),
++    });
++    if (result?.outcome === "injected") return { accepted: true, tone: "status", message: "已注入当前轮次。" };
++    if (result?.outcome === "queued") {
++      return { accepted: true, tone: "status", message: "当前轮次暂不能直接注入，已排队等待本轮结束后执行。" };
++    }
++    return { tone: "alert", message: unknown };
++  } catch (error) {
++    const uncertain = error.errorCode === "STEER_OUTCOME_UNKNOWN" || !error.status || error.status >= 500;
++    return { tone: "alert", message: uncertain ? unknown : error.message || "发送中途纠偏失败。" };
++  }
++}
++
+ export function DispatchSteer({ store, taskId, assignmentId, running, api, onUpdate }) {
+   const feedback = useDispatchFeedback(store, taskId, assignmentId);
+   const [text, setText] = useState("");
+@@ -391,37 +400,14 @@ export function DispatchSteer({ store, taskId, assignmentId, running, api, onUpd
+     setSending(true);
+     setStatusMessage("");
+     setStatusTone("status");
+-    try {
+-      const result = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
+-        method: "POST",
+-        headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+-        body: JSON.stringify({ instruction }),
+-        signal: AbortSignal.timeout(20000),
+-      });
+-      if (result?.outcome === "injected") {
+-        setText("");
+-        setStatusTone("status");
+-        setStatusMessage("已注入当前轮次。");
+-      } else if (result?.outcome === "queued") {
+-        setText("");
+-        setStatusTone("status");
+-        setStatusMessage("当前轮次暂不能直接注入，已排队等待本轮结束后执行。");
+-      } else {
+-        setStatusTone("alert");
+-        setStatusMessage("纠偏结果未知，已停止自动重发，请先观察当前轮次输出。");
+-      }
+-    } catch (error) {
+-      if (error.errorCode === "STEER_OUTCOME_UNKNOWN" || !error.status || error.status >= 500) {
+-        setStatusTone("alert");
+-        setStatusMessage("纠偏结果未知，已停止自动重发，请先观察当前轮次输出。");
+-      } else {
+-        setStatusTone("alert");
+-        setStatusMessage(error.message || "发送中途纠偏失败。");
+-      }
+-    } finally {
++    await sendSteerCommand(api, assignmentId, instruction).then(({ accepted, message, tone }) => {
++      if (accepted) setText("");
++      setStatusTone(tone);
++      setStatusMessage(message);
++    }).finally(() => {
+       setSending(false);
+       onUpdate?.();
+-    }
++    });
+   }
+ 
+   if (!canSteer) {
+diff --git a/web/src/dispatch-model-picker.jsx b/web/src/dispatch-model-picker.jsx
+index 37dd727..7110922 100644
+--- a/web/src/dispatch-model-picker.jsx
++++ b/web/src/dispatch-model-picker.jsx
+@@ -53,6 +53,19 @@ function ReasoningOptions({ option, value, defaultLabel, observedValue, disabled
+   </fieldset>;
+ }
+ 
++async function readSessionTelemetry(read, signal, remoteQuery, taskVersion, setRemote) {
++  try {
++    const snapshot = await read(`/api/sessions/telemetry?${remoteQuery}`);
++    if (!signal.aborted) setRemote({ ...snapshot, query: remoteQuery, taskVersion, checkedVersion: taskVersion });
++    return ["queued", "starting", "running"].includes(snapshot.state) ? 2000 : 12000;
++  } catch {
++    if (!signal.aborted) setRemote(previous => previous?.query === remoteQuery
++      ? { ...previous, checkedVersion: taskVersion, checkFailed: true }
++      : { query: remoteQuery, checkedVersion: taskVersion, checkFailed: true });
++  }
++  return 12000;
++}
++
+ function useComposerTelemetry({ feedbackStore, task, toolId, sessionId, pendingAssignmentId, projectId,
+   canReadSessionTelemetry, pollWhileVisible, subscribe }) {
+   const assignments = task?.assignments;
+@@ -71,16 +84,7 @@ function useComposerTelemetry({ feedbackStore, task, toolId, sessionId, pendingA
+   useEffect(() => {
+     if (!remoteQuery) return;
+     const stop = pollWhileVisible(async (read, signal) => {
+-      try {
+-        const snapshot = await read(`/api/sessions/telemetry?${remoteQuery}`);
+-        if (!signal.aborted) setRemote({ ...snapshot, query: remoteQuery, taskVersion, checkedVersion: taskVersion });
+-        return ["queued", "starting", "running"].includes(snapshot.state) ? 2000 : 12000;
+-      } catch {
+-        if (!signal.aborted) setRemote(previous => previous?.query === remoteQuery
+-          ? { ...previous, checkedVersion: taskVersion, checkFailed: true }
+-          : { query: remoteQuery, checkedVersion: taskVersion, checkFailed: true });
+-      }
+-      return 12000;
++      return readSessionTelemetry(read, signal, remoteQuery, taskVersion, setRemote);
+     }, wake);
+     const unsubscribe = subscribe("session-settings", () => wake.current?.());
+     return () => { unsubscribe(); stop(); };
+@@ -167,6 +171,39 @@ function useNewSessionDefaults({ api, workstationUuid, projectId, toolId, enable
+   return enabled ? defaults : null;
+ }
+ 
++function useNormalizedExtras(extraValues, speed) {
++  const chosenExtras = useMemo(() => Object.entries(extraValues)
++    .filter(([, value]) => value)
++    .map(([id, value]) => [id, id === "fast-mode" ? normalizeSpeedChoice(speed, value) : value]),
++    [extraValues, speed]);
++  const normalizedExtraValues = useMemo(() => Object.fromEntries(chosenExtras), [chosenExtras]);
++  return { chosenExtras, normalizedExtraValues };
++}
++
++function useSelectionLabels(modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras) {
++  const selectionLabels = useMemo(() => {
++    const reasoning = catalog?.reasoning;
++    const extras = catalog?.extras ?? [];
++    const saved = modelChoices.get(draftKey);
++    const previous = saved?.scope === scope ? saved : null;
++    const labels = previous?.modelId === modelId ? previous?.labels : undefined;
++    return {
++      model: optionLabel(models, modelId) ?? labels?.model,
++      reasoning: optionLabel(reasoning, reasoningEffort) ??
++        (previous?.reasoningEffort === reasoningEffort ? labels?.reasoning : undefined),
++      extras: Object.fromEntries(chosenExtras.map(([id, value]) => {
++        const option = extras.find(item => item.id === id);
++        const name = extraOptionLabels[id] ?? option?.label ?? id;
++        const valueLabel = optionLabel(option, value);
++        const previousLabel = previous?.extraValues[id] === value ? labels?.extras[id] : undefined;
++        return [id, valueLabel ? `${name} ${valueLabel}` : previousLabel ?? `${name} ${value}`];
++      })),
++    };
++  }, [modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras]);
++
++  return selectionLabels;
++}
++
+ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
+   feedbackStore, task, sessionId, preflightSessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
+   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
+@@ -226,33 +263,13 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
+   const catalogError = identityError ?? entry?.error;
+   const loading = !catalog && !catalogError;
+   const needsModel = resuming && !catalogModelId;
+-  const chosenExtras = useMemo(() => Object.entries(extraValues)
+-    .filter(([, value]) => value)
+-    .map(([id, value]) => [id, id === "fast-mode" ? normalizeSpeedChoice(speed, value) : value]),
+-    [extraValues, speed]);
+-  const normalizedExtraValues = useMemo(() => Object.fromEntries(chosenExtras), [chosenExtras]);
++  const { chosenExtras, normalizedExtraValues } = useNormalizedExtras(extraValues, speed);
+   const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
+   const validatingInheritedSettings = !composerSettings && resuming && !modelId && explicitSettings;
+   const expectedSessionModelId = validatingInheritedSettings ? guardedModelId : undefined;
+   const loadingDefaults = composerSettings && !resuming && !defaults && !skipDefaults;
+   const needsLegacyValidation = !composerSettings && explicitSettings && !catalogIsFresh && (!checkingSession || modelId);
+-  const selectionLabels = useMemo(() => {
+-    const saved = modelChoices.get(draftKey);
+-    const previous = saved?.scope === scope ? saved : null;
+-    const labels = previous?.modelId === modelId ? previous?.labels : undefined;
+-    return {
+-      model: optionLabel(models, modelId) ?? labels?.model,
+-      reasoning: optionLabel(reasoning, reasoningEffort) ??
+-        (previous?.reasoningEffort === reasoningEffort ? labels?.reasoning : undefined),
+-      extras: Object.fromEntries(chosenExtras.map(([id, value]) => {
+-        const option = extras.find(item => item.id === id);
+-        const name = extraOptionLabels[id] ?? option?.label ?? id;
+-        const valueLabel = optionLabel(option, value);
+-        const previousLabel = previous?.extraValues[id] === value ? labels?.extras[id] : undefined;
+-        return [id, valueLabel ? `${name} ${valueLabel}` : previousLabel ?? `${name} ${value}`];
+-      })),
+-    };
+-  }, [modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras]);
++  const selectionLabels = useSelectionLabels(modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras);
+ 
+   useLayoutEffect(() => {
+     if (modelId || reasoningEffort || chosenExtras.length || skipDefaults) {
+diff --git a/web/src/handoff-materials.jsx b/web/src/handoff-materials.jsx
+index e546038..4e2e986 100644
+--- a/web/src/handoff-materials.jsx
++++ b/web/src/handoff-materials.jsx
+@@ -78,6 +78,11 @@ export function useHandoffMaterial(api, taskId, result, recovery) {
+   };
+ }
+ 
++async function readMaterialFile(file) {
++  if (file.size > materialByteLimit) throw new Error("材料文件超过 32 KiB，请选择更小的文件。");
++  return new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
++}
++
+ export function HandoffMaterials({ material, result, busy }) {
+   const { choice, change, tests, candidates, candidatesRequest, inherited, opensCandidates, loadCandidates } = material;
+   const [fileError, setFileError] = useState("");
+@@ -99,8 +104,7 @@ export function HandoffMaterials({ material, result, busy }) {
+     setFileError("");
+     change({ ...choice, importing: true });
+     try {
+-      if (file.size > materialByteLimit) throw new Error("材料文件超过 32 KiB，请选择更小的文件。");
+-      const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
++      const text = await readMaterialFile(file);
+       if (editVersion.current === version) apply({ text, includeTests: choice.includeTests });
+     } catch (error) {
+       if (editVersion.current === version) {
+diff --git a/web/src/handoff-preview.jsx b/web/src/handoff-preview.jsx
+index fbd4dec..9795838 100644
+--- a/web/src/handoff-preview.jsx
++++ b/web/src/handoff-preview.jsx
+@@ -9,6 +9,18 @@ import { pwaRuntime } from "./pwa-runtime.js";
+ 
+ const pageSize = 16000;
+ 
++async function downloadHandoffMaterial(excerpt, sourceUrl) {
++  const runtime = await pwaRuntime();
++  if (!runtime) throw new Error("当前入口未提供交接文件下载。");
++  const file = runtime.handoffFile({ text: excerpt, sourceUrl });
++  const url = URL.createObjectURL(file);
++  const link = document.createElement("a");
++  link.href = url;
++  link.download = file.name;
++  link.click();
++  setTimeout(() => URL.revokeObjectURL(url), 1000);
++}
++
+ export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, children }) {
+   const [exportRange, setExportRange] = useState(null);
+   const trigger = useRef(null);
+@@ -36,15 +48,7 @@ export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvid
+         await navigator.share({ text: material });
+         setFeedback(null);
+       } else if (action === "download") {
+-        const runtime = await pwaRuntime();
+-        if (!runtime) throw new Error("当前入口未提供交接文件下载。");
+-        const file = runtime.handoffFile({ text: excerpt, sourceUrl });
+-        const url = URL.createObjectURL(file);
+-        const link = document.createElement("a");
+-        link.href = url;
+-        link.download = file.name;
+-        link.click();
+-        setTimeout(() => URL.revokeObjectURL(url), 1000);
++        await downloadHandoffMaterial(excerpt, sourceUrl);
+         setFeedback({ message: "已生成交接文件。" });
+       } else {
+         await navigator.clipboard.writeText(material);
+@@ -119,8 +123,8 @@ export function TextPages({ text, range }) {
+   const last = range?.end ?? text.length;
+   const [starts, setStarts] = useState([first]);
+   const start = starts.at(-1);
+-  let end = Math.min(last, start + pageSize);
+-  if (end < last && splitsPair(text, end)) end--;
++  const boundary = Math.min(last, start + pageSize);
++  const end = boundary < last && splitsPair(text, boundary) ? boundary - 1 : boundary;
+ 
+   return <>
+     <pre className="handoff-text">{handoffSourceText(text, { start, end })}</pre>
+diff --git a/web/src/instruction-editor.jsx b/web/src/instruction-editor.jsx
+index 32d78fd..8f411b2 100644
+--- a/web/src/instruction-editor.jsx
++++ b/web/src/instruction-editor.jsx
+@@ -153,17 +153,22 @@ function textLength(text) {
+   return text.replace(/\r\n?/gu, "\n").length;
+ }
+ 
++// Lexical's external history state is an imperative history object shared with HistoryPlugin.
++function resetEditorHistory(history, editor, editorState) {
++  history.current = { editor, editorState };
++}
++
+ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, onLimit, ...attributes }) {
+   const [editor] = useLexicalComposerContext();
+   const [history] = useState(createEmptyHistoryState);
+   const latestSelection = useRef(emptySelection);
+-  const observers = useRef(null);
+-  observers.current = { onUpdate, onLimit };
++  const observers = useRef({ onUpdate, onLimit });
++  useLayoutEffect(() => { observers.current = { onUpdate, onLimit }; }, [onUpdate, onLimit]);
+ 
+   useLayoutEffect(() => {
+     let previous = editor.getEditorState();
+     let previousDocument = previous.read($measureDocument);
+-    history.current = { editor, editorState: previous };
++    resetEditorHistory(history, editor, previous);
+     const reject = event => {
+       event.preventDefault();
+       observers.current.onLimit?.();
+@@ -227,8 +232,7 @@ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, on
+     };
+   }, [editor, history]);
+ 
+-  useImperativeHandle(apiRef, () => ({
+-    get element() { return editor.getRootElement(); },
++  useImperativeHandle(apiRef, () => Object.defineProperty({
+     focus(options) {
+       const root = editor.getRootElement();
+       if (!root || root.ownerDocument.activeElement === root) return;
+@@ -246,7 +250,7 @@ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, on
+           ? [restoreTag, SKIP_SCROLL_INTO_VIEW_TAG] : [restoreTag, SKIP_DOM_SELECTION_TAG],
+       });
+       editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined);
+-      history.current = { editor, editorState: editor.getEditorState() };
++      resetEditorHistory(history, editor, editor.getEditorState());
+     },
+     getSelection() {
+       return editor.read(() => $readSelection($measureDocument().paragraphs) ?? latestSelection.current);
+@@ -279,7 +283,7 @@ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, on
+         $selectOffsets($measureDocument().paragraphs, selection);
+       }, { discrete: true, tag: [HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG] });
+     },
+-  }), [editor, history]);
++  }, "element", { get: () => editor.getRootElement(), enumerable: true, configurable: true }), [editor, history]);
+ 
+   return <div className="instruction-editor">
+     <PlainTextPlugin ErrorBoundary={LexicalErrorBoundary} contentEditable={<ContentEditable
+diff --git a/web/src/main.jsx b/web/src/main.jsx
+index b228dce..4d2f02d 100644
+--- a/web/src/main.jsx
++++ b/web/src/main.jsx
+@@ -84,6 +84,94 @@ function launchUrl(value) {
+   return url;
+ }
+ 
++function createWorkspaceClients() {
++  const clients = new Map();
++  function clientFor(workstation) {
++    const key = workstation.storageKey("");
++    if (!clients.has(key)) clients.set(key, createWorkspaceClient(workstation, draftMaps));
++    return clients.get(key);
++  }
++
++  function draftMaps() {
++    return Array.from(clients.values(), client => client.drafts.current);
++  }
++
++  return { clients, clientFor };
++}
++
++function loadWorkstationContent() {
++  return import("./workstation-content.jsx");
++}
++
++async function readDirectory(localEntry, clientFor) {
++  if (localEntry) {
++    const data = await clientFor(localEntry.workstation).api("/api/remote-workstations");
++    const instances = remoteWorkstationEntries(data);
++    return { instances, message: data.configured && !instances.length ? "暂无可用的远端工作机。" : "" };
++  }
++  const response = await fetch("/api/instances", { cache: "no-store", signal: AbortSignal.timeout(15000) });
++  if (!response.ok) throw Object.assign(new Error(`无法读取工作机列表（HTTP ${response.status}）`),
++    { status: response.status });
++  const instances = publicWorkstationEntries(await response.json());
++  return { instances, session: response.headers.get("X-Windrose-Session") === "1",
++    message: instances.length ? "" : "暂无登记的工作机。" };
++}
++
++async function reloadWorkspaceSafely({ clients, updating, setLaunchNotice, updateAction, currentChooserInstruction, currentImportFiles }) {
++  if (updating.current) return;
++  const writeSnapshot = () => {
++    let epoch = 0;
++    let busy = false;
++    for (const client of clients.values()) {
++      epoch += client.getWriteEpoch();
++      busy ||= client.getWriting() || Boolean(client.getUploadingImage());
++    }
++    return { epoch, busy };
++  };
++  const before = writeSnapshot();
++  if (before.busy) {
++    setLaunchNotice("请等待正在进行的上传或提交结束。");
++    return;
++  }
++  updating.current = true;
++  try {
++    await updateAction?.();
++    const saved = new Set();
++    const afterActivation = writeSnapshot();
++    if (afterActivation.busy || afterActivation.epoch !== before.epoch) {
++      setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
++      return;
++    }
++    const keepText = keepTextDrafts();
++    const keepSettings = keepDispatchDrafts();
++    if (keepText || keepSettings) {
++      await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
++        async ([key, draft]) => {
++          if (keepSettings && draft.dispatch) {
++            await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch, draft.contextReview, draft);
++          } else if (keepText && draft.instruction) {
++            await client.draftJournal.record(key, draft.revision, draft.instruction, undefined, draft.contextReview, draft);
++          } else return;
++          saved.add(draft.revision);
++        })));
++    }
++    const afterSaving = writeSnapshot();
++    if (afterSaving.busy || afterSaving.epoch !== before.epoch) {
++      setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
++      return;
++    }
++    const unsaved = Boolean(currentChooserInstruction.current || currentImportFiles.current?.length) ||
++      Array.from(clients.values()).some(client => Array.from(client.drafts.current.values())
++        .some(draft => draft.image || ((draft.instruction || draft.dispatch) && !saved.has(draft.revision))));
++    if (unsaved && !window.confirm("刷新会清除未保存的输入、截图或交接预览。确定更新？")) return;
++    location.reload();
++  } catch (error) {
++    setLaunchNotice(error.message);
++  } finally {
++    updating.current = false;
++  }
++}
++
+ export function Workspace() {
+   const [initial] = useState(() => {
+     const workstation = workstationScope(location.pathname, {
+@@ -95,14 +183,14 @@ export function Workspace() {
+     const restored = workstation.targetBinding && workspaceFromHistory(location.pathname, history.state);
+     return { ...(restored || { workstation, name: null }), gateway };
+   });
+-  const [clients] = useState(() => new Map());
++  const [{ clients, clientFor }] = useState(createWorkspaceClients);
+   const [localEntry] = useState(() => initial.gateway ? null : { workstation: workstationScope("/"), name: null });
+   const [target, setTarget] = useState(() => initial.gateway && !initial.workstation.instanceId
+     ? null : { client: clientFor(initial.workstation), name: initial.name });
+   const active = useRef(target);
+   const [directory, setDirectory] = useState(null);
+   const directoryRef = useRef(directory);
+-  directoryRef.current = directory;
++  useLayoutEffect(() => { directoryRef.current = directory; }, [directory]);
+   const [view, setView] = useState(() => workspaceView(initial.gateway));
+   const showWorkstation = view === "workstation";
+   const [workstationContent, setWorkstationContent] = useState(null);
+@@ -129,8 +217,8 @@ export function Workspace() {
+   const historyButtonRef = useRef(null);
+   const taskPins = useSidebarTaskPins();
+   const [taskLifecycleEvents, setTaskLifecycleEvents] = useState(() => new Map());
+-  const sidebarFacts = useRef(new Map());
+-  const [renderedSidebarFacts, setSidebarFacts] = useState(sidebarFacts.current);
++  const [renderedSidebarFacts, setSidebarFacts] = useState(() => new Map());
++  const sidebarFacts = useRef(renderedSidebarFacts);
+   const [overviewSource, setOverviewSource] = useState(null);
+   const [searchFocus, focusSearch] = useState(() => Number(initial.gateway && historyFromLocation()));
+   const [overviewRefreshes, setOverviewRefreshes] = useState(() => new Map());
+@@ -150,7 +238,7 @@ export function Workspace() {
+   const [searchMatch, setSearchMatch] = useState(null);
+   const searchByLocation = useRef(new Map());
+   const [newTaskSeed, setNewTaskSeed] = useState(null);
+-  const lastNewTarget = useRef(null);
++  const [lastNewKey, setLastNewKey] = useState(null);
+   const [chooserInstruction, showChooserInstruction] = useState("");
+   const currentChooserInstruction = useRef("");
+   const [importFiles, showImportFiles] = useState(null);
+@@ -176,16 +264,6 @@ export function Workspace() {
+     if (transferred && seed.fromChooser && currentChooserInstruction.current === seed.content?.instruction) setChooserInstruction("");
+   }
+ 
+-  function clientFor(workstation) {
+-    const key = workstation.storageKey("");
+-    if (!clients.has(key)) clients.set(key, createWorkspaceClient(workstation, draftMaps));
+-    return clients.get(key);
+-  }
+-
+-  function draftMaps() {
+-    return Array.from(clients.values(), client => client.drafts.current);
+-  }
+-
+   function historyState(next) {
+     return localEntry && next ? workstationHistoryState(next.client.workstation, next.name) : null;
+   }
+@@ -206,7 +284,13 @@ export function Workspace() {
+     setSearchMatch(searchByLocation.current.get(url) ?? null);
+   }
+ 
+-  function pushUrl(url, next = active.current, match = null) {
++  function rememberNewTarget(next) {
++    if (!next || documentUrl() !== next.client.workstation.newTaskLink) return;
++    setLastNewKey(next.client.workstation.storageKey(""));
++  }
++
++  function pushUrl(url, next, match = null) {
++    if (next === undefined) next = active.current;
+     if (match) searchByLocation.current.set(url, match);
+     else searchByLocation.current.delete(url);
+     history.pushState(historyState(next), "", url);
+@@ -224,18 +308,13 @@ export function Workspace() {
+     return client === active.current?.client;
+   }
+ 
+-  function rememberNewTarget(next) {
+-    if (!next || documentUrl() !== next.client.workstation.newTaskLink) return;
+-    lastNewTarget.current = { workstation: next.client.workstation, name: next.name };
+-  }
+-
+   useLayoutEffect(() => {
+     if (localEntry && location.pathname === "/index.html") {
+       history.replaceState(historyState(active.current), "", "/" + location.search + location.hash);
+     }
+-    if (target) {
+-      target.client.lastUrl = documentUrl();
+-      rememberNewTarget(target);
++    if (active.current) {
++      active.current.client.lastUrl = documentUrl();
++      rememberNewTarget(active.current);
+     }
+     if (localEntry) history.replaceState(historyState(active.current), "");
+     function syncRoute() {
+@@ -245,11 +324,13 @@ export function Workspace() {
+       let entry;
+       if (localEntry) entry = workspaceFromHistory(pathname, history.state);
+       else if (pathname.startsWith("/w/")) {
+-        try {
+-          entry = directoryRef.current?.instances?.find(item => item.workstation.homePath === pathname) ??
+-            { workstation: workstationScope(pathname), name: null };
+-        } catch {
+-          return;
++        entry = directoryRef.current?.instances?.find(item => item.workstation.homePath === pathname);
++        if (!entry) {
++          try {
++            entry = { workstation: workstationScope(pathname), name: null };
++          } catch {
++            return;
++          }
+         }
+       }
+       if (entry) {
+@@ -271,36 +352,22 @@ export function Workspace() {
+     };
+   }, []);
+ 
+-  function loadDirectory(refresh = false) {
+-    if (directoryRequest.current) return refresh === true
+-      ? directoryRequest.current.then(() => loadDirectory()) : directoryRequest.current;
+-    setDirectory(previous => ({ ...previous, message: "正在读取工作机…" }));
+-    directoryRequest.current = (async () => {
+-      try {
+-        let instances;
+-        if (localEntry) {
+-          const data = await clientFor(localEntry.workstation).api("/api/remote-workstations");
+-          instances = remoteWorkstationEntries(data);
+-          setDirectory({ instances, message: data.configured && !instances.length ? "暂无可用的远端工作机。" : "" });
+-        } else {
+-          const response = await fetch("/api/instances", { cache: "no-store", signal: AbortSignal.timeout(15000) });
+-          if (!response.ok) throw Object.assign(new Error(`无法读取工作机列表（HTTP ${response.status}）`),
+-            { status: response.status });
+-          instances = publicWorkstationEntries(await response.json());
+-          setDirectory({ instances, session: response.headers.get("X-Windrose-Session") === "1",
+-            message: instances.length ? "" : "暂无登记的工作机。" });
+-        }
+-        return instances;
+-      } catch (error) {
+-        setDirectory(previous => ({ ...previous,
+-          ...([401, 403].includes(error.status) ? { instances: [] } : {}),
+-          message: error.message, retry: true,
+-        }));
+-        return [];
+-      } finally {
+-        directoryRequest.current = null;
+-      }
+-    })();
++  async function loadDirectory(refresh = false) {
++    if (refresh === true && directoryRequest.current) await directoryRequest.current;
++    if (directoryRequest.current) return directoryRequest.current;
++    setDirectory(previous => ({ ...previous, loading: true, message: "正在读取工作机…" }));
++    directoryRequest.current = readDirectory(localEntry, clientFor).then(next => {
++      setDirectory(next);
++      return next.instances;
++    }).catch(error => {
++      setDirectory(previous => ({ ...previous,
++        ...([401, 403].includes(error.status) ? { instances: [] } : {}),
++        message: error.message, loading: false, retry: true,
++      }));
++      return [];
++    }).finally(() => {
++      directoryRequest.current = null;
++    });
+     return directoryRequest.current;
+   }
+ 
+@@ -308,7 +375,7 @@ export function Workspace() {
+   useEffect(() => {
+     if (!showWorkstation || workstationContent !== null) return;
+     let disposed = false;
+-    void import("./workstation-content.jsx").then(
++    void loadWorkstationContent().then(
+       content => { if (!disposed) setWorkstationContent(content); },
+       () => { if (!disposed) setWorkstationContent(false); },
+     );
+@@ -403,7 +470,7 @@ export function Workspace() {
+     }
+     for (const entry of directory?.instances ?? []) add(entry);
+     return [...entries.values()];
+-  }, [localEntry, target, directory?.instances]);
++  }, [localEntry, target, directory?.instances, clientFor]);
+   const selectableWorkstations = workstations.map(entry => ({ ...entry, status: reachability.get(entry.key) }));
+ 
+   const onReachabilityChange = useCallback(statuses => {
+@@ -491,11 +558,10 @@ export function Workspace() {
+     setArchiveWrite(true);
+     setArchiveFailure(null);
+     const destination = clientFor(workstation.workstation);
+-    try {
+-      const receipt = await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand);
++    await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand).then(receipt => {
+       destination.taskLifecycleChanged(receipt);
+       taskLifecycleChanged(workstation.key, workstationUuid, receipt);
+-    } catch (error) {
++    }).catch(error => {
+       const failure = { workstation, item, action, workstationUuid, message: error.message, retryCommand: error.command };
+       setArchiveFailure(failure);
+       if (action === "archive") notifyError(error.message);
+@@ -504,10 +570,10 @@ export function Workspace() {
+         refreshOverview(workstation.key);
+         refreshArchive(workstation.key);
+       }
+-    } finally {
++    }).finally(() => {
+       archiveWriting.current = false;
+       setArchiveWrite(false);
+-    }
++    });
+   }
+ 
+   const archiveState = useCallback((surface, workstation, item, expectedUuid) => {
+@@ -562,10 +628,10 @@ export function Workspace() {
+   function overviewNewTaskEntry() {
+     const selected = workstations.find(item => item.key === overviewSelection);
+     if (selected) return ["online", "busy"].includes(reachability.get(selected.key)) ? selected : null;
+-    const existing = workstations.find(item => item.key === lastNewTarget.current?.workstation.storageKey(""));
++    const existing = workstations.find(item => item.key === lastNewKey);
+     if (existing && canOpenNewTask(existing) && [...clientFor(existing.workstation).drafts.current.keys()]
+       .some(key => key.startsWith('["project",'))) return existing;
+-    if (!directory?.instances || directory.retry || directoryRequest.current || workstations.length !== 1) return null;
++    if (!directory?.instances || directory.retry || directory.loading || workstations.length !== 1) return null;
+     const [only] = workstations;
+     return reachability.get(only.key) === "online" ? only : null;
+   }
+@@ -619,59 +685,8 @@ export function Workspace() {
+     switchTo(entry, next);
+   }
+ 
+-  async function reloadWorkspace() {
+-    if (updating.current) return;
+-    const writeSnapshot = () => {
+-      let epoch = 0;
+-      let busy = false;
+-      for (const client of clients.values()) {
+-        epoch += client.getWriteEpoch();
+-        busy ||= client.getWriting() || Boolean(client.getUploadingImage());
+-      }
+-      return { epoch, busy };
+-    };
+-    const before = writeSnapshot();
+-    if (before.busy) {
+-      setLaunchNotice("请等待正在进行的上传或提交结束。");
+-      return;
+-    }
+-    updating.current = true;
+-    try {
+-      await updateAction?.();
+-      const saved = new Set();
+-      const afterActivation = writeSnapshot();
+-      if (afterActivation.busy || afterActivation.epoch !== before.epoch) {
+-        setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
+-        return;
+-      }
+-      const keepText = keepTextDrafts();
+-      const keepSettings = keepDispatchDrafts();
+-      if (keepText || keepSettings) {
+-        await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
+-          async ([key, draft]) => {
+-            if (keepSettings && draft.dispatch) {
+-              await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch, draft.contextReview, draft);
+-            } else if (keepText && draft.instruction) {
+-              await client.draftJournal.record(key, draft.revision, draft.instruction, undefined, draft.contextReview, draft);
+-            } else return;
+-            saved.add(draft.revision);
+-          })));
+-      }
+-      const afterSaving = writeSnapshot();
+-      if (afterSaving.busy || afterSaving.epoch !== before.epoch) {
+-        setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
+-        return;
+-      }
+-      const unsaved = Boolean(currentChooserInstruction.current || currentImportFiles.current?.length) ||
+-        Array.from(clients.values()).some(client => Array.from(client.drafts.current.values())
+-          .some(draft => draft.image || ((draft.instruction || draft.dispatch) && !saved.has(draft.revision))));
+-      if (unsaved && !window.confirm("刷新会清除未保存的输入、截图或交接预览。确定更新？")) return;
+-      location.reload();
+-    } catch (error) {
+-      setLaunchNotice(error.message);
+-    } finally {
+-      updating.current = false;
+-    }
++  function reloadWorkspace() {
++    return reloadWorkspaceSafely({ clients, updating, setLaunchNotice, updateAction, currentChooserInstruction, currentImportFiles });
+   }
+ 
+   useEffect(() => {
+@@ -694,6 +709,7 @@ export function Workspace() {
+ 
+   const client = target?.client;
+   const entry = client && workstations.find(item => item.key === client.workstation.storageKey(""));
++  const entryKey = entry?.key;
+   const showOverview = view === "overview";
+   const showPicker = view === "choose";
+   const pinnedSummaries = usePinnedTaskSummaries({
+@@ -743,16 +759,16 @@ export function Workspace() {
+   const newTaskHref = newTaskEntry?.workstation.newTaskLink ?? chooseWorkstationLink;
+   const newTaskFromMenu = () => newTaskLinkRef.current?.click();
+   const crossSearchCommand = { id: "search", label: "跨机搜索", keywords: "任务 指令 结果", run: searchOverview };
+-  const historyCommand = client && !showPicker && blockedHistoryClient !== client ? {
++  const historyCommands = client && !showPicker && blockedHistoryClient !== client ? [{
+     id: "history", label: historyLabel(client.workstation), keywords: "搜索 任务",
+     run: () => historyButtonRef.current?.click(),
+-  } : null;
++  }] : [];
+   const commands = [
+-    showWorkstation ? historyCommand : crossSearchCommand,
++    ...(showWorkstation ? historyCommands : [crossSearchCommand]),
+     { id: "new-task", label: "新任务", keywords: "新建 创建", shortcut: shortcutLabel(shortcuts.newTask), run: newTaskFromMenu },
+-    showWorkstation ? crossSearchCommand : historyCommand,
+-    !showOverview && { id: "overview", label: "返回总览", run: openOverview },
+-  ].filter(Boolean);
++    ...(showWorkstation ? [crossSearchCommand] : historyCommands),
++    ...(showOverview ? [] : [{ id: "overview", label: "返回总览", run: openOverview }]),
++  ];
+   const commandMenuTrigger = <CommandMenuButton onClick={() => setCommandMenuMode("commands")} />;
+   function dismissPwaLaunchNotice(key) {
+     setPwaLaunchNotices(current => {
+@@ -786,10 +802,10 @@ export function Workspace() {
+       historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions} taskLifecycleEvents={taskLifecycleEvents} sidebarLifecycle={sidebarLifecycle}
+       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
+       selectableWorkstations={selectableWorkstations}
+-      newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
+-      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entry?.key)}
++      newTaskSeed={newTaskSeed?.key === entryKey ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
++      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entryKey)}
+       onOpenOverviewArchive={openOverviewArchive}
+-      overviewSnapshot={snapshots.get(entry?.key) ?? paused.get(entry?.key)}
++      overviewSnapshot={snapshots.get(entryKey) ?? paused.get(entryKey)}
+       taskPins={taskPins} />
+     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
+       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
+diff --git a/web/src/memory-center.jsx b/web/src/memory-center.jsx
+index a61ad7e..6a70c77 100644
+--- a/web/src/memory-center.jsx
++++ b/web/src/memory-center.jsx
+@@ -17,26 +17,31 @@ function LoadState({ result, onRetry }) {
+     {onRetry && <button type="button" className="quiet" onClick={onRetry}>重新读取</button>}</div>;
+ }
+ 
++async function writeWithNotice({ access, changed, onFailure, send, inFlight, setNotice }, path, body, success) {
++  if (inFlight.current) return null;
++  inFlight.current = true;
++  setNotice({ pending: true });
++  try {
++    const result = await send(access, path, body);
++    setNotice({ text: typeof success === "function" ? success(result) : success });
++    changed();
++    return result;
++  } catch (error) {
++    setNotice({ error: error.message });
++    onFailure?.();
++    return null;
++  } finally {
++    inFlight.current = false;
++  }
++}
++
+ function useMemoryWrite(access, changed, { onFailure, send = writeMemory } = {}) {
+   const [notice, setNotice] = useState(null);
+   const inFlight = useRef(false);
+-  async function write(path, body, success) {
+-    if (inFlight.current) return null;
+-    inFlight.current = true;
+-    setNotice({ pending: true });
+-    try {
+-      const result = await send(access, path, body);
+-      setNotice({ text: typeof success === "function" ? success(result) : success });
+-      changed();
+-      return result;
+-    } catch (error) {
+-      setNotice({ error: error.message });
+-      onFailure?.();
+-      return null;
+-    } finally {
+-      inFlight.current = false;
+-    }
++  function write(path, body, success) {
++    return writeWithNotice({ access, changed, onFailure, send, inFlight, setNotice }, path, body, success);
+   }
++
+   return { write, notice, pending: notice?.pending === true };
+ }
+ 
+@@ -48,6 +53,40 @@ function requestIndexRecovery(access, path, input) {
+   });
+ }
+ 
++async function reconcilePendingMemoryWrite({ access, changed, busy, setNotice }, record, action) {
++  if (busy.current) return;
++  busy.current = true;
++  setNotice({ pending: true });
++  try {
++    if (action === "retry") {
++      const receipt = await retryPendingMemoryWrite(access, record);
++      changed();
++      setNotice({ text: `已保存摘录。${receipt.evidenceRef ? ` ${receipt.evidenceRef}` : ""}` });
++      return;
++    }
++    const result = await (action === "abandon" ? abandonPendingMemoryWrite(access, record) : checkMemoryWrite(access, record));
++    if (result.state === "settled") {
++      changed();
++      const { error, errorCode, evidenceRef } = result.receipt.body;
++      setNotice(error ? (errorCode === "MEMORY_WRITE_ABANDONED" ? { text: error } : { error }) : {
++        text: `已找回写入回执。${evidenceRef ? ` ${evidenceRef}` : ""}`,
++      });
++    } else {
++      const messages = {
++        unconfirmed: "尚无最终回执。以相同内容重试会保留原请求标识。",
++        pending: "原请求已受理，仍在等待写入。",
++        applying: "原请求正在写入，请稍后核对。",
++        needs_review: "写入效果待人工核对，请打开维护页面。",
++      };
++      setNotice({ text: messages[result.state] });
++    }
++  } catch (error) {
++    setNotice({ error: error.message });
++  } finally {
++    busy.current = false;
++  }
++}
++
+ function PendingMemoryWrites({ access, changed, canRetry }) {
+   const [pending, setPending] = useState(() => pendingMemoryWrites(access));
+   const [notice, setNotice] = useState(null);
+@@ -63,38 +102,8 @@ function PendingMemoryWrites({ access, changed, canRetry }) {
+     };
+   }, [access.workstation, access.workstationUuid]);
+ 
+-  async function reconcile(record, action) {
+-    if (busy.current) return;
+-    busy.current = true;
+-    setNotice({ pending: true });
+-    try {
+-      if (action === "retry") {
+-        const receipt = await retryPendingMemoryWrite(access, record);
+-        changed();
+-        setNotice({ text: `已保存摘录。${receipt.evidenceRef ? ` ${receipt.evidenceRef}` : ""}` });
+-        return;
+-      }
+-      const result = await (action === "abandon" ? abandonPendingMemoryWrite(access, record) : checkMemoryWrite(access, record));
+-      if (result.state === "settled") {
+-        changed();
+-        const { error, errorCode, evidenceRef } = result.receipt.body;
+-        setNotice(error ? (errorCode === "MEMORY_WRITE_ABANDONED" ? { text: error } : { error }) : {
+-          text: `已找回写入回执。${evidenceRef ? ` ${evidenceRef}` : ""}`,
+-        });
+-      } else {
+-        const messages = {
+-          unconfirmed: "尚无最终回执。以相同内容重试会保留原请求标识。",
+-          pending: "原请求已受理，仍在等待写入。",
+-          applying: "原请求正在写入，请稍后核对。",
+-          needs_review: "写入效果待人工核对，请打开维护页面。",
+-        };
+-        setNotice({ text: messages[result.state] });
+-      }
+-    } catch (error) {
+-      setNotice({ error: error.message });
+-    } finally {
+-      busy.current = false;
+-    }
++  function reconcile(record, action) {
++    return reconcilePendingMemoryWrite({ access, changed, busy, setNotice }, record, action);
+   }
+ 
+   if (!pending.length && !notice) return null;
+@@ -144,7 +153,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
+ 
+   function openFile(file) {
+     if (pending) return false;
+-    if (edit?.path === file.path && edit.intentionId === file.intentionId) return true;
++    if (edit && edit.path === file.path && edit.intentionId === file.intentionId) return true;
+     if (!canLeave()) return false;
+     setEdit(null);
+     setSelectedFile({ ...file, requestId: crypto.randomUUID() });
+@@ -155,6 +164,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
+   useEffect(() => { if (fileRequest) openRequestedFile(fileRequest); }, [fileRequest]);
+ 
+   async function saveFile(endorseAutoAdmission = false) {
++    if (!edit) return;
+     const body = { path: edit.path.trim(), content: edit.content, expectedEtag: edit.etag };
+     if (edit.intentionId) Object.assign(body, { intentionId: edit.intentionId, scope: edit.scope });
+     if (edit.projectKey && body.path !== intentionsPath) body.projectKey = edit.projectKey;
+@@ -359,7 +369,8 @@ function InboxProposal({ item, access, writable, revision, changed, selected })
+     setSource({ pending: true });
+     try {
+       const entry = await access.findWorkstation(item.sourceWorkstationUuid);
+-      setSource(entry ? { entry } : { missing: true });
++      if (entry) setSource({ entry });
++      else setSource({ missing: true });
+     } catch (error) {
+       setSource({ error: error.message });
+     }
+@@ -732,7 +743,7 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, inboxD
+     setView(previous => ({ tab, visited: new Set([...previous.visited, tab]) }));
+   }
+   const recovery = useMemoryWrite(memoryAccess, changed, { onFailure: changed, send: requestIndexRecovery });
+-  const recoveryAttempt = useRef(null);
++  const [recoveryAttempt, setRecoveryAttempt] = useState(null);
+   return <div className="memory-center">
+     <PendingMemoryWrites access={memoryAccess} changed={changed} canRetry={!indexProblem} />
+     {indexProblem ? <section aria-labelledby="memory-index-recovery">
+@@ -742,13 +753,13 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, inboxD
+         {indexProblem.action === "rebuild" && <p>重建会先保留旧索引和日志，再从任务记录和记忆文件生成新索引。</p>}
+         <button type="button" className="quiet" disabled={recovery.pending}
+           onClick={() => {
+-            recoveryAttempt.current = indexProblem.recoveryId;
++            setRecoveryAttempt(indexProblem.recoveryId);
+             void recovery.write("/api/memory/index-recovery", { recoveryId: indexProblem.recoveryId },
+               indexProblem.action === "rebuild" ? "索引已重建，记忆搜索已恢复。" : "记忆索引已恢复。");
+           }}>{indexProblem.action === "rebuild" ? "备份并重建索引" : "重试打开索引"}</button>
+       </>}
+       <LoadState result={overview} onRetry={changed} />
+-      {recoveryAttempt.current === indexProblem.recoveryId && <WriteNotice notice={recovery.notice} />}
++      {recoveryAttempt === indexProblem.recoveryId && <WriteNotice notice={recovery.notice} />}
+     </section> : <>
+       {recovery.notice?.text && <WriteNotice notice={recovery.notice} />}
+       <nav aria-label="记忆中心栏目" className="memory-tabs">
+diff --git a/web/src/project-manager.jsx b/web/src/project-manager.jsx
+index 06c9ec9..5880db8 100644
+--- a/web/src/project-manager.jsx
++++ b/web/src/project-manager.jsx
+@@ -13,6 +13,66 @@ function AdditionalDirectoriesInput({ value, onChange, disabled }) {
+   </label>;
+ }
+ 
++async function scanDirectories({ operation, setScanning, request, setScans }, toolId) {
++  const { signal } = operation.current;
++  setScanning(toolId);
++  try {
++    const data = await request("/api/project-management/discover", {
++      method: "POST", headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ toolId }),
++      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
++    });
++    if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, data));
++  } catch (error) {
++    if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, { error: error.message }));
++  } finally {
++    if (!signal.aborted) setScanning(null);
++  }
++}
++
++async function reconcileProject({ operation, setChecking, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, key) {
++  const { signal } = operation.current;
++  setChecking(key);
++  setFeedback("");
++  setProjectError(null);
++  try {
++    await checkProjectMutation(request, mutations, key);
++    if (signal.aborted) return;
++    setFeedback("已确认先前请求已受理。项目列表显示当前状态。");
++  } catch (error) {
++    if (signal.aborted) return;
++    setProjectError({ message: error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
++      ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message });
++  } finally {
++    if (!signal.aborted) {
++      setChecking(null);
++      setPending(mutations.list());
++      refreshProjects();
++    }
++  }
++}
++
++async function submitProject({ operation, setSaving, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, projectId, input, label, success, { form, afterSave } = {}) {
++  const { signal } = operation.current;
++  setSaving(true);
++  setFeedback("");
++  setProjectError(null);
++  try {
++    await saveProject(request, mutations, projectId, input, label);
++    if (signal.aborted) return;
++    refreshProjects();
++    setFeedback(success);
++    afterSave?.();
++  } catch (error) {
++    if (!signal.aborted) setProjectError({ message: error.message, form });
++  } finally {
++    if (!signal.aborted) {
++      setSaving(false);
++      setPending(mutations.list());
++    }
++  }
++}
++
+ export function ProjectManager({ request, mutations, tools, workstationName, onClose, onSaved }) {
+   const dialog = useRef(null);
+   const directory = useRef(null);
+@@ -81,21 +141,8 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
+     return () => window.removeEventListener("storage", syncPending);
+   }, [mutations]);
+ 
+-  async function scan(toolId) {
+-    const { signal } = operation.current;
+-    setScanning(toolId);
+-    try {
+-      const data = await request("/api/project-management/discover", {
+-        method: "POST", headers: { "Content-Type": "application/json" },
+-        body: JSON.stringify({ toolId }),
+-        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+-      });
+-      if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, data));
+-    } catch (error) {
+-      if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, { error: error.message }));
+-    } finally {
+-      if (!signal.aborted) setScanning(null);
+-    }
++  function scan(toolId) {
++    return scanDirectories({ operation, setScanning, request, setScans }, toolId);
+   }
+ 
+   function refreshProjects() {
+@@ -103,47 +150,12 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
+     setReload(value => value + 1);
+   }
+ 
+-  async function check(key) {
+-    const { signal } = operation.current;
+-    setChecking(key);
+-    setFeedback("");
+-    setProjectError(null);
+-    try {
+-      await checkProjectMutation(request, mutations, key);
+-      if (signal.aborted) return;
+-      setFeedback("已确认先前请求已受理。项目列表显示当前状态。");
+-    } catch (error) {
+-      if (signal.aborted) return;
+-      setProjectError({ message: error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
+-        ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message });
+-    } finally {
+-      if (!signal.aborted) {
+-        setChecking(null);
+-        setPending(mutations.list());
+-        refreshProjects();
+-      }
+-    }
++  function check(key) {
++    return reconcileProject({ operation, setChecking, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, key);
+   }
+ 
+-  async function save(projectId, input, label, success, { form, afterSave } = {}) {
+-    const { signal } = operation.current;
+-    setSaving(true);
+-    setFeedback("");
+-    setProjectError(null);
+-    try {
+-      await saveProject(request, mutations, projectId, input, label);
+-      if (signal.aborted) return;
+-      refreshProjects();
+-      setFeedback(success);
+-      afterSave?.();
+-    } catch (error) {
+-      if (!signal.aborted) setProjectError({ message: error.message, form });
+-    } finally {
+-      if (!signal.aborted) {
+-        setSaving(false);
+-        setPending(mutations.list());
+-      }
+-    }
++  function save(projectId, input, label, success, { form, afterSave } = {}) {
++    return submitProject({ operation, setSaving, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, projectId, input, label, success, { form, afterSave });
+   }
+ 
+   function close() {
+diff --git a/web/src/pwa-controls.jsx b/web/src/pwa-controls.jsx
+index 0238ce1..9f7bfd5 100644
+--- a/web/src/pwa-controls.jsx
++++ b/web/src/pwa-controls.jsx
+@@ -1,4 +1,4 @@
+-import React, { useEffect, useRef, useState } from "react";
++import React, { useEffect, useState, useSyncExternalStore } from "react";
+ import Bell from "lucide-react/icons/bell";
+ import { inputImageByteLimit, readInputImage } from "../../src/server/input-image.ts";
+ import { instructionLimit } from "./composer-draft.js";
+@@ -12,6 +12,106 @@ function notificationTarget(workstation) {
+   return workstation.targetBinding ?? (workstation.instanceId ? `remote-${workstation.instanceId}` : "local");
+ }
+ 
++function readDeviceStorage(entryKey) {
++  try { return JSON.parse(localStorage.getItem(entryKey)); } catch { return null; }
++}
++
++function subscribeDeviceStorage(notify) {
++  window.addEventListener("storage", notify);
++  return () => window.removeEventListener("storage", notify);
++}
++
++async function enableNotification({ capable, info, busy, setBusy, setStatus, workstation, targetKey, refresh, readDevice, label, api, saveDevice, setSubscribed }, approvalPreference) {
++  if (!capable || !info?.publicKey || busy) return;
++  setBusy(true);
++  setStatus("");
++  try {
++    const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
++    if (permission !== "granted") throw new Error("浏览器未授权通知。");
++    const runtime = await pwaRuntime();
++    if (!runtime) throw new Error("当前入口未提供系统通知。");
++    if (workstation.targetBinding) await runtime.revokeStaleNotifications(workstation.homePath, targetKey);
++    const current = await refresh();
++    if (!current.publicKey) throw new Error("工作机已暂停推送，仍可撤销已有设备。");
++    const approvalAvailable = current.approvalNotifications === true && Boolean(workstation.instanceId) && !workstation.targetBinding;
++    if (approvalPreference === true && !approvalAvailable) throw new Error("此工作机尚未启用审批通知。");
++    const savedDevice = current.subscriptions.find(subscription => subscription.id === readDevice()?.id);
++    const approvalNotifications = approvalAvailable && (approvalPreference ?? (savedDevice?.approvalNotifications === true));
++    const key = keyBytes(current.publicKey);
++    const registration = await runtime.notificationRegistration(targetKey);
++    if (approvalNotifications && !await runtime.notificationApprovalSupport?.(registration)) {
++      throw new Error("请更新并重开工作台，再开启审批通知。");
++    }
++    let subscription = await registration.pushManager.getSubscription();
++    if (approvalPreference === false && !subscription) throw new Error("此设备的浏览器订阅已失效，请撤销该设备。");
++    if (subscription) {
++      const previousKey = new Uint8Array(subscription.options.applicationServerKey ?? []);
++      if (previousKey.length !== key.length || previousKey.some((value, index) => value !== key[index])) {
++        if (!await subscription.unsubscribe()) throw new Error("未能撤销旧订阅，请重试。");
++        setSubscribed(false);
++        subscription = null;
++      }
++    }
++    await runtime.rememberNotification(registration, {
++      homePath: workstation.homePath, targetBinding: workstation.targetBinding, publicKey: current.publicKey,
++    });
++    const created = !subscription;
++    subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
++    try {
++      const saved = await api("/api/push/subscriptions", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: JSON.stringify({ ...subscription.toJSON(), label: label.trim() || savedDevice?.label || "当前设备",
++          ...(current.approvalNotifications === true ? { approvalNotifications } : {}) }),
++      });
++      if (typeof saved?.id !== "string") throw new Error("工作机未返回通知订阅标识。");
++      saveDevice({ id: saved.id });
++    } catch (error) {
++      if (created) await subscription.unsubscribe().catch(() => {});
++      throw error;
++    }
++    setSubscribed(true);
++    setStatus(approvalNotifications ? "已开启此设备的审批通知。" : approvalPreference === false
++      ? "已关闭此设备的审批通知。" : "已开启此工作机的系统通知。");
++    await refresh();
++  } catch (error) {
++    setStatus(error.message);
++  } finally {
++    setBusy(false);
++  }
++}
++
++async function disableNotification({ busy, setBusy, setStatus, readDevice, disableBrowserSubscription, revoke, saveDevice, capable, refresh }, id = null) {
++  if (busy) return;
++  setBusy(true);
++  setStatus("");
++  try {
++    const current = readDevice();
++    if (!id) {
++      await disableBrowserSubscription();
++      try {
++        if (current?.id) await revoke(current.id);
++        saveDevice(null);
++      } catch (error) {
++        setStatus(`此设备已取消接收。工作机尚未确认撤销：${error.message}`);
++        return;
++      }
++    } else {
++      await revoke(id);
++      if (id === current?.id) {
++        saveDevice(null);
++        if (capable) await disableBrowserSubscription().catch(() => {});
++      }
++    }
++    setStatus("已撤销该通知订阅。");
++    await refresh();
++  } catch (error) {
++    setStatus(error.message);
++  } finally {
++    setBusy(false);
++  }
++}
++
+ export function PwaNotifications({ workstation, api, compact }) {
+   const [open, setOpen] = useState(false);
+   const [info, setInfo] = useState(null);
+@@ -23,15 +123,20 @@ export function PwaNotifications({ workstation, api, compact }) {
+   const entryKey = workstation.storageKey("push.device");
+   const capable = window.isSecureContext && "serviceWorker" in navigator &&
+     "PushManager" in window && "Notification" in window;
+-  const device = useRef(null);
++  const [device, setDevice] = useState(null);
++  // Storage can be changed in another tab. React needs a subscribed scalar snapshot for the display.
++  const storedDeviceId = useSyncExternalStore(subscribeDeviceStorage, () => {
++    const id = readDeviceStorage(entryKey)?.id;
++    return typeof id === "string" ? id : null;
++  });
++  const deviceId = device?.id ?? storedDeviceId;
+ 
+   function readDevice() {
+-    if (device.current) return device.current;
+-    try { return JSON.parse(localStorage.getItem(entryKey)); } catch { return null; }
++    return device ?? readDeviceStorage(entryKey);
+   }
+ 
+   function saveDevice(value) {
+-    device.current = value;
++    setDevice(value);
+     try {
+       if (value) localStorage.setItem(entryKey, JSON.stringify(value));
+       else localStorage.removeItem(entryKey);
+@@ -79,64 +184,9 @@ export function PwaNotifications({ workstation, api, compact }) {
+     });
+   }
+ 
+-  async function enable(approvalPreference) {
+-    if (!capable || !info?.publicKey || busy) return;
+-    setBusy(true);
+-    setStatus("");
+-    try {
+-      const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission();
+-      if (permission !== "granted") throw new Error("浏览器未授权通知。");
+-      const runtime = await pwaRuntime();
+-      if (!runtime) throw new Error("当前入口未提供系统通知。");
+-      if (workstation.targetBinding) await runtime.revokeStaleNotifications(workstation.homePath, targetKey);
+-      const current = await refresh();
+-      if (!current.publicKey) throw new Error("工作机已暂停推送，仍可撤销已有设备。");
+-      const approvalAvailable = current.approvalNotifications === true && Boolean(workstation.instanceId) && !workstation.targetBinding;
+-      if (approvalPreference === true && !approvalAvailable) throw new Error("此工作机尚未启用审批通知。");
+-      const savedDevice = current.subscriptions.find(subscription => subscription.id === readDevice()?.id);
+-      const approvalNotifications = approvalAvailable && (approvalPreference ?? (savedDevice?.approvalNotifications === true));
+-      const key = keyBytes(current.publicKey);
+-      const registration = await runtime.notificationRegistration(targetKey);
+-      if (approvalNotifications && !await runtime.notificationApprovalSupport?.(registration)) {
+-        throw new Error("请更新并重开工作台，再开启审批通知。");
+-      }
+-      let subscription = await registration.pushManager.getSubscription();
+-      if (approvalPreference === false && !subscription) throw new Error("此设备的浏览器订阅已失效，请撤销该设备。");
+-      if (subscription) {
+-        const previousKey = new Uint8Array(subscription.options.applicationServerKey ?? []);
+-        if (previousKey.length !== key.length || previousKey.some((value, index) => value !== key[index])) {
+-          if (!await subscription.unsubscribe()) throw new Error("未能撤销旧订阅，请重试。");
+-          setSubscribed(false);
+-          subscription = null;
+-        }
+-      }
+-      await runtime.rememberNotification(registration, {
+-        homePath: workstation.homePath, targetBinding: workstation.targetBinding, publicKey: current.publicKey,
+-      });
+-      const created = !subscription;
+-      subscription ??= await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key });
+-      try {
+-        const saved = await api("/api/push/subscriptions", {
+-          method: "POST",
+-          headers: { "Content-Type": "application/json" },
+-          body: JSON.stringify({ ...subscription.toJSON(), label: label.trim() || savedDevice?.label || "当前设备",
+-            ...(current.approvalNotifications === true ? { approvalNotifications } : {}) }),
+-        });
+-        if (typeof saved?.id !== "string") throw new Error("工作机未返回通知订阅标识。");
+-        saveDevice({ id: saved.id });
+-      } catch (error) {
+-        if (created) await subscription.unsubscribe().catch(() => {});
+-        throw error;
+-      }
+-      setSubscribed(true);
+-      setStatus(approvalNotifications ? "已开启此设备的审批通知。" : approvalPreference === false
+-        ? "已关闭此设备的审批通知。" : "已开启此工作机的系统通知。");
+-      await refresh();
+-    } catch (error) {
+-      setStatus(error.message);
+-    } finally {
+-      setBusy(false);
+-    }
++  function enable(approvalPreference) {
++    return enableNotification({ capable, info, busy, setBusy, setStatus, workstation, targetKey, refresh,
++      readDevice, label, api, saveDevice, setSubscribed }, approvalPreference);
+   }
+ 
+   async function disableBrowserSubscription() {
+@@ -152,38 +202,12 @@ export function PwaNotifications({ workstation, api, compact }) {
+     setSubscribed(false);
+   }
+ 
+-  async function disable(id = null) {
+-    if (busy) return;
+-    setBusy(true);
+-    setStatus("");
+-    try {
+-      const current = readDevice();
+-      if (!id) {
+-        await disableBrowserSubscription();
+-        try {
+-          if (current?.id) await revoke(current.id);
+-          saveDevice(null);
+-        } catch (error) {
+-          setStatus(`此设备已取消接收。工作机尚未确认撤销：${error.message}`);
+-          return;
+-        }
+-      } else {
+-        await revoke(id);
+-        if (id === current?.id) {
+-          saveDevice(null);
+-          if (capable) await disableBrowserSubscription().catch(() => {});
+-        }
+-      }
+-      setStatus("已撤销该通知订阅。");
+-      await refresh();
+-    } catch (error) {
+-      setStatus(error.message);
+-    } finally {
+-      setBusy(false);
+-    }
++  function disable(id = null) {
++    return disableNotification({ busy, setBusy, setStatus, readDevice, disableBrowserSubscription,
++      revoke, saveDevice, capable, refresh }, id);
+   }
+ 
+-  const currentDevice = info?.subscriptions.find(subscription => subscription.id === readDevice()?.id);
++  const currentDevice = info?.subscriptions.find(subscription => subscription.id === deviceId);
+   const approvalEnabled = currentDevice?.approvalNotifications === true;
+   return <details className={`pwa-control pwa-notifications${compact ? " pwa-notifications-compact" : ""}`} open={open}
+     onToggle={event => setOpen(event.currentTarget.open)}>
+@@ -198,7 +222,7 @@ export function PwaNotifications({ workstation, api, compact }) {
+         <button type="button" onClick={() => void enable(!approvalEnabled)} disabled={busy}>
+           {approvalEnabled ? "关闭此设备的审批通知" : "开启此设备的审批通知"}
+         </button>}
+-      {(subscribed || readDevice()?.id) && <button type="button" onClick={() => void disable()} disabled={busy}>关闭此设备</button>}
++      {(subscribed || deviceId) && <button type="button" onClick={() => void disable()} disabled={busy}>关闭此设备</button>}
+     </> : <p>此浏览器环境未提供系统推送。仍可在已打开的工作台查看状态。</p>}
+     {info?.publicKey === null && <p>工作机已暂停推送，仍可撤销已有设备。</p>}
+     {info?.subscriptions.length > 0 && <ul>
+diff --git a/web/src/remote-pairing.jsx b/web/src/remote-pairing.jsx
+index abd49c0..a2d2750 100644
+--- a/web/src/remote-pairing.jsx
++++ b/web/src/remote-pairing.jsx
+@@ -13,6 +13,57 @@ const statusText = {
+   expired: "邀请码或申请已失效，请使用新邀请码。",
+ };
+ 
++function pollPairingState({ state, reload, resumed, pollInterval, setData, setLoadFailed, setReload }) {
++  const controller = new AbortController();
++  let timer;
++  async function refresh() {
++    try {
++      const response = await fetch(path, { cache: "no-store", signal: controller.signal });
++      if (!response.ok && response.status !== 404) throw new Error("无法读取远端绑定状态");
++      const next = response.status === 404 ? { state: "unavailable" } : await response.json();
++      if (!controller.signal.aborted) {
++        setData(next);
++        setLoadFailed(false);
++        if (reload) setReload(0);
++      }
++    } catch {
++      if (controller.signal.aborted) return;
++      if (!state) setLoadFailed(true);
++      // A known state keeps showing; an idle one (no poll) retries while the panel is visible.
++      else if (!pollInterval) timer = setTimeout(refresh, failedReadRetryMs);
++    } finally {
++      if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
++    }
++  }
++  if (!state || reload || resumed.current) void refresh();
++  else timer = setTimeout(refresh, pollInterval);
++  resumed.current = false;
++  return () => {
++    clearTimeout(timer);
++    controller.abort();
++  };
++}
++
++async function submitPairing({ setSubmitting, setError, setData, setExpanded, setReload }, body) {
++  setSubmitting(true);
++  setError("");
++  try {
++    const response = await fetch(path, {
++      method: "POST", headers: { "Content-Type": "application/json" },
++      body: JSON.stringify(body),
++    });
++    const result = await response.json();
++    if (!response.ok) throw new Error(result.error);
++    setData(result);
++    setExpanded(false);
++  } catch (reason) {
++    setError(reason.message || "无法发起绑定");
++    setReload(value => value + 1);
++  } finally {
++    setSubmitting(false);
++  }
++}
++
+ // active is false while the sidebar or its workstation panel is hidden: polling pauses
+ // and resumes with an immediate read when the panel shows again.
+ export function RemotePairing({ loadDirectory, active = true }) {
+@@ -44,54 +95,11 @@ export function RemotePairing({ loadDirectory, active = true }) {
+     }
+     // An idle state does not poll, but a panel shown again still reads once.
+     if (submitting || (state && !pollInterval && !reload && !resumed.current)) return;
+-    const controller = new AbortController();
+-    let timer;
+-    async function refresh() {
+-      try {
+-        const response = await fetch(path, { cache: "no-store", signal: controller.signal });
+-        if (!response.ok && response.status !== 404) throw new Error("无法读取远端绑定状态");
+-        const next = response.status === 404 ? { state: "unavailable" } : await response.json();
+-        if (!controller.signal.aborted) {
+-          setData(next);
+-          setLoadFailed(false);
+-          if (reload) setReload(0);
+-        }
+-      } catch {
+-        if (controller.signal.aborted) return;
+-        if (!state) setLoadFailed(true);
+-        // A known state keeps showing; an idle one (no poll) retries while the panel is visible.
+-        else if (!pollInterval) timer = setTimeout(refresh, failedReadRetryMs);
+-      } finally {
+-        if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
+-      }
+-    }
+-    if (!state || reload || resumed.current) void refresh();
+-    else timer = setTimeout(refresh, pollInterval);
+-    resumed.current = false;
+-    return () => {
+-      clearTimeout(timer);
+-      controller.abort();
+-    };
++    return pollPairingState({ state, reload, resumed, pollInterval, setData, setLoadFailed, setReload });
+   }, [active, state, pollInterval, submitting, reload]);
+ 
+-  async function submit(body) {
+-    setSubmitting(true);
+-    setError("");
+-    try {
+-      const response = await fetch(path, {
+-        method: "POST", headers: { "Content-Type": "application/json" },
+-        body: JSON.stringify(body),
+-      });
+-      const result = await response.json();
+-      if (!response.ok) throw new Error(result.error);
+-      setData(result);
+-      setExpanded(false);
+-    } catch (reason) {
+-      setError(reason.message || "无法发起绑定");
+-      setReload(value => value + 1);
+-    } finally {
+-      setSubmitting(false);
+-    }
++  function submit(body) {
++    return submitPairing({ setSubmitting, setError, setData, setExpanded, setReload }, body);
+   }
+ 
+   function start(event) {
+diff --git a/web/src/result-selection-toolbar.jsx b/web/src/result-selection-toolbar.jsx
+index 1da12e3..5809a7a 100644
+--- a/web/src/result-selection-toolbar.jsx
++++ b/web/src/result-selection-toolbar.jsx
+@@ -10,7 +10,7 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, disabl
+   const currentSelection = useSyncExternalStore(store.subscribe, store.getSelection);
+   const selection = currentSelection && canShow(currentSelection.resultId) ? currentSelection : null;
+   const selectionRef = useRef(selection);
+-  selectionRef.current = selection;
++  useLayoutEffect(() => { selectionRef.current = selection; }, [selection]);
+   const activeContainer = selection?.container ?? null;
+ 
+   function position() {
+@@ -46,7 +46,7 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, disabl
+   }
+ 
+   const positionRef = useRef(position);
+-  positionRef.current = position;
++  useLayoutEffect(() => { positionRef.current = position; }, [position]);
+ 
+   useLayoutEffect(() => {
+     if (!selection) return;
+diff --git a/web/src/result-selection.js b/web/src/result-selection.js
+index b28f0cc..d94fb2f 100644
+--- a/web/src/result-selection.js
++++ b/web/src/result-selection.js
+@@ -35,53 +35,55 @@ function readResultSelection(container) {
+     ? { ...selected, range: sourceRange, text: sourceText.slice(sourceRange.start, sourceRange.end) } : null;
+ }
+ 
+-export function useResultSelection(viewport, taskId) {
+-  const store = useMemo(() => {
+-    const listeners = new Set();
+-    let selected = null;
+-    let frame = null;
+-    function publish(next) {
+-      if (selected === next) return;
+-      selected = next;
+-      for (const listener of listeners) listener();
+-    }
+-    function retainsSelection(id) {
+-      return document.activeElement?.dataset.quoteResult === id && document.getSelection()?.isCollapsed;
+-    }
+-    function selectionChanged() {
+-      frame ??= requestAnimationFrame(() => {
++function createResultSelectionStore(viewport) {
++  const listeners = new Set();
++  let selected = null;
++  let frame = null;
++  function publish(next) {
++    if (selected === next) return;
++    selected = next;
++    for (const listener of listeners) listener();
++  }
++  function retainsSelection(id) {
++    return document.activeElement?.dataset.quoteResult === id && document.getSelection()?.isCollapsed;
++  }
++  function selectionChanged() {
++    if (frame === null) frame = requestAnimationFrame(() => {
++      frame = null;
++      const next = readResultSelection(viewport.current);
++      if (!next && selected && retainsSelection(selected.resultId)) return;
++      publish(next);
++    });
++  }
++  return {
++    getSelection: () => selected,
++    subscribe(listener) {
++      listeners.add(listener);
++      return () => listeners.delete(listener);
++    },
++    selectionFor(id) {
++      const live = readResultSelection(viewport.current);
++      if (live) publish(live);
++      const selection = live ?? (retainsSelection(id) ? selected : null);
++      return selection?.resultId === id ? selection.range : null;
++    },
++    clearSelection() {
++      if (readResultSelection(viewport.current)) document.getSelection()?.removeAllRanges();
++      publish(null);
++    },
++    listen() {
++      document.addEventListener("selectionchange", selectionChanged);
++      return () => {
++        document.removeEventListener("selectionchange", selectionChanged);
++        if (frame !== null) cancelAnimationFrame(frame);
+         frame = null;
+-        const next = readResultSelection(viewport.current);
+-        if (!next && selected && retainsSelection(selected.resultId)) return;
+-        publish(next);
+-      });
+-    }
+-    return {
+-      getSelection: () => selected,
+-      subscribe(listener) {
+-        listeners.add(listener);
+-        return () => listeners.delete(listener);
+-      },
+-      selectionFor(id) {
+-        const live = readResultSelection(viewport.current);
+-        if (live) publish(live);
+-        const selection = live ?? (retainsSelection(id) ? selected : null);
+-        return selection?.resultId === id ? selection.range : null;
+-      },
+-      clearSelection() {
+-        if (readResultSelection(viewport.current)) document.getSelection()?.removeAllRanges();
+-        publish(null);
+-      },
+-      listen() {
+-        document.addEventListener("selectionchange", selectionChanged);
+-        return () => {
+-          document.removeEventListener("selectionchange", selectionChanged);
+-          if (frame !== null) cancelAnimationFrame(frame);
+-          frame = null;
+-        };
+-      },
+-    };
+-  }, [taskId, viewport]);
++      };
++    },
++  };
++}
++
++export function useResultSelection(viewport, taskId) {
++  const store = useMemo(() => createResultSelectionStore(viewport), [taskId, viewport]);
+   useLayoutEffect(() => taskId ? store.listen() : undefined, [store, taskId]);
+   return store;
+ }
+diff --git a/web/src/review-controls.jsx b/web/src/review-controls.jsx
+index 724cf72..a49764a 100644
+--- a/web/src/review-controls.jsx
++++ b/web/src/review-controls.jsx
+@@ -154,6 +154,29 @@ export function ComposerReviewControl({ projectId, workstationUuid, defaults, to
+   </>;
+ }
+ 
++async function requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus, assignmentId, send, isMounted }) {
++  if (selection.modelId || selection.reasoningEffort) {
++    const { modelId } = reviewSettingDefaults(defaults, selection);
++    const { baseQuery, query } = reviewCatalogQueries(projectId, modelId, selection);
++    // A 422 refreshes the base catalogue. A transport failure supplies no new evidence.
++    await modelCatalogs.load(api, workstationUuid, baseQuery, query,
++      { recoverWith: query !== baseQuery ? baseQuery : undefined }).catch(error => {
++      if (error.errorCode === "WORKSTATION_IDENTITY_CHANGED") throw error;
++    });
++    if (!isMounted()) return;
++    if (reviewSettingsInvalid(selection, modelCatalogs.get(workstationUuid, query)?.data,
++      modelCatalogs.getModelEvidence(workstationUuid, baseQuery)?.data)) {
++      return { message: invalidReviewSettings };
++    }
++  }
++  return await send(assignmentId, "review", {
++    toolId: selection.toolId,
++    modelId: selection.modelId?.trim() || undefined,
++    reasoningEffort: selection.reasoningEffort?.trim() || undefined,
++    instruction: focus || undefined,
++  }, "独立审稿");
++}
++
+ export function ManualReview({ projectId, workstationUuid, defaults, tools, preference, item, disabled, send }) {
+   const [open, setOpen] = useState(false);
+   const [override, setOverride] = useState(null);
+@@ -179,37 +202,17 @@ export function ManualReview({ projectId, workstationUuid, defaults, tools, pref
+     if (requesting.current) return;
+     requesting.current = true;
+     setError("");
+-    try {
+-      if (selection.modelId || selection.reasoningEffort) {
+-        const { modelId } = reviewSettingDefaults(defaults, selection);
+-        const { baseQuery, query } = reviewCatalogQueries(projectId, modelId, selection);
+-        // A 422 refreshes the base catalogue. A transport failure supplies no new evidence.
+-        await modelCatalogs.load(api, workstationUuid, baseQuery, query,
+-          { recoverWith: query !== baseQuery ? baseQuery : undefined }).catch(error => {
+-          if (error.errorCode === "WORKSTATION_IDENTITY_CHANGED") throw error;
+-        });
+-        if (!mounted.current) return;
+-        if (reviewSettingsInvalid(selection, modelCatalogs.get(workstationUuid, query)?.data,
+-          modelCatalogs.getModelEvidence(workstationUuid, baseQuery)?.data)) {
+-          setError(invalidReviewSettings);
+-          return;
+-        }
+-      }
+-      const result = await send(item.assignmentId, "review", {
+-        toolId: selection.toolId,
+-        modelId: selection.modelId?.trim() || undefined,
+-        reasoningEffort: selection.reasoningEffort?.trim() || undefined,
+-        instruction: focus || undefined,
+-      }, "独立审稿");
++    await requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus,
++      assignmentId: item.assignmentId, send, isMounted: () => mounted.current }).then(result => {
+       if (result === "settled") {
+         setOpen(false);
+         setInstruction("");
+       } else if (result?.message) setError(result.message);
+-    } catch (error) {
++    }, error => {
+       if (mounted.current) setError(error.message ?? "无法验证审稿设置。");
+-    } finally {
++    }).finally(() => {
+       requesting.current = false;
+-    }
++    });
+   }
+   return <>
+     <ReplyAction icon={ScanSearch} label="审稿" text="审稿" disabled={disabled || !canReview}
+diff --git a/web/src/sidebar-pinned-summaries.jsx b/web/src/sidebar-pinned-summaries.jsx
+index abb9759..0eeb852 100644
+--- a/web/src/sidebar-pinned-summaries.jsx
++++ b/web/src/sidebar-pinned-summaries.jsx
+@@ -117,12 +117,88 @@ function stop(job) {
+   job.controller?.abort();
+ }
+ 
++function startPollingJob(job, target, readQueue, lifecycleRef, publish) {
++  job.bindingChanged = false;
++  const controller = new AbortController();
++  job.controller = controller;
++  const signal = controller.signal;
++  const ids = [...job.ids];
++  let inFlight = false;
++  let wakePending = false;
++  function schedule(delay = 0) {
++    clearTimeout(job.timer);
++    if (signal.aborted || document.hidden) return;
++    const wait = Math.max(delay, job.retryAt - Date.now());
++    if (wait > 0) job.timer = setTimeout(() => void poll(), wait);
++    else void poll();
++  }
++  async function poll() {
++    if (signal.aborted || document.hidden) return;
++    inFlight = true;
++    try {
++      for (let start = 0; start < ids.length; start += batchSize) {
++        const batch = ids.slice(start, start + batchSize);
++        try {
++          const query = new URLSearchParams({ ids: batch.join(",") });
++          // Limit auxiliary requests on the shared browser origin, with cooldowns scoped to each target.
++          const { data, error, order } = await readQueue(() => {
++            const order = nextSidebarRequest();
++            return target.read(`/api/tasks/sidebar?${query}`, {
++              headers: { "X-Windrose-Expected-Workstation": job.uuid }, signal,
++            }).then(data => ({ data, order }), error => ({ error }));
++          }, signal);
++          if (signal.aborted) return;
++          if (error) throw error;
++          if (typeof data?.workstationUuid === "string" && data.workstationUuid !== job.uuid) {
++            job.tasks.clear();
++            publish(job);
++            break;
++          }
++          const result = data?.workstationUuid === job.uuid && parseBatch(data, batch);
++          if (!result) throw new Error("工作机返回了无效的置顶任务摘要。");
++          const access = lifecycleRef.current;
++          applySidebarResult(job, batch, result, order, access, access.record);
++          publish(job);
++        } catch (error) {
++          if (signal.aborted) return;
++          if (invalidAccess(error)) {
++            job.tasks.clear();
++            publish(job);
++            if (error.errorCode === "TARGET_BINDING_CHANGED") {
++              job.bindingChanged = true;
++              controller.abort();
++            }
++            break;
++          }
++          if (error.status === 429) {
++            job.retryAt = error.retryAfter ?? Date.now() + 4500;
++            markStale(job, ids.slice(start));
++            publish(job);
++            break;
++          }
++          markStale(job, batch);
++          publish(job);
++        }
++      }
++    } finally {
++      inFlight = false;
++      if (!signal.aborted) schedule(wakePending ? 0 : refreshDelay);
++      wakePending = false;
++    }
++  }
++  job.wake = () => {
++    if (inFlight) wakePending = true;
++    else schedule();
++  };
++  schedule();
++}
++
+ export function usePinnedTaskSummaries({ targets, taskPins, lifecycle }) {
+   const jobs = useRef(new Map());
+   const [summaries, setSummaries] = useState(() => new Map());
+   const [readQueue] = useState(() => createOverviewReadQueue({ spacing: 0, concurrency: 2 }));
+   const lifecycleRef = useRef(lifecycle);
+-  lifecycleRef.current = lifecycle;
++  useLayoutEffect(() => { lifecycleRef.current = lifecycle; }, [lifecycle]);
+ 
+   function publish(job) {
+     const snapshot = { uuid: job.uuid, tasks: new Map(job.tasks) };
+@@ -190,79 +266,7 @@ export function usePinnedTaskSummaries({ targets, taskPins, lifecycle }) {
+       stop(job);
+       job.wake = undefined;
+       if (job.paused || !job.ids.size) continue;
+-      job.bindingChanged = false;
+-      const controller = new AbortController();
+-      job.controller = controller;
+-      const signal = controller.signal;
+-      const ids = [...job.ids];
+-      let inFlight = false;
+-      let wakePending = false;
+-      function schedule(delay = 0) {
+-        clearTimeout(job.timer);
+-        if (signal.aborted || document.hidden) return;
+-        const wait = Math.max(delay, job.retryAt - Date.now());
+-        if (wait > 0) job.timer = setTimeout(() => void poll(), wait);
+-        else void poll();
+-      }
+-      async function poll() {
+-        if (signal.aborted || document.hidden) return;
+-        inFlight = true;
+-        try {
+-          for (let start = 0; start < ids.length; start += batchSize) {
+-            const batch = ids.slice(start, start + batchSize);
+-            try {
+-              const query = new URLSearchParams({ ids: batch.join(",") });
+-              // Limit auxiliary requests on the shared browser origin, with cooldowns scoped to each target.
+-              const { data, error, order } = await readQueue(() => {
+-                const order = nextSidebarRequest();
+-                return target.read(`/api/tasks/sidebar?${query}`, {
+-                  headers: { "X-Windrose-Expected-Workstation": job.uuid }, signal,
+-                }).then(data => ({ data, order }), error => ({ error }));
+-              }, signal);
+-              if (signal.aborted) return;
+-              if (error) throw error;
+-              if (typeof data?.workstationUuid === "string" && data.workstationUuid !== job.uuid) {
+-                job.tasks.clear();
+-                publish(job);
+-                break;
+-              }
+-              const result = data?.workstationUuid === job.uuid && parseBatch(data, batch);
+-              if (!result) throw new Error("工作机返回了无效的置顶任务摘要。");
+-              const access = lifecycleRef.current;
+-              applySidebarResult(job, batch, result, order, access, access.record);
+-              publish(job);
+-            } catch (error) {
+-              if (signal.aborted) return;
+-              if (invalidAccess(error)) {
+-                job.tasks.clear();
+-                publish(job);
+-                if (error.errorCode === "TARGET_BINDING_CHANGED") {
+-                  job.bindingChanged = true;
+-                  controller.abort();
+-                }
+-                break;
+-              }
+-              if (error.status === 429) {
+-                job.retryAt = error.retryAfter ?? Date.now() + 4500;
+-                markStale(job, ids.slice(start));
+-                publish(job);
+-                break;
+-              }
+-              markStale(job, batch);
+-              publish(job);
+-            }
+-          }
+-        } finally {
+-          inFlight = false;
+-          if (!signal.aborted) schedule(wakePending ? 0 : refreshDelay);
+-          wakePending = false;
+-        }
+-      }
+-      job.wake = () => {
+-        if (inFlight) wakePending = true;
+-        else schedule();
+-      };
+-      schedule();
++      startPollingJob(job, target, readQueue, lifecycleRef, publish);
+     }
+   });
+ 
+diff --git a/web/src/sidebar-task-pins.jsx b/web/src/sidebar-task-pins.jsx
+index 5cae39d..fd0d66c 100644
+--- a/web/src/sidebar-task-pins.jsx
++++ b/web/src/sidebar-task-pins.jsx
+@@ -87,15 +87,39 @@ function nextPinRank(pins) {
+   return rank;
+ }
+ 
++function persistPins(unsaved, saved) {
++  for (const [id, rank] of unsaved) {
++    const key = pinPrefix + id;
++    try {
++      if (rank === null && !saved.legacy.has(id)) localStorage.removeItem(key);
++      else localStorage.setItem(key, rank === null ? removedPinValue : String(rank));
++      applyPinChange(saved.pins, id, rank);
++      unsaved.delete(id);
++    } catch {}
++  }
++}
++
++function persistDeletionFacts(uuid, known) {
++  const persisted = [];
++  for (const id of known) {
++    try {
++      const key = `${deletedPrefix}${uuid}.${id}`;
++      if (localStorage.getItem(key) !== "1") localStorage.setItem(key, "1");
++      persisted.push(id);
++    } catch {}
++  }
++  return persisted;
++}
++
+ export function useSidebarTaskPins() {
+   const unsaved = useRef(new Map());
+   const focusPin = useRef(null);
+-  const lastSaved = useRef(null);
+-  const knownDeleted = useRef(null);
+-  if (!lastSaved.current) lastSaved.current = readSavedPins() ?? { legacy: new Set(), pins: new Map() };
+-  if (!knownDeleted.current) knownDeleted.current = readDeletedTasks(new Map());
++  const [initialPins] = useState(() => readSavedPins() ?? { legacy: new Set(), pins: new Map() });
++  const [initialDeleted] = useState(() => readDeletedTasks(new Map()));
++  const lastSaved = useRef(initialPins);
++  const knownDeleted = useRef(initialDeleted);
+   const [{ ids, deletedByUuid }, setState] = useState(() => ({
+-    ids: orderedPinIds(lastSaved.current.pins), deletedByUuid: knownDeleted.current,
++    ids: orderedPinIds(initialPins.pins), deletedByUuid: initialDeleted,
+   }));
+   const byWorkstation = useMemo(() => {
+     const grouped = new Map();
+@@ -139,16 +163,9 @@ export function useSidebarTaskPins() {
+   }, [sync]);
+ 
+   const persist = useCallback(saved => {
+-    for (const [id, rank] of unsaved.current) {
+-      const key = pinPrefix + id;
+-      try {
+-        if (rank === null && !saved.legacy.has(id)) localStorage.removeItem(key);
+-        else localStorage.setItem(key, rank === null ? removedPinValue : String(rank));
+-        applyPinChange(saved.pins, id, rank);
+-        unsaved.current.delete(id);
+-      } catch {}
+-    }
+-    lastSaved.current = saved;
++    const next = { ...saved, pins: new Map(saved.pins) };
++    persistPins(unsaved.current, next);
++    lastSaved.current = next;
+     sync();
+   }, [sync]);
+ 
+@@ -170,14 +187,7 @@ export function useSidebarTaskPins() {
+     const known = [...new Set(taskIds.filter(id => uuidPattern.test(id)))];
+     if (!known.length) return [];
+     knownDeleted.current = withDeletedTasks(knownDeleted.current, uuid, known);
+-    const persisted = [];
+-    for (const id of known) {
+-      try {
+-        const key = `${deletedPrefix}${uuid}.${id}`;
+-        if (localStorage.getItem(key) !== "1") localStorage.setItem(key, "1");
+-        persisted.push(id);
+-      } catch {}
+-    }
++    const persisted = persistDeletionFacts(uuid, known);
+     sync();
+     return persisted;
+   }, [sync]);
+diff --git a/web/src/task-history.jsx b/web/src/task-history.jsx
+index c587b7b..3fb9ecb 100644
+--- a/web/src/task-history.jsx
++++ b/web/src/task-history.jsx
+@@ -56,6 +56,30 @@ function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onN
+   </li>;
+ }
+ 
++async function pumpHistorySearch({ active, desired, dialog, historyQueue, workstationUuid, workstationKey, request, setView, localRelay }) {
++  if (active.current || !desired.current || !dialog.current?.open) return;
++  const job = desired.current;
++  active.current = job;
++  try {
++    const page = await historyQueue(workstationUuid ?? workstationKey, `history:${workstationKey}`,
++      () => dialog.current?.open && desired.current === job ? request("/api/task-history/search", {
++        method: "POST",
++        headers: { "Content-Type": "application/json" },
++        body: job.body,
++      }) : undefined);
++    if (page === undefined) return;
++    if (!Array.isArray(page.items)) throw new Error("工作机未返回任务历史。");
++    if (desired.current === job && dialog.current?.open) setView({ status: "ready", page });
++  } catch (error) {
++    if (desired.current === job && dialog.current?.open) {
++      setView({ status: "error", message: searchFailure(error, localRelay), login: !localRelay && error.status === 401 });
++    }
++  } finally {
++    active.current = null;
++    if (desired.current !== job) void pumpHistorySearch({ active, desired, dialog, historyQueue, workstationUuid, workstationKey, request, setView, localRelay });
++  }
++}
++
+ export function TaskHistory({ open, onClose, request, localRelay, title, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid }) {
+   const dialog = useRef(null);
+   const input = useRef(null);
+@@ -70,28 +94,8 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
+   const [view, setView] = useState({ status: "initial" });
+   const [slow, setSlow] = useState(false);
+ 
+-  async function pump() {
+-    if (active.current || !desired.current || !dialog.current?.open) return;
+-    const job = desired.current;
+-    active.current = job;
+-    try {
+-      const page = await historyQueue(workstationUuid ?? workstationKey, `history:${workstationKey}`,
+-        () => dialog.current?.open && desired.current === job ? request("/api/task-history/search", {
+-          method: "POST",
+-          headers: { "Content-Type": "application/json" },
+-          body: job.body,
+-        }) : undefined);
+-      if (page === undefined) return;
+-      if (!Array.isArray(page.items)) throw new Error("工作机未返回任务历史。");
+-      if (desired.current === job && dialog.current?.open) setView({ status: "ready", page });
+-    } catch (error) {
+-      if (desired.current === job && dialog.current?.open) {
+-        setView({ status: "error", message: searchFailure(error, localRelay), login: !localRelay && error.status === 401 });
+-      }
+-    } finally {
+-      active.current = null;
+-      if (desired.current !== job) void pump();
+-    }
++  function pump() {
++    return pumpHistorySearch({ active, desired, dialog, historyQueue, workstationUuid, workstationKey, request, setView, localRelay });
+   }
+ 
+   function load(filters, cursor) {
+@@ -102,6 +106,13 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
+     void pump();
+   }
+ 
++  function firstPage(filters, range = dateRange(days)) {
++    const next = { ...filters, ...range };
++    setCriteria(next);
++    setCursors([undefined]);
++    load(next);
++  }
++
+   useLayoutEffect(() => {
+     const element = dialog.current;
+     if (!open) {
+@@ -131,13 +142,6 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
+     if (view.status === "ready") list.current.scrollTop = 0;
+   }, [view]);
+ 
+-  function firstPage(filters, range = dateRange(days)) {
+-    const next = { ...filters, ...range };
+-    setCriteria(next);
+-    setCursors([undefined]);
+-    load(next);
+-  }
+-
+   function changeFilter(name, value) {
+     firstPage({ ...criteria, [name]: value || undefined });
+   }
+@@ -171,6 +175,7 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
+   }
+ 
+   const page = view.status === "ready" ? view.page : null;
++  const nextCursor = page?.nextCursor;
+   return <dialog ref={dialog} className="task-history" aria-labelledby={titleId}
+     onKeyDown={event => {
+       if (event.nativeEvent.isComposing || !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
+@@ -229,8 +234,8 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
+       <button type="button" className="quiet" disabled={cursors.length === 1 || view.status === "loading"}
+         onClick={() => turnPage(cursors.slice(0, -1))}>上一页</button>
+       <span className="muted">第 {cursors.length} 页</span>
+-      <button type="button" className="quiet" disabled={!page?.nextCursor}
+-        onClick={() => turnPage([...cursors, page.nextCursor])}>下一页</button>
++      <button type="button" className="quiet" disabled={!nextCursor}
++        onClick={() => { if (nextCursor) turnPage([...cursors, nextCursor]); }}>下一页</button>
+     </footer>
+   </dialog>;
+ }
+diff --git a/web/src/task-title-editor.jsx b/web/src/task-title-editor.jsx
+index f7765a9..32527c0 100644
+--- a/web/src/task-title-editor.jsx
++++ b/web/src/task-title-editor.jsx
+@@ -3,6 +3,32 @@ import "./task-title-editor.css";
+ 
+ const titleLimit = 160;
+ 
++async function saveTaskTitle({ cancelled, pending, edit, finish, attemptedTitle, setError, setSaving, onSave, input }, restoreFocus) {
++  if (cancelled.current || pending.current || !edit) return;
++  const nextTitle = edit.draft.trim();
++  if (nextTitle === edit.initial.trim()) {
++    finish(restoreFocus);
++    return;
++  }
++  if (!nextTitle || nextTitle.length > titleLimit) {
++    setError(nextTitle ? `任务标题最多 ${titleLimit} 个字符。` : "任务标题不能为空。");
++    return;
++  }
++  pending.current = true;
++  attemptedTitle.current = nextTitle;
++  setSaving(true);
++  setError("");
++  try {
++    await onSave(nextTitle, edit.expectedTitle);
++    finish(restoreFocus && document.activeElement === input.current);
++  } catch (failure) {
++    setError(failure?.message || "标题保存失败，请重试。");
++  } finally {
++    pending.current = false;
++    setSaving(false);
++  }
++}
++
+ export function TaskTitleEditor({ headingRef, title, savedTitle, editable, onSave }) {
+   const [edit, setEdit] = useState(null);
+   const [error, setError] = useState("");
+@@ -47,30 +73,8 @@ export function TaskTitleEditor({ headingRef, title, savedTitle, editable, onSav
+     setEdit(null);
+   }
+ 
+-  async function save(restoreFocus) {
+-    if (cancelled.current || pending.current || !edit) return;
+-    const nextTitle = edit.draft.trim();
+-    if (nextTitle === edit.initial.trim()) {
+-      finish(restoreFocus);
+-      return;
+-    }
+-    if (!nextTitle || nextTitle.length > titleLimit) {
+-      setError(nextTitle ? `任务标题最多 ${titleLimit} 个字符。` : "任务标题不能为空。");
+-      return;
+-    }
+-    pending.current = true;
+-    attemptedTitle.current = nextTitle;
+-    setSaving(true);
+-    setError("");
+-    try {
+-      await onSave(nextTitle, edit.expectedTitle);
+-      finish(restoreFocus && document.activeElement === input.current);
+-    } catch (failure) {
+-      setError(failure?.message || "标题保存失败，请重试。");
+-    } finally {
+-      pending.current = false;
+-      setSaving(false);
+-    }
++  function save(restoreFocus) {
++    return saveTaskTitle({ cancelled, pending, edit, finish, attemptedTitle, setError, setSaving, onSave, input }, restoreFocus);
+   }
+ 
+   return <h1 ref={headingRef} className={`workspace-title task-title${editing ? " task-title-editing" : ""}`}
+diff --git a/web/src/tool-center.jsx b/web/src/tool-center.jsx
+index ae16b09..7351256 100644
+--- a/web/src/tool-center.jsx
++++ b/web/src/tool-center.jsx
+@@ -171,6 +171,26 @@ function NativeManagement({ toolId }) {
+   </section>;
+ }
+ 
++async function readToolStatus({ projectId, toolId, manualRefresh, setSnapshot, setError, setRefreshing }, read, signal) {
++  try {
++    const query = new URLSearchParams({ projectId });
++    if (manualRefresh.current) {
++      query.set("refresh", "1");
++      manualRefresh.current = false;
++    }
++    const data = await read(`/api/tools/${encodeURIComponent(toolId)}/status?${query}`);
++    if (!signal.aborted) {
++      setSnapshot(data);
++      setError("");
++    }
++  } catch (failure) {
++    if (!signal.aborted) setError(failure.message);
++  } finally {
++    if (!signal.aborted) setRefreshing(false);
++  }
++  return 60_000;
++}
++
+ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
+   const [snapshot, setSnapshot] = useState(null);
+   const [error, setError] = useState("");
+@@ -180,25 +200,7 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
+ 
+   useEffect(() => {
+     setRefreshing(true);
+-    return poll(async (read, signal) => {
+-      try {
+-        const query = new URLSearchParams({ projectId });
+-        if (manualRefresh.current) {
+-          query.set("refresh", "1");
+-          manualRefresh.current = false;
+-        }
+-        const data = await read(`/api/tools/${encodeURIComponent(tool.id)}/status?${query}`);
+-        if (!signal.aborted) {
+-          setSnapshot(data);
+-          setError("");
+-        }
+-      } catch (failure) {
+-        if (!signal.aborted) setError(failure.message);
+-      } finally {
+-        if (!signal.aborted) setRefreshing(false);
+-      }
+-      return 60_000;
+-    });
++    return poll((read, signal) => readToolStatus({ projectId, toolId: tool.id, manualRefresh, setSnapshot, setError, setRefreshing }, read, signal));
+   }, [projectId, tool.id, attempt, reload, poll]);
+ 
+   return <>
+diff --git a/web/src/workspace-overview.jsx b/web/src/workspace-overview.jsx
+index fe9dd60..b111e6a 100644
+--- a/web/src/workspace-overview.jsx
++++ b/web/src/workspace-overview.jsx
+@@ -119,6 +119,79 @@ function lifecycleRevision(revisions, key, snapshot) {
+   return `${uuid}:${revisions.get(uuid) ?? 0}:${revisions.get(key) ?? 0}`;
+ }
+ 
++function createOverviewPoller({
++  active, controller, latest, refreshes, observed, depths, readQueue, needsRefresh, update, setErrors, setPaging,
++}) {
++  return async function poll(key, worker) {
++    if (controller.signal.aborted || document.hidden || worker.inFlight) return;
++    const workstation = latest.current.find(item => item.key === key);
++    if (!workstation) return;
++    worker.inFlight = true;
++    worker.wake = false;
++    const startedWith = refreshes.current;
++    const previous = observed.current.get(key)?.snapshot;
++    const requested = [...worker.requests];
++    const wanted = new Map(active ? depths.current.get(key) : undefined);
++    let delay = 12000;
++    const read = path => readQueue(async () => {
++      if (document.hidden || needsRefresh(key, previous, startedWith)) {
++        throw new DOMException("总览读取已过时", "AbortError");
++      }
++      const order = nextSidebarRequest();
++      const data = await workstation.request(path, {
++        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
++      });
++      if (!data?.sections) return data;
++      const sections = Object.fromEntries(Object.entries(data.sections).map(([section, page]) => [
++        section, Array.isArray(page?.items) ? { ...page, items: stampSidebarTasks(page.items, order) } : page,
++      ]));
++      return { ...data, sections };
++    }, controller.signal);
++    try {
++      const observedAt = performance.now();
++      const first = validateOverviewPage(await read("/api/overview"), allSections);
++      if (needsRefresh(key, first, startedWith)) {
++        worker.wake = true;
++        return;
++      }
++      const { snapshot, errors } = await readOverviewPages(first, previous, wanted,
++        (section, cursor) => read("/api/overview?" + new URLSearchParams({ section, cursor })));
++      if (controller.signal.aborted) return;
++      if (needsRefresh(key, snapshot, startedWith)) {
++        worker.wake = true;
++        return;
++      }
++      update(key, existing => ({ state: "online", snapshot, observedAt,
++        displaySnapshot: reuseOverviewDisplaySnapshot(existing?.displaySnapshot, snapshot) }));
++      if (active) {
++        setErrors(key, workstation.name, errors, wanted.keys());
++        if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
++      }
++    } catch (error) {
++      if (!controller.signal.aborted && !needsRefresh(key, previous, startedWith) && error.name !== "AbortError") {
++        update(key, existing => unreadable(error, existing));
++        if (error.status === 429) {
++          delay = Math.max(4500, (error.retryAfter ?? 0) - Date.now());
++          setErrors(key, workstation.name, new Map(requested.map(section => [section, error])), requested);
++        }
++      }
++    } finally {
++      worker.inFlight = false;
++      if (!controller.signal.aborted) {
++        for (const section of requested) worker.requests.delete(section);
++        if (requested.length) setPaging(current => {
++          const next = { ...current };
++          for (const section of requested) next[section] -= 1;
++          return next;
++        });
++        if (!document.hidden) {
++          worker.timer = setTimeout(() => void poll(key, worker), worker.wake ? 0 : delay);
++        }
++      }
++    }
++  };
++}
++
+ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes, lifecycleRevisions, readQueue }) {
+   const [status, setStatus] = useState(new Map());
+   const [paging, setPaging] = useState({});
+@@ -127,11 +200,13 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes,
+   const observed = useRef(status);
+   const depths = useRef(new Map());
+   const latest = useRef(workstations);
+-  latest.current = workstations;
+   const machineKeys = JSON.stringify(workstations.map(entry => entry.key));
+   const refreshes = useRef({ overviewRefreshes, lifecycleRevisions });
+-  refreshes.current = { overviewRefreshes, lifecycleRevisions };
+-  const appliedRefreshes = useRef(refreshes.current);
++  const appliedRefreshes = useRef({ overviewRefreshes, lifecycleRevisions });
++  useLayoutEffect(() => {
++    latest.current = workstations;
++    refreshes.current = { overviewRefreshes, lifecycleRevisions };
++  }, [workstations, overviewRefreshes, lifecycleRevisions]);
+ 
+   function needsRefresh(key, snapshot, previous) {
+     const current = refreshes.current;
+@@ -170,74 +245,9 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes,
+       });
+     }
+ 
+-    async function poll(key, worker) {
+-      if (controller.signal.aborted || document.hidden || worker.inFlight) return;
+-      const workstation = latest.current.find(item => item.key === key);
+-      if (!workstation) return;
+-      worker.inFlight = true;
+-      worker.wake = false;
+-      const startedWith = refreshes.current;
+-      const previous = observed.current.get(key)?.snapshot;
+-      const requested = [...worker.requests];
+-      const wanted = new Map(active ? depths.current.get(key) : undefined);
+-      let delay = 12000;
+-      const read = path => readQueue(async () => {
+-        if (document.hidden || needsRefresh(key, previous, startedWith)) {
+-          throw new DOMException("总览读取已过时", "AbortError");
+-        }
+-        const order = nextSidebarRequest();
+-        const data = await workstation.request(path, {
+-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
+-        });
+-        if (!data?.sections) return data;
+-        const sections = Object.fromEntries(Object.entries(data.sections).map(([section, page]) => [
+-          section, Array.isArray(page?.items) ? { ...page, items: stampSidebarTasks(page.items, order) } : page,
+-        ]));
+-        return { ...data, sections };
+-      }, controller.signal);
+-      try {
+-        const observedAt = performance.now();
+-        const first = validateOverviewPage(await read("/api/overview"), allSections);
+-        if (needsRefresh(key, first, startedWith)) {
+-          worker.wake = true;
+-          return;
+-        }
+-        const { snapshot, errors } = await readOverviewPages(first, previous, wanted,
+-          (section, cursor) => read("/api/overview?" + new URLSearchParams({ section, cursor })));
+-        if (controller.signal.aborted) return;
+-        if (needsRefresh(key, snapshot, startedWith)) {
+-          worker.wake = true;
+-          return;
+-        }
+-        update(key, existing => ({ state: "online", snapshot, observedAt,
+-          displaySnapshot: reuseOverviewDisplaySnapshot(existing?.displaySnapshot, snapshot) }));
+-        if (active) {
+-          setErrors(key, workstation.name, errors, wanted.keys());
+-          if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
+-        }
+-      } catch (error) {
+-        if (!controller.signal.aborted && !needsRefresh(key, previous, startedWith) && error.name !== "AbortError") {
+-          update(key, existing => unreadable(error, existing));
+-          if (error.status === 429) {
+-            delay = Math.max(4500, (error.retryAfter ?? 0) - Date.now());
+-            setErrors(key, workstation.name, new Map(requested.map(section => [section, error])), requested);
+-          }
+-        }
+-      } finally {
+-        worker.inFlight = false;
+-        if (!controller.signal.aborted) {
+-          for (const section of requested) worker.requests.delete(section);
+-          if (requested.length) setPaging(current => {
+-            const next = { ...current };
+-            for (const section of requested) next[section] -= 1;
+-            return next;
+-          });
+-          if (!document.hidden) {
+-            worker.timer = setTimeout(() => void poll(key, worker), worker.wake ? 0 : delay);
+-          }
+-        }
+-      }
+-    }
++    const poll = createOverviewPoller({
++      active, controller, latest, refreshes, observed, depths, readQueue, needsRefresh, update, setErrors, setPaging,
++    });
+ 
+     function wake(key, worker) {
+       clearTimeout(worker.timer);
+@@ -360,6 +370,13 @@ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
+   </li>;
+ }
+ 
++function validateSearchPage(page, cursor) {
++  if (!Array.isArray(page.items) || (page.nextCursor !== null
++    && (typeof page.nextCursor !== "string" || page.nextCursor === cursor))) {
++    throw new Error("工作机未返回任务历史。");
++  }
++}
++
+ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, criteria, readQueue, historyQueue, open, taskHref, lifecycleRevisions }) {
+   const { query } = criteria;
+   const [cachedPages, setPages] = useState(new Map());
+@@ -373,8 +390,10 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
+   const visible = useRef(active);
+   const available = useRef(new Set());
+   const previouslyAvailable = useRef(new Set());
+-  visible.current = active;
+-  available.current = new Set(entries.map(({ workstation }) => workstation.key));
++  useLayoutEffect(() => {
++    visible.current = active;
++    available.current = new Set(entries.map(({ workstation }) => workstation.key));
++  }, [active, entries]);
+   const availableKey = JSON.stringify([...revisions]);
+   const revokedKey = JSON.stringify(revokedKeys);
+ 
+@@ -405,8 +424,9 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
+     if (previous?.loading) return;
+     const current = { ...previous, revision, items: previous?.items ?? [], loading: true, error: null };
+     update(workstation.key, current);
++    const queueKey = snapshot.workstationUuid ?? workstation.key;
+     try {
+-      const page = await historyQueue(snapshot.workstationUuid ?? workstation.key, `search:${workstation.key}`, () => readQueue(() => {
++      const page = await historyQueue(queueKey, `search:${workstation.key}`, () => readQueue(() => {
+         if (!live.current || !visible.current || !available.current.has(workstation.key) ||
+             latestPages.current.get(workstation.key) !== current) return undefined;
+         return workstation.request("/api/task-history/search", {
+@@ -416,16 +436,14 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
+           signal: AbortSignal.timeout(requestTimeout),
+         });
+       }));
+-      if (!live.current || latestPages.current.get(workstation.key) !== current) return;
++      if (!live.current) return;
++      if (latestPages.current.get(workstation.key) !== current) return;
+       if (page === undefined) {
+         if (previous) update(workstation.key, { ...previous, loading: false });
+         else update(workstation.key, null);
+         return;
+       }
+-      if (!Array.isArray(page.items) || (page.nextCursor !== null
+-        && (typeof page.nextCursor !== "string" || page.nextCursor === cursor))) {
+-        throw new Error("工作机未返回任务历史。");
+-      }
++      validateSearchPage(page, cursor);
+       update(workstation.key, {
+         revision, items: appendUniqueTasks(current.items, page.items), nextCursor: page.nextCursor, loading: false,
+       });
+diff --git a/web/src/workstation-page.jsx b/web/src/workstation-page.jsx
+index c41646b..c6945ca 100644
+--- a/web/src/workstation-page.jsx
++++ b/web/src/workstation-page.jsx
+@@ -141,11 +141,9 @@ function modelRecoveryTarget({ workstationUuid, toolId, sessionMode, sessionId,
+ function PendingNoticeGroup({ group, count, focusTarget, children }) {
+   const details = useRef(null);
+   useLayoutEffect(() => {
+-    if (focusTarget?.anchor !== group.anchor || !focusTarget.pending.current || details.current.closest("dialog")) return;
+-    details.current.open = true;
+-    details.current.querySelector("h2").focus();
+-    focusTarget.pending.current = false;
+-  }, [group.anchor, focusTarget?.anchor, focusTarget?.revision, focusTarget?.pending]);
++    if (focusTarget?.anchor !== group.anchor) return;
++    focusTarget.focus(details.current);
++  }, [group.anchor, focusTarget?.anchor, focusTarget?.revision, focusTarget?.focus]);
+   return <section className="workspace-notice workspace-pending-notice" aria-label={group.heading}>
+     <details ref={details}>
+       <summary className="workspace-notice-line">{group.heading}（{count}）</summary>
+@@ -155,6 +153,7 @@ function PendingNoticeGroup({ group, count, focusTarget, children }) {
+ }
+ 
+ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhenDisabled, canRetryReview, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
++  "use memo";
+   return pendingGroups.map(group => {
+     const records = commands.filter(command => canRestoreCommand(command) === group.recoverable);
+     if (!records.length) return null;
+@@ -226,6 +225,16 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
+ 
+ const deliveryRecheckMs = 30_000;
+ 
++async function readRecentDeliveries(read, signal, setItems) {
++  try {
++    const data = await read("/api/overview?section=delivered");
++    if (!signal.aborted) setItems(data?.sections?.delivered?.items ?? []);
++  } catch {
++    // Keep the last list; the next check retries.
++  }
++  return deliveryRecheckMs;
++}
++
+ // Below the new-task card: a few recent deliveries the user may want to build on.
+ // The overview's delivered section is ordered by delivery time on the server, so a
+ // task older than the sidebar's 50-task window still shows when it delivered last.
+@@ -237,15 +246,7 @@ function RecentDeliveries({ poll, tasks, occupants, projectNames, taskLink, onNa
+     ...(tasks ?? []).filter(entry => entry.latestState === "succeeded").map(entry => `${entry.taskId}:${entry.latestFinishedAt ?? ""}`),
+     ...(occupants ?? []).map(entry => entry.assignmentId),
+   ].join(",");
+-  useEffect(() => poll(async (read, signal) => {
+-    try {
+-      const data = await read("/api/overview?section=delivered");
+-      if (!signal.aborted) setItems(data?.sections?.delivered?.items ?? []);
+-    } catch {
+-      // Keep the last list; the next check retries.
+-    }
+-    return deliveryRecheckMs;
+-  }), [poll, signature]);
++  useEffect(() => poll((read, signal) => readRecentDeliveries(read, signal, setItems)), [poll, signature]);
+   const delivered = (items ?? []).slice(0, 4);
+   if (!delivered.length) return null;
+   return <section className="new-task-recent" aria-label="最近交付">
+@@ -406,6 +407,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
+   const focusTaskComposer = useRef(false);
+   const focusNewTask = useRef(visible && !taskId && !toolsPage && !memoryPage && !historyOpen);
+   const [focusRevision, refreshNewTaskFocus] = useState(0);
++  const focusPendingNotice = useCallback(details => {
++    if (!focusNewTask.current || details.closest("dialog")) return;
++    details.open = true;
++    details.querySelector("h2").focus();
++    focusNewTask.current = false;
++  }, []);
+   const sidebarToggle = useRef(null);
+   const workspaceScroll = useRef(null);
+   const readingAnchor = useRef(null);
+@@ -2229,7 +2236,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
+     </WorkspaceNotice>}
+     {showAcceptance && <WorkspaceNotice title={acceptance.message} action={acceptance.taskId && taskId !== acceptance.taskId &&
+       <a className="quiet" href={taskLink(acceptance.taskId)} onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a>} />}
+-    <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, pending: focusNewTask, revision: focusRevision }}
++    <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, focus: focusPendingNotice, revision: focusRevision }}
+       disabled={busy || accessLost} checkingKey={checkingReceiptKey} copyWhenDisabled={Boolean(bindingError)} onSend={send}
+       canRetryReview={command => bootstrap?.capabilities?.independentReview === true && bootstrap.workstationUuid === command.workstationUuid}
+       onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery} onCopyInstruction={copyText} />
+diff --git a/web/src/workstation-sidebar.jsx b/web/src/workstation-sidebar.jsx
+index b6252b0..be7f5fa 100644
+--- a/web/src/workstation-sidebar.jsx
++++ b/web/src/workstation-sidebar.jsx
+@@ -142,7 +142,8 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory,
+   const groups = new Map();
+   const pinnedRows = new Map();
+   const workstationKey = workstation.storageKey("");
+-  const summaries = pinnedSummaries?.uuid === bootstrap?.workstationUuid ? pinnedSummaries : undefined;
++  const summariesMatch = pinnedSummaries?.uuid === bootstrap?.workstationUuid;
++  const summaries = summariesMatch ? pinnedSummaries : undefined;
+   const cached = [...(summaries?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstationKey, id));
+   const recent = mergeSidebarRows(bootstrap?.tasks ?? [], cached, sidebarFacts);
+   for (const { entry, stale, statusPending } of overviewTasks ? [] : recent.values()) {
+diff --git a/web/vite.config.js b/web/vite.config.js
+index ea8dfe0..6839642 100644
+--- a/web/vite.config.js
++++ b/web/vite.config.js
+@@ -3,9 +3,8 @@ import tailwindcss from "@tailwindcss/vite";
+ import babel from "@rolldown/plugin-babel";
+ import react, { reactCompilerPreset } from "@vitejs/plugin-react";
+ 
+-// Start with the overview, its sidebar and shared task row. Keep the rest of the
+-// workbench outside the compiler until it has its own regression coverage.
+-const overviewFiles = /\/web\/src\/(?:workspace-overview|overview-sidebar|task-list-row)\.jsx$/;
++// Include hooks in plain JS/TS as well as components in JSX/TSX.
++const workbenchFiles = /\/web\/src\/.*\.[jt]sx?$/;
+ 
+ export function createWorkbenchConfig({
+   compiler = process.env.WINDROSE_REACT_COMPILER !== "0",
+@@ -16,7 +15,7 @@ export function createWorkbenchConfig({
+       tailwindcss(),
+       react(),
+       ...(compiler ? [babel({
+-        include: overviewFiles,
++        include: workbenchFiles,
+         presets: [reactCompilerPreset({ target: "19", logger: compilerLogger })],
+       })] : []),
+       {

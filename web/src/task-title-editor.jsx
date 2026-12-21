@@ -3,6 +3,32 @@ import "./task-title-editor.css";
 
 const titleLimit = 160;
 
+async function saveTaskTitle({ cancelled, pending, edit, finish, attemptedTitle, setError, setSaving, onSave, input }, restoreFocus) {
+  if (cancelled.current || pending.current || !edit) return;
+  const nextTitle = edit.draft.trim();
+  if (nextTitle === edit.initial.trim()) {
+    finish(restoreFocus);
+    return;
+  }
+  if (!nextTitle || nextTitle.length > titleLimit) {
+    setError(nextTitle ? `任务标题最多 ${titleLimit} 个字符。` : "任务标题不能为空。");
+    return;
+  }
+  pending.current = true;
+  attemptedTitle.current = nextTitle;
+  setSaving(true);
+  setError("");
+  try {
+    await onSave(nextTitle, edit.expectedTitle);
+    finish(restoreFocus && document.activeElement === input.current);
+  } catch (failure) {
+    setError(failure?.message || "标题保存失败，请重试。");
+  } finally {
+    pending.current = false;
+    setSaving(false);
+  }
+}
+
 export function TaskTitleEditor({ headingRef, title, savedTitle, editable, onSave }) {
   const [edit, setEdit] = useState(null);
   const [error, setError] = useState("");
@@ -47,30 +73,8 @@ export function TaskTitleEditor({ headingRef, title, savedTitle, editable, onSav
     setEdit(null);
   }
 
-  async function save(restoreFocus) {
-    if (cancelled.current || pending.current || !edit) return;
-    const nextTitle = edit.draft.trim();
-    if (nextTitle === edit.initial.trim()) {
-      finish(restoreFocus);
-      return;
-    }
-    if (!nextTitle || nextTitle.length > titleLimit) {
-      setError(nextTitle ? `任务标题最多 ${titleLimit} 个字符。` : "任务标题不能为空。");
-      return;
-    }
-    pending.current = true;
-    attemptedTitle.current = nextTitle;
-    setSaving(true);
-    setError("");
-    try {
-      await onSave(nextTitle, edit.expectedTitle);
-      finish(restoreFocus && document.activeElement === input.current);
-    } catch (failure) {
-      setError(failure?.message || "标题保存失败，请重试。");
-    } finally {
-      pending.current = false;
-      setSaving(false);
-    }
+  function save(restoreFocus) {
+    return saveTaskTitle({ cancelled, pending, edit, finish, attemptedTitle, setError, setSaving, onSave, input }, restoreFocus);
   }
 
   return <h1 ref={headingRef} className={`workspace-title task-title${editing ? " task-title-editing" : ""}`}

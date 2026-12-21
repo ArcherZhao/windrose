@@ -53,6 +53,19 @@ function ReasoningOptions({ option, value, defaultLabel, observedValue, disabled
   </fieldset>;
 }
 
+async function readSessionTelemetry(read, signal, remoteQuery, taskVersion, setRemote) {
+  try {
+    const snapshot = await read(`/api/sessions/telemetry?${remoteQuery}`);
+    if (!signal.aborted) setRemote({ ...snapshot, query: remoteQuery, taskVersion, checkedVersion: taskVersion });
+    return ["queued", "starting", "running"].includes(snapshot.state) ? 2000 : 12000;
+  } catch {
+    if (!signal.aborted) setRemote(previous => previous?.query === remoteQuery
+      ? { ...previous, checkedVersion: taskVersion, checkFailed: true }
+      : { query: remoteQuery, checkedVersion: taskVersion, checkFailed: true });
+  }
+  return 12000;
+}
+
 function useComposerTelemetry({ feedbackStore, task, toolId, sessionId, pendingAssignmentId, projectId,
   canReadSessionTelemetry, pollWhileVisible, subscribe }) {
   const assignments = task?.assignments;
@@ -71,16 +84,7 @@ function useComposerTelemetry({ feedbackStore, task, toolId, sessionId, pendingA
   useEffect(() => {
     if (!remoteQuery) return;
     const stop = pollWhileVisible(async (read, signal) => {
-      try {
-        const snapshot = await read(`/api/sessions/telemetry?${remoteQuery}`);
-        if (!signal.aborted) setRemote({ ...snapshot, query: remoteQuery, taskVersion, checkedVersion: taskVersion });
-        return ["queued", "starting", "running"].includes(snapshot.state) ? 2000 : 12000;
-      } catch {
-        if (!signal.aborted) setRemote(previous => previous?.query === remoteQuery
-          ? { ...previous, checkedVersion: taskVersion, checkFailed: true }
-          : { query: remoteQuery, checkedVersion: taskVersion, checkFailed: true });
-      }
-      return 12000;
+      return readSessionTelemetry(read, signal, remoteQuery, taskVersion, setRemote);
     }, wake);
     const unsubscribe = subscribe("session-settings", () => wake.current?.());
     return () => { unsubscribe(); stop(); };
@@ -167,6 +171,39 @@ function useNewSessionDefaults({ api, workstationUuid, projectId, toolId, enable
   return enabled ? defaults : null;
 }
 
+function useNormalizedExtras(extraValues, speed) {
+  const chosenExtras = useMemo(() => Object.entries(extraValues)
+    .filter(([, value]) => value)
+    .map(([id, value]) => [id, id === "fast-mode" ? normalizeSpeedChoice(speed, value) : value]),
+    [extraValues, speed]);
+  const normalizedExtraValues = useMemo(() => Object.fromEntries(chosenExtras), [chosenExtras]);
+  return { chosenExtras, normalizedExtraValues };
+}
+
+function useSelectionLabels(modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras) {
+  const selectionLabels = useMemo(() => {
+    const reasoning = catalog?.reasoning;
+    const extras = catalog?.extras ?? [];
+    const saved = modelChoices.get(draftKey);
+    const previous = saved?.scope === scope ? saved : null;
+    const labels = previous?.modelId === modelId ? previous?.labels : undefined;
+    return {
+      model: optionLabel(models, modelId) ?? labels?.model,
+      reasoning: optionLabel(reasoning, reasoningEffort) ??
+        (previous?.reasoningEffort === reasoningEffort ? labels?.reasoning : undefined),
+      extras: Object.fromEntries(chosenExtras.map(([id, value]) => {
+        const option = extras.find(item => item.id === id);
+        const name = extraOptionLabels[id] ?? option?.label ?? id;
+        const valueLabel = optionLabel(option, value);
+        const previousLabel = previous?.extraValues[id] === value ? labels?.extras[id] : undefined;
+        return [id, valueLabel ? `${name} ${valueLabel}` : previousLabel ?? `${name} ${value}`];
+      })),
+    };
+  }, [modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras]);
+
+  return selectionLabels;
+}
+
 export function ModelPicker({ workstationUuid, projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
   feedbackStore, task, sessionId, preflightSessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
@@ -226,33 +263,13 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   const catalogError = identityError ?? entry?.error;
   const loading = !catalog && !catalogError;
   const needsModel = resuming && !catalogModelId;
-  const chosenExtras = useMemo(() => Object.entries(extraValues)
-    .filter(([, value]) => value)
-    .map(([id, value]) => [id, id === "fast-mode" ? normalizeSpeedChoice(speed, value) : value]),
-    [extraValues, speed]);
-  const normalizedExtraValues = useMemo(() => Object.fromEntries(chosenExtras), [chosenExtras]);
+  const { chosenExtras, normalizedExtraValues } = useNormalizedExtras(extraValues, speed);
   const explicitSettings = Boolean(modelId || reasoningEffort || chosenExtras.length);
   const validatingInheritedSettings = !composerSettings && resuming && !modelId && explicitSettings;
   const expectedSessionModelId = validatingInheritedSettings ? guardedModelId : undefined;
   const loadingDefaults = composerSettings && !resuming && !defaults && !skipDefaults;
   const needsLegacyValidation = !composerSettings && explicitSettings && !catalogIsFresh && (!checkingSession || modelId);
-  const selectionLabels = useMemo(() => {
-    const saved = modelChoices.get(draftKey);
-    const previous = saved?.scope === scope ? saved : null;
-    const labels = previous?.modelId === modelId ? previous?.labels : undefined;
-    return {
-      model: optionLabel(models, modelId) ?? labels?.model,
-      reasoning: optionLabel(reasoning, reasoningEffort) ??
-        (previous?.reasoningEffort === reasoningEffort ? labels?.reasoning : undefined),
-      extras: Object.fromEntries(chosenExtras.map(([id, value]) => {
-        const option = extras.find(item => item.id === id);
-        const name = extraOptionLabels[id] ?? option?.label ?? id;
-        const valueLabel = optionLabel(option, value);
-        const previousLabel = previous?.extraValues[id] === value ? labels?.extras[id] : undefined;
-        return [id, valueLabel ? `${name} ${valueLabel}` : previousLabel ?? `${name} ${value}`];
-      })),
-    };
-  }, [modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras]);
+  const selectionLabels = useSelectionLabels(modelChoices, draftKey, scope, models, modelId, catalog, reasoningEffort, chosenExtras);
 
   useLayoutEffect(() => {
     if (modelId || reasoningEffort || chosenExtras.length || skipDefaults) {

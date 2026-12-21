@@ -1,0 +1,199 @@
+{
+  "mode": "complete",
+  "rounds": 1,
+  "size": 16,
+  "warm": 4,
+  "node": "v26.15.1",
+  "chromium": "161.0.8219.4",
+  "playwright": "1.66.1",
+  "host": {
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "27.2.0",
+    "cpu": "Apple M4 Max",
+    "cores": 16
+  },
+  "historyTurns": 24,
+  "stream": "parsed SSE snapshot read to matching frame",
+  "input": "trusted keydown to matching frame",
+  "streamIntervalMs": 200,
+  "builds": {
+    "wide": "94b4619ee46647266d57f752d178603d412eb05790277ed25a778815c4ca3b9d",
+    "complete": "71b09b1319fedf731e325008f0140a9f7f649e21097878a83e53490b93325b23"
+  },
+  "mapBuilds": {
+    "wide": "d19f213720636b01f30fd15e56d3819c899c1c8bd79734964597b8c59e15b885",
+    "complete": "27196ac885384955b08f5031edc2e5ca1bf547152d0b2954ee46cd6e0a0edf3b"
+  },
+  "scripts": "3196bf1c2182ba8ff7c1dc1ac625af62d3d4fdc36a9642575a89f886251a68ae",
+  "runs": [
+    {
+      "round": 0,
+      "mobile": false,
+      "variant": "wide",
+      "scenario": "short-input",
+      "loadedReplies": 1,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": false,
+      "variant": "wide",
+      "scenario": "long-input",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": false,
+      "variant": "wide",
+      "scenario": "long-stream",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 1,
+        "ComposerInput": 1,
+        "DispatchForm": 1,
+        "DispatchMessages": 16,
+        "Assignment": 24
+      }
+    },
+    {
+      "round": 0,
+      "mobile": false,
+      "variant": "complete",
+      "scenario": "short-input",
+      "loadedReplies": 1,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": false,
+      "variant": "complete",
+      "scenario": "long-input",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": false,
+      "variant": "complete",
+      "scenario": "long-stream",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 16,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": true,
+      "variant": "wide",
+      "scenario": "short-input",
+      "loadedReplies": 1,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": true,
+      "variant": "wide",
+      "scenario": "long-input",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": true,
+      "variant": "wide",
+      "scenario": "long-stream",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 1,
+        "ComposerInput": 1,
+        "DispatchForm": 1,
+        "DispatchMessages": 16,
+        "Assignment": 24
+      }
+    },
+    {
+      "round": 0,
+      "mobile": true,
+      "variant": "complete",
+      "scenario": "short-input",
+      "loadedReplies": 1,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": true,
+      "variant": "complete",
+      "scenario": "long-input",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 0,
+        "ComposerInput": 0,
+        "DispatchForm": 0,
+        "DispatchMessages": 0,
+        "Assignment": 0
+      }
+    },
+    {
+      "round": 0,
+      "mobile": true,
+      "variant": "complete",
+      "scenario": "long-stream",
+      "loadedReplies": 24,
+      "calls": {
+        "WorkstationPage": 1,
+        "ComposerInput": 1,
+        "DispatchForm": 1,
+        "DispatchMessages": 16,
+        "Assignment": 24
+      }
+    }
+  ]
+}

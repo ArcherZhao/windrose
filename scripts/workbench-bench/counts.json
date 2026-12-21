@@ -1,0 +1,72 @@
+{
+  "before": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 300
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 300
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 300
+    }
+  },
+  "compiler": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 300
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 300
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 300
+    }
+  },
+  "reuse": {
+    "none": {
+      "TaskCard": 0,
+      "TaskListRow": 0
+    },
+    "one": {
+      "TaskCard": 1,
+      "TaskListRow": 2
+    },
+    "machine": {
+      "TaskCard": 50,
+      "TaskListRow": 100
+    }
+  },
+  "after": {
+    "none": {
+      "TaskCard": 0,
+      "TaskListRow": 0
+    },
+    "one": {
+      "TaskCard": 1,
+      "TaskListRow": 2
+    },
+    "machine": {
+      "TaskCard": 50,
+      "TaskListRow": 100
+    }
+  },
+  "nomemo": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 50
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 51
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 100
+    }
+  }
+}

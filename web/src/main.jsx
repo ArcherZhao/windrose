@@ -1,22 +1,21 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Archive from "lucide-react/icons/archive";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
 import PanelLeft from "lucide-react/icons/panel-left";
 import Plus from "lucide-react/icons/plus";
-import Search from "lucide-react/icons/search";
 import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle, toggleSidebar } from "./sidebar-chrome.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
-import { TaskListRow } from "./task-list-row.jsx";
+import { OverviewTaskNavigation, sidebarRecentTasks } from "./overview-sidebar.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
 import { instructionLimit } from "./composer-draft.js";
 import { matchesShortcut, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
-import { PinnedSidebarTasks, useSidebarTaskPins } from "./sidebar-task-pins.jsx";
+import { useSidebarTaskPins } from "./sidebar-task-pins.jsx";
 import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
-import { compareSidebarObservations, mergeSidebarRows, nextSidebarRequest, sidebarObservation } from "./sidebar-task-order.js";
+import { compareSidebarObservations, nextSidebarRequest, sidebarObservation } from "./sidebar-task-order.js";
 import { WorkspaceOverview } from "./workspace-overview.jsx";
 import { createHistoryRequestQueue } from "./workspace-overview.js";
 import "./registry.css";
@@ -26,74 +25,26 @@ import { cancelViewportLayout, scheduleViewportLayout } from "./viewport-layout.
 import { publicWorkstationEntries, remoteWorkstationEntries, workstationHistoryState, workstationScope, workspaceFromHistory } from "./workstation-scope.js";
 import { WorkspaceContext } from "./workspace-context.js";
 import { createWorkspaceClient } from "./workspace-client.js";
-import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyFromLocation, historyLabel, matchesSidebarTask,
-  newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, TaskStatusIndicator, uuidPattern, WorkstationPicker,
-  workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
+import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyFromLocation, historyLabel,
+  newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, uuidPattern, WorkstationPicker,
+  SidebarFilterProvider, SidebarTaskFilter, workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
 import { WorkspaceNotice } from "./workspace-notice.jsx";
 
-const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
+// Keep row handlers stable while reading the latest committed permissions and task state.
+function useCommittedCallback(callback) {
+  const latest = useRef(callback);
+  useLayoutEffect(() => { latest.current = callback; }, [callback]);
+  return useCallback((...args) => latest.current(...args), []);
+}
 
-function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask, taskSearch, archiveRow, taskPins }) {
-  const pinnedRows = new Map();
-  const groups = workstations.map(workstation => {
-    const snapshot = snapshots.get(workstation.key);
-    if (!snapshot) return null;
-    const { projects: projectList, tools } = snapshot;
-    const summaries = pinnedSummaries.get(workstation.key);
-    const pinned = summaries?.uuid === snapshot.workstationUuid ? summaries : undefined;
-    const cached = [...(pinned?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstation.key, id));
-    const rows = mergeSidebarRows(sidebarRecentTasks(snapshot), cached, getLifecycleFacts(snapshot.workstationUuid));
-    const projects = new Map();
-    for (const { entry, stale, statusPending } of rows.values()) {
-      const item = entry.assignmentId !== undefined ? { ...entry, pinnedSummaryStale: stale } : {
-        ...entry,
-        projectName: projectList?.find(project => project.id === entry.projectId)?.name,
-        toolId: entry.latestToolId,
-        toolName: tools?.find(tool => tool.id === entry.latestToolId)?.name ?? entry.latestToolId,
-        assignmentId: entry.latestAssignmentId,
-        state: entry.latestCancelledAt ? "cancelled" : entry.latestState,
-        updatedAt: entry.latestFinishedAt,
-        pinnedSummaryStale: stale,
-      };
-      const project = item.projectName ?? item.projectId;
-      const tool = statusPending ? "" : item.toolName ?? item.toolId;
-      if (!matchesSidebarTask(taskSearch, item, project, tool)) continue;
-      const pin = taskPins.row(workstation.key, item.taskId);
-      const anchor = statusPending ? "" : item.resultId ? `result-${item.resultId}`
-        : item.assignmentId ? `assignment-${item.assignmentId}` : "";
-      const taskTitle = taskDisplayTitle(item);
-      const label = pin.pinned ? `${taskTitle} · ${project} · ${workstation.name}` : taskTitle;
-      const title = stale ? `${label} · 状态待刷新` : label;
-      const actions = archiveRow("sidebar", workstation, item);
-      const row = <TaskListRow key={pin.pinId} title={title} {...actions} {...pin}
-        canArchive={statusPending ? undefined : actions.canArchive}
-        href={taskHref(workstation.key, item.taskId, anchor)}
-        onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
-        <span className="task-link-title">{taskTitle}</span>
-        {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
-        {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
-      </TaskListRow>;
-      if (pin.pinned) pinnedRows.set(pin.pinId, row);
-      else {
-        if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, rows: [] });
-        projects.get(item.projectId).rows.push(row);
-      }
-    }
-    if (!projects.size) return null;
-    return <section key={workstation.key} className="sidebar-machine-group">
-      <h2 className="sidebar-machine-heading">{workstation.name}</h2>
-      {[...projects].map(([id, project]) => <section key={id} className="task-group">
-        <h3 className="group-heading">{project.name}</h3>
-        {project.rows}
-      </section>)}
-    </section>;
-  });
-  return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
-    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && !pinnedRows.size && <p className="muted">没有匹配的任务</p>}
-    <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
-    {groups}
-  </nav>;
+function withSidebarDeletionFacts(facts, deleted) {
+  if (!deleted?.size) return facts;
+  const merged = new Map(facts);
+  for (const id of deleted) {
+    if (merged.get(id)?.lifecycle !== "deleted") merged.set(id, sidebarObservation("deleted"));
+  }
+  return merged;
 }
 
 function OverviewPendingShortcuts({ source, onOpen }) {
@@ -133,6 +84,94 @@ function launchUrl(value) {
   return url;
 }
 
+function createWorkspaceClients() {
+  const clients = new Map();
+  function clientFor(workstation) {
+    const key = workstation.storageKey("");
+    if (!clients.has(key)) clients.set(key, createWorkspaceClient(workstation, draftMaps));
+    return clients.get(key);
+  }
+
+  function draftMaps() {
+    return Array.from(clients.values(), client => client.drafts.current);
+  }
+
+  return { clients, clientFor };
+}
+
+function loadWorkstationContent() {
+  return import("./workstation-content.jsx");
+}
+
+async function readDirectory(localEntry, clientFor) {
+  if (localEntry) {
+    const data = await clientFor(localEntry.workstation).api("/api/remote-workstations");
+    const instances = remoteWorkstationEntries(data);
+    return { instances, message: data.configured && !instances.length ? "暂无可用的远端工作机。" : "" };
+  }
+  const response = await fetch("/api/instances", { cache: "no-store", signal: AbortSignal.timeout(15000) });
+  if (!response.ok) throw Object.assign(new Error(`无法读取工作机列表（HTTP ${response.status}）`),
+    { status: response.status });
+  const instances = publicWorkstationEntries(await response.json());
+  return { instances, session: response.headers.get("X-Windrose-Session") === "1",
+    message: instances.length ? "" : "暂无登记的工作机。" };
+}
+
+async function reloadWorkspaceSafely({ clients, updating, setLaunchNotice, updateAction, currentChooserInstruction, currentImportFiles }) {
+  if (updating.current) return;
+  const writeSnapshot = () => {
+    let epoch = 0;
+    let busy = false;
+    for (const client of clients.values()) {
+      epoch += client.getWriteEpoch();
+      busy ||= client.getWriting() || Boolean(client.getUploadingImage());
+    }
+    return { epoch, busy };
+  };
+  const before = writeSnapshot();
+  if (before.busy) {
+    setLaunchNotice("请等待正在进行的上传或提交结束。");
+    return;
+  }
+  updating.current = true;
+  try {
+    await updateAction?.();
+    const saved = new Set();
+    const afterActivation = writeSnapshot();
+    if (afterActivation.busy || afterActivation.epoch !== before.epoch) {
+      setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
+      return;
+    }
+    const keepText = keepTextDrafts();
+    const keepSettings = keepDispatchDrafts();
+    if (keepText || keepSettings) {
+      await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
+        async ([key, draft]) => {
+          if (keepSettings && draft.dispatch) {
+            await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch, draft.contextReview, draft);
+          } else if (keepText && draft.instruction) {
+            await client.draftJournal.record(key, draft.revision, draft.instruction, undefined, draft.contextReview, draft);
+          } else return;
+          saved.add(draft.revision);
+        })));
+    }
+    const afterSaving = writeSnapshot();
+    if (afterSaving.busy || afterSaving.epoch !== before.epoch) {
+      setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
+      return;
+    }
+    const unsaved = Boolean(currentChooserInstruction.current || currentImportFiles.current?.length) ||
+      Array.from(clients.values()).some(client => Array.from(client.drafts.current.values())
+        .some(draft => draft.image || ((draft.instruction || draft.dispatch) && !saved.has(draft.revision))));
+    if (unsaved && !window.confirm("刷新会清除未保存的输入、截图或交接预览。确定更新？")) return;
+    location.reload();
+  } catch (error) {
+    setLaunchNotice(error.message);
+  } finally {
+    updating.current = false;
+  }
+}
+
 export function Workspace() {
   const [initial] = useState(() => {
     const workstation = workstationScope(location.pathname, {
@@ -144,18 +183,21 @@ export function Workspace() {
     const restored = workstation.targetBinding && workspaceFromHistory(location.pathname, history.state);
     return { ...(restored || { workstation, name: null }), gateway };
   });
-  const [clients] = useState(() => new Map());
+  const [{ clients, clientFor }] = useState(createWorkspaceClients);
   const [localEntry] = useState(() => initial.gateway ? null : { workstation: workstationScope("/"), name: null });
   const [target, setTarget] = useState(() => initial.gateway && !initial.workstation.instanceId
     ? null : { client: clientFor(initial.workstation), name: initial.name });
   const active = useRef(target);
   const [directory, setDirectory] = useState(null);
   const directoryRef = useRef(directory);
-  directoryRef.current = directory;
-  const [view, setView] = useState(() => workspaceView(initial.gateway));
+  useLayoutEffect(() => { directoryRef.current = directory; }, [directory]);
+  const [routeVisitSnapshot, setRouteVisitSnapshot] = useState(() => ({
+    url: documentUrl(), view: workspaceView(initial.gateway),
+  }));
+  const { view } = routeVisitSnapshot;
   const showWorkstation = view === "workstation";
   const [workstationContent, setWorkstationContent] = useState(null);
-  const routeVisit = useRef({ url: documentUrl(), view });
+  const routeVisit = useRef(routeVisitSnapshot);
   const shell = useRef(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // Escape closes the phone drawer on every page (overview, picker, workstation) and returns
@@ -176,18 +218,19 @@ export function Workspace() {
   const [blockedHistoryClient, setBlockedHistoryClient] = useState(null);
   const newTaskLinkRef = useRef(null);
   const historyButtonRef = useRef(null);
-  const [sidebarFilter, setSidebarFilter] = useState("");
   const taskPins = useSidebarTaskPins();
   const [taskLifecycleEvents, setTaskLifecycleEvents] = useState(() => new Map());
-  const sidebarFacts = useRef(new Map());
-  const [, setSidebarFacts] = useState(sidebarFacts.current);
+  const [renderedSidebarFacts, setSidebarFacts] = useState(() => new Map());
+  const sidebarFacts = useRef(renderedSidebarFacts);
   const [overviewSource, setOverviewSource] = useState(null);
   const [searchFocus, focusSearch] = useState(() => Number(initial.gateway && historyFromLocation()));
   const [overviewRefreshes, setOverviewRefreshes] = useState(() => new Map());
   const [historyQueue] = useState(() => createHistoryRequestQueue());
   const [overviewSelection, setOverviewSelection] = useState(null);
   const [reachability, setReachability] = useState(() => new Map());
-  const [{ snapshots, paused }, setOverviewSnapshots] = useState(() => ({ snapshots: new Map(), paused: new Map() }));
+  const [{ snapshots, paused, displaySnapshots }, setOverviewSnapshots] = useState(() => ({
+    snapshots: new Map(), paused: new Map(), displaySnapshots: new Map(),
+  }));
   const [openArchiveRow, setOpenArchiveRow] = useState(null);
   const [archiveMachine, setArchiveMachine] = useState(null);
   const [archiveWrite, setArchiveWrite] = useState(false);
@@ -198,7 +241,7 @@ export function Workspace() {
   const [searchMatch, setSearchMatch] = useState(null);
   const searchByLocation = useRef(new Map());
   const [newTaskSeed, setNewTaskSeed] = useState(null);
-  const lastNewTarget = useRef(null);
+  const [lastNewKey, setLastNewKey] = useState(null);
   const [chooserInstruction, showChooserInstruction] = useState("");
   const currentChooserInstruction = useRef("");
   const [importFiles, showImportFiles] = useState(null);
@@ -224,16 +267,6 @@ export function Workspace() {
     if (transferred && seed.fromChooser && currentChooserInstruction.current === seed.content?.instruction) setChooserInstruction("");
   }
 
-  function clientFor(workstation) {
-    const key = workstation.storageKey("");
-    if (!clients.has(key)) clients.set(key, createWorkspaceClient(workstation, draftMaps));
-    return clients.get(key);
-  }
-
-  function draftMaps() {
-    return Array.from(clients.values(), client => client.drafts.current);
-  }
-
   function historyState(next) {
     return localEntry && next ? workstationHistoryState(next.client.workstation, next.name) : null;
   }
@@ -249,12 +282,18 @@ export function Workspace() {
         setOverviewSource({ client, name: directoryName ?? name });
       }
       routeVisit.current = { url, view: nextView };
+      setRouteVisitSnapshot(routeVisit.current);
     }
-    setView(nextView);
     setSearchMatch(searchByLocation.current.get(url) ?? null);
   }
 
-  function pushUrl(url, next = active.current, match = null) {
+  function rememberNewTarget(next) {
+    if (!next || documentUrl() !== next.client.workstation.newTaskLink) return;
+    setLastNewKey(next.client.workstation.storageKey(""));
+  }
+
+  function pushUrl(url, next, match = null) {
+    if (next === undefined) next = active.current;
     if (match) searchByLocation.current.set(url, match);
     else searchByLocation.current.delete(url);
     history.pushState(historyState(next), "", url);
@@ -272,18 +311,13 @@ export function Workspace() {
     return client === active.current?.client;
   }
 
-  function rememberNewTarget(next) {
-    if (!next || documentUrl() !== next.client.workstation.newTaskLink) return;
-    lastNewTarget.current = { workstation: next.client.workstation, name: next.name };
-  }
-
   useLayoutEffect(() => {
     if (localEntry && location.pathname === "/index.html") {
       history.replaceState(historyState(active.current), "", "/" + location.search + location.hash);
     }
-    if (target) {
-      target.client.lastUrl = documentUrl();
-      rememberNewTarget(target);
+    if (active.current) {
+      active.current.client.lastUrl = documentUrl();
+      rememberNewTarget(active.current);
     }
     if (localEntry) history.replaceState(historyState(active.current), "");
     function syncRoute() {
@@ -293,11 +327,13 @@ export function Workspace() {
       let entry;
       if (localEntry) entry = workspaceFromHistory(pathname, history.state);
       else if (pathname.startsWith("/w/")) {
-        try {
-          entry = directoryRef.current?.instances?.find(item => item.workstation.homePath === pathname) ??
-            { workstation: workstationScope(pathname), name: null };
-        } catch {
-          return;
+        entry = directoryRef.current?.instances?.find(item => item.workstation.homePath === pathname);
+        if (!entry) {
+          try {
+            entry = { workstation: workstationScope(pathname), name: null };
+          } catch {
+            return;
+          }
         }
       }
       if (entry) {
@@ -319,36 +355,22 @@ export function Workspace() {
     };
   }, []);
 
-  function loadDirectory(refresh = false) {
-    if (directoryRequest.current) return refresh === true
-      ? directoryRequest.current.then(() => loadDirectory()) : directoryRequest.current;
-    setDirectory(previous => ({ ...previous, message: "正在读取工作机…" }));
-    directoryRequest.current = (async () => {
-      try {
-        let instances;
-        if (localEntry) {
-          const data = await clientFor(localEntry.workstation).api("/api/remote-workstations");
-          instances = remoteWorkstationEntries(data);
-          setDirectory({ instances, message: data.configured && !instances.length ? "暂无可用的远端工作机。" : "" });
-        } else {
-          const response = await fetch("/api/instances", { cache: "no-store", signal: AbortSignal.timeout(15000) });
-          if (!response.ok) throw Object.assign(new Error(`无法读取工作机列表（HTTP ${response.status}）`),
-            { status: response.status });
-          instances = publicWorkstationEntries(await response.json());
-          setDirectory({ instances, session: response.headers.get("X-Windrose-Session") === "1",
-            message: instances.length ? "" : "暂无登记的工作机。" });
-        }
-        return instances;
-      } catch (error) {
-        setDirectory(previous => ({ ...previous,
-          ...([401, 403].includes(error.status) ? { instances: [] } : {}),
-          message: error.message, retry: true,
-        }));
-        return [];
-      } finally {
-        directoryRequest.current = null;
-      }
-    })();
+  async function loadDirectory(refresh = false) {
+    if (refresh === true && directoryRequest.current) await directoryRequest.current;
+    if (directoryRequest.current) return directoryRequest.current;
+    setDirectory(previous => ({ ...previous, loading: true, message: "正在读取工作机…" }));
+    directoryRequest.current = readDirectory(localEntry, clientFor).then(next => {
+      setDirectory(next);
+      return next.instances;
+    }).catch(error => {
+      setDirectory(previous => ({ ...previous,
+        ...([401, 403].includes(error.status) ? { instances: [] } : {}),
+        message: error.message, loading: false, retry: true,
+      }));
+      return [];
+    }).finally(() => {
+      directoryRequest.current = null;
+    });
     return directoryRequest.current;
   }
 
@@ -356,7 +378,7 @@ export function Workspace() {
   useEffect(() => {
     if (!showWorkstation || workstationContent !== null) return;
     let disposed = false;
-    void import("./workstation-content.jsx").then(
+    void loadWorkstationContent().then(
       content => { if (!disposed) setWorkstationContent(content); },
       () => { if (!disposed) setWorkstationContent(false); },
     );
@@ -451,24 +473,24 @@ export function Workspace() {
     }
     for (const entry of directory?.instances ?? []) add(entry);
     return [...entries.values()];
-  }, [localEntry, target, directory?.instances]);
+  }, [localEntry, target, directory?.instances, clientFor]);
   const selectableWorkstations = workstations.map(entry => ({ ...entry, status: reachability.get(entry.key) }));
 
-  function onReachabilityChange(statuses) {
+  const onReachabilityChange = useCallback(statuses => {
     setReachability(previous => previous.size === statuses.size &&
       [...statuses].every(([key, value]) => previous.get(key) === value) ? previous : statuses);
-  }
+  }, []);
 
-  function onSnapshotsChange(next, paused) {
+  const onSnapshotsChange = useCallback((next, paused, displaySnapshots) => {
     for (const [key, snapshot] of next) clients.get(key)?.taskStatuses.observe(snapshot.snapshotAt);
-    setOverviewSnapshots({ snapshots: next, paused });
-  }
+    setOverviewSnapshots({ snapshots: next, paused, displaySnapshots });
+  }, [clients]);
 
-  function lifecycleSnapshot(key) {
+  const lifecycleSnapshot = useCallback(key => {
     const snapshot = snapshots.get(key);
     return snapshot?.capabilities?.taskLifecycle === true && uuidPattern.test(snapshot.workstationUuid)
       ? snapshot : null;
-  }
+  }, [snapshots]);
 
   function refreshOverview(key) {
     if (routeVisit.current.view === "overview") {
@@ -482,14 +504,7 @@ export function Workspace() {
 
   const sidebarLifecycle = {
     getFacts(uuid) {
-      const facts = sidebarFacts.current.get(uuid);
-      const deleted = taskPins.deletedByUuid.get(uuid);
-      if (!deleted?.size) return facts;
-      const merged = new Map(facts);
-      for (const id of deleted) {
-        if (merged.get(id)?.lifecycle !== "deleted") merged.set(id, sidebarObservation("deleted"));
-      }
-      return merged;
+      return withSidebarDeletionFacts(sidebarFacts.current.get(uuid), taskPins.deletedByUuid.get(uuid));
     },
     record: (key, uuid, observations) => {
       const facts = new Map(sidebarFacts.current.get(uuid));
@@ -516,6 +531,10 @@ export function Workspace() {
       }
     },
   };
+  // Async reads use the live ref above. Rendered lists depend on the committed facts and pin deletions.
+  const getLifecycleFacts = useCallback(uuid =>
+    withSidebarDeletionFacts(renderedSidebarFacts.get(uuid), taskPins.deletedByUuid.get(uuid)),
+  [renderedSidebarFacts, taskPins.deletedByUuid]);
 
   function taskLifecycleChanged(key, workstationUuid, receipt) {
     if (workstationUuid && receipt) {
@@ -542,11 +561,10 @@ export function Workspace() {
     setArchiveWrite(true);
     setArchiveFailure(null);
     const destination = clientFor(workstation.workstation);
-    try {
-      const receipt = await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand);
+    await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand).then(receipt => {
       destination.taskLifecycleChanged(receipt);
       taskLifecycleChanged(workstation.key, workstationUuid, receipt);
-    } catch (error) {
+    }).catch(error => {
       const failure = { workstation, item, action, workstationUuid, message: error.message, retryCommand: error.command };
       setArchiveFailure(failure);
       if (action === "archive") notifyError(error.message);
@@ -555,28 +573,33 @@ export function Workspace() {
         refreshOverview(workstation.key);
         refreshArchive(workstation.key);
       }
-    } finally {
+    }).finally(() => {
       archiveWriting.current = false;
       setArchiveWrite(false);
-    }
+    });
   }
 
-  function archiveRow(surface, workstation, item) {
+  const archiveState = useCallback((surface, workstation, item, expectedUuid) => {
     const snapshot = lifecycleSnapshot(workstation.key);
-    if (!snapshot) return {};
-    const row = JSON.stringify([surface, workstation.key, item.taskId]);
+    const archiveUuid = snapshot?.workstationUuid === expectedUuid ? expectedUuid : undefined;
     return {
-      canArchive: item.canArchive,
-      busy: archiveWrite || item.pinnedSummaryStale,
-      open: openArchiveRow === row,
-      onOpenChange: expanded => setOpenArchiveRow(expanded ? row : null),
-      onArchive: () => {
-        if (!confirmTaskArchive(taskDisplayTitle(item))) return;
-        setOpenArchiveRow(null);
-        void changeLifecycle(workstation, item, "archive", snapshot.workstationUuid);
-      },
+      archiveUuid,
+      archiveBusy: archiveWrite || item.pinnedSummaryStale,
+      archiveOpen: Boolean(archiveUuid && openArchiveRow === JSON.stringify([surface, workstation.key, archiveUuid, item.taskId])),
     };
-  }
+  }, [lifecycleSnapshot, archiveWrite, openArchiveRow]);
+
+  const onArchiveOpenChange = useCallback((surface, key, uuid, taskId, expanded) => {
+    setOpenArchiveRow(expanded ? JSON.stringify([surface, key, uuid, taskId]) : null);
+  }, []);
+
+  const onOverviewArchive = useCommittedCallback((workstation, item, uuid) => {
+    if (!confirmTaskArchive(taskDisplayTitle(item))) return;
+    setOpenArchiveRow(null);
+    void changeLifecycle(workstation, item, "archive", uuid);
+  });
+
+  const onToggleOverviewPin = useCommittedCallback(taskPins.togglePin);
 
   function openOverview() {
     if (localEntry) switchTo(localEntry, overviewLink);
@@ -589,29 +612,34 @@ export function Workspace() {
     focusSearch(value => value + 1);
   }
 
-  function taskHref(key, taskId, anchor, approvalId) {
-    return workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""), approvalId) ?? overviewLink;
-  }
+  const taskHref = useCallback((key, taskId, anchor, approvalId) =>
+    workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""), approvalId) ?? overviewLink,
+  [workstations]);
 
-  function openOverviewTask(key, taskId, hash, query, item, approvalId) {
+  const openOverviewTask = useCommittedCallback((key, taskId, hash, query, item, approvalId) => {
     const entry = workstations.find(item => item.key === key);
     if (!entry) return;
     entry.taskStatuses.dismiss(item);
     const anchor = hash?.replace(/^#/, "") || "";
     switchTo(entry, entry.workstation.taskLink(taskId, anchor, approvalId), anchor && query ? { taskId, anchor, query } : null);
-  }
+  });
 
   function canOpenNewTask(entry) {
     return !workstationUnavailable(reachability.get(entry.workstation.storageKey("")));
   }
 
+  const lastNewEntry = view === "overview" && workstations.find(item => item.key === lastNewKey);
+  const overviewDrafts = lastNewEntry ? clientFor(lastNewEntry.workstation).drafts : null;
+  const hasProjectDraft = useSyncExternalStore(
+    listener => overviewDrafts?.subscribe(listener) ?? (() => {}),
+    () => overviewDrafts?.hasProjectDraft() ?? false,
+  );
+
   function overviewNewTaskEntry() {
     const selected = workstations.find(item => item.key === overviewSelection);
     if (selected) return ["online", "busy"].includes(reachability.get(selected.key)) ? selected : null;
-    const existing = workstations.find(item => item.key === lastNewTarget.current?.workstation.storageKey(""));
-    if (existing && canOpenNewTask(existing) && [...clientFor(existing.workstation).drafts.current.keys()]
-      .some(key => key.startsWith('["project",'))) return existing;
-    if (!directory?.instances || directory.retry || directoryRequest.current || workstations.length !== 1) return null;
+    if (lastNewEntry && hasProjectDraft && canOpenNewTask(lastNewEntry)) return lastNewEntry;
+    if (!directory?.instances || directory.retry || directory.loading || workstations.length !== 1) return null;
     const [only] = workstations;
     return reachability.get(only.key) === "online" ? only : null;
   }
@@ -665,59 +693,8 @@ export function Workspace() {
     switchTo(entry, next);
   }
 
-  async function reloadWorkspace() {
-    if (updating.current) return;
-    const writeSnapshot = () => {
-      let epoch = 0;
-      let busy = false;
-      for (const client of clients.values()) {
-        epoch += client.getWriteEpoch();
-        busy ||= client.getWriting() || Boolean(client.getUploadingImage());
-      }
-      return { epoch, busy };
-    };
-    const before = writeSnapshot();
-    if (before.busy) {
-      setLaunchNotice("请等待正在进行的上传或提交结束。");
-      return;
-    }
-    updating.current = true;
-    try {
-      await updateAction?.();
-      const saved = new Set();
-      const afterActivation = writeSnapshot();
-      if (afterActivation.busy || afterActivation.epoch !== before.epoch) {
-        setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
-        return;
-      }
-      const keepText = keepTextDrafts();
-      const keepSettings = keepDispatchDrafts();
-      if (keepText || keepSettings) {
-        await Promise.allSettled(Array.from(clients.values()).flatMap(client => Array.from(client.drafts.current,
-          async ([key, draft]) => {
-            if (keepSettings && draft.dispatch) {
-              await client.dispatchDraftJournal.record(key, draft.revision, draft.instruction ?? "", draft.dispatch, draft.contextReview, draft);
-            } else if (keepText && draft.instruction) {
-              await client.draftJournal.record(key, draft.revision, draft.instruction, undefined, draft.contextReview, draft);
-            } else return;
-            saved.add(draft.revision);
-          })));
-      }
-      const afterSaving = writeSnapshot();
-      if (afterSaving.busy || afterSaving.epoch !== before.epoch) {
-        setLaunchNotice("更新已就绪。请完成刚开始的上传或提交后重新打开。");
-        return;
-      }
-      const unsaved = Boolean(currentChooserInstruction.current || currentImportFiles.current?.length) ||
-        Array.from(clients.values()).some(client => Array.from(client.drafts.current.values())
-          .some(draft => draft.image || ((draft.instruction || draft.dispatch) && !saved.has(draft.revision))));
-      if (unsaved && !window.confirm("刷新会清除未保存的输入、截图或交接预览。确定更新？")) return;
-      location.reload();
-    } catch (error) {
-      setLaunchNotice(error.message);
-    } finally {
-      updating.current = false;
-    }
+  function reloadWorkspace() {
+    return reloadWorkspaceSafely({ clients, updating, setLaunchNotice, updateAction, currentChooserInstruction, currentImportFiles });
   }
 
   useEffect(() => {
@@ -740,6 +717,7 @@ export function Workspace() {
 
   const client = target?.client;
   const entry = client && workstations.find(item => item.key === client.workstation.storageKey(""));
+  const entryKey = entry?.key;
   const showOverview = view === "overview";
   const showPicker = view === "choose";
   const pinnedSummaries = usePinnedTaskSummaries({
@@ -776,33 +754,29 @@ export function Workspace() {
         onClick={() => void changeLifecycle(workstation, item, action, workstationUuid, retryCommand)}>重试原操作</button>}
     </div>;
   }
-  const taskSearch = sidebarFilter.trim().toLocaleLowerCase();
-  const taskFilter = <label className="task-search">
-    <span className="sr-only">筛选最近任务</span>
-    <Search className="search-mark" size={14} aria-hidden="true" />
-    <input type="search" value={sidebarFilter} onChange={event => setSidebarFilter(event.target.value)}
-      placeholder="筛选最近任务" />
-  </label>;
   const overviewTasks = showOverview
-    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} pinnedSummaries={pinnedSummaries} taskHref={taskHref}
-        onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveRow={archiveRow} taskPins={taskPins} getLifecycleFacts={sidebarLifecycle.getFacts} />
+    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} displaySnapshots={displaySnapshots}
+        pinnedSummaries={pinnedSummaries} taskHref={taskHref}
+        onOpenTask={openOverviewTask} archiveState={archiveState} onArchive={onOverviewArchive}
+        onArchiveOpenChange={onArchiveOpenChange} taskPins={taskPins} onTogglePin={onToggleOverviewPin} getLifecycleFacts={getLifecycleFacts} />
     : null;
   const currentEntry = client && { workstation: client.workstation, name: entry?.name ?? target.name };
   const pendingSource = overviewSource ?? target;
   const newTaskEntry = showOverview ? overviewNewTaskEntry() : currentEntry;
+  const onNewOverviewTask = useCommittedCallback(() => openNewTask(newTaskEntry));
   const newTaskHref = newTaskEntry?.workstation.newTaskLink ?? chooseWorkstationLink;
   const newTaskFromMenu = () => newTaskLinkRef.current?.click();
   const crossSearchCommand = { id: "search", label: "跨机搜索", keywords: "任务 指令 结果", run: searchOverview };
-  const historyCommand = client && !showPicker && blockedHistoryClient !== client ? {
+  const historyCommands = client && !showPicker && blockedHistoryClient !== client ? [{
     id: "history", label: historyLabel(client.workstation), keywords: "搜索 任务",
     run: () => historyButtonRef.current?.click(),
-  } : null;
+  }] : [];
   const commands = [
-    showWorkstation ? historyCommand : crossSearchCommand,
+    ...(showWorkstation ? historyCommands : [crossSearchCommand]),
     { id: "new-task", label: "新任务", keywords: "新建 创建", shortcut: shortcutLabel(shortcuts.newTask), run: newTaskFromMenu },
-    showWorkstation ? crossSearchCommand : historyCommand,
-    !showOverview && { id: "overview", label: "返回总览", run: openOverview },
-  ].filter(Boolean);
+    ...(showWorkstation ? [crossSearchCommand] : historyCommands),
+    ...(showOverview ? [] : [{ id: "overview", label: "返回总览", run: openOverview }]),
+  ];
   const commandMenuTrigger = <CommandMenuButton onClick={() => setCommandMenuMode("commands")} />;
   function dismissPwaLaunchNotice(key) {
     setPwaLaunchNotices(current => {
@@ -816,12 +790,12 @@ export function Workspace() {
       <button type="button" className="quiet" aria-label="关闭提示" onClick={() => dismissPwaLaunchNotice(key)}>关闭</button>}>
       <p>{message}</p>
     </WorkspaceNotice>);
-  return <div className="workspace-shell" ref={shell}>
+  return <SidebarFilterProvider><div className="workspace-shell" ref={shell}>
     <SidebarResize />
     {client ? <WorkspaceContext.Provider value={client}>
       <WorkstationPage key={client.workstation.storageKey("")} client={client} name={entry?.name ?? target.name} directory={directory}
       loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry} reopenTarget={reopenTarget}
-      pushUrl={pushUrl} isActiveClient={isActiveClient} getRouteVisit={() => routeVisit.current}
+      pushUrl={pushUrl} isActiveClient={isActiveClient} getRouteVisit={() => routeVisit.current} routeVisitSnapshot={routeVisitSnapshot}
       importFiles={importFiles} setImportFiles={setImportFiles}
       updateAction={updateAction} reloadWorkspace={reloadWorkspace} launchNotice={launchNotice} pwaLaunchFeedback={pwaLaunchFeedback}
       visible={showWorkstation} workstationContent={workstationContent}
@@ -833,14 +807,14 @@ export function Workspace() {
       onNavigateWorkstation={url => switchTo(currentEntry, url)}
       onRouteChange={onRouteChange} onTaskLifecycleChange={(workstationUuid, receipt) => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid, receipt)}
       onWorkstationUpdate={() => refreshOverview(client.workstation.storageKey(""))}
-      historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions} taskLifecycleEvents={taskLifecycleEvents} sidebarLifecycle={sidebarLifecycle}
+      historyQueue={historyQueue} lifecycleRevisions={lifecycleRevisions} taskLifecycleEvents={taskLifecycleEvents} sidebarLifecycle={sidebarLifecycle} getSidebarFacts={getLifecycleFacts}
       onWorkstationChange={(key, content) => openNewTask(workstations.find(item => item.key === key), { content })}
       selectableWorkstations={selectableWorkstations}
-      newTaskSeed={newTaskSeed?.key === entry?.key ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
-      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entry?.key)}
+      newTaskSeed={newTaskSeed?.key === entryKey ? newTaskSeed : null} onConsumeNewTaskSeed={consumeNewTaskSeed}
+      searchMatch={searchMatch} overviewTasks={overviewTasks} overviewReachability={reachability.get(entryKey)}
       onOpenOverviewArchive={openOverviewArchive}
-      overviewSnapshot={snapshots.get(entry?.key) ?? paused.get(entry?.key)}
-      taskFilter={taskFilter} taskSearch={taskSearch} taskPins={taskPins} />
+      overviewSnapshot={snapshots.get(entryKey) ?? paused.get(entryKey)}
+      taskPins={taskPins} />
     </WorkspaceContext.Provider> : <aside className={`sidebar${sidebarOpen ? " is-open" : ""}`} id="task-sidebar" aria-label="任务侧栏">
       <div className="sidebar-header"><a href={overviewLink} className="brand" onClick={event => followLink(event, openOverview)}>
         <BrandMark />Windrose</a><SidebarCollapseButton /></div>
@@ -856,7 +830,7 @@ export function Workspace() {
         </a>
       </div>
       <div className="sidebar-scroll">
-        <div className="sidebar-filter">{taskFilter}</div>
+        <div className="sidebar-filter"><SidebarTaskFilter /></div>
         {overviewTasks}
       </div>
       <SidebarManageNav items={[
@@ -886,9 +860,10 @@ export function Workspace() {
       {showOverview && !archiveTarget && archiveFailure?.action === "archive" && archiveFailure.retryCommand && archiveFeedback()}
       <WorkspaceOverview workstations={workstations} active={showOverview} chooserActive={showPicker} onOpenTask={openOverviewTask}
         selection={overviewSelection} onSelectionChange={setOverviewSelection}
-        onNewTask={() => openNewTask(newTaskEntry)}
+        onNewTask={onNewOverviewTask}
         taskHref={taskHref} searchFocus={searchFocus} directoryMessage={directory?.message}
-        archiveRow={archiveRow} lifecycleRevisions={lifecycleRevisions} overviewRefreshes={overviewRefreshes}
+        archiveState={archiveState} onArchive={onOverviewArchive} onArchiveOpenChange={onArchiveOpenChange}
+        lifecycleRevisions={lifecycleRevisions} overviewRefreshes={overviewRefreshes}
         historyQueue={historyQueue} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
     </main>
     <main className="workspace target-picker-page" hidden={!showPicker}>
@@ -942,5 +917,5 @@ export function Workspace() {
       </label>}
       feedback={archiveFeedback(archiveMachine)} />}
     <CommandMenu mode={commandMenuMode} onModeChange={setCommandMenuMode} commands={commands} onNewTask={newTaskFromMenu} />
-  </div>;
+  </div></SidebarFilterProvider>;
 }

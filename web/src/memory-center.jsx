@@ -17,26 +17,31 @@ function LoadState({ result, onRetry }) {
     {onRetry && <button type="button" className="quiet" onClick={onRetry}>重新读取</button>}</div>;
 }
 
+async function writeWithNotice({ access, changed, onFailure, send, inFlight, setNotice }, path, body, success) {
+  if (inFlight.current) return null;
+  inFlight.current = true;
+  setNotice({ pending: true });
+  try {
+    const result = await send(access, path, body);
+    setNotice({ text: typeof success === "function" ? success(result) : success });
+    changed();
+    return result;
+  } catch (error) {
+    setNotice({ error: error.message });
+    onFailure?.();
+    return null;
+  } finally {
+    inFlight.current = false;
+  }
+}
+
 function useMemoryWrite(access, changed, { onFailure, send = writeMemory } = {}) {
   const [notice, setNotice] = useState(null);
   const inFlight = useRef(false);
-  async function write(path, body, success) {
-    if (inFlight.current) return null;
-    inFlight.current = true;
-    setNotice({ pending: true });
-    try {
-      const result = await send(access, path, body);
-      setNotice({ text: typeof success === "function" ? success(result) : success });
-      changed();
-      return result;
-    } catch (error) {
-      setNotice({ error: error.message });
-      onFailure?.();
-      return null;
-    } finally {
-      inFlight.current = false;
-    }
+  function write(path, body, success) {
+    return writeWithNotice({ access, changed, onFailure, send, inFlight, setNotice }, path, body, success);
   }
+
   return { write, notice, pending: notice?.pending === true };
 }
 
@@ -46,6 +51,40 @@ function requestIndexRecovery(access, path, input) {
     headers: { "Content-Type": "application/json", [expectedWorkstationHeader]: access.workstationUuid },
     body: JSON.stringify(input),
   });
+}
+
+async function reconcilePendingMemoryWrite({ access, changed, busy, setNotice }, record, action) {
+  if (busy.current) return;
+  busy.current = true;
+  setNotice({ pending: true });
+  try {
+    if (action === "retry") {
+      const receipt = await retryPendingMemoryWrite(access, record);
+      changed();
+      setNotice({ text: `已保存摘录。${receipt.evidenceRef ? ` ${receipt.evidenceRef}` : ""}` });
+      return;
+    }
+    const result = await (action === "abandon" ? abandonPendingMemoryWrite(access, record) : checkMemoryWrite(access, record));
+    if (result.state === "settled") {
+      changed();
+      const { error, errorCode, evidenceRef } = result.receipt.body;
+      setNotice(error ? (errorCode === "MEMORY_WRITE_ABANDONED" ? { text: error } : { error }) : {
+        text: `已找回写入回执。${evidenceRef ? ` ${evidenceRef}` : ""}`,
+      });
+    } else {
+      const messages = {
+        unconfirmed: "尚无最终回执。以相同内容重试会保留原请求标识。",
+        pending: "原请求已受理，仍在等待写入。",
+        applying: "原请求正在写入，请稍后核对。",
+        needs_review: "写入效果待人工核对，请打开维护页面。",
+      };
+      setNotice({ text: messages[result.state] });
+    }
+  } catch (error) {
+    setNotice({ error: error.message });
+  } finally {
+    busy.current = false;
+  }
 }
 
 function PendingMemoryWrites({ access, changed, canRetry }) {
@@ -63,38 +102,8 @@ function PendingMemoryWrites({ access, changed, canRetry }) {
     };
   }, [access.workstation, access.workstationUuid]);
 
-  async function reconcile(record, action) {
-    if (busy.current) return;
-    busy.current = true;
-    setNotice({ pending: true });
-    try {
-      if (action === "retry") {
-        const receipt = await retryPendingMemoryWrite(access, record);
-        changed();
-        setNotice({ text: `已保存摘录。${receipt.evidenceRef ? ` ${receipt.evidenceRef}` : ""}` });
-        return;
-      }
-      const result = await (action === "abandon" ? abandonPendingMemoryWrite(access, record) : checkMemoryWrite(access, record));
-      if (result.state === "settled") {
-        changed();
-        const { error, errorCode, evidenceRef } = result.receipt.body;
-        setNotice(error ? (errorCode === "MEMORY_WRITE_ABANDONED" ? { text: error } : { error }) : {
-          text: `已找回写入回执。${evidenceRef ? ` ${evidenceRef}` : ""}`,
-        });
-      } else {
-        const messages = {
-          unconfirmed: "尚无最终回执。以相同内容重试会保留原请求标识。",
-          pending: "原请求已受理，仍在等待写入。",
-          applying: "原请求正在写入，请稍后核对。",
-          needs_review: "写入效果待人工核对，请打开维护页面。",
-        };
-        setNotice({ text: messages[result.state] });
-      }
-    } catch (error) {
-      setNotice({ error: error.message });
-    } finally {
-      busy.current = false;
-    }
+  function reconcile(record, action) {
+    return reconcilePendingMemoryWrite({ access, changed, busy, setNotice }, record, action);
   }
 
   if (!pending.length && !notice) return null;
@@ -144,7 +153,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
 
   function openFile(file) {
     if (pending) return false;
-    if (edit?.path === file.path && edit.intentionId === file.intentionId) return true;
+    if (edit && edit.path === file.path && edit.intentionId === file.intentionId) return true;
     if (!canLeave()) return false;
     setEdit(null);
     setSelectedFile({ ...file, requestId: crypto.randomUUID() });
@@ -155,6 +164,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
   useEffect(() => { if (fileRequest) openRequestedFile(fileRequest); }, [fileRequest]);
 
   async function saveFile(endorseAutoAdmission = false) {
+    if (!edit) return;
     const body = { path: edit.path.trim(), content: edit.content, expectedEtag: edit.etag };
     if (edit.intentionId) Object.assign(body, { intentionId: edit.intentionId, scope: edit.scope });
     if (edit.projectKey && body.path !== intentionsPath) body.projectKey = edit.projectKey;
@@ -359,7 +369,8 @@ function InboxProposal({ item, access, writable, revision, changed, selected }) 
     setSource({ pending: true });
     try {
       const entry = await access.findWorkstation(item.sourceWorkstationUuid);
-      setSource(entry ? { entry } : { missing: true });
+      if (entry) setSource({ entry });
+      else setSource({ missing: true });
     } catch (error) {
       setSource({ error: error.message });
     }
@@ -732,7 +743,7 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, inboxD
     setView(previous => ({ tab, visited: new Set([...previous.visited, tab]) }));
   }
   const recovery = useMemoryWrite(memoryAccess, changed, { onFailure: changed, send: requestIndexRecovery });
-  const recoveryAttempt = useRef(null);
+  const [recoveryAttempt, setRecoveryAttempt] = useState(null);
   return <div className="memory-center">
     <PendingMemoryWrites access={memoryAccess} changed={changed} canRetry={!indexProblem} />
     {indexProblem ? <section aria-labelledby="memory-index-recovery">
@@ -742,13 +753,13 @@ export function MemoryCenter({ memoryAccess, projects, tasks, inboxCount, inboxD
         {indexProblem.action === "rebuild" && <p>重建会先保留旧索引和日志，再从任务记录和记忆文件生成新索引。</p>}
         <button type="button" className="quiet" disabled={recovery.pending}
           onClick={() => {
-            recoveryAttempt.current = indexProblem.recoveryId;
+            setRecoveryAttempt(indexProblem.recoveryId);
             void recovery.write("/api/memory/index-recovery", { recoveryId: indexProblem.recoveryId },
               indexProblem.action === "rebuild" ? "索引已重建，记忆搜索已恢复。" : "记忆索引已恢复。");
           }}>{indexProblem.action === "rebuild" ? "备份并重建索引" : "重试打开索引"}</button>
       </>}
       <LoadState result={overview} onRetry={changed} />
-      {recoveryAttempt.current === indexProblem.recoveryId && <WriteNotice notice={recovery.notice} />}
+      {recoveryAttempt === indexProblem.recoveryId && <WriteNotice notice={recovery.notice} />}
     </section> : <>
       {recovery.notice?.text && <WriteNotice notice={recovery.notice} />}
       <nav aria-label="记忆中心栏目" className="memory-tabs">

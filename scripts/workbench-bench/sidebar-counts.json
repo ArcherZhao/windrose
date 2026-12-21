@@ -1,0 +1,30 @@
+{
+  "nomemo": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 50
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 51
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 100
+    }
+  },
+  "sidebar": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 0
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 2
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 100
+    }
+  }
+}

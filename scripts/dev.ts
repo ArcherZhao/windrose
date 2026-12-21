@@ -1,7 +1,6 @@
 import { createServer } from "node:http";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import react from "@vitejs/plugin-react";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { serviceConfigPath } from "../src/config-path.ts";
 import { createApp, loadConfig } from "../src/server/main.ts";
@@ -62,7 +61,7 @@ try {
     root,
     appType: "custom",
     publicDir: false, // Fastify owns the PWA routes.
-    plugins: [react(), {
+    plugins: [{
       name: "windrose:protect-private-files",
       enforce: "pre",
       async load(id) {

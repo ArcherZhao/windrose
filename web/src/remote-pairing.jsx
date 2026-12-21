@@ -13,6 +13,57 @@ const statusText = {
   expired: "邀请码或申请已失效，请使用新邀请码。",
 };
 
+function pollPairingState({ state, reload, resumed, pollInterval, setData, setLoadFailed, setReload }) {
+  const controller = new AbortController();
+  let timer;
+  async function refresh() {
+    try {
+      const response = await fetch(path, { cache: "no-store", signal: controller.signal });
+      if (!response.ok && response.status !== 404) throw new Error("无法读取远端绑定状态");
+      const next = response.status === 404 ? { state: "unavailable" } : await response.json();
+      if (!controller.signal.aborted) {
+        setData(next);
+        setLoadFailed(false);
+        if (reload) setReload(0);
+      }
+    } catch {
+      if (controller.signal.aborted) return;
+      if (!state) setLoadFailed(true);
+      // A known state keeps showing; an idle one (no poll) retries while the panel is visible.
+      else if (!pollInterval) timer = setTimeout(refresh, failedReadRetryMs);
+    } finally {
+      if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
+    }
+  }
+  if (!state || reload || resumed.current) void refresh();
+  else timer = setTimeout(refresh, pollInterval);
+  resumed.current = false;
+  return () => {
+    clearTimeout(timer);
+    controller.abort();
+  };
+}
+
+async function submitPairing({ setSubmitting, setError, setData, setExpanded, setReload }, body) {
+  setSubmitting(true);
+  setError("");
+  try {
+    const response = await fetch(path, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    setData(result);
+    setExpanded(false);
+  } catch (reason) {
+    setError(reason.message || "无法发起绑定");
+    setReload(value => value + 1);
+  } finally {
+    setSubmitting(false);
+  }
+}
+
 // active is false while the sidebar or its workstation panel is hidden: polling pauses
 // and resumes with an immediate read when the panel shows again.
 export function RemotePairing({ loadDirectory, active = true }) {
@@ -44,54 +95,11 @@ export function RemotePairing({ loadDirectory, active = true }) {
     }
     // An idle state does not poll, but a panel shown again still reads once.
     if (submitting || (state && !pollInterval && !reload && !resumed.current)) return;
-    const controller = new AbortController();
-    let timer;
-    async function refresh() {
-      try {
-        const response = await fetch(path, { cache: "no-store", signal: controller.signal });
-        if (!response.ok && response.status !== 404) throw new Error("无法读取远端绑定状态");
-        const next = response.status === 404 ? { state: "unavailable" } : await response.json();
-        if (!controller.signal.aborted) {
-          setData(next);
-          setLoadFailed(false);
-          if (reload) setReload(0);
-        }
-      } catch {
-        if (controller.signal.aborted) return;
-        if (!state) setLoadFailed(true);
-        // A known state keeps showing; an idle one (no poll) retries while the panel is visible.
-        else if (!pollInterval) timer = setTimeout(refresh, failedReadRetryMs);
-      } finally {
-        if (!controller.signal.aborted && pollInterval) timer = setTimeout(refresh, pollInterval);
-      }
-    }
-    if (!state || reload || resumed.current) void refresh();
-    else timer = setTimeout(refresh, pollInterval);
-    resumed.current = false;
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
+    return pollPairingState({ state, reload, resumed, pollInterval, setData, setLoadFailed, setReload });
   }, [active, state, pollInterval, submitting, reload]);
 
-  async function submit(body) {
-    setSubmitting(true);
-    setError("");
-    try {
-      const response = await fetch(path, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      const result = await response.json();
-      if (!response.ok) throw new Error(result.error);
-      setData(result);
-      setExpanded(false);
-    } catch (reason) {
-      setError(reason.message || "无法发起绑定");
-      setReload(value => value + 1);
-    } finally {
-      setSubmitting(false);
-    }
+  function submit(body) {
+    return submitPairing({ setSubmitting, setError, setData, setExpanded, setReload }, body);
   }
 
   function start(event) {

@@ -13,6 +13,66 @@ function AdditionalDirectoriesInput({ value, onChange, disabled }) {
   </label>;
 }
 
+async function scanDirectories({ operation, setScanning, request, setScans }, toolId) {
+  const { signal } = operation.current;
+  setScanning(toolId);
+  try {
+    const data = await request("/api/project-management/discover", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ toolId }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
+    });
+    if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, data));
+  } catch (error) {
+    if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, { error: error.message }));
+  } finally {
+    if (!signal.aborted) setScanning(null);
+  }
+}
+
+async function reconcileProject({ operation, setChecking, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, key) {
+  const { signal } = operation.current;
+  setChecking(key);
+  setFeedback("");
+  setProjectError(null);
+  try {
+    await checkProjectMutation(request, mutations, key);
+    if (signal.aborted) return;
+    setFeedback("已确认先前请求已受理。项目列表显示当前状态。");
+  } catch (error) {
+    if (signal.aborted) return;
+    setProjectError({ message: error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
+      ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message });
+  } finally {
+    if (!signal.aborted) {
+      setChecking(null);
+      setPending(mutations.list());
+      refreshProjects();
+    }
+  }
+}
+
+async function submitProject({ operation, setSaving, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, projectId, input, label, success, { form, afterSave } = {}) {
+  const { signal } = operation.current;
+  setSaving(true);
+  setFeedback("");
+  setProjectError(null);
+  try {
+    await saveProject(request, mutations, projectId, input, label);
+    if (signal.aborted) return;
+    refreshProjects();
+    setFeedback(success);
+    afterSave?.();
+  } catch (error) {
+    if (!signal.aborted) setProjectError({ message: error.message, form });
+  } finally {
+    if (!signal.aborted) {
+      setSaving(false);
+      setPending(mutations.list());
+    }
+  }
+}
+
 export function ProjectManager({ request, mutations, tools, workstationName, onClose, onSaved }) {
   const dialog = useRef(null);
   const directory = useRef(null);
@@ -81,21 +141,8 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
     return () => window.removeEventListener("storage", syncPending);
   }, [mutations]);
 
-  async function scan(toolId) {
-    const { signal } = operation.current;
-    setScanning(toolId);
-    try {
-      const data = await request("/api/project-management/discover", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ toolId }),
-        signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]),
-      });
-      if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, data));
-    } catch (error) {
-      if (!signal.aborted) setScans(previous => new Map(previous).set(toolId, { error: error.message }));
-    } finally {
-      if (!signal.aborted) setScanning(null);
-    }
+  function scan(toolId) {
+    return scanDirectories({ operation, setScanning, request, setScans }, toolId);
   }
 
   function refreshProjects() {
@@ -103,47 +150,12 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
     setReload(value => value + 1);
   }
 
-  async function check(key) {
-    const { signal } = operation.current;
-    setChecking(key);
-    setFeedback("");
-    setProjectError(null);
-    try {
-      await checkProjectMutation(request, mutations, key);
-      if (signal.aborted) return;
-      setFeedback("已确认先前请求已受理。项目列表显示当前状态。");
-    } catch (error) {
-      if (signal.aborted) return;
-      setProjectError({ message: error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING"
-        ? "暂未找到先前请求的回执。可查看当前项目，或稍后再核对。" : error.message });
-    } finally {
-      if (!signal.aborted) {
-        setChecking(null);
-        setPending(mutations.list());
-        refreshProjects();
-      }
-    }
+  function check(key) {
+    return reconcileProject({ operation, setChecking, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, key);
   }
 
-  async function save(projectId, input, label, success, { form, afterSave } = {}) {
-    const { signal } = operation.current;
-    setSaving(true);
-    setFeedback("");
-    setProjectError(null);
-    try {
-      await saveProject(request, mutations, projectId, input, label);
-      if (signal.aborted) return;
-      refreshProjects();
-      setFeedback(success);
-      afterSave?.();
-    } catch (error) {
-      if (!signal.aborted) setProjectError({ message: error.message, form });
-    } finally {
-      if (!signal.aborted) {
-        setSaving(false);
-        setPending(mutations.list());
-      }
-    }
+  function save(projectId, input, label, success, { form, afterSave } = {}) {
+    return submitProject({ operation, setSaving, setFeedback, setProjectError, request, mutations, setPending, refreshProjects }, projectId, input, label, success, { form, afterSave });
   }
 
   function close() {

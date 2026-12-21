@@ -153,17 +153,22 @@ function textLength(text) {
   return text.replace(/\r\n?/gu, "\n").length;
 }
 
+// Lexical's external history state is an imperative history object shared with HistoryPlugin.
+function resetEditorHistory(history, editor, editorState) {
+  history.current = { editor, editorState };
+}
+
 function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, onLimit, ...attributes }) {
   const [editor] = useLexicalComposerContext();
   const [history] = useState(createEmptyHistoryState);
   const latestSelection = useRef(emptySelection);
-  const observers = useRef(null);
-  observers.current = { onUpdate, onLimit };
+  const observers = useRef({ onUpdate, onLimit });
+  useLayoutEffect(() => { observers.current = { onUpdate, onLimit }; }, [onUpdate, onLimit]);
 
   useLayoutEffect(() => {
     let previous = editor.getEditorState();
     let previousDocument = previous.read($measureDocument);
-    history.current = { editor, editorState: previous };
+    resetEditorHistory(history, editor, previous);
     const reject = event => {
       event.preventDefault();
       observers.current.onLimit?.();
@@ -227,8 +232,7 @@ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, on
     };
   }, [editor, history]);
 
-  useImperativeHandle(apiRef, () => ({
-    get element() { return editor.getRootElement(); },
+  useImperativeHandle(apiRef, () => Object.defineProperty({
     focus(options) {
       const root = editor.getRootElement();
       if (!root || root.ownerDocument.activeElement === root) return;
@@ -246,7 +250,7 @@ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, on
           ? [restoreTag, SKIP_SCROLL_INTO_VIEW_TAG] : [restoreTag, SKIP_DOM_SELECTION_TAG],
       });
       editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined);
-      history.current = { editor, editorState: editor.getEditorState() };
+      resetEditorHistory(history, editor, editor.getEditorState());
     },
     getSelection() {
       return editor.read(() => $readSelection($measureDocument().paragraphs) ?? latestSelection.current);
@@ -279,7 +283,7 @@ function EditorSurface({ apiRef, elementRef, draftKey, placeholder, onUpdate, on
         $selectOffsets($measureDocument().paragraphs, selection);
       }, { discrete: true, tag: [HISTORY_PUSH_TAG, SKIP_DOM_SELECTION_TAG] });
     },
-  }), [editor, history]);
+  }, "element", { get: () => editor.getRootElement(), enumerable: true, configurable: true }), [editor, history]);
 
   return <div className="instruction-editor">
     <PlainTextPlugin ErrorBoundary={LexicalErrorBoundary} contentEditable={<ContentEditable

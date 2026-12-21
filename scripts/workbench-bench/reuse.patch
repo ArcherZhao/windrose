@@ -1,0 +1,501 @@
+diff --git a/web/src/main.jsx b/web/src/main.jsx
+index 3e7c2d0..b914f05 100644
+--- a/web/src/main.jsx
++++ b/web/src/main.jsx
+@@ -1,4 +1,4 @@
+-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
++import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+ import Archive from "lucide-react/icons/archive";
+ import ChevronLeft from "lucide-react/icons/chevron-left";
+ import LayoutDashboard from "lucide-react/icons/layout-dashboard";
+@@ -18,7 +18,7 @@ import { PinnedSidebarTasks, useSidebarTaskPins } from "./sidebar-task-pins.jsx"
+ import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
+ import { compareSidebarObservations, mergeSidebarRows, nextSidebarRequest, sidebarObservation } from "./sidebar-task-order.js";
+ import { WorkspaceOverview } from "./workspace-overview.jsx";
+-import { createHistoryRequestQueue } from "./workspace-overview.js";
++import { createHistoryRequestQueue, equalOverviewDisplayItem } from "./workspace-overview.js";
+ import "./registry.css";
+ import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
+ import { pwaRuntime } from "./pwa-runtime.js";
+@@ -34,7 +34,33 @@ import { WorkspaceNotice } from "./workspace-notice.jsx";
+ 
+ const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
+ 
+-function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask, taskSearch, archiveRow, taskPins }) {
++// Event handlers attached to memoized rows must use the latest committed workspace state.
++function useCommittedCallback(callback) {
++  const latest = useRef(callback);
++  useLayoutEffect(() => { latest.current = callback; }, [callback]);
++  return useCallback((...args) => latest.current(...args), []);
++}
++
++const OverviewSidebarRow = React.memo(function OverviewSidebarRow({
++  workstation, item, statusPending, title, taskTitle, anchor, href, pinId, pinned, archiveUuid, archiveBusy, archiveOpen,
++  onOpenTask, onArchive, onArchiveOpenChange, onTogglePin,
++}) {
++  return <TaskListRow title={title} pinId={pinId} pinned={pinned}
++    canArchive={statusPending ? undefined : item.canArchive} busy={archiveBusy} open={archiveOpen}
++    onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
++    onOpenChange={expanded => onArchiveOpenChange("sidebar", workstation.key, archiveUuid, item.taskId, expanded)}
++    onTogglePin={event => onTogglePin(workstation.key, item.taskId, event)}
++    href={href}
++    onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
++    <span className="task-link-title">{taskTitle}</span>
++    {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
++    {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
++  </TaskListRow>;
++}, (previous, next) => equalOverviewDisplayItem(previous.item, next.item) &&
++  Object.keys(next).every(key => key === "item" || Object.is(previous[key], next[key])));
++
++function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask,
++  taskSearch, archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin }) {
+   const pinnedRows = new Map();
+   const groups = workstations.map(workstation => {
+     const snapshot = snapshots.get(workstation.key);
+@@ -65,15 +91,10 @@ function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getL
+       const taskTitle = taskDisplayTitle(item);
+       const label = pin.pinned ? `${taskTitle} · ${project} · ${workstation.name}` : taskTitle;
+       const title = stale ? `${label} · 状态待刷新` : label;
+-      const actions = archiveRow("sidebar", workstation, item);
+-      const row = <TaskListRow key={pin.pinId} title={title} {...actions} {...pin}
+-        canArchive={statusPending ? undefined : actions.canArchive}
+-        href={taskHref(workstation.key, item.taskId, anchor)}
+-        onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
+-        <span className="task-link-title">{taskTitle}</span>
+-        {!statusPending && item.toolName && <small className="task-link-tool">{item.toolName}</small>}
+-        {!statusPending && <TaskStatusIndicator store={workstation.taskStatuses} status={item} />}
+-      </TaskListRow>;
++      const row = <OverviewSidebarRow key={pin.pinId} pinId={pin.pinId} pinned={pin.pinned}
++        {...{ workstation, item, statusPending, title, taskTitle, anchor, onOpenTask, onArchive, onArchiveOpenChange, onTogglePin }}
++        {...archiveState("sidebar", workstation, item, snapshot.workstationUuid)}
++        href={taskHref(workstation.key, item.taskId, anchor)} />;
+       if (pin.pinned) pinnedRows.set(pin.pinId, row);
+       else {
+         if (!projects.has(item.projectId)) projects.set(item.projectId, { name: project, rows: [] });
+@@ -561,23 +582,28 @@ export function Workspace() {
+     }
+   }
+ 
+-  function archiveRow(surface, workstation, item) {
++  function archiveState(surface, workstation, item, expectedUuid) {
+     const snapshot = lifecycleSnapshot(workstation.key);
+-    if (!snapshot) return {};
+-    const row = JSON.stringify([surface, workstation.key, item.taskId]);
++    const archiveUuid = snapshot?.workstationUuid === expectedUuid ? expectedUuid : undefined;
+     return {
+-      canArchive: item.canArchive,
+-      busy: archiveWrite || item.pinnedSummaryStale,
+-      open: openArchiveRow === row,
+-      onOpenChange: expanded => setOpenArchiveRow(expanded ? row : null),
+-      onArchive: () => {
+-        if (!confirmTaskArchive(taskDisplayTitle(item))) return;
+-        setOpenArchiveRow(null);
+-        void changeLifecycle(workstation, item, "archive", snapshot.workstationUuid);
+-      },
++      archiveUuid,
++      archiveBusy: archiveWrite || item.pinnedSummaryStale,
++      archiveOpen: Boolean(archiveUuid && openArchiveRow === JSON.stringify([surface, workstation.key, archiveUuid, item.taskId])),
+     };
+   }
+ 
++  const onArchiveOpenChange = useCallback((surface, key, uuid, taskId, expanded) => {
++    setOpenArchiveRow(expanded ? JSON.stringify([surface, key, uuid, taskId]) : null);
++  }, []);
++
++  const onOverviewArchive = useCommittedCallback((workstation, item, uuid) => {
++    if (!confirmTaskArchive(taskDisplayTitle(item))) return;
++    setOpenArchiveRow(null);
++    void changeLifecycle(workstation, item, "archive", uuid);
++  });
++
++  const onToggleOverviewPin = useCommittedCallback((key, taskId, event) => taskPins.row(key, taskId).onTogglePin(event));
++
+   function openOverview() {
+     if (localEntry) switchTo(localEntry, overviewLink);
+     else if (documentUrl() !== overviewLink) pushUrl(overviewLink);
+@@ -589,17 +615,17 @@ export function Workspace() {
+     focusSearch(value => value + 1);
+   }
+ 
+-  function taskHref(key, taskId, anchor, approvalId) {
+-    return workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""), approvalId) ?? overviewLink;
+-  }
++  const taskHref = useCallback((key, taskId, anchor, approvalId) =>
++    workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""), approvalId) ?? overviewLink,
++  [workstations]);
+ 
+-  function openOverviewTask(key, taskId, hash, query, item, approvalId) {
++  const openOverviewTask = useCommittedCallback((key, taskId, hash, query, item, approvalId) => {
+     const entry = workstations.find(item => item.key === key);
+     if (!entry) return;
+     entry.taskStatuses.dismiss(item);
+     const anchor = hash?.replace(/^#/, "") || "";
+     switchTo(entry, entry.workstation.taskLink(taskId, anchor, approvalId), anchor && query ? { taskId, anchor, query } : null);
+-  }
++  });
+ 
+   function canOpenNewTask(entry) {
+     return !workstationUnavailable(reachability.get(entry.workstation.storageKey("")));
+@@ -785,7 +811,8 @@ export function Workspace() {
+   </label>;
+   const overviewTasks = showOverview
+     ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} pinnedSummaries={pinnedSummaries} taskHref={taskHref}
+-        onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveRow={archiveRow} taskPins={taskPins} getLifecycleFacts={sidebarLifecycle.getFacts} />
++        onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveState={archiveState} onArchive={onOverviewArchive}
++        onArchiveOpenChange={onArchiveOpenChange} taskPins={taskPins} onTogglePin={onToggleOverviewPin} getLifecycleFacts={sidebarLifecycle.getFacts} />
+     : null;
+   const currentEntry = client && { workstation: client.workstation, name: entry?.name ?? target.name };
+   const pendingSource = overviewSource ?? target;
+@@ -888,7 +915,8 @@ export function Workspace() {
+         selection={overviewSelection} onSelectionChange={setOverviewSelection}
+         onNewTask={() => openNewTask(newTaskEntry)}
+         taskHref={taskHref} searchFocus={searchFocus} directoryMessage={directory?.message}
+-        archiveRow={archiveRow} lifecycleRevisions={lifecycleRevisions} overviewRefreshes={overviewRefreshes}
++        archiveState={archiveState} onArchive={onOverviewArchive} onArchiveOpenChange={onArchiveOpenChange}
++        lifecycleRevisions={lifecycleRevisions} overviewRefreshes={overviewRefreshes}
+         historyQueue={historyQueue} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
+     </main>
+     <main className="workspace target-picker-page" hidden={!showPicker}>
+diff --git a/web/src/task-status.js b/web/src/task-status.js
+index c39d957..4e85ddf 100644
+--- a/web/src/task-status.js
++++ b/web/src/task-status.js
+@@ -11,8 +11,18 @@ export function taskStatusStore(workstation) {
+   const dismissedPrefix = workstation.storageKey("task-status.dismissed.");
+   const dismissed = new Set();
+   const events = new EventTarget();
++  let subscribers = 0;
+   let since = Date.parse(readStorage(sinceKey));
+ 
++  function onStorage(event) {
++    if (event.key !== null && !event.key.startsWith(dismissedPrefix)) return;
++    try {
++      const storage = localStorage;
++      if (!storage || event.storageArea !== storage) return;
++    } catch { return; }
++    events.dispatchEvent(new Event("change"));
++  }
++
+   function observe(snapshotAt) {
+     // Use the workstation clock to separate existing deliveries from new ones.
+     if (Number.isFinite(since)) return;
+@@ -46,8 +56,17 @@ export function taskStatusStore(workstation) {
+       events.dispatchEvent(new Event("change"));
+     },
+     subscribe(listener) {
+-      events.addEventListener("change", listener);
+-      return () => events.removeEventListener("change", listener);
++      // Memoized rows must receive dismissal changes even if their task data is unchanged.
++      if (subscribers++ === 0) window.addEventListener("storage", onStorage);
++      const onChange = event => listener(event);
++      events.addEventListener("change", onChange);
++      let subscribed = true;
++      return () => {
++        if (!subscribed) return;
++        subscribed = false;
++        events.removeEventListener("change", onChange);
++        if (--subscribers === 0) window.removeEventListener("storage", onStorage);
++      };
+     },
+   };
+ }
+diff --git a/web/src/workspace-overview.js b/web/src/workspace-overview.js
+index 6c933d5..88390ea 100644
+--- a/web/src/workspace-overview.js
++++ b/web/src/workspace-overview.js
+@@ -54,6 +54,37 @@ export function mergeOverviewSnapshot(previous, fresh) {
+   return { ...fresh, sections };
+ }
+ 
++// Overview responses are JSON, with a local Symbol for sidebar request ordering.
++// Compare only the immutable JSON fields. Keep the original snapshots for observations.
++export function equalOverviewDisplayItem(previous, fresh) {
++  if (Object.is(previous, fresh)) return true;
++  if (!previous || !fresh || typeof previous !== "object" || typeof fresh !== "object" ||
++      Array.isArray(previous) !== Array.isArray(fresh)) return false;
++  const keys = Object.keys(fresh);
++  return keys.length === Object.keys(previous).length &&
++    keys.every(key => Object.hasOwn(previous, key) && equalOverviewDisplayItem(previous[key], fresh[key]));
++}
++
++export function reuseOverviewDisplaySnapshot(previous, fresh) {
++  const byTask = new Map();
++  if (previous?.workstationUuid === fresh.workstationUuid && previous) {
++    for (const [section] of overviewSections) {
++      for (const item of previous.sections[section].items) {
++        if (!byTask.has(item.taskId)) byTask.set(item.taskId, item);
++      }
++    }
++  }
++  const sections = Object.fromEntries(overviewSections.map(([key]) => {
++    const page = fresh.sections[key];
++    const items = page.items.map(item => {
++      const cached = byTask.get(item.taskId);
++      return cached && equalOverviewDisplayItem(cached, item) ? cached : Object.fromEntries(Object.entries(item));
++    });
++    return [key, { ...page, items }];
++  }));
++  return { ...fresh, sections };
++}
++
+ export async function readOverviewPages(fresh, previous, depths, readPage) {
+   const snapshot = mergeOverviewSnapshot(previous, fresh);
+   const errors = new Map();
+diff --git a/web/src/workspace-overview.jsx b/web/src/workspace-overview.jsx
+index 5efb9d0..bf396ed 100644
+--- a/web/src/workspace-overview.jsx
++++ b/web/src/workspace-overview.jsx
+@@ -1,10 +1,10 @@
+-import React, { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
++import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+ import Plus from "lucide-react/icons/plus";
+ import Search from "lucide-react/icons/search";
+ import { dateRange } from "./task-history.jsx";
+ import {
+   appendUniqueTasks, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
+-  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage,
++  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage, reuseOverviewDisplaySnapshot,
+ } from "./workspace-overview.js";
+ import { TaskListRow } from "./task-list-row.jsx";
+ import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
+@@ -50,18 +50,44 @@ function timeLabel(value) {
+ }
+ 
+ // Rows show a compact time; the full timestamp stays in the title tooltip.
+-function shortTime(value) {
++function shortTime(value, currentDay) {
+   const date = new Date(value);
+   if (!Number.isFinite(date.getTime())) return "";
+-  const now = new Date();
++  const now = new Date(currentDay + "T00:00:00");
+   const clock = clockFormat.format(date);
+   if (date.toDateString() === now.toDateString()) return clock;
+   const day = (date.getFullYear() === now.getFullYear() ? dayFormat : yearDayFormat).format(date);
+   return `${day} ${clock}`;
+ }
+ 
+-function RowTime({ value }) {
+-  return <time dateTime={value} title={timeLabel(value)}>{shortTime(value)}</time>;
++function RowTime({ value, currentDay }) {
++  return <time dateTime={value} title={timeLabel(value)}>{shortTime(value, currentDay)}</time>;
++}
++
++function overviewDay() {
++  const now = new Date();
++  return [now.getFullYear(), String(now.getMonth() + 1).padStart(2, "0"), String(now.getDate()).padStart(2, "0")].join("-");
++}
++
++function subscribeOverviewDay(notify) {
++  let timer;
++  function sync() {
++    clearTimeout(timer);
++    notify();
++    const midnight = new Date();
++    midnight.setHours(24, 0, 0, 0);
++    timer = setTimeout(sync, Math.max(1, midnight.getTime() - Date.now()));
++  }
++  sync();
++  document.addEventListener("visibilitychange", sync);
++  window.addEventListener("focus", sync);
++  window.addEventListener("pageshow", sync);
++  return () => {
++    clearTimeout(timer);
++    document.removeEventListener("visibilitychange", sync);
++    window.removeEventListener("focus", sync);
++    window.removeEventListener("pageshow", sync);
++  };
+ }
+ 
+ const nextSteps = {
+@@ -80,7 +106,8 @@ function unreadable(error, previous) {
+   const accessLost = overviewAccessLost(error);
+   const snapshot = accessLost ? undefined : previous?.snapshot;
+   const needsLogin = error.status === 401 && !["TARGET_BINDING_CHANGED", "ECS_AUTH_REQUIRED"].includes(error.errorCode);
+-  return { state: error.status === 429 ? "busy" : "offline", accessLost, needsLogin, message: errorMessage(error), snapshot };
++  return { state: error.status === 429 ? "busy" : "offline", accessLost, needsLogin, message: errorMessage(error), snapshot,
++    displaySnapshot: snapshot ? previous.displaySnapshot : undefined };
+ }
+ 
+ function readable(record) {
+@@ -182,7 +209,8 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes,
+           worker.wake = true;
+           return;
+         }
+-        update(key, () => ({ state: "online", snapshot, observedAt }));
++        update(key, existing => ({ state: "online", snapshot, observedAt,
++          displaySnapshot: reuseOverviewDisplaySnapshot(existing?.displaySnapshot, snapshot) }));
+         if (active) {
+           setErrors(key, workstation.name, errors, wanted.keys());
+           if (snapshot.queuedCount || snapshot.sections.active.items.length) delay = 4500;
+@@ -278,11 +306,12 @@ function TaskLink({ workstation, item, anchor, query, approvalId, taskHref, open
+   return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
+ }
+ 
+-function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, archiveRow }) {
++function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, currentDay,
++  archiveUuid, archiveBusy, archiveOpen, onArchive, onArchiveOpenChange }) {
+   const label = overviewStatusNames[item.state] ?? item.state;
+   const anchor = item.resultId ? `#result-${item.resultId}` : `#assignment-${item.assignmentId}`;
+   const blocker = staleAt ? null : queuedSessionBlocker(item);
+-  const reason = staleAt ? <>上次同步 · <RowTime value={staleAt} /></>
++  const reason = staleAt ? <>上次同步 · <RowTime value={staleAt} currentDay={currentDay} /></>
+     : item.state === "queued" ? blocker?.reason ?? "等待调度" : nextSteps[item.state];
+   const taskLink = <TaskLink {...{ workstation, item, anchor, open, taskHref }}>
+     <StatusIcon state={staleAt ? undefined : item.state} />
+@@ -293,12 +322,15 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, arc
+     <span className="muted overview-task-meta">
+       {[workstation.name, item.projectName ?? item.projectId, item.toolName ?? item.toolId].filter(Boolean).join(" · ")}
+       {!staleAt && item.queuePosition != null && ` · 队列第 ${item.queuePosition} 位（${queuedCount} 条等待）`}
+-      {item.updatedAt && <> · <RowTime value={item.updatedAt} /></>}
++      {item.updatedAt && <> · <RowTime value={item.updatedAt} currentDay={currentDay} /></>}
+     </span>
+     {reason && <span className="overview-task-reason" data-state={staleAt ? undefined : item.state}>{reason}</span>}
+   </TaskLink>;
+   return <li className="overview-task">
+-    <TaskListRow title={taskDisplayTitle(item)} taskLink={taskLink} {...archiveRow("card", workstation, item)} />
++    <TaskListRow title={taskDisplayTitle(item)} taskLink={taskLink}
++      canArchive={item.canArchive} busy={archiveBusy} open={archiveOpen}
++      onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
++      onOpenChange={expanded => onArchiveOpenChange("card", workstation.key, archiveUuid, item.taskId, expanded)} />
+     {blocker &&
+       <div className="overview-blocker" data-state={blocker.state}>
+         <TaskLink workstation={workstation} item={blocker} anchor={`#${blocker.anchor}`} {...{ open, taskHref }}>
+@@ -308,6 +340,8 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, arc
+   </li>;
+ }
+ 
++const OverviewTaskCard = React.memo(TaskCard);
++
+ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
+   const { hit } = item;
+   const state = item.latestCancelledAt ? "cancelled" : item.latestState;
+@@ -461,7 +495,7 @@ function SearchResults({ active, entries, scope, revokedKeys, loadingMachines, c
+ 
+ export function WorkspaceOverview({
+   workstations, active, chooserActive, onOpenTask, onNewTask, searchFocus, directoryMessage, overviewRefreshes, historyQueue,
+-  selection, onSelectionChange, onReachabilityChange, onSnapshotsChange, taskHref, archiveRow, lifecycleRevisions,
++  selection, onSelectionChange, onReachabilityChange, onSnapshotsChange, taskHref, archiveState, onArchive, onArchiveOpenChange, lifecycleRevisions,
+ }) {
+   const [readQueue] = useState(() => createOverviewReadQueue());
+   const [offline, setOffline] = useState(null);
+@@ -471,6 +505,7 @@ export function WorkspaceOverview({
+   const [searchTool, setSearchTool] = useState("");
+   const [searchFilterError, setSearchFilterError] = useState("");
+   const narrow = useSyncExternalStore(subscribeToOverviewWidth, isNarrowOverview);
++  const currentDay = useSyncExternalStore(subscribeOverviewDay, overviewDay);
+   const [filtersExpanded, setFiltersExpanded] = useState({ narrow: false, wide: true });
+   const filterLayout = narrow ? "narrow" : "wide";
+   const filtersOpen = filtersExpanded[filterLayout];
+@@ -565,10 +600,10 @@ export function WorkspaceOverview({
+     }
+   }, [active, searchFocus]);
+ 
+-  function open(trigger, key, taskId, anchor, match, item, approvalId) {
++  const open = useCallback((trigger, key, taskId, anchor, match, item, approvalId) => {
+     focusReturned.current = { href: trigger.getAttribute("href") };
+     onOpenTask(key, taskId, anchor, match, item, approvalId);
+-  }
++  }, [onOpenTask]);
+ 
+   function submitSearch(event) {
+     event.preventDefault();
+@@ -608,7 +643,10 @@ export function WorkspaceOverview({
+       criteria: { query: value, status: state, projectId, toolId, ...dateRange(days) }, revision: (current?.revision ?? 0) + 1 }));
+   }
+ 
+-  const sectionRows = new Map(overviewSections.map(([key]) => [key, overviewRows(key, connected)]));
++  const displayEntries = connected.map(({ workstation, snapshot }) => ({
++    workstation, snapshot: status.get(workstation.key).displaySnapshot ?? snapshot,
++  }));
++  const sectionRows = new Map(overviewSections.map(([key]) => [key, overviewRows(key, displayEntries)]));
+   const hasMore = key => connected.some(({ snapshot }) => snapshot.sections[key].nextCursor);
+   const taskCount = [...sectionRows.values()].reduce((total, rows) => total + rows.length, 0);
+   const noTasks = connected.length > 0 && connected.every(({ snapshot }) => allSections.every(key => !snapshot.sections[key].items.length));
+@@ -727,7 +765,7 @@ export function WorkspaceOverview({
+             <StatusIcon state="needs_check" />
+             <strong className="overview-task-title">{item.objective ?? "等待工具审批"}</strong>
+             <span className="overview-task-state">查看审批</span>
+-            <span className="muted overview-task-meta">{workstation.name} · 截止 <RowTime value={item.expiresAt} /></span>
++            <span className="muted overview-task-meta">{workstation.name} · 截止 <RowTime value={item.expiresAt} currentDay={currentDay} /></span>
+           </TaskLink>
+         </li>)}</ul>
+       </section>}
+@@ -740,7 +778,9 @@ export function WorkspaceOverview({
+             {rows.map(({ key: rowKey, ...row }) => {
+               const record = status.get(row.workstation.key);
+               const staleAt = record?.state === "busy" ? record.snapshot.snapshotAt : undefined;
+-              return <TaskCard key={rowKey} {...row} {...{ open, taskHref, staleAt, archiveRow }} />;
++              return <OverviewTaskCard key={rowKey} {...row}
++                {...archiveState("card", row.workstation, row.item, record.snapshot.workstationUuid)}
++                {...{ open, taskHref, staleAt, currentDay, onArchive, onArchiveOpenChange }} />;
+             })}
+           </ul>
+           {(pageErrors[key] ?? []).filter(failed => scoped.some(machine => machine.key === failed.key))
+diff --git a/web/vite.config.js b/web/vite.config.js
+index 05c6b04..f062779 100644
+--- a/web/vite.config.js
++++ b/web/vite.config.js
+@@ -1,25 +1,43 @@
+ import { defineConfig } from "vite";
+ import tailwindcss from "@tailwindcss/vite";
++import babel from "@rolldown/plugin-babel";
++import react, { reactCompilerPreset } from "@vitejs/plugin-react";
+ 
+-export default defineConfig({
+-  plugins: [
+-    tailwindcss(),
+-    {
+-      name: "windrose:strip-browser-client-directive",
+-      apply: "build",
+-      applyToEnvironment: (environment) => environment.name === "client",
+-      transform: {
+-        filter: {
+-          id: /(?:\/node_modules\/(?:lucide-react\/dist\/esm\/(?:Icon|context)\.mjs|@shadcn\/react\/dist\/message-scroller\/index\.js|@base-ui\/(?:react|utils)\/.*\.mjs|streamdown\/dist\/[^/]+\.js)|\/src\/components\/ui\/[^/]+\.tsx)$/,
+-        },
+-        handler(code) {
+-          // The RSC directive is redundant in the browser build. Keep the original line numbers.
+-          return {
+-            code: code.replace(/^(["'])use client\1;?$/m, ""),
+-            map: null,
+-          };
++// Start with the overview and its shared task row. Keep the rest of the
++// workbench outside the compiler until it has its own regression coverage.
++const overviewFiles = /\/web\/src\/(?:workspace-overview|task-list-row)\.jsx$/;
++
++export function createWorkbenchConfig({
++  compiler = process.env.WINDROSE_REACT_COMPILER !== "0",
++  compilerLogger,
++} = {}) {
++  return {
++    plugins: [
++      tailwindcss(),
++      react(),
++      ...(compiler ? [babel({
++        include: overviewFiles,
++        presets: [reactCompilerPreset({ target: "19", logger: compilerLogger })],
++      })] : []),
++      {
++        name: "windrose:strip-browser-client-directive",
++        apply: "build",
++        applyToEnvironment: (environment) => environment.name === "client",
++        transform: {
++          filter: {
++            id: /(?:\/node_modules\/(?:lucide-react\/dist\/esm\/(?:Icon|context)\.mjs|@shadcn\/react\/dist\/message-scroller\/index\.js|@base-ui\/(?:react|utils)\/.*\.mjs|streamdown\/dist\/[^/]+\.js)|\/src\/components\/ui\/[^/]+\.tsx)$/,
++          },
++          handler(code) {
++            // The RSC directive is redundant in the browser build. Keep the original line numbers.
++            return {
++              code: code.replace(/^(["'])use client\1;?$/m, ""),
++              map: null,
++            };
++          },
+         },
+       },
+-    },
+-  ],
+-});
++    ],
++  };
++}
++
++export default defineConfig(() => createWorkbenchConfig());

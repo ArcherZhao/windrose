@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, mergeOverviewSnapshot,
-  overviewAccessLost, overviewRows, readOverviewPages, searchHitAnchor,
+  overviewAccessLost, overviewRows, readOverviewPages, searchHitAnchor, reuseOverviewDisplaySnapshot,
 } from "./workspace-overview.js";
+
+import { activeSidebarObservation, mergeSidebarRows, sidebarObservation, stampSidebarTasks } from "./sidebar-task-order.js";
 
 const task = (taskId, state, updatedAt) => ({ taskId, state, updatedAt });
 const page = (items, nextCursor = null) => ({ items, nextCursor });
@@ -140,4 +142,118 @@ test("a gateway limit pauses queued requests across workstations until Retry-Aft
   t.mock.timers.tick(1);
   await next;
   assert.deepEqual(started, [1000]);
+});
+
+test("overview display reuses unchanged items while fresh snapshots retain sidebar ordering", () => {
+  const first = { ...snapshot(page([]), page(stampSidebarTasks([
+    { ...task("shared", "running", "01"), canArchive: true, taskRevision: 2, nested: { values: ["a"] } },
+    task("other", "running", "02"),
+  ], 1))), workstationUuid: "machine-a" };
+  const old = reuseOverviewDisplaySnapshot(undefined, first);
+  const next = { ...first, sections: { ...first.sections, active: page(stampSidebarTasks(
+    first.sections.active.items.map(({ taskId, ...item }) => ({ ...item, taskId,
+      ...(taskId === "other" ? { state: "succeeded" } : { nested: { values: ["a"] } }),
+    })), 2)) } };
+  const display = reuseOverviewDisplaySnapshot(old, next);
+  assert.equal(display.sections.active.items[0], old.sections.active.items[0]);
+  assert.notEqual(display.sections.active.items[1], old.sections.active.items[1]);
+  assert.equal(activeSidebarObservation(next.sections.active.items[0]).order, 2);
+  assert.equal(activeSidebarObservation(first.sections.active.items[0]).order, 1);
+  const changed = { ...next, sections: { ...next.sections, active: page([
+    { ...task("shared", "running", "01"), canArchive: false, taskRevision: 3 },
+  ]) } };
+  const updated = reuseOverviewDisplaySnapshot(display, changed);
+  assert.notEqual(updated.sections.active.items[0], display.sections.active.items[0]);
+  assert.equal(updated.sections.active.items[0].canArchive, false);
+  assert.equal(Object.hasOwn(updated.sections.active.items[0], "nested"), false);
+  const replacement = reuseOverviewDisplaySnapshot(updated, { ...changed, workstationUuid: "machine-b" });
+  assert.notEqual(replacement.sections.active.items[0], updated.sections.active.items[0]);
+  assert.equal(replacement.sections.active.items.length, 1);
+});
+
+test("display reuse follows task IDs across reorder and invalidates a single changed field", () => {
+  const a = {
+    ...task("a", "queued", "01"), title: "A", canArchive: true, taskRevision: 4,
+    activeSessionOccupant: { taskId: "x", assignmentId: "first", state: "running" },
+  };
+  const b = task("b", "running", "02");
+  const current = items => ({ ...snapshot(page([]), page(items)), workstationUuid: "one" });
+  const display = reuseOverviewDisplaySnapshot(undefined, current([a, b]));
+  const [oldA, oldB] = display.sections.active.items;
+  const { title, ...withoutTitle } = a;
+  const reordered = reuseOverviewDisplaySnapshot(display, current([b, a]));
+  assert.equal(reordered.sections.active.items[0], oldB);
+  assert.equal(reordered.sections.active.items[1], oldA);
+  for (const edited of [
+    withoutTitle, { ...a, canArchive: false }, { ...a, taskRevision: 5 },
+    { ...a, activeSessionOccupant: { ...a.activeSessionOccupant, assignmentId: "second" } },
+  ]) {
+    const next = reuseOverviewDisplaySnapshot(display, current([edited, b]));
+    assert.notEqual(next.sections.active.items[0], oldA);
+    assert.deepEqual(next.sections.active.items[0], edited);
+    assert.equal(next.sections.active.items[1], oldB);
+  }
+});
+
+test("sidebar reuses the winning overview entry without changing request ordering", () => {
+  const row = { ...task("shared", "running", "01"), assignmentId: "a", canArchive: true };
+  const firstEntry = stampSidebarTasks([row], 1)[0];
+  const freshEntry = stampSidebarTasks([row], 3)[0];
+  const current = entry => ({ ...snapshot(page([]), page([entry])), workstationUuid: "one" });
+  const previous = reuseOverviewDisplaySnapshot(undefined, current(firstEntry));
+  const display = reuseOverviewDisplaySnapshot(previous, current(freshEntry));
+  const cached = new Map([["shared", sidebarObservation("active", undefined, 2, { ...row, canArchive: false })]]);
+  const winner = mergeSidebarRows([freshEntry], cached).get("shared").entry;
+  assert.equal(winner, freshEntry);
+  assert.equal(activeSidebarObservation(winner).order, 3);
+  assert.equal(display.displayByEntry.get(winner), previous.sections.active.items[0]);
+  assert.equal(display.displayByEntry.has(firstEntry), false);
+
+  // A newer pinned summary with the same task ID cannot use the overview row.
+  const newer = { ...row, canArchive: false };
+  cached.set("shared", sidebarObservation("active", undefined, 4, newer));
+  const cachedWinner = mergeSidebarRows([freshEntry], cached).get("shared").entry;
+  assert.equal(cachedWinner, newer);
+  assert.equal(display.displayByEntry.has(cachedWinner), false);
+
+  const facts = new Map([["shared", sidebarObservation("active", 5, 4)]]);
+  const pending = mergeSidebarRows([freshEntry], cached, facts).get("shared");
+  assert.deepEqual(pending, { entry: freshEntry, stale: true, statusPending: true });
+  assert.equal(display.displayByEntry.get(pending.entry), display.sections.active.items[0]);
+
+  const archived = new Map([["shared", sidebarObservation("archived", undefined, 4)]]);
+  assert.equal(mergeSidebarRows([freshEntry], new Map(), archived).size, 0);
+  const replacement = reuseOverviewDisplaySnapshot(display, { ...current(freshEntry), workstationUuid: "two" });
+  assert.notEqual(replacement.displayByEntry.get(freshEntry), display.displayByEntry.get(freshEntry));
+
+  const changedEntry = stampSidebarTasks([{ ...row, canArchive: false }], 5)[0];
+  const changed = reuseOverviewDisplaySnapshot(display, current(changedEntry));
+  assert.notEqual(changed.displayByEntry.get(changedEntry), display.displayByEntry.get(freshEntry));
+  assert.equal(changed.displayByEntry.get(changedEntry).canArchive, false);
+});
+
+test("retained pages reuse display rows without enumerating the same JSON again", async () => {
+  let enumerations = 0;
+  const retained = new Proxy(task("b", "queued", "02"), {
+    ownKeys(target) { enumerations++; return Reflect.ownKeys(target); },
+  });
+  const first = {
+    ...snapshot(page([]), page([task("a", "running", "01")], "next")),
+    workstationUuid: "one", snapshotRevision: "r1",
+  };
+  const { snapshot: expanded } = await readOverviewPages(first, null, new Map([["active", 2]]),
+    () => ({ ...first, sections: { active: page([retained]) } }));
+  const before = reuseOverviewDisplaySnapshot(null, expanded);
+  assert(enumerations > 0);
+  enumerations = 0;
+  const merged = mergeOverviewSnapshot(expanded, first);
+  const after = reuseOverviewDisplaySnapshot(before, merged);
+  assert.equal(after.sections.active.items[1], before.sections.active.items[1]);
+  assert.equal(after.displayByEntry.get(retained), before.sections.active.items[1]);
+  assert.equal(enumerations, 0);
+
+  const replacement = mergeOverviewSnapshot(expanded, { ...first, workstationUuid: "two" });
+  assert.equal(replacement.sections.active.pageCount, 1);
+  assert.equal(replacement.sections.active.items.length, 1);
+  assert.equal(reuseOverviewDisplaySnapshot(before, replacement).displayByEntry.has(retained), false);
 });

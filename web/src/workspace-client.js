@@ -1,3 +1,4 @@
+import { createDraftStore } from "./draft-store.js";
 import { canAttachDraftImage } from "./composer-image.js";
 import { createModelCatalogs } from "./composer-model-settings.js";
 import { projectMutationStore } from "./project-manager.js";
@@ -9,7 +10,8 @@ export function createWorkspaceClient(workstation, allDrafts) {
   const modelCatalogs = createModelCatalogs();
   const events = new EventTarget();
   const store = pendingCommandStore(workstation);
-  const drafts = { current: new Map() };
+  const drafts = createDraftStore();
+  const dispatchChoiceStore = createDraftStore();
   const draftJournal = createDraftJournal(workstation);
   const dispatchDraftJournal = createDraftJournal(workstation, { structured: true });
   const { hasStored: hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult } = store;
@@ -213,14 +215,18 @@ export function createWorkspaceClient(workstation, allDrafts) {
     },
     drafts, draftJournal, dispatchDraftJournal,
     hasDraftImageRoom: key => canAttachDraftImage(allDrafts(), drafts.current, key),
-    draftRestoreGenerations: { current: new Map() },
+    draftRestoreGenerations: createDraftStore(),
     imageDraftIds: new WeakMap(),
-    dispatchChoices: new Map(),
+    dispatchChoices: dispatchChoiceStore.current, dispatchChoiceStore,
     dispatchSources: new Map(),
     projectMutations: projectMutationStore(workstation.storageKey("project-mutation.")),
     modelChoices: new Map(),
     modelCatalogs,
     dispatchRecoveries: new Map(),
+    updateDispatchRecoveries(update) {
+      this.dispatchRecoveries = update(this.dispatchRecoveries);
+      return this.dispatchRecoveries;
+    },
     taskLifecycleChanged(receipt) {
       events.dispatchEvent(new CustomEvent("task-lifecycle", { detail: receipt }));
     },
@@ -228,5 +234,6 @@ export function createWorkspaceClient(workstation, allDrafts) {
       events.dispatchEvent(new CustomEvent("draft-cleared", { detail: key }));
     },
     lastUrl: workstation.homePath,
+    setLastUrl(url) { this.lastUrl = url; },
   };
 }

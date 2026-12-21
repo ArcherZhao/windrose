@@ -9,6 +9,18 @@ import { pwaRuntime } from "./pwa-runtime.js";
 
 const pageSize = 16000;
 
+async function downloadHandoffMaterial(excerpt, sourceUrl) {
+  const runtime = await pwaRuntime();
+  if (!runtime) throw new Error("当前入口未提供交接文件下载。");
+  const file = runtime.handoffFile({ text: excerpt, sourceUrl });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = file.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, children }) {
   const [exportRange, setExportRange] = useState(null);
   const trigger = useRef(null);
@@ -36,15 +48,7 @@ export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvid
         await navigator.share({ text: material });
         setFeedback(null);
       } else if (action === "download") {
-        const runtime = await pwaRuntime();
-        if (!runtime) throw new Error("当前入口未提供交接文件下载。");
-        const file = runtime.handoffFile({ text: excerpt, sourceUrl });
-        const url = URL.createObjectURL(file);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = file.name;
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        await downloadHandoffMaterial(excerpt, sourceUrl);
         setFeedback({ message: "已生成交接文件。" });
       } else {
         await navigator.clipboard.writeText(material);
@@ -119,8 +123,8 @@ export function TextPages({ text, range }) {
   const last = range?.end ?? text.length;
   const [starts, setStarts] = useState([first]);
   const start = starts.at(-1);
-  let end = Math.min(last, start + pageSize);
-  if (end < last && splitsPair(text, end)) end--;
+  const boundary = Math.min(last, start + pageSize);
+  const end = boundary < last && splitsPair(text, boundary) ? boundary - 1 : boundary;
 
   return <>
     <pre className="handoff-text">{handoffSourceText(text, { start, end })}</pre>

@@ -11,7 +11,17 @@ export function taskStatusStore(workstation) {
   const dismissedPrefix = workstation.storageKey("task-status.dismissed.");
   const dismissed = new Set();
   const events = new EventTarget();
+  let subscribers = 0;
   let since = Date.parse(readStorage(sinceKey));
+
+  function onStorage(event) {
+    if (event.key !== null && !event.key.startsWith(dismissedPrefix)) return;
+    try {
+      const storage = localStorage;
+      if (!storage || event.storageArea !== storage) return;
+    } catch { return; }
+    events.dispatchEvent(new Event("change"));
+  }
 
   function observe(snapshotAt) {
     // Use the workstation clock to separate existing deliveries from new ones.
@@ -46,8 +56,17 @@ export function taskStatusStore(workstation) {
       events.dispatchEvent(new Event("change"));
     },
     subscribe(listener) {
-      events.addEventListener("change", listener);
-      return () => events.removeEventListener("change", listener);
+      // Memoized rows must receive dismissal changes even if their task data is unchanged.
+      if (subscribers++ === 0) window.addEventListener("storage", onStorage);
+      const onChange = event => listener(event);
+      events.addEventListener("change", onChange);
+      let subscribed = true;
+      return () => {
+        if (!subscribed) return;
+        subscribed = false;
+        events.removeEventListener("change", onChange);
+        if (--subscribers === 0) window.removeEventListener("storage", onStorage);
+      };
     },
   };
 }

@@ -18,6 +18,19 @@ export function keepDispatchDrafts() {
 export function setKeepDispatchDrafts(keep) {
   if (keep) localStorage.setItem(settingsPreference, "1");
   else localStorage.removeItem(settingsPreference);
+  window.dispatchEvent(new Event("windrose-dispatch-drafts"));
+}
+
+export function subscribeDispatchDraftPreference(listener) {
+  const onStorage = event => {
+    if (event.key === null || event.key === settingsPreference) listener();
+  };
+  window.addEventListener("windrose-dispatch-drafts", listener);
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener("windrose-dispatch-drafts", listener);
+    window.removeEventListener("storage", onStorage);
+  };
 }
 
 function openDrafts() {

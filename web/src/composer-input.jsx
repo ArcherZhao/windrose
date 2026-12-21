@@ -17,6 +17,7 @@ import { ComposerPopover } from "./composer-popover.jsx";
 import { InstructionEditor } from "./instruction-editor.jsx";
 import { expectedWorkstationHeader } from "./memory-client.js";
 import { resizeComposerImage, resizeSourceByteLimit } from "./composer-image.js";
+import { useDraftValue } from "./use-draft.js";
 import { instructionLimit, setDraft } from "./composer-draft.js";
 import { matchesShortcut, shortcutAria, shortcuts } from "./keyboard-shortcuts.js";
 import "./prompt-input.css";
@@ -88,6 +89,14 @@ function useFileSuggestions(api, scope, projectId, workstationUuid, query) {
   return response?.scope === scope && response?.projectId === projectId && response.query === query ? response : null;
 }
 
+function drawThumbnail(bitmap, context, element, disposed) {
+  try {
+    if (!disposed) context.drawImage(bitmap, (element.width - bitmap.width) / 2, (element.height - bitmap.height) / 2);
+  } finally {
+    bitmap.close();
+  }
+}
+
 function ImageThumbnail({ image }) {
   const canvas = useRef(null);
 
@@ -101,16 +110,44 @@ function ImageThumbnail({ image }) {
     let disposed = false;
     context.clearRect(0, 0, element.width, element.height);
     createImageBitmap(image.file, { resizeWidth, resizeHeight }).then(bitmap => {
-      try {
-        if (!disposed) context.drawImage(bitmap, (element.width - bitmap.width) / 2, (element.height - bitmap.height) / 2);
-      } finally {
-        bitmap.close();
-      }
+      drawThumbnail(bitmap, context, element, disposed);
     }).catch(() => { /* A filename remains available if preview cannot be rendered. */ });
     return () => { disposed = true; };
   }, [image]);
 
   return <canvas ref={canvas} width="96" height="64" className="composer-thumbnail" aria-label="截图预览" role="img" />;
+}
+
+async function readTextPreview(file) {
+  const bytes = await file.arrayBuffer();
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+    .replace(/\r\n?/gu, "\n").replace(/\u001b\[[0-9:;]*m/gu, "");
+  return text;
+}
+
+async function prepareResizedImage(file, mimeType, isCurrent) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (!isCurrent()) return;
+  if (!readInputImage(bytes, mimeType, resizeSourceByteLimit)) {
+    throw new Error("原图格式或尺寸无效，截图限 1200 万像素。");
+  }
+  const resized = await resizeComposerImage(file, isCurrent);
+  if (!isCurrent()) return;
+  const output = new Uint8Array(await resized.arrayBuffer());
+  if (!isCurrent()) return;
+  const dimensions = readInputImage(output, resized.type);
+  if (!dimensions) throw new Error("无法生成可用的截图副本，请裁剪后重试。");
+  return { file: resized, mimeType: resized.type, ...dimensions, isResized: true };
+}
+
+function DraftInstructionEditor({ drafts, draftKey, ...props }) {
+  // Lexical consumes the draft only on mount. Subsequent edits are delivered
+  // by the editor itself, and restores explicitly write the selected revision.
+  const [initialDraft] = useState(() => {
+    const draft = drafts.get(draftKey);
+    return { instruction: draft?.instruction, instructionParts: draft?.instructionParts, fileReferenceBinding: draft?.fileReferenceBinding };
+  });
+  return <InstructionEditor {...props} draftKey={draftKey} initialDraft={initialDraft} />;
 }
 
 export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, hasDraftImageRoom, inputRef, editorAnchor, projectId, placeholder, busy, imageCapability, imageConnection,
@@ -126,7 +163,6 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   const [candidate, setCandidate] = useState(null);
   const [largePreview, setLargePreview] = useState(null);
   const [resizing, setResizing] = useState(false);
-  const [, refreshDraft] = useState(0);
   const filePicker = useRef(null);
   const searchInput = useRef(null);
   const movingToFileSearch = useRef(false);
@@ -137,10 +173,10 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   const filePanelId = useId();
   const previewTitleId = useId();
   const composing = useRef(false);
-  const draft = drafts.current.get(draftKey);
-  const restoreGeneration = draftRestoreGenerations.current.get(draftKey);
+  const image = useDraftValue(drafts, draftKey, draft => draft?.image);
+  const uploadError = useDraftValue(drafts, draftKey, draft => draft?.uploadError);
+  const restoreGeneration = useDraftValue(draftRestoreGenerations, draftKey);
   const sameRestoredDraft = () => draftRestoreGenerations.current.get(draftKey) === restoreGeneration;
-  const image = draft?.image;
   const response = useFileSuggestions(api, overlayScope, projectId, workstationUuid, mention?.query);
   const entries = response?.entries ?? [];
   const selected = entries[selectedIndex];
@@ -171,7 +207,10 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
   }, [selected]);
 
   function updateMention(next) {
-    if (next?.start === mention?.start && next?.end === mention?.end && next?.query === mention?.query && !mention?.picker) return;
+    const sameStart = next?.start === mention?.start;
+    const sameEnd = next?.end === mention?.end;
+    const sameQuery = next?.query === mention?.query;
+    if (sameStart && sameEnd && sameQuery && !mention?.picker) return;
     setFileQuery(next);
     if (next) setOverlay("files");
     else if (mention) setOverlay(null);
@@ -193,11 +232,10 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     const next = setDraft(drafts.current, draftKey, changes);
     const hasDraft = Boolean(next.instruction || next.image || next.dispatch);
     if (Boolean(previous) !== hasDraft) onDraftPresenceChange(hasDraft);
-    return previous;
   }
 
   function updateInstruction({ instruction, instructionParts, fileReferenceBinding }) {
-    if (editDraft({ instruction, instructionParts, fileReferenceBinding })?.uploadError) refreshDraft(value => value + 1);
+    editDraft({ instruction, instructionParts, fileReferenceBinding });
     setError("");
     onTextDraftChange(drafts.current.get(draftKey));
   }
@@ -282,7 +320,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     picker.click();
   }
 
-  async function previewTextFile(file) {
+  function previewTextFile(file) {
     const attempt = ++textAttempt.current;
     const isCurrent = () => attempt === textAttempt.current && sameRestoredDraft();
     setTextPreview(null);
@@ -300,25 +338,22 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     setReadingText(true);
     setTextCheck(draftKey);
     let ready = false;
-    try {
-      const bytes = await file.arrayBuffer();
+    void readTextPreview(file).then(text => {
       if (!isCurrent()) return;
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
-        .replace(/\r\n?/gu, "\n").replace(/\u001b\[[0-9:;]*m/gu, "");
       if (!text.trim() || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) {
         setError("文件为空或包含二进制内容。请选择 UTF-8 文本文件。");
         return;
       }
       setTextPreview({ name: file.name, text });
       ready = true;
-    } catch {
+    }).catch(() => {
       if (isCurrent()) setError("无法读取文件，请确认文件使用 UTF-8 编码。");
-    } finally {
+    }).finally(() => {
       if (isCurrent()) {
         setReadingText(false);
         if (!ready) setTextCheck(null);
       }
-    }
+    });
   }
 
   function insertTextFile() {
@@ -349,11 +384,10 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     editDraft({ image: nextImage });
     onTextDraftChange(drafts.current.get(draftKey));
     setError("");
-    refreshDraft(value => value + 1);
     return true;
   }
 
-  async function attachImage(file) {
+  function attachImage(file) {
     cancelCandidate();
     const attempt = imageAttempt.current;
     const isCurrent = () => attempt === imageAttempt.current && sameRestoredDraft();
@@ -379,10 +413,9 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     setError("");
     setImageCheck(draftKey);
     let awaitingConfirmation = false;
-    try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
+    void file.arrayBuffer().then(buffer => {
       if (!isCurrent()) return;
-      const dimensions = readInputImage(bytes, mimeType);
+      const dimensions = readInputImage(new Uint8Array(buffer), mimeType);
       if (!dimensions) {
         setError("图片格式或尺寸无效，截图限 1200 万像素。");
         return;
@@ -392,42 +425,28 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
         awaitingConfirmation = true;
         setCandidate(prepared);
       } else addImage(prepared);
-    } catch {
+    }).catch(() => {
       if (isCurrent()) setError("无法读取截图，请重新选择。");
-    } finally {
+    }).finally(() => {
       if (isCurrent() && !awaitingConfirmation) setImageCheck(null);
-    }
+    });
   }
 
-  async function resizeImage() {
+  function resizeImage() {
     if (!candidate?.needsResize || resizing) return;
     const attempt = ++imageAttempt.current;
     const isCurrent = () => attempt === imageAttempt.current && sameRestoredDraft();
     setResizing(true);
     setImageCheck(draftKey);
     setError("");
-    try {
-      const { file, mimeType } = candidate;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!isCurrent()) return;
-      if (!readInputImage(bytes, mimeType, resizeSourceByteLimit)) {
-        setError("原图格式或尺寸无效，截图限 1200 万像素。");
-        return;
-      }
-      const resized = await resizeComposerImage(file, isCurrent);
-      if (!isCurrent()) return;
-      const output = new Uint8Array(await resized.arrayBuffer());
-      if (!isCurrent()) return;
-      const dimensions = readInputImage(output, resized.type);
-      if (dimensions) {
-        if (addImage({ file: resized, mimeType: resized.type, ...dimensions, isResized: true })) cancelCandidate();
-      } else setError("无法生成可用的截图副本，请裁剪后重试。");
-    } catch (error) {
+    void prepareResizedImage(candidate.file, candidate.mimeType, isCurrent).then(prepared => {
+      if (isCurrent() && prepared && addImage(prepared)) cancelCandidate();
+    }).catch(error => {
       if (isCurrent()) setError(error instanceof Error && error.name === "Error"
         ? error.message : "无法缩小截图，请裁剪后重试。");
-    } finally {
+    }).finally(() => {
       if (isCurrent()) setResizing(false);
-    }
+    });
   }
 
   function acceptFiles(files, accept) {
@@ -503,7 +522,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     acceptFiles(event.dataTransfer.files);
   }}>
     {image && <InputGroupAddon align="block-start" className="composer-attachments" aria-label="附件">
-      <Attachment className="composer-attachment" size="sm" state={uploadingImage ? "uploading" : draft.uploadError ? "error" : "done"}>
+      <Attachment className="composer-attachment" size="sm" state={uploadingImage ? "uploading" : uploadError ? "error" : "done"}>
         <AttachmentMedia variant="image"><ImageThumbnail image={image} /></AttachmentMedia>
         <AttachmentContent>
           <AttachmentTitle title={image.file.name}>{image.file.name}</AttachmentTitle>
@@ -522,14 +541,13 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
             editDraft({ image: undefined });
             onTextDraftChange(drafts.current.get(draftKey));
             setError("");
-            refreshDraft(value => value + 1);
           }}><X aria-hidden="true" /></AttachmentAction>
         </AttachmentActions>
       </Attachment>
       {imageConnection}
     </InputGroupAddon>}
     <div className="composer-input">
-      <InstructionEditor key={draftKey} ref={inputRef} elementRef={editorAnchor} draftKey={draftKey} initialDraft={draft}
+      <DraftInstructionEditor key={draftKey} ref={inputRef} elementRef={editorAnchor} drafts={drafts} draftKey={draftKey}
         aria-autocomplete="list" aria-keyshortcuts={shortcutAria(shortcuts.controlNewline)} aria-invalid={instructionInvalid || undefined}
         aria-controls={mention && !mention.picker ? listId : undefined}
         aria-activedescendant={mention && !mention.picker && selected ? `${listId}-${selectedIndex}` : undefined}
@@ -617,8 +635,8 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       <pre tabIndex={0}>{textPreview.text}</pre>
     </section>}
     {error && <InlineNotice>{error}</InlineNotice>}
-    {image && draft.uploadError &&
-      <InlineNotice>{draft.uploadError}</InlineNotice>}
+    {image && uploadError &&
+      <InlineNotice>{uploadError}</InlineNotice>}
     {checkingImage && !candidate && !largePreview && <p className="composer-input-note" role="status">正在检查截图…</p>}
     {uploadingImage && <p className="composer-input-note" role="status">正在上传截图…</p>}
     <InputGroupAddon align="block-end" className="composer-toolbar" onClick={event => {

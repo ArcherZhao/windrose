@@ -1,0 +1,116 @@
+diff --git a/web/src/main.jsx b/web/src/main.jsx
+index 3b1b017..cbde028 100644
+--- a/web/src/main.jsx
++++ b/web/src/main.jsx
+@@ -130,7 +130,9 @@ export function Workspace() {
+   const [historyQueue] = useState(() => createHistoryRequestQueue());
+   const [overviewSelection, setOverviewSelection] = useState(null);
+   const [reachability, setReachability] = useState(() => new Map());
+-  const [{ snapshots, paused }, setOverviewSnapshots] = useState(() => ({ snapshots: new Map(), paused: new Map() }));
++  const [{ snapshots, paused, displaySnapshots }, setOverviewSnapshots] = useState(() => ({
++    snapshots: new Map(), paused: new Map(), displaySnapshots: new Map(),
++  }));
+   const [openArchiveRow, setOpenArchiveRow] = useState(null);
+   const [archiveMachine, setArchiveMachine] = useState(null);
+   const [archiveWrite, setArchiveWrite] = useState(false);
+@@ -402,9 +404,9 @@ export function Workspace() {
+       [...statuses].every(([key, value]) => previous.get(key) === value) ? previous : statuses);
+   }
+
+-  function onSnapshotsChange(next, paused) {
++  function onSnapshotsChange(next, paused, displaySnapshots) {
+     for (const [key, snapshot] of next) clients.get(key)?.taskStatuses.observe(snapshot.snapshotAt);
+-    setOverviewSnapshots({ snapshots: next, paused });
++    setOverviewSnapshots({ snapshots: next, paused, displaySnapshots });
+   }
+
+   function lifecycleSnapshot(key) {
+@@ -732,7 +734,8 @@ export function Workspace() {
+       placeholder="筛选最近任务" />
+   </label>;
+   const overviewTasks = showOverview
+-    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} pinnedSummaries={pinnedSummaries} taskHref={taskHref}
++    ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} displaySnapshots={displaySnapshots}
++        pinnedSummaries={pinnedSummaries} taskHref={taskHref}
+         onOpenTask={openOverviewTask} taskSearch={taskSearch} archiveState={archiveState} onArchive={onOverviewArchive}
+         onArchiveOpenChange={onArchiveOpenChange} taskPins={taskPins} onTogglePin={onToggleOverviewPin} getLifecycleFacts={sidebarLifecycle.getFacts} />
+     : null;
+diff --git a/web/src/overview-sidebar.jsx b/web/src/overview-sidebar.jsx
+index 0f834fd..8699fcd 100644
+--- a/web/src/overview-sidebar.jsx
++++ b/web/src/overview-sidebar.jsx
+@@ -23,7 +23,7 @@ function OverviewSidebarRow({
+   </TaskListRow>;
+ }
+
+-export function OverviewTaskNavigation({ workstations, snapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask,
++export function OverviewTaskNavigation({ workstations, snapshots, displaySnapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask,
+   taskSearch, archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin }) {
+   const pinnedRows = new Map();
+   const groups = workstations.map(workstation => {
+@@ -34,9 +34,11 @@ export function OverviewTaskNavigation({ workstations, snapshots, pinnedSummarie
+     const pinned = summaries?.uuid === snapshot.workstationUuid ? summaries : undefined;
+     const cached = [...(pinned?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstation.key, id));
+     const rows = mergeSidebarRows(sidebarRecentTasks(snapshot), cached, getLifecycleFacts(snapshot.workstationUuid));
++    const displayByEntry = displaySnapshots.get(workstation.key)?.displayByEntry;
+     const projects = new Map();
+     for (const { entry, stale, statusPending } of rows.values()) {
+-      const item = entry.assignmentId !== undefined ? (entry.pinnedSummaryStale === stale ? entry : { ...entry, pinnedSummaryStale: stale }) : {
++      const display = displayByEntry?.get(entry) ?? entry;
++      const item = entry.assignmentId !== undefined ? (display.pinnedSummaryStale === stale ? display : { ...display, pinnedSummaryStale: stale }) : {
+         ...entry,
+         projectName: projectList?.find(project => project.id === entry.projectId)?.name,
+         toolId: entry.latestToolId,
+diff --git a/web/src/workspace-overview.js b/web/src/workspace-overview.js
+index 5f6cfc6..cc5e906 100644
+--- a/web/src/workspace-overview.js
++++ b/web/src/workspace-overview.js
+@@ -74,15 +74,19 @@ export function reuseOverviewDisplaySnapshot(previous, fresh) {
+       }
+     }
+   }
++  // The sidebar resolves ordering on raw entries before looking up their display objects.
++  const displayByEntry = new Map();
+   const sections = Object.fromEntries(overviewSections.map(([key]) => {
+     const page = fresh.sections[key];
+     const items = page.items.map(item => {
+       const cached = byTask.get(item.taskId);
+-      return cached && equalOverviewDisplayItem(cached, item) ? cached : Object.fromEntries(Object.entries(item));
++      const display = cached && equalOverviewDisplayItem(cached, item) ? cached : Object.fromEntries(Object.entries(item));
++      displayByEntry.set(item, display);
++      return display;
+     });
+     return [key, { ...page, items }];
+   }));
+-  return { ...fresh, sections };
++  return { ...fresh, sections, displayByEntry };
+ }
+
+ export async function readOverviewPages(fresh, previous, depths, readPage) {
+diff --git a/web/src/workspace-overview.jsx b/web/src/workspace-overview.jsx
+index fd4fe7f..968ec84 100644
+--- a/web/src/workspace-overview.jsx
++++ b/web/src/workspace-overview.jsx
+@@ -569,16 +569,19 @@ export function WorkspaceOverview({
+     }
+     const snapshots = new Map();
+     const paused = new Map();
++    const displaySnapshots = new Map();
+     for (const { key } of workstations) {
+       const current = status.get(key);
+-      if (readable(current)) snapshots.set(key, current.snapshot);
+-      else if (current?.snapshot && !current.accessLost) paused.set(key, current.snapshot);
++      if (readable(current)) {
++        snapshots.set(key, current.snapshot);
++        displaySnapshots.set(key, current.displaySnapshot);
++      } else if (current?.snapshot && !current.accessLost) paused.set(key, current.snapshot);
+     }
+     const old = latestSnapshots.current;
+     const differs = (next, previous) => next.size !== previous?.size || [...next].some(([key, snapshot]) => previous.get(key) !== snapshot);
+     if (differs(snapshots, old.snapshots) || differs(paused, old.paused)) {
+       latestSnapshots.current = { snapshots, paused };
+-      onSnapshotsChange?.(snapshots, paused);
++      onSnapshotsChange?.(snapshots, paused, displaySnapshots);
+     }
+   }, [workstations, status, active, chooserActive, onReachabilityChange, onSnapshotsChange]);
+

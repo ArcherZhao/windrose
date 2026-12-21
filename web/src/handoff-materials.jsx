@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { handoffMaterialByteLimit as materialByteLimit, handoffMaterialText } from "../../src/handoff.ts";
 
 const utf8 = new TextEncoder();
@@ -30,6 +30,21 @@ function materialPath(taskId, assignmentId) {
 
 function materialCandidatesPath(taskId, resultId) {
   return `/api/tasks/${encodeURIComponent(taskId)}/results/${encodeURIComponent(resultId)}/material-candidates`;
+}
+
+// The digest and context request subscribe to payload identity. Stabilize it
+// by the actual selected fields, even while candidate data is being refreshed.
+function useMaterialPayload(valid, reuse, inherited, text, selectedIds, includeTests) {
+  return useMemo(() => {
+    if (!valid) return undefined;
+    if (reuse) return { reuseFromAssignmentId: reuse };
+    if (inherited) return { inherit: true };
+    return {
+      ...(text ? { text } : {}),
+      ...(selectedIds ? { candidateIds: JSON.parse(selectedIds) } : {}),
+      ...(includeTests ? { includeTests: true } : {}),
+    };
+  }, [valid, reuse, inherited, text, selectedIds, includeTests]);
 }
 
 export function useHandoffMaterial(api, taskId, result, recovery) {
@@ -66,16 +81,19 @@ export function useHandoffMaterial(api, taskId, result, recovery) {
   function change(next) {
     setEdited({ scope, choice: next, opensCandidates: Boolean(opensCandidates || next.candidateIds?.length) });
   }
+  const selectedIds = selected.length ? JSON.stringify(selected.map(candidate => candidate.id)) : null;
+  const payload = useMaterialPayload(hasInput && !error, reuse, Boolean(inheritedId), text, selectedIds, Boolean(choice.includeTests));
   return {
     choice, change, formatted, error, reuse, tests, candidates, candidatesRequest, inherited,
     opensCandidates: Boolean(opensCandidates || choice.candidateIds?.length),
     loadCandidates: () => setEdited({ scope, choice, opensCandidates: true }),
-    payload: hasInput && !error ? (reuse ? { reuseFromAssignmentId: reuse } : inheritedId ? { inherit: true } : {
-      ...(text ? { text } : {}),
-      ...(selected.length ? { candidateIds: selected.map(candidate => candidate.id) } : {}),
-      ...(choice.includeTests ? { includeTests: true } : {}),
-    }) : undefined,
+    payload,
   };
+}
+
+async function readMaterialFile(file) {
+  if (file.size > materialByteLimit) throw new Error("材料文件超过 32 KiB，请选择更小的文件。");
+  return new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
 }
 
 export function HandoffMaterials({ material, result, busy }) {
@@ -99,8 +117,7 @@ export function HandoffMaterials({ material, result, busy }) {
     setFileError("");
     change({ ...choice, importing: true });
     try {
-      if (file.size > materialByteLimit) throw new Error("材料文件超过 32 KiB，请选择更小的文件。");
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+      const text = await readMaterialFile(file);
       if (editVersion.current === version) apply({ text, includeTests: choice.includeTests });
     } catch (error) {
       if (editVersion.current === version) {

@@ -32,6 +32,15 @@ export function contextCapsule(manifest, enabled) {
   return `上下文 · 静态 ${manifest.staticTokens ?? 0} + 动态 ${dynamic} 条 (${manifest.memoryTokens} tokens)`;
 }
 
+async function findEvidenceWorkstation(access, uuid) {
+  try {
+    const found = await access.findWorkstation(uuid);
+    return found ?? { missing: true };
+  } catch (error) {
+    return { error: error.message };
+  }
+}
+
 export function MemoryEvidence({ reference, access }) {
   const [open, setOpen] = useState(false);
   const [mapping, setMapping] = useState(null);
@@ -42,12 +51,7 @@ export function MemoryEvidence({ reference, access }) {
   async function expand(event) {
     setOpen(event.currentTarget.open);
     if (!event.currentTarget.open || local || mapping?.api || !uuid || !access?.findWorkstation) return;
-    try {
-      const found = await access.findWorkstation(uuid);
-      setMapping(found ?? { missing: true });
-    } catch (error) {
-      setMapping({ error: error.message });
-    }
+    setMapping(await findEvidenceWorkstation(access, uuid));
   }
   return <details className="memory-evidence" onToggle={expand}>
     <summary><code>{reference}</code></summary>

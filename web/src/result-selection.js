@@ -35,53 +35,55 @@ function readResultSelection(container) {
     ? { ...selected, range: sourceRange, text: sourceText.slice(sourceRange.start, sourceRange.end) } : null;
 }
 
-export function useResultSelection(viewport, taskId) {
-  const store = useMemo(() => {
-    const listeners = new Set();
-    let selected = null;
-    let frame = null;
-    function publish(next) {
-      if (selected === next) return;
-      selected = next;
-      for (const listener of listeners) listener();
-    }
-    function retainsSelection(id) {
-      return document.activeElement?.dataset.quoteResult === id && document.getSelection()?.isCollapsed;
-    }
-    function selectionChanged() {
-      frame ??= requestAnimationFrame(() => {
+function createResultSelectionStore(viewport) {
+  const listeners = new Set();
+  let selected = null;
+  let frame = null;
+  function publish(next) {
+    if (selected === next) return;
+    selected = next;
+    for (const listener of listeners) listener();
+  }
+  function retainsSelection(id) {
+    return document.activeElement?.dataset.quoteResult === id && document.getSelection()?.isCollapsed;
+  }
+  function selectionChanged() {
+    if (frame === null) frame = requestAnimationFrame(() => {
+      frame = null;
+      const next = readResultSelection(viewport.current);
+      if (!next && selected && retainsSelection(selected.resultId)) return;
+      publish(next);
+    });
+  }
+  return {
+    getSelection: () => selected,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    selectionFor(id) {
+      const live = readResultSelection(viewport.current);
+      if (live) publish(live);
+      const selection = live ?? (retainsSelection(id) ? selected : null);
+      return selection?.resultId === id ? selection.range : null;
+    },
+    clearSelection() {
+      if (readResultSelection(viewport.current)) document.getSelection()?.removeAllRanges();
+      publish(null);
+    },
+    listen() {
+      document.addEventListener("selectionchange", selectionChanged);
+      return () => {
+        document.removeEventListener("selectionchange", selectionChanged);
+        if (frame !== null) cancelAnimationFrame(frame);
         frame = null;
-        const next = readResultSelection(viewport.current);
-        if (!next && selected && retainsSelection(selected.resultId)) return;
-        publish(next);
-      });
-    }
-    return {
-      getSelection: () => selected,
-      subscribe(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-      selectionFor(id) {
-        const live = readResultSelection(viewport.current);
-        if (live) publish(live);
-        const selection = live ?? (retainsSelection(id) ? selected : null);
-        return selection?.resultId === id ? selection.range : null;
-      },
-      clearSelection() {
-        if (readResultSelection(viewport.current)) document.getSelection()?.removeAllRanges();
-        publish(null);
-      },
-      listen() {
-        document.addEventListener("selectionchange", selectionChanged);
-        return () => {
-          document.removeEventListener("selectionchange", selectionChanged);
-          if (frame !== null) cancelAnimationFrame(frame);
-          frame = null;
-        };
-      },
-    };
-  }, [taskId, viewport]);
+      };
+    },
+  };
+}
+
+export function useResultSelection(viewport, taskId) {
+  const store = useMemo(() => createResultSelectionStore(viewport), [taskId, viewport]);
   useLayoutEffect(() => taskId ? store.listen() : undefined, [store, taskId]);
   return store;
 }

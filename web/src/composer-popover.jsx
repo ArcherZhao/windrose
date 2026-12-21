@@ -8,7 +8,7 @@ const gap = 6;
 export function ComposerPopover({ anchor, aboveAnchor, children, className = "", id, label, kind, onClose, initialFocus }) {
   const panel = useRef(null);
   const dismiss = useRef(onClose);
-  dismiss.current = onClose;
+  useLayoutEffect(() => { dismiss.current = onClose; }, [onClose]);
 
   useLayoutEffect(() => {
     const element = panel.current;

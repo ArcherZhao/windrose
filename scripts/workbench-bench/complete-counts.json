@@ -1,0 +1,56 @@
+{
+  "wide": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 0,
+      "OverviewSidebarRow": 100
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 2,
+      "OverviewSidebarRow": 100
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 100,
+      "OverviewSidebarRow": 100
+    },
+    "inputIdle": {
+      "TaskCard": 0,
+      "TaskListRow": 0,
+      "OverviewSidebarRow": 100
+    },
+    "inputPoll": {
+      "TaskCard": 200,
+      "TaskListRow": 2,
+      "OverviewSidebarRow": 200
+    }
+  },
+  "complete": {
+    "none": {
+      "TaskCard": 200,
+      "TaskListRow": 0,
+      "OverviewSidebarRow": 100
+    },
+    "one": {
+      "TaskCard": 200,
+      "TaskListRow": 2,
+      "OverviewSidebarRow": 100
+    },
+    "machine": {
+      "TaskCard": 200,
+      "TaskListRow": 100,
+      "OverviewSidebarRow": 100
+    },
+    "inputIdle": {
+      "TaskCard": 0,
+      "TaskListRow": 0,
+      "OverviewSidebarRow": 100
+    },
+    "inputPoll": {
+      "TaskCard": 200,
+      "TaskListRow": 2,
+      "OverviewSidebarRow": 200
+    }
+  }
+}

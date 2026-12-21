@@ -87,15 +87,39 @@ function nextPinRank(pins) {
   return rank;
 }
 
+function persistPins(unsaved, saved) {
+  for (const [id, rank] of unsaved) {
+    const key = pinPrefix + id;
+    try {
+      if (rank === null && !saved.legacy.has(id)) localStorage.removeItem(key);
+      else localStorage.setItem(key, rank === null ? removedPinValue : String(rank));
+      applyPinChange(saved.pins, id, rank);
+      unsaved.delete(id);
+    } catch {}
+  }
+}
+
+function persistDeletionFacts(uuid, known) {
+  const persisted = [];
+  for (const id of known) {
+    try {
+      const key = `${deletedPrefix}${uuid}.${id}`;
+      if (localStorage.getItem(key) !== "1") localStorage.setItem(key, "1");
+      persisted.push(id);
+    } catch {}
+  }
+  return persisted;
+}
+
 export function useSidebarTaskPins() {
   const unsaved = useRef(new Map());
   const focusPin = useRef(null);
-  const lastSaved = useRef(null);
-  const knownDeleted = useRef(null);
-  if (!lastSaved.current) lastSaved.current = readSavedPins() ?? { legacy: new Set(), pins: new Map() };
-  if (!knownDeleted.current) knownDeleted.current = readDeletedTasks(new Map());
+  const [initialPins] = useState(() => readSavedPins() ?? { legacy: new Set(), pins: new Map() });
+  const [initialDeleted] = useState(() => readDeletedTasks(new Map()));
+  const lastSaved = useRef(initialPins);
+  const knownDeleted = useRef(initialDeleted);
   const [{ ids, deletedByUuid }, setState] = useState(() => ({
-    ids: orderedPinIds(lastSaved.current.pins), deletedByUuid: knownDeleted.current,
+    ids: orderedPinIds(initialPins.pins), deletedByUuid: initialDeleted,
   }));
   const byWorkstation = useMemo(() => {
     const grouped = new Map();
@@ -139,16 +163,9 @@ export function useSidebarTaskPins() {
   }, [sync]);
 
   const persist = useCallback(saved => {
-    for (const [id, rank] of unsaved.current) {
-      const key = pinPrefix + id;
-      try {
-        if (rank === null && !saved.legacy.has(id)) localStorage.removeItem(key);
-        else localStorage.setItem(key, rank === null ? removedPinValue : String(rank));
-        applyPinChange(saved.pins, id, rank);
-        unsaved.current.delete(id);
-      } catch {}
-    }
-    lastSaved.current = saved;
+    const next = { ...saved, pins: new Map(saved.pins) };
+    persistPins(unsaved.current, next);
+    lastSaved.current = next;
     sync();
   }, [sync]);
 
@@ -170,14 +187,7 @@ export function useSidebarTaskPins() {
     const known = [...new Set(taskIds.filter(id => uuidPattern.test(id)))];
     if (!known.length) return [];
     knownDeleted.current = withDeletedTasks(knownDeleted.current, uuid, known);
-    const persisted = [];
-    for (const id of known) {
-      try {
-        const key = `${deletedPrefix}${uuid}.${id}`;
-        if (localStorage.getItem(key) !== "1") localStorage.setItem(key, "1");
-        persisted.push(id);
-      } catch {}
-    }
+    const persisted = persistDeletionFacts(uuid, known);
     sync();
     return persisted;
   }, [sync]);
@@ -190,24 +200,28 @@ export function useSidebarTaskPins() {
     focusPin.current = null;
   }, [ids]);
 
-  function isPinned(workstationKey, taskId) {
-    return ids.includes(`${workstationKey}task-pin.${taskId}`);
-  }
-
-  function row(workstationKey, taskId) {
-    const pinId = `${workstationKey}task-pin.${taskId}`;
-    const pinned = isPinned(workstationKey, taskId);
-    return { pinId, pinned, onTogglePin: event => {
+  return useMemo(() => {
+    const pinnedIds = new Set(ids);
+    const idFor = (key, taskId) => `${key}task-pin.${taskId}`;
+    const isPinned = (key, taskId) => pinnedIds.has(idFor(key, taskId));
+    function rowState(key, taskId) {
+      const pinId = idFor(key, taskId);
+      return { pinId, pinned: pinnedIds.has(pinId) };
+    }
+    function togglePin(key, taskId, event) {
+      const { pinId, pinned } = rowState(key, taskId);
       const saved = readSavedPins() ?? lastSaved.current;
       const pins = visiblePins(saved, unsaved.current);
       unsaved.current.set(pinId, pinned ? null : nextPinRank(pins));
       if (event.detail === 0) focusPin.current = event.currentTarget.id === pinId ? pinId : `${pinId}.menu`;
       persist(saved);
       if (unsaved.current.size) notifyError("置顶设置暂存在此页面，刷新后可能丢失。");
-    } };
-  }
-
-  return { ids, row, isPinned, byWorkstation, deletedByUuid, rememberDeleted, removeDeleted };
+    }
+    function row(key, taskId) {
+      return { ...rowState(key, taskId), onTogglePin: event => togglePin(key, taskId, event) };
+    }
+    return { ids, row, rowState, isPinned, togglePin, byWorkstation, deletedByUuid, rememberDeleted, removeDeleted };
+  }, [ids, byWorkstation, deletedByUuid, rememberDeleted, removeDeleted, persist]);
 }
 
 export function PinnedSidebarTasks({ ids, rows }) {
