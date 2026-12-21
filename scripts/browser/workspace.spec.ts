@@ -666,7 +666,8 @@ touchOverviewTest("手机触屏总览的任务行保持 64px 最小高度", asyn
   await page.goto(origin);
   const row = page.getByRole("region", { name: "工作机任务总览" }).locator(".overview-task-link").filter({ hasText: "短标题" });
   await expect(row).toBeVisible();
-  expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(64);
+  // A refresh may replace the initial row between the visibility and layout reads.
+  await expect.poll(async () => (await row.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(64);
 });
 
 test("本地存储写入失败时，主题切换在本页仍然生效", async ({ page, workstation }) => {
