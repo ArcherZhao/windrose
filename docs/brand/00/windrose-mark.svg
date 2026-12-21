@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Windrose">
+  <path fill="#5935AB" d="M1 25 24 34 31 55 50 13 69 55 78 30 99 6 79 78 60 86 50 61 40 86 21 78Z"/>
+  <path fill="#9976EA" d="M1 25 31 55 21 78Z M69 55 99 6 79 78Z"/>
+  <path fill="#8058D5" d="M50 13 69 55 60 86 50 61Z"/>
+  <path fill="#41227E" d="M1 25 24 34 31 55Z M69 55 78 30 99 6Z"/>
+</svg>

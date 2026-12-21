@@ -6,9 +6,11 @@ import Sun from "lucide-react/icons/sun";
 import { applyTheme, nextTheme, saveTheme, storedTheme, themeFromStorageEvent } from "./theme.js";
 
 export function BrandMark() {
-  return <svg className="brand-mark" viewBox="0 0 24 24" aria-hidden="true">
-    <path d="M12 1.5 14.2 9.8 22.5 12 14.2 14.2 12 22.5 9.8 14.2 1.5 12 9.8 9.8z" />
-    <circle cx="12" cy="12" r="2" />
+  return <svg className="brand-mark" viewBox="0 0 100 100" aria-hidden="true">
+    <path fill="var(--logo-base)" d="M1 25 24 34 31 55 50 13 69 55 78 30 99 6 79 78 60 86 50 61 40 86 21 78Z" />
+    <path fill="var(--logo-highlight)" d="M1 25 31 55 21 78Z M69 55 99 6 79 78Z" />
+    <path fill="var(--logo-fold)" d="M50 13 69 55 60 86 50 61Z" />
+    <path fill="var(--logo-shadow)" d="M1 25 24 34 31 55Z M69 55 78 30 99 6Z" />
   </svg>;
 }
 

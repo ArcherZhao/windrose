@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" role="img" aria-label="Windrose">
+  <defs><linearGradient id="violet" x1="0" y1="0" x2=".8" y2="1"><stop stop-color="#9269EB"/><stop offset=".5" stop-color="#6840BD"/><stop offset="1" stop-color="#432289"/></linearGradient></defs>
+  <rect width="100" height="100" rx="22" fill="url(#violet)"/>
+  <g transform="translate(13 15) scale(.74)">
+  <path fill="#C8B2FF" d="M14 18 39 31 50 5 61 28 91 9 69 62 50 25 31 62Z"/><path fill="#FFFFFF" d="M14 18 39 31 31 62Z M61 28 91 9 69 62Z"/><path fill="#F9F7FF" d="M39 31 50 5 50 25 31 62Z M61 28 91 9 69 62Z"/><path fill="#E7DEFF" d="M1,35 23,42 31,62 50,25 69,62 78,40 99,22 78,81 60,89 50,64 40,89 22,81Z"/><path fill="#FFFFFF" d="M1,35 31,62 22,81Z"/><path fill="#FFFFFF" d="M69,62 99,22 78,81Z"/><path fill="#F9F7FF" d="M50,25 69,62 60,89 50,64Z"/><path fill="#CBB7FF" d="M1,35 23,42 31,62Z"/><path fill="#CBB7FF" d="M69,62 78,40 99,22Z"/></g>
+</svg>
