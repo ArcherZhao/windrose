@@ -71,6 +71,44 @@ test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ pa
   await expect(editor).toHaveCSS("box-shadow", "none");
 });
 
+test("打字、回车或程序移交焦点后不显示焦点轮廓", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "焦点轮廓回归");
+  const heading = page.locator(".task-workspace .workspace-title");
+  const pointerMode = page.locator(":root[data-pointer-focus]");
+
+  // Opening a task focuses its heading before any pointer input.
+  await page.goto(`${origin}/?task=${taskId}`);
+  await expect(heading).toBeFocused();
+  await expect(heading).toHaveCSS("outline-style", "none");
+
+  // Typing keeps pointer mode, so focus re-entering the field shows no ring.
+  const instruction = input(page);
+  await instruction.click();
+  await instruction.pressSequentially("abc");
+  await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement;
+    active.blur();
+    active.focus();
+  });
+  await expect(instruction).toBeFocused();
+  await expect(pointerMode).toHaveCount(1);
+
+  // Saving the title with Enter returns focus to the title button without a ring.
+  const titleButton = page.locator(".task-title-button");
+  await titleButton.click();
+  await page.keyboard.type("x");
+  await page.keyboard.press("Enter");
+  await expect(titleButton).toBeFocused();
+  await expect(titleButton).toHaveCSS("outline-style", "none");
+
+  // Tab still switches to keyboard mode.
+  await page.keyboard.press("Tab");
+  await expect(pointerMode).toHaveCount(0);
+  const tabbed = page.locator(":focus");
+  await expect(tabbed).toHaveCSS("outline-style", "solid");
+});
+
 test("派发入口展示快捷键，拒绝派发保留草稿，剪贴板失败显示可关闭的 Toast", async ({ page, workstation }) => {
   const { origin } = workstation;
   const instruction = "仍可取回或复制的派发";

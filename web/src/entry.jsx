@@ -16,8 +16,10 @@ window.addEventListener("pointerdown", () => {
   pointerInput = true;
   root.setAttribute("data-pointer-focus", "");
 }, true);
+// Only focus navigation switches to keyboard mode; typing or pressing Enter in a field
+// reached with a pointer must not light up whatever the app focuses next.
 window.addEventListener("keydown", event => {
-  if (!event.isComposing && !["Alt", "Control", "Meta", "Shift"].includes(event.key)) pointerInput = false;
+  if (event.key === "Tab") pointerInput = false;
 }, true);
 // Typing in a field clicked with a pointer keeps its current focus styling.
 window.addEventListener("focusin", () => {

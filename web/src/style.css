@@ -102,6 +102,9 @@ button:not(:disabled):hover, .quiet:hover { border-color: var(--border-strong); 
 a { color: var(--accent); text-underline-offset: 3px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 :root[data-pointer-focus] :focus { outline: none; }
+/* Headings and regions get tabindex="-1" only so the app can move focus to them;
+   Tab never reaches them, so they never need a ring. */
+[tabindex="-1"]:focus { outline: none; }
 h1, h2, h3, p { margin: 0; overflow-wrap: anywhere; }
 p { line-height: 1.58; }
 small, .muted { color: var(--muted); font-size: var(--font-sm); }
