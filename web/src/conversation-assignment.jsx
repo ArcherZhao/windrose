@@ -50,7 +50,7 @@ function executionDuration(ms) {
 
 export function Assignment({ item, label, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, selectionFor, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
-  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate,
+  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview,
   accountAlert }) {
   const { api, workstation } = useContext(WorkspaceContext);
@@ -104,7 +104,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onFo
         </div>}
         {approvalConnection && (approvalsAvailable || requestedApproval || workstation.targetBinding && executionActive) && <DispatchApproval
           store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive} requested={requestedApproval}
-          api={api} allowed={approvalsAvailable && !workstation.targetBinding} onUpdate={onApprovalUpdate}
+          api={api} allowed={approvalsAvailable && !workstation.targetBinding} onUpdate={onApprovalUpdate} onReady={onApprovalReady}
           publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${item.assignmentId}`, location.origin, id, workstationUuid) : undefined} />}
         {executionActive && <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           running={executionActive} api={api} onUpdate={onApprovalUpdate} />}

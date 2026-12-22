@@ -10,7 +10,7 @@ import { ArchivedTasks } from "./archived-tasks.jsx";
 import { forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
-import { parseApprovalLink } from "./approval-link.js";
+import { approvalLoginHref, parseApprovalLink } from "./approval-link.js";
 import { approvalLinkState } from "./dispatch-feedback-state.js";
 import { conversationGroups } from "./conversation-layout.js";
 import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
@@ -260,6 +260,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [transientSource, showTransientSource] = useState(() => client.dispatchSources.get(taskId));
   const [selectedAnchor, setSelectedAnchor] = useState(anchorFromLocation);
   const [selectedApproval, setSelectedApproval] = useState(approvalFromLocation);
+  const pendingApprovalScroll = useRef(selectedApproval);
   const [evidenceAssignment, setEvidenceAssignment] = useState(null);
   const [evidenceMessage, setEvidenceMessage] = useState("");
   const evidenceTrigger = useRef(null);
@@ -492,6 +493,26 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
   }
 
+  function selectApproval(link) {
+    pendingApprovalScroll.current = link;
+    setSelectedApproval(link);
+  }
+
+  function revealApproval(target, assignmentId, requestId) {
+    const pending = pendingApprovalScroll.current;
+    const current = approvalFromLocation();
+    // A mounted card can report readiness again during polling. Consume this visit once.
+    if (!visible || !isCurrent() || pending !== selectedApproval || pending?.invalid || current?.invalid ||
+        pending?.taskId !== taskId || current?.taskId !== taskId ||
+        pending?.assignmentId !== assignmentId || current?.assignmentId !== assignmentId ||
+        pending?.requestId !== requestId || current?.requestId !== requestId ||
+        !workspaceScroll.current?.contains(target) || !target.getClientRects().length) return;
+    pendingApprovalScroll.current = null;
+    pendingAnchor.current = null;
+    readingAnchor.current = null;
+    target.scrollIntoView({ block: "start" });
+  }
+
   function navigate(id, showTools = false, anchor = "") {
     if (!isCurrent()) return;
     const url = showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : "");
@@ -499,7 +520,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const sameTask = currentTaskId.current === id;
     selectTask(id, showTools);
     setSelectedAnchor(anchor);
-    setSelectedApproval(null);
+    selectApproval(null);
     if (sameTask) {
       pendingAnchor.current = anchor ? { taskId: id, anchor } : null;
       if (id && anchor) {
@@ -535,15 +556,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const href = taskLink(taskId, anchor, requestId, bootstrap?.workstationUuid);
     if (documentUrl() !== href) pushUrl(href);
     setSelectedAnchor(anchor);
-    setSelectedApproval({ taskId, assignmentId, requestId, workstationUuid: bootstrap?.workstationUuid });
+    selectApproval({ taskId, assignmentId, requestId, workstationUuid: bootstrap?.workstationUuid });
     revealAnchor(taskId, anchor);
     wakeTaskPoll.current?.();
-    requestAnimationFrame(() => {
-      const target = document.getElementById(`approvals-${assignmentId}`);
-      if (currentTaskId.current === taskId && workspaceScroll.current?.contains(target)) {
-        target.scrollIntoView({ block: "start" });
-      }
-    });
   }
 
   const clearWorkstationReads = useCallback(() => {
@@ -729,7 +744,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
       const anchor = anchorFromLocation();
       setSelectedAnchor(anchor);
-      setSelectedApproval(approvalFromLocation());
+      selectApproval(approvalFromLocation());
       if (id && anchor) revealAnchor(id, anchor);
     };
     window.addEventListener("storage", syncStorage);
@@ -1119,7 +1134,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (documentUrl() !== memoryLink) pushUrl(memoryLink);
     selectTask(null, false, true);
     setSelectedAnchor("");
-    setSelectedApproval(null);
+    selectApproval(null);
   }
 
   const assignmentStopping = bootstrap?.assignmentStopping === true;
@@ -1340,7 +1355,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <p>请检查本机 ECS 连接配置。</p>
         </WorkspaceNotice>
       : <WorkspaceNotice tone="error" title="登录会话已失效" action={
-          <a className="quiet" href={selectedApproval ? documentUrl() : memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>} />
+          <a className="quiet" href={selectedApproval ? approvalLoginHref(location.href) : memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>} />
       : connectionError && <WorkspaceNotice tone="error" title={connectionError.status === 429 ? "工作机请求繁忙" : "连接中断"}
           action={<button type="button" className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>}>
           <p>{connectionError.message}</p>
@@ -1517,6 +1532,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     approvalsAvailable={bootstrap?.toolApprovals === true}
     requestedApproval={approvalScope.status === "selected" && approvalScope.assignmentId === item.assignmentId
       ? approvalScope.requestId : null}
+    onApprovalReady={(target, requestId) => revealApproval(target, item.assignmentId, requestId)}
     onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
     onCancel={cancelAssignment}
     onStop={assignmentStopping && (item.state !== "needs_check" || bootstrap?.capabilities?.assignmentRecovery === true)

@@ -3,9 +3,7 @@
 }
 
 .task-title-button {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  display: block;
   max-inline-size: 100%;
   min-block-size: 0;
   margin: 0;
@@ -20,6 +18,14 @@
   overflow: hidden;
   overflow-wrap: anywhere;
   cursor: text;
+}
+
+/* WebKit does not reliably clamp text directly inside a button. */
+.task-title-button > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
 
 .task-title-button:focus-visible { outline-offset: -1px; }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseApprovalLink } from "./approval-link.js";
+import { approvalLoginHref, parseApprovalLink } from "./approval-link.js";
 
 const origin = "https://windrose.example";
 const taskId = "12345678-abcd-4abc-babc-123456789012";
@@ -40,4 +40,26 @@ test("无效审批范围不会退化为普通任务", () => {
     `/${query}&tools`,
     `/${query}&new`,
   ]) assert.deepEqual(read(path), { invalid: true }, path);
+});
+
+test("重新登录去除页内片段并保留原审批及工作机", () => {
+  const path = "/w/mac/" + query + `&workstation=${workstationUuid}`;
+  assert.equal(approvalLoginHref(new URL(path + anchor, origin)), path);
+  assert.equal(approvalLoginHref(new URL(path, origin)), path);
+  const legacy = `/w/mac/?task=${taskId}&approval=${requestId}`;
+  assert.equal(approvalLoginHref(new URL(legacy + anchor, origin)), "/w/mac/" + query);
+});
+
+test("重新登录不会修正原来无效的审批链接", () => {
+  for (const path of [
+    `/w/mac/${query}#assignment-${requestId}`,
+    `/w/mac/${query}#result-${requestId}`,
+    `/w/mac/${query}&approval=${requestId}${anchor}`,
+    `/w/mac/?task=${taskId}&approval=${requestId}`,
+    `/w/mac/${query}&workstation=bad${anchor}`,
+  ]) {
+    const href = approvalLoginHref(new URL(path, origin));
+    assert.equal(new URL(href, origin).hash, "");
+    assert.deepEqual(read(href), { invalid: true }, href);
+  }
 });

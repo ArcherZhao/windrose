@@ -56,10 +56,11 @@ export function createDispatchFeedback() {
 function RemoteApprovalLink({ workstation, workstationUuid, taskId, pending, selectableWorkstations }) {
   const [resolution, setResolution] = useState(null);
   const [retry, requestRetry] = useState(0);
+  const observedWorkstationUuids = useRef(new Map());
   const resolve = useEffectEvent(signal => resolveApprovalTarget({
     workstation, workstationUuid, taskId, assignmentId: pending.assignmentId,
-    requestId: pending.requestId, locator: pending.locator, expiresAt: pending.expiresAt,
-    selectableWorkstations, signal,
+    requestId: pending.requestId, locator: pending.locator, expiresAt: pending.expiresAt, deadline: pending.deadline,
+    selectableWorkstations, observedWorkstationUuids: observedWorkstationUuids.current, signal,
   }));
   useEffect(() => {
     const controller = new AbortController();
@@ -92,7 +93,7 @@ export function TaskApprovalReminder({ store, taskId, assignments, allowed, work
   if (!pending) return null;
   const { count, assignmentId, expiresAt, requestId, locator } = pending;
   const directory = (selectableWorkstations ?? []).map(entry => [
-    entry.workstation.homePath, entry.workstation.targetBinding, entry.workstation.shareOrigin,
+    entry.workstation.homePath, entry.workstation.targetBinding, entry.workstation.shareOrigin, entry.overviewWorkstationUuid,
   ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
   const targetKey = JSON.stringify([workstation.storageKey(""), workstationUuid, taskId, assignmentId, expiresAt,
     requestId, locator, directory]);
@@ -250,16 +251,21 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
   </section>;
 }
 
-export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref, onUpdate }) {
+export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref, onUpdate, onReady }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
+  const container = useRef(null);
   const approvals = running && !feedback?.stopRequested && feedback
     ? feedback.approvals ?? (feedback.approval ? [feedback.approval] : []) : [];
   const requests = requested ? approvals.filter(item => item.requestId === requested) : approvals;
   const unavailable = requested && running && feedback && !feedback.stale && !requests.length &&
     !allowed && !publicHref && feedback.approvalPending;
   const ended = requested && !unavailable && (!running || feedback && !feedback.stale && !requests.length);
-  if (!ended && !unavailable && !requests.length) return null;
-  return <div className="dispatch-approvals" id={`approvals-${assignmentId}`}>
+  const rendered = Boolean(ended || unavailable || requests.length);
+  useEffect(() => {
+    if (requested && rendered) onReady?.(container.current, requested);
+  }, [requested, rendered, onReady]);
+  if (!rendered) return null;
+  return <div className="dispatch-approvals" id={`approvals-${assignmentId}`} ref={container}>
     {ended && <p className="notice" role="status">链接中的审批请求已结束。</p>}
     {unavailable && <p className="notice" role="status">请在已认证远程工作台核对原审批请求。</p>}
     {requests.map(approval => <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}

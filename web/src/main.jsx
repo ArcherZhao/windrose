@@ -481,7 +481,10 @@ export function Workspace() {
     for (const entry of directory?.instances ?? []) add(entry);
     return [...entries.values()];
   }, [localEntry, target, directory?.instances, clientFor]);
-  const selectableWorkstations = workstations.map(entry => ({ ...entry, status: reachability.get(entry.key) }));
+  const selectableWorkstations = workstations.map(entry => ({
+    ...entry, status: reachability.get(entry.key),
+    overviewWorkstationUuid: (snapshots.get(entry.key) ?? paused.get(entry.key))?.workstationUuid,
+  }));
   const handoffTargets = useRef(selectableWorkstations);
   useLayoutEffect(() => { handoffTargets.current = selectableWorkstations; }, [selectableWorkstations]);
 

@@ -98,6 +98,8 @@ export function TaskTitleEditor({ headingRef, title, savedTitle, editable, onSav
           }
         }} />
       {error && <span className="task-title-error" id={errorId} role="alert">{error}</span>}
-    </> : editable ? <button ref={button} type="button" className="task-title-button" onClick={startEditing}>{title}</button> : title}
+    </> : editable ? <button ref={button} type="button" className="task-title-button" onClick={startEditing}>
+      <span>{title}</span>
+    </button> : title}
   </h1>;
 }

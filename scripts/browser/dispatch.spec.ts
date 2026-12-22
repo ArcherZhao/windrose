@@ -1009,7 +1009,76 @@ test("未选项目的草稿转入项目后只保留目标修订，派发后两�
   await page.unrouteAll({ behavior: "wait" });
 });
 
-test("旧审批提醒保留原请求定位且不会批准同轮新请求", async ({ page, request, workstation }) => {
+for (const legacy of [false, true]) {
+  test(`${legacy ? "旧版" : "新版"}审批链接收到 401 后点击重新登录会请求原审批页面`, async ({ page, workstation }) => {
+    const { origin } = workstation;
+    const assignment = randomUUID();
+    const query = new URLSearchParams({ task: randomUUID(), approval: randomUUID() });
+    if (!legacy) {
+      query.set("assignment", assignment);
+      query.set("workstation", randomUUID());
+    }
+    await page.route("**/api/bootstrap", route => route.fulfill({ status: 401, json: { error: "登录已失效" } }));
+    await page.goto(`${origin}/?${query}#assignment-${assignment}`);
+    const login = page.getByRole("link", { name: "重新登录", exact: true });
+    await expect(login).toBeVisible();
+    // 只有真正发到网关的文档请求才能重新鉴权，片段不会随请求发送。
+    await page.route(url => url.pathname === "/", route => route.fulfill({
+      contentType: "text/html; charset=utf-8", body: "<h1>网关登录</h1>",
+    }));
+    await login.click();
+    await expect(page.getByRole("heading", { name: "网关登录" })).toBeVisible();
+    query.set("assignment", assignment);
+    expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual(Object.fromEntries(query));
+  });
+}
+
+test("手机打开长指令审批深链时，异步到达的原审批卡片进入视口", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  await page.setViewportSize({ width: 390, height: 844 });
+  const instruction = "长指令".repeat(1000) + "\n本次指令\n等待会话交付";
+  const created = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction } });
+  const { taskId, assignmentId } = await created.json();
+  const requestId = randomUUID();
+  const ready = Promise.withResolvers<void>();
+  let title = "请求审批";
+  await page.route("**/api/bootstrap", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
+  });
+  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
+    await ready.promise;
+    const response = await route.fetch();
+    const data = await response.json();
+    for (const item of data.liveAssignments) {
+      item.approval = { requestId, title, cwd: "/demo", command: "printf hello",
+        requestedAt: data.serverTime, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+    }
+    await route.fulfill({ response, json: data });
+  });
+  try {
+    await page.goto(`${origin}/?task=${taskId}&approval=${requestId}&assignment=${assignmentId}`);
+    await expect(page.locator(`#assignment-${assignmentId} .instruction`)).toBeVisible();
+  } finally {
+    ready.resolve();
+  }
+  const approve = page.getByRole("button", { name: "仅本次允许" });
+  await expect(approve).toBeInViewport();
+  // 切回指令后，用户仍可以通过顶部入口再次定位同一个请求。
+  await page.locator(`#assignment-${assignmentId} .instruction`).evaluate(node => node.scrollIntoView());
+  await expect(approve).not.toBeInViewport();
+  title = "轮询已更新";
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(page.locator(".dispatch-approvals")).toContainText(title);
+  await expect(approve).not.toBeInViewport();
+  await page.getByLabel("待审批提醒").getByRole("link", { name: "处理审批" }).click();
+  await expect(approve).toBeInViewport();
+  await page.goto("about:blank");
+  await page.unrouteAll({ behavior: "wait" });
+});
+
+test("旧审批提醒保留原请求定位且不会批准同轮新请求", async ({ page, request, workstation, browserName }) => {
   const { origin } = workstation;
   const created = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
     data: { projectId, toolId, instruction: "等待手动停止" } });
@@ -1055,6 +1124,11 @@ test("旧审批提醒保留原请求定位且不会批准同轮新请求", async
   await page.route(url => url.pathname === "/login", async route => {
     if (route.request().method() === "POST") {
       const next = new URLSearchParams(route.request().postData() ?? "").get("next");
+      // WebKit 的路由拦截不支持合成 303，仍按登录表单回传的地址重新加载。
+      if (browserName === "webkit") {
+        await route.fulfill({ contentType: "text/html", body: `<script>location.replace(${JSON.stringify(next)})</script>` });
+        return;
+      }
       await route.fulfill({ status: 303, headers: { Location: next! } });
       return;
     }
@@ -1120,8 +1194,9 @@ for (const entry of ["local", "proxy"] as const) {
     page.on("request", req => {
       if (req.method() === "POST" && req.url().includes("/approvals/")) localSubmissions++;
     });
+    const instances = [{ id: "mac", name: "已登记工作机", targetBinding }];
     await page.route("**/api/remote-workstations", route => route.fulfill({ json: {
-      configured: true, shareOrigin, instances: [{ id: "mac", name: "已登记工作机", targetBinding }],
+      configured: true, shareOrigin, instances,
     } }));
     const publicApproval = { requestId, locator, taskId, assignmentId, projectId, toolId, objective: "待核对",
       requestedAt, expiresAt };
@@ -1165,17 +1240,28 @@ for (const entry of ["local", "proxy"] as const) {
       contentType: "text/html; charset=utf-8", body: "<html><body>远程认证入口</body></html>",
     }));
     const destination = `${shareOrigin}/w/mac/?task=${taskId}&approval=${requestId}&assignment=${assignmentId}&workstation=${workstationUuid}#assignment-${assignmentId}`;
+    const slow = Promise.withResolvers<void>();
     if (entry === "local") {
       await page.goto(origin);
       const overviewAction = page.getByRole("region", { name: "待审批" }).getByRole("link", { name: /处理审批/ });
       await expect(overviewAction).toHaveAttribute("href", destination);
       await expect(overviewAction).toHaveAttribute("target", "_blank");
+      // 任务页冷启动时另一台工作机一直未响应，原审批入口仍须可用。
+      instances.push({ id: "slow", name: "响应慢的工作机", targetBinding: "b".repeat(64) });
+      await page.route("**/w/slow/api/overview", async route => {
+        await slow.promise;
+        await route.abort();
+      });
     }
     await page.goto(`${origin}${entry === "proxy" ? "/w/mac/" : "/"}?task=${taskId}`);
     const reminder = page.locator(".task-approval-reminder");
     await expect(reminder).toContainText("1 项待审批");
     const action = reminder.getByRole("link", { name: "处理审批" });
-    await expect(action).toHaveAttribute("href", destination);
+    try {
+      await expect(action).toHaveAttribute("href", destination);
+    } finally {
+      slow.resolve();
+    }
     await expect(action).toHaveAttribute("target", "_blank");
     await expect(page.getByRole("button", { name: "仅本次允许" })).toHaveCount(0);
     const opening = page.waitForEvent("popup");
