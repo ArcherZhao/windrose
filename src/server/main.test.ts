@@ -4107,7 +4107,12 @@ test("单次审批仅由已授权的远程入口处理，同一轮中旧回执�
 
   const first = await pending("pwd");
   const localStatus = await (await service.request(statusPath)).json();
-  assert.equal(localStatus.liveAssignments[0].approval, undefined);
+  const local = localStatus.liveAssignments[0];
+  assert.deepEqual(local.approvalPending, { count: 1, expiresAt: first.expiresAt });
+  assert.equal(local.approval, undefined);
+  assert.equal(local.approvals, undefined);
+  assert.ok(!JSON.stringify(local).includes(first.requestId));
+  assert.ok(!JSON.stringify(local).includes(first.command));
   const overview = await (await remoteCall("/api/overview")).json();
   assert.equal(overview.pendingApprovals.length, 1);
   assert.equal(overview.pendingApprovals[0].requestId, first.requestId);
@@ -4117,6 +4122,8 @@ test("单次审批仅由已授权的远程入口处理，同一轮中旧回执�
   const firstReply = await remoteCall(approvalPath + first.requestId, { decision: "allow" }, "approval-first");
   assert.equal(firstReply.status, 202);
   const second = await pending("printf 'fixture'");
+  const delta = await (await service.request(statusPath + "?liveParts=")).json();
+  assert.deepEqual(delta.liveAssignments[0].approvalPending, { count: 1, expiresAt: second.expiresAt });
   const repeated = await remoteCall(approvalPath + first.requestId, { decision: "allow" }, "approval-first");
   assert.equal(repeated.status, 202);
   assert.deepEqual(await repeated.json(), await firstReply.json());
@@ -8671,6 +8678,7 @@ test("ACP v2 优雅停止等待请求级取消期间，总览和审批接口均�
     const stopping = (await (await remoteCall(path)).json()).liveAssignments[0];
     assert.equal(stopping.stopRequested, true);
     assert.equal(stopping.approval, undefined);
+    assert.equal(stopping.approvalPending, undefined);
     assert.deepEqual((await (await remoteCall("/api/overview")).json()).pendingApprovals, []);
     assert.equal((await remoteCall(`/api/assignments/${assignmentId}/approvals/${approval.requestId}`, {
       decision: "allow",
@@ -8801,7 +8809,10 @@ test("父答复先交付，子级审批、表单、幂等取消和同会话排�
   assert.equal(status.approvals.length, 2);
   assert.equal(status.approval, undefined);
   assert.equal(status.elicitations[0].childKey, children[1].childKey);
-  assert.equal((await (await service.request(path + "/status")).json()).liveAssignments[0].approvals, undefined);
+  const localSnapshot = async () => (await (await service.request(path + "/status")).json()).liveAssignments[0];
+  const local = await localSnapshot();
+  assert.equal(local.approvals, undefined);
+  assert.deepEqual(local.approvalPending, { count: 2, expiresAt: status.approvals[0].expiresAt });
   assert.equal((await (await call("/api/overview")).json()).pendingApprovals.length, 2);
   assert.equal((await service.request(path + "/assignments", { toolId: "one", instruction: "continue", sessionId: "parent" },
     "after-parent")).status, 201);
@@ -8810,6 +8821,8 @@ test("父答复先交付，子级审批、表单、幂等取消和同会话排�
   for (const [i, item] of status.approvals.entries()) {
     const url = prefix + "/approvals/" + item.requestId;
     assert.equal((await call(url, { decision: i ? "allow" : "cancel" }, "decision-" + i)).status, 202);
+    assert.deepEqual((await localSnapshot()).approvalPending, i ? undefined :
+      { count: 1, expiresAt: status.approvals[1].expiresAt });
     assert.equal((await call(url, { decision: "cancel" }, "stale-" + i)).status, 409);
   }
   assert.equal((await call(prefix + "/elicitations/" + status.elicitations[0].requestId,

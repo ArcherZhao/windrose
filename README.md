@@ -164,7 +164,9 @@ Windrose 按个人自用设计，同一所有者管理自己的多台工作机�
 
 系统 DNS 为推送服务返回代理合成地址时，可用 `pushDnsServer` 指定一个能返回公网地址的 DNS 服务器 IP。此设置只用于工作机发送 Web Push。
 
-`approvalPushNotifications` 默认关闭。确认远程入口的工作机实例 ID 稳定且不可复用，再和 `remoteToolApprovals` 一起启用。每台设备需在远程工作台单独开启审批通知。 [通知部署、回退与验收](docs/workstation-follow-up-plan.md#手机通知)
+工具请求审批时，任务页顶部显示待审批数量和最近截止时间。本机页面也能看到提醒。请在已认证的远程工作台点击「查看审批」，核对后决定。每条请求等待 5 分钟，到期自动取消该请求。工具随后没有返回正文时，失败信息会注明审批超时。同轮之前已执行的操作不会回滚。
+
+普通系统通知不包含审批提醒。`approvalPushNotifications` 默认关闭。确认远程入口的工作机实例 ID 稳定且不可复用，再和 `remoteToolApprovals` 一起启用。每台设备需在已认证的远程工作台打开「工作机通知」，选择「开启此设备的审批通知」。 [通知部署、回退与验收](docs/workstation-follow-up-plan.md#手机通知)
 
 回退前，在投递工作机配置 `pushNotifications: false` 并重启工作台服务以停发。本机回退到早于 PWA 的构建前，保留 `web/public/pwa/retire-worker.mjs`、`retire.html` 和 `retire.mjs`。旧版构建完成后，将前者复制为 `dist/sw.js`，后两者复制到 `dist/pwa/`。浏览器从对应入口的 `/pwa/retire.html` 清理后台注册，保留草稿和待核对记录。
 

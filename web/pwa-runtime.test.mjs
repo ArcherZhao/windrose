@@ -48,11 +48,19 @@ test("approval notification retains the original request throughout launch", asy
     taskId: task, assignmentId: assignment, requestId: request, expiresAt: 1 }) } });
   await done;
   assert.equal(notifications[0].title, "派发审批通知已过期");
+  assert.equal(notifications[0].options.body, undefined);
   assert.equal(notifications[0].options.data.requestId, request);
   handlers.get("notificationclick")[0]({ waitUntil,
     notification: { data: notifications[0].options.data, close() {} } });
   await done;
   assert.deepEqual(opened, [origin + target]);
+  const expiresAt = Date.now() + 300_000;
+  handlers.get("push")[0]({ waitUntil, data: { json: () => ({ type: "approval", eventId: "active",
+    taskId: task, assignmentId: assignment, requestId: request, expiresAt }) } });
+  await done;
+  assert.equal(notifications[1].title, "派发等待审批");
+  assert.ok(notifications[1].options.body.includes(new Date(expiresAt).toLocaleTimeString()));
+  assert.match(notifications[1].options.body, /到期自动取消/);
 });
 
 test("handoff files contain only source material and ordinary web links", async () => {

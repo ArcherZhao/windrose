@@ -599,6 +599,17 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
 .workspace-task-target svg { flex: none; }
 .workspace-task-target span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-workspace .workspace-meta { gap: 8px; justify-content: end; }
+.task-approval-reminder {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  font-size: var(--font-sm);
+}
+.task-approval-reminder .quiet { flex: none; }
+.dispatch-approvals { display: grid; gap: 8px; }
 .workspace-heading, .workspace-meta { display: flex; align-items: center; gap: 10px; }
 .workspace-heading { min-width: 0; flex: 1; }
 .workspace-meta { flex: none; }

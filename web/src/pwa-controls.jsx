@@ -209,6 +209,8 @@ export function PwaNotifications({ workstation, api, compact }) {
 
   const currentDevice = info?.subscriptions.find(subscription => subscription.id === deviceId);
   const approvalEnabled = currentDevice?.approvalNotifications === true;
+  const directRemote = Boolean(workstation.instanceId) && !workstation.targetBinding;
+  const canSubscribeApprovals = directRemote && info?.approvalNotifications === true;
   return <details className={`pwa-control pwa-notifications${compact ? " pwa-notifications-compact" : ""}`} open={open}
     onToggle={event => setOpen(event.currentTarget.open)}>
     <summary aria-label="工作机通知" title={compact ? "工作机通知" : undefined}>
@@ -218,10 +220,14 @@ export function PwaNotifications({ workstation, api, compact }) {
     {capable ? <>
       <label>设备名称 <input value={label} maxLength={80} onChange={event => setLabel(event.target.value)} /></label>
       <button type="button" onClick={() => void enable()} disabled={busy || !info?.publicKey}>在此设备开启</button>
-      {info?.approvalNotifications === true && workstation.instanceId && !workstation.targetBinding &&
+      {info?.publicKey && !directRemote && <p>请在已认证的远程工作台单独设置审批通知。</p>}
+      {info?.publicKey && directRemote && !canSubscribeApprovals && <p>工作机未启用审批推送，请在任务页查看待审批请求。</p>}
+      {canSubscribeApprovals && <>
+        {!approvalEnabled && <p>普通通知不含审批提醒，请单独开启。</p>}
         <button type="button" onClick={() => void enable(!approvalEnabled)} disabled={busy}>
           {approvalEnabled ? "关闭此设备的审批通知" : "开启此设备的审批通知"}
-        </button>}
+        </button>
+      </>}
       {(subscribed || deviceId) && <button type="button" onClick={() => void disable()} disabled={busy}>关闭此设备</button>}
     </> : <p>此浏览器环境未提供系统推送。仍可在已打开的工作台查看状态。</p>}
     {info?.publicKey === null && <p>工作机已暂停推送，仍可撤销已有设备。</p>}

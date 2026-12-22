@@ -454,8 +454,13 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
   const childLabel = (childKey?: string) => childKey
     ? { childKey, childTitle: current.subagents?.find(child => child.childKey === childKey)?.title }
     : {};
-  const approvals = includeApproval && !stopRequested ? [...current.approvals?.values() ?? []]
-    .filter(request => request.active()).map(({ notice, childKey }) => ({ ...notice, ...childLabel(childKey) })) : [];
+  const pending = stopRequested ? [] : [...current.approvals?.values() ?? []].filter(request => request.active());
+  // Local clients can show a deadline without receiving approval IDs, commands or options.
+  const approvalPending = pending.length ? {
+    count: pending.length,
+    expiresAt: new Date(Math.min(...pending.map(request => request.expiresAt))).toISOString(),
+  } : undefined;
+  const approvals = includeApproval ? pending.map(({ notice, childKey }) => ({ ...notice, ...childLabel(childKey) })) : [];
   const elicitations = !stopRequested ? [...current.elicitations?.values() ?? []]
     .filter(request => request.active()).map(({ notice, childKey }) => ({ ...notice, ...childLabel(childKey) })) : [];
   const approval = approvals.find(item => !item.childKey);
@@ -473,6 +478,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
     ...(promptStatus ? { promptStatus } : {}),
     ...(promptAcceptedAt ? { promptAcceptedAt } : {}),
     ...(promptState ? { promptState } : {}),
+    ...(approvalPending ? { approvalPending } : {}),
     ...(approval ? { approval } : {}),
     ...(elicitation ? { elicitation } : {}),
     ...(approvals.length ? { approvals } : {}),

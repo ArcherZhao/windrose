@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dispatchStageLabel, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
+import { dispatchStageLabel, pendingTaskApproval, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -165,4 +165,57 @@ test("相同子树版本的增量保留完整正文，新版本或新派发不�
   assert.deepEqual(newer.subagents, []);
   const other = reconcileDispatchFeedback(delta, "other", { ...live, assignmentId: "other", subagentsRevision: 1 });
   assert.equal(other.subagents, undefined);
+});
+
+test("审批摘要独立刷新，移除和非法值均不保留旧提醒", () => {
+  const first = reconcileDispatchFeedback(null, "current", live);
+  const summary = { count: 2, expiresAt: "2026-11-27T01:05:00Z" };
+  const waiting = reconcileDispatchFeedback(first, "current", { ...live, approvalPending: summary });
+  assert.notEqual(waiting, first);
+  assert.deepEqual(waiting.approvalPending, summary);
+  assert.equal(reconcileDispatchFeedback(waiting, "current", { ...live, approvalPending: { ...summary } }), waiting);
+  const cleared = reconcileDispatchFeedback(waiting, "current", live);
+  assert.equal(cleared.approvalPending, undefined);
+  assert.equal(reconcileDispatchFeedback(waiting, "current", {
+    ...live, approvalPending: { count: -1, expiresAt: summary.expiresAt },
+  }).approvalPending, undefined);
+});
+
+test("任务审批提醒选取最近截止，兼容旧服务并忽略过期、停止、掉线或其他任务", () => {
+  const oldApproval = { requestId: "old", command: "pwd", cwd: "/tmp", expiresAt: "2026-11-27T01:02:00Z" };
+  const first = reconcileDispatchFeedback(null, "current", { ...live, approval: oldApproval });
+  const second = reconcileDispatchFeedback(null, "current", { ...live, assignmentId: "second",
+    approvalPending: { count: 2, expiresAt: "2026-11-27T01:01:00Z" } });
+  const assignments = [{ assignmentId: "first", state: "running" }, { assignmentId: "second", state: "running" }];
+  const entries = new Map([["first", first], ["second", second]]);
+  const now = Math.max(first.receivedAt, second.receivedAt);
+  assert.deepEqual(pendingTaskApproval(entries, "current", assignments, now), {
+    assignmentId: "second", count: 3, expiresAt: second.approvalPending.expiresAt,
+    deadline: second.receivedAt + 59_000,
+  });
+  const next = pendingTaskApproval(entries, "current", assignments, second.receivedAt + 59_001);
+  assert.equal(next.assignmentId, "first");
+  assert.equal(next.count, 1);
+  assert.equal(pendingTaskApproval(entries, "other", assignments, now), undefined);
+  assert.equal(pendingTaskApproval(new Map([
+    ["first", { ...first, stale: true }], ["second", { ...second, stopRequested: true }],
+  ]), "current", assignments, now), undefined);
+  assert.equal(pendingTaskApproval(entries, "current", assignments.map(item => ({ ...item, state: "failed" })), now), undefined);
+  assert.equal(pendingTaskApproval(entries, "current", assignments, now + 120_000), undefined);
+});
+
+test("同一派发的完整审批列表逐条过期，剩余审批继续提醒", () => {
+  const approvals = [
+    { requestId: "one", command: "pwd", cwd: "/tmp", expiresAt: "2026-11-27T01:01:00Z" },
+    { requestId: "two", command: "ls", cwd: "/tmp", expiresAt: "2026-11-27T01:02:00Z" },
+  ];
+  const feedback = reconcileDispatchFeedback(null, "current", { ...live, approvals,
+    approvalPending: { count: 2, expiresAt: approvals[0].expiresAt } });
+  const entries = new Map([["first", feedback]]);
+  const assignments = [{ assignmentId: "first", state: "running" }];
+  const before = pendingTaskApproval(entries, "current", assignments, feedback.receivedAt);
+  assert.equal(before.count, 2);
+  const after = pendingTaskApproval(entries, "current", assignments, before.deadline + 1);
+  assert.equal(after.count, 1);
+  assert.equal(after.expiresAt, approvals[1].expiresAt);
 });

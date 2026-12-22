@@ -1,3 +1,5 @@
+import { liveStates } from "./task-status.js";
+
 const stageLabels = {
   starting: "启动工具",
   creating_session: "准备新会话",
@@ -43,6 +45,33 @@ function currentApproval(value) {
   return hasCommand || hasOptions ? value : undefined;
 }
 
+function currentApprovalPending(value) {
+  if (!value || !Number.isSafeInteger(value.count) || value.count < 1 ||
+    typeof value.expiresAt !== "string" || !Number.isFinite(Date.parse(value.expiresAt))) return;
+  return { count: value.count, expiresAt: value.expiresAt };
+}
+
+export function pendingTaskApproval(feedbackByAssignment, taskId, assignments, now = performance.now()) {
+  let nearest;
+  let count = 0;
+  for (const { assignmentId, state } of assignments) {
+    const feedback = feedbackByAssignment.get(assignmentId);
+    if (!liveStates.has(state) || feedback?.taskId !== taskId || feedback.stale || feedback.stopRequested) continue;
+    const deadlineFor = expiresAt => feedback.receivedAt + (Date.parse(expiresAt) - Date.parse(feedback.serverTime));
+    const detail = feedback.approvals ?? (feedback.approval ? [feedback.approval] : []);
+    const pending = detail.length
+      ? detail.map(({ expiresAt }) => ({ count: 1, expiresAt }))
+      : feedback.approvalPending ? [feedback.approvalPending] : [];
+    for (const item of pending) {
+      const deadline = deadlineFor(item.expiresAt);
+      if (!(deadline > now)) continue;
+      count += item.count;
+      if (!nearest || deadline < nearest.deadline) nearest = { assignmentId, expiresAt: item.expiresAt, deadline };
+    }
+  }
+  return nearest && { ...nearest, count };
+}
+
 function currentElicitation(value) {
   return value && typeof value.requestId === "string" && typeof value.message === "string" &&
     Array.isArray(value.fields) && Number.isFinite(Date.parse(value.expiresAt)) ? value : undefined;
@@ -71,6 +100,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   const telemetry = reconcileTelemetry(sameAssignment ? previous.telemetry : undefined, live.telemetry);
   const sameParts = live.partsRevision === undefined || live.partsRevision === previous?.partsRevision;
   const approval = currentApproval(live.approval);
+  const approvalPending = currentApprovalPending(live.approvalPending);
   const elicitation = currentElicitation(live.elicitation);
   const approvals = Array.isArray(live.approvals) ? live.approvals.map(currentApproval).filter(Boolean) : undefined;
   const elicitations = Array.isArray(live.elicitations) ? live.elicitations.map(currentElicitation).filter(Boolean) : undefined;
@@ -86,7 +116,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     previous.canSteer === live.canSteer && previous.acpVersion === live.acpVersion &&
     previous.promptStatus === live.promptStatus && previous.promptState === live.promptState && previous.parentDelivered === live.parentDelivered &&
     previous.promptAcceptedAt === live.promptAcceptedAt &&
-    previous.approval?.requestId === approval?.requestId &&
+    equalValue(previous.approval, approval) && equalValue(previous.approvalPending, approvalPending) &&
     previous.elicitation?.requestId === elicitation?.requestId &&
     equalValue(previous.approvals, approvals) && equalValue(previous.elicitations, elicitations) &&
     sameTree && previous.subagentsRevision === live.subagentsRevision &&
@@ -96,6 +126,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   return {
     ...live,
     approval,
+    approvalPending,
     elicitation,
     approvals, elicitations, subagents,
     ...(telemetry ? { telemetry } : {}),

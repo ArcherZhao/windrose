@@ -50,7 +50,7 @@ import { assessExecution, executionTokenVariable, managedProcesses, readManagedP
 import { createStopAttempt } from "./stop-attempt.ts";
 import {
   isSupportedCodex, readPermissionApproval, resolveApprovalOutcome,
-  type ApprovalDecision, type ApprovalPolicy, type ToolApproval,
+  type ApprovalResolution, type ApprovalPolicy, type ToolApproval,
 } from "./approval.ts";
 import {
   readFormElicitation, validateElicitationContent,
@@ -167,7 +167,7 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onMessageEdit?(kind: "text" | "thought", messageId: string, text: string, replace: boolean): void;
   onPromptSent?(settings?: ToolTelemetry["sessionSettings"]): void;
   onPromptTerminal?(stopReason: string): void;
-  onApproval?(approval: ToolApproval, signal: AbortSignal, childKey?: string): Promise<ApprovalDecision>;
+  onApproval?(approval: ToolApproval, signal: AbortSignal, childKey?: string): Promise<ApprovalResolution>;
   isApprovalAvailable?(): boolean;
   onElicitation?(elicitation: ToolElicitation, signal: AbortSignal, childKey?: string): Promise<ElicitationDecision>;
   onTurnHandle?(handle: ActiveTurnHandle | undefined): void;
@@ -206,6 +206,7 @@ type Execution = {
   phase: string;
   finishing: boolean;
   needsInteraction: boolean;
+  approvalTimedOut?: boolean;
   promptAttempted: boolean;
   turnEnded: boolean;
   terminalSuccess?: boolean;
@@ -239,6 +240,8 @@ const failureStageByPhase: Partial<Record<string, ToolFailureStage>> = {
   "执行": "running",
   "收尾": "finishing",
 };
+
+const approvalTimeoutMessage = "工具审批超时（5 分钟内未收到决定），本次请求已取消";
 
 export class UnconfirmedExitError extends Error {
   readonly mayStillBeRunning = true;
@@ -561,6 +564,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       execution.timedOut = true;
       rejectDeadline(new ToolFailure(
         execution.needsInteraction ? "工具需要人工处理" :
+          execution.approvalTimedOut && !execution.turnEnded ? `${approvalTimeoutMessage}，等待工具返回执行终态超时` :
           execution.phase === "执行" ? "工具执行超时" : `工具${execution.phase}超时`,
       ));
     }, ms);
@@ -610,11 +614,13 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       return cancelledApproval;
     }
     waitingApproval = true;
+    execution.approvalTimedOut = false;
     if (unlimitedExecution && !execution.needsInteraction) clearTimeout(timer);
     try {
       const pending = AbortSignal.any([context.signal, approvalLifetime.signal]);
       const decision = await options.onApproval(approval, pending);
       if (pending.aborted || signal?.aborted || gracefulStopSignal?.aborted) return cancelledApproval;
+      execution.approvalTimedOut = decision === "expired";
       const resolved = resolveApprovalOutcome(approval, decision);
       if (resolved.outcome === "selected") return { outcome: resolved };
       if (unlimitedExecution) armDeadline();
@@ -869,7 +875,8 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       throw new ToolFailure(`工具初始化失败（ACP ${error.code}）`, false, stage, true);
     }
     const reason = exitCode !== null ? `退出码 ${exitCode}` : signal ? `信号 ${signal}` : "ACP 通信失败";
-    throw new ToolFailure(`工具${execution.phase}失败（${authentication ? "需要身份认证" : reason}）`, requiresCheck, stage, true);
+    const priorExpiry = execution.approvalTimedOut && !execution.turnEnded && !authentication ? `，此前${approvalTimeoutMessage}` : "";
+    throw new ToolFailure(`工具${execution.phase}失败（${authentication ? "需要身份认证" : reason}）${priorExpiry}`, requiresCheck, stage, true);
   } finally {
     execution.finishing = true;
     approvalLifetime.abort();
@@ -1945,6 +1952,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     if (finalV2) text = finalV2.text;
     if (execution.cancelSent && result.stopReason === "cancelled") throw new ToolAbortError("工具执行已中止");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+    if (execution.approvalTimedOut && result.stopReason === "cancelled") throw new ToolFailure(approvalTimeoutMessage);
     if (result.stopReason !== "end_turn") throw new ToolFailure(`工具未正常交付（${result.stopReason}）`);
     const explicitCompactCommand = /^\s*\/compact(?:\s|$)/i.test(options.prompt);
     const completedCompaction = explicitCompactCommand && !text.trim()
@@ -1952,7 +1960,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       : undefined;
     const deliveredText = text.trim() ? text
       : completedCompaction ? (completedCompaction.summary.trim() || "已完成上下文压缩。") : "";
-    if (!deliveredText.trim()) throw new ToolFailure("工具未返回可交付文字");
+    if (!deliveredText.trim()) throw new ToolFailure(execution.approvalTimedOut ? approvalTimeoutMessage : "工具未返回可交付文字");
     const deliveryEvidence = finalV2?.deliveryEvidence ?? v1Evidence?.finish();
     const diffCandidates = finalV2 ? finalV2.diffCandidates : options.collectDiffs ? v1Evidence?.finishDiffCandidates() : undefined;
     const resultEvidence = deliveryEvidence && (deliveryEvidence.files.length || deliveryEvidence.tests.length || deliveryEvidence.truncated)

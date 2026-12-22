@@ -15,6 +15,7 @@ import { readHermesSessions } from "./hermes-sessions.ts";
 import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
 import { identifyProjectDirectory } from "./working-directory.ts";
+import { createDispatchApproval } from "../server/dispatch-approvals.ts";
 
 test("工具启动标识包含生效的工具配置目录", () => {
   for (const [id, variable] of [["codex", "CODEX_HOME"], ["hermes", "HERMES_HOME"]]) {
@@ -241,6 +242,116 @@ test("协作停止和自然终态同时发生时保存已确认的答复", async
     }),
   });
   assert.equal(completed.text, "受控结果");
+});
+
+function antigravityApprovalFixture(mode: "empty" | "cancelled" | "stall" | "answer" | "retry" | "error" | "exit" | "child") {
+  const script = `
+    import { createInterface } from "node:readline";
+    const mode = ${JSON.stringify(mode)};
+    const send = fields => console.log(JSON.stringify({ jsonrpc: "2.0", ...fields }));
+    let prompt;
+    const requestApproval = (id, sessionId = "session") => send({ method: "session/request_permission", id, params: {
+      sessionId, toolCall: { toolCallId: id, kind: "execute", status: "pending", title: "读取仓库状态" },
+      options: [{ optionId: "once", kind: "allow_once", name: "Allow" }] } });
+    for await (const line of createInterface({ input: process.stdin })) {
+      const request = JSON.parse(line);
+      if (request.method === "initialize") send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: {},
+        agentInfo: { name: "Antigravity ACP Server", version: "1.6.1" } } });
+      if (request.method === "session/new") send({ id: request.id, result: { sessionId: "session" } });
+      if (request.method === "session/prompt") {
+        prompt = request.id;
+        if (mode === "child") {
+          send({ method: "session/update", params: { sessionId: "session", update: {
+            sessionUpdate: "subagent_update", sessionId: "child", state: { state: "running" },
+          } } });
+          requestApproval("first", "child");
+        } else requestApproval("first");
+      }
+      if (request.id === "first") {
+        if (request.result?.outcome?.outcome !== "cancelled") process.exit(9);
+        if (mode === "stall") continue;
+        if (mode === "exit") process.exit(13);
+        if (mode === "child") send({ method: "session/update", params: { sessionId: "session", update: {
+          sessionUpdate: "subagent_update", sessionId: "child", state: { state: "idle", stopReason: "cancelled" },
+        } } });
+        if (mode === "retry") { requestApproval("second"); continue; }
+        if (mode === "answer") send({ method: "session/update", params: { sessionId: "session", update: {
+          sessionUpdate: "agent_message_chunk", content: { type: "text", text: "未执行命令，已提供答复" },
+        } } });
+        if (mode === "error") { send({ id: prompt, result: { stopReason: "max_tokens" } }); continue; }
+        send({ id: prompt, result: { stopReason: mode === "cancelled" ? "cancelled" : "end_turn" } });
+      }
+      if (request.id === "second") {
+        if (request.result?.outcome?.outcome !== "selected" || request.result.outcome.optionId !== "once") process.exit(10);
+        send({ id: prompt, result: { stopReason: "end_turn" } });
+      }
+    }
+  `;
+  return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
+}
+
+test("Antigravity 根审批到期后保留原因，按真实终态判定是否需要核对", async t => {
+  const expiredMessage = "工具审批超时（5 分钟内未收到决定），本次请求已取消";
+  for (const mode of ["empty", "cancelled", "stall", "answer", "retry", "error", "exit", "child"] as const) {
+    await t.test(mode, async t => {
+      let approvals = 0;
+      const run = runTool(antigravityApprovalFixture(mode), {
+        ...options, unlimitedExecution: true, toolId: "antigravity",
+        ...(mode === "child" ? { onSubagents() {} } : {}),
+        onApproval: async (details, signal, childKey) => {
+          assert.equal(Boolean(childKey), mode === "child");
+          approvals++;
+          t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+          try {
+            const approval = createDispatchApproval(details, signal, () => {});
+            t.mock.timers.tick(299_999);
+            assert.equal(approval.active(), true);
+            if (approvals === 2) approval.settle({ outcome: "selected", optionId: "once" });
+            else t.mock.timers.tick(1);
+            const decision = await approval.promise;
+            assert.equal(approval.active(), false);
+            return decision;
+          } finally { t.mock.timers.reset(); }
+        },
+      });
+      if (mode === "answer") assert.equal((await run).text, "未执行命令，已提供答复");
+      else if (mode === "retry" || mode === "child") await assert.rejects(run, { message: "工具未返回可交付文字", requiresCheck: false });
+      else if (mode === "error") await assert.rejects(run, { message: "工具未正常交付（max_tokens）", requiresCheck: false });
+      else if (mode === "exit") await assert.rejects(run, {
+        message: "工具执行失败（退出码 13），此前" + expiredMessage,
+        stage: "running", requiresCheck: true,
+      });
+      else if (mode === "stall") await assert.rejects(run, {
+        message: expiredMessage + "，等待工具返回执行终态超时", stage: "running", requiresCheck: true,
+      });
+      else await assert.rejects(run, { message: expiredMessage, stage: "finishing", requiresCheck: false });
+      assert.equal(approvals, mode === "retry" ? 2 : 1);
+    });
+  }
+});
+
+test("主动取消或审批撤回不报告审批超时", async t => {
+  for (const reason of ["operator", "withdrawn"] as const) {
+    await t.test(reason, async t => {
+      await assert.rejects(runTool(antigravityApprovalFixture("empty"), {
+        ...options, unlimitedExecution: true, toolId: "antigravity",
+        onApproval: async (details, signal) => {
+          const controller = new AbortController();
+          t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+          try {
+            const approval = createDispatchApproval(details, AbortSignal.any([signal, controller.signal]), () => {});
+            t.mock.timers.tick(299_999);
+            if (reason === "operator") approval.settle("cancel");
+            else controller.abort();
+            t.mock.timers.tick(1);
+            const decision = await approval.promise;
+            assert.equal(decision, "cancel");
+            return decision;
+          } finally { t.mock.timers.reset(); }
+        },
+      }), { message: "工具未返回可交付文字", requiresCheck: false });
+    });
+  }
 });
 
 test("保留 ACP 助手消息 ID 和完整正文的 UTF-16 边界", async () => {

@@ -9,7 +9,7 @@ import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
-import { createDispatchFeedback } from "./dispatch-feedback.jsx";
+import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
 import { conversationGroups } from "./conversation-layout.js";
 import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 import { ProjectManager } from "./project-manager.jsx";
@@ -519,6 +519,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     else if (mounted.current && isActiveClient(client)) {
       onNavigateWorkstation(showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : ""));
     }
+  }
+
+  function openTaskApproval(event, assignmentId) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    if (!isCurrent()) return;
+    navigate(taskId, false, `assignment-${assignmentId}`);
+    requestAnimationFrame(() => {
+      const target = document.getElementById(`approvals-${assignmentId}`);
+      if (currentTaskId.current === taskId && workspaceScroll.current?.contains(target)) {
+        target.scrollIntoView({ block: "start" });
+      }
+    });
   }
 
   const clearWorkstationReads = useCallback(() => {
@@ -1580,6 +1593,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
+            {visible && task && !connectionBlocked && !connectionError && !currentTaskError &&
+              <TaskApprovalReminder store={feedbackStore} taskId={taskId} assignments={task.assignments}
+                allowed={bootstrap?.toolApprovals === true && !workstation.targetBinding}
+                taskHref={id => taskLink(taskId, `assignment-${id}`)} onOpen={openTaskApproval}
+                publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${id}`, location.origin) : undefined} />}
           </div>
           <WorkspaceToastAnchor visible={visible} hasNotices={hasWorkspaceNotices}>{workspaceNotices}</WorkspaceToastAnchor>
         </header>

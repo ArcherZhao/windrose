@@ -142,9 +142,11 @@ async function showDispatch(event) {
   if (approval && (!uuidPattern.test(data.requestId) || !Number.isSafeInteger(data.expiresAt))) return;
   const target = await notificationData(scope.href);
   if (!target || !isWorkbenchPath(target.homePath)) return;
-  const title = approval && data.expiresAt <= Date.now() ? "派发审批通知已过期" : noticeLabels[data.type];
+  const expired = approval && data.expiresAt <= Date.now();
+  const title = expired ? "派发审批通知已过期" : noticeLabels[data.type];
   await self.registration.showNotification(title, {
     icon: "/pwa/icon-192.png",
+    ...(approval && !expired ? { body: `请在 ${new Date(data.expiresAt).toLocaleTimeString()} 前处理，审批请求到期自动取消。` } : {}),
     tag: `windrose:${scope.pathname}:${data.eventId}`,
     data: { taskId: data.taskId, assignmentId: data.assignmentId, ...(approval ? { requestId: data.requestId } : {}) },
   });

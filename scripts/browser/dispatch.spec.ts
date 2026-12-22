@@ -1043,6 +1043,12 @@ test("旧审批提醒保留原请求定位且不会批准同轮新请求", async
   const approvalButton = page.getByRole("button", { name: "仅本次允许" });
   await expect(page.getByText("链接中的审批请求已结束。", { exact: true })).toBeVisible();
   await expect(approvalButton).toHaveCount(0);
+  const reminder = page.locator(".task-approval-reminder");
+  await expect(reminder).toContainText("1 项待审批");
+  await reminder.getByRole("link", { name: "查看审批" }).click();
+  await expect(page).toHaveURL(`${url}#assignment-${assignmentId}`);
+  await expect(approvalButton).toBeInViewport();
+  expect(submissions).toHaveLength(0);
   await page.goto(`${url}&approval=${active}#assignment-${assignmentId}`);
   await expect(page.getByText("printf hello", { exact: true })).toBeVisible();
   await approvalButton.click();
@@ -1051,6 +1057,7 @@ test("旧审批提醒保留原请求定位且不会批准同轮新请求", async
   await expect(page.getByRole("button", { name: "取消请求" })).toHaveCount(0);
   await retry.click();
   await expect(page.getByText("链接中的审批请求已结束。", { exact: true })).toBeVisible();
+  await expect(reminder).toHaveCount(0);
   expect(submissions).toEqual([
     { key: expect.stringMatching(/^[0-9a-f-]{36}$/), input: { decision: "allow" } },
     { key: submissions[0]?.key, input: { decision: "allow" } },

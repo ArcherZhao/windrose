@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { ApprovalDecision, ToolApproval } from "../tools/approval.ts";
+import type { ApprovalDecision, ApprovalResolution, ToolApproval } from "../tools/approval.ts";
 import type { ElicitationDecision, ToolElicitation } from "../tools/elicitation.ts";
 
 const approvalLifetimeMs = 5 * 60_000;
@@ -9,12 +9,12 @@ export function createDispatchApproval(details: ToolApproval, signal: AbortSigna
   const expiresAt = requestedAt + approvalLifetimeMs;
   const notice = { ...details, requestId: randomUUID(), requestedAt: new Date(requestedAt).toISOString(),
     expiresAt: new Date(expiresAt).toISOString() };
-  const { promise, resolve } = Promise.withResolvers<ApprovalDecision>();
+  const { promise, resolve } = Promise.withResolvers<ApprovalResolution>();
   let finished = false;
-  const timeout = setTimeout(cancel, approvalLifetimeMs).unref();
+  const timeout = setTimeout(() => finish("expired"), approvalLifetimeMs).unref();
   signal.addEventListener("abort", cancel, { once: true });
 
-  function settle(decision: ApprovalDecision) {
+  function finish(decision: ApprovalResolution) {
     if (finished) return;
     finished = true;
     clearTimeout(timeout);
@@ -23,6 +23,7 @@ export function createDispatchApproval(details: ToolApproval, signal: AbortSigna
     onFinish();
   }
 
+  function settle(decision: ApprovalDecision) { finish(decision); }
   function cancel() { settle("cancel"); }
 
   return { notice, expiresAt, promise, settle, active: () => !finished && !signal.aborted && Date.now() < expiresAt };

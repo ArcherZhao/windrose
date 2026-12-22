@@ -36,6 +36,9 @@ export type ApprovalDecision =
   | { outcome: "selected"; optionId: string }
   | { outcome: "cancelled" };
 
+// Only the local approval timer produces this additional result.
+export type ApprovalResolution = ApprovalDecision | "expired";
+
 export type ApprovalPolicy = {
   allowPersistentOptions?: boolean;
 };
@@ -431,9 +434,9 @@ export function readPermissionApproval(
 
 export function resolveApprovalOutcome(
   approval: ToolApproval,
-  decision: ApprovalDecision,
+  decision: ApprovalResolution,
 ): { outcome: "selected"; optionId: string } | { outcome: "cancelled" } {
-  if (decision === "cancel" || (typeof decision === "object" && decision.outcome === "cancelled")) {
+  if (decision === "expired" || decision === "cancel" || (typeof decision === "object" && decision.outcome === "cancelled")) {
     return { outcome: "cancelled" };
   }
   const options = approval.options ?? [];

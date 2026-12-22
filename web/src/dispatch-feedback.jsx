@@ -1,17 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
-import { dispatchStageLabel } from "./dispatch-feedback-state.js";
+import { dispatchStageLabel, pendingTaskApproval } from "./dispatch-feedback-state.js";
 
 export function createDispatchFeedback() {
   let snapshot = new Map();
   const listeners = new Map();
+  const snapshotListeners = new Set();
 
   function notify(ids) {
     for (const id of ids) for (const listener of listeners.get(id) ?? []) listener();
+    for (const listener of snapshotListeners) listener();
   }
 
   return {
     getSnapshot: () => snapshot,
+    subscribeSnapshot(listener) {
+      snapshotListeners.add(listener);
+      return () => snapshotListeners.delete(listener);
+    },
     subscribe(id, listener) {
       if (!id) return () => {};
       const subscribers = listeners.get(id) ?? new Set();
@@ -26,12 +32,16 @@ export function createDispatchFeedback() {
       if (snapshot === next) return;
       if (retain) {
         const changed = [];
+        let updated = snapshot;
         for (const [id, entry] of next) {
           const previous = snapshot.get(id);
           if (previous === entry || (previous?.revision ?? -1) > entry.revision) continue;
-          snapshot.set(id, entry);
+          if (updated === snapshot) updated = new Map(snapshot);
+          updated.set(id, entry);
           changed.push(id);
         }
+        if (!changed.length) return;
+        snapshot = updated;
         notify(changed);
       } else {
         const changed = new Set([...snapshot.keys(), ...next.keys()]);
@@ -40,6 +50,29 @@ export function createDispatchFeedback() {
       }
     },
   };
+}
+
+export function TaskApprovalReminder({ store, taskId, assignments, allowed, publicHref, taskHref, onOpen }) {
+  const feedback = useSyncExternalStore(store.subscribeSnapshot, store.getSnapshot);
+  const [, checkExpiry] = useState(0);
+  const pending = pendingTaskApproval(feedback, taskId, assignments);
+  const deadline = pending?.deadline;
+  useEffect(() => {
+    if (deadline === undefined) return;
+    const timeout = setTimeout(() => checkExpiry(value => value + 1), Math.max(1, deadline - performance.now() + 1));
+    return () => clearTimeout(timeout);
+  }, [deadline]);
+  if (!pending) return null;
+  const { count, assignmentId, expiresAt } = pending;
+  return <div className="notice task-approval-reminder" aria-label="待审批提醒">
+    <div role="status">
+      <strong>{count} 项待审批</strong>
+      <span> · 最近截止 <time dateTime={expiresAt}>{new Date(expiresAt).toLocaleTimeString()}</time></span>
+      {!allowed && <span> · 请在已认证远程工作台处理</span>}
+    </div>
+    {allowed ? <a className="quiet" href={taskHref(assignmentId)} onClick={event => onOpen(event, assignmentId)}>查看审批</a>
+      : publicHref && <a className="quiet" href={publicHref(assignmentId)}>前往远程工作台</a>}
+  </div>;
 }
 
 export function useDispatchFeedback(store, taskId, assignmentId) {
@@ -190,11 +223,12 @@ export function DispatchApproval({ store, taskId, assignmentId, running, request
     ? feedback.approvals ?? (feedback.approval ? [feedback.approval] : []) : [];
   const requests = requested ? approvals.filter(item => item.requestId === requested) : approvals;
   const ended = requested && (!running || feedback && !feedback.stale && !requests.length);
-  return <>
+  if (!ended && !requests.length) return null;
+  return <div className="dispatch-approvals" id={`approvals-${assignmentId}`}>
     {ended && <p className="notice" role="status">链接中的审批请求已结束。</p>}
     {requests.map(approval => <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}
       publicHref={publicHref?.(approval.requestId)} />)}
-  </>;
+  </div>;
 
 }
 
