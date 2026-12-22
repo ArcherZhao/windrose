@@ -124,7 +124,8 @@ test("轨迹偏好仅在本地去重，关闭提取后仍可审批并要求直�
   assert.equal(json.directId, undefined);
   assert.equal(json.reviewIds, undefined);
   assert.ok("review" in item && item.review?.status === "ready");
-  assert.match(item.review.reason, /用户纠偏指令/);
+  assert.equal(item.review.recommendation, "confirm");
+  assert.match(item.review.reason, /纠偏指令/);
   const route = `/api/memory/inbox/${first.proposalId}/decide`;
   const input = { decision: "approve", expectedProposalEtag: item.etag, expectedTargetEtag: null };
   assert.equal(writer.execute(actor, "change-kind", route, { ...input,
@@ -379,7 +380,7 @@ test("审核只核对本机普通待审提案，并在单轮复用来源项目�
   assert.equal(verifications, 1, "已有审核建议，不重复进行身份核对");
   authorized = false;
   const denied = writer.inbox().items.filter(item => ["review-one", "review-two"].includes(item.proposalId));
-  assert.ok(denied.every(item => item.review?.status === "ready" && item.review.recommendation === "defer"));
+  assert.ok(denied.every(item => item.review?.status === "ready" && item.review.recommendation === "check"));
   assert.equal(verifications, 2, "下一次请求不继承项目身份缓存");
   assert.equal(writer.decision("review-one"), undefined);
 });

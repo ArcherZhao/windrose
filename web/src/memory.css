@@ -60,12 +60,68 @@
 .memory-review-guide { margin-block-end: 0.65rem; }
 .memory-recent-admissions { margin-block-start: 0.85rem; }
 .memory-review-guide summary,
-.memory-review-draft summary { cursor: pointer; }
+.memory-proposal-details > summary { cursor: pointer; }
 .memory-review-guide dt { font-weight: 600; }
 .memory-review-guide dd { margin: 0 0 0.55rem; }
-.memory-review-label { color: var(--accent); font-weight: 600; }
-.memory-review-draft { display: grid; gap: 0.5rem; justify-items: start; }
-.memory-review-draft > details { width: 100%; min-width: 0; }
+
+.memory-inbox-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem 0.75rem;
+  margin-block-end: 0.5rem;
+}
+.memory-inbox-counts { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin: 0; font-size: var(--font-sm); }
+.memory-inbox-heading:not(:first-child) { margin-block-start: 0.4rem; }
+.memory-inbox-heading > h3 { margin: 0; font-size: var(--font-sm); }
+
+/* One colour per next step, so a long inbox can be scanned by what each item asks of the reviewer. */
+.memory-center [data-action] { --action-color: var(--muted); }
+.memory-center [data-action="confirm"] { --action-color: var(--warning); }
+.memory-center [data-action="revise"], .memory-center [data-action="approve"] { --action-color: var(--accent); }
+.memory-center [data-action="reject"] { --action-color: var(--danger); }
+.memory-inbox-counts > span::before {
+  content: "";
+  display: inline-block;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  margin-inline-end: 0.3rem;
+  border-radius: 50%;
+  background: var(--action-color);
+}
+.memory-review-label { flex: none; color: var(--action-color); font-size: var(--font-sm); font-weight: 600; }
+
+.memory-proposal-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.2rem 0.6rem; min-width: 0; }
+.memory-proposal-heading > strong { min-width: 0; overflow-wrap: anywhere; }
+.memory-proposal-reason {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: var(--font-sm);
+}
+.memory-proposal[open] .memory-proposal-reason { display: none; }
+
+.memory-center .memory-proposal section { padding: 0; border: 0; border-radius: 0; }
+
+.memory-center .memory-proposal .memory-review-advice {
+  padding: 0.5rem 0.65rem;
+  border-inline-start: 3px solid var(--action-color);
+  border-radius: var(--radius-sm);
+  background: var(--raised);
+}
+.memory-review-advice > p { margin: 0; }
+.memory-review-advice > p > strong { color: var(--action-color); margin-inline-end: 0.35rem; }
+.memory-review-advice > ul { margin: 0.35rem 0 0; padding-inline-start: 1.1rem; }
+
+.memory-proposal-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.memory-proposal-versions { display: grid; gap: 0.6rem; }
+.memory-proposal-versions h4,
+.memory-editor section > h4 { margin: 0 0 0.25rem; font-size: var(--font-sm); }
+.memory-diff del { color: var(--danger); text-decoration: line-through; }
+.memory-diff ins { color: var(--success); text-decoration: underline; text-underline-offset: 0.2em; }
+.memory-proposal-details > h4 { margin: 0.75rem 0 0.3rem; font-size: var(--font-sm); }
 
 .memory-proposal button[data-recommended] {
   border-color: var(--accent-solid);
@@ -104,7 +160,6 @@
 .memory-proposal[open] .memory-proposal-chevron { transform: rotate(90deg); }
 .memory-proposal-summary { display: grid; gap: 0.2rem; min-width: 0; }
 .memory-proposal-meta { display: flex; flex-wrap: wrap; gap: 0.2rem 0.65rem; color: var(--muted); font-size: var(--font-sm); }
-.memory-proposal-status { color: var(--text); font-weight: 600; }
 .memory-proposal > .memory-editor { padding: 0 0.7rem 0.7rem; }
 
 .memory-editor label {

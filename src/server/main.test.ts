@@ -7699,7 +7699,7 @@ test("共享记忆键的其他项目交付不会进入已启用项目的 Dreamin
       await delay(15);
       proposal = await read();
     }
-    assert.equal(proposal?.review?.recommendation, "defer");
+    assert.equal(proposal?.review?.recommendation, "check");
     assert.equal(reviewed, false);
   } finally { await service.close(); }
 });

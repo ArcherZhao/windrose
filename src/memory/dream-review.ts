@@ -5,9 +5,12 @@ import type { MemoryItem } from "./types.ts";
 
 type Citation = { claim: string; ref: string };
 type Related = Pick<MemoryItem, "id" | "title" | "path">;
+// "check" means no usable suggestion: the reviewer judges without a highlighted action.
+// "defer" only appears in reviews stored before the action-oriented recommendations; presentReview maps it.
+export type ReviewRecommendation = "approve" | "revise" | "confirm" | "reject" | "check";
 export type ReadyReview = {
   status: "ready";
-  recommendation: "approve" | "revise" | "defer";
+  recommendation: ReviewRecommendation | "defer";
   reason: string;
   createdAt: string;
   riskTier?: "low" | "high";
@@ -19,6 +22,39 @@ export type ReadyReview = {
 };
 export type DreamReview = ReadyReview | { status: "unavailable"; reason: string };
 export type ReviewEvidence = { ref: string; text: string };
+
+export const reviewReasons = {
+  unverifiedEvidence: "自动审核读不到全部证据，或无法确认证据属于这个项目，因此没有给出建议。" +
+    "展开证据仍读不到原文、或原文来自其他项目时，应驳回。",
+  duplicate: "同项目已有内容完全相同的记忆，驳回即可。",
+  ownerConfirmation: (kind: string) => `这是一条${kind === "decision" ? "决策" : "偏好"}，只有你能确认。符合你的意思就批准，不符合就驳回。`,
+  taste: "这条偏好来自你在任务中的纠偏指令。如果希望以后一直这样做就批准，只是一次性的要求就驳回。",
+};
+
+const legacyReasons = {
+  unverifiedEvidence: "部分证据不可读取或无法确认与提案属于同一项目。",
+  duplicate: "同项目已有类型、标题和正文都相同的记忆。",
+  ownerConfirmation: "现有证据为工具交付结果，请核对原始决策或偏好确认。",
+};
+
+// Earlier prompts asked the model to note an empty comparison set. Only that clause and a following clause about
+// overlap carry no review guidance; any other clause after it stays.
+const emptyComparisonNote = /[^。；;，,]*(?:对照|比较|比对|对比)(?:集|条目)?(?:为空|中没有相关记忆)(?:[，,][^。；;，,]*(?:重叠|重复))?[。；;，,]?/gu;
+
+/** Maps reviews stored before the action-oriented recommendations to the action a reviewer can take now. */
+export function presentReview(review: ReadyReview, kind: string): ReadyReview {
+  const reason = review.reason.replace(emptyComparisonNote, "").trim().replace(/[；;，,]$/u, "。") || review.reason;
+  if (review.recommendation !== "defer") return { ...review, reason };
+  if (review.reason === legacyReasons.unverifiedEvidence) {
+    return { ...review, recommendation: "check", reason: reviewReasons.unverifiedEvidence };
+  }
+  if (review.reason === legacyReasons.duplicate) return { ...review, recommendation: "reject", reason: reviewReasons.duplicate };
+  if (review.reason === legacyReasons.ownerConfirmation || kind === "decision" || kind === "preference") {
+    return { ...review, recommendation: "confirm", reason: reviewReasons.ownerConfirmation(kind) };
+  }
+  // A model deferral may stand for a conflict that the newer proposal should win, so no action is highlighted.
+  return { ...review, recommendation: "check", reason };
+}
 
 function bodyText(item: MemoryItem) {
   const body = item.body.replace(/\r\n/gu, "\n");
@@ -78,15 +114,15 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
   const ready = (result: Omit<ReadyReview, "status" | "createdAt">): ReadyReview =>
     ({ status: "ready", createdAt: new Date().toISOString(), riskTier: "high", ...result });
   if (!evidence.length || proposal.evidenceRefs.some(ref => !evidence.some(item => item.ref === ref))) {
-    return ready({ recommendation: "defer", reason: "部分证据不可读取或无法确认与提案属于同一项目。" });
+    return ready({ recommendation: "check", reason: reviewReasons.unverifiedEvidence });
   }
   const duplicate = candidates.find(item => sameReviewContent(item, proposal));
   if (duplicate) {
-    return ready({ recommendation: "defer", reason: "同项目已有类型、标题和正文都相同的记忆。", related: [relatedItem(duplicate)] });
+    return ready({ recommendation: "reject", reason: reviewReasons.duplicate, related: [relatedItem(duplicate)] });
   }
   if (proposal.kind === "decision" || proposal.kind === "preference") {
     // Dreaming result references provide tool reports, which carry no independent approval.
-    return ready({ recommendation: "defer", reason: "现有证据为工具交付结果，请核对原始决策或偏好确认。" });
+    return ready({ recommendation: "confirm", reason: reviewReasons.ownerConfirmation(proposal.kind) });
   }
 
   const output = object(await requestDreamCompletion(config,
@@ -99,11 +135,16 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
       "A tool report saying that someone approved an action does not independently establish authorization. " +
       "Only recommend approve when key statements are supported, scope is explicit, and supplied entries do not duplicate or contradict it. " +
       "Limit any overlap conclusions to the supplied comparison set, including when it is empty. " +
-      "Recommend revise when a faithful, durable rewrite is possible using the same evidence, and defer if evidence is insufficient or content is stale or duplicative. " +
+      "Recommend revise when a faithful, durable rewrite is possible using the same evidence, and always include that rewrite. " +
+      "Recommend reject if evidence is insufficient, the content is a stale point-in-time snapshot, or it duplicates a supplied entry. " +
+      "Recommend check if it contradicts a supplied entry and the evidence cannot tell which one is current; name that entry in related. " +
+      "Write reason as one or two short sentences addressed to the human reviewer: the main problem, then what to do " +
+      "(approve as is, check the rewrite and approve it, reject, or compare it with the named entry). " +
+      "Do not mention the comparison set when it is empty. " +
       "Classify risk independently of the human recommendation. Mark riskTier high for production release, production acceptance, " +
       "permissions, approvals, authorization, credentials, security policy, formal data eligibility, accounting criteria, " +
       "or a point-in-time status or progress snapshot. Use low only for durable low-risk project facts and pitfalls. " +
-      'Return only JSON {"recommendation":"approve|revise|defer","reason":"short reason","riskTier":"low|high","riskFlags":[],' +
+      'Return only JSON {"recommendation":"approve|revise|reject|check","reason":"problem and next step","riskTier":"low|high","riskFlags":[],' +
       '"citations":[{"claim":"supported claim","evidence":1}],"related":[1],"revision":{"title":"title","body":"body"}}. ' +
       "Use only numbered evidence and related entries from this request. Omit revision unless proposing a rewrite.",
     JSON.stringify({
@@ -112,8 +153,9 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
       related: candidates.map(({ title, body }, index) => ({ number: index + 1, title, body: body.slice(0, 2_000).toWellFormed() })),
     }), signal));
 
-  const { recommendation } = output;
-  if (recommendation !== "approve" && recommendation !== "revise" && recommendation !== "defer") {
+  // A model that still answers with the retired defer gets no highlighted action, as with stored deferrals.
+  const recommendation = output.recommendation === "defer" ? "check" : output.recommendation;
+  if (recommendation !== "approve" && recommendation !== "revise" && recommendation !== "reject" && recommendation !== "check") {
     throw new Error("审核建议类型无效");
   }
   const citations = entries(output.citations, 8).map(raw => {

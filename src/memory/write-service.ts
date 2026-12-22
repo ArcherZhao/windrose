@@ -6,7 +6,8 @@ import { RequestError } from "../server/request-error.ts";
 import type { DreamingConfig } from "./config.ts";
 import { autoApprovalComparisonsCurrent, autoApprovalContent, eligibleAutoApproval, isAutoApprovalRecord,
   sameAutoRevisionMetadata } from "./dream-auto-approve.ts";
-import { reviewDreamProposal, reviewContentKey, sameReviewContent, type DreamReview, type ReadyReview } from "./dream-review.ts";
+import { presentReview, reviewDreamProposal, reviewContentKey, reviewReasons, sameReviewContent, type DreamReview,
+  type ReadyReview } from "./dream-review.ts";
 import { Dreamer, dreamRetryInterval, type DreamProposal, type DreamSourceEvidence } from "./dreamer.ts";
 import { isDreamingConfigurationError, isRetryableDreamingError, type requestDream } from "./dreamer-runner.ts";
 import { listMemoryDirectories, listMemoryFiles, memoryPath, memoryReadByteLimit, readMemoryFile, readMemoryMarkdownHeader } from "./fs-store.ts";
@@ -706,16 +707,16 @@ export class MemoryWriteService {
       const decision = decisions.get(item.proposalId);
       if (!decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && isTasteProposal(item.proposalId)) {
         return { ...item, decision, review: {
-          status: "ready" as const, recommendation: "defer" as const, riskTier: "high" as const,
-          reason: "请核对提案直接引用的用户纠偏指令，确认它表达了可复用的项目偏好。",
+          status: "ready" as const, recommendation: "confirm" as const, riskTier: "high" as const,
+          reason: reviewReasons.taste,
           createdAt: item.createdAt,
         } };
       }
       if (decision || item.sourceWorkstationUuid !== this.options.identity.workstationUuid || !reviewer) return { ...item, decision };
       if (!reviewer.resolveProject(item.evidenceRefs, item.projectKey, cache)) {
         return { ...item, decision, review: {
-          status: "ready" as const, recommendation: "defer" as const, riskTier: "high" as const,
-          reason: "部分证据不可读取或无法确认与提案属于同一项目。",
+          status: "ready" as const, recommendation: "check" as const, riskTier: "high" as const,
+          reason: reviewReasons.unverifiedEvidence,
           createdAt: item.createdAt,
         } };
       }
@@ -723,7 +724,7 @@ export class MemoryWriteService {
       if (!saved || saved.status === "pending") return { ...item, decision, review: { status: "pending" as const } };
       if (saved.status === "unavailable") return { ...item, decision, review: saved };
       const { autoUpgrade: _autoUpgrade, autoRevision: _autoRevision, ...review } = saved;
-      return { ...item, decision, review };
+      return { ...item, decision, review: presentReview(review, item.kind) };
     }) };
   }
 

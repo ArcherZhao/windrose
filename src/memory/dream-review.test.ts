@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { reviewDreamProposal, sameReviewContent } from "./dream-review.ts";
+import { presentReview, reviewDreamProposal, reviewReasons, sameReviewContent } from "./dream-review.ts";
 import { parseMemoryMarkdown } from "./markdown-store.ts";
 
 const ref = "wr://00000000-0000-4000-8000-000000000001/result/test#chars=0-6";
@@ -58,4 +58,57 @@ test("Dreaming 审核保留发给模型的全部对照条目和版本", async t 
   assert.deepEqual(review.compared, [{
     id: comparison.id, title: comparison.title, path: comparison.path, etag: comparison.etag,
   }]);
+});
+
+test("旧审核建议的暂缓按下一步操作换算，拿不准的不突出任何操作，并只去掉对照集为空的套话", () => {
+  const stored = (recommendation: "approve" | "revise" | "defer", reason: string) =>
+    ({ status: "ready" as const, recommendation, reason, createdAt: "2026-12-22T00:00:00.000Z" });
+  assert.deepEqual(
+    [
+      presentReview(stored("defer", "现有证据为工具交付结果，请核对原始决策或偏好确认。"), "decision"),
+      presentReview(stored("defer", "部分证据不可读取或无法确认与提案属于同一项目。"), "fact"),
+      presentReview(stored("defer", "同项目已有类型、标题和正文都相同的记忆。"), "fact"),
+      presentReview(stored("defer", "证据不足以形成持久规则。所给对照集为空。"), "pitfall"),
+      presentReview(stored("defer", "与已有条目存在冲突，需核实。"), "fact"),
+    ].map(({ recommendation, reason }) => [recommendation, reason]),
+    [
+      ["confirm", reviewReasons.ownerConfirmation("decision")],
+      ["check", reviewReasons.unverifiedEvidence],
+      ["reject", reviewReasons.duplicate],
+      ["check", "证据不足以形成持久规则。"],
+      ["check", "与已有条目存在冲突，需核实。"],
+    ]);
+  assert.equal(presentReview(stored("revise", "应明确范围。其余结论有证据支持；所给比较集中没有相关记忆。"), "fact").reason,
+    "应明确范围。其余结论有证据支持。");
+  assert.equal(presentReview(stored("revise", "范围不明确。所供对照集为空，无法判断其他记忆的重叠。"), "fact").reason, "范围不明确。");
+  assert.equal(presentReview(stored("approve", "证据充分。对照集为空，可以直接批准。"), "fact").reason, "证据充分。可以直接批准。");
+  assert.equal(presentReview(stored("approve", "所给对照集为空。"), "fact").reason, "所给对照集为空。");
+});
+
+test("Dreaming 审核把决策和偏好交给本人确认，证据读不全时不给建议，模型旧式暂缓不突出任何操作", async t => {
+  const decision = parseMemoryMarkdown("projects/git~example~a1a1a1a1a1a1/decisions/choice.md",
+    `---\nid: choice\nkind: decision\nevidence_refs: ["${ref}"]\n---\n# 采用方案甲\n\n本项目采用方案甲。\n`);
+  const config = (port: number) => ({
+    enabled: true, idleMinutes: 1, provider: "openai-compatible" as const,
+    baseUrl: `http://127.0.0.1:${port}/v1`, model: "fixture", requestTimeoutMs: 5000, maxOutputTokens: 8192,
+    apiKeyEnv: "WINDROSE_TEST_REVIEW_KEY",
+  });
+  const owner = await reviewDreamProposal(config(1), decision, [{ ref, text: "采用方案甲" }], [], t.signal);
+  assert.deepEqual([owner.recommendation, owner.reason], ["confirm", reviewReasons.ownerConfirmation("decision")]);
+  const unreadable = await reviewDreamProposal(config(1), decision, [], [], t.signal);
+  assert.deepEqual([unreadable.recommendation, unreadable.reason], ["check", reviewReasons.unverifiedEvidence]);
+
+  const provider = createServer((_request, response) => {
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({
+      recommendation: "defer", reason: "只是某次验收的状态，驳回即可。",
+    }) } }] }));
+  });
+  await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => provider.close(error => error ? reject(error) : resolve())));
+  const address = provider.address();
+  assert.ok(address && typeof address === "object");
+  const review = await reviewDreamProposal(config(address.port), fact("snapshot", "本轮验收通过"),
+    [{ ref, text: "本轮验收通过" }], [], t.signal);
+  assert.equal(review.recommendation, "check");
 });
