@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 
 import { dispatchStageLabel, pendingTaskApproval } from "./dispatch-feedback-state.js";
+import { resolveApprovalTarget } from "./approval-target.js";
 
 export function createDispatchFeedback() {
   let snapshot = new Map();
@@ -52,7 +53,33 @@ export function createDispatchFeedback() {
   };
 }
 
-export function TaskApprovalReminder({ store, taskId, assignments, allowed, publicHref, taskHref, onOpen }) {
+function RemoteApprovalLink({ workstation, workstationUuid, taskId, pending, selectableWorkstations }) {
+  const [resolution, setResolution] = useState(null);
+  const [retry, requestRetry] = useState(0);
+  const resolve = useEffectEvent(signal => resolveApprovalTarget({
+    workstation, workstationUuid, taskId, assignmentId: pending.assignmentId,
+    requestId: pending.requestId, locator: pending.locator, expiresAt: pending.expiresAt,
+    selectableWorkstations, signal,
+  }));
+  useEffect(() => {
+    const controller = new AbortController();
+    setResolution(null);
+    void resolve(controller.signal).then(href => {
+      if (!controller.signal.aborted) setResolution({ href });
+    }, error => {
+      if (!controller.signal.aborted) setResolution({ error: error.message });
+    });
+    return () => controller.abort();
+  }, [retry]);
+  if (resolution?.href) return <a className="quiet" href={resolution.href} target="_blank" rel="noopener noreferrer">处理审批</a>;
+  if (resolution?.error) return <>
+    <span role="status">{resolution.error}</span>
+    <button type="button" className="quiet" onClick={() => requestRetry(value => value + 1)}>重试定位审批</button>
+  </>;
+  return <span role="status">正在定位审批入口…</span>;
+}
+
+export function TaskApprovalReminder({ store, taskId, assignments, allowed, workstation, workstationUuid, selectableWorkstations, taskHref, onOpen }) {
   const feedback = useSyncExternalStore(store.subscribeSnapshot, store.getSnapshot);
   const [, checkExpiry] = useState(0);
   const pending = pendingTaskApproval(feedback, taskId, assignments);
@@ -63,15 +90,20 @@ export function TaskApprovalReminder({ store, taskId, assignments, allowed, publ
     return () => clearTimeout(timeout);
   }, [deadline]);
   if (!pending) return null;
-  const { count, assignmentId, expiresAt } = pending;
+  const { count, assignmentId, expiresAt, requestId, locator } = pending;
+  const directory = (selectableWorkstations ?? []).map(entry => [
+    entry.workstation.homePath, entry.workstation.targetBinding, entry.workstation.shareOrigin,
+  ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const targetKey = JSON.stringify([workstation.storageKey(""), workstationUuid, taskId, assignmentId, expiresAt,
+    requestId, locator, directory]);
   return <div className="notice task-approval-reminder" aria-label="待审批提醒">
     <div role="status">
       <strong>{count} 项待审批</strong>
       <span> · 最近截止 <time dateTime={expiresAt}>{new Date(expiresAt).toLocaleTimeString()}</time></span>
-      {!allowed && <span> · 请在已认证远程工作台处理</span>}
     </div>
-    {allowed ? <a className="quiet" href={taskHref(assignmentId)} onClick={event => onOpen(event, assignmentId)}>查看审批</a>
-      : publicHref && <a className="quiet" href={publicHref(assignmentId)}>前往远程工作台</a>}
+    {allowed && requestId ? <a className="quiet" href={taskHref(assignmentId, requestId)}
+      onClick={event => onOpen(event, assignmentId, requestId)}>处理审批</a>
+      : <RemoteApprovalLink key={targetKey} {...{ workstation, workstationUuid, taskId, pending, selectableWorkstations }} />}
   </div>;
 }
 
@@ -213,7 +245,8 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
           <button type="button" disabled={phase !== "ready" || !canAnswer}
             onClick={() => void answer({ decision: "cancel" })}>取消请求</button>
         </>}
-      </div> : publicHref && <a href={publicHref}>前往已认证入口处理</a>}
+      </div> : publicHref && !feedback.stale && !feedback.stopRequested && remaining > 0 &&
+        <a href={publicHref} target="_blank" rel="noopener noreferrer">处理审批</a>}
   </section>;
 }
 
@@ -222,10 +255,13 @@ export function DispatchApproval({ store, taskId, assignmentId, running, request
   const approvals = running && !feedback?.stopRequested && feedback
     ? feedback.approvals ?? (feedback.approval ? [feedback.approval] : []) : [];
   const requests = requested ? approvals.filter(item => item.requestId === requested) : approvals;
-  const ended = requested && (!running || feedback && !feedback.stale && !requests.length);
-  if (!ended && !requests.length) return null;
+  const unavailable = requested && running && feedback && !feedback.stale && !requests.length &&
+    !allowed && !publicHref && feedback.approvalPending;
+  const ended = requested && !unavailable && (!running || feedback && !feedback.stale && !requests.length);
+  if (!ended && !unavailable && !requests.length) return null;
   return <div className="dispatch-approvals" id={`approvals-${assignmentId}`}>
     {ended && <p className="notice" role="status">链接中的审批请求已结束。</p>}
+    {unavailable && <p className="notice" role="status">请在已认证远程工作台核对原审批请求。</p>}
     {requests.map(approval => <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}
       publicHref={publicHref?.(approval.requestId)} />)}
   </div>;

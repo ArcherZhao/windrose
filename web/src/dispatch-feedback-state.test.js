@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { dispatchStageLabel, pendingTaskApproval, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
+import { approvalLinkState, dispatchStageLabel, pendingTaskApproval, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -196,6 +196,7 @@ test("任务审批提醒选取最近截止，兼容旧服务并忽略过期、�
   const next = pendingTaskApproval(entries, "current", assignments, second.receivedAt + 59_001);
   assert.equal(next.assignmentId, "first");
   assert.equal(next.count, 1);
+  assert.equal(next.requestId, "old");
   assert.equal(pendingTaskApproval(entries, "other", assignments, now), undefined);
   assert.equal(pendingTaskApproval(new Map([
     ["first", { ...first, stale: true }], ["second", { ...second, stopRequested: true }],
@@ -218,4 +219,33 @@ test("同一派发的完整审批列表逐条过期，剩余审批继续提醒",
   const after = pendingTaskApproval(entries, "current", assignments, before.deadline + 1);
   assert.equal(after.count, 1);
   assert.equal(after.expiresAt, approvals[1].expiresAt);
+  assert.equal(before.requestId, "one");
+  assert.equal(after.requestId, "two");
+});
+
+
+test("本机审批截止时间相等时仍按定位标识区别新旧请求", () => {
+  const summary = { count: 1, expiresAt: "2026-11-27T01:05:00Z", locator: "old-locator" };
+  const initial = reconcileDispatchFeedback(null, "current", { ...live, approvalPending: summary });
+  const current = reconcileDispatchFeedback(initial, "current", { ...live,
+    approvalPending: { ...summary, locator: "new-locator" } });
+  assert.notEqual(current, initial);
+  const pending = pendingTaskApproval(new Map([["first", current]]), "current",
+    [{ assignmentId: "first", state: "running" }], current.receivedAt);
+  assert.equal(pending.locator, "new-locator");
+  assert.equal(pending.requestId, undefined);
+});
+
+test("审批链接仅允许指定工作机、任务和派发的原请求通过", () => {
+  const link = { workstationUuid: "target", taskId: "current", assignmentId: "first", requestId: "original" };
+  const assignments = [{ assignmentId: "first", state: "running" }, { assignmentId: "second", state: "running" }];
+  assert.deepEqual(approvalLinkState(null, "current", "target", assignments), { status: "none" });
+  assert.deepEqual(approvalLinkState(link, "current", "target", assignments), { status: "selected", assignmentId: "first", requestId: "original" });
+  assert.deepEqual(approvalLinkState(link, "current", undefined, assignments), { status: "loading" });
+  assert.deepEqual(approvalLinkState(link, "current", "target", undefined), { status: "loading" });
+  assert.deepEqual(approvalLinkState({ invalid: true }, "current", "target", assignments), { status: "invalid" });
+  assert.deepEqual(approvalLinkState(link, "other", "target", assignments), { status: "invalid" });
+  assert.deepEqual(approvalLinkState(link, "current", "other", assignments), { status: "invalid" });
+  assert.deepEqual(approvalLinkState(link, "current", "target", assignments.slice(1)), { status: "ended" });
+  assert.deepEqual(approvalLinkState(link, "current", "target", [{ assignmentId: "first", state: "succeeded" }]), { status: "ended" });
 });

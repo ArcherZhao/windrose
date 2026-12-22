@@ -1317,9 +1317,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (current.stopRequested || !current.approvals) return [];
       return Array.from(current.approvals.values()).filter(approval => approval.active()).map(approval => {
         const { requestId, requestedAt, expiresAt } = approval.notice;
-        const { projectId, toolId, objective, childKey } = approval;
+        const { projectId, toolId, objective, childKey, locator } = approval;
         const childTitle = childKey && current.subagents?.find(item => item.childKey === childKey)?.title;
-        return { taskId: current.taskId, assignmentId: current.assignmentId, requestId, projectId, toolId, objective,
+        return { taskId: current.taskId, assignmentId: current.assignmentId, requestId, locator, projectId, toolId, objective,
           ...(childKey ? { childKey, childTitle } : {}), requestedAt, expiresAt,
           projectName: projectNames.get(projectId) ?? projectId, toolName: toolNames.get(toolId) ?? toolId };
       });

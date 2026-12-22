@@ -31,10 +31,13 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
   const storagePrefix = targetBinding ? `windrose.relay.${instanceId}.${targetBinding}.`
     : instanceId ? `windrose.instance.${instanceId}.` : "windrose.";
 
-  function taskLink(id, anchor = "", approvalId) {
+  function taskLink(id, anchor = "", approvalId, workstationUuid) {
     if (!id) return homePath;
     const hash = anchor ? "#" + encodeURIComponent(anchor) : "";
-    const approval = approvalId ? "&approval=" + encodeURIComponent(approvalId) : "";
+    const assignmentId = /^assignment-(.+)$/.exec(anchor)?.[1];
+    const approval = approvalId ? "&approval=" + encodeURIComponent(approvalId) +
+      (assignmentId ? "&assignment=" + encodeURIComponent(assignmentId) : "") +
+      (workstationUuid ? "&workstation=" + encodeURIComponent(workstationUuid) : "") : "";
     return homePath + "?task=" + encodeURIComponent(id) + approval + hash;
   }
 
@@ -47,8 +50,8 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
     toolsLink: homePath + "?tools",
     memoryLink: homePath + "?memory",
     taskLink,
-    shareTaskLink(id, anchor, currentOrigin, approvalId) {
-      return new URL(taskLink(id, anchor, approvalId), shareOrigin ?? currentOrigin).href;
+    shareTaskLink(id, anchor, currentOrigin, approvalId, workstationUuid) {
+      return new URL(taskLink(id, anchor, approvalId, workstationUuid), shareOrigin ?? currentOrigin).href;
     },
     storageKey(key) {
       return storagePrefix + key;

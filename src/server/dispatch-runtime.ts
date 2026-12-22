@@ -456,9 +456,9 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
     : {};
   const pending = stopRequested ? [] : [...current.approvals?.values() ?? []].filter(request => request.active());
   // Local clients can show a deadline without receiving approval IDs, commands or options.
-  const approvalPending = pending.length ? {
-    count: pending.length,
-    expiresAt: new Date(Math.min(...pending.map(request => request.expiresAt))).toISOString(),
+  const nearest = pending.length ? pending.reduce((a, b) => a.expiresAt <= b.expiresAt ? a : b) : undefined;
+  const approvalPending = nearest ? {
+    count: pending.length, expiresAt: nearest.notice.expiresAt, locator: nearest.locator,
   } : undefined;
   const approvals = includeApproval ? pending.map(({ notice, childKey }) => ({ ...notice, ...childLabel(childKey) })) : [];
   const elicitations = !stopRequested ? [...current.elicitations?.values() ?? []]

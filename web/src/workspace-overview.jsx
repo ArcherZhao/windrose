@@ -305,12 +305,17 @@ function useSnapshots({ workstations, active, chooserActive, overviewRefreshes, 
   return { status, paging, pageErrors, loadMore, retryConnection };
 }
 
-function TaskLink({ workstation, item, anchor, query, approvalId, taskHref, open, children }) {
-  const href = taskHref?.(workstation.key, item.taskId, anchor, approvalId);
+function TaskLink({ workstation, item, anchor, query, approval, taskHref, open, children }) {
+  const scope = workstation.workstation;
+  if (approval && scope.targetBinding) {
+    const href = scope.shareTaskLink(item.taskId, anchor.slice(1), scope.shareOrigin, approval.requestId, approval.workstationUuid);
+    return <a className="overview-task-link" href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
+  }
+  const href = taskHref?.(workstation.key, item.taskId, anchor, approval);
   function follow(event) {
     if (href && (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
     if (href) event.preventDefault();
-    open(event.currentTarget, workstation.key, item.taskId, anchor, query, item, approvalId);
+    open(event.currentTarget, workstation.key, item.taskId, anchor, query, item, approval);
   }
   const props = { className: "overview-task-link", onClick: follow };
   return href ? <a href={href} {...props}>{children}</a> : <button type="button" {...props}>{children}</button>;
@@ -570,7 +575,7 @@ export function WorkspaceOverview({
     return snapshot.pendingApprovals.flatMap(item => {
       const deadline = record.observedAt + Date.parse(item.expiresAt) - serverTime;
       return typeof item.requestId === "string" && typeof item.assignmentId === "string" && typeof item.taskId === "string" &&
-        deadline > performance.now() ? [{ workstation, item, deadline }] : [];
+        deadline > performance.now() ? [{ workstation, item, deadline, workstationUuid: snapshot.workstationUuid }] : [];
     });
   }).sort((left, right) => left.deadline - right.deadline) : [];
   const approvalDeadline = approvals[0]?.deadline;
@@ -630,9 +635,9 @@ export function WorkspaceOverview({
     }
   }, [active, searchFocus]);
 
-  const open = useCallback((trigger, key, taskId, anchor, match, item, approvalId) => {
+  const open = useCallback((trigger, key, taskId, anchor, match, item, approval) => {
     focusReturned.current = { href: trigger.getAttribute("href") };
-    onOpenTask(key, taskId, anchor, match, item, approvalId);
+    onOpenTask(key, taskId, anchor, match, item, approval);
   }, [onOpenTask]);
 
   function submitSearch(event) {
@@ -785,12 +790,13 @@ export function WorkspaceOverview({
       {scoped.some(machine => !status.has(machine.key)) && <p className="muted" role="status">正在读取工作机任务…</p>}
       {approvals.length > 0 && <section className="overview-section" aria-label="待审批">
         <h2>待审批</h2>
-        <ul className="overview-list">{approvals.map(({ workstation, item }) => <li className="overview-task"
+        <ul className="overview-list">{approvals.map(({ workstation, item, workstationUuid }) => <li className="overview-task"
           key={JSON.stringify([workstation.key, item.assignmentId, item.requestId])}>
-          <TaskLink {...{ workstation, item, open, taskHref }} anchor={`#assignment-${item.assignmentId}`} approvalId={item.requestId}>
+          <TaskLink {...{ workstation, item, open, taskHref }} anchor={`#assignment-${item.assignmentId}`}
+            approval={{ requestId: item.requestId, workstationUuid }}>
             <StatusIcon state="needs_check" />
             <strong className="overview-task-title">{item.objective ?? "等待工具审批"}</strong>
-            <span className="overview-task-state">查看审批</span>
+            <span className="overview-task-state">处理审批</span>
             <span className="muted overview-task-meta">{workstation.name} · 截止 <RowTime value={item.expiresAt} currentDay={currentDay} /></span>
           </TaskLink>
         </li>)}</ul>

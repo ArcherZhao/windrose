@@ -10,6 +10,8 @@ import { ArchivedTasks } from "./archived-tasks.jsx";
 import { forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
+import { parseApprovalLink } from "./approval-link.js";
+import { approvalLinkState } from "./dispatch-feedback-state.js";
 import { conversationGroups } from "./conversation-layout.js";
 import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 import { ProjectManager } from "./project-manager.jsx";
@@ -45,8 +47,12 @@ const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 const requestTransportError = /^(?:failed to fetch|load failed|networkerror[^。]*)/i;
 
 function approvalFromLocation() {
-  const approval = new URLSearchParams(location.search).get("approval");
-  return approval && uuidPattern.test(approval) ? approval : null;
+  return parseApprovalLink(new URL(location.href));
+}
+
+function anchorFromLocation() {
+  const approval = approvalFromLocation();
+  return approval && !approval.invalid ? `assignment-${approval.assignmentId}` : activeAnchor();
 }
 
 function taskFromLocation() {
@@ -252,7 +258,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const pendingFeedback = useRef(null);
   const [taskError, setTaskError] = useState(null);
   const [transientSource, showTransientSource] = useState(() => client.dispatchSources.get(taskId));
-  const [selectedAnchor, setSelectedAnchor] = useState(activeAnchor);
+  const [selectedAnchor, setSelectedAnchor] = useState(anchorFromLocation);
   const [selectedApproval, setSelectedApproval] = useState(approvalFromLocation);
   const [evidenceAssignment, setEvidenceAssignment] = useState(null);
   const [evidenceMessage, setEvidenceMessage] = useState("");
@@ -521,11 +527,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
   }
 
-  function openTaskApproval(event, assignmentId) {
+  function openTaskApproval(event, assignmentId, requestId) {
     if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    if (!isCurrent()) return;
-    navigate(taskId, false, `assignment-${assignmentId}`);
+    if (!isCurrent() || !requestId) return;
+    const anchor = `assignment-${assignmentId}`;
+    const href = taskLink(taskId, anchor, requestId, bootstrap?.workstationUuid);
+    if (documentUrl() !== href) pushUrl(href);
+    setSelectedAnchor(anchor);
+    setSelectedApproval({ taskId, assignmentId, requestId, workstationUuid: bootstrap?.workstationUuid });
+    revealAnchor(taskId, anchor);
+    wakeTaskPoll.current?.();
     requestAnimationFrame(() => {
       const target = document.getElementById(`approvals-${assignmentId}`);
       if (currentTaskId.current === taskId && workspaceScroll.current?.contains(target)) {
@@ -637,12 +649,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
     if (scrolledTaskId.current !== task.taskId) {
       scrolledTaskId.current = task.taskId;
-      const anchor = activeAnchor();
+      const anchor = anchorFromLocation();
       if (anchor) pendingAnchor.current = { taskId: task.taskId, anchor };
       else scroller.scrollTop = scroller.scrollHeight;
     }
     const pending = pendingAnchor.current;
-    if (pending?.taskId === task.taskId && location.hash === `#${encodeURIComponent(pending.anchor)}`) {
+    if (pending?.taskId === task.taskId && anchorFromLocation() === pending.anchor) {
       const target = document.getElementById(pending.anchor);
       if (target && scroller.contains(target) && !target.closest("[data-body-pending]")) {
         pendingAnchor.current = null;
@@ -715,7 +727,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         workspaceView() === "workstation") {
         focusNewTaskAfterRoute();
       }
-      const anchor = activeAnchor();
+      const anchor = anchorFromLocation();
       setSelectedAnchor(anchor);
       setSelectedApproval(approvalFromLocation());
       if (id && anchor) revealAnchor(id, anchor);
@@ -1292,6 +1304,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, [showComposer, taskId]);
   const showAcceptance = acceptance && acceptance.visit === routeVisitSnapshot && acceptance.url === routeVisitSnapshot.url;
   const currentTaskError = taskError?.taskId === taskId ? taskError : null;
+  const approvalScope = approvalLinkState(selectedApproval, taskId, bootstrap?.workstationUuid, task?.assignments);
   const dispatchMessage = message && message.replace(requestTransportError,
     message.includes("请求已暂存") ? "未收到派发回执" : "派发请求失败");
   const cancelNotice = cancelMessage.replace(requestTransportError, "操作请求失败");
@@ -1327,7 +1340,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <p>请检查本机 ECS 连接配置。</p>
         </WorkspaceNotice>
       : <WorkspaceNotice tone="error" title="登录会话已失效" action={
-          <a className="quiet" href={memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>} />
+          <a className="quiet" href={selectedApproval ? documentUrl() : memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>} />
       : connectionError && <WorkspaceNotice tone="error" title={connectionError.status === 429 ? "工作机请求繁忙" : "连接中断"}
           action={<button type="button" className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>}>
           <p>{connectionError.message}</p>
@@ -1499,8 +1512,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     selectionFor={selectionFor}
     busy={disableForms || taskArchived} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}
-    approvalConnection={!connectionBlocked} approvalsAvailable={bootstrap?.toolApprovals === true}
-    requestedApproval={selectedAnchor === `assignment-${item.assignmentId}` ? selectedApproval : null}
+    approvalConnection={!connectionBlocked && (approvalScope.status === "none" ||
+      approvalScope.status === "selected" && approvalScope.assignmentId === item.assignmentId)}
+    approvalsAvailable={bootstrap?.toolApprovals === true}
+    requestedApproval={approvalScope.status === "selected" && approvalScope.assignmentId === item.assignmentId
+      ? approvalScope.requestId : null}
     onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
     onCancel={cancelAssignment}
     onStop={assignmentStopping && (item.state !== "needs_check" || bootstrap?.capabilities?.assignmentRecovery === true)
@@ -1596,8 +1612,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             {visible && task && !connectionBlocked && !connectionError && !currentTaskError &&
               <TaskApprovalReminder store={feedbackStore} taskId={taskId} assignments={task.assignments}
                 allowed={bootstrap?.toolApprovals === true && !workstation.targetBinding}
-                taskHref={id => taskLink(taskId, `assignment-${id}`)} onOpen={openTaskApproval}
-                publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${id}`, location.origin) : undefined} />}
+                {...{ workstation, selectableWorkstations }} workstationUuid={bootstrap?.workstationUuid}
+                taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
+            {visible && selectedApproval && (approvalScope.status === "invalid" || approvalScope.status === "ended" || currentTaskError?.missing) &&
+              <div className="notice task-approval-reminder" role="status">
+                {approvalScope.status === "invalid" ? "审批链接无效或已失效。" : "链接中的审批请求已结束。"}
+              </div>}
           </div>
           <WorkspaceToastAnchor visible={visible} hasNotices={hasWorkspaceNotices}>{workspaceNotices}</WorkspaceToastAnchor>
         </header>

@@ -22,7 +22,17 @@ test("approval notification retains the original request throughout launch", asy
   const request = "12345678-abcd-4abc-babc-123456789013";
   const assignment = "12345678-abcd-4abc-babc-123456789014";
   const target = `/w/mac/?task=${task}&approval=${request}#assignment-${assignment}`;
-  assert.equal(launchUrl(target, origin).href, origin + target);
+  const durableTarget = `/w/mac/?task=${task}&approval=${request}&assignment=${assignment}`;
+  const durableLink = durableTarget + `#assignment-${assignment}`;
+  const workstation = "12345678-abcd-4abc-babc-123456789015";
+  assert.equal(launchUrl(target, origin).href, origin + durableLink);
+  assert.equal(launchUrl(durableTarget, origin).href, origin + durableLink);
+  assert.equal(launchUrl(durableTarget + `&workstation=${workstation}`, origin).href,
+    origin + durableTarget + `&workstation=${workstation}#assignment-${assignment}`);
+  assert.equal(launchUrl(durableTarget + `#assignment-${request}`, origin), null);
+  assert.equal(launchUrl(durableTarget + `&approval=${request}`, origin), null);
+  assert.equal(launchUrl(target.split("#")[0], origin), null);
+  assert.equal(launchUrl(`/w/mac/?task=${task}&assignment=${assignment}`, origin), null);
   assert.equal(launchUrl(target.replace("#assignment-", "#result-"), origin), null);
   assert.equal(launchUrl(target.replace(`approval=${request}`, "approval=bad"), origin), null);
 
@@ -53,7 +63,7 @@ test("approval notification retains the original request throughout launch", asy
   handlers.get("notificationclick")[0]({ waitUntil,
     notification: { data: notifications[0].options.data, close() {} } });
   await done;
-  assert.deepEqual(opened, [origin + target]);
+  assert.deepEqual(opened, [origin + durableLink]);
   const expiresAt = Date.now() + 300_000;
   handlers.get("push")[0]({ waitUntil, data: { json: () => ({ type: "approval", eventId: "active",
     taskId: task, assignmentId: assignment, requestId: request, expiresAt }) } });

@@ -163,7 +163,10 @@ async function openDispatch(data) {
     return;
   }
   url.searchParams.set("task", data.taskId);
-  if (data.requestId) url.searchParams.set("approval", data.requestId);
+  if (data.requestId) {
+    url.searchParams.set("approval", data.requestId);
+    url.searchParams.set("assignment", data.assignmentId);
+  }
   url.hash = `assignment-${data.assignmentId}`;
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const matching = windows.find(client => client.url === url.href);

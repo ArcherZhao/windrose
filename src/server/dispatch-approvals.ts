@@ -26,7 +26,9 @@ export function createDispatchApproval(details: ToolApproval, signal: AbortSigna
   function settle(decision: ApprovalDecision) { finish(decision); }
   function cancel() { settle("cancel"); }
 
-  return { notice, expiresAt, promise, settle, active: () => !finished && !signal.aborted && Date.now() < expiresAt };
+  // Match a local reminder against the authenticated overview. Only requestId can settle it.
+  return { notice, locator: randomUUID(), expiresAt, promise, settle,
+    active: () => !finished && !signal.aborted && Date.now() < expiresAt };
 }
 
 export function createDispatchElicitation(details: ToolElicitation, signal: AbortSignal, onFinish: () => void) {

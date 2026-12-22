@@ -109,3 +109,17 @@ test("公网目录将每个实例绑定到独立工作台路径", () => {
   assert.throws(() => publicWorkstationEntries({ instances: [{ id: "../pc", name: "错误目标" }] }), /无效目标/);
   assert.throws(() => publicWorkstationEntries({ configured: false }), /响应无效/);
 });
+
+
+test("审批链接在查询中保留派发 ID 和可选工作机 UUID", () => {
+  const task = "12345678-abcd-4abc-babc-123456789012";
+  const request = "12345678-abcd-4abc-babc-123456789013";
+  const assignment = "12345678-abcd-4abc-babc-123456789014";
+  const workstation = "12345678-abcd-4abc-babc-123456789015";
+  const scope = workstationScope("/w/pc/", { targetBinding: "a".repeat(64), shareOrigin: "https://ecs.example" });
+  const target = `/w/pc/?task=${task}&approval=${request}&assignment=${assignment}`;
+  assert.equal(scope.taskLink(task, `assignment-${assignment}`, request),
+    target + `#assignment-${assignment}`);
+  assert.equal(scope.shareTaskLink(task, `assignment-${assignment}`, "http://localhost", request, workstation),
+    `https://ecs.example${target}&workstation=${workstation}#assignment-${assignment}`);
+});

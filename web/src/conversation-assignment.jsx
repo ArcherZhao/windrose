@@ -105,7 +105,7 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onFo
         {approvalConnection && (approvalsAvailable || requestedApproval || workstation.targetBinding && executionActive) && <DispatchApproval
           store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive} requested={requestedApproval}
           api={api} allowed={approvalsAvailable && !workstation.targetBinding} onUpdate={onApprovalUpdate}
-          publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${item.assignmentId}`, location.origin, id) : undefined} />}
+          publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${item.assignmentId}`, location.origin, id, workstationUuid) : undefined} />}
         {executionActive && <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           running={executionActive} api={api} onUpdate={onApprovalUpdate} />}
         <SubagentTree store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}

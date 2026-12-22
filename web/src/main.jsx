@@ -30,6 +30,7 @@ import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyF
   SidebarFilterProvider, SidebarTaskFilter, workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
 import { WorkspaceNotice } from "./workspace-notice.jsx";
+import { parseApprovalLink } from "./approval-link.js";
 
 // Keep row handlers stable while reading the latest committed permissions and task state.
 function useCommittedCallback(callback) {
@@ -76,11 +77,15 @@ function launchUrl(value) {
   if (url.origin !== location.origin || url.username || url.password ||
       (url.pathname !== "/" && !/^\/w\/[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?\/$/.test(url.pathname))) return null;
   const task = url.searchParams.get("task");
-  const approval = url.searchParams.get("approval");
+  const approval = parseApprovalLink(url);
   if (task !== null && !uuidPattern.test(task)) return null;
   if (url.hash && !/^#(?:result|assignment)-[a-zA-Z0-9-]+$/.test(url.hash)) return null;
-  if (approval !== null && (!task || !uuidPattern.test(approval) || !url.hash.startsWith("#assignment-"))) return null;
-  if ([...url.searchParams.keys()].some(key => !["task", "tools", "history", "new", "import", "approval"].includes(key))) return null;
+  if (approval?.invalid) return null;
+  if ([...url.searchParams.keys()].some(key => !["task", "tools", "history", "new", "import", "approval", "assignment", "workstation"].includes(key))) return null;
+  if (approval) {
+    url.searchParams.set("assignment", approval.assignmentId);
+    url.hash = `assignment-${approval.assignmentId}`;
+  }
   return url;
 }
 
@@ -616,16 +621,18 @@ export function Workspace() {
     focusSearch(value => value + 1);
   }
 
-  const taskHref = useCallback((key, taskId, anchor, approvalId) =>
-    workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""), approvalId) ?? overviewLink,
+  const taskHref = useCallback((key, taskId, anchor, approval) =>
+    workstations.find(entry => entry.key === key)?.workstation.taskLink(taskId, anchor?.replace(/^#/, ""),
+      approval?.requestId, approval?.workstationUuid) ?? overviewLink,
   [workstations]);
 
-  const openOverviewTask = useCommittedCallback((key, taskId, hash, query, item, approvalId) => {
+  const openOverviewTask = useCommittedCallback((key, taskId, hash, query, item, approval) => {
     const entry = workstations.find(item => item.key === key);
     if (!entry) return;
     entry.taskStatuses.dismiss(item);
     const anchor = hash?.replace(/^#/, "") || "";
-    switchTo(entry, entry.workstation.taskLink(taskId, anchor, approvalId), anchor && query ? { taskId, anchor, query } : null);
+    switchTo(entry, entry.workstation.taskLink(taskId, anchor, approval?.requestId, approval?.workstationUuid),
+      anchor && query ? { taskId, anchor, query } : null);
   });
 
   function canOpenNewTask(entry) {

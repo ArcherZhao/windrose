@@ -48,7 +48,8 @@ function currentApproval(value) {
 function currentApprovalPending(value) {
   if (!value || !Number.isSafeInteger(value.count) || value.count < 1 ||
     typeof value.expiresAt !== "string" || !Number.isFinite(Date.parse(value.expiresAt))) return;
-  return { count: value.count, expiresAt: value.expiresAt };
+  return { count: value.count, expiresAt: value.expiresAt,
+    ...(typeof value.locator === "string" ? { locator: value.locator } : {}) };
 }
 
 export function pendingTaskApproval(feedbackByAssignment, taskId, assignments, now = performance.now()) {
@@ -60,16 +61,28 @@ export function pendingTaskApproval(feedbackByAssignment, taskId, assignments, n
     const deadlineFor = expiresAt => feedback.receivedAt + (Date.parse(expiresAt) - Date.parse(feedback.serverTime));
     const detail = feedback.approvals ?? (feedback.approval ? [feedback.approval] : []);
     const pending = detail.length
-      ? detail.map(({ expiresAt }) => ({ count: 1, expiresAt }))
+      ? detail.map(({ expiresAt, requestId }) => ({ count: 1, expiresAt, requestId }))
       : feedback.approvalPending ? [feedback.approvalPending] : [];
     for (const item of pending) {
       const deadline = deadlineFor(item.expiresAt);
       if (!(deadline > now)) continue;
       count += item.count;
-      if (!nearest || deadline < nearest.deadline) nearest = { assignmentId, expiresAt: item.expiresAt, deadline };
+      if (!nearest || deadline < nearest.deadline) nearest = { assignmentId, expiresAt: item.expiresAt, deadline,
+        ...(item.requestId ? { requestId: item.requestId } : {}),
+        ...(item.locator ? { locator: item.locator } : {}) };
     }
   }
   return nearest && { ...nearest, count };
+}
+
+export function approvalLinkState(link, taskId, workstationUuid, assignments) {
+  if (!link) return { status: "none" };
+  if (link.invalid || link.taskId !== taskId ||
+      (link.workstationUuid && workstationUuid && link.workstationUuid !== workstationUuid)) return { status: "invalid" };
+  if ((link.workstationUuid && !workstationUuid) || !assignments) return { status: "loading" };
+  const assignment = assignments.find(item => item.assignmentId === link.assignmentId);
+  if (!assignment || !liveStates.has(assignment.state)) return { status: "ended" };
+  return { status: "selected", assignmentId: link.assignmentId, requestId: link.requestId };
 }
 
 function currentElicitation(value) {
