@@ -1,9 +1,20 @@
 import { homedir } from "node:os";
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
 
+const reasoningEfforts = ["none", "low", "medium", "high", "xhigh"] as const;
+type ReasoningEffort = typeof reasoningEfforts[number];
+
+function readReasoningEffort(value: unknown): ReasoningEffort | undefined {
+  if (value === undefined) return;
+  const effort = reasoningEfforts.find(option => option === value);
+  if (!effort) throw new Error("memory.dreaming.reasoningEffort 须为 " + reasoningEfforts.join("、"));
+  return effort;
+}
+
 export type DreamingConfig = {
   enabled: boolean; idleMinutes: number; provider: "openai" | "openai-compatible";
   baseUrl: string; model: string; apiKeyEnv: string; maxOutputTokens: number;
+  reasoningEffort?: ReasoningEffort; requestTimeoutMs: number;
   reviewProjectIds: string[];
   trajectoryTasteEnabled: boolean;
   trajectorySettleMinutes: number;
@@ -126,6 +137,8 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
       apiKeyEnv,
       maxOutputTokens: number(dreaming.maxOutputTokens, provider === "openai" ? 16_384 : 8_192, 1,
         Number.MAX_SAFE_INTEGER, "memory.dreaming.maxOutputTokens", true),
+      reasoningEffort: readReasoningEffort(dreaming.reasoningEffort),
+      requestTimeoutMs: number(dreaming.requestTimeoutMs, 180_000, 1_000, 1_800_000, "memory.dreaming.requestTimeoutMs", true),
       reviewProjectIds,
       trajectoryTasteEnabled: boolean(dreaming.trajectoryTasteEnabled, false, "memory.dreaming.trajectoryTasteEnabled"),
       trajectorySettleMinutes: number(dreaming.trajectorySettleMinutes, 30, 1, 1440, "memory.dreaming.trajectorySettleMinutes", true),

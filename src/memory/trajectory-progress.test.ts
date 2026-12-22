@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { Store } from "../server/store.ts";
 import { MemoryService } from "./service.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "./config.ts";
+import { Dreamer } from "./dreamer.ts";
 import { runTasteWindow } from "./trajectory-progress.ts";
 import type { TasteHooks, TasteTask } from "./trajectory-types.ts";
 import { MemoryWriteService } from "./write-service.ts";
@@ -219,6 +220,55 @@ test("达重试上限暂停，新版本可恢复，已删除任务不得重发",
   await f.run();
   assert.equal(f.state().status, "skipped");
   assert.equal(f.fetch.mock.callCount(), 1);
+});
+
+test("轨迹模型配置错误保留窗口和重试额度，配置修复后可重新提取", async t => {
+  const f = setup(t);
+  // A failed authorization is shared across windows, not a failure of this task.
+  f.fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 401 }));
+  await assert.rejects(f.run(), /HTTP 401/);
+  assert.equal(f.state().attempts, 0);
+  assert.equal(f.state().processed_revision, -1);
+  assert.equal(f.state().next_retry_at, null);
+  assert.equal(f.state().batch, null);
+  await f.run();
+  assert.equal(f.fetch.mock.callCount(), 2);
+  assert.equal(f.state().processed_revision, 1);
+});
+
+test("轨迹配置错误暂停后续后台模型调用，重启后继续同一窗口", async t => {
+  const f = setup(t);
+  const errors: unknown[] = [];
+  let checks = 0;
+  const options = {
+    db: f.db, config: f.config, workstationUuid: f.identity.workstationUuid, taste: f.hooks,
+    isIdle: () => true, evidence: () => [], publish: () => {}, onError: (error: unknown) => errors.push(error),
+    review: async () => { checks++; },
+  };
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  let dream = new Dreamer(options);
+  f.fetch.mock.mockImplementationOnce(async () => new Response(null, { status: 401 }));
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    while (dream.overview().running) await new Promise(resolve => setImmediate(resolve));
+  };
+  try {
+    dream.start();
+    await advance(1_000);
+    assert.ok(dream.overview().pausedReason);
+    assert.equal(f.state().attempts, 0);
+    await advance(60_000);
+    assert.equal(f.fetch.mock.callCount(), 1);
+    assert.equal(checks, 1);
+    assert.equal(errors.length, 1);
+    await dream.close();
+    dream = new Dreamer(options);
+    dream.start();
+    await advance(1_000);
+    assert.equal(dream.overview().pausedReason, undefined);
+    assert.equal(f.fetch.mock.callCount(), 2);
+    assert.equal(f.state().processed_revision, 1);
+  } finally { await dream.close(); }
 });
 
 test("人工核对后终态冲突可结算，重签清空进度", async t => {

@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { sameMemoryProjectIdentity } from "../server/store.ts";
 import { allowsReviewProject, type DreamingConfig } from "./config.ts";
-import type { DreamConfig } from "./dreamer-runner.ts";
+import { isDreamingConfigurationError, type DreamConfig } from "./dreamer-runner.ts";
 import { dreamRetryInterval } from "./dream-proposal.ts";
 import { createTasteEvidenceValidator, extractTaste } from "./trajectory-taste.ts";
 import { tasteScanLimit, type TasteHooks, type TasteTask } from "./trajectory-types.ts";
@@ -77,9 +77,10 @@ async function processWindow(db: DatabaseSync, config: TasteConfig, workstationU
   const after = row?.last_processed_assignment_rowid ?? 0;
   const attempts = row && row.status !== "failed" && row.attempt_revision === revision ? row.attempts : 0;
   const now = () => new Date().toISOString();
-  db.prepare(`INSERT INTO memory_dream_trajectories(task_id,status,attempt_revision,updated_at)
-    VALUES (?,'pending',?,?) ON CONFLICT(task_id) DO UPDATE SET
-    attempt_revision=excluded.attempt_revision,status='pending',updated_at=excluded.updated_at`).run(taskId, revision, now());
+  db.prepare(`INSERT INTO memory_dream_trajectories(task_id,status,attempt_revision,attempts,updated_at)
+    VALUES (?,'pending',?,?,?) ON CONFLICT(task_id) DO UPDATE SET
+    attempt_revision=excluded.attempt_revision,attempts=excluded.attempts,status='pending',
+    next_retry_at=NULL,updated_at=excluded.updated_at`).run(taskId, revision, attempts, now());
 
   function finish(through: number, more: boolean, status: "extracted" | "skipped") {
     db.prepare(`UPDATE memory_dream_trajectories SET processed_revision=?, last_processed_assignment_rowid=?,
@@ -138,7 +139,7 @@ async function processWindow(db: DatabaseSync, config: TasteConfig, workstationU
     }
     return finish(batch.through, batch.more, published ? "extracted" : "skipped");
   } catch (error) {
-    if (!signal.aborted) fail();
+    if (!signal.aborted && !isDreamingConfigurationError(error)) fail();
     throw error;
   }
 }

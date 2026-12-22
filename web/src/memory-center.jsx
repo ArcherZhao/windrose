@@ -684,11 +684,14 @@ function MemoryMaintenance({ result, access, writable, changed }) {
       <div className="actions">
         {(data.canReindex ?? writable) && <button type="button" className="quiet" disabled={pending}
           onClick={() => void write("/api/memory/reindex", {}, "派生索引已重建。")}>重建索引</button>}
-        {writable && data.dreaming?.enabled && <button type="button" className="quiet" disabled={pending || data.dreaming.running}
+        {writable && data.dreaming?.enabled && <button type="button" className="quiet" disabled={pending || data.dreaming.running || Boolean(data.dreaming.pausedReason)}
           onClick={() => void write("/api/memory/dream", {}, "已提交复盘请求。")}>手动触发 Dreaming</button>}
         <button type="button" className="quiet" disabled={pending} onClick={changed}>刷新维护状态</button>
       </div>
       {data.dreaming?.lastRunAt && <p className="muted">上次复盘 {new Date(data.dreaming.lastRunAt).toLocaleString()}</p>}
+      {data.dreaming?.pausedReason && <p role="status" className="notice">{data.dreaming.pausedReason}</p>}
+      {data.dreaming?.deliveryPaused && !data.dreaming.pausedReason &&
+        <p role="status" className="notice">模型多次拒绝本批交付结果，已暂停交付复盘。可手动触发重试，提案审核和轨迹提取仍可运行。</p>}
       {data.dreaming?.running && <p role="status">Dreaming 正在运行。</p>}
       {data.writeIntents?.length > 0 && <div>
         <h3>待结清写意图</h3>

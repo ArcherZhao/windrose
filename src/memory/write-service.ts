@@ -8,7 +8,7 @@ import { autoApprovalComparisonsCurrent, autoApprovalContent, eligibleAutoApprov
   sameAutoRevisionMetadata } from "./dream-auto-approve.ts";
 import { reviewDreamProposal, reviewContentKey, sameReviewContent, type DreamReview, type ReadyReview } from "./dream-review.ts";
 import { Dreamer, dreamRetryInterval, type DreamProposal, type DreamSourceEvidence } from "./dreamer.ts";
-import { isRetryableDreamingError, type requestDream } from "./dreamer-runner.ts";
+import { isDreamingConfigurationError, isRetryableDreamingError, type requestDream } from "./dreamer-runner.ts";
 import { listMemoryDirectories, listMemoryFiles, memoryPath, memoryReadByteLimit, readMemoryFile, readMemoryMarkdownHeader } from "./fs-store.ts";
 import { projectRegistrationConflicts } from "./legacy-migration.ts";
 import { ineffectiveness, intentionsPath as intentPath, memoryFileCanChangeScope, memoryMarkdownPath, parseIntention, parseIntentions,
@@ -498,7 +498,13 @@ export class MemoryWriteService {
     let result: ReadyReview;
     try {
       result = await reviewDreamProposal(config, revised, evidence, this.options.review!.candidates(project, revised), signal);
-    } catch {
+    } catch (error) {
+      if (isDreamingConfigurationError(error)) {
+        // Configuration rejection did not complete a second review. Restore
+        // the original suggestion so a corrected configuration can retry.
+        store.run(saved.raw, item.sourceWorkstationUuid, item.proposalId, item.etag, attempted);
+        throw error;
+      }
       // The original review stays available for a human when the second review fails or is interrupted.
       return true;
     }
@@ -609,6 +615,7 @@ export class MemoryWriteService {
           evidence.flatMap(({ ref, record }) => record ? [{ ref, text: record.text }] : []), candidates, signal);
       } catch (error) {
         if (signal.aborted) return;
+        if (isDreamingConfigurationError(error)) throw error;
         const retryAt = Date.now() + dreamRetryInterval;
         result = upgrading ? { ...previous, autoUpgrade: !previous.autoUpgrade && isRetryableDreamingError(error)
           ? { retryAt } : "failed" } : !previous && isRetryableDreamingError(error)
@@ -1107,10 +1114,11 @@ export class MemoryWriteService {
       if (target === "/api/memory/dream") {
         if (!this.options.dreaming.enabled) throw new RequestError(409, "Dreaming 未启用", "MEMORY_DREAM_DISABLED");
         const response = writeMemoryCommand(this.options.db, actor, requestId, digest, () => {
-          this.dream.requestRun();
+          const paused = this.dream.requestRun();
+          if (paused) return { status: 503, body: { error: paused, errorCode: "DREAMING_CONFIGURATION_ERROR" } };
           return { status: 202, body: { requestId } };
         });
-        queueMicrotask(() => this.dream.wake());
+        if (response.status === 202) queueMicrotask(() => this.dream.wake());
         return response;
       }
       const route = /^\/api\/memory\/(items|inbox|write-intents)\/([^/]+)\/(supersede|decide|resolve)$/.exec(target);

@@ -50,7 +50,7 @@ test("Dreaming 审核保留发给模型的全部对照条目和版本", async t 
   assert.ok(address && typeof address === "object");
   const review = await reviewDreamProposal({
     enabled: true, idleMinutes: 1, provider: "openai-compatible",
-    baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fixture", maxOutputTokens: 8192, apiKeyEnv: "WINDROSE_TEST_REVIEW_KEY",
+    baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fixture", requestTimeoutMs: 5000, maxOutputTokens: 8192, apiKeyEnv: "WINDROSE_TEST_REVIEW_KEY",
   }, proposal, [{ ref, text: "生产验收通过" }], [comparison], t.signal);
 
   assert.deepEqual(supplied, [{ number: 1, title: comparison.title, body: comparison.body }]);

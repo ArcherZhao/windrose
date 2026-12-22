@@ -155,6 +155,7 @@ CREATE INDEX IF NOT EXISTS idx_memory_dream_trajectories_batch
 | 开关关闭或项目授权撤回 | 停止新模型请求与新写意图提交，不计失败。已提交的本地写意图由现有恢复机制收尾。恢复授权后先复核再继续 |
 | 人工确认 `applied` | 按原请求成功回执完成 |
 | `keep_current` 或已持久化的冲突回执 | 终止该条，继续后续提案及窗口，不重试终态冲突 |
+| 明确的凭据或模型配置错误 | 暂停后台请求，保留提取进度，不消耗轨迹重试次数。修正后重启工作机恢复 |
 | 尚无终态回执的临时读取、模型或写入失败 | 基于 `dreamRetryInterval`（60 秒）设置下次尝试时间。Git 或项目元数据暂不可读时保留进度及批次，已有持久化批次时只重试发布 |
 | 达到 3 次尝试上限，或写意图需人工核对 | 标为 `failed`，停止自动轮询该失败项，不占用后续唤醒名额。保留未完成批次供恢复，待核对写意图沿用现有处理入口 |
 
@@ -182,7 +183,7 @@ CREATE INDEX IF NOT EXISTS idx_memory_dream_trajectories_batch
 
 ## 四、运维与配置
 
-- **模型服务。** 启用时显式选择 `openai` 或 `openai-compatible`，统一默认读取 `WINDROSE_DREAM_API_KEY`。三条调用路径共用 `maxOutputTokens` 和 180 秒超时。
+- **模型服务。** 启用时显式选择 `openai` 或 `openai-compatible`，统一默认读取 `WINDROSE_DREAM_API_KEY`。三条调用路径共用 `maxOutputTokens`、可选的 `reasoningEffort` 和 `requestTimeoutMs`（1,000 至 1,800,000 毫秒，默认 180 秒）。推理强度统一使用 `none`、`low`、`medium`、`high`、`xhigh` 五档，所有 OpenAI 模型均按 SDK 提供的能力信息处理，具体示例见 [README](../README.md#dreaming-模型服务)。未能确认为配置错误的 HTTP 400/422 在同一交付游标累计 3 次后暂停交付复盘，保留游标，允许手动重试，审核和轨迹通道独立运行。
 - **审核性能。** 先筛出本机未决、需要审核的普通提案，按证据的真实项目 ID 验证授权与冻结身份。同次请求或同轮调度复用项目身份，写入前重新核验。空收件箱和纯轨迹收件箱无需枚举 Git 身份。
 
 

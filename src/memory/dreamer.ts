@@ -3,12 +3,13 @@ import { runTasteWindow, type TasteConfig } from "./trajectory-progress.ts";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { stringify } from "yaml";
-import { requestDream } from "./dreamer-runner.ts";
+import { DreamingInputRejected, isDreamingConfigurationError, requestDream } from "./dreamer-runner.ts";
 import { splitMemoryMarkdown } from "./markdown-store.ts";
 import { dreamRetryInterval, evidenceRef, proposals, sanitizePaths, type DreamSourceEvidence, type DraftProposal } from "./dream-proposal.ts";
 export { dreamRetryInterval, type DreamProposal, type DreamSourceEvidence } from "./dream-proposal.ts";
 
 const evidenceLimit = 24;
+const deliveryRejectionLimit = 3;
 
 type Batch = { schemaVersion: 2 | 3; through: number; proposals: DraftProposal[]; manual: boolean };
 
@@ -42,6 +43,8 @@ export class Dreamer {
   private timer?: ReturnType<typeof setInterval>;
   private idleSince?: number;
   private nextAttempt = 0;
+  private pausedReason?: string;
+  private deliveryRejections = 0;
 
   constructor(options: {
     db: DatabaseSync; config: TasteConfig; taste?: TasteHooks; workstationUuid: string;
@@ -70,6 +73,8 @@ export class Dreamer {
 
   overview() {
     return { enabled: this.config.enabled, running: Boolean(this.running),
+      ...(this.pausedReason ? { pausedReason: this.pausedReason } : {}),
+      deliveryPaused: this.deliveryRejections >= deliveryRejectionLimit,
       lastRunAt: this.state().lastRunAt };
   }
 
@@ -79,7 +84,9 @@ export class Dreamer {
     this.wake();
   }
 
-  requestRun() {
+  requestRun(): string | undefined {
+    if (this.pausedReason) return this.pausedReason;
+    this.deliveryRejections = 0;
     this.db.prepare("UPDATE memory_dream_state SET requested = requested + 1 WHERE singleton = 1").run();
   }
 
@@ -92,7 +99,7 @@ export class Dreamer {
   }
 
   wake() {
-    if (this.abort.signal.aborted || !this.config.enabled) return;
+    if (this.abort.signal.aborted || !this.config.enabled || this.pausedReason) return;
     try {
       const now = Date.now();
       this.idleSince = this.isIdle() ? this.idleSince ?? now : undefined;
@@ -100,18 +107,27 @@ export class Dreamer {
       const persisted = this.state();
       if (!persisted.batch && !persisted.requested && !this.hasBeenIdle(now)) return;
       const reportError = (error: unknown) => {
-        if (!this.abort.signal.aborted) this.onError(error);
+        if (this.abort.signal.aborted) return;
+        if (isDreamingConfigurationError(error)) {
+          this.pausedReason = "Dreaming 模型配置错误，请检查配置并重启工作机。";
+        }
+        this.onError(error);
       };
       // A failed extraction stays queued while already published proposals can still be reviewed.
-      this.running = this.run(persisted).catch(reportError).finally(() => {
+      const delivery = this.deliveryRejections >= deliveryRejectionLimit ? Promise.resolve() : this.run(persisted);
+      this.running = delivery.catch(error => {
+        // A rejected input does not invalidate the provider for other tasks.
+        if (error instanceof DreamingInputRejected) this.deliveryRejections++;
+        reportError(error);
+      }).finally(() => {
         this.nextAttempt = Date.now() + dreamRetryInterval;
       }).then(async () => {
-        if (this.review && this.hasBeenIdle(Date.now()) && this.isIdle()) {
+        if (!this.pausedReason && this.review && this.hasBeenIdle(Date.now()) && this.isIdle()) {
           this.abort.signal.throwIfAborted();
           await this.review(this.abort.signal);
         }
       }).catch(reportError).then(async () => {
-        if (this.taste && this.config.trajectoryTasteEnabled && this.hasBeenIdle(Date.now()) && this.isIdle()) {
+        if (!this.pausedReason && this.taste && this.config.trajectoryTasteEnabled && this.hasBeenIdle(Date.now()) && this.isIdle()) {
           this.abort.signal.throwIfAborted();
           const taste = this.taste;
           await runTasteWindow(this.db, this.config, this.workstationUuid, {
@@ -143,6 +159,7 @@ export class Dreamer {
         });
       const response = eligible.length ? await this.request(this.config,
         eligible.map(({ projectName: _projectName, ...row }) => row), this.abort.signal) : { proposals: [] };
+      this.deliveryRejections = 0;
       this.abort.signal.throwIfAborted();
       batch = {
         schemaVersion: 3,

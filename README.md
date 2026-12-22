@@ -53,23 +53,61 @@ Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身
 
 ### Dreaming 模型服务
 
-Windrose 使用 AI SDK 直接调用所选服务的 Chat Completions 接口。启用 Dreaming 时必须显式填写 `provider`。使用 OpenAI 时，将以下字段合并到 `memory.dreaming`，将示例模型替换成账号可用的 Chat Completions 模型 ID。
+Windrose 使用 AI SDK 直连 Chat Completions 服务。启用时须指定 `provider`。以下是两份完整的 `memory.dreaming` 配置，选一份替换该对象。示例只授权项目 `example` 生成审核建议和提取轨迹，请替换为实际项目 ID。交付结果复盘独立运行，范围不受该名单限制。
+
+**OpenAI**。设置工作机环境变量 `WINDROSE_DREAM_API_KEY`，确认账号可使用所选模型。使用官方服务时可省略 `baseUrl`，使用自定义地址时必须显式指定 `apiKeyEnv`。
 
 ```json
 {
+  "enabled": true,
   "provider": "openai",
   "baseUrl": "https://api.openai.com/v1",
   "apiKeyEnv": "WINDROSE_DREAM_API_KEY",
-  "model": "gpt-5-mini",
-  "enabled": true,
-  "maxOutputTokens": 16384
+  "model": "gpt-6.1-terra",
+  "reasoningEffort": "high",
+  "maxOutputTokens": 16384,
+  "requestTimeoutMs": 180000,
+  "idleMinutes": 5,
+  "reviewProjectIds": ["example"],
+  "trajectoryTasteEnabled": true,
+  "trajectorySettleMinutes": 30,
+  "autoApproveProjectIds": [],
+  "autoApproveRevised": false,
+  "autoDismissDuplicates": false,
+  "autoApproveDailyLimit": 12
 }
 ```
 
-- `openai` 默认使用 `https://api.openai.com/v1`，必须指定模型并提供凭据。使用自定义地址时需显式指定 `apiKeyEnv`。切换服务时一并核对地址和凭据变量。
-- `openai-compatible` 默认使用本地地址 `http://127.0.0.1:11434/v1`、模型 `qwen2.5:14b`。可替换为其他兼容端点。基础地址不含 `/chat/completions`。
-- `apiKeyEnv` 填工作机进程可读取的环境变量名。两个 Provider 均默认读取 `WINDROSE_DREAM_API_KEY`。该变量和显式指定的凭据变量会从 ACP 工具环境中移除，包括工具自己配置的同名变量。为保留工具的 `OPENAI_API_KEY`，请使用独立的 Dreaming 变量。兼容服务允许无密钥调用，响应需符合 SDK 的字段类型要求。修改配置后重启工作机。
-- `maxOutputTokens` 控制每次交付提取、偏好提取和提案审核的生成上限。OpenAI 默认为 16,384，兼容服务默认为 8,192。推理模型的预算也包含推理 token。可按模型支持的上限调整正整数。单次请求仍限时 180 秒，响应体上限为 64 KiB。
+**OpenAI-compatible**。将地址和模型改成服务实际提供的值。基础地址不含 `/chat/completions`。无认证本地服务可不设置密钥环境变量。若环境中已设置同名变量，Windrose 会将其作为凭据发送给该端点。
+
+```json
+{
+  "enabled": true,
+  "provider": "openai-compatible",
+  "baseUrl": "http://127.0.0.1:11434/v1",
+  "apiKeyEnv": "WINDROSE_LOCAL_MODEL_KEY",
+  "model": "qwen2.5:14b",
+  "maxOutputTokens": 8192,
+  "requestTimeoutMs": 180000,
+  "idleMinutes": 5,
+  "reviewProjectIds": ["example"],
+  "trajectoryTasteEnabled": true,
+  "trajectorySettleMinutes": 30,
+  "autoApproveProjectIds": [],
+  "autoApproveRevised": false,
+  "autoDismissDuplicates": false,
+  "autoApproveDailyLimit": 12
+}
+```
+
+交付提取、轨迹偏好提取和提案审核共用以下设置。
+
+- `apiKeyEnv` 是环境变量名，默认 `WINDROSE_DREAM_API_KEY`。该变量和显式指定的凭据变量会从 ACP 工具环境中移除，包括工具自己配置的同名变量。
+- `reasoningEffort` 可省略以使用模型默认值。Windrose 统一接受 `none`、`low`、`medium`、`high`、`xhigh` 五档。所有 OpenAI 模型按同一规则处理。支持所选档位时按原值发送，SDK 已知不支持时会调整档位或省略参数，并输出提示。兼容端点需自行支持所选档位，不确定时省略。指定推理强度后不同时发送温度参数。
+- `maxOutputTokens` 控制单次生成上限，OpenAI 默认 16,384，兼容服务默认 8,192。推理 token 也占用额度。响应体上限为 64 KiB。
+- `requestTimeoutMs` 为单次模型请求超时，允许 1,000 至 1,800,000 毫秒的整数，默认 180,000 毫秒。
+
+遇到缺少 OpenAI 凭据、认证失败或明确的模型配置错误时，Dreaming 暂停后台请求。可在「记忆 → 索引与维护」查看状态。修正配置或启动环境后重启工作机恢复。已有提案仍可人工处理。若服务对交付结果返回无法确认为配置错误的 HTTP 400 或 422，累计拒绝 3 次后仅暂停交付复盘。可在维护页手动重试，或重启工作机恢复。
 
 ### 项目偏好提取（默认关闭）
 

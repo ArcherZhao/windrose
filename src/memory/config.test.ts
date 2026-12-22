@@ -72,3 +72,20 @@ test("启用 Dreaming 须显式选择 Provider，并禁止混用全项目通配�
   assert.deepEqual(readDreaming({ reviewProjectIds: ["*"], autoApproveProjectIds: ["a"] }).reviewProjectIds, ["*"]);
   assert.throws(() => readDreaming({ reviewProjectIds: ["*"], autoApproveProjectIds: ["*"] }), /autoApproveProjectIds/);
 });
+
+test("推理强度默认不指定，超时按毫秒校验", () => {
+  assert.equal(readDreaming().reasoningEffort, undefined);
+  assert.equal(readDreaming().requestTimeoutMs, 180000);
+  for (const reasoningEffort of ["none", "low", "medium", "high", "xhigh"]) {
+    assert.equal(readDreaming({ reasoningEffort }).reasoningEffort, reasoningEffort);
+  }
+  for (const value of ["", "auto", "minimal", "max", null, 1]) {
+    assert.throws(() => readDreaming({ reasoningEffort: value }), /reasoningEffort/);
+  }
+  for (const value of [1_000, 180_000, 1_800_000]) {
+    assert.equal(readDreaming({ requestTimeoutMs: value }).requestTimeoutMs, value);
+  }
+  for (const value of [0, 999, 1_000.5, 1_800_001, "180000"]) {
+    assert.throws(() => readDreaming({ requestTimeoutMs: value }), /requestTimeoutMs/);
+  }
+});

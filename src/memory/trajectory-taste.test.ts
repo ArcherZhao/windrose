@@ -34,7 +34,7 @@ async function provider(t: TestContext, respond: (material: Material[]) => unkno
   const address = server.address();
   assert.ok(address && typeof address === "object");
   const config = { enabled: true, idleMinutes: 1, provider: "openai-compatible" as const,
-    baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fixture", maxOutputTokens: 8192, apiKeyEnv: "WINDROSE_TEST_TASTE_KEY" };
+    baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fixture", requestTimeoutMs: 5000, maxOutputTokens: 8192, apiKeyEnv: "WINDROSE_TEST_TASTE_KEY" };
   return { config, calls, sizes };
 }
 

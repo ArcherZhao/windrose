@@ -1934,6 +1934,90 @@ test("暂停 Dreaming 时保留已提交的复盘请求，恢复后只处理一�
   assert.equal(db.prepare("SELECT requested FROM memory_dream_state").get()?.requested, 0);
 });
 
+for (const stage of ["提取", "初审", "二审"] as const) {
+  test(`Dreaming ${stage} 遇到模型配置错误时暂停，重启后恢复`, async t => {
+    const f = fixture(t);
+    const { db, identity, project, root, open } = f;
+    const config = automaticDreamFixture(f);
+    if (stage === "二审") config.dreaming = { ...config.dreaming, autoApproveRevised: true };
+    else config.dreaming.autoApproveProjectIds = [];
+    const candidate = seededDreamReview(f, "waiting", ["project"], stage === "二审"
+      ? { revise: content => content.replace("# 稳定的项目事实", "# 修订后的项目事实") } : {});
+    if (stage !== "二审") db.prepare("DELETE FROM memory_dream_reviews WHERE proposal_id = ?").run(candidate.id);
+    const saved = () => db.prepare("SELECT result FROM memory_dream_reviews WHERE proposal_id = ?").get(candidate.id)?.result;
+    const delivery = { revision: 1, projectKey: project.key, text: "交付结果",
+      ref: `wr://${identity.workstationUuid}/result/past#chars=0-4` };
+    const state = () => db.prepare("SELECT through_revision, requested FROM memory_dream_state").get();
+    const before = saved();
+    const errors: unknown[] = [];
+    let healthy = false;
+    const requests: string[] = [];
+    t.mock.method(globalThis, "fetch", async (_, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      const extracting = Array.isArray(JSON.parse(body.messages[1].content));
+      requests.push(extracting ? "extract" : "review");
+      return healthy
+        ? Response.json({ choices: [{ message: { content: JSON.stringify(extracting ? { proposals: [] } :
+          { recommendation: "approve", riskTier: "low", reason: "有依据", citations: [{ claim: "可复用", evidence: 1 }] }) } }] })
+        : new Response(null, { status: 401 });
+    });
+    const options = {
+      ...config,
+      onError: (error: unknown) => errors.push(error),
+      evidence: (after: number) => stage === "提取" && after < 1 ? [delivery] : [],
+    };
+    let writer = open(options);
+    writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+    t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.UTC(2026, 11, 5) });
+    const advance = async (ms = 60_000) => {
+      t.mock.timers.tick(ms);
+      await waitForDreamReview(writer, t.signal);
+    };
+    const queued = stage === "提取" ? writer.execute(actor, "queued", "/api/memory/dream", {}) : undefined;
+    writer.start();
+    await advance(1_000);
+    assert.equal(writer.overview().dreaming.pausedReason, "Dreaming 模型配置错误，请检查配置并重启工作机。");
+    assert.equal(saved(), before);
+    assert.equal(errors.length, 1);
+    const beforeRequests = [...requests];
+    const beforeState = state();
+    assert.equal(requests.length, 1);
+    if (queued) {
+      assert.equal(beforeState?.requested, 1);
+      assert.equal(beforeState?.through_revision, 0);
+      assert.deepEqual(writer.execute(actor, "queued", "/api/memory/dream", {}), queued);
+    }
+    await advance();
+    await advance();
+    assert.deepEqual(requests, beforeRequests);
+    assert.deepEqual(state(), beforeState);
+    const rejected = writer.execute(actor, "new-dream-request", "/api/memory/dream", {});
+    assert.equal(rejected.status, 503);
+    assert.equal(rejected.body.errorCode, "DREAMING_CONFIGURATION_ERROR");
+    assert.deepEqual(state(), beforeState);
+    // The owner can still review proposals while the model is paused.
+    const manual = seededDreamReview(f, "manual", ["project"]);
+    assert.equal(writer.execute(actor, "manual-reject", `/api/memory/inbox/${manual.id}/decide`,
+      { decision: "reject", expectedProposalEtag: manual.etag }).status, 200);
+    assert.equal(writer.decision(manual.id)?.decision, "reject");
+    await writer.close();
+    healthy = true;
+    writer = open(options);
+    writer.start();
+    await advance(1_000);
+    assert.equal(writer.overview().dreaming.pausedReason, undefined);
+    assert.deepEqual(writer.execute(actor, "new-dream-request", "/api/memory/dream", {}), rejected);
+    assert.equal(errors.length, 1);
+    if (stage === "提取") {
+      assert.equal(state()?.through_revision, 1);
+      assert.equal(state()?.requested, 0);
+    }
+    else assert.equal(saved() === before, false);
+    assert.equal(requests.length > beforeRequests.length, true);
+    if (stage === "二审") assert.equal(JSON.parse(String(saved())).autoRevision.status, "ready");
+  });
+}
+
 test("轮询间完成的派发重置 Dreaming 的连续空闲时间", async t => {
   const { db, identity, baseOptions } = fixture(t);
   t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 5) });
@@ -2185,4 +2269,44 @@ test("Dreaming 路径限于引用的同项目证据，批准后可跨语言召�
   const zhQuery = "帮我查一下为什么登录超时频繁发生";
   const zhHit = memory.compile({ project, toolId: "codex", mode: "new", prompt: zhQuery, query: zhQuery });
   assert.ok(zhHit.manifest.included.some(item => item.id === proposal.proposalId));
+});
+
+test("兼容端点多次拒绝交付输入后保留游标，仍运行审核，手动重试可恢复", async t => {
+  const { db, identity, baseOptions, project } = fixture(t);
+  let calls = 0;
+  let reviews = 0;
+  let healthy = false;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    return healthy ? Response.json({ choices: [{ message: { content: '{"proposals":[]}' } }] })
+      : Response.json({ error: { type: "invalid_request_error" } }, { status: 400 });
+  });
+  t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+  const dream = new Dreamer({
+    db, workstationUuid: identity.workstationUuid, isIdle: () => true,
+    config: { ...baseOptions.dreaming, enabled: true, idleMinutes: 0.001 },
+    evidence: () => [{ projectKey: project.key, revision: 1, text: "交付",
+      ref: `wr://${identity.workstationUuid}/result/one#chars=0-2` }],
+    publish: () => assert.fail("空响应不应发布提案"), onError: error => assert.match(String(error), /HTTP 400/),
+    review: async () => { reviews++; },
+  });
+  const wake = async () => {
+    t.mock.timers.tick(61_000);
+    while (dream.overview().running) await settle();
+  };
+  try {
+    dream.start();
+    for (let i = 0; i < 5; i++) await wake();
+    assert.equal(calls, 3);
+    assert.equal(reviews, 5);
+    assert.equal(dream.overview().deliveryPaused, true);
+    const through = () => db.prepare("SELECT through_revision FROM memory_dream_state").get()?.through_revision;
+    assert.equal(through(), 0);
+    healthy = true;
+    dream.requestRun();
+    await wake();
+    assert.equal(calls, 4);
+    assert.equal(through(), 1);
+    assert.equal(dream.overview().deliveryPaused, false);
+  } finally { await dream.close(); }
 });

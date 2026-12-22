@@ -568,6 +568,28 @@ test.describe("自动清理重复提案", () => {
   });
 });
 
+test("模型配置错误时维护页提示暂停，刷新后恢复手动触发", async ({ page, workstation }) => {
+  let paused = true;
+  let deliveryPaused = false;
+  const reason = "Dreaming 模型配置错误，请检查配置并重启工作机。";
+  await page.route("**/api/memory/overview", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(),
+      dreaming: { enabled: true, running: false, deliveryPaused, pausedReason: paused ? reason : undefined } } });
+  });
+  await page.goto(`${workstation.origin}/?memory`);
+  await page.getByRole("button", { name: "索引与维护" }).click();
+  const run = page.getByRole("button", { name: "手动触发 Dreaming" });
+  await expect(page.getByText(reason)).toBeVisible();
+  await expect(run).toBeDisabled();
+  paused = false;
+  deliveryPaused = true;
+  await page.getByRole("button", { name: "刷新维护状态" }).click();
+  await expect(page.getByText(/已暂停交付复盘/)).toBeVisible();
+  await expect(run).toBeEnabled();
+  await expect(page.getByText(reason)).toHaveCount(0);
+});
+
 test("维护页标明自动准入意图并可保留现状结清", async ({ page, request, workstation }) => {
   const { origin, memoryRoot, databasePath } = workstation;
   const { ownerDbUuid } = await (await request.get(`${origin}/api/memory/overview`)).json();
