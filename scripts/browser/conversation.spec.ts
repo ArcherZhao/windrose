@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
-import { chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, send, taskAssignments } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, openSessionMenu, send, sessionSwitch, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
 const switchToolTest = test.extend({ workstationMode: "switch-tool" });
@@ -398,7 +398,7 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   const continueSession = original.getByRole("button", { name: "继续此会话", exact: true });
   await expect(continueSession).toBeEnabled();
   await page.locator("#dispatch .source-actions").getByRole("button", { name: "移除", exact: true }).click();
-  await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+  await chooseSessionMode(page, "new");
   await page.getByRole("combobox", { name: "执行工具", exact: true }).click();
   await page.getByRole("option", { name: "测试工具", exact: true }).click();
   await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
@@ -1318,3 +1318,27 @@ for (const [instruction, receipt, activity] of [
     workstation.releaseDelivery();
   });
 }
+
+handoffTest("续聊另一工具的会话时，从菜单选已有会话会直接打开该工具的会话列表", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 session-a");
+  await addRound(origin, request, taskId, { instruction: "验证默认续聊 session-b", toolId: "alternate" });
+  const listed: string[] = [];
+  await page.route(url => url.pathname === "/api/sessions", route => {
+    listed.push(new URL(route.request().url()).searchParams.get("toolId") ?? "");
+    return route.fulfill({ json: { sessions: [{ sessionId: "session-b", title: "接手会话" }] } });
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const target = sessionSwitch(page);
+  await expect(target.locator(".composer-session-name")).toHaveText("会话 2");
+  const menu = await openSessionMenu(page);
+  await menu.getByRole("button", { name: "选择 接手工具 的已有会话…", exact: true }).click();
+  const sessions = page.getByRole("combobox", { name: "已有会话", exact: true });
+  await expect(sessions).toBeVisible();
+  await expect(target).toHaveAttribute("aria-expanded", "true");
+  await expect(page.getByRole("combobox", { name: "执行工具", exact: true })).toHaveAccessibleDescription("接手工具");
+  expect(listed.length).toBeGreaterThan(0);
+  expect(new Set(listed)).toEqual(new Set(["alternate"]));
+  await sessions.selectOption("session-b");
+  await expect(target.locator(".composer-session-name")).toHaveText("会话 2");
+});

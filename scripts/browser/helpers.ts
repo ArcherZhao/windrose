@@ -6,16 +6,29 @@ export const input = (page: Page) => page.getByRole("textbox", { name: "指令",
 export const send = (page: Page) => page.getByRole("button", { name: "提交派发", exact: true });
 export const sessionToolbar = (page: Page) => page.getByRole("group", { name: "派发工具栏", exact: true });
 
+export const sessionSwitch = (page: Page) => sessionToolbar(page).getByRole("button", { name: "切换会话", exact: true });
+
+export async function openSessionMenu(page: Page) {
+  const menu = page.getByRole("group", { name: "切换会话", exact: true });
+  if (!await menu.isVisible()) await sessionSwitch(page).click();
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
 export async function chooseSessionMode(page: Page, mode: "new" | "recent" | "existing") {
   const toolbar = sessionToolbar(page);
   await expect(toolbar).toBeVisible();
   if (mode === "existing") {
-    const picker = toolbar.getByRole("button", { name: "选择已有会话", exact: true });
-    if (await picker.getAttribute("aria-expanded") !== "true") await picker.click();
+    if (await page.getByRole("combobox", { name: "已有会话", exact: true }).isVisible()) return;
+    await (await openSessionMenu(page)).getByRole("button", { name: /^选择.*的已有会话…$/ }).click();
     return;
-  } else if (await toolbar.getAttribute("data-session-mode") !== mode) {
-    const label = mode === "new" ? "改用新会话" : "切回最近会话";
-    await toolbar.getByRole("button", { name: label, exact: true }).click();
+  }
+  if (mode === "new") {
+    if (await sessionSwitch(page).getAttribute("data-kind") !== "new") {
+      await (await openSessionMenu(page)).getByRole("button", { name: "新会话", exact: true }).click();
+    }
+  } else {
+    await (await openSessionMenu(page)).locator(".session-menu-row:has(.session-menu-badge) .session-menu-option").click();
   }
   await expect(toolbar).toHaveAttribute("data-session-mode", mode);
 }
@@ -68,7 +81,7 @@ export async function taskAssignments(origin: string, request: APIRequestContext
 }
 
 export async function addRound(origin: string, request: APIRequestContext, taskId: string,
-  fields: { instruction: string; sessionId?: string; resumeFromAssignmentId?: string }, state = "succeeded") {
+  fields: { instruction: string; sessionId?: string; resumeFromAssignmentId?: string; toolId?: string }, state = "succeeded") {
   const response = await request.post(`${origin}/api/tasks/${taskId}/assignments`, {
     headers: { "Idempotency-Key": randomUUID() }, data: { toolId, ...fields },
   });

@@ -1,12 +1,16 @@
+// One key per tool session; null while the target session is still unconfirmed.
+export function sessionKey(item) {
+  if (Object.hasOwn(item, "conversationKey")) return item.conversationKey;
+  const sessionId = item.sessionId ?? item.targetSessionId;
+  return sessionId && !item.sessionTargetUnconfirmed ? JSON.stringify([item.toolId, sessionId]) : null;
+}
+
 function interval(entry) {
   const { item } = entry;
   const start = Date.parse(item.startedAt);
   const live = item.state === "starting" || item.state === "running";
   const end = live ? Infinity : Date.parse(item.finishedAt);
-  const sessionId = item.sessionId ?? item.targetSessionId;
-  const session = Object.hasOwn(item, "conversationKey") ? item.conversationKey
-    : sessionId && !item.sessionTargetUnconfirmed ? JSON.stringify([item.toolId, sessionId]) : null;
-  return { entry, start, end, session, pending: live || item.state === "queued" };
+  return { entry, start, end, session: sessionKey(item), pending: live || item.state === "queued" };
 }
 
 export function conversationGroups(entries) {
@@ -58,7 +62,7 @@ export function conversationGroups(entries) {
       column.push(record.entry);
       group.columns.set(record.session, column);
     } else {
-      groups.push({ id: record.entry.item.assignmentId, entry: record.entry,
+      groups.push({ id: record.entry.item.assignmentId, entry: record.entry, session: record.session,
         separator: Boolean(groups.length && record.session !== previousSession && record.session) });
       previousSession = record.session;
     }

@@ -8,11 +8,8 @@ import Ellipsis from "lucide-react/icons/ellipsis";
 import Eye from "lucide-react/icons/eye";
 import Layers from "lucide-react/icons/layers";
 import LoaderCircle from "lucide-react/icons/loader-circle";
-import MessagesSquare from "lucide-react/icons/messages-square";
-import MessageSquarePlus from "lucide-react/icons/message-square-plus";
 import Terminal from "lucide-react/icons/terminal";
 import Type from "lucide-react/icons/type";
-import Undo2 from "lucide-react/icons/undo-2";
 import { formatExternalHandoffPrompt, formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { instructionPartLimit, projectFilePaths, projectFileReferenceLimit, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
 import antigravityIcon from "./assets/tools/antigravity.png?no-inline";
@@ -38,6 +35,7 @@ import { keepDispatchDrafts, keepTextDrafts, setKeepDispatchDrafts, setKeepTextD
 import { liveStates, statusNames } from "./task-status.js";
 import { WorkspaceContext } from "./workspace-context.js";
 import { ComposerReviewControl } from "./review-controls.jsx";
+import { SessionMenu, SessionMenuTrigger } from "./session-menu.jsx";
 import { ModelPicker } from "./dispatch-model-picker.jsx";
 
 const toolIcons = new Map([
@@ -109,6 +107,7 @@ function sessionLabel({ sessionId, title, updatedAt }) {
   return [title?.trim() || "未命名会话", time, sessionId.slice(-12)].filter(Boolean).join(" · ");
 }
 
+const noTaskSessions = { sessions: [], byKey: new Map(), byAssignment: new Map(), multiple: false };
 const emptySessionCatalog = { sessions: [], nextCursor: "", loading: true, error: "" };
 
 function useSessionCatalog(active, projectId, toolId, scope) {
@@ -324,6 +323,7 @@ function useContextRequest(selectionFields, requestOptions, instruction, instruc
 export function DispatchForm({
   projects, tools, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
   continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
+  taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment,
   forkSourceRefreshing, refreshForkSource,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
@@ -365,6 +365,7 @@ export function DispatchForm({
   const selectedProject = choice.project;
   const [modelRevision, refreshModel] = useState(0);
   const [overlay, setActiveOverlay] = useState(null);
+  const [sessionsAfterSwitch, setSessionsAfterSwitch] = useState(false);
   const [modelStatusHost, setModelStatusHost] = useState(null);
   const [contextHost, setContextHost] = useState(null);
   const [modelValidation, setModelValidation] = useState(null);
@@ -379,6 +380,7 @@ export function DispatchForm({
   const optionsTrigger = useRef(null);
   const sessionsTrigger = useRef(null);
   const sessionsId = useId();
+  const sessionMenuId = useId();
   const optionsId = useId();
   const projectId = task?.projectId ?? selectedProject;
   const projectDraftKey = id => JSON.stringify(["project", id]);
@@ -538,9 +540,7 @@ export function DispatchForm({
   const entry = resumeFrom?.item;
   const canChooseExisting = !externalDraft && !entry && !dispatchSource?.resultId && !selectedResult && !forkRequested && !handoffRecovery;
   const pickingSession = canChooseExisting && sessionMode === "existing";
-  const switchToRecent = hasRecentSession && sessionMode === "new" && canChooseExisting;
-  const SessionSwitchIcon = switchToRecent ? Undo2 : MessageSquarePlus;
-  const sessionSwitchLabel = switchToRecent ? "切回最近会话" : "改用新会话";
+  const showSessionMenu = !externalDraft && !forkRequested && !selectedResult && !dispatchSource?.resultId && !handoffRecovery;
   const missingRecentSession = sessionMode === "recent" && !entry && !selectedResult && !forkRequested && !handoffRecovery;
   const action = forkRequested ? "分叉续聊" : selectedResult ? "交接" : entry || pickingSession ? "续聊"
     : handoffRecovery ? "新会话" : "派发";
@@ -596,16 +596,17 @@ export function DispatchForm({
   const restoreGeneration = useDraftValue(draftRestoreGenerations, draftKey);
   const overlayScope = JSON.stringify([modelScope, modelRevision, restoreGeneration, workstationUuid]);
   const sessionScope = JSON.stringify([workstationUuid, projectId, selectedToolId, draftKey, modelRevision, restoreGeneration, recovered?.key]);
-  const scopeFor = kind => kind === "sessions" ? sessionScope : overlayScope;
+  const scopeFor = kind => kind === "sessions" || kind === "session-menu" ? sessionScope : overlayScope;
   const expectedScope = scopeFor(overlay?.kind);
   const activeOverlay = overlay && overlay.scope === expectedScope ? overlay.kind : null;
   const setOverlay = kind => setActiveOverlay(kind ? { scope: scopeFor(kind), kind } : null);
   useLayoutEffect(() => {
     setActiveOverlay(current => {
       if (current?.kind === "sessions") return canChooseExisting && current.scope === sessionScope ? current : null;
+      if (current?.kind === "session-menu") return showSessionMenu && current.scope === sessionScope ? current : null;
       return current?.scope === overlayScope ? current : null;
     });
-  }, [overlayScope, sessionScope, canChooseExisting]);
+  }, [overlayScope, sessionScope, canChooseExisting, showSessionMenu]);
   const sessionsOpen = canChooseExisting && activeOverlay === "sessions";
   const sessionCatalogActive = (sessionsOpen || pickingSession) && projectAvailable && toolAvailable;
   const sessionCatalog = useSessionCatalog(sessionCatalogActive, projectId, toolId, sessionScope);
@@ -613,6 +614,81 @@ export function DispatchForm({
     sessionCatalog.sessions.some(session => session.sessionId === sessionId));
   const verifiedSessionId = selectedSessionIsListed ? sessionId : undefined;
   const sessionSelectionBlocked = pickingSession && !verifiedSessionId && projectAvailable && toolAvailable;
+  const sessionMenuOpen = showSessionMenu && activeOverlay === "session-menu";
+  const sessionTarget = describeSessionTarget();
+
+  function describeSessionTarget() {
+    const { multiple } = taskSessions;
+    const toolName = tool?.name ?? toolId;
+    const finish = target => ({
+      ...target,
+      summary: `下一条发送到 ${[target.primary, target.detail].filter(Boolean).join(" · ")}`,
+      title: [target.session?.name ?? target.primary, target.detail, toolName, target.sessionId].filter(Boolean).join(" · "),
+    });
+    if (entry) {
+      const session = taskSessions.byAssignment.get(entry.assignmentId);
+      const turn = resumeFrom?.turn ? `第 ${resumeFrom.turn} 次派发` : "";
+      return finish({
+        kind: "resume", session: multiple ? session : undefined, emphasis: multiple, sessionId: entry.sessionId,
+        primary: multiple && session ? session.name : "续聊",
+        detail: automaticResume ? ["最近", turn].filter(Boolean).join(" · ") : turn,
+      });
+    }
+    if (missingRecentSession) {
+      if (recentChanged) return finish({ kind: "changed", primary: "会话已变化" });
+      if (waitingForRecent) {
+        const turn = assignmentsById?.get(waitingForRecent.assignmentId)?.turn;
+        return finish({ kind: "waiting", primary: "等待会话", detail: turn ? `第 ${turn} 次派发` : "" });
+      }
+      return finish({ kind: "none", primary: "无可续会话" });
+    }
+    if (pickingSession) {
+      if (!verifiedSessionId) return finish({ kind: "existing", primary: "选择会话" });
+      const session = taskSessions.byKey.get(JSON.stringify([toolId, verifiedSessionId]));
+      const listed = sessionCatalog.sessions.find(item => item.sessionId === verifiedSessionId);
+      return finish({
+        kind: "existing", session: multiple ? session : undefined, emphasis: Boolean(multiple && session),
+        sessionId: verifiedSessionId, primary: session?.name ?? (listed?.title?.trim() || "已有会话"),
+        detail: verifiedSessionId.slice(-8),
+      });
+    }
+    return finish({ kind: "new", primary: "新会话" });
+  }
+
+  function closeSessionMenu(restoreFocus) {
+    setOverlay(null);
+    if (restoreFocus) sessionsTrigger.current?.focus({ preventScroll: true });
+  }
+
+  function pickTaskSession(session) {
+    setOverlay(null);
+    if (session.key === recentSessionKey && hasRecentSession) restoreRecentSession();
+    else resumeAssignment(session.resumable.item.assignmentId);
+  }
+
+  function pickNewSession() {
+    setOverlay(null);
+    removeSource();
+  }
+
+  function pickExistingSession() {
+    // Without a resumed session the list opens in place; the mode only changes once a session is picked.
+    if (pickingSession || !entry) return setOverlay("sessions");
+    // Leaving a resumed session changes the session scope (tool and recovery key), so the
+    // list opens on the next render instead, keeping the resumed session's tool.
+    const changes = { sessionMode: "existing", sessionId: "" };
+    changes[recovered ? "toolId" : "tool"] = entry.toolId;
+    if (dispatchSource) clearSource();
+    chooseSession(changes);
+    setOverlay(null);
+    setSessionsAfterSwitch(true);
+  }
+
+  useLayoutEffect(() => {
+    if (!sessionsAfterSwitch || !pickingSession) return;
+    setSessionsAfterSwitch(false);
+    setOverlay("sessions");
+  }, [sessionsAfterSwitch, pickingSession]);
 
   function closeSessions(restoreFocus) {
     setOverlay(null);
@@ -622,6 +698,12 @@ export function DispatchForm({
   function openSessions() {
     if (sessionsOpen) return closeSessions(false);
     setOverlay("sessions");
+  }
+
+  function toggleSessionMenu() {
+    setSessionsAfterSwitch(false);
+    if (sessionsOpen || sessionMenuOpen) return closeSessions(false);
+    setOverlay("session-menu");
   }
 
   useLayoutEffect(() => {
@@ -1254,6 +1336,13 @@ export function DispatchForm({
         canPreview={canPreviewSession} canFollow={canFollowSession} onFollow={source => { closeSessions(); setReadingSession({ ...source, machineLabel: targetLabel, projectLabel: project?.name, toolLabel: tool?.name }); }}
         onSelect={value => chooseSession({ sessionMode: "existing", sessionId: value })}
         popup={{ anchor: sessionsTrigger, id: sessionsId, onClose: closeSessions }} />}
+      {sessionMenuOpen && <SessionMenu anchor={sessionsTrigger} id={sessionMenuId} sessions={taskSessions.sessions}
+        currentKey={entry ? taskSessions.byAssignment.get(entry.assignmentId)?.key
+          : verifiedSessionId ? JSON.stringify([toolId, verifiedSessionId]) : undefined}
+        existingToolName={(entry ? tools.find(item => item.id === entry.toolId) : tool)?.name}
+        recentKey={recentSessionKey} newSelected={sessionTarget.kind === "new"} existingSelected={pickingSession}
+        busy={busy}
+        onPick={pickTaskSession} onNew={pickNewSession} onExisting={pickExistingSession} onClose={closeSessionMenu} />}
       {sessionsOpen && (!projectAvailable || !toolAvailable) && <ComposerPopover anchor={sessionsTrigger} id={sessionsId}
         label="选择已有会话" kind="model" onClose={closeSessions}>
         <p className="muted">请先选择项目和可用工具。</p>
@@ -1270,20 +1359,9 @@ export function DispatchForm({
             </option>)}
           </select>}
           {picker}
-          {(entry || switchToRecent || pickingSession || missingRecentSession) && <Tooltip>
-            <TooltipTrigger type="button" className="quiet composer-icon-button" aria-label={sessionSwitchLabel}
-              disabled={busy} onClick={switchToRecent ? restoreRecentSession : removeSource}>
-              <SessionSwitchIcon size={18} aria-hidden="true" />
-            </TooltipTrigger>
-            <TooltipContent>{sessionSwitchLabel}</TooltipContent>
-          </Tooltip>}
-          {canChooseExisting && <Tooltip disabled={sessionsOpen}>
-            <TooltipTrigger ref={sessionsTrigger} type="button" className="quiet composer-icon-button"
-              aria-label="选择已有会话" aria-expanded={sessionsOpen} aria-controls={sessionsOpen ? sessionsId : undefined}
-              aria-description={verifiedSessionId ? `当前会话 ${verifiedSessionId}` : undefined}
-              disabled={busy} onClick={openSessions}><MessagesSquare size={18} aria-hidden="true" /></TooltipTrigger>
-            <TooltipContent>{verifiedSessionId ? `当前会话 · ${verifiedSessionId}` : "选择已有会话"}</TooltipContent>
-          </Tooltip>}
+          {showSessionMenu && <SessionMenuTrigger triggerRef={sessionsTrigger} target={sessionTarget}
+            expanded={sessionMenuOpen || sessionsOpen} controls={sessionMenuOpen ? sessionMenuId : sessionsOpen ? sessionsId : undefined}
+            disabled={busy} onClick={toggleSessionMenu} />}
           {independentReview && <ComposerReviewControl key={JSON.stringify([workstationUuid, projectId])}
             projectId={projectAvailable ? projectId : undefined}
             workstationUuid={workstationUuid} defaults={reviewDefaults} tools={tools} executor={toolId}

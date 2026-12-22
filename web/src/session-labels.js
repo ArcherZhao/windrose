@@ -1,0 +1,31 @@
+import { sessionKey } from "./conversation-layout.js";
+
+export const sessionToneCount = 6;
+
+// Numbers a task's tool sessions in order of first appearance, so the timeline and
+// the composer can refer to the same session by the same short name.
+export function taskSessions(entries, canResume = () => false) {
+  const byKey = new Map();
+  const byAssignment = new Map();
+  for (const entry of entries) {
+    const { item } = entry;
+    if (item.review) continue;
+    const key = sessionKey(item);
+    if (!key) continue;
+    let session = byKey.get(key);
+    if (!session) {
+      const index = byKey.size + 1;
+      session = {
+        key, index, name: `会话 ${index}`, tone: (index - 1) % sessionToneCount,
+        toolId: item.toolId, toolName: entry.toolName ?? item.toolId, entries: [], resumable: null,
+      };
+      byKey.set(key, session);
+    }
+    session.entries.push(entry);
+    session.sessionId = item.sessionId ?? item.targetSessionId ?? session.sessionId;
+    if (canResume(item)) session.resumable = entry;
+    byAssignment.set(item.assignmentId, session);
+  }
+  const sessions = [...byKey.values()];
+  return { sessions, byKey, byAssignment, multiple: sessions.length > 1 };
+}

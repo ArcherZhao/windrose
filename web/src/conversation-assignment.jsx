@@ -21,6 +21,7 @@ import { CancelQueued, StatusBadge, stopPath } from "./task-controls.jsx";
 import { canRecoverAssignment, liveStates } from "./task-status.js";
 import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
+import { SessionTag } from "./session-menu.jsx";
 
 function matchIndex(text, query) {
   if (!query || typeof text !== "string") return -1;
@@ -49,7 +50,7 @@ function executionDuration(ms) {
   return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
 }
 
-export function Assignment({ item, label, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed,
+export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview,
@@ -86,13 +87,14 @@ export function Assignment({ item, label, source, resumeSource, forkSource, onFo
   return (
     <article className="assignment" id={`assignment-${item.assignmentId}`} data-assignment={item.assignmentId}
       data-result-id={item.result?.resultId}>
-      <p className="sr-only">{label}</p>
+      <p className="sr-only">{session ? `${label} · ${session.name}` : label}</p>
       <div className="assignment-body" id={`turn-${item.assignmentId}`}>
       {!item.review && <Message align="end">
         <MessageContent className="message-user">
           <Bubble align="end" variant="muted" className="instruction">{highlightMatch(item.instruction, query)}</Bubble>
           {item.image && <p className="assignment-image muted">截图 · {item.image.name} · {imageSize(item.image.byteLength)}</p>}
           <MessageFooter className="message-meta message-sent muted">
+            {session && <SessionTag session={session} />}
             {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
             {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
             {item.promptAcceptedAt && <Timestamp label="加入会话于" value={item.promptAcceptedAt} />}

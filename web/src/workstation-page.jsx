@@ -12,7 +12,9 @@ import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
 import { approvalLoginHref, parseApprovalLink } from "./approval-link.js";
 import { approvalLinkState } from "./dispatch-feedback-state.js";
-import { conversationGroups } from "./conversation-layout.js";
+import { conversationGroups, sessionKey } from "./conversation-layout.js";
+import { taskSessions } from "./session-labels.js";
+import { SessionDot } from "./session-menu.jsx";
 import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 import { ProjectManager } from "./project-manager.jsx";
 import { cancelPath, StatusBadge, stopPath } from "./task-controls.jsx";
@@ -1209,6 +1211,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       )),
     };
   }, [records, toolNames]);
+  const sessionsByTask = useMemo(() => taskSessions([...assignmentsById.values()], item =>
+    !taskArchived && Boolean(project && !project.archived && !project.directoryUnavailable) && !item.review &&
+    item.state === "succeeded" && Boolean(item.sessionId) && item.canResume !== false && availableResumeTools.has(item.toolId)),
+  // resumeAvailability already captures the project and tool availability read above.
+  [assignmentsById, taskArchived, resumeAvailability]);
+  const recentSessionKey = resumableSessionIndex >= 0 ? sessionKey(task.assignments[resumableSessionIndex]) : null;
   const openEvidence = assignmentsById.get(evidenceAssignment);
   const chosenResult = results.get(dispatchSource?.resultId);
   const selectedResult = typeof chosenResult?.text === "string" ? chosenResult : null;
@@ -1389,6 +1397,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         useWholeResult={() => chooseSource({ resultId: selectedResult.resultId })}
         resumeFrom={resumeFrom} forkFrom={forkFrom} clearSource={() => chooseSource(null)}
         hasRecentSession={resumableSessionIndex >= 0} automaticResume={automaticResume}
+        taskSessions={sessionsByTask} recentSessionKey={recentSessionKey} assignmentsById={assignmentsById}
+        resumeAssignment={id => chooseSource({ assignmentId: id })}
         recentChanged={recentChanged} waitingForRecent={waitingForRecent}
         removeHandoff={removeHandoff} chooseHandoffTool={chooseHandoffTool}
         handoffToolId={taskRecovery ? taskRecovery.handoffToolId : transientSource?.handoffToolId}
@@ -1482,7 +1492,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         handoff: !resume, origin: dispatchOrigin(),
       });
     }}
-    label={label} source={results.get(item.sourceResultId)}
+    label={label} session={sessionsByTask.multiple ? sessionsByTask.byAssignment.get(item.assignmentId) : undefined}
+    source={results.get(item.sourceResultId)}
     materialSourceLabel={resultId => results.get(resultId)?.label}
     resumeSource={assignmentsById.get(item.resumeFromAssignmentId)}
     forkSource={assignmentsById.get(item.forkDeliveredFromAssignmentId ?? item.forkFromAssignmentId)}
@@ -1659,13 +1670,24 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               <MessageScroller.Content className="conversation-messages">
               {assignmentGroups.map(group => <MessageScroller.Item key={group.id} messageId={`assignment-${group.id}`}>
                 {group.columns ? <div className="parallel-conversations" aria-label="并行会话" tabIndex={0}>
-                  {Array.from(group.columns, ([key, entries], index) => <section key={key} className="parallel-conversation"
-                    aria-label={`${toolNames.get(entries[0].item.toolId) ?? entries[0].item.toolId} · 会话 ${index + 1}`}>
-                    <h3>{toolNames.get(entries[0].item.toolId) ?? entries[0].item.toolId} · 会话 {index + 1}</h3>
-                    {entries.map(renderAssignment)}
-                  </section>)}
+                  {Array.from(group.columns, ([key, entries]) => {
+                    const toolName = toolNames.get(entries[0].item.toolId) ?? entries[0].item.toolId;
+                    const session = sessionsByTask.byKey.get(key);
+                    // A column whose session is not numbered yet must not borrow another session's name.
+                    const name = session ? `${session.name} · ${toolName}` : `${toolName} · 未确认会话`;
+                    return <section key={key} className="parallel-conversation" aria-label={name}>
+                      <h3><SessionDot session={session} />{name}</h3>
+                      {entries.map(renderAssignment)}
+                    </section>;
+                  })}
                 </div> : <>
-                  {group.separator && <p className="conversation-separator">{toolNames.get(group.entry.item.toolId) ?? group.entry.item.toolId} · 会话切换</p>}
+                  {group.separator && (() => {
+                    const session = sessionsByTask.byKey.get(group.session);
+                    const toolName = toolNames.get(group.entry.item.toolId) ?? group.entry.item.toolId;
+                    return <p className="conversation-separator">
+                      {session ? <><SessionDot session={session} />切换到{session.name} · {toolName}</> : `${toolName} · 会话切换`}
+                    </p>;
+                  })()}
                   {renderAssignment(group.entry)}
                 </>}
               </MessageScroller.Item>)}

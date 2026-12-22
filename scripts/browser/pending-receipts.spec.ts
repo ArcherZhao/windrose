@@ -340,7 +340,7 @@ for (const legacy of [false, true]) {
       await page.reload();
       await input(page).fill(instruction);
     }
-    await page.getByRole("button", { name: "改用新会话", exact: true }).click();
+    await chooseSessionMode(page, "new");
     await chooseSessionMode(page, "existing");
     const sessions = page.getByRole("combobox", { name: "已有会话", exact: true });
     await sessions.selectOption("another-session");

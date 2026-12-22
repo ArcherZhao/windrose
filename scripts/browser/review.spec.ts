@@ -14,7 +14,7 @@ touchLayoutTest("输入框上方的触屏工具栏在窄屏不溢出并显示状
   const targets = page.getByRole("group", { name: "派发工具栏" });
   const project = targets.getByRole("combobox", { name: "项目", exact: true });
   const tool = targets.getByRole("combobox", { name: "执行工具", exact: true });
-  const sessionPicker = targets.getByRole("button", { name: "选择已有会话", exact: true });
+  const sessionPicker = targets.getByRole("button", { name: "切换会话", exact: true });
   const reviewSettings = targets.getByRole("button", { name: "审稿设置", exact: true });
   const context = targets.getByRole("button", { name: "打开上下文透视", exact: true });
   const options = targets.getByRole("button", { name: "派发选项", exact: true });
@@ -56,6 +56,7 @@ touchLayoutTest("输入框上方的触屏工具栏在窄屏不溢出并显示状
     sessions: [{ sessionId: "touch-session", title: "触屏会话" }],
   } }));
   await sessionPicker.tap();
+  await page.getByRole("button", { name: /^选择.*的已有会话…$/ }).tap();
   await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("touch-session");
   await page.keyboard.press("Escape");
   await expect(targets).toHaveAttribute("data-session-mode", "existing");
@@ -63,7 +64,8 @@ touchLayoutTest("输入框上方的触屏工具栏在窄屏不溢出并显示状
     const toolbar = element.getBoundingClientRect();
     return [...element.children].every(control => control.getBoundingClientRect().right <= toolbar.right);
   })).toBe(true);
-  await targets.getByRole("button", { name: "改用新会话", exact: true }).tap();
+  await sessionPicker.tap();
+  await page.getByRole("button", { name: "新会话", exact: true }).tap();
   await options.tap();
   await expect(page.getByRole("button", { name: /^自动审稿/ })).toHaveCount(0);
   await expect(page.getByRole("checkbox", { name: "保留文本草稿" })).toBeVisible();
@@ -84,8 +86,9 @@ touchLayoutTest("输入框上方的触屏工具栏在窄屏不溢出并显示状
   const taskId = await createDeliveredTask(workstation.origin, request, "验证默认续聊 toolbar-session");
   await page.setViewportSize({ width: 280, height: 800 });
   await page.goto(`${workstation.origin}/?task=${taskId}`);
-  await targets.getByRole("button", { name: "改用新会话", exact: true }).tap();
-  await expect(targets.getByRole("button", { name: "切回最近会话", exact: true })).toBeVisible();
+  await sessionPicker.tap();
+  await page.getByRole("button", { name: "新会话", exact: true }).tap();
+  await expect(sessionPicker).toHaveAttribute("data-kind", "new");
   expect(await targets.evaluate(element => {
     const toolbar = element.getBoundingClientRect();
     return [...element.children].every(control => control.getBoundingClientRect().right <= toolbar.right);
