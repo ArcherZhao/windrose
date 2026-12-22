@@ -1,13 +1,20 @@
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { methods, RequestError, type AgentCapabilities } from "@agentclientprotocol/sdk";
+import { hasCodexSession } from "./codex-sessions.ts";
 import { hermesPageSize, readHermesSessions, readRecentHermesSessionDirectories } from "./hermes-sessions.ts";
 import { encodeSessionCursor, nativeSessionCursorLimit, type SessionListCursor } from "./session-list-cursor.ts";
 import { ToolFailure } from "./tool-failure.ts";
 import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "./working-directory.ts";
 
 type Agent = Pick<import("./acp-protocol.ts").Agent, "request">;
-type SessionQueryState = { protocolVersion?: 1 | 2; finishing: boolean; needsInteraction: boolean; hermesDatabase?: string };
+type SessionQueryState = {
+  protocolVersion?: 1 | 2;
+  finishing: boolean;
+  needsInteraction: boolean;
+  hermesDatabase?: string;
+  codexDatabase?: string;
+};
 
 export type SessionLookupProgress = {
   method: "session/list" | "session/resume" | "session/load" | "session/fork" | null;
@@ -209,13 +216,29 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   return aliases;
 }
 
+type SessionLookupOutcome = "found" | "exhausted" | "timed_out" | "page_limit";
+
+export const directedColdStartLookupTimeoutMs = 10000;
+
+export function directedLookupTimeoutMs(preparationDeadlineAt: number | undefined, now = performance.now()) {
+  const lookupTimeoutMs = 1500;
+  if (preparationDeadlineAt === undefined) return lookupTimeoutMs;
+  // Adapters can bootstrap auth or backend services on the first list request (Antigravity takes 3-4s per process).
+  // Leave time for the global lookup and resume within the preparation budget.
+  const remainingMs = Math.floor(preparationDeadlineAt - now);
+  const resumeReserveMs = 1500;
+  return Math.max(lookupTimeoutMs, Math.min(directedColdStartLookupTimeoutMs, remainingMs - lookupTimeoutMs - resumeReserveMs));
+}
+
 export async function validateListedSession(agent: Agent, execution: SessionQueryState & {
   preparationDeadlineAt?: number; resumeProgress?: SessionLookupProgress;
 },
   cwd: string, previousCwd: string | undefined, resume: { sessionId: string; previouslyDelivered?: boolean }) {
   const progress = execution.resumeProgress;
+  const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, resume.previouslyDelivered);
+  if (sessionIdIsValid(resume.sessionId) && hasCodexSession(execution.codexDatabase, resume.sessionId, matchesDirectory)) return;
   // Some adapters accept or create missing IDs rather than rejecting the resume.
-  async function findListedSession(signal: AbortSignal, pageLimit: number, listCwd?: string) {
+  async function findListedSession(signal: AbortSignal, pageLimit: number, listCwd?: string): Promise<SessionLookupOutcome> {
     const cursors = new Set<string>();
     let cursor: string | undefined;
     function observeLookupTimeout() {
@@ -223,12 +246,17 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
       if (listCwd) progress.directedLookupTimedOut = true;
       else progress.globalLookupTimedOut = true;
     }
-    for (let index = 0; index < pageLimit && !signal.aborted; index++) {
+    for (let index = 0; index < pageLimit; index++) {
+      if (signal.aborted) {
+        observeLookupTimeout();
+        return "timed_out";
+      }
       if (progress) {
         progress.method = "session/list";
         progress.lookupScope = listCwd === cwd ? "project" : listCwd ? "previous_project" : "global";
         progress.methodStartedAt = performance.now();
       }
+      let rejectedRemovedDir = false;
       const page = await sessionPage(agent, execution, cwd, previousCwd, cursor, listCwd ? "native-cwd" : "all",
         resume.previouslyDelivered, { signal, listCwd })
         .catch(error => {
@@ -238,42 +266,37 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
           }
           // An adapter can reject a removed directory even if it still catalogs sessions from it.
           if (listCwd && listCwd !== cwd && error instanceof RequestError &&
-              (error.code === -32002 || error.code === -32602)) return;
+              (error.code === -32002 || error.code === -32602)) {
+            rejectedRemovedDir = true;
+            return;
+          }
           throw error;
         });
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
-      if (!page) return;
-      if (page.sessions.some(item => item.sessionId === resume.sessionId)) return true;
+      if (!page) return rejectedRemovedDir ? "exhausted" : "timed_out";
+      if (page.sessions.some(item => item.sessionId === resume.sessionId)) return "found";
       cursor = validateNativeSessionCursor(page.nextCursor);
-      if (cursor === undefined) return false;
+      if (cursor === undefined) return "exhausted";
       if (cursors.has(cursor)) throw new ToolFailure("工具返回了重复的会话分页");
       cursors.add(cursor);
     }
-    observeLookupTimeout();
+    return "page_limit";
   }
   // Verification holds the dispatch slot. The directed probes share one limit and the global fallback has its own.
   const lookupTimeoutMs = 1500;
-  let directedTimeoutMs = lookupTimeoutMs;
-  if (execution.preparationDeadlineAt !== undefined) {
-    // Adapters can bootstrap auth or backend services on the first list request.
-    // Leave time for the global lookup and resume within the preparation budget.
-    const remainingMs = Math.floor(execution.preparationDeadlineAt - performance.now());
-    const resumeReserveMs = 1500;
-    directedTimeoutMs = Math.max(lookupTimeoutMs, Math.min(5000, remainingMs - lookupTimeoutMs - resumeReserveMs));
-  }
-  const directed = AbortSignal.timeout(directedTimeoutMs);
+  const directed = AbortSignal.timeout(directedLookupTimeoutMs(execution.preparationDeadlineAt));
   let listed = await findListedSession(directed, 16, cwd);
   const prior = activePreviousCwd(cwd, previousCwd);
-  if (!listed && prior) listed = await findListedSession(directed, 4, prior);
-  if (!listed) {
-    const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, resume.previouslyDelivered);
+  if (listed !== "found" && prior) listed = await findListedSession(directed, 4, prior);
+  if (listed !== "found") {
     const supplemental = readHermesSessions(execution.hermesDatabase, resume.sessionId, matchesDirectory);
-    listed = scopedSessions(supplemental, matchesDirectory).length > 0;
+    if (scopedSessions(supplemental, matchesDirectory).length > 0) listed = "found";
   }
-  if (!listed) {
+  if (listed !== "found") {
     const found = await findListedSession(AbortSignal.timeout(lookupTimeoutMs), 8);
-    if (found === undefined) throw new ToolFailure("会话验证超出查找限制");
-    if (!found) throw new ToolFailure("会话不在当前项目的会话列表中");
+    if (found === "timed_out") throw new ToolFailure("会话验证超时");
+    if (found === "page_limit") throw new ToolFailure("会话验证超出查找限制");
+    if (found === "exhausted") throw new ToolFailure("会话不在当前项目的会话列表中");
   }
 }

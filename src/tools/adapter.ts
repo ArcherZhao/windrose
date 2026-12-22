@@ -22,6 +22,7 @@ export type ToolResult = {
 };
 import { projectInstruction } from "../instruction-parts.ts";
 import { ProjectFileReferenceError, resolveProjectFileReferences, type FileReferenceInput } from "../project-file-references.ts";
+import { codexSessionDatabase } from "./codex-sessions.ts";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
 import {
   authStatusSection, isAuthRequiredError, isQuotaExceededError, normalizeAuthStatus, normalizeQuotaStatus,
@@ -113,7 +114,7 @@ export type SessionCompactionSummary = {
 export type ResumeFailureDiagnostic = Omit<SessionLookupProgress, "methodStartedAt"> & {
   elapsedMs: number;
   methodElapsedMs: number | null;
-  kind: "resume_unsupported" | "lookup_unsupported" | "lookup_limit" | "session_not_listed" |
+  kind: "resume_unsupported" | "lookup_unsupported" | "lookup_limit" | "lookup_timeout" | "session_not_listed" |
     "session_mismatch" | "lookup_invalid" | "authentication_required" | "quota_exceeded" |
     "interaction_required" | "resume_timeout" | "thread_active_writer" | "request_rejected" |
     "connection_closed" | "process_exited" | "unexpected_error";
@@ -226,6 +227,7 @@ type Execution = {
   authMethods?: number;
   steeringSupported?: boolean;
   hermesDatabase?: string;
+  codexDatabase?: string;
   unconfirmedLegacyModel?: boolean;
   confirmedHermesReasoning?: string;
 };
@@ -269,6 +271,7 @@ function resumeFailureKind(error: unknown, authentication: boolean, quotaExceede
       case "工具不支持恢复会话": return "resume_unsupported";
       case "工具不支持验证所选会话": return "lookup_unsupported";
       case "会话验证超出查找限制": return "lookup_limit";
+      case "会话验证超时": return "lookup_timeout";
       case "会话不在当前项目的会话列表中": return "session_not_listed";
       case "工具恢复了不同的会话": return "session_mismatch";
       case "工具返回了重复的会话分页":
@@ -791,6 +794,9 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       (protocolVersion === 1 || isSupportedCodex(execution.agentName, execution.agentVersion));
     if (execution.agentName === "hermes-agent") {
       execution.hermesDatabase = hermesSessionDatabase(environment, tool.args);
+    }
+    if (execution.agentName === "@agentclientprotocol/codex-acp" || execution.agentName === "codex-acp") {
+      execution.codexDatabase = codexSessionDatabase(environment);
     }
     return operation(agent, initialized.agentCapabilities ?? {}, execution);
   };

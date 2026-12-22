@@ -12,6 +12,7 @@ import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolS
   type SessionNoticeSummary, type ToolActivity } from "./adapter.ts";
 import type { ToolApproval } from "./approval.ts";
 import { readHermesSessions } from "./hermes-sessions.ts";
+import { directedColdStartLookupTimeoutMs, directedLookupTimeoutMs } from "./session-discovery.ts";
 import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
 import { identifyProjectDirectory } from "./working-directory.ts";
@@ -872,7 +873,16 @@ test("Codex 会话查找达到准备总时限时不恢复会话或发送正文",
   }
 });
 
-test("恢复会话时限制全局分页和单次查询时间", async () => {
+test("首轮会话查找冷启动预算封顶为 10 秒并保留全局与恢复余量", () => {
+  const now = 10_000;
+  assert.equal(directedColdStartLookupTimeoutMs, 10_000);
+  assert.equal(directedLookupTimeoutMs(undefined, now), 1500);
+  assert.equal(directedLookupTimeoutMs(now + 120_000, now), 10_000);
+  assert.equal(directedLookupTimeoutMs(now + 10_000, now), 7000);
+  assert.equal(directedLookupTimeoutMs(now + 4000, now), 1500);
+});
+
+test("恢复会话时限制全局分页和单次查询时间，并区分超时与分页上限", async () => {
   const root = mkdtempSync(join(tmpdir(), "windrose-resume-limit-"));
   try {
     const script = String.raw`
@@ -902,16 +912,133 @@ test("恢复会话时限制全局分页和单次查询时间", async () => {
       await assert.rejects(runTool(tool, {
         ...options, timeoutMs: 5000, resume: { sessionId: "missing", requireListed: true },
         onResumeFailure: diagnostic => diagnostics.push(diagnostic),
-      }), /会话验证超出查找限制/);
+      }), scenario === "stalled" ? /会话验证超时/ : /会话验证超出查找限制/);
       assert.equal(diagnostics.length, 1);
       assert.equal(diagnostics[0].method, "session/list");
-      assert.equal(diagnostics[0].kind, "lookup_limit");
+      assert.equal(diagnostics[0].kind, scenario === "stalled" ? "lookup_timeout" : "lookup_limit");
       assert.equal(diagnostics[0].lookupScope, "global");
       assert.equal(diagnostics[0].globalLookupTimedOut, scenario === "stalled");
       const requests = readFileSync(log, "utf8").trim().split("\n");
       assert.ok(requests.length < 20);
       assert.ok(requests.slice(1).every(method => method === "session/list"));
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Codex 续聊优先用本地状态库验证项目归属，避开 session/list 阻塞并保持边界隔离", async () => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "windrose-codex-state-db-")));
+  try {
+    const projectCwd = join(root, "project");
+    const otherCwd = join(root, "other");
+    const previousCwd = join(root, "moved");
+    const linkedCwd = join(root, "linked");
+    const codexHome = join(root, "codex-home");
+    mkdirSync(projectCwd);
+    mkdirSync(otherCwd);
+    mkdirSync(codexHome);
+    symlinkSync(otherCwd, linkedCwd);
+    const threadsSchema = "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT NOT NULL, title TEXT NOT NULL, " +
+      "updated_at INTEGER NOT NULL, archived INTEGER NOT NULL, source TEXT NOT NULL, preview TEXT NOT NULL DEFAULT '', " +
+      "attached_thread_parent_id TEXT)";
+    const insertThread = "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+    // A newer state DB from another Codex install sharing CODEX_HOME must be ignored; the bundled Codex writes state_5.
+    const newerDb = new DatabaseSync(join(codexHome, "state_6.sqlite"));
+    try {
+      newerDb.exec(threadsSchema);
+      newerDb.prepare(insertThread).run("newer-db-only", projectCwd, "其他版本库", 100, 0, "vscode", "预览", null);
+    } finally {
+      newerDb.close();
+    }
+    const db = new DatabaseSync(join(codexHome, "state_5.sqlite"));
+    try {
+      db.exec(threadsSchema);
+      const add = db.prepare(insertThread);
+      add.run("active-session", projectCwd, "当前项目", 200, 0, "vscode", "预览", null);
+      add.run("moved-session", previousCwd, "迁移项目", 190, 0, "cli", "预览", null);
+      add.run("archived-session", projectCwd, "已归档", 180, 1, "vscode", "预览", null);
+      add.run("subagent-session", projectCwd, "子代理", 170, 0,
+        JSON.stringify({ subagent: { thread_spawn: { parent_thread_id: "active-session" } } }), "预览", null);
+      add.run("exec-session", projectCwd, "无头执行", 160, 0, "exec", "预览", null);
+      add.run("other-project", otherCwd, "其他项目", 150, 0, "vscode", "预览", null);
+      add.run("retargeted-link", linkedCwd, "重定向别名", 140, 0, "vscode", "预览", null);
+      add.run("empty-session", projectCwd, "空会话", 130, 0, "vscode", "", null);
+      add.run("attached-session", projectCwd, "附属线程", 120, 0, "vscode", "预览", "active-session");
+    } finally {
+      db.close();
+    }
+    const log = join(root, "requests.log");
+    const script = String.raw`
+      import { appendFileSync } from "node:fs";
+      import { createInterface } from "node:readline";
+      const [, log, agentName, listBehavior] = process.argv;
+      for await (const line of createInterface({ input: process.stdin })) {
+        const { id, method, params } = JSON.parse(line);
+        if (id === undefined) continue;
+        appendFileSync(log, method + "\n");
+        const send = packet => console.log(JSON.stringify({ jsonrpc: "2.0", ...packet }));
+        const reply = result => send({ id, result });
+        if (method === "initialize") reply({ protocolVersion: 1,
+          agentInfo: { name: agentName, version: "2.16.1" },
+          agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } });
+        if (method === "session/list" && listBehavior === "empty") reply({ sessions: [] });
+        if (method === "session/resume") reply({ sessionId: params.sessionId });
+        if (method === "session/prompt") {
+          send({ method: "session/update", params: { sessionId: params.sessionId, update: {
+            sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + params.sessionId },
+          } } });
+          reply({ stopReason: "end_turn" });
+        }
+      }
+    `;
+    const stalledListCodex = (extraEnv: Record<string, string> = {}) => ({
+      acpVersion: 1 as const,
+      command: process.execPath,
+      args: ["--input-type=module", "-e", script, log, "@agentclientprotocol/codex-acp", "stall"],
+      env: { CODEX_HOME: codexHome, ...extraEnv },
+    });
+    const emptyListCodex = (agentName = "@agentclientprotocol/codex-acp", extraEnv: Record<string, string> = {}) => ({
+      acpVersion: 1 as const,
+      command: process.execPath,
+      args: ["--input-type=module", "-e", script, log, agentName, "empty"],
+      env: { CODEX_HOME: codexHome, ...extraEnv },
+    });
+
+    // Even when session/list stalls indefinitely, local state_5.sqlite verifies active and moved sessions without calling session/list.
+    assert.deepEqual(await runTool(stalledListCodex(), {
+      ...options, cwd: projectCwd, timeoutMs: 2500, resume: { sessionId: "active-session", requireListed: true },
+    }), { text: "ok:active-session", sessionId: "active-session" });
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["initialize", "session/resume", "session/prompt"]);
+
+    assert.deepEqual(await runTool(stalledListCodex(), {
+      ...options, cwd: projectCwd, previousCwd, timeoutMs: 2500, resume: { sessionId: "moved-session", requireListed: true },
+    }), { text: "ok:moved-session", sessionId: "moved-session" });
+
+    // Newer-DB-only, archived, subagent, exec, other project, retargeted symlink, empty and attached sessions must not pass local verification.
+    for (const sessionId of ["newer-db-only", "archived-session", "subagent-session", "exec-session", "other-project", "retargeted-link", "empty-session", "attached-session"]) {
+      await assert.rejects(runTool(emptyListCodex(), {
+        ...options, cwd: projectCwd, resume: { sessionId, requireListed: true },
+      }), /会话不在当前项目/);
+    }
+
+    // Custom MODEL_PROVIDER, CODEX_CONFIG, relocated CODEX_SQLITE_HOME, replaced CODEX_PATH, or non-absolute CODEX_HOME falls back to native session/list.
+    for (const extraEnv of [
+      { MODEL_PROVIDER: "custom" },
+      { CODEX_SQLITE_HOME: codexHome },
+      { CODEX_PATH: process.execPath },
+      { CODEX_CONFIG: '{"model_provider":"custom"}' },
+      { CODEX_HOME: "~/.codex-non-canonical" },
+    ]) {
+      await assert.rejects(runTool(emptyListCodex("@agentclientprotocol/codex-acp", extraEnv), {
+        ...options, cwd: projectCwd, resume: { sessionId: "active-session", requireListed: true },
+      }), /会话不在当前项目/);
+    }
+
+    // Non-Codex adapters must not use Codex's local state DB.
+    await assert.rejects(runTool(emptyListCodex("other-acp"), {
+      ...options, cwd: projectCwd, resume: { sessionId: "active-session", requireListed: true },
+    }), /会话不在当前项目/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
