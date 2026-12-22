@@ -12,7 +12,19 @@ test("Dreaming 默认关闭，兼容 Provider 为正式配置项", () => {
   assert.equal(defaults.model, "qwen2.5:14b");
   assert.equal(defaults.apiKeyEnv, "WINDROSE_DREAM_API_KEY");
   assert.equal(defaults.maxOutputTokens, 8192);
+  assert.equal(defaults.structuredOutput, "text");
   assert.deepEqual(readDreaming({ provider: "openai-compatible" }), defaults);
+});
+
+test("结构化输出模式显式选择，非法值在配置加载时拒绝", () => {
+  for (const provider of ["openai", "openai-compatible"]) {
+    for (const structuredOutput of ["text", "json_object", "json_schema"]) {
+      assert.equal(readDreaming({ provider, model: "fixture-model", structuredOutput }).structuredOutput, structuredOutput);
+    }
+  }
+  for (const structuredOutput of [null, "", "auto", "json", true]) {
+    assert.throws(() => readDreaming({structuredOutput}), /structuredOutput/);
+  }
 });
 
 test("OpenAI Provider 使用官方默认地址和凭据变量，并保留全项目授权", () => {

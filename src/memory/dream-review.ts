@@ -1,5 +1,6 @@
 import { stringify } from "yaml";
 import { type DreamConfig, requestDreamCompletion } from "./dreamer-runner.ts";
+import { reviewSchema } from "./dream-schemas.ts";
 import { splitMemoryMarkdown } from "./markdown-store.ts";
 import type { MemoryItem } from "./types.ts";
 
@@ -146,12 +147,15 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
       "or a point-in-time status or progress snapshot. Use low only for durable low-risk project facts and pitfalls. " +
       'Return only JSON {"recommendation":"approve|revise|reject|check","reason":"problem and next step","riskTier":"low|high","riskFlags":[],' +
       '"citations":[{"claim":"supported claim","evidence":1}],"related":[1],"revision":{"title":"title","body":"body"}}. ' +
-      "Use only numbered evidence and related entries from this request. Omit revision unless proposing a rewrite.",
+      "Use only numbered evidence and related entries from this request. " +
+      (config.structuredOutput === "json_schema"
+        ? "Set revision to null unless proposing a rewrite."
+        : "Omit revision unless proposing a rewrite."),
     JSON.stringify({
       proposal: { kind: proposal.kind, title: proposal.title, body: proposal.body },
       evidence: evidence.map(({ text }, index) => ({ number: index + 1, text })),
       related: candidates.map(({ title, body }, index) => ({ number: index + 1, title, body: body.slice(0, 2_000).toWellFormed() })),
-    }), signal));
+    }), signal, reviewSchema));
 
   // A model that still answers with the retired defer gets no highlighted action, as with stored deferrals.
   const recommendation = output.recommendation === "defer" ? "check" : output.recommendation;
@@ -172,6 +176,6 @@ export async function reviewDreamProposal(config: DreamConfig, proposal: MemoryI
   const riskTier = output.riskTier === "low" && (flags === undefined || riskFlags !== undefined) ? "low" : "high";
   return ready({ recommendation, reason: text(output.reason, 1_400), citations, related, compared, riskTier,
     ...(riskFlags?.length ? { riskFlags } : {}),
-    ...(recommendation === "revise" && output.revision !== undefined && citations.length
+    ...(recommendation === "revise" && output.revision != null && citations.length
       ? { suggestedContent: revision(proposal, output.revision) } : {}) });
 }

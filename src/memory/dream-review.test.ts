@@ -85,6 +85,48 @@ test("旧审核建议的暂缓按下一步操作换算，拿不准的不突出�
   assert.equal(presentReview(stored("approve", "所给对照集为空。"), "fact").reason, "所给对照集为空。");
 });
 
+test("Dreaming 结构化审核要求完整字段并允许空修订稿，保留证据校验", async t => {
+  const proposal = fact("proposal", "时间戳使用 UTC");
+  const evidence = [{ ref, text: "项目内所有时间戳使用 UTC。" }];
+  const requests: any[] = [];
+  let content: Record<string, unknown> = {
+    recommendation: "approve", reason: "证据充分，可直接批准。", riskTier: "low", riskFlags: [],
+    citations: [{ claim: "时间戳使用 UTC", evidence: 1 }], related: [], revision: null,
+  };
+  const provider = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) }, finish_reason: "stop" }] }));
+  });
+  await new Promise<void>(resolve => provider.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve, reject) => provider.close(error => error ? reject(error) : resolve())));
+  const address = provider.address();
+  assert.ok(address && typeof address === "object");
+  const config = {
+    enabled: true, idleMinutes: 1, provider: "openai-compatible" as const, structuredOutput: "json_schema" as const,
+    baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fixture", requestTimeoutMs: 5000,
+    maxOutputTokens: 8192, apiKeyEnv: "WINDROSE_TEST_REVIEW_KEY",
+  };
+  const review = () => reviewDreamProposal(config, proposal, evidence, [], t.signal);
+  const approved = await review();
+  assert.equal(approved.recommendation, "approve");
+  assert.equal(approved.suggestedContent, undefined);
+  const format = requests[0].response_format;
+  assert.equal(format.type, "json_schema");
+  assert.equal(format.json_schema.strict, true);
+  const schema = format.json_schema.schema;
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ["recommendation", "reason", "riskTier", "riskFlags", "citations", "related", "revision"]);
+  assert.ok(schema.properties.revision.anyOf.some((branch: any) => branch.type === "null"));
+  assert.match(JSON.stringify(requests[0].messages), /Set revision to null/);
+  content = { ...content, recommendation: "revise", revision: { title: "项目采用 UTC", body: "时间戳统一使用 UTC。" } };
+  assert.match((await review()).suggestedContent!, /时间戳统一使用 UTC。/);
+  content = { ...content, citations: [{ claim: "时间戳使用 UTC", evidence: 2 }] };
+  await assert.rejects(review(), /审核建议引用超出本轮材料/);
+});
+
 test("Dreaming 审核把决策和偏好交给本人确认，证据读不全时不给建议，模型旧式暂缓不突出任何操作", async t => {
   const decision = parseMemoryMarkdown("projects/git~example~a1a1a1a1a1a1/decisions/choice.md",
     `---\nid: choice\nkind: decision\nevidence_refs: ["${ref}"]\n---\n# 采用方案甲\n\n本项目采用方案甲。\n`);

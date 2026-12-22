@@ -3,6 +3,7 @@ import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:pat
 
 const reasoningEfforts = ["none", "low", "medium", "high", "xhigh"] as const;
 type ReasoningEffort = typeof reasoningEfforts[number];
+export type StructuredOutput = "text" | "json_object" | "json_schema";
 
 function readReasoningEffort(value: unknown): ReasoningEffort | undefined {
   if (value === undefined) return;
@@ -13,6 +14,7 @@ function readReasoningEffort(value: unknown): ReasoningEffort | undefined {
 
 export type DreamingConfig = {
   enabled: boolean; idleMinutes: number; provider: "openai" | "openai-compatible";
+  structuredOutput: StructuredOutput;
   baseUrl: string; model: string; apiKeyEnv: string; maxOutputTokens: number;
   reasoningEffort?: ReasoningEffort; requestTimeoutMs: number;
   reviewProjectIds: string[];
@@ -93,6 +95,10 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
   if (provider !== "openai" && provider !== "openai-compatible") {
     throw new Error("memory.dreaming.provider 必须是 openai 或 openai-compatible");
   }
+  const structuredOutput = dreaming.structuredOutput === undefined ? "text" : dreaming.structuredOutput;
+  if (structuredOutput !== "text" && structuredOutput !== "json_object" && structuredOutput !== "json_schema") {
+    throw new Error("memory.dreaming.structuredOutput 必须是 text、json_object 或 json_schema");
+  }
   const baseUrl = nonempty(dreaming.baseUrl, provider === "openai" ? "https://api.openai.com/v1" :
     "http://127.0.0.1:11434/v1", "memory.dreaming.baseUrl");
   let url: URL;
@@ -132,6 +138,7 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
       enabled: dreamEnabled,
       idleMinutes: number(dreaming.idleMinutes, 5, 0.001, 7 * 24 * 60, "memory.dreaming.idleMinutes"),
       provider,
+      structuredOutput,
       baseUrl: url.toString().replace(/\/+$/u, ""),
       model: nonempty(dreaming.model, "qwen2.5:14b", "memory.dreaming.model"),
       apiKeyEnv,

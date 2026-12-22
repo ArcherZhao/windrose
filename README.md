@@ -104,6 +104,8 @@ Windrose 使用 AI SDK 直连 Chat Completions 服务。启用时须指定 `prov
 
 交付提取、轨迹偏好提取和提案审核共用以下设置。
 
+- `structuredOutput` 按工作机选择，与 `provider` 独立。省略或设为 `"text"` 时仅用提示词要求 JSON，不发送 `response_format`。只支持 JSON 模式的服务可选 `"json_object"`。支持严格 JSON Schema 的服务可选 `"json_schema"`，三类请求各自指定字段和类型。所有模式均保留业务校验和证据核验。
+- 服务明确拒绝指定格式或报告约束未生效时，Dreaming 暂停，不会自动改用其他模式。请按该模型实际支持的能力调整 `memory.dreaming.structuredOutput`，再重启工作机。若服务静默忽略参数，客户端无法仅凭一次格式正确的响应确认服务端已启用约束。
 - `apiKeyEnv` 是环境变量名，默认 `WINDROSE_DREAM_API_KEY`。该变量和显式指定的凭据变量会从 ACP 工具环境中移除，包括工具自己配置的同名变量。
 - `reasoningEffort` 可省略以使用模型默认值。Windrose 统一接受 `none`、`low`、`medium`、`high`、`xhigh` 五档。所有 OpenAI 模型按同一规则处理。支持所选档位时按原值发送，SDK 已知不支持时会调整档位或省略参数，并输出提示。兼容端点需自行支持所选档位，不确定时省略。指定推理强度后不同时发送温度参数。
 - `maxOutputTokens` 控制单次生成上限，OpenAI 默认 16,384，兼容服务默认 8,192。推理 token 也占用额度。响应体上限为 64 KiB。

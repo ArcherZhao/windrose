@@ -19,6 +19,102 @@ test.afterEach(() => {
   else process.env[config.apiKeyEnv] = previousKey;
 });
 const answer = { proposals: [] };
+const schema = {
+  type: "object", properties: { proposals: { type: "array", items: { type: "string" } } },
+  required: ["proposals"], additionalProperties: false,
+};
+
+test("两种 Provider 均按配置发送显式结构化输出模式和严格 Schema", async t => {
+  const formats: unknown[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: URL, options: RequestInit) => {
+    const body = JSON.parse(String(options.body));
+    formats.push(body.response_format);
+    return Response.json({ choices: [{ index: 0, message: { content: JSON.stringify(answer) }, finish_reason: "stop" }] });
+  });
+  for (const provider of ["openai", "openai-compatible"] as const) {
+    for (const structuredOutput of ["text", "json_object", "json_schema"] as const) {
+      assert.deepEqual(await requestDreamCompletion({ ...config, provider, structuredOutput }, instructions, prompt, t.signal, schema), answer);
+    }
+  }
+  const expected = [undefined, { type: "json_object" }, {
+    type: "json_schema", json_schema: { name: "dreaming", strict: true, schema },
+  }];
+  assert.deepEqual(formats, [...expected, ...expected]);
+});
+
+test("模型明确拒绝或未执行结构化约束时作为配置错误且不降级重发", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({error: {
+    code: "unsupported_parameter", param: "response_format.type", message: "fixture-private-content",
+  }}, {status: 400}));
+  for (const provider of ["openai", "openai-compatible"] as const) {
+    for (const structuredOutput of ["json_object", "json_schema"] as const) {
+      const structured = { ...config, provider, structuredOutput };
+      fetch.mock.mockImplementation(async () => Response.json({error: {
+        code: "unsupported_parameter", param: "response_format.type", message: "fixture-private-content",
+      }}, {status: 400}));
+      await assert.rejects(requestDreamCompletion(structured, instructions, prompt, t.signal, schema),
+        error => runner.isDreamingConfigurationError(error) && !String(error).includes("fixture-private-content"));
+      const warning = structuredOutput === "json_schema" ? "response_format strict json_schema not enforced" : "response_format not enforced";
+      fetch.mock.mockImplementation(async () => Response.json({
+        choices: [{ index: 0, message: { content: JSON.stringify(answer) }, finish_reason: "stop" }],
+      }, {headers: {Warning: `199 omlx "${warning}; fixture-private-content"`}}));
+      await assert.rejects(requestDreamCompletion(structured, instructions, prompt, t.signal, schema),
+        error => runner.isDreamingConfigurationError(error) && !String(error).includes("fixture-private-content"));
+    }
+  }
+  assert.equal(fetch.mock.callCount(), 8);
+});
+
+test("结构化模式的参数校验错误与单次输入错误分别处理", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    detail: [{ loc: ["body", "response_format", "type"], msg: "fixture-private-content" }],
+  }, { status: 422 }));
+  const structured = { ...config, structuredOutput: "json_schema" as const };
+  await assert.rejects(requestDreamCompletion(structured, instructions, prompt, t.signal, schema),
+    runner.isDreamingConfigurationError);
+  fetch.mock.mockImplementation(async () => Response.json({
+    error: { code: "context_length_exceeded", param: "response_format" },
+  }, { status: 400 }));
+  await assert.rejects(requestDreamCompletion(structured, instructions, prompt, t.signal, schema),
+    error => error instanceof runner.DreamingInputRejected);
+  assert.equal(fetch.mock.callCount(), 2);
+});
+
+test("提案生成调用使用独立 Schema", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async (_url: URL, options: RequestInit) => {
+    const { response_format: format } = JSON.parse(String(options.body));
+    assert.equal(format.type, "json_schema");
+    assert.equal(format.json_schema.strict, true);
+    const proposal = format.json_schema.schema.properties.proposals.items;
+    assert.equal(proposal.properties.projectKey.type, "string");
+    assert.equal(proposal.properties.evidenceRefs.type, "array");
+    assert.deepEqual(proposal.properties.kind.enum, ["decision", "pitfall", "fact", "preference"]);
+    return Response.json({choices: [{index: 0, message: {content: JSON.stringify(answer)}, finish_reason: "stop"}]});
+  });
+  assert.deepEqual(await runner.requestDream({ ...config, structuredOutput: "json_schema", enabled: true, idleMinutes: 5 }, [], t.signal), answer);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("严格结构化模式拒绝缺少 Schema、非对象及附加解释的输出", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ choices: [
+    { index: 0, message: { content: "[]" }, finish_reason: "stop" },
+  ] }));
+  await assert.rejects(requestDreamCompletion({ ...config, structuredOutput: "json_schema" }, instructions, prompt, t.signal),
+    runner.isDreamingConfigurationError);
+  assert.equal(fetch.mock.callCount(), 0);
+  await assert.rejects(requestDreamCompletion({ ...config, structuredOutput: "json_object" }, instructions, prompt, t.signal), /JSON/);
+  fetch.mock.mockImplementation(async () => Response.json({ choices: [
+    { index: 0, message: { content: '{"proposals":[]}\nThis is a fixture-private-explanation.' }, finish_reason: "stop" },
+  ] }));
+  await assert.rejects(requestDreamCompletion({ ...config, structuredOutput: "json_schema" }, instructions, prompt, t.signal, schema),
+    error => error instanceof Error && /JSON/.test(error.message) && !String(error).includes("fixture-private-explanation"));
+  fetch.mock.mockImplementation(async () => Response.json({ choices: [
+    { index: 0, message: { content: '{"proposals":[' }, finish_reason: "length" },
+  ] }));
+  await assert.rejects(requestDreamCompletion({ ...config, structuredOutput: "json_schema" }, instructions, prompt, t.signal, schema),
+    /token 上限/);
+  assert.equal(fetch.mock.callCount(), 3);
+});
 
 test("OpenAI 官方请求使用 completion token 上限，不设置温度，且正常解析 JSON", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async (url: URL, options: RequestInit) => {

@@ -18,16 +18,18 @@ type Material = { n: number; isNew: boolean; userText?: string; resultText?: str
 async function provider(t: TestContext, respond: (material: Material[]) => unknown) {
   const calls: Material[][] = [];
   const sizes: number[] = [];
+  const formats: any[] = [];
   const server = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of request) chunks.push(chunk);
-    const { messages } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const { messages, response_format } = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    formats.push(response_format);
     const text = messages[1].content;
     sizes.push(text.length);
     const material = JSON.parse(text);
     calls.push(material);
     response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(respond(material)) } }] }));
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(respond(material)) }, finish_reason: "stop" }] }));
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
@@ -35,7 +37,7 @@ async function provider(t: TestContext, respond: (material: Material[]) => unkno
   assert.ok(address && typeof address === "object");
   const config = { enabled: true, idleMinutes: 1, provider: "openai-compatible" as const,
     baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "fixture", requestTimeoutMs: 5000, maxOutputTokens: 8192, apiKeyEnv: "WINDROSE_TEST_TASTE_KEY" };
-  return { config, calls, sizes };
+  return { config, calls, sizes, formats };
 }
 
 function proposal(direct: number, quote: string, extras = {}) {
@@ -75,6 +77,24 @@ test("无裁决的用户纠偏可提取，角色与作用域固定，直接证�
   ]);
   assert.equal(validTasteEvidence(fixture, draft), true);
   assert.equal(validTasteEvidence(task(fixture.turns[0]), draft), false);
+});
+
+test("结构化轨迹提取发送偏好专用 Schema 并继续校验用户原文", async t => {
+  const fixture = task(turn(1, "修改界面"), turn(2, "以后先执行测试"));
+  const { config, formats } = await provider(t, () => ({ proposals: [
+    proposal(2, "虚假的原文", { paths: [], entities: [], tags: [] }),
+    proposal(2, "以后先执行测试", { paths: [], entities: [], tags: [] }),
+  ] }));
+  const result = await extractTaste(fixture, 0, { ...config, structuredOutput: "json_schema" }, uuid, t.signal);
+  const format = formats[0];
+  assert.equal(format.type, "json_schema");
+  assert.equal(format.json_schema.strict, true);
+  const schema = format.json_schema.schema.properties.proposals.items;
+  assert.equal(schema.additionalProperties, false);
+  assert.deepEqual(schema.required, ["title", "body", "direct", "quote", "evidence", "paths", "entities", "tags"]);
+  assert.deepEqual(schema.properties.evidence.items.properties.source.enum, ["instruction", "result"]);
+  assert.equal(result.proposals.length, 1);
+  assert.equal(validTasteEvidence(fixture, result.proposals[0]), true);
 });
 
 test("仅新裁决或系统审稿不会调用模型", async t => {

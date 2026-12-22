@@ -29,6 +29,7 @@
       "enabled": false,
       "idleMinutes": 5,
       "provider": "openai-compatible",
+      "structuredOutput": "text",
       "baseUrl": "http://127.0.0.1:11434/v1",
       "model": "qwen2.5:14b",
       "requestTimeoutMs": 180000,

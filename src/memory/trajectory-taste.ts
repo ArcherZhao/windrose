@@ -1,4 +1,5 @@
 import { type DreamConfig, requestDreamCompletion } from "./dreamer-runner.ts";
+import { tasteSchema } from "./dream-schemas.ts";
 import { proposals, sanitizePaths, type DreamSourceEvidence } from "./dream-proposal.ts";
 import { parseMemoryMarkdown } from "./markdown-store.ts";
 import { reviewContentKey } from "./dream-review.ts";
@@ -360,7 +361,7 @@ export async function extractTaste(task: TasteTask, after: number, config: Dream
       "The direct numbered turn must be cited with source instruction. Quotes must be verbatim from its userText. " +
       "Cite instruction only if userText is present, and result only when resultText is present. " +
       "Paths must be drawn only from cited rows. Never infer a preference from a verdict or review opinion alone.",
-    materialJson(entries), signal);
+    materialJson(entries), signal, tasteSchema);
   signal.throwIfAborted();
   if (!response || typeof response !== "object" || !("proposals" in response) || !Array.isArray(response.proposals)) {
     throw new Error("任务轨迹模型响应缺少 proposals");
