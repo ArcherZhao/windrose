@@ -381,7 +381,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const automatic = chosenSessionMode === "recent" && (taskRecovery
     ? !taskRecovery.source?.resultId && !taskRecovery.source?.forkFromAssignmentId : !transientSource?.explicit);
   const project = task && bootstrap?.projects.find(item => item.id === task.projectId);
-  const availableResumeTools = new Set(bootstrap?.tools.filter(item => item.available).map(item => item.id));
+  const availableResumeTools = useMemo(() =>
+    new Set(bootstrap?.tools.filter(item => item.available).map(item => item.id)), [bootstrap?.tools]);
+  const canResumeInProject = !taskArchived && Boolean(project && !project.archived && !project.directoryUnavailable);
   const resumeAvailability = task && bootstrap ? JSON.stringify([Boolean(project), Boolean(project?.archived),
     Boolean(project?.directoryUnavailable), [...new Set(task.assignments.map(item => item.toolId))]
       .filter(id => availableResumeTools.has(id)).sort()]) : null;
@@ -390,7 +392,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       availableResumeTools.has(item.toolId);
   }
   const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
-  const resumableSessionIndex = !taskArchived && project && !project.archived && !project.directoryUnavailable
+  const resumableSessionIndex = canResumeInProject
     ? task.assignments.findLastIndex(canResumeAutomatically) : -1;
   const latestSessionIndex = automatic ? resumableSessionIndex : -1;
   const latestSession = latestSessionIndex >= 0 ? task.assignments[latestSessionIndex] : undefined;
@@ -1212,10 +1214,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     };
   }, [records, toolNames]);
   const sessionsByTask = useMemo(() => taskSessions([...assignmentsById.values()], item =>
-    !taskArchived && Boolean(project && !project.archived && !project.directoryUnavailable) && !item.review &&
+    canResumeInProject && !item.review &&
     item.state === "succeeded" && Boolean(item.sessionId) && item.canResume !== false && availableResumeTools.has(item.toolId)),
-  // resumeAvailability already captures the project and tool availability read above.
-  [assignmentsById, taskArchived, resumeAvailability]);
+  [assignmentsById, canResumeInProject, availableResumeTools]);
   const recentSessionKey = resumableSessionIndex >= 0 ? sessionKey(task.assignments[resumableSessionIndex]) : null;
   const openEvidence = assignmentsById.get(evidenceAssignment);
   const chosenResult = results.get(dispatchSource?.resultId);
