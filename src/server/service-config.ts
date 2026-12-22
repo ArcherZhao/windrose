@@ -48,7 +48,7 @@ export type ServiceConfig = {
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
   claudeGracefulStop?: boolean;
-  memory?: Partial<MemoryConfig>;
+  memory?: Partial<Omit<MemoryConfig, "dreaming">> & { dreaming?: Partial<MemoryConfig["dreaming"]> };
   review?: ReviewConfig;
 };
 
@@ -196,6 +196,7 @@ export function loadConfig(filename: string): ServiceConfig {
     };
   });
   const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);
+  if (projectIds.includes("*")) throw new Error("项目 ID 不能使用审核名单的保留值 *");
   const priorPaths = projects.flatMap(project => project.previousCwd ? [project.previousCwd] : []);
   if (new Set(priorPaths).size !== priorPaths.length ||
       priorPaths.some(path => projects.some(project => project.cwd === path))) {

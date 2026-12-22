@@ -455,8 +455,8 @@ export class Store {
     });
   }
 
-  memoryResult(resultId: string) {
-    return this.db.prepare(`SELECT r.text, a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
+  memoryResult(resultId: string, options?: { metadataOnly: true }) {
+    return this.db.prepare(`SELECT ${options?.metadataOnly ? "''" : "r.text"} AS text, a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
         p.project_key AS projectKey, p.project_metadata AS projectMetadata,
         coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_result_rowid >= r.rowid
           ORDER BY last_result_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid

@@ -47,12 +47,17 @@ export function readContextOptions(value: Record<string, unknown>, versioned: bo
   return { enabled, pinIds: ids(pinIds, "pinIds"), excludeIds: ids(excludeIds, "excludeIds"), previewDigest } as ContextOptions;
 }
 
-export function resolveResultEvidence(store: Store, ref: string) {
+export function resolveResultOrigin(store: Store, ref: string, options?: { metadataOnly: true }) {
   const result = /^wr:\/\/([^/]+)\/result\/([^/#]+)#chars=(\d+)-(\d+)$/.exec(ref);
   if (!result || !isUuid4(result[1])) return;
-  const evidence = store.memoryResult(result[2]);
-  const range = { start: Number(result[3]), end: Number(result[4]) };
-  if (evidence?.workstationUuid === result[1] && isValidSourceRange(evidence.text, range)) return { evidence, range };
+  const evidence = store.memoryResult(result[2], options);
+  if (evidence?.workstationUuid !== result[1]) return;
+  return { evidence, range: { start: Number(result[3]), end: Number(result[4]) } };
+}
+
+export function resolveResultEvidence(store: Store, ref: string) {
+  const result = resolveResultOrigin(store, ref);
+  if (result && isValidSourceRange(result.evidence.text, result.range)) return result;
 }
 
 export function readEvidence(store: Store, ref: string) {

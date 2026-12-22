@@ -10,7 +10,7 @@ import { setImmediate as yieldToRequests, setTimeout as sleep } from "node:timer
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
   isSourceRange, normalizeExternalHandoff, type ExternalHandoff } from "../handoff.ts";
-import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
+import { allowsReviewProject, effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
 import { isIndexBusy, MemoryIndexOpenError, MemoryIndexVerificationError } from "../memory/index-db.ts";
 import { MemoryIndexRefresh } from "../memory/indexer.ts";
@@ -62,7 +62,7 @@ import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath,
   taskLifecyclePath, taskTitlePath, text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
-  registerMemoryRoutes, resolveResultEvidence, type AssignmentRouteMode } from "./routes/memory.ts";
+  registerMemoryRoutes, resolveResultEvidence, resolveResultOrigin, type AssignmentRouteMode } from "./routes/memory.ts";
 import { registerReviewRoutes } from "./routes/review.ts";
 import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
@@ -461,7 +461,21 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     memoryProjectIdentity = effectiveMemory.enabled ? verifiedProjectIdentity : projectIdentity;
     if (effectiveMemory.enabled) {
-      const reviewIds = new Set(effectiveMemory.dreaming.reviewProjectIds);
+      const reviewIds = effectiveMemory.dreaming.reviewProjectIds;
+      function reviewSource(evidence: NonNullable<ReturnType<Store["memoryResult"]>>, key: string,
+        cache?: Map<string, ProjectIdentity | undefined>, allowed?: ReadonlySet<string>) {
+        const { projectId, projectKey, projectMetadata } = evidence;
+        if (projectKey !== key || !projectMetadata || !allowsReviewProject(reviewIds, projectId) ||
+            (allowed && !allowed.has(projectId))) return;
+        const source = projects.list().find(item => item.id === projectId && !item.archived);
+        if (!source) return;
+        let metadata: ProjectMetadata;
+        try { metadata = JSON.parse(projectMetadata) as ProjectMetadata; }
+        catch { return; }
+        const current = cache?.has(projectId) ? cache.get(projectId) : verifiedProjectIdentity(source);
+        cache?.set(projectId, current);
+        if (current && sameMemoryProjectIdentity({ key, metadata }, current)) return { source, current };
+      }
       try { memory = openMemory(store); }
       catch (error) {
         if (!(error instanceof MemoryIndexOpenError)) throw error;
@@ -481,7 +495,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         legacyMigrationProject: id => projectIdentity(projects.requireActive(id)),
         taste: {
           candidates: (cutoff, allowedIds) => store.memoryTrajectoryCandidates(cutoff,
-            projects.list().filter(project => !project.archived && allowedIds.includes(project.id)).map(project => project.id)),
+            projects.list().filter(project => !project.archived && allowsReviewProject(allowedIds, project.id)).map(project => project.id)),
           read: taskId => store.memoryTaskTrajectory(taskId, projectId => {
             const project = projects.list().find(item => item.id === projectId && !item.archived);
             if (!project) return;
@@ -490,24 +504,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
             return checkTrajectoryProject(effectiveMemory.root, current) ? current : undefined;
           }),
         },
-        review: reviewIds.size ? {
-          projects: () => projects.list().filter(project => !project.archived && reviewIds.has(project.id))
-            .flatMap(project => verifiedProjectIdentity(project) ?? []),
-          evidence: (ref, project, allowedProjects) => {
+        review: reviewIds.length ? {
+          resolveProject: (refs, key, cache) => {
+            let project: ProjectIdentity | undefined;
+            for (const ref of refs) {
+              const origin = resolveResultOrigin(store, ref, { metadataOnly: true });
+              const match = origin && reviewSource(origin.evidence, key, cache);
+              if (!match || (project && !sameMemoryProjectIdentity(project, match.current))) return;
+              project = match.current;
+            }
+            return project;
+          },
+          evidence: (ref, project, allowedProjects, cache) => {
             const resolved = resolveResultEvidence(store, ref);
             if (!resolved) return;
             const { evidence, range } = resolved;
-            if (!evidence.projectKey || !evidence.projectMetadata || !reviewIds.has(evidence.projectId) ||
-                (allowedProjects && !allowedProjects.has(evidence.projectId))) return;
-            const source = projects.list().find(item => item.id === evidence.projectId && !item.archived);
-            let metadata: ProjectMetadata;
-            try { metadata = JSON.parse(evidence.projectMetadata) as ProjectMetadata; }
-            catch { return; }
-            const delivered = { key: evidence.projectKey, metadata };
-            if (source && sameMemoryProjectIdentity(delivered, project) &&
-              sameMemoryProjectIdentity(delivered, verifiedProjectIdentity(source))) {
+            const match = reviewSource(evidence, project.key, cache, allowedProjects);
+            if (match && sameMemoryProjectIdentity(project, match.current)) {
               return { text: evidence.text.slice(range.start, Math.min(range.end, range.start + 4_000)).toWellFormed(),
-                projectId: source.id, projectName: source.name };
+                projectId: match.source.id, projectName: match.source.name };
             }
           },
           candidates: (project, proposal, relatedOnly) => memory!.reviewCandidates(project, proposal, relatedOnly),

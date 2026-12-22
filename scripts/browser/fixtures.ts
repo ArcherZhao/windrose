@@ -110,7 +110,7 @@ export const test = base.extend<{
       enabled: workstationMode === "memory" || memoryRecovery,
       root: memoryRoot,
       ...(autoDismissDuplicates ? { dreaming: {
-        enabled: true, reviewProjectIds: [projectId], autoApproveProjectIds: [projectId], autoDismissDuplicates,
+        enabled: true, provider: "openai-compatible" as const, reviewProjectIds: [projectId], autoApproveProjectIds: [projectId], autoDismissDuplicates,
       } } : {}),
     };
     let executions = 0;

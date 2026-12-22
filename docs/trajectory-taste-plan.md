@@ -18,7 +18,7 @@
 - **仅在本地去重。** 已批准记忆、待审提案和手写偏好均不作为轨迹提取请求的对照材料。精确去重不合并新增路径，可能损失部分路径召回机会。语义相近但表述不同的提案留给人工判断。
 - **沿用现有检索。** 普通派发动态召回，独立审稿保留手写偏好的静态位置，续聊与分叉沿用显式固定规则。详见 §3.2。
 - **只生成项目级提案。** 偏好须由人批准。Dreaming 不改写 `system/PREFERENCES.md`、`system/USER.md`、`system/GLOSSARY.md` 或 `projects/<key>/CONVENTIONS.md`。
-- **默认关闭，先授权后发送。** 一期复用 `reviewProjectIds`。任务的项目 ID 决定外发权限，项目记忆键决定存储范围。
+- **默认关闭，先授权后发送。** 一期复用 `reviewProjectIds`。任务的项目 ID 决定外发权限，`["*"]` 显式授权全部活跃项目，包括未来新增的项目。通配符必须单独使用。自动批准仍需显式指定项目 ID。项目记忆键决定存储范围。
 
 ## 一期数据流
 
@@ -73,7 +73,7 @@ flowchart LR
 
 ### 1.3 项目授权、静默与工作机归属
 
-1. **授权。** 仅在记忆可写、Dreaming 已启用、`trajectoryTasteEnabled === true` 且任务的 `projectId` 在 `dreaming.reviewProjectIds` 内时运行。开关默认 `false`，空名单不处理任何轨迹。首次请求和每次重试发送前都要检查。共享 `memoryKey` 不扩大授权范围。
+1. **授权。** 仅在记忆可写、Dreaming 已启用、`trajectoryTasteEnabled === true` 且任务的 `projectId` 在 `dreaming.reviewProjectIds` 内或名单包含 `"*"`时运行。开关默认 `false`，空名单不处理任何轨迹。首次请求和每次重试发送前都要检查。共享 `memoryKey` 不扩大授权范围。
 2. **任务有效。** 排除 `lifecycle = 'deleted'` 的任务和已归档项目。任务不得有 `queued`、`starting`、`running` 或 `needs_check` 派发。按任务聚合最近活动时间，至少静默 `trajectorySettleMinutes` 分钟，默认 30，允许 1 至 1440。
 3. **工作机归属。** 读取 `workstation_evidence_origins` 中最大的 `last_assignment_rowid` 和 `last_result_rowid`，无记录时均按 0 处理。派发及所用结果必须分别超过各自边界。重签前的派发、审稿、裁决和结果不得作为上下文或证据。关联越过边界时放弃该关联。
 4. **项目身份。** 参照 [Store.memoryTask()](../src/server/store.ts) 的条件回退顺序，从 `assignment_memory_projects`、`result_memory_projects`、`assignment_contexts` 读取每轮冻结身份。在 [main.ts](../src/server/main.ts) 核对实际项目 ID 及 `sameMemoryProjectIdentity(delivered, verifiedProjectIdentity(project))`。缺少证明或身份漂移的轮次不得发送或引用。
@@ -180,7 +180,11 @@ CREATE INDEX IF NOT EXISTS idx_memory_dream_trajectories_batch
 | 独立审稿 | 手写偏好保留静态 Rubric 位置，仍受上下文开关、排除和预算限制。项目偏好通过现有 `reviewChangedPaths` 等信号进入动态相关记忆区 |
 | 原生续聊、分叉 | 不自动添加新偏好，仅按现有规则挂载显式固定且尚未挂载的版本 |
 
-## 四、运维与兼容
+## 四、运维与配置
+
+- **模型服务。** 启用时显式选择 `openai` 或 `openai-compatible`，统一默认读取 `WINDROSE_DREAM_API_KEY`。三条调用路径共用 `maxOutputTokens` 和 180 秒超时。
+- **审核性能。** 先筛出本机未决、需要审核的普通提案，按证据的真实项目 ID 验证授权与冻结身份。同次请求或同轮调度复用项目身份，写入前重新核验。空收件箱和纯轨迹收件箱无需枚举 Git 身份。
+
 
 - **启用与禁用。** 配置在工作机服务启动时读取。修改 `memory.dreaming.trajectoryTasteEnabled` 或项目名单后重启生效。关闭后保留进度、已入箱提案及已批准文件，仍可正常人工审批和检索。
 - **外发说明。** [README](../README.md) 列明授权范围、存量任务扫描、§1.4 的输入字段和限额，明确用户指令、关联裁决理由及交付摘要可能发往配置的 Dreaming 端点。既有偏好与收件箱内容只在本地去重。本地去重承诺仅适用于轨迹提取，旧单结果通道独立运行，已批准偏好仍可能作为其他提案的审核对照材料。

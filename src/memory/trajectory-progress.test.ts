@@ -23,7 +23,7 @@ function setup(t: TestContext) {
     if (db.isOpen) store.close();
     rmSync(directory, { recursive: true, force: true });
   });
-  const config = readMemoryConfig({ dreaming: { enabled: true, trajectoryTasteEnabled: true,
+  const config = readMemoryConfig({ dreaming: { provider: "openai-compatible", enabled: true, trajectoryTasteEnabled: true,
     reviewProjectIds: ["p"], idleMinutes: 0.001 } }, directory).dreaming;
   const task: TasteTask = { taskId: "a", projectId: "p", revision: 1, project, turns: [
     { id: "first", rowid: 1, instruction: "开发", files: [] },
@@ -60,6 +60,27 @@ test("轨迹开关默认关闭，配置、只读、未授权项目阻止首次�
   await f.run();
   assert.equal(f.fetch.mock.callCount(), 0);
   assert.equal(f.state(), undefined);
+});
+
+test("显式全项目授权可处理新项目，并在恢复批次时继续校验授权", async t => {
+  const f = setup(t);
+  f.config.reviewProjectIds = ["*"];
+  f.task.projectId = "new-project";
+  f.hooks.publish = () => { throw new Error("disk"); };
+  await assert.rejects(f.run(), /disk/);
+  assert.equal(f.fetch.mock.callCount(), 1);
+  assert.ok(f.state().batch);
+  f.db.exec("UPDATE memory_dream_trajectories SET next_retry_at=0");
+  f.config.reviewProjectIds = ["p"];
+  await f.run();
+  assert.ok(f.state().batch);
+  f.config.reviewProjectIds = ["*"];
+  let published = 0;
+  f.hooks.publish = () => { published++; return "done"; };
+  await f.run();
+  assert.equal(f.fetch.mock.callCount(), 1);
+  assert.equal(published, 2);
+  assert.equal(f.state().batch, null);
 });
 
 test("每轮最多初筛 32 个任务，无须调用模型的任务可连续结算", async t => {
@@ -254,7 +275,7 @@ test("存量授权任务从 SQLite 经空闲调度与模拟模型进入收件箱
   const writer = new MemoryWriteService({
     root, backupRoot: join(f.directory, "backups"), db: f.db, identity: f.identity, readOnly: false,
     dreaming: f.config, isIdle: () => true, evidence: () => [], onError: e => errors.push(e), project: () => project,
-    review: { projects: () => [project], evidence: () => undefined, candidates: () => [],
+    review: { resolveProject: () => project, evidence: () => undefined, candidates: () => [],
       duplicateLookup: identity => memory.duplicateLookup(identity) },
     taste: { candidates: (cutoff, ids) => f.store.memoryTrajectoryCandidates(cutoff, ids),
       read: taskId => f.store.memoryTaskTrajectory(taskId, () => project) },

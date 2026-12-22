@@ -38,8 +38,9 @@ type WriteOptions = {
   requestDream?: typeof requestDream;
   taste?: TasteSource;
   review?: {
-    projects: () => ProjectIdentity[];
-    evidence: (ref: string, project: ProjectIdentity, allowedProjects?: ReadonlySet<string>) =>
+    resolveProject: (refs: string[], key: string, cache: Map<string, ProjectIdentity | undefined>) => ProjectIdentity | undefined;
+    evidence: (ref: string, project: ProjectIdentity, allowedProjects?: ReadonlySet<string>,
+      cache?: Map<string, ProjectIdentity | undefined>) =>
       { text: string; projectId: string; projectName: string } | undefined;
     candidates: (project: ProjectIdentity, proposal: MemoryItem, relatedOnly?: boolean) => MemoryItem[];
     duplicateLookup?: (project: ProjectIdentity) => (proposal: MemoryItem) => MemoryItem | undefined;
@@ -373,20 +374,25 @@ export class MemoryWriteService {
   private async advanceDreamReview(signal: AbortSignal) {
     const review = this.options.review;
     if (!review || !this.writable) return;
-    const projects = new Map(review.projects().map(project => [project.key, project]));
-    if (!projects.size) return;
     const records = this.inboxRecords(true);
     const decisions = this.decisions(records);
     const pending = records.filter(item => item.sourceWorkstationUuid === this.options.identity.workstationUuid &&
-      !decisions.has(item.proposalId) && projects.has(item.projectKey) && !isTasteProposal(item.proposalId));
+      !decisions.has(item.proposalId) && !isTasteProposal(item.proposalId));
+    if (!pending.length) return;
+    const cache = new Map<string, ProjectIdentity | undefined>();
+    const projects = new Map<InboxItem, ProjectIdentity | undefined>();
+    const getProject = (item: InboxItem) => {
+      if (!projects.has(item)) projects.set(item, review.resolveProject(item.evidenceRefs, item.projectKey, cache));
+      return projects.get(item);
+    };
     const reviews = new Map<InboxItem, SavedReview | undefined>();
     const getReview = (item: InboxItem) => {
       if (!reviews.has(item)) reviews.set(item, this.savedReview(item));
       return reviews.get(item);
     };
-    if (await this.autoAdmitOne(signal, projects, pending, getReview)) return;
-    if (this.dismissDuplicateOne(signal, projects, pending)) return;
-    await this.reviewOne(signal, projects, pending, getReview);
+    if (await this.autoAdmitOne(signal, getProject, pending, getReview)) return;
+    if (this.dismissDuplicateOne(signal, getProject, pending)) return;
+    await this.reviewOne(signal, getProject, cache, pending, getReview);
   }
 
   private attemptedAutoRequests() {
@@ -395,7 +401,7 @@ export class MemoryWriteService {
       UNION ALL SELECT 1 FROM command_receipts WHERE actor = '${dreamAutoActor}' AND request_id = ? LIMIT 1`);
   }
 
-  private async autoAdmitOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>,
+  private async autoAdmitOne(signal: AbortSignal, getProject: (item: InboxItem) => ProjectIdentity | undefined,
     pending: InboxItem[], getReview: (item: InboxItem) => SavedReview | undefined) {
     if (!this.autoProjects.size || this.intents.autoApprovalQuotaFull(this.options.dreaming.autoApproveDailyLimit)) return false;
     const attempted = this.attemptedAutoRequests();
@@ -408,7 +414,6 @@ export class MemoryWriteService {
       if (second?.status === "attempted") continue;
       const requestId = autoRequestId(item);
       if (attempted.get(requestId, requestId)) continue;
-      const project = projects.get(item.projectKey)!;
       let proposal = approvedContent(item.path, item.content);
       let review: ReadyReview = saved.result;
       let model = saved.model;
@@ -420,7 +425,8 @@ export class MemoryWriteService {
           continue;
         }
         if (!second) {
-          if (await this.reviewRevision(signal, item, project, saved, saved.result, revised)) return true;
+          const project = getProject(item);
+          if (project && await this.reviewRevision(signal, item, project, saved, saved.result, revised)) return true;
           continue;
         }
         ({ result: review, model } = second);
@@ -430,6 +436,8 @@ export class MemoryWriteService {
         this.rejectedAutoReviews.set(item, saved.raw);
         continue;
       }
+      const project = getProject(item);
+      if (!project) continue;
       let result: ReturnType<MemoryWriteService["admitReady"]>;
       try {
         if (!this.authorizedEvidence(item, project)) continue;
@@ -450,8 +458,10 @@ export class MemoryWriteService {
 
   private authorizedEvidence(item: InboxItem, project: ProjectIdentity) {
     const evidence = [];
+    // A fresh cache for each check, including the final verification inside the write lock.
+    const cache = new Map<string, ProjectIdentity | undefined>();
     for (const ref of item.evidenceRefs) {
-      const record = this.options.review!.evidence(ref, project, this.autoProjects);
+      const record = this.options.review!.evidence(ref, project, this.autoProjects, cache);
       if (!record || !this.autoProjects.has(record.projectId)) return;
       evidence.push({ ref, ...record });
     }
@@ -526,7 +536,7 @@ export class MemoryWriteService {
     }, undefined, { dailyLimit: this.options.dreaming.autoApproveDailyLimit });
   }
 
-  private dismissDuplicateOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>, pending: InboxItem[]) {
+  private dismissDuplicateOne(signal: AbortSignal, getProject: (item: InboxItem) => ProjectIdentity | undefined, pending: InboxItem[]) {
     if (!this.autoDismissDuplicatesEnabled) return false;
     const attempted = this.attemptedAutoRequests();
     const duplicateLookup = this.options.review!.duplicateLookup!;
@@ -536,7 +546,8 @@ export class MemoryWriteService {
       if (item.expectedTargetEtag !== null) continue;
       const requestId = autoRequestId(item);
       if (attempted.get(requestId, requestId)) continue;
-      const project = projects.get(item.projectKey)!;
+      const project = getProject(item);
+      if (!project) continue;
       const proposal = approvedContent(item.path, item.content);
       let lookup = lookupByProject.get(project.key);
       if (!lookup) {
@@ -575,22 +586,22 @@ export class MemoryWriteService {
     return false;
   }
 
-  private async reviewOne(signal: AbortSignal, projects: Map<string, ProjectIdentity>,
-    pending: InboxItem[], getReview: (item: InboxItem) => SavedReview | undefined) {
+  private async reviewOne(signal: AbortSignal, getProject: (item: InboxItem) => ProjectIdentity | undefined,
+    cache: Map<string, ProjectIdentity | undefined>, pending: InboxItem[], getReview: (item: InboxItem) => SavedReview | undefined) {
     if (signal.aborted) return;
     const review = this.options.review!;
     for (const item of pending) {
-      const project = projects.get(item.projectKey);
-      if (!project) continue;
       const saved = getReview(item);
       const previous = saved?.result;
       const upgrading = previous?.status === "ready" && !previous.riskTier && this.autoProjects.size > 0;
       if (upgrading ? previous.autoUpgrade === "failed" || (previous.autoUpgrade?.retryAt ?? 0) > Date.now()
         : previous && (previous.status !== "pending" || Date.now() < previous.retryAt)) continue;
+      const project = getProject(item);
+      if (!project) continue;
       let result: StoredReview;
       try {
         const evidence = item.evidenceRefs.map(ref =>
-          ({ ref, record: review.evidence(ref, project, upgrading ? this.autoProjects : undefined) }));
+          ({ ref, record: review.evidence(ref, project, upgrading ? this.autoProjects : undefined, cache) }));
         if (upgrading && !evidence.every(({ record }) => record && this.autoProjects.has(record.projectId))) continue;
         const proposal = approvedContent(item.path, item.content);
         const candidates = review.candidates(project, proposal);
@@ -674,7 +685,7 @@ export class MemoryWriteService {
     return admissions;
   }
 
-  inbox(id?: string) {
+  inbox(id?: string): { items: (InboxItem & { decision?: string; review?: DreamReview | { status: "pending" } })[] } {
     let records: NonNullable<ReturnType<typeof inboxRecord>>[];
     if (id === undefined) records = this.inboxRecords();
     else {
@@ -682,8 +693,8 @@ export class MemoryWriteService {
       records = item ? [item] : [];
     }
     const decisions = this.decisions(records);
-    const reviewKeys = this.options.review && this.options.dreaming.enabled && this.writable
-      ? new Set(this.options.review.projects().map(project => project.key)) : undefined;
+    const reviewer = this.options.review && this.options.dreaming.enabled && this.writable ? this.options.review : undefined;
+    const cache = new Map<string, ProjectIdentity | undefined>();
     return { items: records.map(item => {
       const decision = decisions.get(item.proposalId);
       if (!decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && isTasteProposal(item.proposalId)) {
@@ -693,8 +704,14 @@ export class MemoryWriteService {
           createdAt: item.createdAt,
         } };
       }
-      const enabled = !decision && item.sourceWorkstationUuid === this.options.identity.workstationUuid && reviewKeys?.has(item.projectKey);
-      if (!enabled) return { ...item, decision };
+      if (decision || item.sourceWorkstationUuid !== this.options.identity.workstationUuid || !reviewer) return { ...item, decision };
+      if (!reviewer.resolveProject(item.evidenceRefs, item.projectKey, cache)) {
+        return { ...item, decision, review: {
+          status: "ready" as const, recommendation: "defer" as const, riskTier: "high" as const,
+          reason: "部分证据不可读取或无法确认与提案属于同一项目。",
+          createdAt: item.createdAt,
+        } };
+      }
       const saved = this.savedReview(item)?.result;
       if (!saved || saved.status === "pending") return { ...item, decision, review: { status: "pending" as const } };
       if (saved.status === "unavailable") return { ...item, decision, review: saved };

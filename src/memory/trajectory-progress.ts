@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import { setImmediate } from "node:timers/promises";
 import { sameMemoryProjectIdentity } from "../server/store.ts";
-import type { DreamingConfig } from "./config.ts";
+import { allowsReviewProject, type DreamingConfig } from "./config.ts";
 import type { DreamConfig } from "./dreamer-runner.ts";
 import { dreamRetryInterval } from "./dream-proposal.ts";
 import { createTasteEvidenceValidator, extractTaste } from "./trajectory-taste.ts";
@@ -28,14 +28,14 @@ function selectPendingBatch(db: DatabaseSync, ids: string[]) {
   // Frozen batches can be finished even if a newer conversation is not settled yet.
   const pending = db.prepare(`SELECT p.*, coalesce(v.revision,0) AS revision
     FROM memory_dream_trajectories p LEFT JOIN task_revisions v ON v.task_id=p.task_id
-    WHERE p.batch IS NOT NULL AND json_extract(p.batch, '$.projectId') IN (SELECT value FROM json_each(?))
+    WHERE p.batch IS NOT NULL AND (? = 1 OR json_extract(p.batch, '$.projectId') IN (SELECT value FROM json_each(?)))
       AND CASE WHEN p.status = 'failed' THEN
         CASE WHEN json_extract(p.batch, '$.waitingFor') IS NOT NULL THEN
           EXISTS (SELECT 1 FROM command_receipts
             WHERE actor='owner' AND request_id=json_extract(p.batch, '$.waitingFor'))
         ELSE coalesce(v.revision,0) > coalesce(p.attempt_revision,-1) END
       ELSE coalesce(p.next_retry_at,0) <= ? END
-    ORDER BY p.updated_at LIMIT 1`).get(JSON.stringify(ids), Date.now()) as unknown as
+    ORDER BY p.updated_at LIMIT 1`).get(Number(ids.includes("*")), JSON.stringify(ids), Date.now()) as unknown as
       (Progress & {revision: number}) | undefined;
   if (!pending) return;
   const batch = JSON.parse(pending.batch!) as Batch;
@@ -58,7 +58,7 @@ export async function runTasteWindow(db: DatabaseSync, config: TasteConfig, work
   let scanned = 0;
   for (const candidate of source.candidates(cutoff, ids)) {
     if (signal.aborted || !config.enabled || !config.trajectoryTasteEnabled || !source.writable()) return;
-    if (!config.reviewProjectIds?.includes(candidate.projectId)) continue;
+    if (!allowsReviewProject(config.reviewProjectIds, candidate.projectId)) continue;
     const row = find.get(candidate.taskId) as unknown as Progress | undefined;
     if (row && (row.batch || row.processed_revision >= candidate.revision || !ready(row, candidate.revision))) continue;
     if (scanned++ >= tasteScanLimit) return;
@@ -111,7 +111,7 @@ async function processWindow(db: DatabaseSync, config: TasteConfig, workstationU
       saveBatch(batch);
     }
     if (!config.enabled || !config.trajectoryTasteEnabled ||
-        !config.reviewProjectIds?.includes(projectId) || !source.writable()) return called;
+        !allowsReviewProject(config.reviewProjectIds, projectId) || !source.writable()) return called;
     const current = source.read(taskId);
     if (!current || current.taskId !== taskId || current.projectId !== projectId ||
         batch.workstationUuid !== workstationUuid || !sameMemoryProjectIdentity(batch.project, current.project)) {

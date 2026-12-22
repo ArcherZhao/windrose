@@ -43,7 +43,7 @@
 
 派发栏的「上下文」可查看本次将发送的原文、固定或剔除记忆。新会话和结果交接可附带自动记忆。原生续聊和分叉仅附带本次明确固定的新增记忆。派发卡片可按持久化记录查看冻结正文和发送状态。`AGENTS.md` 由工具原生读取，只有写入 `memory.injectRepoAgentsMdTools` 的工具才会由 Windrose 额外挂载。
 
-在 `windrose.local.json` 中设置 `memory.readOnly: true` 可让其他主库读取同一记忆根，`memory.remoteWrites: false` 可从认证远端关闭记忆写入和重建，`memory.enabled: false` 可关闭记忆。Dreaming 默认关闭。启用时配置 `memory.dreaming` 的 `baseUrl`、`model` 和 `apiKeyEnv`。该凭据仅供工作机调用 Dreaming，工具使用各自的凭据。模型会收到待复盘的有界任务结果，提案在来源工作机审批后才进入项目记忆。
+在 `windrose.local.json` 中设置 `memory.readOnly: true` 可让其他主库读取同一记忆根，`memory.remoteWrites: false` 可从认证远端关闭记忆写入和重建，`memory.enabled: false` 可关闭记忆。Dreaming 默认关闭。启用时在 `memory.dreaming` 中选择模型服务。该凭据仅供工作机调用 Dreaming，工具使用各自的凭据。模型会收到待复盘的有界任务结果，提案在来源工作机审批后才进入项目记忆。
 
 派生索引打不开时，工作台仍可使用普通派发，也可以核对已有记忆写入。打开本机「记忆」按提示操作。索引暂时被占用时，释放占用后点击「重试打开索引」。索引损坏时，点击「备份并重建索引」。Windrose 会先核对归属并保存旧索引及日志，再用任务记录和记忆文件重建。任务主库和记忆原文保留。若归属无法确认，可在配置中把 `memory.indexDatabasePath` 指向独立的空路径，再重启生成新索引。旧文件留作核对。
 
@@ -51,11 +51,31 @@
 
 Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身份时，在 `projects[]` 中配置独立的 `memoryKey`，也可为明确需要共享记忆的项目配置相同的值。缺少归属证明的旧目录留在原处。Dreaming 只使用交付时已记录项目身份且仍能匹配当前项目的结果。
 
+### Dreaming 模型服务
+
+Windrose 使用 AI SDK 直接调用所选服务的 Chat Completions 接口。启用 Dreaming 时必须显式填写 `provider`。使用 OpenAI 时，将以下字段合并到 `memory.dreaming`，将示例模型替换成账号可用的 Chat Completions 模型 ID。
+
+```json
+{
+  "provider": "openai",
+  "baseUrl": "https://api.openai.com/v1",
+  "apiKeyEnv": "WINDROSE_DREAM_API_KEY",
+  "model": "gpt-5-mini",
+  "enabled": true,
+  "maxOutputTokens": 16384
+}
+```
+
+- `openai` 默认使用 `https://api.openai.com/v1`，必须指定模型并提供凭据。使用自定义地址时需显式指定 `apiKeyEnv`。切换服务时一并核对地址和凭据变量。
+- `openai-compatible` 默认使用本地地址 `http://127.0.0.1:11434/v1`、模型 `qwen2.5:14b`。可替换为其他兼容端点。基础地址不含 `/chat/completions`。
+- `apiKeyEnv` 填工作机进程可读取的环境变量名。两个 Provider 均默认读取 `WINDROSE_DREAM_API_KEY`。该变量和显式指定的凭据变量会从 ACP 工具环境中移除，包括工具自己配置的同名变量。为保留工具的 `OPENAI_API_KEY`，请使用独立的 Dreaming 变量。兼容服务允许无密钥调用，响应需符合 SDK 的字段类型要求。修改配置后重启工作机。
+- `maxOutputTokens` 控制每次交付提取、偏好提取和提案审核的生成上限。OpenAI 默认为 16,384，兼容服务默认为 8,192。推理模型的预算也包含推理 token。可按模型支持的上限调整正整数。单次请求仍限时 180 秒，响应体上限为 64 KiB。
+
 ### 项目偏好提取（默认关闭）
 
-在 `memory.dreaming` 启用 `enabled` 和 `trajectoryTasteEnabled`，并用 `reviewProjectIds` 列出允许发送轨迹的项目 ID。修改配置后重启工作机。空名单不提取，共享记忆目录不会扩大授权范围。首次启用会扫描符合条件的历史任务。任务无活动派发且静默满 `trajectorySettleMinutes`（默认 30，允许 1 至 1440 分钟）后，在工作机空闲时分批处理。
+在 `memory.dreaming` 启用 `enabled` 和 `trajectoryTasteEnabled`，并用 `reviewProjectIds` 列出允许发送轨迹的项目 ID。填写 `["*"]` 可授权全部活跃项目，包括以后新增的项目。`*` 为保留值，不能与具体 ID 混用，也不能作为项目 ID。修改配置后重启工作机。空名单不提取轨迹。自动批准仍需在 `autoApproveProjectIds` 中列出具体项目 ID，该字段不接受 `"*"`。填写具体 ID 时，共享记忆目录不会扩大授权范围。首次启用会扫描符合条件的历史任务。任务无活动派发且静默满 `trajectorySettleMinutes`（默认 30，允许 1 至 1440 分钟）后，在工作机空闲时分批处理。
 
-**外发范围**　配置的 Dreaming 模型端点可能收到用户指令片段、关联裁决理由、审稿结论、普通派发交付摘要与相对路径。轨迹提取仅在本地匹配审稿正文，发送审稿关联与结论。每次空闲调度最多初筛 32 个任务，轨迹提取最多请求模型一次。每批最多 12 轮、14,000 字符。请仅为允许发送这些内容的项目开启。轨迹提取仅在本地比对已生效和待审偏好。原有单结果提取独立运行，已批准偏好仍可能作为其他提案的审核对照材料发给模型。
+**外发范围**　配置的 Dreaming 模型端点可能收到用户指令片段、关联裁决理由、审稿结论、普通派发交付摘要与相对路径。轨迹提取仅在本地匹配审稿正文，发送审稿关联与结论。每次空闲调度最多初筛 32 个任务，轨迹提取最多请求模型一次。每批最多 12 轮、14,000 字符。选择 `["*"]` 前请确认所有当前及未来项目均允许发送这些内容。轨迹提取仅在本地比对已生效和待审偏好。原有单结果提取独立运行，已批准偏好仍可能作为其他提案的审核对照材料发给模型。
 
 无需点击裁决按钮。轨迹提取只使用跨派发纠偏，跳过轮内直接注入的 Steer。到来源工作机的记忆收件箱核对原指令，手动批准后写入项目偏好。普通派发按相关性召回，独立审稿保留手写偏好静态区。关闭后不再发起新的轨迹请求或提交新写意图，已提交的本地写意图仍会完成恢复，已生成的提案可以继续处理。
 

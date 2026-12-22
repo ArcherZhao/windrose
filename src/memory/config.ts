@@ -2,8 +2,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, normalize, relative, resolve, sep } from "node:path";
 
 export type DreamingConfig = {
-  enabled: boolean; idleMinutes: number; provider: "openai-compatible";
-  baseUrl: string; model: string; apiKeyEnv: string;
+  enabled: boolean; idleMinutes: number; provider: "openai" | "openai-compatible";
+  baseUrl: string; model: string; apiKeyEnv: string; maxOutputTokens: number;
   reviewProjectIds: string[];
   trajectoryTasteEnabled: boolean;
   trajectorySettleMinutes: number;
@@ -55,6 +55,10 @@ function projectIds(value: unknown, label: string): string[] {
   return [...new Set(value)];
 }
 
+export function allowsReviewProject(ids: readonly string[] | undefined, projectId: string): boolean {
+  return Boolean(ids?.includes("*") || ids?.includes(projectId));
+}
+
 function configPath(value: string, configDir: string) {
   return resolve(configDir, value === "~" ? homedir() : value.startsWith("~/") ? resolve(homedir(), value.slice(2)) : value);
 }
@@ -70,20 +74,38 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
   if (!Array.isArray(tools) || !tools.every(value => typeof value === "string" && value.trim())) {
     throw new Error("memory.injectRepoAgentsMdTools 必须是工具 ID 数组");
   }
-  if (dreaming.provider !== undefined && dreaming.provider !== "openai-compatible") {
-    throw new Error("memory.dreaming.provider 必须是 openai-compatible");
+  const dreamEnabled = boolean(dreaming.enabled, false, "memory.dreaming.enabled");
+  if (dreamEnabled && dreaming.provider === undefined) {
+    throw new Error("启用 memory.dreaming 时必须显式填写 provider");
   }
-  const baseUrl = nonempty(dreaming.baseUrl, "http://127.0.0.1:11434/v1", "memory.dreaming.baseUrl");
+  const provider = dreaming.provider === undefined ? "openai-compatible" : dreaming.provider;
+  if (provider !== "openai" && provider !== "openai-compatible") {
+    throw new Error("memory.dreaming.provider 必须是 openai 或 openai-compatible");
+  }
+  const baseUrl = nonempty(dreaming.baseUrl, provider === "openai" ? "https://api.openai.com/v1" :
+    "http://127.0.0.1:11434/v1", "memory.dreaming.baseUrl");
   let url: URL;
   try { url = new URL(baseUrl); } catch { throw new Error("memory.dreaming.baseUrl 无效"); }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error("memory.dreaming.baseUrl 须为不含认证信息、查询或片段的 HTTP URL");
   }
+  if (provider === "openai" && url.origin !== "https://api.openai.com" && dreaming.apiKeyEnv === undefined) {
+    throw new Error("memory.dreaming.provider 为 openai 且使用自定义服务地址时须显式填写 apiKeyEnv");
+  }
   const apiKeyEnv = nonempty(dreaming.apiKeyEnv, "WINDROSE_DREAM_API_KEY", "memory.dreaming.apiKeyEnv");
   if (!/^[A-Za-z_][A-Za-z_0-9]*$/u.test(apiKeyEnv)) throw new Error("memory.dreaming.apiKeyEnv 无效");
+  if (provider === "openai" && dreaming.model === undefined) {
+    throw new Error("memory.dreaming.provider 为 openai 时须显式填写 model");
+  }
   const reviewProjectIds = projectIds(dreaming.reviewProjectIds, "memory.dreaming.reviewProjectIds");
+  if (reviewProjectIds.includes("*") && reviewProjectIds.length > 1) {
+    throw new Error("memory.dreaming.reviewProjectIds 的通配符 * 不可与其他项目 ID 混用");
+  }
   const autoApproveProjectIds = projectIds(dreaming.autoApproveProjectIds, "memory.dreaming.autoApproveProjectIds");
-  if (autoApproveProjectIds.some(id => !reviewProjectIds.includes(id))) {
+  if (autoApproveProjectIds.includes("*")) {
+    throw new Error("memory.dreaming.autoApproveProjectIds 必须填写实际项目 ID");
+  }
+  if (autoApproveProjectIds.some(id => !allowsReviewProject(reviewProjectIds, id))) {
     throw new Error("memory.dreaming.autoApproveProjectIds 必须是 reviewProjectIds 的子集");
   }
   return {
@@ -96,12 +118,14 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
     silenceThreshold: number(raw.silenceThreshold, 0.35, 0, 1, "memory.silenceThreshold"),
     injectRepoAgentsMdTools: [...new Set<string>(tools)],
     dreaming: {
-      enabled: boolean(dreaming.enabled, false, "memory.dreaming.enabled"),
+      enabled: dreamEnabled,
       idleMinutes: number(dreaming.idleMinutes, 5, 0.001, 7 * 24 * 60, "memory.dreaming.idleMinutes"),
-      provider: "openai-compatible",
+      provider,
       baseUrl: url.toString().replace(/\/+$/u, ""),
       model: nonempty(dreaming.model, "qwen2.5:14b", "memory.dreaming.model"),
       apiKeyEnv,
+      maxOutputTokens: number(dreaming.maxOutputTokens, provider === "openai" ? 16_384 : 8_192, 1,
+        Number.MAX_SAFE_INTEGER, "memory.dreaming.maxOutputTokens", true),
       reviewProjectIds,
       trajectoryTasteEnabled: boolean(dreaming.trajectoryTasteEnabled, false, "memory.dreaming.trajectoryTasteEnabled"),
       trajectorySettleMinutes: number(dreaming.trajectorySettleMinutes, 30, 1, 1440, "memory.dreaming.trajectorySettleMinutes", true),

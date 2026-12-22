@@ -6928,9 +6928,20 @@ test("摘录只按需读取正文，工具差异保留工具报告来源", async
   } finally { await service.close(); }
 });
 
-test("工作机配置的 Dreaming 凭据不传给 ACP 握手及派发进程", async t => {
+test("配置项目和旧项目 ID 不得占用全项目通配符", async t => {
   const config = await fixture(t);
-  const key = "WINDROSE_TEST_DREAMING_PROVIDER_KEY";
+  const filename = join(config.projects[0].cwd, "config.json");
+  for (const field of ["id", "previousId"]) {
+    await writeFile(filename, JSON.stringify({ ...config, port: 4317,
+      projects: [{ ...config.projects[0], [field]: "*" }] }));
+    assert.throws(() => loadConfig(filename), /保留值/);
+  }
+});
+
+for (const provider of ["openai", "openai-compatible"] as const) {
+test(`Dreaming ${provider} 隔离专用凭据并保留 ACP 工具的 OPENAI_API_KEY`, async t => {
+  const config = await fixture(t);
+  const key = provider === "openai" ? "WINDROSE_DREAM_API_KEY" : "WINDROSE_TEST_DREAMING_PROVIDER_KEY";
   const old = process.env[key];
   process.env[key] = "fixture-provider-key";
   t.after(() => {
@@ -6938,13 +6949,13 @@ test("工作机配置的 Dreaming 凭据不传给 ACP 握手及派发进程", as
     else process.env[key] = old;
   });
   config.memory = { root: join(config.projects[0].cwd, "memory"), readOnly: true, dreaming: {
-    enabled: false, idleMinutes: 5, provider: "openai-compatible", baseUrl: "http://127.0.0.1:9/v1",
-    model: "fixture", apiKeyEnv: key,
+    enabled: false, idleMinutes: 5, provider, model: "fixture",
+    ...(provider === "openai" ? {} : { apiKeyEnv: key }),
   } };
-  config.tools = [{ ...tools[0], env: { [key]: "fixture-tool-override", WINDROSE_TEST_TOOL_SETTING: "kept" },
+  config.tools = [{ ...tools[0], env: { [key]: "fixture-tool-override", OPENAI_API_KEY: "fixture-tool-only" },
     args: ["--input-type=module", "-e", `
       import { createInterface } from "node:readline";
-      if (Object.hasOwn(process.env, ${JSON.stringify(key)}) || process.env.WINDROSE_TEST_TOOL_SETTING !== "kept") process.exit(9);
+      if (Object.hasOwn(process.env, ${JSON.stringify(key)}) || process.env.OPENAI_API_KEY !== "fixture-tool-only") process.exit(9);
       const send = value => process.stdout.write(JSON.stringify(value) + "\\n");
       for await (const line of createInterface({input:process.stdin})) {
         const request = JSON.parse(line);
@@ -6974,6 +6985,8 @@ test("工作机配置的 Dreaming 凭据不传给 ACP 握手及派发进程", as
     assert.equal((await readState(service, taskId, 0, "succeeded")).result.text, "工具正常交付");
   } finally { await service.close(); }
 });
+
+}
 
 test("冷索引在主库写事务外刷新，重试重新读取最新文件", async t => {
   const config = await fixture(t);
@@ -7241,6 +7254,7 @@ test("Dreaming 核对交付身份，收件箱保留生成时的项目名，旧�
 
 for (const [scenario, label] of [
   ["success", "来源工作机空闲时为已入箱的 Dreaming 提案生成建议，仍由人工批准"],
+  ["all-projects", "全项目 Dreaming 审核自动覆盖工作机启动后登记的新项目且保留人工审批"],
   ["auto", "来源工作机重启后自动准入有证据的提案，HTTP 编辑保留来源直至显式背书"],
   ["revised", "Dreaming 修订稿复审后跨重启入库，近期记录归属实际复审模型"],
   ["forged", "Dreaming 审核拒绝伪造引用，提案仍可人工批准"],
@@ -7294,7 +7308,8 @@ for (const [scenario, label] of [
     }) } }] });
   });
   const memoryRoot = join(cwd, "memory");
-  const dreaming = { enabled: true, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"] };
+  const dreaming = { enabled: true, provider: "openai-compatible" as const, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture",
+    reviewProjectIds: scenario === "all-projects" ? ["*"] : ["test"] };
   config.memory = { root: memoryRoot, dreaming };
   if (autoAdmission) {
     config.projects[0].memoryKey = "auto-http";
@@ -7307,7 +7322,15 @@ for (const [scenario, label] of [
     return { text: autoAdmission ? revisedBody : "端点验证成功，范围为本轮测试。" };
   } });
   try {
-    const dispatched = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "验证端点" }, "review-dream-delivery");
+    let projectId = "test";
+    if (scenario === "all-projects") {
+      const newCwd = join(cwd, "new-project");
+      await mkdir(newCwd);
+      const created = await service.request(projectRegistrations, { cwd: newCwd }, "register-dream", { origin: service.host });
+      assert.equal(created.status, 201);
+      ({ projectId } = await created.json());
+    }
+    const dispatched = await service.request("/api/tasks", { projectId, toolId: "one", instruction: "验证端点" }, "review-dream-delivery");
     assert.equal(dispatched.status, 201);
     const { taskId } = await dispatched.json();
     await readState(service, taskId, 0, "succeeded");
@@ -7346,7 +7369,7 @@ for (const [scenario, label] of [
     }
     if (revised) assert.equal(proposal.review.recommendation, "revise");
     assert.equal(proposal.decision, undefined);
-    const before = await (await service.request("/api/memory/items?projectId=test")).json();
+    const before = await (await service.request(`/api/memory/items?projectId=${projectId}`)).json();
     assert.deepEqual(before.items, []);
     await service.close();
     if (autoAdmission) {
@@ -7442,7 +7465,7 @@ test("共享记忆键的其他项目交付不会进入已启用项目的 Dreamin
     }) } }] });
   });
   config.memory = { root: join(cwd, "memory"), dreaming: {
-    enabled: true, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"],
+    enabled: true, provider: "openai-compatible" as const, idleMinutes: 0.001, baseUrl: provider + "/v1", model: "fixture", reviewProjectIds: ["test"],
   } };
   const service = await launch(config, { execute: async (_tool, options) => {
     options.onPromptAttempt?.(options.cwd);

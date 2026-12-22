@@ -111,7 +111,7 @@ test("轨迹偏好仅在本地去重，关闭提取后仍可审批并要求直�
   const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
   t.after(() => memory.close());
   const writer = f.open({ taste, review: {
-    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    resolveProject: () => f.project, evidence: () => undefined, candidates: () => [],
     duplicateLookup: project => memory.duplicateLookup(project),
   } });
   const first = draft("a");
@@ -153,7 +153,7 @@ test("轨迹发布批次内复用本地去重，新增提案参与后续检查�
   t.after(() => memory.close());
   const lookup = t.mock.method(memory, "duplicateLookup");
   const writer = f.open({ taste, review: {
-    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    resolveProject: () => f.project, evidence: () => undefined, candidates: () => [],
     duplicateLookup: project => memory.duplicateLookup(project),
   } });
   const release = writer["beginTasteBatch"]();
@@ -183,7 +183,7 @@ test("轨迹批次缓存中的重复提案被外部移走后不再拦截新提�
   const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
   t.after(() => memory.close());
   const writer = f.open({ taste, review: {
-    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    resolveProject: () => f.project, evidence: () => undefined, candidates: () => [],
     duplicateLookup: project => memory.duplicateLookup(project),
   } });
   const release = writer["beginTasteBatch"]();
@@ -203,7 +203,7 @@ test("轨迹偏好审批遇项目暂不可用时保留提案和原请求供重�
   const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
   t.after(() => memory.close());
   const writer = f.open({ taste, review: {
-    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    resolveProject: () => f.project, evidence: () => undefined, candidates: () => [],
     duplicateLookup: project => memory.duplicateLookup(project),
   } });
   const proposal = draft("f");
@@ -226,7 +226,7 @@ test("轨迹偏好重放已有写意图优先于去重且保留人工结清冲�
   const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
   t.after(() => memory.close());
   const writer = f.open({ taste, review: {
-    projects: () => [f.project], evidence: () => undefined, candidates: () => [],
+    resolveProject: () => f.project, evidence: () => undefined, candidates: () => [],
     duplicateLookup: project => memory.duplicateLookup(project),
   } });
   const proposal = draft("d");
@@ -284,13 +284,16 @@ test("Dreaming 自动批准默认关闭，校验审核项目子集与日配额",
   assert.equal(defaults.autoApproveRevised, false);
   assert.equal(defaults.autoDismissDuplicates, false);
   assert.equal(defaults.autoApproveDailyLimit, 12);
-  const read = (dreaming: Record<string, unknown>) => readMemoryConfig({ dreaming }, process.cwd()).dreaming;
+  const read = (dreaming: Record<string, unknown>) => readMemoryConfig({ dreaming: { provider: "openai-compatible", ...dreaming } }, process.cwd()).dreaming;
   assert.throws(() => read({ autoApproveProjectIds: ["a"] }), /reviewProjectIds/);
   assert.throws(() => read({ autoApproveDailyLimit: 0 }), /autoApproveDailyLimit/);
   assert.throws(() => read({ autoApproveDailyLimit: 3.5 }), /autoApproveDailyLimit/);
   assert.throws(() => read({ autoApproveRevised: "true" }), /autoApproveRevised/);
   assert.throws(() => read({ autoDismissDuplicates: 1 }), /autoDismissDuplicates/);
   assert.deepEqual(read({ reviewProjectIds: ["a"], autoApproveProjectIds: ["a", "a"] }).autoApproveProjectIds, ["a"]);
+  assert.deepEqual(read({ reviewProjectIds: ["*"] }).autoApproveProjectIds, []);
+  assert.deepEqual(read({ reviewProjectIds: ["*"], autoApproveProjectIds: ["new-project"] }).autoApproveProjectIds, ["new-project"]);
+  assert.throws(() => read({ reviewProjectIds: ["*"], autoApproveProjectIds: ["*"] }), /autoApproveProjectIds/);
 });
 
 function seededDreamReview(f: ReturnType<typeof fixture>, id: string, projectIds: string[], {
@@ -320,13 +323,66 @@ function automaticDreamFixture(f: ReturnType<typeof fixture>) {
     dreaming: { ...f.baseOptions.dreaming, enabled: true, idleMinutes: 0.001, model: "new-model",
       reviewProjectIds: ["project", "foreign"], autoApproveProjectIds: ["project"], autoApproveDailyLimit: 1 },
     review: {
-      projects: () => [f.project],
+      resolveProject: () => f.project,
       evidence: (ref: string) => ({ text: "可回读证据", projectId: ref.includes("/result/foreign#") ? "foreign" : "project",
         projectName: "示例项目" }),
       candidates: () => [],
     },
   };
 }
+
+test("审核只核对本机普通待审提案，并在单轮复用来源项目身份", async t => {
+  const f = fixture(t);
+  const config = automaticDreamFixture(f);
+  let resolutions = 0;
+  let verifications = 0;
+  let authorized = true;
+  const resolveProject = (_refs: string[], _key: string, cache: Map<string, typeof f.project | undefined>) => {
+    resolutions++;
+    if (!cache.has("project")) {
+      verifications++;
+      cache.set("project", authorized ? f.project : undefined);
+    }
+    return cache.get("project");
+  };
+  const writer = f.open({ ...config, dreaming: { ...config.dreaming, autoApproveProjectIds: [] },
+    review: { ...config.review, resolveProject },
+  });
+  await writer["advanceDreamReview"](t.signal);
+  assert.deepEqual(writer.inbox().items, []);
+  assert.equal(verifications, 0);
+
+  const { draft } = tasteFixture(f);
+  const taste = draft("a");
+  mkdirSync(join(f.root, "inbox"), { recursive: true });
+  writeFileSync(join(f.root, "inbox", `${taste.proposalId}.json`), JSON.stringify({ ...taste, expectedTargetEtag: null }));
+  const foreign = seededDreamReview(f, "review-foreign-machine", ["project"]);
+  const foreignPath = join(f.root, "inbox", `${foreign.id}.json`);
+  const foreignProposal = JSON.parse(readFileSync(foreignPath, "utf8"));
+  foreignProposal.sourceWorkstationUuid = "12a56789-1234-4678-9012-345678901234";
+  writeFileSync(foreignPath, JSON.stringify(foreignProposal));
+  const decided = seededDreamReview(f, "review-decided", ["project"]);
+  f.db.prepare("INSERT INTO memory_inbox_decisions VALUES (?, 'reject', ?, ?, ?)").run(
+    decided.id, actor, "reviewed-request", new Date().toISOString());
+  await writer["advanceDreamReview"](t.signal);
+  const inactive = writer.inbox().items;
+  assert.equal(inactive.length, 3);
+  assert.equal(resolutions, 0);
+  assert.equal(verifications, 0);
+  for (const id of ["review-one", "review-two"]) seededDreamReview(f, id, ["project"]);
+  const listed = writer.inbox().items.filter(item => ["review-one", "review-two"].includes(item.proposalId));
+  assert.equal(listed.length, 2);
+  assert.equal(resolutions, 2);
+  assert.equal(verifications, 1);
+  assert.ok(listed.every(item => item.review?.status === "ready" && item.review.recommendation === "approve"));
+  await writer["advanceDreamReview"](t.signal);
+  assert.equal(verifications, 1, "已有审核建议，不重复进行身份核对");
+  authorized = false;
+  const denied = writer.inbox().items.filter(item => ["review-one", "review-two"].includes(item.proposalId));
+  assert.ok(denied.every(item => item.review?.status === "ready" && item.review.recommendation === "defer"));
+  assert.equal(verifications, 2, "下一次请求不继承项目身份缓存");
+  assert.equal(writer.decision("review-one"), undefined);
+});
 
 async function waitForDreamReview(writer: MemoryWriteService, signal: AbortSignal) {
   while (writer.overview().dreaming.running) await sleep(5, undefined, { signal });
@@ -479,6 +535,28 @@ test("Dreaming 自动准入拦截共享键的未授权和混合证据，以及�
   assert.equal(endorsed.confidence, 1);
   assert.doesNotMatch(endorsed.content, /admitted_by:/);
   assert.match(endorsed.content, /admitted_model: old-model/);
+});
+
+test("自动批准仅在同次证据核验中复用项目身份，锁内重新核对", async t => {
+  const f = fixture(t);
+  const config = automaticDreamFixture(f);
+  let checks = 0;
+  const writer = f.open({ ...config, review: { ...config.review,
+    evidence: (ref, project, _allowed, cache) => {
+      assert.ok(cache);
+      if (!cache.has("project")) {
+        checks++;
+        cache.set("project", checks === 1 ? project : undefined);
+      }
+      return cache.get("project") && config.review.evidence(ref);
+    },
+  } });
+  writer.execute(actor, "register", items, { path: projectPath, expectedEtag: null, content: record("registered") });
+  const candidate = seededDreamReview(f, "recheck", ["first", "second"]);
+  await writer["advanceDreamReview"](t.signal);
+  assert.equal(checks, 2);
+  assert.equal(writer.decision(candidate.id), undefined);
+  assert.equal(writer.inboxCount(), 1);
 });
 
 test("Dreaming 准入多份已授权项目证据时保留共享作用域，不误标首个项目归属", { timeout: 5_000 }, async t => {
@@ -1968,7 +2046,7 @@ for (const { recovers, newExtractionFails, outcome } of [
           proposals: [{ kind: "fact", projectKey: project.key, title: "端点验证", body: "端点验证成功。", evidenceRefs: [ref] }],
         }),
         onError: error => extractionErrors.push(error),
-        review: { projects: () => [project],
+        review: { resolveProject: () => project,
           evidence: () => ({ text: "端点验证成功", projectId: "project", projectName: "Project" }), candidates: () => [] },
       };
       let writer = open(options);
