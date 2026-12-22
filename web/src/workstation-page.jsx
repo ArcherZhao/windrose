@@ -1230,6 +1230,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const recovery = dispatchRecoveries.get(key);
     const isHandoff = Boolean(source?.resultId);
     if (recovery) {
+      if (source?.assignmentId && transientSource?.source?.cursorId) setTransientSource(undefined);
       const changed = !sameDispatchSource(recovery.source, source);
       const beforeHandoff = recovery.source?.resultId ? recovery.beforeHandoff
         : { source: recovery.source, key: recovery.key, material: recovery.input.material };
@@ -1524,6 +1525,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }}
     onExternalHandoff={selectableWorkstations.some(entry => entry.key !== workstation.storageKey("")) ? range => setExternalSource({ resultId: item.result.resultId, range }) : undefined}
     onSelect={id => chooseSource({ resultId: id })}
+    onResume={id => chooseSource({ assignmentId: id })}
     selectionFor={selectionFor}
     busy={disableForms || taskArchived} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}

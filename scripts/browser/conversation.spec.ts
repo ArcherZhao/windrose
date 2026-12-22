@@ -395,7 +395,8 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   await page.getByRole("toolbar").getByRole("button", { name: "引用选段", exact: true }).click();
   await expect(page.locator("#dispatch .source-preview")).toHaveText("再核对返回值。独立");
 
-  await expect(original.getByRole("button", { name: "继续此会话", exact: true })).toHaveCount(0);
+  const continueSession = original.getByRole("button", { name: "继续此会话", exact: true });
+  await expect(continueSession).toBeEnabled();
   await page.locator("#dispatch .source-actions").getByRole("button", { name: "移除", exact: true }).click();
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
   await page.getByRole("combobox", { name: "执行工具", exact: true }).click();
@@ -427,7 +428,7 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   expect(await original.getByRole("group", { name: "回复操作" }).evaluate(element => {
     const bar = element.getBoundingClientRect();
     const buttons = Array.from(element.querySelectorAll("button"), button => button.getBoundingClientRect());
-    return buttons.length === 6 && buttons.every(button =>
+    return buttons.length === 7 && buttons.every(button =>
       button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
   })).toBe(true);
   const columns = page.getByLabel("并行会话", { exact: true });

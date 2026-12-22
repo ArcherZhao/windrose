@@ -360,8 +360,8 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
   const reasoningLabel = reasoningEffort ? selectionLabels.reasoning ?? reasoningEffort : observedReasoningLabel;
   const reasoningShort = shortReasoning(reasoningValue, reasoningLabel);
   const customSpeedLabel = speed && !binarySpeed && speedValue ? optionLabel(speed, speedValue) ?? speedValue : null;
-  const dispatchOptionLabels = [customSpeedLabel && `速度 ${customSpeedLabel}`,
-    composerSettings && !speed && speedValue && `速度 ${fallbackSpeedLabel(speedValue)}`,
+  const dispatchOptionLabels = [customSpeedLabel,
+    composerSettings && !speed && speedValue && fallbackSpeedLabel(speedValue),
     ...chosenExtras.filter(([id]) => id !== "fast-mode").map(([id]) => selectionLabels.extras[id])].filter(Boolean);
   const fastModeSummary = composerSettings && binarySpeed
     ? `快速模式 ${speedValue === "fast" ? "开启" : speedValue === "off" ? "关闭" : speedValue || missingValue}` : null;

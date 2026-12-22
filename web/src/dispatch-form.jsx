@@ -703,8 +703,9 @@ export function DispatchForm({
     const model = draftModel?.scope === modelScope ? draftModel : null;
     const source = automaticResume && entry ? { assignmentId: entry.assignmentId }
       : dispatchSource ?? (sessionMode === "recent" ? recovered?.source : null);
+    const explicitResume = entry && !automaticResume;
     const settings = {
-      projectId, toolId, sessionMode, sessionId, source,
+      projectId, toolId, sessionMode: explicitResume ? "new" : sessionMode, sessionId: explicitResume ? "" : sessionId, source,
       modelId: model?.modelId, reasoningEffort: model?.reasoningEffort, sessionOptions: model?.sessionOptions,
       skipDefaults: model?.skipDefaults || undefined,
       collectDiffs, requireImage: Boolean(recoveryNeedsImage || draft?.image),

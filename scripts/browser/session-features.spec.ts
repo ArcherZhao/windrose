@@ -173,6 +173,33 @@ test("编辑历史问题后分叉带正确游标，原任务草稿独立保留",
   await expect.poll(() => submitted).toMatchObject({ toolId, instruction: "分叉新指令", modelId: "m2", forkFromAssignmentId: assignment.assignmentId, cursorId: "after-answer" });
 });
 
+test("恢复派发草稿后可从历史分叉切回指定会话", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 first-session");
+  await addRound(origin, request, taskId, { instruction: "固定材料复审失败" }, "failed");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const [assignment, failed] = detail.assignments;
+  assignment.forkPoints = [
+    { cursorId: "before-user", boundary: "before", canFork: true, anchor: { type: "user_message", position: "before", messageId: "m" } },
+  ];
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
+    route.fulfill({ json: detail }));
+  await page.goto(`${origin}/?task=${taskId}`);
+
+  await page.locator(`#assignment-${failed.assignmentId}`).getByRole("button", { name: "取回派发草稿" }).click();
+  await expect(input(page)).toHaveText("固定材料复审失败");
+  const card = page.locator(`#assignment-${assignment.assignmentId}`);
+  await card.getByText("历史分叉", { exact: true }).click();
+  const editFork = card.getByRole("button", { name: "编辑并分叉" });
+  await editFork.click();
+  await input(page).fill("未发送的分叉草稿");
+  await card.getByRole("button", { name: "继续此会话", exact: true }).click();
+  await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
+  await expect(input(page)).toHaveText("固定材料复审失败");
+  await editFork.click();
+  await expect(input(page)).toHaveText("未发送的分叉草稿");
+});
+
 async function prepareTransfer({ page, request, workstation }: {
   page: import("@playwright/test").Page;
   request: import("@playwright/test").APIRequestContext;

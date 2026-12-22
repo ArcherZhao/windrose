@@ -268,6 +268,41 @@ test("较早会话仍在执行时，任务显示执行中且可以续较新的�
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe("succeeded");
 });
 
+test("从较早的回复继续指定会话，刷新恢复草稿后仍发送到该会话", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 first-session");
+  const [first] = await taskAssignments(origin, request, taskId);
+  await addRound(origin, request, taskId, { instruction: "验证默认续聊 second-session" });
+  await page.goto(`${origin}/?task=${taskId}`);
+
+  const options = page.getByRole("button", { name: "派发选项" });
+  await options.click();
+  await page.getByRole("checkbox", { name: "保留派发设置" }).check();
+  await page.keyboard.press("Escape");
+  await input(page).fill("继续第一条会话");
+  const firstReply = page.locator(`[data-assignment="${first.assignmentId}"]`);
+  await firstReply.getByRole("button", { name: "继续此会话", exact: true }).click();
+  await expect(input(page)).toBeFocused();
+  await expect(input(page)).toHaveText("继续第一条会话");
+  await options.click();
+  const saved = page.locator(".pwa-draft-version").filter({ hasText: /继续第一条会话.*含派发设置/ });
+  await expect(saved).toBeVisible();
+  await page.reload();
+  await options.click();
+  await saved.getByRole("button", { name: "恢复", exact: true }).click();
+  await expect(input(page)).toHaveText("继续第一条会话");
+  await page.keyboard.press("Escape");
+  const accepted = page.waitForResponse(response => response.request().method() === "POST" &&
+    isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments`));
+  await page.getByRole("button", { name: "发送消息", exact: true }).click();
+  const response = await accepted;
+  expect(response.status()).toBe(201);
+  expect(response.request().postDataJSON()).toMatchObject({ resumeFromAssignmentId: first.assignmentId });
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1)).toMatchObject({
+    state: "succeeded", sessionId: "first-session",
+  });
+});
+
 test("总览和工作机队列能定位跨任务的会话占用派发", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const source = await createDeliveredTask(origin, request, "占用会话的任务");
@@ -1366,7 +1401,7 @@ test("续聊操作栏显示已知的推理简称与 Fast，弹窗保留完整档
   const toolbar = page.locator(".composer-toolbar");
   const model = toolbar.getByRole("button", { name: /^模型与推理/ });
   await expect(model).toHaveText(/XH ·\s*observed/);
-  await expect(model).toHaveAccessibleName(/速度 快速/);
+  await expect(model).toHaveAccessibleName(/ · 快速$/);
   await expect(toolbar.getByRole("button", { name: "关闭快速模式" })).toHaveCount(0);
   await model.click();
   await expect(model).toHaveAccessibleName("模型与推理 · 推理 极高 · 当前测试模型 · 快速模式 开启");
@@ -1417,7 +1452,7 @@ test("自选模型目录不改变默认模型标签，桌面操作栏显示派�
   await page.getByRole("combobox", { name: "协作模式" }).selectOption("plan");
   await page.getByRole("combobox", { name: "速度档" }).selectOption("ultrafast");
   await page.getByRole("button", { name: "关闭模型设置" }).click();
-  for (const label of ["协作模式 计划", "速度 极速"]) {
+  for (const label of ["协作模式 计划", "极速"]) {
     const option = trigger.getByText(label);
     await expect(option).toBeVisible();
     expect(await option.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
@@ -1949,7 +1984,7 @@ test("最近使用的模型和已关闭快速模式独立于目录探测，并�
   await page.route("**/api/tool-options?**", route => route.fulfill({ status: 503, json: { error: "目录暂不可用" } }));
   await page.goto(`${origin}/?new`);
   await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
-  await expect(page.getByRole("button", { name: /模型与推理 · 推理 high · last-used · 速度 普通/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: "模型与推理 · 推理 high · last-used · 普通" })).toBeVisible();
   await input(page).fill("沿用上次设置");
   const response = page.waitForResponse(candidate => candidate.request().method() === "POST" &&
     isBoundRequest(candidate.url(), "/api/tasks"));
@@ -1979,7 +2014,7 @@ test("最近使用的快速模式已不可用时可改用工具当前设置", as
   await page.keyboard.press("Escape");
   const model = page.getByRole("button", { name: /^模型与推理/ });
   await model.click();
-  await expect(model).toHaveAccessibleName(/模型与推理 · 推理 高 · 唯一模型 · 速度 普通/);
+  await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 唯一模型 · 普通");
   await page.getByRole("button", { name: "使用工具当前设置" }).click();
   const trigger = page.getByRole("button", { name: /^模型与推理/ });
   await expect(trigger).toContainText("工具当前设置");
@@ -2039,7 +2074,7 @@ defaultToolTest("取回失败派发时恢复本轮设置，换工具后按新工
   await restore.click();
   await trigger.click();
   await expect(trigger).toContainText("原派发模型");
-  await expect(trigger).toHaveAccessibleName("模型与推理 · 推理 高 · 原派发模型 · 速度 普通");
+  await expect(trigger).toHaveAccessibleName("模型与推理 · 推理 高 · 原派发模型 · 普通");
   await page.getByRole("button", { name: "关闭模型设置" }).click();
   const picker = page.getByRole("combobox", { name: "执行工具", exact: true });
   await picker.click();
@@ -2108,8 +2143,10 @@ test("三档速度自动切为下拉框，且历史 fastMode on 归一为 fast �
   await page.goto(`${origin}/?new`);
   await page.getByRole("combobox", { name: "项目", exact: true }).selectOption(projectId);
   await trigger.click();
+  await speed.selectOption("off");
+  await expect(trigger.locator(".model-picker-extras")).toHaveText("· Standard");
   await speed.selectOption("ultrafast");
-  await expect(trigger).toHaveAccessibleName(/速度 Ultrafast/);
+  await expect(trigger).toHaveAccessibleName(/ · Ultrafast$/);
   await input(page).fill("切换到极速档");
   const [secondSubmitted] = await Promise.all([
     page.waitForRequest(candidate => candidate.method() === "POST" && isBoundRequest(candidate.url(), "/api/tasks")),
