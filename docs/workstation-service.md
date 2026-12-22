@@ -78,15 +78,17 @@ Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `
 
 网页登记同时记录目录的文件系统身份。原路径换成另一目录时，保留旧任务，拒绝对旧项目派发。归档旧项目后可将新目录登记为新项目。早期未保存身份的网页项目由有项目管理权限的操作者核对目录后确认。确认前仍可读取历史。
 
-同一真实目录的配置项目与网页项目同时处于活动状态时，启动报告冲突。恢复归档项目时也检查这类冲突。配置中的 `previousCwd` 保留给迁移，目录发现会跳过这些旧路径。
+macOS 上，网页登记的真实路径、inode 和非零创建时间一致，仅设备号变化时，可在项目管理中确认原目录。操作会核对新旧绑定与目录占用，保留项目 ID 和归档状态。整卷复制或还原也可能保留这些字段，确认前须由操作者核对原目录。
 
-`additionalDirectories` 为项目的额外目录列表。主目录仍用于启动进程、匹配历史会话和解析 Windrose 的项目文件引用。ACP Agent 声明额外目录能力时，新建、加载和恢复会话会在请求发出前核对当前完整列表。网页登记时保存额外目录的真实路径和文件系统身份。目录被替换时，使用该目录的会话准备会报错。可先从列表移除原目录，再确认并添加新目录。
+同一真实目录的配置项目与网页项目同时启用时，启动报告冲突。多个有效的网页登记同时启用时，派发和恢复检查同目录冲突，项目管理仍可归档重复登记。配置中的 `previousCwd` 保留给迁移，目录发现会跳过这些旧路径。
+
+`additionalDirectories` 为项目的额外目录列表。主目录仍用于启动进程、匹配历史会话和解析 Windrose 的项目文件引用。ACP Agent 声明额外目录能力时，新建、加载和恢复会话会在请求发出前核对当前完整列表。网页登记时保存额外目录的真实路径和文件系统身份。派发准备或保存时若校验失败，错误会指出受影响路径，可在「项目管理 → 编辑额外目录」移除该路径并保存，核对后重新添加。
 
 独立审稿的 Git 证据和工作区指纹覆盖审稿 Agent 获得的目录，共用采集预算。若冻结证据时的目录列表或文件系统身份发生变化，需重新发起审稿。审稿证据、交付文件和交接 diff 给额外目录下的文件加目录标识，区分不同目录中的同名文件。
 
 | 接口 | 受理及响应 |
 |---|---|
-| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。可确认的旧项目附 `directoryConfirmationToken`，主目录无法使用时返回 `directoryUnavailable`。 |
+| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。读取列表时直接返回额外目录登记。可确认的旧项目附 `directoryConfirmationToken`。macOS 上仅设备号失配且可确认时，附 `directoryDeviceChanged: true`。主目录无法使用时返回 `directoryUnavailable`。 |
 | POST /api/project-management/projects | 提供绝对路径 `cwd`，可附 `name` 和绝对路径数组 `additionalDirectories`。成功返回 `projectId`。 |
 | POST /api/project-management/projects/{id} | 提供 `name` 改名、`archived` 指定归档状态、`delete: true` 删除已归档的网页登记项目、`confirmDirectory` 确认旧项目目录，或用 `additionalDirectories` 替换网页登记项目的额外目录列表。传空数组可清空列表。成功返回 `projectId`。 |
 | POST /api/project-management/discover | 提供 toolId，返回工具会话中可用的目录候选和截断状态。 |

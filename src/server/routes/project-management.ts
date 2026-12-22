@@ -41,7 +41,7 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     projectDeletionSupported: true,
     projects: projects.list().map(project => {
       const { id, name, archived, source, additionalDirectories } = project;
-      return { id, name, ...projectDirectoryPresentation(project),
+      return { id, name, ...projectDirectoryPresentation(project, projects.platform),
         ...(additionalDirectories?.length ? { additionalDirectories } : {}), ...(archived ? { archived } : {}), source };
     }),
   }));

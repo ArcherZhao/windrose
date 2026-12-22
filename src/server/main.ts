@@ -348,6 +348,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
   execute?: typeof runTool;
+  projectDirectoryPlatform?: NodeJS.Platform;
   readHandshake?: typeof readToolHandshake;
   openReader?: typeof import("../tools/adapter.ts").openSessionReader;
   sendPush?: PushTransport;
@@ -448,7 +449,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   try {
     openedStore = new Store(databasePath, initialVapidSubject !== undefined, options.resumePairing);
-    projects = new ProjectCatalog(config.projects, openedStore);
+    projects = new ProjectCatalog(config.projects, openedStore, options.projectDirectoryPlatform);
     const store = openedStore;
     const identity = store.memoryIdentity();
     function projectIdentity(project: Project) {
@@ -1258,7 +1259,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       projects: [...entries.map(project => {
         const { id, name, previousId, archived } = project;
         return { id, name, ...(previousId ? { previousId } : {}), ...(archived ? { archived } : {}),
-          ...projectAvailability(project) };
+          ...projectAvailability(project, projects.platform) };
       }), ...store.deletedProjectNames().map(project => ({ ...project, archived: true }))],
       tools: config.tools.map(tool => {
         const cachedEntries = entries.flatMap(project => {
@@ -1319,7 +1320,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const projectNames = new Map(overviewProjects.map(({ id, name }) => [id, name]));
     const toolNames = new Map(overviewTools.map(({ id, name }) => [id, name]));
     const recoverableProjectIds = entries
-      .filter(project => !project.archived && !projectAvailability(project).directoryUnavailable)
+      .filter(project => !project.archived && !projectAvailability(project, projects.platform).directoryUnavailable)
       .map(project => project.id);
     const snapshot = store.overview(query, recoverableProjectIds);
     const sections = Object.fromEntries(Object.entries(snapshot.sections).map(([section, { items, nextCursor }]) => [

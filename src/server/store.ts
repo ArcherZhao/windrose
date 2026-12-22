@@ -512,9 +512,11 @@ export class Store {
       .run(directories.length ? JSON.stringify(directories) : null, id);
   }
 
-  confirmProjectDirectory(id: string, directoryIdentity: string) {
-    this.db.prepare("UPDATE project_registrations SET directory_identity = ? WHERE id = ? AND directory_identity IS NULL")
-      .run(directoryIdentity, id);
+  confirmProjectDirectory(id: string, directoryIdentity: string, previousIdentity: string | null) {
+    const result = this.db.prepare(
+      "UPDATE project_registrations SET directory_identity = ? WHERE id = ? AND deleted = 0 AND directory_identity IS ?",
+    ).run(directoryIdentity, id, previousIdentity);
+    return result.changes === 1;
   }
 
   renameProjectRegistration(id: string, name: string) {

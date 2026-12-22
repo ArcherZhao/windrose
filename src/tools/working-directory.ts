@@ -23,6 +23,19 @@ export async function directoryIdentityAsync(value: string) {
   try { return directoryIdentityFromStat(await stat(value, { bigint: true }))?.identity; } catch { return; }
 }
 
+export function registeredDirectoryIdentity(directory: NonNullable<ReturnType<typeof directoryIdentityFromStat>>) {
+  return directory.directoryGeneration ? `${directory.identity}:${directory.directoryGeneration}` : directory.identity;
+}
+
+export function onlyDirectoryDeviceChanged(previous: { cwd: string; identity: string },
+  current: { cwd: string; identity: string }, platform: NodeJS.Platform) {
+  if (platform !== "darwin" || previous.cwd !== current.cwd) return false;
+  const identity = /^(0|[1-9][0-9]*):([1-9][0-9]*:[1-9][0-9]*)$/u;
+  const previousParts = identity.exec(previous.identity);
+  const currentParts = identity.exec(current.identity);
+  return Boolean(previousParts && currentParts && previousParts[1] !== currentParts[1] && previousParts[2] === currentParts[2]);
+}
+
 function validProjectPath(value: unknown): value is string {
   return typeof value === "string" && isAbsolute(value) && value.length <= 4096 &&
     !/[\u0000-\u001f\u007f]/u.test(value);

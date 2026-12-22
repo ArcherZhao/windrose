@@ -2160,6 +2160,8 @@ test("项目额外目录持久化，新建和历史续聊发送当前完整目�
     ]);
     await rename(shared, join(root, "old-shared"));
     await mkdir(shared);
+    const managementAfterReplacement = await (await second.request(projectManagement)).json();
+    assert.equal(managementAfterReplacement.projects.find(project => project.id === projectId).unavailableAdditionalDirectories, undefined);
     const send = async (toolId: string) => {
       const response = await second.request("/api/tasks", { projectId, toolId, instruction: "额外目录被替换" }, toolId + "-replaced");
       assert.equal(response.status, 201);
@@ -2167,6 +2169,7 @@ test("项目额外目录持久化，新建和历史续聊发送当前完整目�
     };
     const failed = await readState(second, await send("one"), 0, "failed");
     assert.match(failed.error, /额外目录不可用或已变化/);
+    assert.match(failed.error, /编辑额外目录.*移除失配路径并保存，核对后重新添加/);
     await readState(second, await send("two"), 0, "succeeded");
     assert.deepEqual((await sessionRequests()).slice(2), [{ method: "session/new", processCwd: cwd, params: { cwd, mcpServers: [] } }]);
     assert.equal((await second.request(editPath, { additionalDirectories: [] }, "multi-clear", origin)).status, 200);
@@ -2781,6 +2784,119 @@ test("换向的网页登记保留历史但不阻断真实配置目录或该目�
     assert.equal((await (await third.request("/api/bootstrap")).json()).projects.find((item: { id: string }) => item.id === projectId!).archived, true);
   } finally {
     await third.close();
+  }
+});
+
+test("历史重复网页项目阻止派发且可在项目管理归档冲突条目", async t => {
+  const config = await fixture(t);
+  const cwd = join(config.projects[0]!.cwd, "duplicate");
+  await mkdir(cwd);
+  const { dev, ino, birthtimeNs } = await stat(cwd, { bigint: true });
+  const binding = birthtimeNs > 0n ? `${dev}:${ino}:${birthtimeNs}` : `${dev}:${ino}`;
+  const seed = new Store(config.databasePath);
+  try {
+    seed.addProjectRegistration("first", "第一项", cwd, binding);
+    seed.addProjectRegistration("second", "第二项", cwd, binding);
+  } finally {
+    seed.close();
+  }
+  const service = await launch(config, { execute: async () => ({ text: "完成" }) });
+  try {
+    const dispatch = (projectId: string, key: string) =>
+      service.request("/api/tasks", { projectId, toolId: "one", instruction: "派发" }, key);
+    for (const projectId of ["first", "second"]) {
+      const response = await dispatch(projectId, projectId);
+      assert.equal(response.status, 400);
+      assert.match((await response.json()).error, /该目录存在两个启用的项目/);
+    }
+    const origin = { origin: service.host };
+    assert.equal((await service.request(projectRegistrations + "/second", { archived: true }, "archive-second", origin)).status, 200);
+    const response = await dispatch("first", "after-archive");
+    assert.equal(response.status, 201);
+    await readState(service, (await response.json()).taskId, 0, "succeeded");
+  } finally {
+    await service.close();
+  }
+});
+
+for (const platform of ["darwin", "linux"] as const) test(
+  `网页项目仅在 macOS 可确认设备号变化，保留归档并核对目录与旧绑定（${platform}）`, async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const cwd = join(root, "checkout");
+  const formerCwd = join(root, "checkout-original");
+  await mkdir(cwd);
+  const metadata = await stat(cwd, { bigint: true });
+  const oldBinding = (dev: bigint) => `${dev}:${metadata.ino}:${metadata.birthtimeNs}`;
+  const service = await launch(config, { projectDirectoryPlatform: platform, execute: async () => ({ text: "完成" }) });
+  using db = new DatabaseSync(config.databasePath);
+  try {
+    const origin = { origin: service.host };
+    const created = await service.request(projectRegistrations, { cwd }, "register", origin);
+    assert.equal(created.status, 201);
+    const { projectId } = await created.json();
+    const path = projectRegistrations + "/" + projectId;
+    const updateBinding = db.prepare("UPDATE project_registrations SET directory_identity = ? WHERE id = ?");
+    updateBinding.run(oldBinding(metadata.dev + 1n), projectId);
+    const readProject = async (path: string) => (await (await service.request(path)).json()).projects
+      .find((project: { id: string }) => project.id === projectId);
+    const bootstrap = () => readProject("/api/bootstrap");
+    const management = () => readProject(projectManagement);
+    const dispatch = (key: string) => service.request("/api/tasks", { projectId, toolId: "one", instruction: "派发" }, key);
+    assert.equal((await dispatch("before-confirmation")).status, 400);
+    assert.equal((await bootstrap()).directoryUnavailable, true);
+    if (platform !== "darwin") {
+      assert.equal((await bootstrap()).needsDirectoryConfirmation, undefined);
+      assert.equal((await management()).directoryConfirmationToken, undefined);
+      const refused = await service.request(path, { confirmDirectory: "0".repeat(64) }, "unsupported-platform", origin);
+      assert.equal(refused.status, 409);
+      assert.equal((await refused.json()).errorCode, "PROJECT_DIRECTORY_CONFIRMATION_STALE");
+      return;
+    }
+    assert.equal((await bootstrap()).needsDirectoryConfirmation, true);
+    assert.equal((await service.request(path, { archived: true }, "archive", origin)).status, 200);
+    const project = await management();
+    assert.equal(project.directoryDeviceChanged, true);
+    const token = project.directoryConfirmationToken;
+    assert.match(token, /^[0-9a-f]{64}$/);
+    const confirm = { confirmDirectory: token };
+    await rename(cwd, formerCwd);
+    await mkdir(cwd);
+    assert.equal((await management()).directoryConfirmationToken, undefined);
+    assert.equal((await service.request(path, confirm, "replaced-directory", origin)).status, 409);
+    await rename(cwd, join(root, "replacement"));
+    await rename(formerCwd, cwd);
+    updateBinding.run(oldBinding(metadata.dev + 2n), projectId);
+    assert.equal((await service.request(path, confirm, "stale-binding", origin)).status, 409);
+    const confirmation = { confirmDirectory: (await management()).directoryConfirmationToken };
+    const duplicate = await service.request(projectRegistrations, { cwd }, "new-registration", origin);
+    assert.equal(duplicate.status, 201);
+    const duplicateId = (await duplicate.json()).projectId;
+    const duplicatePath = projectRegistrations + "/" + duplicateId;
+    assert.equal((await service.request(duplicatePath, { archived: true }, "archive-duplicate", origin)).status, 200);
+    const conflict = await service.request(path, confirmation, "occupied", origin);
+    assert.equal(conflict.status, 409);
+    assert.equal((await conflict.json()).errorCode, "PROJECT_DIRECTORY_CONFLICT");
+    assert.equal((await service.request(duplicatePath, { delete: true }, "delete-duplicate", origin)).status, 200);
+    const receipt = await service.request(path, confirmation, "confirmed", origin);
+    assert.equal(receipt.status, 200);
+    assert.deepEqual(await receipt.json(), { projectId });
+    assert.deepEqual(await (await service.request(path, confirmation, "confirmed", origin)).json(), { projectId });
+    const alreadyConfirmed = await service.request(path, confirmation, "fresh-request", origin);
+    assert.equal(alreadyConfirmed.status, 409);
+    assert.equal((await alreadyConfirmed.json()).errorCode, "PROJECT_DIRECTORY_CONFIRMATION_UNNECESSARY");
+    assert.equal((await bootstrap()).archived, true);
+    assert.equal((await bootstrap()).directoryUnavailable, undefined);
+    assert.equal((await service.request(path, { archived: false }, "restore", origin)).status, 200);
+    const dispatched = await dispatch("after-confirmation");
+    assert.equal(dispatched.status, 201);
+    await readState(service, (await dispatched.json()).taskId, 0, "succeeded");
+    db.prepare("UPDATE project_registrations SET deleted = 0 WHERE id = ?").run(duplicateId);
+    const restoreDuplicate = await service.request(duplicatePath, { archived: false }, "restore-duplicate", origin);
+    assert.equal(restoreDuplicate.status, 409);
+    assert.equal((await restoreDuplicate.json()).errorCode, "PROJECT_DIRECTORY_CONFLICT");
+  } finally {
+    await service.close();
   }
 });
 

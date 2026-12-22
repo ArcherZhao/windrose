@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { basename, isAbsolute, parse, resolve } from "node:path";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { directoryIdentity, directoryIdentityAsync, identifyProjectDirectory, identifyProjectDirectoryAsync,
-  isDirectDirectoryCaseVariant, isDirectDirectoryCaseVariantAsync } from "../tools/working-directory.ts";
+  isDirectDirectoryCaseVariant, isDirectDirectoryCaseVariantAsync, onlyDirectoryDeviceChanged,
+  registeredDirectoryIdentity as registrationIdentity } from "../tools/working-directory.ts";
 import { RequestError } from "./request-error.ts";
 import type { ProjectDirectoryBinding, ProjectRegistration, Store } from "./store.ts";
 
@@ -42,9 +43,9 @@ async function bindAdditionalDirectories(primaryIdentity: string | undefined, pa
     const batch = await Promise.all(paths.slice(start, start + directoryReadConcurrency).map(async path => {
       const directory = await identifyProjectDirectoryAsync(path);
       const binding = bindings.get(path) ?? (directory && bindings.get(directory.cwd));
-      if (!directory || (binding && (binding.identity !== registrationIdentity(directory) ||
-        (binding.cwd !== directory.cwd && !await isDirectDirectoryCaseVariantAsync(binding.cwd, directory.cwd, directory.identity))))) {
-        throw new RequestError(400, `额外目录不可用或已变化：${path}`, "PROJECT_ADDITIONAL_DIRECTORY_UNAVAILABLE");
+      if (!directory || (binding && !await matchesAdditionalDirectory(binding, directory))) {
+        const guidance = binding ? "。请在完整项目管理中点击「编辑额外目录」，移除失配路径并保存，核对后重新添加。" : "";
+        throw new RequestError(400, `额外目录不可用或已变化：${path}${guidance}`, "PROJECT_ADDITIONAL_DIRECTORY_UNAVAILABLE");
       }
       return { path, directory };
     }));
@@ -55,6 +56,11 @@ async function bindAdditionalDirectories(primaryIdentity: string | undefined, pa
     }
   }
   return checked;
+}
+
+async function matchesAdditionalDirectory(binding: ProjectDirectoryBinding, directory?: ObservedDirectory) {
+  return directory && binding.identity === registrationIdentity(directory) &&
+    (binding.cwd === directory.cwd || await isDirectDirectoryCaseVariantAsync(binding.cwd, directory.cwd, directory.identity));
 }
 
 export function projectDirectorySettings(project?: RegisteredProject) {
@@ -69,10 +75,6 @@ function observeManagedDirectory(project: RegisteredProject) {
   return directory;
 }
 
-function registrationIdentity(directory: ObservedDirectory) {
-  return directory.directoryGeneration ? directory.identity + ":" + directory.directoryGeneration : directory.identity;
-}
-
 export function projectDirectoryBinding(path: string): ProjectDirectoryBinding | undefined {
   const directory = identifyProjectDirectory(path, { allowFilesystemRoot: true });
   if (directory) return { cwd: directory.cwd, identity: registrationIdentity(directory) };
@@ -84,38 +86,51 @@ function directoryStillRegistered(project: RegisteredProject) {
   return Boolean(directory && registrationIdentity(directory) === project.directoryIdentity);
 }
 
-function directoryConfirmationToken(project: RegisteredProject, identity: string) {
-  return createHash("sha256").update(JSON.stringify([project.id, project.cwd, identity])).digest("hex");
+function canConfirmDirectory(project: RegisteredProject, directory: ObservedDirectory, platform: NodeJS.Platform) {
+  if (!project.directoryIdentity) return true;
+  return onlyDirectoryDeviceChanged({ cwd: project.cwd, identity: project.directoryIdentity },
+    { cwd: directory.cwd, identity: registrationIdentity(directory) }, platform);
 }
 
-export function projectDirectoryPresentation(project: RegisteredProject) {
+function directoryConfirmationToken(project: RegisteredProject, directory: ObservedDirectory) {
+  const identity = registrationIdentity(directory);
+  const input = project.directoryIdentity ?
+    [project.id, project.cwd, project.directoryIdentity, directory.cwd, identity] : [project.id, project.cwd, identity];
+  return createHash("sha256").update(JSON.stringify(input)).digest("hex");
+}
+
+export function projectDirectoryPresentation(project: RegisteredProject, platform = process.platform) {
   if (project.source === "config") return { cwd: identifyProjectDirectory(project.cwd)?.cwd ?? project.cwd };
   const directory = observeManagedDirectory(project);
   if (directory) {
     const identity = registrationIdentity(directory);
-    if (!project.directoryIdentity) {
-      return { cwd: directory.cwd, directoryUnavailable: true as const,
-        directoryConfirmationToken: directoryConfirmationToken(project, identity) };
-    }
     if (identity === project.directoryIdentity) return { cwd: directory.cwd };
+    if (canConfirmDirectory(project, directory, platform)) {
+      return { cwd: directory.cwd, directoryUnavailable: true as const,
+        directoryConfirmationToken: directoryConfirmationToken(project, directory),
+        ...(project.directoryIdentity ? { directoryDeviceChanged: true as const } : {}) };
+    }
   }
   return { cwd: project.cwd, directoryUnavailable: true as const };
 }
 
-export function projectAvailability(project: RegisteredProject) {
+export function projectAvailability(project: RegisteredProject, platform = process.platform) {
   if (project.source === "config") return {};
-  if (project.directoryIdentity) return directoryStillRegistered(project) ? {} : { directoryUnavailable: true };
-  return { directoryUnavailable: true, ...(observeManagedDirectory(project) ? { needsDirectoryConfirmation: true } : {}) };
+  const directory = observeManagedDirectory(project);
+  if (directory && registrationIdentity(directory) === project.directoryIdentity) return {};
+  return { directoryUnavailable: true,
+    ...(directory && canConfirmDirectory(project, directory, platform) ? { needsDirectoryConfirmation: true } : {}) };
 }
 
 function directoryMatches(cwd: string, identity: string | undefined, other: string) {
   return cwd === other || (identity !== undefined && directoryIdentity(other) === identity);
 }
 
-function activeCrossSourceConflict(project: RegisteredProject, projects: RegisteredProject[]) {
+function activeDirectoryConflict(project: RegisteredProject, projects: RegisteredProject[], includeSameSource = project.source === "managed") {
   if (!directoryStillRegistered(project)) return;
   const identity = directoryIdentity(project.cwd);
-  return projects.find(other => other.source !== project.source && !other.archived &&
+  return projects.find(other => other.id !== project.id && !other.archived &&
+    (other.source !== project.source || (includeSameSource && other.directoryIdentity === project.directoryIdentity)) &&
     directoryStillRegistered(other) && directoryMatches(project.cwd, identity, other.cwd));
 }
 
@@ -169,7 +184,7 @@ export function requireActiveProject(projects: RegisteredProject[], id: string, 
   }
   const reserved = managedReservationConflict(project, projects);
   if (reserved) throw reservedDirectoryError(reserved, 400);
-  if (activeCrossSourceConflict(project, projects)) {
+  if (activeDirectoryConflict(project, projects)) {
     throw new RequestError(400, "该目录存在两个启用的项目，请先归档其中一项");
   }
   return project;
@@ -179,10 +194,12 @@ export class ProjectCatalog {
   private readonly config: Project[];
   private readonly store: Store;
   private readonly reservedIds: Set<string>;
+  readonly platform: NodeJS.Platform;
 
-  constructor(config: Project[], store: Store) {
+  constructor(config: Project[], store: Store, platform = process.platform) {
     this.config = config;
     this.store = store;
+    this.platform = platform;
     this.reservedIds = new Set(config.flatMap(project =>
       project.previousId ? [project.id, project.previousId] : [project.id]));
     if (store.projectRegistrations().some(project => project.cwd !== null && this.reservedIds.has(project.id))) {
@@ -195,7 +212,7 @@ export class ProjectCatalog {
       if (reserved) {
         throw new Error(`网页登记项目「${project.id}」的目录保留给配置项目「${reserved.id}」的旧会话。请调整 previousCwd，或在恢复原配置后归档网页登记项目。`);
       }
-      const conflict = activeCrossSourceConflict(project, projects);
+      const conflict = activeDirectoryConflict(project, projects, false);
       if (conflict) {
         throw new Error(`配置项目「${conflict.id}」与网页登记项目「${project.id}」指向同一目录。请从配置移除重复条目，或在恢复原配置后归档要停用的项目。`);
       }
@@ -244,7 +261,7 @@ export class ProjectCatalog {
   defaultProject() {
     const projects = this.list();
     return projects.find(project => !project.archived && directoryStillRegistered(project) &&
-      !managedReservationConflict(project, projects) && !activeCrossSourceConflict(project, projects));
+      !managedReservationConflict(project, projects) && !activeDirectoryConflict(project, projects));
   }
 
   async prepareAdd(cwdInput: string, name: string | undefined, paths: readonly string[]) {
@@ -314,7 +331,7 @@ export class ProjectCatalog {
       }
       const reserved = !change.archived && managedReservationConflict(project, projects);
       if (reserved) throw reservedDirectoryError(reserved, 409);
-      if (!change.archived && activeCrossSourceConflict(project, projects)) {
+      if (!change.archived && activeDirectoryConflict(project, projects)) {
         throw new RequestError(409, "该目录已有启用的项目，请在项目列表归档另一项后再恢复", "PROJECT_DIRECTORY_CONFLICT");
       }
       this.store.setProjectArchived(project.id, change.archived);
@@ -323,12 +340,14 @@ export class ProjectCatalog {
   }
 
   private confirmDirectory(project: RegisteredProject, projects: RegisteredProject[], token: string) {
-    if (project.source !== "managed" || project.directoryIdentity) {
+    if (project.source !== "managed") {
       throw new RequestError(409, "该项目无需确认目录", "PROJECT_DIRECTORY_CONFIRMATION_UNNECESSARY");
     }
     const directory = observeManagedDirectory(project);
-    const identity = directory && registrationIdentity(directory);
-    if (!directory || !identity || directoryConfirmationToken(project, identity) !== token) {
+    if (directory && registrationIdentity(directory) === project.directoryIdentity) {
+      throw new RequestError(409, "该项目无需确认目录", "PROJECT_DIRECTORY_CONFIRMATION_UNNECESSARY");
+    }
+    if (!directory || !canConfirmDirectory(project, directory, this.platform) || directoryConfirmationToken(project, directory) !== token) {
       throw new RequestError(409, "项目目录已变化，请刷新项目列表后核对目录", "PROJECT_DIRECTORY_CONFIRMATION_STALE");
     }
     const reserved = reservedDirectory(directory.cwd, directory.identity, projects);
@@ -337,7 +356,9 @@ export class ProjectCatalog {
         (other.source === "managed" || !other.archived) && directoryMatches(directory.cwd, directory.identity, other.cwd))) {
       throw new RequestError(409, "此目录已由其他项目登记", "PROJECT_DIRECTORY_CONFLICT");
     }
-    this.store.confirmProjectDirectory(project.id, identity);
+    if (!this.store.confirmProjectDirectory(project.id, registrationIdentity(directory), project.directoryIdentity ?? null)) {
+      throw new RequestError(409, "项目目录绑定已变化，请刷新项目列表后核对目录", "PROJECT_DIRECTORY_CONFIRMATION_STALE");
+    }
   }
 
   excludeReservedDirectories(directories: { cwd: string }[]) {

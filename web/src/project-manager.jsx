@@ -279,7 +279,9 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                   {project.additionalDirectories?.length > 0 && <ul className="project-additional-directories" aria-label="额外目录">
                     {project.additionalDirectories.map(path => <li key={path}><code>{path}</code></li>)}
                   </ul>}
-                  {project.directoryConfirmationToken && <p className="muted">再次派发前，请确认这里仍是原项目目录。</p>}
+                  {project.directoryConfirmationToken && <p className="muted">{project.directoryDeviceChanged
+                    ? "文件系统设备号已变化。请核对这里仍是原项目目录，再确认绑定。"
+                    : "再次派发前，请确认这里仍是原项目目录。"}</p>}
                   {project.directoryUnavailable && !project.directoryConfirmationToken &&
                     <p className="muted">原目录已移动、不可访问或被替换。</p>}
                   {archivedOnly && project.source === "config" && <p className="muted">由工作机配置管理。</p>}
@@ -288,8 +290,10 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                   {project.directoryConfirmationToken && <button type="button" className="quiet" disabled={busy}
                     onClick={() => {
                       if (!window.confirm(`确认 ${project.cwd} 仍是「${project.name}」原来的项目目录？`)) return;
-                      void save(project.id, { confirmDirectory: project.directoryConfirmationToken },
-                        "确认项目目录", "已确认项目目录。");
+                      const feedback = project.directoryDeviceChanged && project.additionalDirectories?.length
+                        ? "已确认项目主目录。若派发提示额外目录不可用，请在完整项目管理中点击「编辑额外目录」，移除失配路径并保存，核对后重新添加。"
+                        : "已确认项目目录。";
+                      void save(project.id, { confirmDirectory: project.directoryConfirmationToken }, "确认项目目录", feedback);
                     }}>确认原目录</button>}
                   {!archivedOnly && <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
                     setAdding(false);
