@@ -105,6 +105,10 @@ export async function restorePendingDispatchCommand({
     const originalProjectId = original?.projectId ?? command.input.projectId;
     const originalProject = projects.find(project => project.id === originalProjectId ||
       (originalProjectId && project.previousId === originalProjectId));
+    if (originalProject?.deleted) {
+      setMessage("原项目已删除。可复制原指令后重新选择项目。");
+      return;
+    }
     if (originalProject?.archived && !id) {
       setMessage("原项目已归档。恢复项目后可取回派发草稿。");
       return;

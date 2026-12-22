@@ -947,6 +947,9 @@ export function Workspace() {
       tabIndex={-1} onClick={() => setSidebarOpen(false)} />}
     {archiveTarget && <ArchivedTasks key={JSON.stringify(archiveMachine)} open busy={archiveWrite} workstationUuid={archiveMachine.workstationUuid}
       onClose={() => setArchiveMachine(null)} request={archiveTarget.request}
+      projectMutations={lifecycleSnapshot(archiveTarget.key).projectManagement === true
+        ? clientFor(archiveTarget.workstation).projectMutations : undefined}
+      onProjectSaved={() => refreshOverview(archiveTarget.key)}
       revision={`${lifecycleRevisions.get(archiveMachine.workstationUuid) ?? 0}:${archiveRevisions.get(archiveTarget.key) ?? 0}`}
       historyQueue={historyQueue}
       projectNames={new Map(lifecycleSnapshot(archiveTarget.key).projects?.map(project => [project.id, project.name]))}
@@ -956,9 +959,9 @@ export function Workspace() {
         openOverviewTask(archiveTarget.key, id);
       })}
       onChange={(item, action) => void changeLifecycle(archiveTarget, item, action, archiveMachine.workstationUuid)}
-      workstationPicker={<label className="overview-archive-machine">
+      workstationPicker={projectBusy => <label className="overview-archive-machine">
         工作机
-        <select value={archiveTarget.key} disabled={archiveWrite} onChange={event => {
+        <select value={archiveTarget.key} disabled={archiveWrite || projectBusy} onChange={event => {
           selectArchiveMachine(archiveMachines.find(machine => machine.key === event.target.value));
         }}>
           {archiveMachines.map(machine => <option key={machine.key} value={machine.key}>{machine.name}</option>)}

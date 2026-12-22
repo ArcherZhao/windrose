@@ -137,15 +137,17 @@ export type ProjectDirectoryBinding = { cwd: string; identity: string };
 export type ReviewWorkspace = { primary: ProjectDirectoryBinding; additional: ProjectDirectoryBinding[] };
 export type ProjectRegistration = {
   id: string; name: string | null; cwd: string | null; archived: number; directoryIdentity: string | null;
+  deleted?: true;
   additionalDirectoryBindings?: ProjectDirectoryBinding[];
 };
 type ProjectRegistrationRow = Pick<ProjectRegistration, "id" | "name" | "cwd" | "archived"> & {
-  directory_identity: string | null; additional_directories?: string | null;
+  directory_identity: string | null; additional_directories?: string | null; deleted?: number;
 };
 
-function projectRegistrationFromRow({ id, name, cwd, archived, directory_identity, additional_directories }: ProjectRegistrationRow): ProjectRegistration {
+function projectRegistrationFromRow({ id, name, cwd, archived, directory_identity, additional_directories, deleted }: ProjectRegistrationRow): ProjectRegistration {
   return {
     id, name, cwd, archived, directoryIdentity: directory_identity,
+    ...(deleted ? { deleted: true } : {}),
     ...(additional_directories ? { additionalDirectoryBindings: JSON.parse(additional_directories) as ProjectDirectoryBinding[] } : {}),
   };
 }
@@ -484,6 +486,20 @@ export class Store {
   projectRegistration(id: string) {
     const row = this.db.prepare("SELECT * FROM project_registrations WHERE id = ?").get(id) as ProjectRegistrationRow | undefined;
     return row && projectRegistrationFromRow(row);
+  }
+
+  deletedProjectNames() {
+    const rows = this.db.prepare(`SELECT p.id, p.name, EXISTS (
+      SELECT 1 FROM tasks t WHERE t.project_id = p.id AND t.lifecycle <> 'deleted'
+    ) AS hasHistory FROM project_registrations p WHERE p.deleted = 1 AND p.name IS NOT NULL ORDER BY p.rowid`)
+      .all() as { id: string; name: string; hasHistory: number }[];
+    return rows.map(({ id, name, hasHistory }) => ({ id, name, deleted: true,
+      ...(hasHistory ? {} : { hasHistory: false }),
+    }));
+  }
+
+  markProjectDeleted(id: string) {
+    this.db.prepare("UPDATE project_registrations SET deleted = 1 WHERE id = ?").run(id);
   }
 
   addProjectRegistration(id: string, name: string, cwd: string, directoryIdentity: string, directories: ProjectDirectoryBinding[] = []) {

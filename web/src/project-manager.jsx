@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { checkProjectMutation, projectDirectoryCandidates, saveProject } from "./project-manager.js";
 
@@ -73,9 +73,10 @@ async function submitProject({ operation, setSaving, setFeedback, setProjectErro
   }
 }
 
-export function ProjectManager({ request, mutations, tools, workstationName, onClose, onSaved }) {
+export function ProjectManager({ request, mutations, tools = [], workstationName, onClose, onSaved, archivedOnly = false, onBusyChange }) {
   const dialog = useRef(null);
   const directory = useRef(null);
+  const archiveError = useRef(null);
   const operation = useRef(null);
   const titleId = useId();
   const [view, setView] = useState(null);
@@ -98,6 +99,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
   const busy = saving || checking !== null;
   const availableTools = tools.filter(tool => tool.available);
   const projects = view?.projects ?? [];
+  const visibleProjects = archivedOnly ? projects.filter(project => project.archived) : projects;
   const additionalDirectoriesSupported = view?.additionalDirectoriesSupported === true;
   const refreshing = !readError && view?.revision !== reload;
   const candidates = projectDirectoryCandidates(scans, projects);
@@ -105,14 +107,19 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
 
   useEffect(() => {
     const element = dialog.current;
-    element.showModal();
+    element?.showModal();
     const controller = new AbortController();
     operation.current = controller;
     return () => {
       controller.abort();
-      element.close();
+      element?.close();
     };
   }, []);
+
+  useEffect(() => {
+    onBusyChange?.(busy);
+    return () => onBusyChange?.(false);
+  }, [busy, onBusyChange]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -121,7 +128,8 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     }).then(data => {
       if (!controller.signal.aborted) setView({ projects: data.projects, revision: reload,
-        additionalDirectoriesSupported: data.additionalDirectoriesSupported });
+        additionalDirectoriesSupported: data.additionalDirectoriesSupported,
+        projectDeletionSupported: data.projectDeletionSupported });
     }).catch(error => {
       if (!controller.signal.aborted) setReadError(error.message);
     });
@@ -131,6 +139,12 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
   useEffect(() => {
     if (adding) directory.current?.focus();
   }, [adding]);
+
+  useLayoutEffect(() => {
+    if (!projectError || !archiveError.current) return;
+    archiveError.current.scrollIntoView({ block: "start" });
+    archiveError.current.focus({ preventScroll: true });
+  }, [projectError]);
 
   useEffect(() => {
     function syncPending(event) {
@@ -169,22 +183,15 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
     setAdding(true);
   }
 
-  return <dialog ref={dialog} className="project-manager" aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); close(); }}>
-    <header className="task-history-header">
-      <div>
-        <h2 id={titleId}>项目管理</h2>
-        <p className="muted">{workstationName}</p>
-      </div>
-      <button type="button" className="quiet" onClick={close} disabled={busy} autoFocus>关闭</button>
-    </header>
-    <div className="project-manager-content">
+  const content = <div className="project-manager-content">
       <div className="project-manager-actions">
-        <button type="button" onClick={openAdd} disabled={adding || busy}>添加项目</button>
+        {!archivedOnly && <button type="button" onClick={openAdd} disabled={adding || busy}>添加项目</button>}
         <button type="button" className="quiet" onClick={() => setReload(value => value + 1)} disabled={busy || refreshing}>刷新项目</button>
       </div>
       {feedback && <p className="muted" role="status">{feedback}</p>}
-      {projectError && !projectError.form && <InlineNotice>{projectError.message}</InlineNotice>}
+      {projectError && !projectError.form && (archivedOnly
+        ? <div ref={archiveError} tabIndex={-1}><InlineNotice>{projectError.message}</InlineNotice></div>
+        : <InlineNotice>{projectError.message}</InlineNotice>)}
       {pending.size > 0 && <section className="project-pending" aria-label="待核对的项目操作">
         <h3>待核对的项目操作</h3>
         {[...pending].map(([key, label]) => <div className="project-manager-actions" key={key}>
@@ -263,11 +270,11 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
       </section>}
       {readError ? <p className="notice" role="alert">{readError}</p>
         : refreshing ? <p className="muted" role="status">正在读取项目…</p>
-          : projects.length === 0 ? <p className="muted">尚未登记项目。</p> : <ul className="project-list">
-            {projects.map(project => <li key={project.id}>
+          : visibleProjects.length === 0 ? <p className="muted">{archivedOnly ? "暂无已归档项目。" : "尚未登记项目。"}</p> : <ul className="project-list" aria-label={archivedOnly ? "已归档项目列表" : undefined}>
+            {visibleProjects.map(project => <li key={project.id}>
               <div className="project-list-item">
                 <div>
-                  <p><strong>{project.name}</strong>{project.archived && <span className="muted"> · 已归档</span>}</p>
+                  <p><strong>{project.name}</strong>{!archivedOnly && project.archived && <span className="muted"> · 已归档</span>}</p>
                   <code>{project.cwd}</code>
                   {project.additionalDirectories?.length > 0 && <ul className="project-additional-directories" aria-label="额外目录">
                     {project.additionalDirectories.map(path => <li key={path}><code>{path}</code></li>)}
@@ -275,6 +282,7 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                   {project.directoryConfirmationToken && <p className="muted">再次派发前，请确认这里仍是原项目目录。</p>}
                   {project.directoryUnavailable && !project.directoryConfirmationToken &&
                     <p className="muted">原目录已移动、不可访问或被替换。</p>}
+                  {archivedOnly && project.source === "config" && <p className="muted">由工作机配置管理。</p>}
                 </div>
                 <div className="project-manager-actions">
                   {project.directoryConfirmationToken && <button type="button" className="quiet" disabled={busy}
@@ -283,14 +291,14 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                       void save(project.id, { confirmDirectory: project.directoryConfirmationToken },
                         "确认项目目录", "已确认项目目录。");
                     }}>确认原目录</button>}
-                  <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
+                  {!archivedOnly && <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
                     setAdding(false);
                     setDirectoriesEditor(null);
                     setProjectError(null);
                     setEditingId(project.id);
                     setEditName(project.name);
-                  }}>改名</button>
-                  {additionalDirectoriesSupported && project.source === "managed" && <button type="button" className="quiet"
+                  }}>改名</button>}
+                  {!archivedOnly && additionalDirectoriesSupported && project.source === "managed" && <button type="button" className="quiet"
                     disabled={busy || directoriesEditor?.projectId === project.id} onClick={() => {
                       setAdding(false);
                       setEditingId(null);
@@ -301,6 +309,12 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
                     Boolean(project.directoryUnavailable || project.directoryConfirmationToken))}
                     onClick={() => void save(project.id, { archived: !project.archived },
                       project.archived ? "恢复项目" : "归档项目", project.archived ? "已恢复项目。" : "已归档项目。")}>{project.archived ? "恢复" : "归档"}</button>
+                  {archivedOnly && view.projectDeletionSupported === true && project.source === "managed" &&
+                    <button type="button" className="quiet archived-task-delete" disabled={busy} onClick={() => {
+                      if (window.confirm(`删除「${project.name}」的项目登记？历史任务和磁盘文件会保留。`)) {
+                        void save(project.id, { delete: true }, "删除项目", "");
+                      }
+                    }}>删除</button>}
                 </div>
               </div>
               {editingId === project.id && <form className="project-rename" onSubmit={event => {
@@ -336,6 +350,18 @@ export function ProjectManager({ request, mutations, tools, workstationName, onC
               </form>}
             </li>)}
           </ul>}
-    </div>
+    </div>;
+
+  if (archivedOnly) return content;
+  return <dialog ref={dialog} className="project-manager" aria-labelledby={titleId}
+    onCancel={event => { event.preventDefault(); close(); }}>
+    <header className="task-history-header">
+      <div>
+        <h2 id={titleId}>项目管理</h2>
+        <p className="muted">{workstationName}</p>
+      </div>
+      <button type="button" className="quiet" onClick={close} disabled={busy} autoFocus>关闭</button>
+    </header>
+    {content}
   </dialog>;
 }

@@ -1729,6 +1729,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         historyQueue={historyQueue}
         open={visible && archiveOpen && taskLifecycleAvailable} onClose={() => setArchiveOpen(false)}
         request={api} revision={`${reload}:${lifecycleRevisions.get(bootstrap?.workstationUuid) ?? 0}`}
+        projectMutations={manageProjects ? client.projectMutations : undefined}
+        onProjectSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }}
         projectNames={projectNames} taskHref={taskLink} busy={disableForms}
         onNavigate={(event, id) => {
           followTaskLink(event, id);
@@ -1739,7 +1741,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           onSend={send} onDiscardPending={discardPendingRecovery} />} />
       <TaskHistory open={historyOpen && !accessLost} onClose={closeTaskHistory} request={api}
         historyQueue={historyQueue} workstationKey={workstation.storageKey("")} workstationUuid={bootstrap?.workstationUuid} localRelay={Boolean(workstation.targetBinding)}
-        title={historyTitle} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
+        title={historyTitle} projects={projects} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
     </>
   );

@@ -134,7 +134,7 @@ function reservedDirectoryError(owner: RegisteredProject, status: number) {
 }
 
 export function registeredProjects(config: Project[], registrations: ProjectRegistration[]): RegisteredProject[] {
-  const overrides = new Map(registrations.filter(row => row.cwd === null).map(row => [row.id, row]));
+  const overrides = new Map(registrations.filter(row => row.cwd === null && !row.deleted).map(row => [row.id, row]));
   const projects: RegisteredProject[] = config.map(project => {
     const override = overrides.get(project.id);
     return {
@@ -143,7 +143,7 @@ export function registeredProjects(config: Project[], registrations: ProjectRegi
     };
   });
   for (const row of registrations) {
-    if (row.cwd === null || row.name === null) continue;
+    if (row.deleted || row.cwd === null || row.name === null) continue;
     projects.push({
       id: row.id, name: row.name, cwd: row.cwd, source: "managed",
       ...(row.additionalDirectoryBindings?.length ? {
@@ -271,7 +271,7 @@ export class ProjectCatalog {
     }
     // Reserve configured IDs and aliases separately from generated IDs.
     let id: string;
-    do { id = randomUUID(); } while (this.reservedIds.has(id) || projects.some(project => project.id === id));
+    do { id = randomUUID(); } while (this.reservedIds.has(id) || this.store.projectRegistration(id));
     this.store.addProjectRegistration(id, name ?? basename(cwd), cwd, registrationIdentity(directory), bindings);
     return id;
   }
@@ -292,13 +292,19 @@ export class ProjectCatalog {
     };
   }
 
-  update(id: string, change: { name: string } | { archived: boolean } | { confirmDirectory: string }) {
+  update(id: string, change: { name: string } | { archived: boolean } | { confirmDirectory: string } | { delete: true }) {
     const projects = this.list();
     const project = projects.find(item => item.id === id);
     if (!project) throw new RequestError(404, "未找到要修改的项目");
     if ("name" in change) this.store.renameProjectRegistration(project.id, change.name);
     else if ("confirmDirectory" in change) this.confirmDirectory(project, projects, change.confirmDirectory);
-    else {
+    else if ("delete" in change) {
+      if (project.source !== "managed") {
+        throw new RequestError(409, "请在工作机配置中移除此项目", "PROJECT_CONFIG_MANAGED");
+      }
+      if (!project.archived) throw new RequestError(409, "请先归档项目", "PROJECT_NOT_ARCHIVED");
+      this.store.markProjectDeleted(project.id);
+    } else {
       if (!change.archived && project.source === "managed" && !project.directoryIdentity) {
         throw new RequestError(409, "请先确认旧项目的目录身份", "PROJECT_DIRECTORY_CONFIRMATION_REQUIRED");
       }

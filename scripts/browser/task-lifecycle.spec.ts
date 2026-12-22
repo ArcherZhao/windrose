@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { test, projectId, toolId } from "./fixtures.ts";
 import { addRound, createDeliveredTask } from "./helpers.ts";
@@ -80,6 +82,192 @@ test("总览主区从桌面菜单归档，并可在总览删除", async ({ page,
   await row.getByRole("button", { name: "删除" }).click();
   await expect(row).toHaveCount(0);
   expect((await request.get(`${origin}/api/tasks/${taskId}`)).status()).toBe(404);
+});
+
+test("工作机和总览显示归档项目，确认删除保留原文件，回执丢失可核对", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const cwd = join(dirname(workstation.databasePath), "archive-project");
+  await mkdir(cwd);
+  const originalFile = join(cwd, "keep.txt");
+  await writeFile(originalFile, "项目文件");
+  const collection = `${origin}/api/project-management/projects`;
+  let emptyProjectId = "";
+  for (let index = 0; index < 20; index++) {
+    const filler = join(dirname(workstation.databasePath), `archived-project-${index}`);
+    await mkdir(filler);
+    const created = await request.post(collection, { headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { cwd: filler } });
+    expect(created.status()).toBe(201);
+    const { projectId } = await created.json();
+    if (index === 0) emptyProjectId = projectId;
+    expect((await request.post(`${collection}/${projectId}`, {
+      headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { archived: true },
+    })).ok()).toBe(true);
+  }
+  const create = await request.post(collection, { headers: { Origin: origin, "Idempotency-Key": randomUUID() },
+    data: { cwd, name: "待删除项目" } });
+  expect(create.status()).toBe(201);
+  const { projectId } = await create.json();
+  const task = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: "项目删除后应保留的任务" } });
+  expect(task.status()).toBe(201);
+  const { taskId } = await task.json();
+  await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${taskId}`)).json()).assignments[0].state)
+    .toBe("succeeded");
+  const path = `${collection}/${projectId}`;
+  const archive = await request.post(path, { headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { archived: true } });
+  expect(archive.ok()).toBe(true);
+
+  let reads = 0;
+  const writes: unknown[] = [];
+  const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  await page.route(`${origin}/api/project-management`, route => {
+    reads++;
+    expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
+    return route.continue();
+  });
+  await page.route(path, async route => {
+    writes.push(route.request().postDataJSON());
+    expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
+    const response = await route.fetch({ maxRedirects: 0 });
+    if (writes.length === 1) {
+      expect(response.status()).toBe(409);
+      return route.fulfill({ response });
+    }
+    expect(response.ok()).toBe(true);
+    await route.abort();
+  });
+
+  await page.goto(`${origin}/?new`);
+  const openArchives = page.getByRole("button", { name: "已归档任务", exact: true });
+  const tasks = page.getByRole("dialog", { name: "已归档任务" });
+  const projects = page.getByRole("dialog", { name: "已归档项目" });
+  await openArchives.click();
+  await expect(tasks.getByText("暂无已归档任务。")).toBeVisible();
+  expect(reads).toBe(0);
+  await tasks.getByRole("button", { name: "项目", exact: true }).click();
+  const row = projects.getByRole("listitem").filter({ hasText: "待删除项目" });
+  await expect(row).toBeVisible();
+  await projects.getByRole("button", { name: "关闭归档列表" }).click();
+
+  await page.goto(origin);
+  await openArchives.click();
+  await tasks.getByRole("button", { name: "项目", exact: true }).click();
+  const remove = row.getByRole("button", { name: "删除", exact: true });
+  page.once("dialog", dialog => dialog.dismiss());
+  await remove.click();
+  expect(writes).toEqual([]);
+  await expect(row).toBeVisible();
+  expect((await request.post(path, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { archived: false },
+  })).ok()).toBe(true);
+  page.once("dialog", dialog => dialog.accept());
+  await remove.click();
+  const failure = projects.getByRole("alert");
+  await expect(failure).toBeInViewport();
+  await expect(failure.locator("..")).toBeFocused();
+  expect((await request.post(path, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { archived: true },
+  })).ok()).toBe(true);
+
+  page.once("dialog", dialog => dialog.accept());
+  await remove.click();
+  const pending = projects.getByRole("region", { name: "待核对的项目操作" });
+  const verify = pending.getByRole("button", { name: "核对回执" });
+  await expect(verify).toBeInViewport();
+  await expect(failure.locator("..")).toBeFocused();
+  await verify.click();
+  await expect(row).toHaveCount(0);
+  await expect(pending).toHaveCount(0);
+  expect(writes).toEqual([{ delete: true }, { delete: true }]);
+  expect(await readFile(originalFile, "utf8")).toBe("项目文件");
+  await page.goto(`${origin}/?task=${taskId}`);
+  await expect(page.getByRole("status").filter({ hasText: "项目已删除。" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "任务侧栏" }).getByRole("heading", { name: /^待删除项目 · / })).toBeVisible();
+
+  await page.goto(`${origin}/?new&history`);
+  const historyFilter = page.getByRole("dialog", { name: "本机历史", exact: true }).getByRole("combobox", { name: "项目", exact: true });
+  await historyFilter.selectOption(emptyProjectId);
+  expect((await request.post(`${collection}/${emptyProjectId}`, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { delete: true },
+  })).ok()).toBe(true);
+  await wakeSidebarReads(page);
+  const previouslySelected = historyFilter.locator(`option[value="${emptyProjectId}"]`);
+  await expect(previouslySelected).toHaveText("archived-project-0（已删除）");
+  await expect(historyFilter).toHaveValue(emptyProjectId);
+  await historyFilter.selectOption("");
+  await expect(previouslySelected).toHaveCount(0);
+
+  const recreated = await request.post(collection, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { cwd, name: "待删除项目" },
+  });
+  expect(recreated.status()).toBe(201);
+  const { projectId: newProjectId } = await recreated.json();
+  for (const url of [`${origin}/?new&history`, origin]) {
+    await page.goto(url);
+    if (url === origin) {
+      const filters = page.getByRole("button", { name: "筛选", exact: true });
+      if (await filters.getAttribute("aria-expanded") === "false") await filters.click();
+      await page.getByRole("combobox", { name: "项目和工具所在工作机" }).selectOption({ label: "本机工作台" });
+    }
+    const context = url === origin ? page.getByRole("region", { name: "工作机任务总览" })
+      : page.getByRole("dialog", { name: "本机历史", exact: true });
+    const filter = context.getByRole("combobox", { name: "项目", exact: true });
+    await expect(filter.locator(`option[value="${projectId}"]`)).toHaveText("待删除项目（已删除）");
+    await expect(filter.locator(`option[value="${newProjectId}"]`)).toHaveText("待删除项目");
+    await expect(filter.locator(`option[value="${emptyProjectId}"]`)).toHaveCount(0);
+  }
+});
+
+test("总览归档项目按工作机隔离，兼容无管理权限和旧版服务", async ({ page, workstation }) => {
+  const { origin } = workstation;
+  const machineUuids = { alpha: randomUUID(), beta: randomUUID(), denied: randomUUID() };
+  const requested: string[] = [];
+  await page.route(`${origin}/`, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, body: (await response.text()).replace("<html ", '<html data-windrose-portal="workspace" ') });
+  });
+  await page.route("**/api/instances", route => route.fulfill({ json: { instances: [
+    { id: "alpha", name: "新版工作机" }, { id: "beta", name: "旧版工作机" }, { id: "denied", name: "无管理权限" },
+  ] } }));
+  await page.route(/\/w\/(?:alpha|beta|denied)\/api\//, async route => {
+    const url = new URL(route.request().url());
+    const [, , machine] = url.pathname.split("/") as [string, string, keyof typeof machineUuids];
+    const path = url.pathname.replace(`/w/${machine}`, "");
+    const workstationUuid = machineUuids[machine];
+    if (path === "/api/project-management") {
+      requested.push(machine);
+      expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
+      return route.fulfill({ json: {
+        projects: [{ id: "same-id", name: machine === "alpha" ? "新版归档项目" : "旧版归档项目",
+          cwd: "/project", archived: true, source: "managed" }],
+        ...(machine === "alpha" ? { projectDeletionSupported: true } : {}),
+      } });
+    }
+    if (path === "/api/task-history/search") return route.fulfill({ json: { items: [] } });
+    const response = await route.fetch({ url: origin + path + url.search });
+    if (path !== "/api/overview") return route.fulfill({ response });
+    return route.fulfill({ response, json: { ...await response.json(), workstationUuid, projectManagement: machine !== "denied" } });
+  });
+
+  await page.goto(origin);
+  await page.getByRole("button", { name: "已归档任务", exact: true }).click();
+  const archive = page.getByRole("dialog", { name: /已归档(任务|项目)/ });
+  const picker = archive.getByRole("combobox", { name: "工作机" });
+  const projectTab = archive.getByRole("button", { name: "项目", exact: true });
+  await picker.selectOption({ label: "新版工作机" });
+  await projectTab.click();
+  await expect(archive.getByText("新版归档项目")).toBeVisible();
+  await expect(archive.getByRole("button", { name: "删除", exact: true })).toBeVisible();
+  await picker.selectOption({ label: "旧版工作机" });
+  await expect(archive.getByText("新版归档项目")).toHaveCount(0);
+  await projectTab.click();
+  await expect(archive.getByText("旧版归档项目")).toBeVisible();
+  await expect(archive.getByRole("button", { name: "恢复", exact: true })).toBeVisible();
+  await expect(archive.getByRole("button", { name: "删除", exact: true })).toHaveCount(0);
+  await picker.selectOption({ label: "无管理权限" });
+  await expect(archive.getByText("旧版归档项目")).toHaveCount(0);
+  await expect(projectTab).toHaveCount(0);
+  expect(requested).toEqual(["alpha", "beta"]);
 });
 
 test("从侧栏归档后，总览重新搜索原关键词", async ({ page, request, workstation }) => {

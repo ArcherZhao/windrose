@@ -1255,11 +1255,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
       taskDetailCompact: true,
       ...(canApprove(request) ? { toolApprovals: true } : {}),
       ...(taskEvents ? { taskEvents: true } : {}),
-      projects: entries.map(project => {
+      projects: [...entries.map(project => {
         const { id, name, previousId, archived } = project;
         return { id, name, ...(previousId ? { previousId } : {}), ...(archived ? { archived } : {}),
           ...projectAvailability(project) };
-      }),
+      }), ...store.deletedProjectNames().map(project => ({ ...project, archived: true }))],
       tools: config.tools.map(tool => {
         const cachedEntries = entries.flatMap(project => {
           if (project.archived) return [];
@@ -1314,7 +1314,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     requireTrustedRead(request);
     const query = readOverviewQuery(request.query);
     const entries = projects.list();
-    const overviewProjects = entries.map(({ id, name }) => ({ id, name }));
+    const overviewProjects = [...entries.map(({ id, name }) => ({ id, name })), ...store.deletedProjectNames()];
     const overviewTools = config.tools.map(({ id, name }) => ({ id, name }));
     const projectNames = new Map(overviewProjects.map(({ id, name }) => [id, name]));
     const toolNames = new Map(overviewTools.map(({ id, name }) => [id, name]));
@@ -1341,6 +1341,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }) : undefined;
     return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools,
       workstationUuid: store.memoryIdentity().workstationUuid, capabilities: { taskLifecycle: true },
+      projectManagement: canManageProjects(request),
       ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });
 

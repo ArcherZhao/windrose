@@ -2302,6 +2302,101 @@ test("项目登记保留配置 ID，目录去重，改名与归档重启后仍�
   }
 });
 
+test("删除归档项目保留历史、文件和回执，并释放原目录登记", async t => {
+  const config = await fixture(t);
+  const root = config.projects[0]!.cwd;
+  const cwd = join(root, "managed-project");
+  const marker = join(cwd, "note.txt");
+  await mkdir(cwd);
+  await writeFile(marker, "保留的项目文件");
+  const service = await launch(config, { execute: async () => ({ text: "保留的任务结果" }) });
+  let projectId: string;
+  try {
+    const origin = { origin: service.host };
+    const catalog = await (await service.request(projectManagement)).json();
+    assert.equal(catalog.projectDeletionSupported, true);
+    const created = await service.request(projectRegistrations, { cwd, name: "旧项目名称" }, "register", origin);
+    assert.equal(created.status, 201);
+    ({ projectId } = await created.json());
+    const path = projectRegistrations + "/" + projectId;
+    const remove = { delete: true };
+    assert.equal((await service.request(path, remove, "delete-active", origin)).status, 409);
+    const task = { projectId, toolId: "one", instruction: "完成旧项目工作" };
+    const response = await service.request("/api/tasks", task, "run-previous");
+    assert.equal(response.status, 201);
+    const delivery = await response.json();
+    await readState(service, delivery.taskId, 0, "succeeded");
+    assert.equal((await service.request(path, { archived: true }, "archive", origin)).status, 200);
+    assert.equal((await service.request(projectRegistrations + "/test", { archived: true }, "archive-config", origin)).status, 200);
+    assert.equal((await service.request(projectRegistrations + "/test", remove, "delete-config", origin)).status, 409);
+    assert.equal((await service.request(path, { delete: false }, "delete-false", origin)).status, 400);
+    assert.equal((await service.request(path, { ...remove, archived: true }, "delete-mixed", origin)).status, 400);
+    assert.equal((await service.request(path, remove, "delete-cross-origin", { origin: "http://localhost:6666" })).status, 403);
+    assert.equal((await service.request(path, remove, "delete-wrong-workstation", {
+      ...origin, "x-windrose-expected-workstation": randomUUID(),
+    })).status, 409);
+    const deleted = await service.request(path, remove, "delete", origin);
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(await deleted.json(), { projectId });
+    for (const replay of [await service.request(path, remove, "delete", origin), await service.request("/api/commands/delete")]) {
+      assert.equal(replay.status, 200);
+      assert.deepEqual(await replay.json(), { projectId });
+    }
+    assert.equal((await service.request(path, { archived: false }, "restore-deleted", origin)).status, 404);
+    const current = await (await service.request(projectManagement)).json();
+    assert.deepEqual(current.projects.map((project: { id: string }) => project.id), ["test"]);
+    const summary = await (await service.request("/api/bootstrap")).json();
+    assert.deepEqual(summary.projects.find((project: { id: string }) => project.id === projectId),
+      { id: projectId, name: "旧项目名称", archived: true, deleted: true });
+    const overview = await (await service.request("/api/overview")).json();
+    assert.equal(overview.projectManagement, true);
+    assert.deepEqual(overview.projects.find((project: { id: string }) => project.id === projectId),
+      { id: projectId, name: "旧项目名称", deleted: true });
+    const detail = await (await service.request("/api/tasks/" + delivery.taskId)).json();
+    assert.equal(detail.projectId, projectId);
+    assert.equal(detail.assignments[0].result.text, "保留的任务结果");
+    assert.deepEqual(await (await service.request("/api/commands/run-previous")).json(), delivery);
+    assert.equal(await readFile(marker, "utf8"), "保留的项目文件");
+    const registeredAgain = await service.request(projectRegistrations, { cwd, name: "新项目" }, "register-again", origin);
+    assert.equal(registeredAgain.status, 201);
+    const replacement = (await registeredAgain.json()).projectId;
+    assert.notEqual(replacement, projectId);
+    assert.equal((await service.request(`/api/tasks/${delivery.taskId}/assignments`, {
+      toolId: "one", instruction: "继续工作", resumeFromAssignmentId: delivery.assignmentId,
+    }, "resume-deleted")).status, 400);
+    const replacementPath = projectRegistrations + "/" + replacement;
+    assert.equal((await service.request(replacementPath, { archived: true }, "archive-replacement", origin)).status, 200);
+    await rename(cwd, join(root, "moved-project"));
+    assert.equal((await service.request(replacementPath, remove, "delete-missing-directory", origin)).status, 200);
+    const taskLifecyclePath = `/api/tasks/${delivery.taskId}/lifecycle`;
+    const binding = { "x-windrose-expected-workstation": summary.workstationUuid };
+    assert.equal((await service.request(taskLifecyclePath, { action: "archive" }, "archive-old-task", binding)).status, 200);
+    for (const path of ["/api/bootstrap", "/api/overview"]) {
+      const { projects } = await (await service.request(path)).json();
+      assert.equal(projects.find((project: { id: string }) => project.id === projectId).hasHistory, undefined);
+      const emptyProject = projects.find((project: { id: string }) => project.id === replacement);
+      assert.equal(emptyProject.deleted, true);
+      assert.equal(emptyProject.hasHistory, false);
+    }
+    assert.equal((await service.request(taskLifecyclePath, { action: "delete" }, "delete-old-task", binding)).status, 200);
+  } finally {
+    await service.close();
+  }
+  const restarted = await launch(config);
+  try {
+    const projects = (await (await restarted.request(projectManagement)).json()).projects;
+    assert.deepEqual(projects.map((project: { id: string }) => project.id), ["test"]);
+    const bootstrap = await (await restarted.request("/api/bootstrap")).json();
+    assert.deepEqual(bootstrap.projects.find((project: { id: string }) => project.id === projectId),
+      { id: projectId, name: "旧项目名称", archived: true, deleted: true, hasHistory: false });
+  } finally {
+    await restarted.close();
+  }
+  assert.throws(() => createApp({ ...config, projects: config.projects.concat({
+    id: "collision", name: "旧 ID 冲突", cwd: root, previousId: projectId,
+  }) }), /ID.*冲突/);
+});
+
 test("归档检查跨任务未完成派发，保留历史和旧回执，阻止所有新派发入口", async t => {
   const config = await fixture(t);
   const service = await launch(config, { execute: async (_tool, options) => {
@@ -4182,6 +4277,8 @@ test("真实远端 TLS 入口默认关闭项目管理，目标明确开启后只
       const remoteBootstrap = await request("/api/bootstrap", undefined, undefined, authenticated);
       const data = await remoteBootstrap.json();
       assert.equal(data.projectManagement, enabled);
+      const overview = await request("/api/overview", undefined, undefined, authenticated);
+      assert.equal((await overview.json()).projectManagement, enabled);
       assert.equal(data.projects.some((entry: object) => Object.hasOwn(entry, "cwd")), false);
       const forged = { ...trusted, "x-forwarded-for": "127.0.0.1", "x-forwarded-host": new URL(service.host).host };
       assert.equal((await request(projectManagement)).status, 401);
@@ -4193,6 +4290,7 @@ test("真实远端 TLS 入口默认关闭项目管理，目标明确开启后只
         assert.equal(denied.status, 403);
         assert.equal((await denied.json()).errorCode, "PROJECT_MANAGEMENT_DISABLED");
         assert.equal((await request(projectRegistrations, { cwd: managedDirectory }, "disabled", forged)).status, 403);
+        assert.equal((await request(projectRegistrations + "/test", { delete: true }, "delete-disabled", forged)).status, 403);
         assert.equal((await request(projectManagement + "/discover", { toolId: "one" }, "discover-disabled", forged)).status, 403);
         const local = await service.request(projectRegistrations, { cwd: managedDirectory }, "local-add",
           { origin: service.host });
@@ -4207,6 +4305,9 @@ test("真实远端 TLS 入口默认关闭项目管理，目标明确开启后只
         assert.equal(listing.headers.get("cache-control"), "no-store");
         assert.deepEqual((await listing.json()).projects.at(-1),
           { id: projectId, name: "远端已改名", cwd: managedDirectory, source: "managed" });
+        const project = projectRegistrations + "/" + projectId;
+        assert.equal((await request(project, { archived: true }, "remote-archive", trusted)).status, 200);
+        assert.equal((await request(project, { delete: true }, "remote-delete", trusted)).status, 200);
       }
     } finally {
       await service.close();

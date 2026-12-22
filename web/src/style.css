@@ -1323,6 +1323,9 @@ select:where(:not([multiple], [size])):dir(rtl) {
 .task-history-pagination { border-top: 1px solid var(--line); }
 .task-history.archived-tasks[open] { grid-template-rows: auto minmax(0, 1fr) auto auto; }
 .archived-tasks .task-history-pagination { grid-row: 4; }
+.archived-tasks [aria-label="归档类型"] { margin-bottom: 10px; }
+.archived-tasks [aria-pressed="true"] { background: var(--raised); color: var(--text); }
+.archived-projects .project-manager-content { padding: 0; overflow: visible; }
 .task-history-item.archived-task {
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;

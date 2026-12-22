@@ -80,7 +80,7 @@ async function pumpHistorySearch({ active, desired, dialog, historyQueue, workst
   }
 }
 
-export function TaskHistory({ open, onClose, request, localRelay, title, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid }) {
+export function TaskHistory({ open, onClose, request, localRelay, title, projects, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const list = useRef(null);
@@ -198,7 +198,8 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
       <div className="task-history-filters">
         <Filter label="项目" value={criteria.projectId} onChange={value => changeFilter("projectId", value)}>
           <option value="">全部项目</option>
-          {[...projectNames].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          {projects.filter(project => project.hasHistory !== false || project.id === criteria.projectId).map(({ id, name, deleted }) =>
+            <option key={id} value={id}>{name}{deleted ? "（已删除）" : ""}</option>)}
         </Filter>
         <Filter label="参与工具" value={criteria.toolId} onChange={value => changeFilter("toolId", value)}>
           <option value="">全部工具</option>

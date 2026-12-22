@@ -38,6 +38,7 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
 
   app.get(projectManagementPath, async () => ({
     additionalDirectoriesSupported: true,
+    projectDeletionSupported: true,
     projects: projects.list().map(project => {
       const { id, name, archived, source, additionalDirectories } = project;
       return { id, name, ...projectDirectoryPresentation(project),
@@ -62,8 +63,8 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     const id = text(request.params.id, "项目 ID", 128);
     const input = body(request);
     const keys = Object.keys(input);
-    if (keys.length !== 1 || !["name", "archived", "confirmDirectory", "additionalDirectories"].includes(keys[0]!)) {
-      throw new RequestError(400, "请选择改名、修改额外目录、归档、恢复或确认目录");
+    if (keys.length !== 1 || !["name", "archived", "confirmDirectory", "additionalDirectories", "delete"].includes(keys[0]!)) {
+      throw new RequestError(400, "请选择改名、修改额外目录、归档、恢复、删除或确认目录");
     }
     const target = projectManagementPath + "/projects/" + encodeURIComponent(id);
     if (keys[0] === "additionalDirectories") {
@@ -74,6 +75,7 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     }
     let change;
     if (keys[0] === "name") change = { name: text(input.name, "项目名称", 256).trim() };
+    else if (keys[0] === "delete" && input.delete === true) change = { delete: true as const };
     else if (typeof input.archived === "boolean") change = { archived: input.archived };
     else if (typeof input.confirmDirectory === "string" && /^[a-f0-9]{64}$/.test(input.confirmDirectory)) {
       change = { confirmDirectory: input.confirmDirectory };

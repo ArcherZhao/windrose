@@ -1196,7 +1196,8 @@ export function DispatchForm({
         <p className="muted">交接快照只保留在当前窗口。刷新前请确认。</p>
         <button type="button" className="quiet" onClick={() => { client.clearExternalDraft(draftKey); setExternalDraft(null); }}>取消本次交接</button>
       </details>}
-      {project?.archived && <p className="notice" role="status">项目已归档。恢复项目后可继续派发。
+      {project?.deleted ? <p className="notice" role="status">项目已删除。</p>
+        : project?.archived && <p className="notice" role="status">项目已归档。恢复项目后可继续派发。
         {onManageProjects && <button type="button" className="quiet" onClick={onManageProjects}>项目管理</button>}
       </p>}
       {((project?.directoryUnavailable && !project.archived) || (!task && activeProjects.length && !runnableProjects.length)) ?

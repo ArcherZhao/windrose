@@ -10,6 +10,7 @@ const createProjectRegistrations = `
     name TEXT,
     cwd TEXT,
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
+    deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     directory_identity TEXT,
     additional_directories TEXT,
     CHECK (cwd IS NULL OR name IS NOT NULL)
@@ -383,8 +384,13 @@ export function initializeSchema(db: DatabaseSync) {
           SELECT rowid, id, name, cwd, archived FROM old_project_registrations ORDER BY rowid;
         DROP TABLE old_project_registrations;
       `);
-    } else if (!registrations.some(column => column.name === "additional_directories")) {
-      db.exec("ALTER TABLE project_registrations ADD COLUMN additional_directories TEXT");
+    } else {
+      if (!registrations.some(column => column.name === "additional_directories")) {
+        db.exec("ALTER TABLE project_registrations ADD COLUMN additional_directories TEXT");
+      }
+      if (!registrations.some(column => column.name === "deleted")) {
+        db.exec("ALTER TABLE project_registrations ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))");
+      }
     }
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'overview_record_delivery_by_completion'").get()) {
       // Results and metrics are written before the successful state, in the same transaction.

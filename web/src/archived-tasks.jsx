@@ -1,5 +1,6 @@
 import { expectedWorkstationHeader } from "./memory-client.js";
-import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { ProjectManager } from "./project-manager.jsx";
 import { taskDisplayTitle } from "./workspace-navigation.jsx";
 
 async function loadArchivedPage({ historyQueue, workstationUuid, titleId, request, cursor, isCurrent, setCursors, list, setView }) {
@@ -23,20 +24,35 @@ async function loadArchivedPage({ historyQueue, workstationUuid, titleId, reques
   }
 }
 
-export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback, workstationPicker, workstationUuid, historyQueue }) {
+export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback, workstationPicker, workstationUuid, historyQueue, projectMutations, onProjectSaved }) {
   const dialog = useRef(null);
   const closeButton = useRef(null);
   const list = useRef(null);
+  const taskResults = useRef(null);
   const titleId = useId();
   const [cursors, setCursors] = useState([undefined]);
   const [view, setView] = useState({ status: "loading" });
   const [retry, setRetry] = useState(0);
+  const [section, setSection] = useState(null);
+  const [projectBusy, setProjectBusy] = useState(false);
+  const showProjects = Boolean(projectMutations) && section === "projects";
+  const showTasks = open && !showProjects;
   const cursor = cursors.at(-1);
+  const projectRequest = useCallback((path, options) => request(path, {
+    ...options, headers: { ...options?.headers, [expectedWorkstationHeader]: workstationUuid },
+  }), [request, workstationUuid]);
+
+  function close() {
+    if (projectBusy) return;
+    setSection(null);
+    onClose();
+  }
 
   useLayoutEffect(() => {
     const element = dialog.current;
     if (!open) {
       if (element.open) element.close();
+      setSection(null);
       return;
     }
     element.showModal();
@@ -45,25 +61,36 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!showTasks) return;
     let current = true;
-    if (list.current.contains(document.activeElement)) closeButton.current.focus();
+    if (taskResults.current.contains(document.activeElement)) closeButton.current.focus();
     setView({ status: "loading" });
     void loadArchivedPage({ historyQueue, workstationUuid, titleId, request, cursor,
       isCurrent: () => current, setCursors, list, setView });
     return () => { current = false; };
-  }, [open, request, cursor, revision, retry, workstationUuid, historyQueue]);
+  }, [showTasks, request, cursor, revision, retry, workstationUuid, historyQueue]);
 
   const page = view.status === "ready" ? view.page : null;
   const nextCursor = page?.nextCursor;
   return <dialog ref={dialog} className="task-history archived-tasks" aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); onClose(); }}>
+    onCancel={event => { event.preventDefault(); close(); }}>
     <header className="task-history-header">
-      <h2 id={titleId}>已归档任务</h2>
-      <button ref={closeButton} type="button" className="quiet" onClick={onClose}>关闭归档列表</button>
+      <h2 id={titleId}>{showProjects ? "已归档项目" : "已归档任务"}</h2>
+      <button ref={closeButton} type="button" className="quiet" disabled={projectBusy} onClick={close}>关闭归档列表</button>
     </header>
     <div className="task-history-results" ref={list}>
-      {workstationPicker}
+      {workstationPicker?.(projectBusy)}
+      {projectMutations && <div className="project-manager-actions" role="group" aria-label="归档类型">
+        <button type="button" className="quiet" aria-pressed={!showProjects} disabled={projectBusy}
+          onClick={() => { if (showProjects) setSection("tasks"); }}>任务</button>
+        <button type="button" className="quiet" aria-pressed={showProjects} disabled={busy || projectBusy}
+          onClick={() => setSection("projects")}>项目</button>
+      </div>}
+      {open && projectMutations && section && <div hidden={!showProjects} className="archived-projects">
+        <ProjectManager archivedOnly request={projectRequest} mutations={projectMutations}
+          onSaved={onProjectSaved} onBusyChange={setProjectBusy} />
+      </div>}
+      <div hidden={showProjects} ref={taskResults}>
       {view.status === "loading" && <p role="status">正在读取已归档任务…</p>}
       {view.status === "error" && <div className="notice" role="alert">
         <p>{view.message}</p>
@@ -83,14 +110,15 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
           </div>
         </li>)}
       </ul> : <p role="status">暂无已归档任务。</p>)}
+      </div>
     </div>
-    {feedback && <div className="archived-task-feedback">{feedback}</div>}
-    <footer className="task-history-pagination">
+    {!showProjects && feedback && <div className="archived-task-feedback">{feedback}</div>}
+    {!showProjects && <footer className="task-history-pagination">
       <button type="button" className="quiet" disabled={cursors.length === 1 || view.status === "loading"}
         onClick={() => setCursors(values => values.slice(0, -1))}>上一页</button>
       <span className="muted">第 {cursors.length} 页</span>
       <button type="button" className="quiet" disabled={!nextCursor}
         onClick={() => { if (nextCursor) setCursors(values => [...values, nextCursor]); }}>下一页</button>
-    </footer>
+    </footer>}
   </dialog>;
 }

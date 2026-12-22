@@ -562,6 +562,7 @@ export function WorkspaceOverview({
     () => overviewScope(workstations, status, selected, active), [workstations, status, selected, active]);
   const catalogMachine = selected ?? searchMachine;
   const catalog = catalogMachine ? status.get(catalogMachine)?.snapshot : null;
+  const searchProjects = catalog?.projects?.filter(project => project.hasHistory !== false || project.id === searchProject);
   const filterScope = searchRequest?.machine ?? selected;
   const searchScope = workstations.filter(machine => filterScope == null || filterScope === machine.key);
   const searchEntries = searchScope.flatMap(workstation => {
@@ -661,7 +662,7 @@ export function WorkspaceOverview({
     const fields = new FormData(event.currentTarget);
     const state = fields.get("status") || undefined;
     const days = fields.get("days") || undefined;
-    const project = catalog?.projects?.find(item => item.id === searchProject);
+    const project = searchProjects?.find(item => item.id === searchProject);
     const tool = catalog?.tools?.find(item => item.id === searchTool);
     const projectId = project?.id;
     const toolId = tool?.id;
@@ -673,7 +674,7 @@ export function WorkspaceOverview({
     const machine = projectId || toolId ? catalogMachine : null;
     const filterLabels = [state && overviewStatusNames[state], days && `最近 ${days} 天`,
       !selected && machine && workstations.find(item => item.key === machine)?.name,
-      project?.name ?? projectId, tool?.name ?? toolId].filter(Boolean);
+      project && `${project.name}${project.deleted ? "（已删除）" : ""}`, tool?.name ?? toolId].filter(Boolean);
     setSearchRequest(current => ({ machine, filterLabels, days,
       criteria: { query: value, status: state, projectId, toolId, ...dateRange(days) }, revision: (current?.revision ?? 0) + 1 }));
   }
@@ -725,7 +726,7 @@ export function WorkspaceOverview({
         </select></label>}
         <label>项目<select value={searchProject} disabled={!catalog} onChange={event => setSearchProject(event.currentTarget.value)}>
           <option value="">全部项目</option>
-          {catalog?.projects?.map(({ id, name }) => <option value={id} key={id}>{name}</option>)}
+          {searchProjects?.map(({ id, name, deleted }) => <option value={id} key={id}>{name}{deleted ? "（已删除）" : ""}</option>)}
         </select></label>
         <label>参与工具<select value={searchTool} disabled={!catalog} onChange={event => setSearchTool(event.currentTarget.value)}>
           <option value="">全部工具</option>

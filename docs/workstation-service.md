@@ -86,12 +86,14 @@ Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `
 
 | 接口 | 受理及响应 |
 |---|---|
-| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。可确认的旧项目附 `directoryConfirmationToken`，主目录无法使用时返回 `directoryUnavailable`。 |
+| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。可确认的旧项目附 `directoryConfirmationToken`，主目录无法使用时返回 `directoryUnavailable`。 |
 | POST /api/project-management/projects | 提供绝对路径 `cwd`，可附 `name` 和绝对路径数组 `additionalDirectories`。成功返回 `projectId`。 |
-| POST /api/project-management/projects/{id} | 提供 `name` 改名、`archived` 指定归档状态、`confirmDirectory` 确认旧项目目录，或用 `additionalDirectories` 替换网页登记项目的额外目录列表。传空数组可清空列表。成功返回 `projectId`。 |
+| POST /api/project-management/projects/{id} | 提供 `name` 改名、`archived` 指定归档状态、`delete: true` 删除已归档的网页登记项目、`confirmDirectory` 确认旧项目目录，或用 `additionalDirectories` 替换网页登记项目的额外目录列表。传空数组可清空列表。成功返回 `projectId`。 |
 | POST /api/project-management/discover | 提供 toolId，返回工具会话中可用的目录候选和截断状态。 |
 
 管理写操作的回执只包含项目 ID。归档与活动派发检查在同一事务内完成。归档后的项目仍能查询历史和回执，新的派发、续聊与交接会被拒绝。发现目录只读取有界的会话索引，工具入口支持情况决定可见范围。管理接口在远端默认关闭，开启时仍走工作机认证和同源校验。
+
+删除归档的网页登记项目会释放该目录登记，保留旧项目 ID、名称、历史任务和磁盘文件。同一目录重新登记后使用新项目 ID。配置项目由工作机配置管理。
 
 ## 工作机状态与存储
 
