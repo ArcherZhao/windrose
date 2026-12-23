@@ -1,12 +1,39 @@
-import React, { lazy, Suspense, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 import { TraceLine } from "./ai-elements.jsx";
 import { useDispatchFeedback } from "./dispatch-feedback.jsx";
+import { getMarkdownComponent, subscribeMarkdownReady } from "./markdown-ready.js";
+import { readingTextVersion } from "./reading-position.js";
 
 function PlainMessage({ text }) {
   return <div className="message-markdown-fallback">{text}</div>;
 }
 
-const DispatchMarkdown = lazy(() => import("./dispatch-markdown.jsx").catch(() => ({ default: PlainMessage })));
+function MarkdownMessage({ partId, resultId, text, streaming }) {
+  const [Markdown, setMarkdown] = useState(getMarkdownComponent);
+  const element = useRef(null);
+  const [plainVersion, setPlainVersion] = useState(null);
+  const version = readingTextVersion(text);
+  const retained = plainVersion === version;
+  useLayoutEffect(() => {
+    if (!Markdown && element.current) {
+      return subscribeMarkdownReady(element.current, ready => setMarkdown(() => ready));
+    }
+  }, [Markdown]);
+  useLayoutEffect(() => {
+    if (!Markdown || retained) return;
+    const node = element.current;
+    const retain = () => setPlainVersion(version);
+    node.addEventListener("windrose:retain-source", retain);
+    return () => node.removeEventListener("windrose:retain-source", retain);
+  }, [Markdown, retained, version]);
+
+  return <><div ref={element} className="message-markdown" data-message-part={partId} data-rendered-result={resultId}
+    data-reading-version={version}>
+    {Markdown && !retained ? <Markdown text={text} streaming={streaming} /> : <PlainMessage text={text} />}
+  </div>
+    {retained && <button type="button" className="quiet" onClick={() => setPlainVersion(null)}>切换到排版视图</button>}
+  </>;
+}
 
 const activityKinds = {
   read: "读取", edit: "编辑", delete: "删除", move: "移动", search: "搜索",
@@ -109,13 +136,9 @@ function renderMessageParts(parts, streaming, resultText, resultId) {
     </div>;
     let text;
     if (part.type === "text") text = part.text;
-    else if (part.type === "result-text") text = resultText.slice(part.start, part.end);
+    else if (part.type === "result-text" && typeof resultText === "string") text = resultText.slice(part.start, part.end);
     else return null;
-    return <div className="message-markdown" data-message-part={part.id} data-rendered-result={resultId} key={`text-${part.id}`}>
-      <Suspense fallback={<PlainMessage text={text} />}>
-        <DispatchMarkdown text={text} streaming={streaming} />
-      </Suspense>
-    </div>;
+    return <MarkdownMessage partId={part.id} resultId={resultId} text={text} streaming={streaming} key={`text-${part.id}`} />;
   });
 }
 

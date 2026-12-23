@@ -138,14 +138,6 @@ export function TextPages({ text, range }) {
   </>;
 }
 
-export function HandoffHistory({ text, range }) {
-  const [open, setOpen] = useState(false);
-  return <details className="handoff-history" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>查看所选片段</summary>
-    {open && <TextPages text={text} range={range} />}
-  </details>;
-}
-
 export function HandoffPreview({ snapshot, onClose }) {
   const dialog = useRef(null);
   const titleId = useId();

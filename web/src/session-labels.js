@@ -4,7 +4,7 @@ export const sessionToneCount = 6;
 
 // Numbers a task's tool sessions in order of first appearance, so the timeline and
 // the composer can refer to the same session by the same short name.
-export function taskSessions(entries, canResume = () => false) {
+export function taskSessions(entries, canResume = () => false, aliases = new Map()) {
   const byKey = new Map();
   const byAssignment = new Map();
   for (const entry of entries) {
@@ -14,7 +14,8 @@ export function taskSessions(entries, canResume = () => false) {
     if (!key) continue;
     let session = byKey.get(key);
     if (!session) {
-      const index = byKey.size + 1;
+      if (!aliases.has(key)) aliases.set(key, aliases.size + 1);
+      const index = aliases.get(key);
       session = {
         key, index, name: `会话 ${index}`, tone: (index - 1) % sessionToneCount,
         toolId: item.toolId, toolName: entry.toolName ?? item.toolId, entries: [], resumable: null,

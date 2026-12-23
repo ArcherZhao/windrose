@@ -12,9 +12,14 @@ import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
 import { approvalLoginHref, parseApprovalLink } from "./approval-link.js";
 import { approvalLinkState } from "./dispatch-feedback-state.js";
-import { conversationGroups, sessionKey } from "./conversation-layout.js";
+import { sessionKey } from "./conversation-layout.js";
 import { taskSessions } from "./session-labels.js";
-import { SessionDot } from "./session-menu.jsx";
+import { buildCollaboration } from "./collaboration.js";
+import { CollaborationRail, CollaborationHeading, useCollaborationVisible } from "./collaboration.jsx";
+import { TaskDrawer, useTaskReading } from "./task-reading.jsx";
+import { createBodyReader } from "./task-body-reader.js";
+import { TaskMessage, useMessageReads, useBodyResult, useBodyEntry, useNavigationHandler } from "./task-messages.jsx";
+import "./task-reading.css";
 import { matchesShortcut, shortcuts } from "./keyboard-shortcuts.js";
 import { ProjectManager } from "./project-manager.jsx";
 import { cancelPath, StatusBadge, stopPath } from "./task-controls.jsx";
@@ -32,18 +37,21 @@ import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLin
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
 import { toggleSidebar, useSidebarVisible } from "./sidebar-chrome.jsx";
 import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath } from "./task-lifecycle.js";
+import { createReviewReasonDrafts } from "./review-reason-drafts.js";
 import { useDraftValue } from "./use-draft.js";
 import { useResultSelection } from "./result-selection.js";
 import { ResultSelectionToolbar } from "./result-selection-toolbar.jsx";
 import { TaskTitleEditor } from "./task-title-editor.jsx";
 import { WorkspaceNotice } from "./workspace-notice.jsx";
-import { activeAnchor, startBootstrapPolling, readHistoryBody, startTaskUpdates } from "./workstation-task-reads.js";
+import { activeAnchor, isMissingTask, startBootstrapPolling, startTaskUpdates } from "./workstation-task-reads.js";
 import {
   isDispatchCommand, canCheckPendingReceipt, referenceRecoveryNeedsContextReview, pendingContextReview,
   isRecentCommand, isForkCommand, isMaterialCommand, isExcerptCommand, hasExcerptSource, hasForkSource,
   restorePendingDispatchCommand, copyWorkspaceText, sendPendingCommand, submitCommand,
 } from "./workstation-commands.js";
 
+const emptyAvailableToolIds = new Set();
+const emptyToolNames = new Map();
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 
 const requestTransportError = /^(?:failed to fetch|load failed|networkerror[^。]*)/i;
@@ -70,10 +78,19 @@ function memoryFromLocation() {
   return new URLSearchParams(location.search).has("memory");
 }
 
+function withoutRevision(source) {
+  if (!source?.revisionOfReviewId) return source;
+  const { revisionOfReviewId, revisionQuoteRange, ...rest } = source;
+  return rest;
+}
+
 function sameDispatchSource(left, right) {
   return left?.resultId === right?.resultId && left?.assignmentId === right?.assignmentId &&
     left?.forkFromAssignmentId === right?.forkFromAssignmentId && left?.cursorId === right?.cursorId &&
     left?.range?.start === right?.range?.start && left?.range?.end === right?.range?.end &&
+    left?.revisionOfReviewId === right?.revisionOfReviewId &&
+    left?.revisionQuoteRange?.start === right?.revisionQuoteRange?.start &&
+    left?.revisionQuoteRange?.end === right?.revisionQuoteRange?.end &&
     Boolean(left?.unknownRange) === Boolean(right?.unknownRange);
 }
 
@@ -146,7 +163,8 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
               onClick={() => onSend(command, true)}>核对回执</button>}
             {!receiptOnly && !group.recoverable && !command.imageRecovery && !command.materialTextMissing && <button className="quiet" disabled={disabled}
               onClick={() => onSend(command)}>重试原请求</button>}
-            {!receiptOnly && group.recoverable && dispatch && <button className="quiet" disabled={disabled}
+            {!receiptOnly && dispatch && (group.recoverable || (command.receiptMissing && command.input?.revisionOfReviewId &&
+              !isExcerptCommand(command) && !isMaterialCommand(command))) && <button className="quiet" disabled={disabled}
               onClick={() => onRestorePending(command)}>取回派发草稿</button>}
             {reviewActionRecovery && <button className="quiet" disabled={disabled || !canRetryReview?.(command)}
               onClick={() => onSend(command)}>重新确认原审稿请求</button>}
@@ -252,8 +270,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [bootstrapSnapshot, setBootstrap] = useState(null);
   const [loadedTask, setTask] = useState(null);
   const acceptedTitle = useRef(null);
-  const [historyBodies, setHistoryBodies] = useState(() => new Map());
-  const [historyRequests, setHistoryRequests] = useState(() => new Set());
+  const [reader] = useState(createBodyReader);
   const [forkRefreshRequest, setForkRefreshRequest] = useState(null);
   const [externalSource, setExternalSource] = useState(null);
   const [feedbackStore] = useState(createDispatchFeedback);
@@ -263,9 +280,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [selectedAnchor, setSelectedAnchor] = useState(anchorFromLocation);
   const [selectedApproval, setSelectedApproval] = useState(approvalFromLocation);
   const pendingApprovalScroll = useRef(selectedApproval);
-  const [evidenceAssignment, setEvidenceAssignment] = useState(null);
   const [evidenceMessage, setEvidenceMessage] = useState("");
-  const evidenceTrigger = useRef(null);
   const evidenceHeading = useRef(null);
   const [historyOpen, setHistoryOpen] = useState(historyFromLocation);
   const [archiveOpen, setArchiveOpen] = useState(false);
@@ -364,12 +379,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, []);
   const sidebarToggle = useRef(null);
   const workspaceScroll = useRef(null);
-  const readingAnchor = useRef(null);
   const selectionStore = useResultSelection(workspaceScroll, taskId);
   const { selectionFor, clearSelection } = selectionStore;
-  const scrolledTaskId = useRef(null);
-  const pendingAnchor = useRef(null);
-  const task = !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
+  const taskMissing = taskError?.taskId === taskId && taskError.missing === true;
+  const task = !taskMissing && !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
   const taskReviewPreference = getReviewPreference(task?.projectId);
   const taskArchived = task?.lifecycle === "archived";
   const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
@@ -381,8 +394,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const automatic = chosenSessionMode === "recent" && (taskRecovery
     ? !taskRecovery.source?.resultId && !taskRecovery.source?.forkFromAssignmentId : !transientSource?.explicit);
   const project = task && bootstrap?.projects.find(item => item.id === task.projectId);
-  const availableResumeTools = useMemo(() =>
-    new Set(bootstrap?.tools.filter(item => item.available).map(item => item.id)), [bootstrap?.tools]);
+  const availableResumeTools = bootstrap?.taskToolIndex.availableToolIds ?? emptyAvailableToolIds;
   const canResumeInProject = !taskArchived && Boolean(project && !project.archived && !project.directoryUnavailable);
   const resumeAvailability = task && bootstrap ? JSON.stringify([Boolean(project), Boolean(project?.archived),
     Boolean(project?.directoryUnavailable), [...new Set(task.assignments.map(item => item.toolId))]
@@ -407,8 +419,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     typeof task.version === "string" && task.version);
   const dispatchSource = automatic ? automaticResume ? { assignmentId: autoSession.assignmentId } : null
     : taskRecovery ? taskRecovery.source : transientSource?.explicit ? transientSource.source : null;
+  const { assignmentId: dispatchAssignmentId, forkFromAssignmentId: dispatchForkId,
+    resultId: composerResultId, revisionOfReviewId: draftReviewId } = dispatchSource ?? {};
   const forkSourceRefreshing = Boolean(forkRefreshRequest && forkRefreshRequest.taskId === taskId &&
-    forkRefreshRequest.assignmentId === dispatchSource?.forkFromAssignmentId && loadedTask?.forkRefreshRequest !== forkRefreshRequest);
+    forkRefreshRequest.assignmentId === dispatchForkId && loadedTask?.forkRefreshRequest !== forkRefreshRequest);
 
   function closeTaskHistory() {
     setHistoryOpen(false);
@@ -438,7 +452,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     });
   }
 
+  function removeRevision() {
+    const source = withoutRevision(dispatchSource);
+    if (taskRecovery) updateRecovery(taskDraftKey, { source });
+    else setTransientSource({ ...transientSource, source });
+  }
+
   function pinDraftSource(hasDraft) {
+    if (!hasDraft && draftReviewId) { removeRevision(); return; }
     if (taskRecovery) {
       if (hasDraft && automaticResume && !taskRecovery.source) updateRecovery(taskDraftKey, { source: dispatchSource });
       return;
@@ -450,7 +471,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   useLayoutEffect(() => {
     if (drafts.current.has(taskDraftKey)) pinDraftSource(true);
-  }, [taskDraftKey, dispatchSource?.assignmentId]);
+  }, [taskDraftKey, dispatchAssignmentId]);
 
   function invalidateTaskDetail() {
     taskDetailRevision.current += 1;
@@ -464,19 +485,107 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         previous.value !== resumeAvailability) invalidateTaskDetail();
   }, [taskId, resumeAvailability]);
 
+  const binding = JSON.stringify([workstationKey, bootstrap?.workstationUuid]);
+  const scope = JSON.stringify([binding, taskId]);
+  const tools = bootstrap?.tools ?? [];
+  const toolNames = bootstrap?.taskToolIndex.names ?? emptyToolNames;
+  const reviewReasonDrafts = useMemo(() => createReviewReasonDrafts(taskId), [scope, taskId, taskMissing, accessLost]);
+  useLayoutEffect(() => {
+    // Another tab may remove the shared entry before our write returns its receipt.
+    if (!writing) reviewReasonDrafts.retainPending(pending);
+  }, [reviewReasonDrafts, pending, writing]);
+  const records = task?.assignments;
+  const { assignmentsById, results } = useMemo(() => {
+    const assignments = records?.map((item, index) => ({
+      item, turn: item.turn ?? index + 1, toolName: toolNames.get(item.toolId) ?? item.toolId, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
+    })) ?? [];
+    return {
+      assignmentsById: new Map(assignments.map(entry => [entry.item.assignmentId, entry])),
+      results: new Map(assignments.flatMap(({ item, label }) =>
+        item.result ? [[item.result.resultId, { ...item.result, label, assignmentId: item.assignmentId,
+          deliveryEvidence: item.deliveryEvidence, hasMaterial: item.hasMaterial }]] : [],
+      )),
+    };
+  }, [records, toolNames]);
+  useLayoutEffect(() => {
+    reviewReasonDrafts.observeAssignments(assignmentsById);
+  }, [reviewReasonDrafts, assignmentsById]);
+  const index = useMemo(() => ({ assignmentsById, results, reader, scope, version: task?.version }),
+    [assignmentsById, results, reader, scope, task?.version]);
+  useLayoutEffect(() => {
+    if (visible && taskId) taskHeading.current?.focus({ preventScroll: true });
+  }, [visible, taskId]);
+
+  const reading = useTaskReading({ scope, taskId, task, assignmentsById, results, selectedAnchor, visible,
+    workspaceScroll, taskHeading, pushUrl, onRouteChange, client, workstationContent,
+    onTakeOver() { pendingApprovalScroll.current = null; } });
+
+  const [aliasesFor] = useState(() => {
+    const tables = new Map();
+    return key => {
+      if (!tables.has(key)) tables.set(key, new Map());
+      return tables.get(key);
+    };
+  });
+  const aliases = aliasesFor(scope);
+  const sessionsByTask = useMemo(() => taskSessions([...assignmentsById.values()], item =>
+    canResumeInProject && !item.review &&
+    item.state === "succeeded" && Boolean(item.sessionId) && item.canResume !== false && availableResumeTools.has(item.toolId), aliases),
+  [assignmentsById, canResumeInProject, availableResumeTools, aliases]);
+  const projection = useMemo(() => buildCollaboration([...assignmentsById.values()], sessionsByTask, reader, scope, task?.version),
+    [assignmentsById, sessionsByTask, reader, scope, task?.version]);
+  const graphVisible = useCollaborationVisible(projection, feedbackStore, taskId);
+  const { selectedId, layer, main: mainRef, rail: railRef } = reading;
+  const readingEntries = projection.entriesFor(selectedId);
+  const evidenceAssignment = layer?.kind === "evidence" ? layer.id : null;
+  const clearTaskReads = useCallback(() => {
+    // Invalidate outstanding detail reads before the effect stops polling.
+    taskDetailRevision.current++;
+    setTask(null);
+    reader.clear();
+    pendingFeedback.current = null;
+    feedbackStore.publish(new Map());
+  }, [reader, feedbackStore]);
+  const clearMissingTask = useNavigationHandler((id, message) => {
+    if (currentTaskId.current !== id) return;
+    clearTaskReads();
+    setTaskError({ taskId: id, message, missing: true });
+  });
+
+  const clearWorkstationReads = useCallback(() => {
+    setBootstrap(null);
+    clearTaskReads();
+    setQueueOpen(false);
+    setHistoryOpen(false);
+    setArchiveOpen(false);
+    setProjectManagerOpen(false);
+  }, [clearTaskReads, setArchiveOpen, setProjectManagerOpen]);
+
+  function handleBodyError(error) {
+    if (currentTaskId.current !== taskId || !isCurrent()) return;
+    if (isMissingTask(error)) return clearMissingTask(taskId, error.message);
+    if (!isWorkstationAccessLost(error)) return;
+    clearWorkstationReads();
+    if (client.isLoginError(error)) setNeedsLogin(true);
+    else setConnectionError(error);
+  }
+  const preserveReading = useNavigationHandler(reading.preserve);
+  const { prime, loadSource, observeSource } = useMessageReads({ index, task, projection, reading, workspaceScroll, feedbackStore,
+    visible, api, handleBodyError, refresh: invalidateTaskDetail, workstationContent, composerResultId, evidenceAssignment });
+  const primeRoute = useNavigationHandler((id, anchor) => {
+    if (id && id === taskId && anchor && !history.state?.taskReading?.saved) prime(anchor);
+  });
+
   function selectTask(id, showTools = false, showMemory = false) {
     setToolsPage(showTools);
     setMemoryPage(showMemory);
     if (currentTaskId.current !== id) {
       currentTaskId.current = id;
       pendingFeedback.current = null;
-      pendingAnchor.current = null;
-      readingAnchor.current = null;
       focusTaskComposer.current = false;
       feedbackStore.publish(new Map());
       setTaskId(id);
       showTransientSource(client.dispatchSources.get(id));
-      setEvidenceAssignment(null);
       setTaskError(null);
     }
     closeSidebar();
@@ -489,14 +598,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }
   }
 
-  function revealAnchor(id, anchor) {
-    pendingAnchor.current = { taskId: id, anchor };
-    const target = document.getElementById(anchor);
-    if (target && workspaceScroll.current?.contains(target) && target.getClientRects().length) {
-      target.scrollIntoView({ block: "start" });
-    }
-  }
-
   function selectApproval(link) {
     pendingApprovalScroll.current = link;
     setSelectedApproval(link);
@@ -506,32 +607,46 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const pending = pendingApprovalScroll.current;
     const current = approvalFromLocation();
     // A mounted card can report readiness again during polling. Consume this visit once.
-    if (!visible || !isCurrent() || pending !== selectedApproval || pending?.invalid || current?.invalid ||
+    if (!visible || reading.layer || reading.restoring || !isCurrent() || pending !== selectedApproval || pending?.invalid || current?.invalid ||
         pending?.taskId !== taskId || current?.taskId !== taskId ||
         pending?.assignmentId !== assignmentId || current?.assignmentId !== assignmentId ||
         pending?.requestId !== requestId || current?.requestId !== requestId ||
         !workspaceScroll.current?.contains(target) || !target.getClientRects().length) return;
     pendingApprovalScroll.current = null;
-    pendingAnchor.current = null;
-    readingAnchor.current = null;
     target.scrollIntoView({ block: "start" });
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
   }
 
   function navigate(id, showTools = false, anchor = "") {
     if (!isCurrent()) return;
     const url = showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : "");
-    if (location.pathname + location.search + location.hash !== url) pushUrl(url);
-    const sameTask = currentTaskId.current === id;
+    if (id && currentTaskId.current === id && anchor) {
+      prime(anchor);
+      reading.enter(url, anchor);
+    }
+    else if (documentUrl() !== url) {
+      reading.capture();
+      pushUrl(url);
+      reading.reset();
+    }
     selectTask(id, showTools);
     setSelectedAnchor(anchor);
     selectApproval(null);
-    if (sameTask) {
-      pendingAnchor.current = anchor ? { taskId: id, anchor } : null;
-      if (id && anchor) {
-        revealAnchor(id, anchor);
-        wakeTaskPoll.current?.();
-      }
-    }
+    if (id && anchor) wakeTaskPoll.current?.();
+  }
+
+  function navigateAssignment(id, { resultId, childKey, requestId, kind, originalKind, originId } = {}) {
+    if (!isCurrent() || currentTaskId.current !== taskId) return;
+    const anchor = resultId ? `result-${resultId}` : `assignment-${id}`;
+    const target = originalKind === "approval" ? (requestId ? `approval-${id}-${requestId}` : `approvals-${id}`) :
+      kind === "elicitation" ? `elicitation-${id}-${requestId}` :
+      childKey ? `subagent-${id}-${childKey}` : kind === "needs_check" ? `feedback-check-${id}` : null;
+    prime(anchor);
+    reading.enter(taskLink(taskId, anchor), anchor, { target, trigger: originId && document.getElementById(originId) || undefined });
+    setSelectedAnchor(anchor);
+    selectApproval(null);
+    if (!assignmentsById.has(id)) invalidateTaskDetail();
   }
 
   function focusNewTaskAfterRoute() {
@@ -558,35 +673,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (!isCurrent() || !requestId) return;
     const anchor = `assignment-${assignmentId}`;
     const href = taskLink(taskId, anchor, requestId, bootstrap?.workstationUuid);
-    if (documentUrl() !== href) pushUrl(href);
+    prime(anchor);
+    reading.enter(href, anchor);
     setSelectedAnchor(anchor);
     selectApproval({ taskId, assignmentId, requestId, workstationUuid: bootstrap?.workstationUuid });
-    revealAnchor(taskId, anchor);
     wakeTaskPoll.current?.();
   }
 
-  const clearWorkstationReads = useCallback(() => {
-    setBootstrap(null);
-    setTask(null);
-    setHistoryBodies(current => current.size ? new Map() : current);
-    pendingFeedback.current = null;
-    feedbackStore.publish(new Map(), true);
-    setQueueOpen(false);
-    setHistoryOpen(false);
-    setArchiveOpen(false);
-    setProjectManagerOpen(false);
-  }, [feedbackStore, setArchiveOpen, setProjectManagerOpen]);
-
-  const clearMissingTask = useCallback((id, message) => {
-    if (currentTaskId.current !== id) return;
-    setTask(null);
-    setHistoryBodies(current => current.size ? new Map() : current);
-    setHistoryRequests(current => current.size ? new Set() : current);
-    setEvidenceAssignment(null);
-    pendingFeedback.current = null;
-    feedbackStore.publish(new Map(), true);
-    setTaskError({ taskId: id, message, missing: true });
-  }, [feedbackStore]);
   useEffect(() => subscribe("task-lifecycle", event => {
     if (event.detail.lifecycle === "deleted") clearMissingTask(event.detail.taskId, "找不到任务");
     setReload(value => value + 1);
@@ -601,95 +694,28 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     setConnectionError, setNeedsLogin, followOverviewQueue, visible,
   }), [reload, queueReload, connectionBlocked, visible, overviewActive, overviewAccessLost, followOverviewQueue]);
 
-  useEffect(() => startTaskUpdates({
+  useEffect(() => taskMissing ? undefined : startTaskUpdates({
     client, acceptedTitle, bootstrap, bootstrapReady, clearMissingTask, clearWorkstationReads, connectionBlocked,
-    currentTaskId, feedbackStore, forkRefreshRequest, pendingFeedback, readingAnchor, scrolledTaskId,
+    currentTaskId, feedbackStore, forkRefreshRequest, pendingFeedback, preserveReading,
     setConnectionError, setNeedsLogin, setTask, setTaskError, taskDetailRevision, taskId, visible, wakeTaskPoll,
-    workspaceScroll,
-  }), [taskId, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearMissingTask, clearWorkstationReads, feedbackStore, visible,
+  }), [taskId, taskMissing, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearMissingTask, clearWorkstationReads, feedbackStore, visible, preserveReading,
     bootstrap?.taskEvents, bootstrap?.taskDetailCompact]);
 
-  useEffect(() => {
-    setHistoryBodies(new Map());
-    setHistoryRequests(new Set());
-  }, [taskId]);
 
-  const bodyTargets = useMemo(() => {
-    if (task?.view !== "compact") return [];
-    return task.assignments.filter(item => item.bodiesLoaded === false && (
-      liveStates.has(item.state) || historyRequests.has(item.assignmentId) || selectedAnchor === `assignment-${item.assignmentId}` ||
-      item.result && (selectedAnchor === `result-${item.result.resultId}` || dispatchSource?.resultId === item.result.resultId)
-    )).map(item => ({ id: item.assignmentId, state: item.state, resultId: item.result?.resultId }));
-  }, [task, selectedAnchor, dispatchSource?.resultId, historyRequests]);
-  const pendingBodyIds = useMemo(() => new Set(bodyTargets.map(target => target.id)), [bodyTargets]);
-
-  function validHistoryBody(item, entry) {
-    return Boolean(item && entry?.taskId === taskId && entry.state === item.state && entry.resultId === item.result?.resultId);
-  }
-
-  useEffect(() => {
-    if (connectionBlocked || !visible || !bodyTargets.length) return;
-    const missing = bodyTargets.filter(target => {
-      const cached = historyBodies.get(target.id);
-      return cached?.taskId !== taskId || cached.state !== target.state || cached.resultId !== target.resultId;
-    });
-    if (!missing.length) return;
-    const controller = new AbortController();
-    void Promise.all(missing.slice(0, 4).map(target => readHistoryBody({ api, controller, taskId, task, wakeTaskPoll }, target))).then(entries => {
-      if (!controller.signal.aborted && currentTaskId.current === taskId) {
-        const currentEntries = entries.filter(Boolean);
-        if (currentEntries.length) setHistoryBodies(current => new Map([...current, ...currentEntries]));
-      }
-    });
-    return () => controller.abort();
-  }, [bodyTargets, task?.version, taskId, historyBodies, connectionBlocked, visible]);
+  const approvalVisible = bootstrap?.toolApprovals === true;
+  const approvalAllowed = approvalVisible && !workstation.targetBinding;
+  useLayoutEffect(() => {
+    // Missing detail during loading keeps unfinished operations. Confirmed deletion removes them.
+    feedbackStore.setScope(binding, { workstationUuid: bootstrap?.workstationUuid, taskId,
+      assignments: taskMissing ? [] : task?.assignments, approvalVisible, approvalAllowed, accessLost,
+      active: visible && !connectionBlocked && !connectionError && taskError?.taskId !== taskId });
+  }, [feedbackStore, binding, taskId, task, taskMissing, approvalVisible, approvalAllowed, accessLost, visible, connectionBlocked, connectionError, taskError]);
 
   useLayoutEffect(() => {
     if (!task || pendingFeedback.current?.data !== task) return;
     feedbackStore.publish(pendingFeedback.current.snapshot, true);
     pendingFeedback.current = null;
   }, [task, feedbackStore]);
-
-  useLayoutEffect(() => {
-    if (evidenceAssignment) evidenceHeading.current?.focus({ preventScroll: true });
-  }, [evidenceAssignment]);
-
-  useLayoutEffect(() => {
-    if (visible && taskId) taskHeading.current?.focus({ preventScroll: true });
-  }, [visible, taskId]);
-
-  useLayoutEffect(() => {
-    const scroller = workspaceScroll.current;
-    if (!scroller || !visible) return;
-    if (!task) {
-      scroller.scrollTop = 0;
-      scrolledTaskId.current = null;
-      return;
-    }
-    if (scrolledTaskId.current !== task.taskId) {
-      scrolledTaskId.current = task.taskId;
-      const anchor = anchorFromLocation();
-      if (anchor) pendingAnchor.current = { taskId: task.taskId, anchor };
-      else scroller.scrollTop = scroller.scrollHeight;
-    }
-    const pending = pendingAnchor.current;
-    if (pending?.taskId === task.taskId && anchorFromLocation() === pending.anchor) {
-      const target = document.getElementById(pending.anchor);
-      if (target && scroller.contains(target) && !target.closest("[data-body-pending]")) {
-        pendingAnchor.current = null;
-        target.scrollIntoView({ block: "start" });
-      }
-      return;
-    }
-    const reading = readingAnchor.current;
-    readingAnchor.current = null;
-    if (reading?.taskId === task.taskId) {
-      const target = document.getElementById(reading.id);
-      if (target && scroller.contains(target)) {
-        scroller.scrollTop += target.getBoundingClientRect().top - scroller.getBoundingClientRect().top - reading.offset;
-      }
-    }
-  }, [task, dispatchSource, toolsPage, selectedAnchor, visible, workstationContent, historyBodies]);
 
   const archivePending = archiveOpen ? pending.filter(command => taskLifecyclePath.test(command.path)) : [];
   const sidebarPending = pending.filter(command => (sidebarOpen && command.cancelTaskId) ||
@@ -733,7 +759,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
     };
     const routeChanged = event => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || !reading.sync(event)) return;
       const id = taskFromLocation();
       const showTools = toolsFromLocation();
       const showMemory = memoryFromLocation();
@@ -747,9 +773,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         focusNewTaskAfterRoute();
       }
       const anchor = anchorFromLocation();
+      primeRoute(id, anchor);
       setSelectedAnchor(anchor);
       selectApproval(approvalFromLocation());
-      if (id && anchor) revealAnchor(id, anchor);
+
     };
     window.addEventListener("storage", syncStorage);
     window.addEventListener("pageshow", restore);
@@ -777,13 +804,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   function dispatchOrigin() {
     const draftKey = composerInput.current?.element?.dataset.draftKey;
-    return { taskId: currentTaskId.current, url: documentUrl(), visit: getRouteVisit(),
+    return { taskId: currentTaskId.current, url: documentUrl(), visit: getRouteVisit(), readingVisit: reading.visitNumber(),
       draftKey, draftRevision: drafts.current.get(draftKey)?.revision };
   }
 
   function originStillOpen(origin) {
     return isCurrent() && currentTaskId.current === origin.taskId &&
-      documentUrl() === origin.url && getRouteVisit() === origin.visit;
+      documentUrl() === origin.url && getRouteVisit() === origin.visit && reading.visitNumber() === origin.readingVisit;
   }
 
   function refreshAfterCancel(affectedTaskId) {
@@ -803,7 +830,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const activeForm = editor?.dataset.draftKey === key ? editor.closest("form") : null;
     const previousSource = previous ? previous.source : activeForm ? dispatchSource : null;
     const previousSession = previous?.sessionId || activeForm?.elements.namedItem("sessionId")?.value;
-    const replacesSource = previousSource && !sameDispatchSource(previousSource, source);
+    const emptyDefault = !previous && automatic && !existing?.instruction && !existing?.image && !previousSession;
+    const replacesSource = previousSource && !emptyDefault && !sameDispatchSource(previousSource, source);
     if ((existing?.instruction && !sameDraftInstruction(existing, content) || existing?.image && !sameImage ||
       replacesSource || previousSession) &&
       !window.confirm("取回将替换当前草稿中不同的指令、截图或派发来源。继续吗？")) return false;
@@ -874,11 +902,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const recoveryDraftKey = id && source?.cursorId ? forkPointDraftKey(id, source) : key;
     if (!await restoreDraft(command, recoveryDraftKey, { source }) || (origin && !originStillOpen(origin))) return;
     const switchingTask = currentTaskId.current !== id;
-    navigate(id);
+    if (switchingTask) navigate(id);
     if (source?.cursorId && id) {
       const previous = client.dispatchSources.get(id);
       setTransientSource({ source, explicit: true,
         beforeFork: previous?.source?.cursorId ? previous.beforeFork : previous });
+    } else if (id && client.dispatchSources.get(id)?.source?.cursorId) {
+      // The new task recovery owns the composer. The fork's separate draft remains available.
+      setTransientSource(undefined);
     }
     if (isForkCommand(command) && source?.forkFromAssignmentId) {
       setForkRefreshRequest({ taskId: id, assignmentId: source.forkFromAssignmentId });
@@ -930,6 +961,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       : fork ? { forkFromAssignmentId: item.assignmentId }
       : handoff && !keepHandoffSource ? latestResult && { resultId: latestResult.resultId }
       : originalSource;
+    if (source && source === originalSource && item.revisionOfReviewId && !fromUnconfirmed) {
+      source.revisionOfReviewId = item.revisionOfReviewId;
+      source.revisionQuoteRange = item.revisionQuoteRange;
+    }
     const reuseMaterial = item.hasMaterial && source?.resultId === item.sourceResultId &&
       (!fromUnconfirmed || bootstrap?.capabilities?.assignmentRecovery === true);
     const { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings } = item;
@@ -940,9 +975,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     task.taskId, task.projectId, source, { fromFailed: true, fromUnconfirmed, reselectMaterial: item.hasMaterial && !reuseMaterial, handoff });
   }
 
+  const canRestoreHere = useNavigationHandler((origin, id) => !(taskMissing && taskId === id) && originStillOpen(origin));
   function restorePendingDispatch(command) {
     return restorePendingDispatchCommand({
-      client, bootstrap, currentTaskId, dispatchOrigin, forkRefreshRequest, invalidateTaskDetail, originStillOpen,
+      client, bootstrap, clearMissingTask, currentTaskId, dispatchOrigin, forkRefreshRequest, invalidateTaskDetail, originStillOpen: canRestoreHere,
       projects, recoverDispatch, setBusy, setMessage, setTask,
     }, command);
   }
@@ -985,10 +1021,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   function send(command, checkOnly = false, origin = dispatchOrigin(), { fresh = false, automatic = false } = {}) {
     return sendPendingCommand({
       client, acceptedTitle, automaticReceiptChecks, clearMissingTask, composerInput, currentTaskId, dispatchOrigin,
-      getRouteVisit, invalidateTaskDetail, navigate, onTaskLifecycleChange, onWorkstationUpdate, originStillOpen,
+      getRouteVisit, invalidateTaskDetail, onTaskLifecycleChange, onWorkstationUpdate, originStillOpen,
       readReceiptTarget, receiptTarget, refreshAfterAutomaticReceipts, refreshAfterCancel, reportPreferenceFailure,
       setAcceptance, setBusy, setCancelMessage, setDispatchNotice, setMessage, setNeedsLogin, setQueueReload,
-      setReload, setTask, wakeTaskPoll,
+      setReload, setTask, wakeTaskPoll, reviewReasonDrafts,
+      onAccepted(receipt, navigateAccepted) {
+        if (!navigateAccepted || !receipt.taskId) return;
+        if (receipt.taskId === taskId && receipt.assignmentId) navigateAssignment(receipt.assignmentId);
+        else navigate(receipt.taskId);
+      },
     }, command, checkOnly, origin, { fresh, automatic });
   }
 
@@ -1079,9 +1120,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     return "";
   }
 
-  function submit(path, input, label, snapshot, cancelTaskId) {
+  function submit(path, input, label, snapshot, cancelTaskId, onPending) {
     return submitCommand({
-      client, bootstrap, busy, dispatchOrigin, pendingDispatchCandidate, pendingDispatchProblem,
+      client, bootstrap, busy, dispatchOrigin, pendingDispatchCandidate, pendingDispatchProblem, onPending,
       reportPreferenceFailure, send, setBusy, setCancelMessage, setMessage, setNeedsLogin, setPending, setReload,
     }, path, input, label, snapshot, cancelTaskId);
   }
@@ -1142,7 +1183,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   const assignmentStopping = bootstrap?.assignmentStopping === true;
-  const tools = bootstrap?.tools ?? [];
   const projects = bootstrap?.projects ?? [];
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
@@ -1151,9 +1191,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
-  const toolNames = useMemo(() => new Map(tools.map(tool => [tool.id, tool.name])), [tools]);
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
-  const currentSummary = taskError?.taskId === taskId && taskError.missing
+  const currentSummary = taskMissing
     ? undefined : bootstrap?.tasks.find(entry => entry.taskId === taskId);
   const projectId = task?.projectId ?? currentSummary?.projectId;
   const projectDispatchUnavailable = projects.some(project => project.id === projectId &&
@@ -1193,37 +1232,32 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
   const projectLabel = projectId ? projectNames.get(projectId) ?? projectId : null;
   const historyTitle = historyLabel(workstation);
-  const records = useMemo(() => task?.assignments.map(item => {
-    if (item.bodiesLoaded !== false) return item;
-    const entry = historyBodies.get(item.assignmentId);
-    if (!validHistoryBody(item, entry) || !entry.body) return item;
-    const { assignmentId, ...body } = entry.body;
-    return { ...item, ...body, bodiesLoaded: true };
-  }), [task, historyBodies, validHistoryBody]);
-  const { assignmentsById, assignmentGroups, results } = useMemo(() => {
-    const assignments = records?.map((item, index) => ({
-      item, turn: item.turn ?? index + 1, toolName: toolNames.get(item.toolId) ?? item.toolId, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
-    })) ?? [];
-    return {
-      assignmentsById: new Map(assignments.map(entry => [entry.item.assignmentId, entry])),
-      assignmentGroups: conversationGroups(assignments),
-      results: new Map(assignments.flatMap(({ item, label }) =>
-        item.result ? [[item.result.resultId, { ...item.result, label, assignmentId: item.assignmentId,
-          deliveryEvidence: item.deliveryEvidence, hasMaterial: item.hasMaterial }]] : [],
-      )),
-    };
-  }, [records, toolNames]);
-  const sessionsByTask = useMemo(() => taskSessions([...assignmentsById.values()], item =>
-    canResumeInProject && !item.review &&
-    item.state === "succeeded" && Boolean(item.sessionId) && item.canResume !== false && availableResumeTools.has(item.toolId)),
-  [assignmentsById, canResumeInProject, availableResumeTools]);
+  const drawerOpen = layer?.kind === "graph";
+  // A live reminder can disappear while the user is in the drawer. Only navigation ends that visit.
+  const showGraph = visible && !evidenceAssignment && projection.nodes.length > 0 &&
+    (drawerOpen || graphVisible && reading.wide && !reading.collapsed);
+  const pendingReviewIds = useMemo(() => new Set(pending.filter(command => !canRestoreCommand(command))
+    .map(command => command.input?.revisionOfReviewId).filter(Boolean)), [pending]);
+  const readingSession = sessionsByTask.byAssignment.get(selectedId);
+  const targetSession = sessionsByTask.byAssignment.get(dispatchAssignmentId);
+  const composerLabel = targetSession ? `${targetSession.name} · ${targetSession.toolName}`
+    : composerResultId ? "交接新会话" : dispatchForkId ? "分叉会话"
+    : automatic ? "最近会话（待确认）" : chosenSessionMode === "existing" ? "指定的已有会话" : "新会话";
+  const onNavigateNode = useNavigationHandler(navigateAssignment);
+  const graphProps = { projection, selectedId, feedbackStore, taskId, draftReviewId, pendingReviewIds, onNavigate: onNavigateNode };
+
+  useLayoutEffect(() => {
+    if (evidenceAssignment) evidenceHeading.current?.focus({ preventScroll: true });
+  }, [evidenceAssignment]);
+
   const recentSessionKey = resumableSessionIndex >= 0 ? sessionKey(task.assignments[resumableSessionIndex]) : null;
-  const openEvidence = assignmentsById.get(evidenceAssignment);
-  const chosenResult = results.get(dispatchSource?.resultId);
+  const openEvidence = useBodyEntry(index, assignmentsById.get(evidenceAssignment));
+  const chosenResult = useBodyResult(index, composerResultId);
+  const externalResult = useBodyResult(index, externalSource?.resultId);
   const selectedResult = typeof chosenResult?.text === "string" ? chosenResult : null;
   const selectedSourceLoading = Boolean(chosenResult && !selectedResult);
-  const resumeFrom = assignmentsById.get(dispatchSource?.assignmentId);
-  const forkFrom = assignmentsById.get(dispatchSource?.forkFromAssignmentId);
+  const resumeFrom = assignmentsById.get(dispatchAssignmentId);
+  const forkFrom = assignmentsById.get(dispatchForkId);
   const preferencesFailure = toolsPage && dispatchNotice?.preferences && {
     ...dispatchNotice.preferences, text: dispatchNotice.text,
   };
@@ -1242,7 +1276,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       if (source?.assignmentId && transientSource?.source?.cursorId) setTransientSource(undefined);
       const changed = !sameDispatchSource(recovery.source, source);
       const beforeHandoff = recovery.source?.resultId ? recovery.beforeHandoff
-        : { source: recovery.source, key: recovery.key, material: recovery.input.material };
+        : { source: withoutRevision(recovery.source), key: recovery.source?.revisionOfReviewId ? crypto.randomUUID() : recovery.key,
+          material: recovery.input.material };
       updateRecovery(key, { source, ...(isHandoff ? { beforeHandoff } : {
         sessionMode: "new", sessionId: "", beforeHandoff: undefined, handoffToolId: undefined,
       }), ...(changed ? {
@@ -1250,7 +1285,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           ? { requiresReselection: true } : undefined },
       } : {}) });
     } else {
-      const beforeHandoff = transientSource?.source?.resultId ? transientSource.beforeHandoff : transientSource;
+      const beforeHandoff = transientSource?.source?.resultId ? transientSource.beforeHandoff
+        : transientSource && { ...transientSource, source: withoutRevision(transientSource.source) };
       setTransientSource({ source, explicit: true, ...(isHandoff ? {
         beforeHandoff, handoffToolId: transientSource?.handoffToolId,
       } : {}) });
@@ -1303,9 +1339,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   function closeEvidence() {
-    setEvidenceAssignment(null);
     setEvidenceMessage("");
-    requestAnimationFrame(() => evidenceTrigger.current?.focus({ preventScroll: true }));
+    history.back();
   }
 
   const [savedFailedDraft, setSavedFailedDraft] = useState(null);
@@ -1380,7 +1415,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     {!sidebarOpen && cancelNotice && <WorkspaceNotice tone="error" title={cancelNotice}>
       {(cancelNotice !== cancelMessage || cancelMessage.length > 24) && <p>{cancelMessage}</p>}
     </WorkspaceNotice>}
-    {showAcceptance && <WorkspaceNotice title={acceptance.message} action={acceptance.taskId && taskId !== acceptance.taskId &&
+    {showAcceptance && <WorkspaceNotice title={acceptance.message} action={acceptance.taskId && taskId === acceptance.taskId && acceptance.assignmentId ?
+      <a className="quiet" href={taskLink(acceptance.taskId, `assignment-${acceptance.assignmentId}`)}
+        onClick={event => followTaskLink(event, acceptance.taskId, false, `assignment-${acceptance.assignmentId}`)}>查看已受理派发</a>
+      : acceptance.taskId && taskId !== acceptance.taskId &&
       <a className="quiet" href={taskLink(acceptance.taskId)} onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a>} />}
     <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, focus: focusPendingNotice, revision: focusRevision }}
       disabled={busy || accessLost} checkingKey={checkingReceiptKey} copyWhenDisabled={Boolean(bindingError)} onSend={send}
@@ -1389,11 +1427,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   </>;
   const composer = showComposer && <div className="composer-dock">
     <section className="composer" id="dispatch"
-      aria-label={dispatchSource?.forkFromAssignmentId ? "分叉续聊" : selectedResult ? "交接结果"
+      aria-label={dispatchForkId ? "分叉续聊" : selectedResult ? "交接结果"
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
       <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
         feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
         composerSettings={bootstrap?.capabilities?.composerSettings === true}
+        reviewRevision={bootstrap?.capabilities?.reviewRevision === true} onRemoveRevision={removeRevision}
         selectedResult={selectedResult} sourceRange={dispatchSource?.range}
         useWholeResult={() => chooseSource({ resultId: selectedResult.resultId })}
         resumeFrom={resumeFrom} forkFrom={forkFrom} clearSource={() => chooseSource(null)}
@@ -1410,9 +1449,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           }
         }}
         forkSourceRefreshing={forkSourceRefreshing}
-        refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchSource.forkFromAssignmentId })}
-        busy={disableForms} sourceBodyPending={selectedSourceLoading && !validHistoryBody(
-          assignmentsById.get(chosenResult?.assignmentId)?.item, historyBodies.get(chosenResult?.assignmentId))}
+        refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchForkId })}
+        busy={disableForms} sourceBodyPending={selectedSourceLoading && !chosenResult.bodyError}
         onSubmit={submit} inputRef={composerInput} pendingDraftCommands={pending} pendingContextReview={pendingContextReview}
         isPendingInstruction={pending.some(command => command.receiptMissing === true && isDispatchCommand(command)) ? (key, path, input, image, identity) => {
           const candidate = pendingDispatchCandidate(key, path, input, image, identity, bootstrap?.workstationUuid);
@@ -1449,38 +1487,21 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     </section>
   </div>;
 
-  function renderAssignment({ item, label }) {
+  function renderAssignment({ item, label, source, reviewSource, bodyRead }) {
     const anchored = selectedAnchor === `assignment-${item.assignmentId}` ||
       Boolean(item.result && selectedAnchor === `result-${item.result.resultId}`);
-    if (item.bodiesLoaded === false && !liveStates.has(item.state)) {
-      const entry = historyBodies.get(item.assignmentId);
-      const error = validHistoryBody(item, entry) ? entry.error : null;
-      const pending = !error && pendingBodyIds.has(item.assignmentId);
-      return <article key={item.assignmentId} className="assignment" id={`assignment-${item.assignmentId}`}
-        data-assignment={item.assignmentId} data-body-pending={pending || undefined}>
-        {item.result && <span id={`result-${item.result.resultId}`} />}
-        <p>{label} · <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} /></p>
-        {error && <p role="status">{error}</p>}
-        <button type="button" className="quiet" disabled={pending} onClick={() => {
-          setHistoryBodies(current => {
-            if (!current.has(item.assignmentId)) return current;
-            const next = new Map(current);
-            next.delete(item.assignmentId);
-            return next;
-          });
-          setHistoryRequests(current => new Set(current).add(item.assignmentId));
-        }}>{pending ? "正在读取正文…" : error ? "重试读取正文" : "读取本轮正文"}</button>
-      </article>;
-    }
-    const reviewSource = assignmentsById.get(item.review?.sourceAssignmentId);
-    return <Assignment key={item.assignmentId} item={item}
+    return <Assignment key={item.assignmentId} item={item} bodyRead={bodyRead}
+    collaboration={projection} onNavigate={navigateAssignment} onLoadSource={loadSource} observeSource={observeSource}
+    expandedBranches={reading.expandedBranches}
+    {...{ selectableWorkstations, draftReviewId, pendingReviewIds }}
     accountAlert={task.accountAlerts?.[item.toolId]}
     reviewEnabled={bootstrap?.capabilities?.independentReview === true}
     reviewDefaults={bootstrap?.reviewDefaults} reviewTools={tools} reviewSource={reviewSource}
-    reviewPreference={taskReviewPreference}
+    reviewPreference={taskReviewPreference} reviewReasonDrafts={reviewReasonDrafts}
     reviewProjectId={task.projectId} workstationUuid={bootstrap?.workstationUuid}
-    reviewSubmit={(id, operation, input, label) =>
-      submit(`/api/tasks/${encodeURIComponent(taskId)}/assignments/${encodeURIComponent(id)}/${operation}`, input, label)}
+    reviewSubmit={(id, operation, input, label, onPending) =>
+      submit(`/api/tasks/${encodeURIComponent(taskId)}/assignments/${encodeURIComponent(id)}/${operation}`,
+        input, label, undefined, undefined, onPending)}
     reviseFromReview={() => {
       const original = reviewSource?.item;
       if (!original || !item.result || !isCurrent() || currentTaskId.current !== taskId) return;
@@ -1489,12 +1510,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       const header = "请根据以下独立审稿意见核对原交付，修订确认的问题，并说明验证结果。";
       const conclusion = item.review.parsedVerdict ? `审稿结论 ${item.review.parsedVerdict}\n\n` : "";
       const instruction = resume ? `${header}\n\n${conclusion}${item.result.text}`.slice(0, instructionLimit) : header;
+      if (bootstrap?.capabilities?.reviewRevision === true) {
+        source.revisionOfReviewId = item.assignmentId;
+        const start = header.length + 2 + conclusion.length;
+        if (resume && instruction.length === start + item.result.text.length) source.revisionQuoteRange = { start, end: instruction.length };
+      } else notifyError("当前工作机无法记录修订归因，将按普通续聊或交接处理。");
       void recoverDispatch({ input: { instruction, toolId: original.toolId } }, taskId, task.projectId, source, {
         handoff: !resume, origin: dispatchOrigin(),
       });
     }}
-    label={label} session={sessionsByTask.multiple ? sessionsByTask.byAssignment.get(item.assignmentId) : undefined}
-    source={results.get(item.sourceResultId)}
+    label={label} session={sessionsByTask.byAssignment.get(item.assignmentId)}
+    source={source}
     materialSourceLabel={resultId => results.get(resultId)?.label}
     resumeSource={assignmentsById.get(item.resumeFromAssignmentId)}
     forkSource={assignmentsById.get(item.forkDeliveredFromAssignmentId ?? item.forkFromAssignmentId)}
@@ -1561,12 +1587,39 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     onOpenEvidence={trigger => {
       if (evidenceAssignment === item.assignmentId) closeEvidence();
       else {
-        evidenceTrigger.current = trigger;
         setEvidenceMessage("");
-        setEvidenceAssignment(item.assignmentId);
+        reading.showLayer("evidence", trigger, item.assignmentId);
       }
     }} />;
   }
+
+  const evidence = visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={event => {
+        if (event.defaultPrevented || event.nativeEvent.isComposing ||
+          event.target.closest("input,textarea,[contenteditable=true]") ||
+          !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeEvidence();
+      }}>
+        <div className="evidence-header">
+          <div><h2 ref={evidenceHeading} tabIndex={-1}>交付核对</h2><p className="muted">{openEvidence.label}</p></div>
+          <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
+        </div>
+        {(openEvidence.item.result || !openEvidence.item.hasContext) && <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
+          onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />}
+        {openEvidence.item.hasContext && !accessLost && <ContextHistory key={openEvidence.item.assignmentId}
+          api={api} taskId={taskId} assignmentId={openEvidence.item.assignmentId} state={openEvidence.item.state} access={memoryAccess} />}
+        {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
+      </aside>;
+  const detail = evidence || (showGraph && <aside ref={railRef} className="task-graph" aria-label="协作图">
+    <CollaborationRail {...graphProps} onClose={() => {
+      if (drawerOpen) history.back();
+      else {
+        reading.setCollapsed(true);
+        document.getElementById("task-graph-toggle")?.focus({ preventScroll: true });
+      }
+    }} />
+  </aside>);
 
   return (
     <>
@@ -1597,7 +1650,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         </div>} />
       {sidebarOpen && <button type="button" className="sidebar-scrim" aria-label="关闭任务列表"
         tabIndex={-1} onClick={() => closeSidebar(true)} />}
-      <main className={`workspace${toolsPage || memoryPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
+      <main ref={mainRef} onClick={event => {
+        const link = event.target.closest('a[href^="#assignment-"],a[href^="#result-"]');
+        if (link && !event.defaultPrevented) followTaskLink(event, taskId, false, link.hash.slice(1));
+      }} className={`workspace${toolsPage || memoryPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
         <header className="workspace-topbar">
           <div className="workspace-topbar-content">
             <div className="workspace-navigation">
@@ -1639,11 +1695,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
-            {visible && task && !connectionBlocked && !connectionError && !currentTaskError &&
-              <TaskApprovalReminder store={feedbackStore} taskId={taskId} assignments={task.assignments}
+            {visible && task && !connectionBlocked &&
+              <TaskApprovalReminder sessions={sessionsByTask} onLocate={navigateAssignment} store={feedbackStore} taskId={taskId} assignments={task.assignments}
                 allowed={bootstrap?.toolApprovals === true && !workstation.targetBinding}
                 {...{ workstation, selectableWorkstations }} workstationUuid={bootstrap?.workstationUuid}
                 taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
+            {task && (graphVisible || reading.back || selectedAnchor) && <div className="task-reading-actions">
+              {(reading.back || selectedAnchor) && <button className="quiet" type="button"
+                onClick={() => reading.back ? history.back() : navigate(taskId)}>{reading.back ? "返回原位置" : "返回本任务"}</button>}
+              {graphVisible && <button id="task-graph-toggle" type="button" className="quiet" aria-expanded={showGraph}
+                onClick={event => reading.wide ? reading.setCollapsed(!reading.collapsed) :
+                  reading.showLayer("graph", event.currentTarget)}>协作图</button>}
+            </div>}
+            {reading.missing && <div className="notice" role="status">原派发或结果已不可用，已停留在本任务。</div>}
             {visible && selectedApproval && (approvalScope.status === "invalid" || approvalScope.status === "ended" || currentTaskError?.missing) &&
               <div className="notice task-approval-reminder" role="status">
                 {approvalScope.status === "invalid" ? "审批链接无效或已失效。" : "链接中的审批请求已结束。"}
@@ -1651,7 +1715,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           </div>
           <WorkspaceToastAnchor visible={visible} hasNotices={hasWorkspaceNotices}>{workspaceNotices}</WorkspaceToastAnchor>
         </header>
-        {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && !selectedAnchor)} defaultScrollPosition="start">
+        {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && reading.follow)} defaultScrollPosition="start">
         <MessageScroller.Root className="workspace-message-root">
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
           <div className={`conversation${toolsPage || memoryPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
@@ -1667,31 +1731,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 current?.preferences?.toolId === toolId && current.preferences.projectId === projectId ? null : current)}
               reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />
               : task ? <section className="assignments" aria-label="派发记录">
-              <h2>派发记录</h2>
+              {selectedId && graphVisible ? <CollaborationHeading {...graphProps} composerLabel={composerLabel}
+                composerMismatch={!targetSession || readingSession !== targetSession}
+                onContinue={readingSession?.resumable && !disableForms ? () =>
+                  chooseSource({ assignmentId: readingSession.resumable.item.assignmentId }) : undefined} /> : <h2>派发记录</h2>}
               <MessageScroller.Content className="conversation-messages">
-              {assignmentGroups.map(group => <MessageScroller.Item key={group.id} messageId={`assignment-${group.id}`}>
-                {group.columns ? <div className="parallel-conversations" aria-label="并行会话" tabIndex={0}>
-                  {Array.from(group.columns, ([key, entries]) => {
-                    const toolName = toolNames.get(entries[0].item.toolId) ?? entries[0].item.toolId;
-                    const session = sessionsByTask.byKey.get(key);
-                    // A column whose session is not numbered yet must not borrow another session's name.
-                    const name = session ? `${session.name} · ${toolName}` : `${toolName} · 未确认会话`;
-                    return <section key={key} className="parallel-conversation" aria-label={name}>
-                      <h3><SessionDot session={session} />{name}</h3>
-                      {entries.map(renderAssignment)}
-                    </section>;
-                  })}
-                </div> : <>
-                  {group.separator && (() => {
-                    const session = sessionsByTask.byKey.get(group.session);
-                    const toolName = toolNames.get(group.entry.item.toolId) ?? group.entry.item.toolId;
-                    return <p className="conversation-separator">
-                      {session ? <><SessionDot session={session} />切换到{session.name} · {toolName}</> : `${toolName} · 会话切换`}
-                    </p>;
-                  })()}
-                  {renderAssignment(group.entry)}
-                </>}
-              </MessageScroller.Item>)}
+              {readingEntries.map(entry => <TaskMessage key={entry.item.assignmentId} entry={entry}
+                Item={MessageScroller.Item} index={index} render={renderAssignment} load={loadSource}/>)}
               </MessageScroller.Content>
               <MessageScroller.Button className="quiet conversation-latest" aria-label="回到最新消息" title="回到最新消息">
                 <ArrowDown size={18} aria-hidden="true" />
@@ -1719,32 +1765,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         </div>}
         {taskId && composer}
       </main>
-      {externalSource && bootstrap?.workstationUuid && task && results.get(externalSource.resultId)?.text && <ExternalHandoffDialog api={api}
+      {externalSource && bootstrap?.workstationUuid && task && externalResult?.text && <ExternalHandoffDialog api={api}
         source={{ workstationUuid: bootstrap?.workstationUuid, projectId: task.projectId, taskId, resultId: externalSource.resultId,
-          assignmentId: results.get(externalSource.resultId).assignmentId, label: targetLabel }}
-        result={results.get(externalSource.resultId)} range={externalSource.range} objective={task.objective}
+          assignmentId: externalResult.assignmentId, label: targetLabel }}
+        result={externalResult} range={externalSource.range} objective={task.objective}
         entries={selectableWorkstations.filter(entry => entry.key !== workstation.storageKey(""))}
         onClose={() => setExternalSource(null)} onTransfer={onExternalHandoff} />}
       {visible && taskId && <ResultSelectionToolbar store={selectionStore}
         canShow={resultId => assignmentsById.get(results.get(resultId)?.assignmentId)?.item.state === "succeeded"}
         disabled={disableForms || taskArchived || projectDispatchUnavailable} canQuoteText={showComposer}
         onQuote={quoteResultSelection} onExternal={selectableWorkstations.some(entry => entry.key !== workstation.storageKey("")) ? selected => { if (selected.range) setExternalSource({ resultId: selected.resultId, range: selected.range }); } : undefined} onCopy={text => void copyText(text, "已复制选段。")} />}
-      {visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={event => {
-        if (!matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
-        event.preventDefault();
-        event.stopPropagation();
-        closeEvidence();
-      }}>
-        <div className="evidence-header">
-          <div><h2 ref={evidenceHeading} tabIndex={-1}>交付核对</h2><p className="muted">{openEvidence.label}</p></div>
-          <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
-        </div>
-        {(openEvidence.item.result || !openEvidence.item.hasContext) && <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
-          onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />}
-        {openEvidence.item.hasContext && !accessLost && <ContextHistory key={openEvidence.item.assignmentId}
-          api={api} taskId={taskId} assignmentId={openEvidence.item.assignmentId} state={openEvidence.item.state} access={memoryAccess} />}
-        {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
-      </aside>}
+      {detail && (reading.wide && !drawerOpen ? detail :
+        <TaskDrawer label={evidence ? "交付核对" : "协作图"} onClose={() => history.back()}>{detail}</TaskDrawer>)}
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
         onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}

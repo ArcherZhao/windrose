@@ -101,7 +101,7 @@ button:not(:disabled):hover, .quiet:hover { border-color: var(--border-strong); 
 .quiet { background: transparent; color: var(--muted); }
 a { color: var(--accent); text-underline-offset: 3px; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-:root[data-pointer-focus] :focus { outline: none; }
+:root :focus[data-pointer-focus] { outline: none; }
 /* Headings and regions get tabindex="-1" only so the app can move focus to them;
    Tab never reaches them, so they never need a ring. */
 [tabindex="-1"]:focus { outline: none; }
@@ -680,18 +680,7 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
 .assignment:target .result { box-shadow: inset 2px 0 var(--accent); }
 .agent-turn { display: grid; gap: 8px; min-width: 0; }
 .assignment-body { display: grid; gap: 10px; min-width: 0; }
-.conversation-messages, .parallel-conversation { display: grid; gap: 16px; min-width: 0; align-content: start; }
-.conversation-separator { margin: 0 0 8px; color: var(--muted); font-size: var(--font-xs); }
-.parallel-conversations {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(min(100%, 17rem), 1fr);
-  gap: 12px;
-  overflow-x: auto;
-  padding: 2px 2px 8px;
-}
-.parallel-conversation { border: 1px solid var(--line); border-radius: var(--radius-xl); padding: 10px; }
-.parallel-conversation h3 { font-size: var(--font-xs); color: var(--muted); }
+.conversation-messages { display: grid; gap: 16px; min-width: 0; align-content: start; }
 .message-user { display: grid; justify-items: end; min-width: 0; }
 .message-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; padding: 0; font-size: var(--font-xs); }
 .message-status { display: flex; justify-content: flex-start; }
@@ -1631,7 +1620,7 @@ select:where(:not([multiple], [size])):dir(rtl) {
 
 .pwa-draft-version { display: flex; align-items: center; gap: 6px; margin: 4px 0; }
 .pwa-file-label { position: relative; }
-:root:not([data-pointer-focus]) .pwa-file-label:focus-within { outline: 2px solid var(--accent); }
+.pwa-file-label:has(:focus:not([data-pointer-focus])) { outline: 2px solid var(--accent); }
 .pwa-file-label input { position: absolute; inset: 0; width: 100%; opacity: 0; cursor: pointer; }
 .pwa-import { margin: 4px 0; }
 .pwa-import pre { max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1772,15 +1761,6 @@ select:where(:not([multiple], [size])):dir(rtl) {
 }
 .evidence-header { display: flex; justify-content: space-between; align-items: start; gap: 12px; margin-bottom: 14px; }
 .evidence-header h2 { font-size: var(--font-lg); }
-@media (min-width: 1050px) {
-  .workspace-shell:has(> .workspace-evidence) { grid-template-columns: var(--sidebar-width) minmax(0, 1fr) clamp(250px, 25vw, 360px); }
-  /* Below 1050px the evidence panel replaces the workspace and keeps the single column. */
-  :root[data-sidebar-collapsed] .workspace-shell:has(> .workspace-evidence) { grid-template-columns: minmax(0, 1fr) clamp(250px, 25vw, 360px); }
-}
-@media (max-width: 1049px) {
-  .workspace-shell:has(> .workspace-evidence) > .workspace:not([hidden]) { display: none; }
-  .workspace-evidence { height: 100%; }
-}
 @media (max-width: 760px) {
   .overview-frame { height: 100%; }
   .overview-mobile-nav { display: flex; flex-wrap: wrap; gap: 6px; min-height: 45px; align-items: center; padding-inline: var(--content-gutter); }
@@ -1923,7 +1903,6 @@ select:where(:not([multiple], [size])):dir(rtl) {
   background: var(--session-color, var(--muted));
 }
 .session-tag { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-:is(.conversation-separator, .parallel-conversation h3) .session-dot { margin-inline-end: 6px; vertical-align: .05em; }
 
 .dispatch-target-fields > .composer-session-chip {
   display: inline-flex;

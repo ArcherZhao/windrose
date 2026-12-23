@@ -42,7 +42,7 @@
   background: var(--surface);
 }
 
-:root:not([data-pointer-focus]) .workspace-command-input:focus-within { border-color: var(--accent); }
+.workspace-command-input:has(:focus:not([data-pointer-focus])) { border-color: var(--accent); }
 .workspace-command-input svg { flex: none; }
 .workspace-command-input input {
   min-width: 0;

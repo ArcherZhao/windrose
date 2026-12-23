@@ -121,3 +121,18 @@ test("同任务、同游标字符串仍按来源派发隔离草稿", async () =>
   assert.notEqual(forkPointDraftKey("task", first), forkPointDraftKey("task", second));
   assert.equal(forkPointDraftKey("task", first), forkPointDraftKey("task", { ...first }));
 });
+
+
+test("移除或修改审稿归因和引用范围不能绕开未决原派发", () => {
+  const revision = { revisionOfReviewId: "review", revisionQuoteRange: { start: 2, end: 4 } };
+  const command = { ...original, input: { ...original.input, ...revision } };
+  const exact = candidate({ resumeFromAssignmentId: "first", ...revision });
+  assert.equal(matchesPendingDispatch(command, exact, assignments), true);
+  for (const changed of [
+    candidate({ resumeFromAssignmentId: "first" }),
+    candidate({ resumeFromAssignmentId: "first", ...revision, revisionOfReviewId: "other" }),
+    candidate({ resumeFromAssignmentId: "first", ...revision, revisionQuoteRange: { start: 1, end: 4 } }),
+  ]) {
+    assert.equal(matchesPendingDispatch(command, changed, assignments), true);
+  }
+});

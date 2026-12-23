@@ -45,7 +45,9 @@ function createResultSelectionStore(viewport) {
     for (const listener of listeners) listener();
   }
   function retainsSelection(id) {
-    return document.activeElement?.dataset.quoteResult === id && document.getSelection()?.isCollapsed;
+    const active = document.activeElement;
+    return (active?.dataset.quoteResult === id || active?.closest("[data-selection-result]")?.dataset.selectionResult === id) &&
+      document.getSelection()?.isCollapsed;
   }
   function selectionChanged() {
     if (frame === null) frame = requestAnimationFrame(() => {
@@ -54,6 +56,9 @@ function createResultSelectionStore(viewport) {
       if (!next && selected && retainsSelection(selected.resultId)) return;
       publish(next);
     });
+  }
+  function focusChanged() {
+    if (selected && document.getSelection()?.isCollapsed) selectionChanged();
   }
   return {
     getSelection: () => selected,
@@ -70,11 +75,16 @@ function createResultSelectionStore(viewport) {
     clearSelection() {
       if (readResultSelection(viewport.current)) document.getSelection()?.removeAllRanges();
       publish(null);
+      document.dispatchEvent(new Event("windrose:selection-release"));
     },
     listen() {
       document.addEventListener("selectionchange", selectionChanged);
+      document.addEventListener("focusin", focusChanged);
+      document.addEventListener("focusout", focusChanged);
       return () => {
         document.removeEventListener("selectionchange", selectionChanged);
+        document.removeEventListener("focusin", focusChanged);
+        document.removeEventListener("focusout", focusChanged);
         if (frame !== null) cancelAnimationFrame(frame);
         frame = null;
       };

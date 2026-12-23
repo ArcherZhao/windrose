@@ -8,15 +8,10 @@ import Ellipsis from "lucide-react/icons/ellipsis";
 import Eye from "lucide-react/icons/eye";
 import Layers from "lucide-react/icons/layers";
 import LoaderCircle from "lucide-react/icons/loader-circle";
-import Terminal from "lucide-react/icons/terminal";
 import Type from "lucide-react/icons/type";
 import { formatExternalHandoffPrompt, formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { instructionPartLimit, projectFilePaths, projectFileReferenceLimit, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
-import antigravityIcon from "./assets/tools/antigravity.png?no-inline";
-import claudeIcon from "./assets/tools/claude.png?no-inline";
-import codexIcon from "./assets/tools/codex.png?no-inline";
-import deepseekIcon from "./assets/tools/deepseek.png?no-inline";
-import hermesIcon from "./assets/tools/hermes.png?no-inline";
+import { ToolIcon } from "./tool-icon.jsx";
 import { appendDraftInstruction, forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { useDraftValue } from "./use-draft.js";
 import { ComposerInput, imageSize } from "./composer-input.jsx";
@@ -38,14 +33,6 @@ import { ComposerReviewControl } from "./review-controls.jsx";
 import { SessionMenu, SessionMenuTrigger } from "./session-menu.jsx";
 import { ModelPicker } from "./dispatch-model-picker.jsx";
 
-const toolIcons = new Map([
-  ["antigravity", antigravityIcon],
-  ["claude", claudeIcon],
-  ["codex", codexIcon],
-  ["deepseek", deepseekIcon],
-  ["hermes", hermesIcon],
-]);
-
 function useDispatchDigest(source, digest) {
   const [result, setResult] = useState(null);
   useEffect(() => {
@@ -62,14 +49,6 @@ function useDispatchDigest(source, digest) {
     return () => { active = false; };
   }, [source, digest]);
   return result?.source === source ? result : null;
-}
-
-function ToolIcon({ tool }) {
-  const icon = toolIcons.get(tool?.id);
-  if (icon) return <img src={icon} width="22" height="22" alt="" />;
-  const [initial] = tool?.name.trim() ?? "";
-  if (initial) return <span className="composer-tool-initial" aria-hidden="true">{initial.toUpperCase()}</span>;
-  return <Terminal size={18} aria-hidden="true" />;
 }
 
 function ToolPicker({ tools, toolId, onChange, disabled, open, onOpenChange, side }) {
@@ -249,7 +228,7 @@ function useImageConnection(projectId, tool) {
 
 function selectDispatch({
   pickingSession, verifiedSessionId, toolId, taskId, projectId, resultId, sourceRange,
-  materialPayload, entryId, forkRequested, forkFromAssignmentId, cursorId, sessionId, automaticResume, canCompileContext,
+  materialPayload, entryId, forkRequested, forkFromAssignmentId, cursorId, sessionId, automaticResume, canCompileContext, revisionOfReviewId, revisionQuoteRange,
 }, selectedSessionId) {
   if (pickingSession && (!verifiedSessionId || verifiedSessionId !== selectedSessionId)) return null;
   const fields = { toolId };
@@ -258,6 +237,10 @@ function selectDispatch({
   if (resultId && sourceRange) fields.sourceRange = sourceRange;
   if ((resultId || materialPayload?.kind === "external") && materialPayload) fields.material = materialPayload;
   if (entryId) fields.resumeFromAssignmentId = entryId;
+  if (revisionOfReviewId) {
+    fields.revisionOfReviewId = revisionOfReviewId;
+    if (entryId && revisionQuoteRange) fields.revisionQuoteRange = revisionQuoteRange;
+  }
   if (forkRequested) {
     fields.forkFromAssignmentId = forkFromAssignmentId;
     if (cursorId) fields.cursorId = cursorId;
@@ -328,7 +311,7 @@ export function DispatchForm({
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, canFollowSession, queueSnapshotAt,
-  feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults,
+  feedbackStore, canReadSessionTelemetry, composerSettings, sourceBodyPending, canCompileContext: contextCapability, memoryAccess, independentReview, reviewDefaults, reviewRevision, onRemoveRevision,
   getReviewPreference, onReviewPreference,
   canReferenceProjectFiles: fileReferenceCapability, isPendingInstruction, pendingDraftCommands, pendingContextReview,
 }) {
@@ -524,7 +507,9 @@ export function DispatchForm({
   const projectAvailable = Boolean(project && !project.archived && !project.directoryUnavailable);
   const { imageCapability, refresh, checking } = useImageConnection(projectAvailable ? projectId : null, tool);
   const recoveryNeedsImage = recovered?.requireImage;
-  const missingSource = dispatchSource?.unknownRange || (dispatchSource?.resultId && (!selectedResult ||
+  const revisionOfReviewId = dispatchSource?.revisionOfReviewId;
+  const revisionBlocked = Boolean(revisionOfReviewId && reviewRevision !== true);
+  const missingSource = revisionBlocked || dispatchSource?.unknownRange || (dispatchSource?.resultId && (!selectedResult ||
     (dispatchSource.range && !isValidSourceRange(selectedResult.text, dispatchSource.range)))) ||
     (dispatchSource?.assignmentId && (!resumeFrom?.item.sessionId || resumeFrom.item.state !== "succeeded" || resumeFrom.item.canResume === false)) ||
     (forkRequested && (forkSourceRefreshing || (dispatchSource.cursorId
@@ -953,6 +938,8 @@ export function DispatchForm({
             modelChoices.delete(draftKey);
             draftRestoreGenerations.current.set(draftKey, crypto.randomUUID());
             onRestoreStructured(draftKey, item.dispatch);
+          } else if (revisionOfReviewId) {
+            onRemoveRevision?.();
           }
           rememberContextReview(reviewKey, item.contextReview ?? null);
           setConfirmedContext(null);
@@ -1070,7 +1057,7 @@ export function DispatchForm({
   const [legacyContextConsent, setLegacyContextConsent] = useState(null);
   const [staleContextScope, setStaleContextScope] = useState(null);
   const contextScope = JSON.stringify([draftKey, toolId, dispatchSource?.resultId, dispatchSource?.assignmentId,
-    dispatchSource?.forkFromAssignmentId, dispatchSource?.cursorId, targetSessionId, recovered?.key]);
+    dispatchSource?.forkFromAssignmentId, dispatchSource?.cursorId, targetSessionId, recovered?.key, revisionOfReviewId, dispatchSource?.revisionQuoteRange]);
   const reviewKey = memoryAccess.workstation.storageKey(`context.review.${draftKey}`);
   const activeOverrides = contextOverrides?.scope === contextScope ? contextOverrides : null;
   const contextOptions = activeOverrides?.options ?? recovered?.input.context ?? { enabled: true };
@@ -1107,6 +1094,7 @@ export function DispatchForm({
     pickingSession, verifiedSessionId, toolId, taskId: task?.taskId, projectId, resultId: selectedResult?.resultId,
     sourceRange: selectionRange, materialPayload, entryId: entry?.assignmentId, forkRequested,
     forkFromAssignmentId: dispatchSource?.forkFromAssignmentId, cursorId: dispatchSource?.cursorId, sessionId, automaticResume, canCompileContext,
+    revisionOfReviewId, revisionQuoteRange: dispatchSource?.revisionQuoteRange,
   };
   const requestOptions = {
     projectAvailable, toolAvailable, missingSource, missingRecentSession, materialBlocked, canReferenceProjectFiles,
@@ -1272,6 +1260,10 @@ export function DispatchForm({
       });
     }}>
       {sourceContext}
+      {revisionOfReviewId && <p className="composer-input-note" role="status">
+        {revisionBlocked ? "当前工作机无法记录审稿修订归因。请明确移除关联后发送。" : "从该审稿发起 · 完整引用由工作机核验"}
+        <button type="button" className="quiet" disabled={busy} onClick={onRemoveRevision}>移除审稿关联</button>
+      </p>}
       {externalDraft && <details className="handoff-history" open>
         <summary>跨机交接 · {externalDraft.material.source.label}</summary>
         <pre className="handoff-text">{formatExternalHandoffPrompt("", externalDraft.material)}</pre>
@@ -1295,7 +1287,7 @@ export function DispatchForm({
           : recovered.input.reselectSession && "，并重新选择已有会话"}。
         {recoveryNeedsImage && " 请确认截图。"}
       </p>}
-      {missingSource && !forkRequested && <p className="notice">原派发来源已不可用。<button type="button" className="quiet"
+      {missingSource && !revisionBlocked && !forkRequested && <p className="notice">原派发来源已不可用。<button type="button" className="quiet"
         onClick={removeSource}>清除来源并重新选择</button></p>}
       {missingRecentSession && <p className="composer-input-note" role="status">{recentChanged ? <>
         最近会话已变化，草稿已保留。
@@ -1381,6 +1373,7 @@ export function DispatchForm({
         canReferenceProjectFiles={canReferenceProjectFiles} workstationUuid={workstationUuid} instructionInvalid={missingInstruction === draftKey}
         onTextDraftChange={draft => {
           if (draft?.instruction?.trim()) setMissingInstruction(null);
+          else if (revisionOfReviewId) onRemoveRevision?.();
           return saveDrafts(draft);
         }}
         draftRestoreGenerations={draftRestoreGenerations}

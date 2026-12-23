@@ -13,7 +13,7 @@ import {
 } from "./dispatch-feedback.jsx";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
-import { AssignmentMoreMenu, HandoffHistory } from "./handoff-preview.jsx";
+import { AssignmentMoreMenu } from "./handoff-preview.jsx";
 import { ManualReview, ReviewHeader, ReviewVerdictControls } from "./review-controls.jsx";
 import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
@@ -22,6 +22,7 @@ import { canRecoverAssignment, liveStates } from "./task-status.js";
 import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 import { SessionTag } from "./session-menu.jsx";
+import { CollaborationBranches, CollaborationSources } from "./collaboration.jsx";
 
 function matchIndex(text, query) {
   if (!query || typeof text !== "string") return -1;
@@ -50,16 +51,17 @@ function executionDuration(ms) {
   return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
 }
 
-export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed,
+export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed, bodyRead,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, requestedApproval, onApprovalUpdate, onApprovalReady,
-  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview,
-  accountAlert }) {
+  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
+  accountAlert, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
   const executionActive = liveStates.has(item.state);
   const showLive = !item.result && executionActive;
+  const result = typeof item.result?.text === "string" ? item.result : undefined;
   const statusBadge = <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} />;
   const succeeded = item.state === "succeeded";
   const elapsed = Date.parse(item.finishedAt) - Date.parse(item.startedAt);
@@ -89,57 +91,48 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
       data-result-id={item.result?.resultId}>
       <p className="sr-only">{session ? `${label} · ${session.name}` : label}</p>
       <div className="assignment-body" id={`turn-${item.assignmentId}`}>
-      {!item.review && <Message align="end">
+      {collaboration && !item.review && <div className="collaboration-turn-heading">
+        <span>{session ? `第 ${collaboration.turns.get(item.assignmentId)} 轮` : label}</span>
+      </div>}
+      {collaboration && <CollaborationSources projection={collaboration} item={item} source={source}
+        onNavigate={onNavigate} onLoadSource={onLoadSource} observeSource={observeSource}/>}
+      {!item.review && !bodyRead && <Message align="end">
         <MessageContent className="message-user">
           <Bubble align="end" variant="muted" className="instruction">{highlightMatch(item.instruction, query)}</Bubble>
           {item.image && <p className="assignment-image muted">截图 · {item.image.name} · {imageSize(item.image.byteLength)}</p>}
           <MessageFooter className="message-meta message-sent muted">
             {session && <SessionTag session={session} />}
-            {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
-            {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
-            {item.promptAcceptedAt && <Timestamp label="加入会话于" value={item.promptAcceptedAt} />}
             {item.instruction && <ReplyAction icon={Copy} label="复制本轮指令" onClick={() => onCopyText(item.instruction)} />}
           </MessageFooter>
         </MessageContent>
       </Message>}
       <Message><MessageContent className="agent-turn">
-        {reviewEnabled && item.review && <ReviewHeader review={item.review} source={reviewSource} />}
+        {item.review && <ReviewHeader review={item.review} source={reviewSource} />}
         {(item.state !== "succeeded" || item.cancelledAt) && <div className="message-status">
         {executionActive ? <DispatchStage store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           fallback={statusBadge} /> : statusBadge}
         </div>}
-        {approvalConnection && (approvalsAvailable || requestedApproval || workstation.targetBinding && executionActive) && <DispatchApproval
+        {approvalConnection && <DispatchApproval
           store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive} requested={requestedApproval}
           api={api} allowed={approvalsAvailable && !workstation.targetBinding} onUpdate={onApprovalUpdate} onReady={onApprovalReady}
+          workstation={workstation} workstationUuid={workstationUuid} selectableWorkstations={selectableWorkstations}
           publicHref={workstation.shareOrigin ? id => workstation.shareTaskLink(taskId, `assignment-${item.assignmentId}`, location.origin, id, workstationUuid) : undefined} />}
-        {executionActive && <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          running={executionActive} api={api} onUpdate={onApprovalUpdate} />}
+        <DispatchElicitation store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+          running={executionActive} api={api} onUpdate={onApprovalUpdate} />
         <SubagentTree store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} api={api} workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
         <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
           running={showLive} api={api} onUpdate={onApprovalUpdate} />
-        {source && <>
-          <p className="muted">交接来源 <a href={`#result-${source.resultId}`}>{source.label}</a>
-            {" · "}{item.sourceRange ? "所选片段" : item.sourceRange === null ? "整段结果" : "当前版本无法核对范围"}</p>
-          {item.sourceRange && typeof source.text === "string" && <HandoffHistory text={source.text} range={item.sourceRange} />}
-        </>}
         {item.externalHandoff && <details className="handoff-history"><summary>跨机交接来源 · {item.externalHandoff.source.label}</summary>
           <pre className="handoff-text">{formatExternalHandoffPrompt("", item.externalHandoff)}</pre>
           <button type="button" className="quiet" onClick={() => onOpenExternalSource?.(item.externalHandoff.source)}>打开原任务</button>
         </details>}
         {item.hasMaterial && !item.externalHandoff && <FrozenMaterialHistory api={api} taskId={taskId} assignmentId={item.assignmentId}
           sourceLabel={materialSourceLabel} />}
-        {forkSource ? <p className="muted">分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></p>
-          : item.resumed && <p className="muted">{resumeSource
-          ? <>续聊来源 <a href={`#result-${resumeSource.item.result.resultId}`}>{resumeSource.label}</a></>
-          : "接续已有会话"}</p>}
-        {(item.modelId || item.reasoningEffort || requestedOptions.length > 0) && <p className="muted assignment-options">
-          派发请求值 · {[item.modelId && `模型 ${item.modelId}`, item.reasoningEffort && `推理强度 ${item.reasoningEffort}`, ...requestedOptions]
-            .filter(Boolean).join(" · ")}
-        </p>}
+        {bodyRead}
         <DispatchMessages store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          live={showLive} processFeedback={item.processFeedback} result={item.result}
-          sourceMatch={matchIndex(item.result?.text, query) >= 0 ? query : ""}
+          live={showLive} processFeedback={item.processFeedback} result={result}
+          sourceMatch={matchIndex(result?.text, query) >= 0 ? query : ""}
           renderSourceText={text => highlightMatch(text, query)} />
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
@@ -203,7 +196,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             {point.boundary === "before" && <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, true)}>编辑并分叉</button>}
           </div>)}
         </details>}
-        {item.result && <div className="reply-actions">
+        {result && <div className="reply-actions">
           {succeeded && onExternalHandoff && <button className="quiet" type="button" onClick={() => onExternalHandoff()}>交给其他工作机</button>}
           <AssignmentMoreMenu result={succeeded ? item.result : undefined}
             sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
@@ -212,7 +205,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           </AssignmentMoreMenu>
         </div>}
         {reviewEnabled && succeeded && item.result && item.review &&
-          <ReviewVerdictControls item={item} source={reviewSource} disabled={busy}
+          <ReviewVerdictControls item={item} source={reviewSource} disabled={busy} reasonDrafts={reviewReasonDrafts}
             revise={reviseFromReview} send={reviewSubmit} />}
         {item.state === "needs_check" && (
           <>
@@ -248,11 +241,25 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         {!item.result && item.hasContext && <AssignmentMoreMenu onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen}>
           {menu => <MessageFooter className="reply-toolbar" role="group" aria-label="执行操作">{menu}</MessageFooter>}
         </AssignmentMoreMenu>}
-        {(item.startedAt || item.finishedAt) && <MessageFooter className="message-meta message-execution muted">
-          {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
-          {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
-          {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
-        </MessageFooter>}
+        <details className="collaboration-turn-info" id={`collaboration-info-${item.assignmentId}`}>
+          <summary>本轮信息</summary>
+          <div className="message-meta muted collaboration-turn-meta">
+            <span>{label}</span>
+            {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
+            {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
+            {item.promptAcceptedAt && <Timestamp label="加入会话于" value={item.promptAcceptedAt} />}
+            {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
+            {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
+            {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
+            {forkSource && <span>分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></span>}
+            {item.resumed && <span>续聊来源 {resumeSource
+              ? <a href={`#assignment-${resumeSource.item.assignmentId}`}>{resumeSource.label}</a> : "接续已有会话"}</span>}
+            {(item.modelId || item.reasoningEffort || item.timeoutMs || requestedOptions.length>0) &&
+              <span>派发请求值 · {[item.modelId && `模型 ${item.modelId}`,item.reasoningEffort && `推理强度 ${item.reasoningEffort}`,item.timeoutMs && `超时 ${executionDuration(item.timeoutMs)}`,...requestedOptions].filter(Boolean).join(" · ")}</span>}
+          </div>
+        </details>
+        {collaboration && <CollaborationBranches projection={collaboration} item={item} taskId={taskId}
+          feedbackStore={feedbackStore} onNavigate={onNavigate} expandedBranches={expandedBranches} draftReviewId={draftReviewId} pendingReviewIds={pendingReviewIds}/>}
       </MessageContent></Message>
       </div>
     </article>
