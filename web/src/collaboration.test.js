@@ -445,3 +445,29 @@ test("千轮中带审批的流式反馈校准截止时间，无需重读归档�
   assert.equal(childReads, 0);
   assert.equal(reads, 0);
 });
+
+test("持续开页保留千轮反馈，纯文本更新只比较执行中的派发，仍识别同大小快照的替换", () => {
+  const history = Array.from({ length: 999 }, (_, i) => e(String(i), "tool", "one"));
+  const p = projection([...history, e("live", "tool", "one", { state: "running" })]);
+  let archivedReads = 0;
+  class Snapshot extends Map {
+    get(id) {
+      if (id !== "live") archivedReads++;
+      return super.get(id);
+    }
+  }
+  const retained = history.map(({ item }) => [item.assignmentId, { taskId: "task", assignmentId: item.assignmentId }]);
+  const live = { taskId: "task", assignmentId: "live" };
+  let feedback = new Snapshot([...retained, ["live", live]]);
+  const graph = createCollaborationFeedback(p, { getSnapshot: () => feedback }, "task");
+  const initial = graph.getSnapshot();
+  for (let i = 1; i <= 25; i++) {
+    feedback = new Snapshot([...retained, ["live", { ...live, preview: String(i) }]]);
+    assert.equal(graph.getSnapshot(), initial);
+  }
+  assert.equal(archivedReads, 0);
+  feedback = new Snapshot([...retained, ["live", { ...live, subagents: [{ childKey: "child", state: "requires_action" }] }]]);
+  assert.ok(graph.getSnapshot().countsById.get("live").childWaiting);
+  feedback = new Snapshot([...retained, ["other", { taskId: "task", assignmentId: "other" }]]);
+  assert.equal(graph.getSnapshot().countsById.has("live"), false);
+});

@@ -157,11 +157,12 @@ function addAction(counts, key, kind, count) {
   else summary[kind] += count;
 }
 
-function sameGraphInputs(previous, current) {
+function sameGraphInputs(previous, current, liveSources) {
   if (previous === current) return true;
-  if (previous.size !== current.size) return false;
-  for (const [id, value] of current) {
-    if (!samePendingTaskFeedback(previous.get(id), value)) return false;
+  // The store retains past previews. Only executing assignments use live
+  // feedback. Archived trees and unsettled operations have separate versions.
+  for (const { id } of liveSources) {
+    if (!samePendingTaskFeedback(previous.get(id), current.get(id))) return false;
   }
   return true;
 }
@@ -245,7 +246,7 @@ export function createCollaborationFeedback(projection, store, taskId) {
     const now = performance.now();
     if (snapshot && previousOperations === operations &&
         previousActive === active && previousSummaryOnly === summaryOnly && previousHistory === historyVersion &&
-        now < nextDeadline && sameGraphInputs(previousFeedback, feedback)) {
+        now < nextDeadline && sameGraphInputs(previousFeedback, feedback, liveSources)) {
       previousFeedback = feedback;
       return snapshot;
     }
