@@ -5750,7 +5750,10 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
   assert.equal(overview.queuedCount, 60);
   assert.equal(overview.workstationUuid, bootstrap.workstationUuid);
   assert.equal(overview.capabilities.taskLifecycle, true);
-  assert.deepEqual(overview.projects, [{ id: "test", name: "Test" }, { id: "archived", name: "已归档项目" }]);
+  assert.deepEqual(overview.projects, [
+    { id: "@windrose-assistant", name: "个人助理", kind: "assistant" },
+    { id: "test", name: "Test" }, { id: "archived", name: "已归档项目" },
+  ]);
   assert.deepEqual(overview.tools, [{ id: "one", name: "one" }, { id: "two", name: "two" }]);
   assert.match(overview.snapshotAt, /^\d{4}-\d{2}-\d{2}T/);
   const { attention, active, delivered } = overview.sections;
@@ -7153,6 +7156,19 @@ test("配置项目和旧项目 ID 不得占用全项目通配符", async t => {
     await writeFile(filename, JSON.stringify({ ...config, port: 4317,
       projects: [{ ...config.projects[0], [field]: "*" }] }));
     assert.throws(() => loadConfig(filename), /保留值/);
+  }
+});
+
+test("配置项目和旧项目 ID 不得占用个人助理的保留 ID", async t => {
+  const config = await fixture(t);
+  const filename = join(config.projects[0].cwd, "config.json");
+  for (const field of ["id", "previousId"]) {
+    const invalid = { ...config, port: 4317,
+      projects: [{ ...config.projects[0], [field]: "@windrose-assistant" }] };
+    await writeFile(filename, JSON.stringify(invalid));
+    assert.throws(() => loadConfig(filename), /个人助理.*保留/);
+    assert.throws(() => createApp(invalid), /个人助理.*保留/);
+    assert.throws(() => createApp(invalid, { assistantCwd: false }), /个人助理.*保留/);
   }
 });
 
@@ -8641,6 +8657,7 @@ test("Phase 2：运行中 Steer 严格按 outcome 分流，处理 injected、pro
   const service = await launch(config, {
     execute: async (_tool, opts) => {
       prompts.push(opts.prompt);
+      opts.workspace.bindSession(opts.workspace.cwd, []);
       if (prompts.length === 1) {
         opts.onSession?.("steer-s1");
         opts.onReady?.();

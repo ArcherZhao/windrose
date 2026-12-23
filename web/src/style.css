@@ -256,6 +256,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   border-radius: var(--radius-xs);
   opacity: .8;
 }
+.group-heading .group-new-task { flex: none; margin-left: auto; padding: 2px; }
 .sidebar-pinned-tasks > .group-heading::before { content: none; }
 .sidebar-scroll nav > .muted { margin: 8px 8px; }
 .sidebar-workstation { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }

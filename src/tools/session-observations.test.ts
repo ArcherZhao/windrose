@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SessionCursors, Subagents } from "./session-observations.ts";
+import { standaloneWorkspace } from "./tool-workspace.ts";
 import { runTool, openSessionReader } from "./adapter.ts";
 import { tmpdir } from "node:os";
 
@@ -68,7 +69,7 @@ for await(const line of createInterface({input:process.stdin})) {
 for (const acpVersion of [1, 2] as const) {
   test(`ACP v${acpVersion} reader 复用原进程并跨准备预算读取`, async () => {
     const reader = await openSessionReader({ acpVersion, command: process.execPath, args: ["--input-type=module", "-e", readerScript, String(acpVersion)] },
-      { cwd: tmpdir(), sessionId: "read", timeoutMs: 600 });
+      { cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  sessionId: "read", timeoutMs: 600 });
     try {
       const first = await reader.read();
       assert.equal(first.cursorId, "1");
@@ -112,7 +113,7 @@ for (const acpVersion of [1,2] as const) {
     let handle: import("./adapter.ts").SubagentHandle | undefined;
     let delivered = false;
     const result = await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",childScript,String(acpVersion)]},{
-      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50,
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50,
       onSubagents: value=>{ snapshots=value; },
       onSubagentHandle:value=>{ handle=value; },
       async onParentDelivered(result) {
@@ -169,7 +170,7 @@ for (const acpVersion of [1,2] as const) {
     let delivered = false;
     const stop = AbortSignal.timeout(4000);
     const result = await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",formScript,String(acpVersion)]},{
-      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:stop,
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:stop,
       onSubagents: value=>{ snapshots=value; },
       onParentDelivered(){ delivered=true; },
       async onElicitation(form, _signal, childKey) {
@@ -214,7 +215,7 @@ test("ACP v2 终态早于回执且有后续根会话时单独展示和等待", a
   let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
   let delivered = false;
   const result=await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",script]},{
-    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, onSubagents: value=>{ snapshots=value; },
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, onSubagents: value=>{ snapshots=value; },
     onParentDelivered(value){ assert.equal(value.text,"initial reply"); delivered=true; },
   });
   assert.equal(delivered,true);
@@ -247,7 +248,7 @@ test("ACP v2 子级撤回表单不撤销并行兄弟请求", async () => {
   const entered: string[] = [];
   let delivered = false;
   const result = await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",script,"2"]},{
-    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:AbortSignal.timeout(4000),
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:AbortSignal.timeout(4000),
     onSubagents:value=>{snapshots=value;}, onParentDelivered(){delivered=true;},
     async onElicitation(form, signal, childKey) {
       assert(delivered);
@@ -276,7 +277,7 @@ for (const acpVersion of [1,2] as const) {
     let persisted = false;
     let handle: import("./adapter.ts").SubagentHandle | undefined;
     const pending = runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",childScript,String(acpVersion)]},{
-      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:stop.signal,
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:stop.signal,
       onSubagents() {},
       onSubagentHandle:value=>{ handle=value; },
       onPromptTerminal:()=>stop.abort(),
@@ -320,7 +321,7 @@ test("ACP v1 主轮与子级同时请求表单，拒绝子级仍保留父答复"
   const concurrent=Promise.withResolvers<void>();
   let snapshots: import("./adapter.ts").SubagentSnapshot[]=[];
   const result=await runTool({acpVersion:1,command:process.execPath,args:["--input-type=module","-e",script]},{
-    cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
     onSubagents:value=>{snapshots=value;},
     async onElicitation(form,_signal,childKey){
       if(form.message==="parent")assert.equal(childKey,undefined);
@@ -362,7 +363,7 @@ for (const acpVersion of [1, 2] as const) {
   test(`ACP v${acpVersion} 只读工具不返回时按单次预算终止等待并清理`, { timeout: 6000 }, async () => {
     const script = readerScript.replace("reads++;", "continue;");
     const reader = await openSessionReader({acpVersion, command:process.execPath,
-      args:["--input-type=module","-e",script,String(acpVersion)]}, { cwd:tmpdir(),sessionId:"read",timeoutMs:1000 });
+      args:["--input-type=module","-e",script,String(acpVersion)]}, { cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), sessionId:"read",timeoutMs:1000 });
     const fallback = setTimeout(() => void reader.close(), 3600);
     try { await assert.rejects(reader.read(), /读取超时/); }
     finally { clearTimeout(fallback); await reader.close(); }
@@ -374,7 +375,7 @@ for (const acpVersion of [1, 2] as const) {
     let delivered = 0;
     let latest: import("./adapter.ts").SubagentSnapshot[] = [];
     const result = await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",script,String(acpVersion)]},{
-      cwd:tmpdir(),timeoutMs:2500,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4200),
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs:2500,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4200),
       onSubagents: value=>{ latest=value; },onParentDelivered:()=>{ delivered++; },
     });
     assert.equal(delivered, 1);
@@ -490,7 +491,7 @@ for (const acpVersion of [1,2] as const) {
       .replace('},50);','},50); setTimeout(()=>mirror("a","requires_action"),110);');
     let snapshots: import("./adapter.ts").SubagentSnapshot[]=[];
     const result=await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",script,String(acpVersion)]},{
-      cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
       onSubagents:children=>snapshots=children,onParentDelivered(){},
       async onElicitation(form){ await new Promise(resolve=>setTimeout(resolve,200));return {action:"accept",content:{x:form.message}}; }
     });
@@ -507,7 +508,7 @@ for (const acpVersion of [1,2] as const) {
     let handle: import("./adapter.ts").SubagentHandle | undefined;
     let frozen: import("./telemetry.ts").ToolTelemetry | undefined;
     const result=await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",script,String(acpVersion)]},{
-      cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
       onSubagents:items=>children=items,onSubagentHandle:value=>handle=value,
       async onParentDelivered(result,telemetry) {
         assert.equal(result.text,"parent reply");
@@ -546,7 +547,7 @@ for await (const line of createInterface({input:process.stdin})) {
 `;
   let children: import("./adapter.ts").SubagentSnapshot[]=[];
   const result=await runTool({acpVersion:1,command:process.execPath,args:["--input-type=module","-e",script]},
-    {cwd:tmpdir(),resume:{sessionId:"root",requireListed:false},timeoutMs:3000,prompt:"q",onSubagents:items=>children=items});
+    {cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), resume:{sessionId:"root",requireListed:false},timeoutMs:3000,prompt:"q",onSubagents:items=>children=items});
   assert.equal(result.text,"current only");
   assert.deepEqual(children,[]);
 });
@@ -582,7 +583,7 @@ for (const acpVersion of [1, 2] as const) {
     const result = await runTool({
       acpVersion, command: process.execPath, args: ["--input-type=module", "-e", script, String(acpVersion)],
     }, {
-      cwd: tmpdir(), timeoutMs: 3000, prompt: "q", unlimitedExecution: true,backgroundGraceMs:50, signal: AbortSignal.timeout(4000),
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs: 3000, prompt: "q", unlimitedExecution: true,backgroundGraceMs:50, signal: AbortSignal.timeout(4000),
       onSubagents(items) { snapshots = items; },
       onParentDelivered() {},
       async onElicitation(form) { return { action: "accept", content: { x: form.message } }; },
@@ -663,7 +664,7 @@ test("ACP v2 交付后保留后台终端，结束后收取后续轮再收尾", a
   const counts: number[] = [];
   let delivered = false;
   const result = await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",backgroundScript,"finish"]},{
-    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:250, signal:AbortSignal.timeout(4000),
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:250, signal:AbortSignal.timeout(4000),
     onSubagents: value => { snapshots = value; },
     onBackgroundWork: count => counts.push(count),
     onParentDelivered(value) { delivered = true; assert.equal(value.text, "parent reply"); },
@@ -681,7 +682,7 @@ test("ACP v2 后台等待中收到停止信号立即收尾", async () => {
   const stop = new AbortController();
   const started = performance.now();
   await assert.rejects(runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",backgroundScript,"hang"]},{
-    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:50, signal:stop.signal,
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:50, signal:stop.signal,
     onSubagents: () => {},
     onParentDelivered() { setTimeout(() => stop.abort(), 200); },
   }), /工具执行已中止/);

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { expectedWorkstationHeader } from "./memory-client.js";
 import { taskDisplayTitle } from "./workspace-navigation.jsx";
+import { sameTargetKind } from "./dispatch-targets.js";
 
 const counts = new Intl.NumberFormat("zh-CN");
 const toolManagement = {
@@ -77,7 +78,7 @@ function Option({ label, options, value, onChange, disabled }) {
   </label>;
 }
 
-function ToolPreferences({ tool, projectId, workstationUuid, saved, request, submit, saveError, onDismissSaveError, busy, unlimitedExecution }) {
+function ToolPreferences({ tool, projectId, kind, workstationUuid, saved, request, submit, saveError, onDismissSaveError, busy, unlimitedExecution }) {
   const [modelId, setModelId] = useState(saved.modelId ?? "");
   const [reasoningEffort, setReasoningEffort] = useState(saved.reasoningEffort ?? "");
   const [timeoutMs, setTimeoutMs] = useState(saved.timeoutMs ?? "");
@@ -123,7 +124,7 @@ function ToolPreferences({ tool, projectId, workstationUuid, saved, request, sub
     </> : <form className="tool-preference-form" onSubmit={event => {
       event.preventDefault();
       if (unchanged || busy) return;
-      const body = { projectId };
+      const body = { projectId, ...(kind === "assistant" ? { kind } : {}) };
       if (modelId) body.modelId = modelId;
       if (reasoningEffort) body.reasoningEffort = reasoningEffort;
       if (timeoutMs !== "") body.timeoutMs = Number(timeoutMs);
@@ -152,7 +153,7 @@ function ToolPreferences({ tool, projectId, workstationUuid, saved, request, sub
           setReasoningEffort(saved.reasoningEffort ?? "");
           setTimeoutMs(saved.timeoutMs ?? "");
           setEditing(false);
-          onDismissSaveError({ toolId: tool.id, projectId });
+          onDismissSaveError({ toolId: tool.id, projectId, kind });
         }}>取消</button>
       </div>
     </form>}
@@ -191,7 +192,7 @@ async function readToolStatus({ projectId, toolId, manualRefresh, setSnapshot, s
   return 60_000;
 }
 
-function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
+function ToolSnapshot({ tool, projectId, kind, workstationUuid, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(true);
@@ -258,7 +259,7 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
       </section>)}
     </div>
     {snapshot && <>
-      <ToolPreferences key={JSON.stringify(snapshot.preferences ?? {})} tool={snapshot.tool} projectId={projectId} workstationUuid={workstationUuid}
+      <ToolPreferences key={JSON.stringify(snapshot.preferences ?? {})} tool={snapshot.tool} projectId={projectId} kind={kind} workstationUuid={workstationUuid}
         saved={snapshot.preferences ?? {}} request={request} submit={submit} saveError={saveError} onDismissSaveError={onDismissSaveError}
         busy={busy} unlimitedExecution={unlimitedExecution} />
       <section className="tool-card">
@@ -294,10 +295,10 @@ export function ToolCenter({ projects, tools, saveFailure, onDismissSaveFailure,
   const [selectedProjectId, setProjectId] = useState("");
   const tool = tools.find(item => item.id === selectedToolId) ?? tools[0];
   const project = projects.find(item => item.id === selectedProjectId) ?? projects[0];
-  const saveError = saveFailure && tool?.id === saveFailure.toolId && project?.id === saveFailure.projectId
+  const saveError = saveFailure && tool?.id === saveFailure.toolId && project?.id === saveFailure.projectId && sameTargetKind(project, saveFailure.kind)
     ? saveFailure.text : null;
   const failedTool = saveFailure && !saveError && tools.find(item => item.id === saveFailure.toolId)?.name;
-  const failedProject = saveFailure && !saveError && projects.find(item => item.id === saveFailure.projectId)?.name;
+  const failedProject = saveFailure && !saveError && projects.find(item => item.id === saveFailure.projectId && sameTargetKind(item, saveFailure.kind))?.name;
   return <section className="tool-center" aria-label="工具中心">
     <div className="tool-filters">
       <label><span>工具</span><select value={tool?.id ?? ""} onChange={event => setToolId(event.target.value)}>
@@ -312,8 +313,8 @@ export function ToolCenter({ projects, tools, saveFailure, onDismissSaveFailure,
     {saveFailure && !saveError && <InlineNotice>
       {failedProject ?? saveFailure.projectId} · {failedTool ?? saveFailure.toolId} 的默认设置保存失败。{saveFailure.text}
     </InlineNotice>}
-    {tool && project ? <ToolSnapshot key={JSON.stringify([tool.id, project.id])} tool={tool}
-      projectId={project.id} saveError={saveError} onDismissSaveError={onDismissSaveFailure} {...props} />
+    {tool && project ? <ToolSnapshot key={JSON.stringify([tool.id, project.id, project.kind === "assistant"])} tool={tool}
+      projectId={project.id} kind={project.kind} saveError={saveError} onDismissSaveError={onDismissSaveFailure} {...props} />
       : <p className="muted">工具状态需要已登记的工具和项目。</p>}
   </section>;
 }

@@ -1,6 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { standaloneWorkspace } from "../src/tools/tool-workspace.ts";
 import { runTool } from "../src/tools/adapter.ts";
 
 const tools = {
@@ -29,7 +30,7 @@ let retainDirectory = false;
 
 try {
   const result = await runTool({ command, args: tool.args }, {
-    cwd,
+    cwd, workspace: standaloneWorkspace(cwd),
     timeoutMs: 90_000,
     prompt: `Respond with exactly ${tool.marker}. No tools or file operations are needed.`,
   });

@@ -14,12 +14,13 @@ import { observeProcessGroup, type ManagedProcess } from "../tools/managed-execu
 import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
+import type { SessionWorkspaceBinding } from "../tools/tool-workspace.ts";
 import type { ProcessFeedback } from "./dispatch-runtime.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
 import { RequestError } from "./request-error.ts";
 import { dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
-import { initializeSchema, writeTransaction } from "./storage/sqlite.ts";
+import { assistantProjectIdOccupied, initializeSchema, writeTransaction } from "./storage/sqlite.ts";
 import { taskIsBusy, WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
 import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
 
@@ -54,6 +55,7 @@ type ResumeTarget = {
   forkCursorId?: string;
   scope: string;
   previousScopes?: readonly string[];
+  steerWorkspace?: SessionWorkspaceBinding;
 };
 type AssignmentSession = {
   requestedSessionId: string | null;
@@ -62,6 +64,7 @@ type AssignmentSession = {
   forkDeliveredFromAssignmentId: string | null;
   forkCursorId: string | null;
   scope: string;
+  steerWorkspace: string | null;
 };
 type SessionScopes = Pick<ResumeTarget, "scope" | "previousScopes">;
 type ForkMemoryCutoff = { resultCutoff: number; attemptCutoff: number; assignmentBefore: number; resultAssignmentBefore?: number };
@@ -232,7 +235,12 @@ export class Store {
 
   constructor(path: string, pushEnabled = true, preservePushEvents = false) {
     this.db = new DatabaseSync(path);
-    initializeSchema(this.db);
+    try {
+      initializeSchema(this.db);
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
     this.workspaceQueries = new WorkspaceQueries(this.db);
     this.push = new PushStore(this.db, pushEnabled, preservePushEvents);
     this.db.exec("PRAGMA busy_timeout = 50");
@@ -482,6 +490,30 @@ export class Store {
 
   projectRegistrations() {
     return readProjectRegistrations(this.db);
+  }
+
+  assistantWorkspace() {
+    const row = this.db.prepare(`SELECT cwd, directory_identity AS identity, project_id AS projectId
+      FROM assistant_workspace WHERE singleton = 1`).get() as {
+      cwd: string | null; identity: string | null; projectId: string;
+    } | undefined;
+    return row && { ...row };
+  }
+
+  initializeAssistantWorkspace(projectId: string) {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.initializeAssistantWorkspace(projectId));
+    const existing = this.assistantWorkspace();
+    if (existing) return existing.projectId === projectId;
+    if (assistantProjectIdOccupied(this.db, projectId)) return false;
+    this.db.prepare("INSERT INTO assistant_workspace (singleton, project_id) VALUES (1, ?)").run(projectId);
+    return true;
+  }
+
+  bindAssistantWorkspace(binding: ProjectDirectoryBinding) {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.bindAssistantWorkspace(binding));
+    this.db.prepare(`UPDATE assistant_workspace SET cwd = ?, directory_identity = ?
+      WHERE singleton = 1 AND cwd IS NULL AND directory_identity IS NULL`).run(binding.cwd, binding.identity);
+    return this.assistantWorkspace();
   }
 
   projectRegistration(id: string) {
@@ -1274,6 +1306,14 @@ export class Store {
     return { ...source, text: characters.slice(0, limit).join(""), truncated: characters.length > limit };
   }
 
+  hasDeliveredProjectSession(projectId: string, toolId: string, sessionId: string, scopes: SessionScopes): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM assignment_sessions s JOIN assignments a ON a.id = s.assignment_id
+      JOIN tasks t ON t.id = a.task_id
+      WHERE t.project_id = ? AND t.lifecycle <> 'deleted' AND a.tool_id = ? AND a.state = 'succeeded'
+        AND s.session_id = ? AND s.scope IN (SELECT value FROM json_each(?)) LIMIT 1`)
+      .get(projectId, toolId, sessionId, JSON.stringify(allSessionScopes(scopes))));
+  }
+
   sessionTelemetry(projectId: string, toolId: string, scope: string, sessionId: string, previousScopes?: readonly string[]) {
     const ordinary = allSessionScopes({ scope, previousScopes });
     const scopes = JSON.stringify(ordinary);
@@ -1552,11 +1592,12 @@ export class Store {
     if (resume && requestedSessionId) {
       this.db.prepare(`
         INSERT INTO assignment_sessions (assignment_id, scope, requested_session_id, resume_from_assignment_id,
-          fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id, fork_memory_cutoff)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id, fork_memory_cutoff, steer_workspace)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).run(assignmentId, resolvedForkRootId ? forkSessionScope(resume.scope) : resume.scope,
         requestedSessionId, resolvedForkRootId ? null : resume.resumeFromAssignmentId, resolvedForkRootId,
-        forkDeliveredFromId, forkCursorId, memoryCutoff ? JSON.stringify(memoryCutoff) : null);
+        forkDeliveredFromId, forkCursorId, memoryCutoff ? JSON.stringify(memoryCutoff) : null,
+        resume.steerWorkspace ? JSON.stringify(resume.steerWorkspace) : null);
     }
     const defaults = options?.review ? undefined : this.toolPreferences(projectId, toolId);
     const composerSettings = settings?.composerSettings === true;
@@ -1713,9 +1754,21 @@ export class Store {
       SELECT scope, requested_session_id AS requestedSessionId,
         resume_from_assignment_id AS resumeFromAssignmentId, fork_from_assignment_id AS forkFromAssignmentId,
         fork_delivered_from_assignment_id AS forkDeliveredFromAssignmentId,
-        fork_cursor_id AS forkCursorId
+        fork_cursor_id AS forkCursorId,
+        steer_workspace AS steerWorkspace
       FROM assignment_sessions WHERE assignment_id = ?
     `).get(id) as AssignmentSession | undefined;
+  }
+
+  verifyForkHistorySource(projectId: string, taskId: string, assignmentId: string, toolId: string,
+    sessionId: string, scopes: SessionScopes) {
+    if (this.task(taskId).projectId !== projectId) throw new RequestError(409, "分叉来源项目已变化");
+    const row = this.db.prepare(`SELECT 1 FROM assignments a
+      JOIN assignment_sessions s ON s.assignment_id = a.id JOIN results r ON r.assignment_id = a.id
+      WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ? AND s.session_id = ? AND a.state = 'succeeded'
+        AND s.scope IN (SELECT value FROM json_each(?)) AND ${ordinaryAssignment}`)
+      .get(assignmentId, taskId, toolId, sessionId, JSON.stringify(allSessionScopes(scopes)));
+    if (!row) throw new RequestError(409, "无法核对该轮的历史归属");
   }
 
   /** Locally delivered history belonging to the selected native parent session. */

@@ -215,6 +215,27 @@ test("Git origin 去凭据且 SSH/HTTPS 身份一致，只读 Git 视图不刷�
   assert.deepEqual(readFileSync(index), before.bytes);
 });
 
+test("个人助理记忆身份独立于目录是否存在和 Git origin，保持工作机本地作用域", t => {
+  const { dir, identity } = setup(t);
+  const assistant = { id: "@windrose-assistant", cwd: join(dir, "assistant"), kind: "assistant" as const };
+  const digest = createHash("sha256").update(Buffer.from([0xff])).update(assistant.id).digest("hex").slice(0, 16);
+  const expected = { key: `local~${identity.workstationUuid}~${digest}`,
+    metadata: { kind: "local", workstationUuid: identity.workstationUuid, projectId: assistant.id } };
+  assert.deepEqual(getProjectIdentity(assistant, identity.workstationUuid), expected);
+  mkdirSync(assistant.cwd);
+  const sameId = { id: assistant.id, cwd: assistant.cwd };
+  const ordinaryDigest = createHash("sha256").update(sameId.id).digest("hex").slice(0, 16);
+  const ordinaryKey = `local~${identity.workstationUuid}~${ordinaryDigest}`;
+  assert.equal(getProjectIdentity(sameId, identity.workstationUuid).key, ordinaryKey);
+  assert.notEqual(expected.key, ordinaryKey);
+  assert.equal(readGit(assistant.cwd, ["init"]).status, 0);
+  assert.equal(readGit(assistant.cwd, ["remote", "add", "origin", "https://github.com/owner/repository.git"]).status, 0);
+  assert.deepEqual(getProjectIdentity(assistant, identity.workstationUuid), expected);
+  const project = { id: "ordinary", cwd: assistant.cwd };
+  assert.equal(getProjectIdentity(project, identity.workstationUuid).metadata.kind, "git");
+  assert.notEqual(getProjectIdentity(assistant, randomUUID()).key, expected.key);
+});
+
 test("含歧义的 SSH origin 不共享记忆，历史碰撞目录原样保留", t => {
   const { project, identity, open, input, put } = setup(t);
   for (const origin of ["alice@internal:repo.git", "bob@internal:repo.git", "alice@internal:/repo.git",

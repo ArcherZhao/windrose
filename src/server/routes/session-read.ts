@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { collectSessionForkPoints, openSessionReader, type SessionReader, type SessionUpdateEvent } from "../../tools/adapter.ts";
+import type { ToolWorkspace } from "../../tools/tool-workspace.ts";
 import { ToolFailure } from "../../tools/tool-failure.ts";
 import { sessionDirectory, sessionScopes } from "../dispatch-session.ts";
 import type { ProjectCatalog } from "../project-management.ts";
@@ -14,8 +15,11 @@ type Page = {
   readerId: string; revision: number; mode: "replace" | "append"; events: ReadEvent[];
   hasCursor: boolean; truncated: boolean; syncedAt: string;
 };
+type ForkLookup = { taskId: string; assignmentId: string };
 type Reader = {
   id: string; access: object; projectId: string; toolId: string; sessionId: string; scope: string;
+  lookup?: ForkLookup;
+  workspace: ToolWorkspace;
   lifetime: AbortController; handle: Promise<SessionReader>; timeout?: NodeJS.Timeout;
   revision: number; cursor?: string; snapshot: ReadEvent[]; last?: Page; pending?: Promise<Page>;
 };
@@ -101,35 +105,31 @@ export function registerSessionReaders(app: FastifyInstance, options: Options) {
     return done;
   }
 
-  function target(projectId: string, toolId: string) {
+  function target(projectId: string, toolId: string, sessionId: string, lookup?: ForkLookup) {
     const project = projects.requireActive(projectId);
+    if (project.kind === "assistant" && !lookup) throw new RequestError(400, "个人助理不支持跟看外部会话");
     const tool = requireTool(toolId);
     const directory = sessionDirectory(project);
-    return { tool, directory, scopes: sessionScopes(project, tool, directory) };
+    const scopes = sessionScopes(project, tool, directory);
+    if (lookup) store.verifyForkHistorySource(projectId, lookup.taskId, lookup.assignmentId, toolId, sessionId, scopes);
+    return { tool, directory, scopes };
   }
 
   function verify(entry: Reader, request: FastifyRequest) {
-    let matches = false;
     try {
-      matches = !entry.lifetime.signal.aborted && entry.access === access(request) &&
-        target(entry.projectId, entry.toolId).scopes.scope === entry.scope;
+      if (!entry.lifetime.signal.aborted && entry.access === access(request)) {
+        const { scopes } = target(entry.projectId, entry.toolId, entry.sessionId, entry.lookup);
+        entry.workspace.check();
+        if (scopes.scope === entry.scope) return scopes;
+      }
     } catch (error) {
-      if (!(error instanceof RequestError)) throw error;
+      if (!(error instanceof RequestError || error instanceof ToolFailure)) throw error;
     }
-    if (!matches) {
-      void close(entry);
-      throw new RequestError(403, "只读会话的访问范围已变化");
-    }
+    void close(entry);
+    throw new RequestError(403, "只读会话的访问范围已变化");
   }
 
-  function recheckPoints(entry: Reader, taskId: string, assignmentId: string, frames: SessionUpdateEvent[]) {
-    if (store.task(taskId).projectId !== entry.projectId) throw new RequestError(409, "分叉来源项目已变化");
-    const { scopes } = target(entry.projectId, entry.toolId);
-    return store.reconcileForkHistory(taskId, entry.toolId, entry.sessionId, scopes,
-      collectSessionForkPoints(frames, entry.sessionId), false, assignmentId);
-  }
-
-  async function read(entry: Reader, request: FastifyRequest, lookup?: { taskId: string; assignmentId: string }): Promise<Page> {
+  async function read(entry: Reader, request: FastifyRequest): Promise<Page> {
     const handle = await entry.handle;
     verify(entry, request);
     let replace = !entry.cursor;
@@ -140,10 +140,12 @@ export function registerSessionReaders(app: FastifyInstance, options: Options) {
       replace = true;
       batch = await handle.read();
     }
-    verify(entry, request);
+    const scopes = verify(entry, request);
     const revision = entry.revision + 1;
-    const next = renderReadBatch(batch.events, entry.sessionId, revision, replace ? [] : entry.snapshot);
-    const forkPoints = lookup && recheckPoints(entry, lookup.taskId, lookup.assignmentId, batch.events);
+    const lookup = entry.lookup;
+    const next = renderReadBatch(lookup ? [] : batch.events, entry.sessionId, revision, replace ? [] : entry.snapshot);
+    const forkPoints = lookup && store.reconcileForkHistory(lookup.taskId, entry.toolId, entry.sessionId, scopes,
+      collectSessionForkPoints(batch.events, entry.sessionId), false, lookup.assignmentId);
     replace ||= next.truncated;
     const page: Page = {
       readerId: entry.id, revision, syncedAt: new Date().toISOString(), mode: replace ? "replace" : "append",
@@ -177,25 +179,26 @@ export function registerSessionReaders(app: FastifyInstance, options: Options) {
     const owner = authorize(request);
     const input = body(request);
     let entry: Reader;
-    let lookup: { taskId: string; assignmentId: string } | undefined;
     if (input.readerId === undefined) {
       const projectId = text(input.projectId, "projectId", 128);
       const toolId = text(input.toolId, "toolId", 128);
       const sessionId = text(input.sessionId, "sessionId", 1024);
+      let lookup: ForkLookup | undefined;
       if (input.taskId !== undefined || input.assignmentId !== undefined) {
         lookup = { taskId: text(input.taskId, "taskId", 128), assignmentId: text(input.assignmentId, "assignmentId", 128) };
       }
       if (readers.size + closing.size >= 4) throw new RequestError(429, "当前跟看会话太多，请稍后重试");
-      const { tool, directory, scopes } = target(projectId, toolId);
+      const { tool, directory, scopes } = target(projectId, toolId, sessionId, lookup);
       const lifetime = new AbortController();
-      entry = { id: randomUUID(), projectId, toolId, sessionId, scope: scopes.scope, access: owner, lifetime,
+      const workspace = projects.toolWorkspace(projectId);
+      entry = { workspace, id: randomUUID(), projectId, toolId, sessionId, scope: scopes.scope, lookup, access: owner, lifetime,
         revision: 0, snapshot: [], handle: openReader(tool, {
-          toolId, ...directory, sessionId, timeoutMs: options.timeoutMs, signal: lifetime.signal,
+          toolId, ...directory, workspace, sessionId, timeoutMs: options.timeoutMs, signal: lifetime.signal,
         }) };
       readers.set(entry.id, entry);
     } else {
       const found = readers.get(text(input.readerId, "readerId", 64));
-      if (!found || found.access !== owner) throw new RequestError(410, "只读连接已过期");
+      if (!found || found.access !== owner || found.lookup) throw new RequestError(410, "只读连接已过期");
       entry = found;
       const revision = input.revision;
       if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 || revision > entry.revision) {
@@ -209,7 +212,7 @@ export function registerSessionReaders(app: FastifyInstance, options: Options) {
     if (entry.pending) return entry.pending;
     clearTimeout(entry.timeout);
     // Share the classified result (including errors) between concurrent requests.
-    const pending = read(entry, request, lookup).catch(async error => {
+    const pending = read(entry, request).catch(async error => {
       await close(entry);
       if (error instanceof RequestError) throw error;
       const reason = error?.data?.reason;
@@ -227,7 +230,7 @@ export function registerSessionReaders(app: FastifyInstance, options: Options) {
       return await pending;
     } finally {
       entry.pending = undefined;
-      if (lookup) await close(entry);
+      if (entry.lookup) await close(entry);
       else if (readers.has(entry.id)) entry.timeout = setTimeout(() => void close(entry), 30_000).unref();
     }
   });

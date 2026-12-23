@@ -141,6 +141,8 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   }, [open]);
   const groups = new Map();
   const pinnedRows = new Map();
+  const assistant = bootstrap?.assistant;
+  if (assistant && !overviewTasks) groups.set(assistant.id, []);
   const workstationKey = workstation.storageKey("");
   const summariesMatch = pinnedSummaries?.uuid === bootstrap?.workstationUuid;
   const summaries = summariesMatch ? pinnedSummaries : undefined;
@@ -187,7 +189,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
       </div>
       <div className="sidebar-actions">
         <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
-          onClick={event => followLink(event, onNewTask)}
+          onClick={event => followLink(event, () => onNewTask())}
           aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage ? "page" : undefined}>
           <Plus size={16} aria-hidden="true" />新任务<kbd aria-hidden="true">{shortcutLabel(shortcuts.newTask)}</kbd>
         </a>
@@ -228,12 +230,15 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">
-          {bootstrap && !groups.size && !pinnedRows.size && <p className="muted sidebar-empty">
+          {bootstrap && ![...groups.values()].some(rows => rows.length) && !pinnedRows.size && (!assistant || taskSearch) && <p className="muted sidebar-empty">
             {taskSearch ? "没有匹配的任务" : "暂无任务"}
           </p>}
           <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
           {[...groups].map(([id, rows]) => <section className="task-group" key={id}>
-            <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small></h2>
+            <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small>
+              {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${projectNames.get(id) ?? id}新建任务`}
+                onClick={() => onNewTask(id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
+            </h2>
             {rows}
           </section>)}
         </nav>}

@@ -55,7 +55,7 @@ function executionDuration(ms) {
 export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed, bodyRead,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
-  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
+  reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, reviewIsAssistant, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
   accountAlert, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
@@ -78,7 +78,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
     {succeeded && typeof item.result.text === "string" && <ReplyAction icon={Copy} label="复制结果" text="复制"
       onClick={() => onCopyText(item.result.text, "已复制结果。")} />}
     {reviewEnabled && succeeded && !item.review &&
-      <ManualReview projectId={reviewProjectId} workstationUuid={workstationUuid}
+      <ManualReview key={JSON.stringify([workstationUuid, reviewProjectId, reviewIsAssistant])}
+        projectId={reviewProjectId} isAssistant={reviewIsAssistant} workstationUuid={workstationUuid}
         defaults={reviewDefaults} tools={reviewTools} preference={reviewPreference} item={item}
         disabled={busy || dispatchUnavailable} send={reviewSubmit} />}
     {usage}

@@ -1,4 +1,5 @@
 import { readForkPoints } from "./session-read.jsx";
+import { dispatchTargets, projectDraftKey, sameTargetKind } from "./dispatch-targets.js";
 import { ExternalHandoffDialog } from "./external-handoff.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ArrowDown from "lucide-react/icons/arrow-down";
@@ -326,18 +327,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     window.addEventListener("storage", syncPreferences);
     return () => window.removeEventListener("storage", syncPreferences);
   }, [reviewPreferencePrefix]);
-  function reviewPreferenceKey(projectId) {
+  function reviewPreferenceKey(projectId, isAssistant) {
     if (!bootstrap?.workstationUuid || !projectId) return;
-    return reviewPreferencePrefix + JSON.stringify([bootstrap.workstationUuid, projectId]);
+    return reviewPreferencePrefix + JSON.stringify([bootstrap.workstationUuid, projectId, ...(isAssistant ? ["assistant"] : [])]);
   }
-  function getReviewPreference(projectId) {
-    const key = reviewPreferenceKey(projectId);
+  function getReviewPreference(projectId, isAssistant) {
+    const key = reviewPreferenceKey(projectId, isAssistant);
     if (!key) return;
     if (reviewPreferences.has(key)) return reviewPreferences.get(key);
     return readReviewPreference(key);
   }
-  function onReviewPreference(projectId, value) {
-    const key = reviewPreferenceKey(projectId);
+  function onReviewPreference(projectId, isAssistant, value) {
+    const key = reviewPreferenceKey(projectId, isAssistant);
     if (!key) return;
     setReviewPreferences(current => new Map(current).set(key, value));
     try {
@@ -383,7 +384,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const { selectionFor, clearSelection } = selectionStore;
   const taskMissing = taskError?.taskId === taskId && taskError.missing === true;
   const task = !taskMissing && !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
-  const taskReviewPreference = getReviewPreference(task?.projectId);
   const taskArchived = task?.lifecycle === "archived";
   const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
   const storedTaskRecovery = dispatchRecoveries.get(taskDraftKey);
@@ -393,7 +393,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const chosenSessionMode = taskRecovery?.sessionMode ?? sessionMode ?? "recent";
   const automatic = chosenSessionMode === "recent" && (taskRecovery
     ? !taskRecovery.source?.resultId && !taskRecovery.source?.forkFromAssignmentId : !transientSource?.explicit);
-  const project = task && bootstrap?.projects.find(item => item.id === task.projectId);
+  const project = task && dispatchTargets(bootstrap).find(item => item.id === task.projectId);
+  const taskReviewPreference = getReviewPreference(task?.projectId, project?.kind === "assistant");
   const availableResumeTools = bootstrap?.taskToolIndex.availableToolIds ?? emptyAvailableToolIds;
   const canResumeInProject = !taskArchived && Boolean(project && !project.archived && !project.directoryUnavailable);
   const resumeAvailability = task && bootstrap ? JSON.stringify([Boolean(project), Boolean(project?.archived),
@@ -900,7 +901,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   async function recoverDispatch(command, id, projectId, source, {
     fromFailed = false, fromUnconfirmed = false, reselectMaterial = false, handoff = false, unconfirmedFork = false, origin,
   } = {}) {
-    const key = JSON.stringify(id ? ["task", id] : ["project", projectId]);
+    const key = id ? JSON.stringify(["task", id]) : projectDraftKey(projectId, bootstrap?.workstationUuid,
+      command.input.kind === "assistant");
     const recoveryDraftKey = id && source?.cursorId ? forkPointDraftKey(id, source) : key;
     if (!await restoreDraft(command, recoveryDraftKey, { source }) || (origin && !originStillOpen(origin))) return;
     const switchingTask = currentTaskId.current !== id;
@@ -930,7 +932,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         ["preview-stale", "identity-changed"].includes(command.contextRecovery),
       sessionMode, sessionId: "",
     }));
-    if (!id) setRecoveryProject({ id: projectId });
+    if (!id) setRecoveryProject({ id: projectId, kind: command.input.kind });
     if (switchingTask) focusTaskComposer.current = true;
     else focusComposer();
     setMessage(unconfirmedFork ? "已取回分叉草稿。原派发的受理状态仍未确认。"
@@ -997,8 +999,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     setDispatchNotice(text ? { text, pendingKey, tone, preferences } : null);
   }
 
-  function reportPreferenceFailure(text, toolId, projectId, origin) {
-    if (toolsPage && originStillOpen(origin)) setMessage(text, { preferences: { toolId: decodeURIComponent(toolId), projectId } });
+  function reportPreferenceFailure(text, toolId, projectId, origin, kind) {
+    if (toolsPage && originStillOpen(origin)) setMessage(text, { preferences: { toolId: decodeURIComponent(toolId), projectId, kind } });
     else if (originStillOpen(origin)) setMessage(text);
     else notifyError(`保存工具默认设置失败。${text}`);
   }
@@ -1185,7 +1187,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   const assignmentStopping = bootstrap?.assignmentStopping === true;
-  const projects = bootstrap?.projects ?? [];
+  const projects = dispatchTargets(bootstrap);
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? () => setProjectManagerOpen(true) : undefined;
@@ -1431,7 +1433,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     <section className="composer" id="dispatch"
       aria-label={dispatchForkId ? "分叉续聊" : selectedResult ? "交接结果"
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
-      <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
+      <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools} assistantConflict={bootstrap?.assistantConflict === true}
         feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
         composerSettings={bootstrap?.capabilities?.composerSettings === true}
         reviewRevision={bootstrap?.capabilities?.reviewRevision === true} onRemoveRevision={removeRevision}
@@ -1500,7 +1502,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     reviewEnabled={bootstrap?.capabilities?.independentReview === true}
     reviewDefaults={bootstrap?.reviewDefaults} reviewTools={tools} reviewSource={reviewSource}
     reviewPreference={taskReviewPreference} reviewReasonDrafts={reviewReasonDrafts}
-    reviewProjectId={task.projectId} workstationUuid={bootstrap?.workstationUuid}
+    reviewProjectId={task.projectId} reviewIsAssistant={project?.kind === "assistant"} workstationUuid={bootstrap?.workstationUuid}
     reviewSubmit={(id, operation, input, label, onPending) =>
       submit(`/api/tasks/${encodeURIComponent(taskId)}/assignments/${encodeURIComponent(id)}/${operation}`,
         input, label, undefined, undefined, onPending)}
@@ -1638,7 +1640,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview}
-        onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
+        onNewTask={(id, kind) => onNewTask(id ?? (bootstrap?.assistant ? undefined : projectId), kind)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
         commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
         historyTitle={historyTitle}
         pending={pending} overviewTasks={overviewTasks} taskPins={taskPins}
@@ -1722,7 +1724,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         <MessageScroller.Root className="workspace-message-root">
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
           <div className={`conversation${toolsPage || memoryPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
-            {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
+            {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))}
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
@@ -1730,8 +1732,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
               unlimitedExecution={assignmentStopping}
               submit={submit} saveFailure={preferencesFailure} busy={disableForms}
-              onDismissSaveFailure={({ toolId, projectId }) => setDispatchNotice(current =>
-                current?.preferences?.toolId === toolId && current.preferences.projectId === projectId ? null : current)}
+              onDismissSaveFailure={({ toolId, projectId, kind }) => setDispatchNotice(current =>
+                current?.preferences?.toolId === toolId && current.preferences.projectId === projectId &&
+                  sameTargetKind(current.preferences, kind) ? null : current)}
               reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />
               : task ? <section className="assignments" aria-label="派发记录">
               {selectedId && graphVisible ? <CollaborationHeading {...graphProps} composerLabel={composerLabel}

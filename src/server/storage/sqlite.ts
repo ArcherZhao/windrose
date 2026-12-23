@@ -17,11 +17,25 @@ const createProjectRegistrations = `
   );
 `;
 
+export function assistantProjectIdOccupied(db: DatabaseSync, projectId: string) {
+  return db.prepare(`SELECT 1 FROM project_registrations WHERE id = $id
+    UNION ALL SELECT 1 FROM tasks WHERE project_id = $id
+    UNION ALL SELECT 1 FROM tool_preferences WHERE project_id = $id
+    UNION ALL SELECT 1 FROM recent_composer_settings WHERE project_id = $id
+    UNION ALL SELECT 1 FROM input_images WHERE project_id = $id
+    LIMIT 1`).get({ $id: projectId }) !== undefined;
+}
+
 export function initializeSchema(db: DatabaseSync) {
+  // Only the current layout guarantees that every binding names its owner.
+  db.exec("PRAGMA busy_timeout = 3000");
+  const workspace = db.prepare("PRAGMA table_info(assistant_workspace)").all();
+  if (workspace.length && !workspace.some(column => column.name === "project_id" && column.notnull === 1)) {
+    throw new Error("不支持旧版个人助理表。请保留原数据库，使用新的 databasePath 新建独立开发库。");
+  }
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 3000;
 
     CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
@@ -91,6 +105,7 @@ export function initializeSchema(db: DatabaseSync) {
       resume_from_assignment_id TEXT REFERENCES assignments(id),
       fork_from_assignment_id TEXT REFERENCES assignments(id),
       fork_delivered_from_assignment_id TEXT REFERENCES assignments(id),
+      steer_workspace TEXT,
       session_id TEXT
     );
     CREATE INDEX IF NOT EXISTS assignment_sessions_lookup ON assignment_sessions(session_id, scope)
@@ -133,6 +148,12 @@ export function initializeSchema(db: DatabaseSync) {
       PRIMARY KEY (project_id, tool_id)
     );
     ${createProjectRegistrations}
+    CREATE TABLE IF NOT EXISTS assistant_workspace (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      cwd TEXT, directory_identity TEXT,
+      project_id TEXT NOT NULL,
+      CHECK ((cwd IS NULL) = (directory_identity IS NULL))
+    );
     CREATE TABLE IF NOT EXISTS input_images (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
       name TEXT NOT NULL, mime_type TEXT NOT NULL, byte_length INTEGER NOT NULL,
@@ -312,6 +333,9 @@ export function initializeSchema(db: DatabaseSync) {
     }
     if (!sessions.some(column => column.name === "fork_cursor_id")) {
       db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_cursor_id TEXT");
+    }
+    if (!sessions.some(column => column.name === "steer_workspace")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN steer_workspace TEXT");
     }
     db.exec(`
       CREATE INDEX IF NOT EXISTS assignment_sessions_fork_source ON assignment_sessions(fork_from_assignment_id)

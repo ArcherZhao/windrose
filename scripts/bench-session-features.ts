@@ -12,6 +12,7 @@ const root = resolve(process.argv[2] ?? ".");
 const load = (path: string) => import(pathToFileURL(resolve(root, path)).href);
 const { Store } = await load("src/server/store.ts");
 const { liveSnapshot } = await load("src/server/dispatch-runtime.ts");
+const { standaloneWorkspace } = await load("src/tools/tool-workspace.ts");
 const { openSessionReader, runTool } = await load("src/tools/adapter.ts");
 const { reconcileDispatchFeedback } = await load("web/src/dispatch-feedback-state.js");
 const oldCallbacks = !readFileSync(resolve(root, "src/server/dispatch-runtime.ts"), "utf8").includes("collectForkPoints:");
@@ -63,7 +64,7 @@ async function heap() {
   return process.memoryUsage().heapUsed / 1048576;
 }
 async function memory(v:number) {
-  const reader=await openSessionReader(tool(v,1024),{cwd:tmpdir(),sessionId:"bench",timeoutMs:15000});
+  const reader=await openSessionReader(tool(v,1024),{cwd:tmpdir(),workspace:standaloneWorkspace(tmpdir()),sessionId:"bench",timeoutMs:15000});
   let cursor: string | undefined;
   async function batch() {
     const r=await reader.read(cursor);
@@ -81,7 +82,7 @@ async function memory(v:number) {
 
 async function cursors(n:number) {
   const start=performance.now();
-  const r=await runTool(tool(1,n),{cwd:tmpdir(),prompt:"bench",timeoutMs:30000,
+  const r=await runTool(tool(1,n),{cwd:tmpdir(),workspace:standaloneWorkspace(tmpdir()),prompt:"bench",timeoutMs:30000,
     ...(oldCallbacks?{onCursor:()=>{},onForkPoints:()=>{}}:{collectForkPoints:true})});
   const elapsed=round(performance.now()-start);
   assert.equal(r.forkPoints.length,n);

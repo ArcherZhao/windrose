@@ -12,6 +12,7 @@ import {
   type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary,
   type SessionNoticeSummary, type SubagentSnapshot, type SteerResult, type ToolActivity, type ToolFailureStage, type ToolStage,
 } from "../tools/adapter.ts";
+import type { SessionWorkspaceBinding, ToolWorkspace } from "../tools/tool-workspace.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
@@ -86,6 +87,7 @@ export type LiveDispatch = {
   lastMessageIndex?: Partial<Record<"text" | "thought", number>>;
   messageEditsOmitted?: boolean;
   stopRequested?: true;
+  workspace?: ToolWorkspace;
   turnHandle?: ActiveTurnHandle;
   steerInFlight?: Promise<unknown>;
   steerOutcomes?: Map<string, { digest: string; result: SteerResult; liveAppended?: true }>;
@@ -551,7 +553,7 @@ export function createDispatchRuntime({
   onSettled?: (taskId: string, unconfirmed?: boolean) => void;
   memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
   isPrivateReviewPath?: PrivatePathCheck;
-  onToolCommands?: (projectId: string, toolId: string, commands: AvailableCommandSummary[]) => void;
+  onToolCommands?: (projectId: string, workspace: ToolWorkspace, toolId: string, commands: AvailableCommandSummary[]) => void;
   onToolAccountStatus?: (toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus }) => void;
 }) {
   const live = new Map<string, LiveDispatch>();
@@ -720,15 +722,28 @@ export function createDispatchRuntime({
       reviewDirectories = reviewWorkspace?.additional.map(({ cwd }) => cwd);
       const task = store.task(assignment.taskId);
       const project = projects.requireActive(task.projectId);
-      const checkReviewPrimary = () => {
-        if (reviewWorkspace && JSON.stringify(projectDirectoryBinding(project.cwd)) !== JSON.stringify(reviewWorkspace.primary)) {
+      const session = store.assignmentSession(assignmentId);
+      const steerWorkspace = session?.steerWorkspace ? JSON.parse(session.steerWorkspace) as SessionWorkspaceBinding : undefined;
+      const steerWorkspaceChanged = "自动续排的项目目录已变更，请重新发起任务";
+      const checkWorkspace = (active: typeof project, readBinding = projectDirectoryBinding) => {
+        if (reviewWorkspace && JSON.stringify(readBinding(active.cwd)) !== JSON.stringify(reviewWorkspace.primary)) {
           throw new ToolFailure(reviewWorkspaceChanged);
         }
+        if (steerWorkspace && (
+          JSON.stringify(readBinding(active.cwd)) !== JSON.stringify(steerWorkspace.primary) ||
+          (steerWorkspace.additional.length &&
+            JSON.stringify((active.additionalDirectories ?? []).map(path => readBinding(path))) !== JSON.stringify(steerWorkspace.additional))
+        )) throw new ToolFailure(steerWorkspaceChanged);
       };
+      const workspace = current.workspace = projects.toolWorkspace(project.id, undefined, checkWorkspace);
+      if (steerWorkspace) workspace.check();
       const readAdditionalDirectories = async () => {
         const current = await projects.additionalDirectoriesForSession(project.id);
         if (reviewWorkspace && JSON.stringify(current.bindings) !== JSON.stringify(reviewWorkspace.additional)) {
           throw new ToolFailure(reviewWorkspaceChanged);
+        }
+        if (steerWorkspace && JSON.stringify(current.bindings) !== JSON.stringify(steerWorkspace.additional)) {
+          throw new ToolFailure(steerWorkspaceChanged);
         }
         return current;
       };
@@ -740,7 +755,6 @@ export function createDispatchRuntime({
       }
       const scopes = sessionScopes(project, tool);
       scope = scopes.scope;
-      const session = store.assignmentSession(assignmentId);
       const { timeoutMs, collectDiffs: requestedDiffs, ...storedSettings } = store.assignmentSettings(assignmentId) ?? {};
       collectDiffs = requestedDiffs === true && tool.id === "codex";
       const forkRoot = session?.forkFromAssignmentId;
@@ -793,7 +807,7 @@ export function createDispatchRuntime({
       if (reviewing) {
         verifyReviewWorkspace = async () => {
           if (reviewDirectories?.length) (await readAdditionalDirectories()).assertCurrent();
-          checkReviewPrimary();
+          checkWorkspace(project);
         };
         await verifyReviewWorkspace();
         fingerprintCwd = project.cwd;
@@ -817,14 +831,18 @@ export function createDispatchRuntime({
           reportChange();
         },
         cwd: project.cwd, previousCwd: project.previousCwd,
+        workspace,
         executionToken,
         additionalDirectories: readAdditionalDirectories,
-        ...(reviewing && { onSessionWorkspace: (directories: readonly string[]) => {
-          checkReviewPrimary();
-          if (JSON.stringify(directories) !== JSON.stringify(reviewDirectories ?? [])) {
+        onSessionWorkspace: directories => {
+          // ACP tools without additional-directory support skip readAdditionalDirectories.
+          if (reviewing && JSON.stringify(directories) !== JSON.stringify(reviewDirectories ?? [])) {
             throw new ToolFailure(reviewWorkspaceChanged);
           }
-        } }),
+          if (steerWorkspace && JSON.stringify(directories) !== JSON.stringify(steerWorkspace.additional.map(({ cwd }) => cwd))) {
+            throw new ToolFailure(steerWorkspaceChanged);
+          }
+        },
         prompt: context?.compiledPrompt ?? (resume ? assignment.instruction : store.prompt(assignment, task.objective)),
         resume,
         ...(fork ? { fork } : {}),
@@ -1005,6 +1023,7 @@ export function createDispatchRuntime({
         },
         onSessionInfo: ({ title }) => {
           if (!accepting || !title) return;
+          try { workspace.check(); } catch { return; }
           try {
             if (store.setAutoTaskTitle(assignment.taskId, title)) notifyTaskEvent(assignment.taskId);
           } catch (error) {
@@ -1013,7 +1032,8 @@ export function createDispatchRuntime({
         },
         onAvailableCommands: commands => {
           if (!accepting) return;
-          onToolCommands?.(project.id, tool.id, commands);
+          try { workspace.check(); } catch { return; }
+          onToolCommands?.(project.id, workspace, tool.id, commands);
         },
         onNotice: notice => {
           if (!accepting) return;

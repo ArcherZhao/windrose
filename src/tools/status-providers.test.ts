@@ -1,17 +1,18 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { readProviderStatus, type StatusSection } from "./status-providers.ts";
+import { standaloneWorkspace } from "./tool-workspace.ts";
 
 function value(result: StatusSection | undefined, label: string) {
   return result?.metrics.find(metric => metric.label === label)?.value;
 }
 
 test("Codex 额度和活动按来源采集，账户标识及原生配置秘密不会返回", async () => {
-  const cwd = mkdtempSync(join(tmpdir(), "windrose-codex-status-"));
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "windrose-codex-status-")));
   try {
     const command = join(cwd, "codex.mjs");
     writeFileSync(command, `#!${process.execPath}
@@ -82,7 +83,7 @@ await import(pathToFileURL(${JSON.stringify(command)}).href);
     const tool = { id: "codex", command: adapter, args: [], privateEnvKeys: ["WINDROSE_TEST_PROVIDER_KEY"], env: {
       ...baseEnv, CODEX_PATH: command,
     } };
-    const result = await readProviderStatus(tool, cwd);
+    const result = await readProviderStatus(tool, standaloneWorkspace(cwd));
     assert.equal(result.length, 4);
     assert.equal(value(result[0], "认证方式"), "chatgpt");
     assert.equal(value(result[1], "codex · 主窗口剩余 %"), 40);
@@ -92,11 +93,11 @@ await import(pathToFileURL(${JSON.stringify(command)}).href);
     assert.doesNotMatch(JSON.stringify(result), /private-|person@|personal/);
     assert.ok(result.every(section => Number.isFinite(Date.parse(section.checkedAt ?? ""))));
 
-    const viaNestedCli = await readProviderStatus({ ...tool, env: baseEnv }, cwd);
+    const viaNestedCli = await readProviderStatus({ ...tool, env: baseEnv }, standaloneWorkspace(cwd));
     assert.equal(value(viaNestedCli[0], "认证方式"), "chatgpt");
     assert.equal(value(viaNestedCli[1], "codex · 主窗口剩余 %"), 40);
 
-    const switched = await readProviderStatus({ ...tool, env: { ...tool.env, WINDROSE_TEST_ACCOUNT_SWITCHED: "1" } }, cwd);
+    const switched = await readProviderStatus({ ...tool, env: { ...tool.env, WINDROSE_TEST_ACCOUNT_SWITCHED: "1" } }, standaloneWorkspace(cwd));
     assert.equal(value(switched[0], "套餐"), "plus");
     assert.equal(switched[1].state, "failed");
     assert.deepEqual(switched[1].metrics, []);
@@ -142,7 +143,7 @@ fi
     } finally {
       db.close();
     }
-    const result = await readProviderStatus({ id: "hermes", command: adapter, args: [], env: { HERMES_HOME: cwd } }, cwd);
+    const result = await readProviderStatus({ id: "hermes", command: adapter, args: [], env: { HERMES_HOME: cwd } }, standaloneWorkspace(cwd));
     assert.equal(value(result[0], "Current · 剩余 %"), 75);
     assert.equal(value(result[1], "运行状态"), "由系统监督运行");
     assert.equal(value(result[2], "输入 token"), 300);
@@ -158,9 +159,16 @@ fi
 test("无法确定原生工具及账户时保持未接入，不回退到其他账户", async () => {
   const cwd = process.cwd();
   const codex = { id: "codex", command: process.execPath, args: [] };
-  assert.equal((await readProviderStatus(codex, cwd))[0].state, "unsupported");
+  assert.equal((await readProviderStatus(codex, standaloneWorkspace(cwd)))[0].state, "unsupported");
   const deepseek = { id: "deepseek", command: "missing", args: ["--profile", "acp"] };
-  const statuses = await readProviderStatus(deepseek, cwd);
+  const statuses = await readProviderStatus(deepseek, standaloneWorkspace(cwd));
   assert.equal(statuses[0].state, "unavailable");
   assert.equal(statuses.find(status => status.title === "DeepSeek Harness 账户钱包")?.state, "unsupported");
+});
+
+test("原生探测拒绝缺失目录上下文或裸路径", async () => {
+  const tool = { id: "codex", command: process.execPath, args: [] };
+  for (const invalid of [undefined, process.cwd()]) {
+    await assert.rejects(readProviderStatus(tool, invalid as never), /目录上下文无效/);
+  }
 });
