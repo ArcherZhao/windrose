@@ -1400,6 +1400,7 @@ export class Store {
       throw new RequestError(400, "选段需要来源结果，并使用新会话交接");
     }
     if (options?.material && (!sourceResultId || resume)) throw new RequestError(400, "固定材料需要来源结果与新会话交接");
+    let sourceText: string | undefined;
     if (sourceResultId) {
       const row = this.db.prepare(`
         SELECT ${sourceRange || options?.material ? "r.text" : "1"} FROM results r JOIN assignments a ON a.id = r.assignment_id
@@ -1409,7 +1410,8 @@ export class Store {
         if (options?.material?.candidateIds?.length) throw new RequestError(404, "找不到可引用的来源结果");
         throw new RequestError(400, "来源结果必须是本任务已发布的成功答复");
       }
-      if (sourceRange && !isValidSourceRange(String(row.text), sourceRange)) {
+      if (sourceRange || options?.material) sourceText = String(row.text);
+      if (sourceRange && !isValidSourceRange(sourceText!, sourceRange)) {
         throw new RequestError(400, "选段范围无效，请重新选择来源文字");
       }
       if (options?.material) {
@@ -1417,7 +1419,7 @@ export class Store {
         if (Buffer.byteLength(material.text) > handoffMaterialByteLimit) {
           throw new RequestError(400, "固定材料超出 32 KiB，请缩小选择范围");
         }
-        const prompt = formatHandoffPrompt(objective, handoffSourceText(String(row.text), sourceRange), instruction, material.text);
+        const prompt = formatHandoffPrompt(objective, handoffSourceText(sourceText!, sourceRange), instruction, material.text);
         if (Buffer.byteLength(prompt) > handoffPromptByteLimit) {
           throw new RequestError(400, "交接正文超出 128 KiB，请缩小引用范围");
         }
@@ -1439,8 +1441,12 @@ export class Store {
     let revisionQuoteKind: "full" | "source" | undefined;
     if (options?.revision) {
       const { revisionOfReviewId, revisionQuoteRange } = options.revision;
+      // The same-task handoff already validates the source result and range.
+      // Compare the review text only for a literal quote in a resumed session.
+      const quotedReview = resume && revisionQuoteRange && isValidSourceRange(instruction, revisionQuoteRange)
+        ? instruction.slice(revisionQuoteRange.start, revisionQuoteRange.end) : undefined;
       const reviewed = this.db.prepare(`
-        SELECT review_result.id AS resultId, review_result.text AS text,
+        SELECT review_result.id AS resultId, ${quotedReview !== undefined ? "review_result.text AS text," : ""}
           original.id AS originalId, original.tool_id AS toolId, original_session.session_id AS sessionId
         FROM assignment_reviews ar
         JOIN assignments review ON review.id = ar.assignment_id AND review.task_id = ?
@@ -1449,7 +1455,7 @@ export class Store {
         JOIN results original_result ON original_result.id = ar.source_result_id AND original_result.assignment_id = original.id
         LEFT JOIN assignment_sessions original_session ON original_session.assignment_id = original.id
         WHERE review.id = ? AND review.state = 'succeeded' AND original.state = 'succeeded'
-      `).get(taskId, revisionOfReviewId) as { resultId: string; text: string; originalId: string; toolId: string; sessionId: string | null } | undefined;
+      `).get(taskId, revisionOfReviewId) as { resultId: string; text?: string; originalId: string; toolId: string; sessionId: string | null } | undefined;
       if (!reviewed || options.review || options.newTask || options.externalHandoff || resume?.forkFromAssignmentId ||
         (resume ? resume.resumeFromAssignmentId !== reviewed.originalId || reviewed.toolId !== toolId ||
           !reviewed.sessionId || requestedSessionId !== reviewed.sessionId
@@ -1457,9 +1463,8 @@ export class Store {
         throw new RequestError(400, "审稿修订来源无效，请核对原交付或移除审稿关联", "REVISION_SOURCE_INVALID");
       }
       const complete = resume
-        ? !!revisionQuoteRange && isValidSourceRange(instruction, revisionQuoteRange) &&
-          instruction.slice(revisionQuoteRange.start, revisionQuoteRange.end) === reviewed.text
-        : handoffSourceText(reviewed.text, sourceRange) === reviewed.text;
+        ? quotedReview !== undefined && quotedReview === reviewed.text
+        : !sourceRange || sourceRange.start === 0 && sourceRange.end === sourceText!.length;
       revisionQuoteKind = complete ? "full" : "source";
     }
     let forkRootId: string | null = null;
@@ -1508,10 +1513,10 @@ export class Store {
     let compiled: CompiledContext | undefined;
     if (options?.freezeContext) {
       const mode = options.review ? "review" : (forkRootId || forkCursorId) ? "fork" : requestedSessionId ? "resume" : sourceResultId || externalHandoff ? "handoff" : "new";
-      const prompt = requestedSessionId || options.review ? instruction : this.prompt({ taskId, instruction, sourceResultId,
+      const prompt = requestedSessionId || options.review ? instruction : this.promptWithSource({ taskId, instruction, sourceResultId,
         sourceStart: sourceRange?.start ?? null, sourceEnd: sourceRange?.end ?? null,
         materialText: material?.text ?? null, materialSourceResultId: material?.sourceResultId ?? null,
-        externalHandoff: externalHandoff ? JSON.stringify(externalHandoff) : null }, objective);
+        externalHandoff: externalHandoff ? JSON.stringify(externalHandoff) : null }, objective, sourceText);
       const history = resume && requestedSessionId
         ? this.memorySessionHistory(projectId, toolId, resume, existingBranchId ?? requestedSessionId, memoryCutoff) : undefined;
       compiled = options.freezeContext({ mode, prompt, taskId: options.newTask ? undefined : taskId,
@@ -2160,6 +2165,10 @@ export class Store {
   }
 
   prompt(assignment: PromptInput, objective: string) {
+    return this.promptWithSource(assignment, objective);
+  }
+
+  private promptWithSource(assignment: PromptInput, objective: string, sourceText?: string) {
     const hasRange = assignment.sourceStart !== null || assignment.sourceEnd !== null;
     const { materialText, materialSourceResultId } = assignment;
     if (assignment.externalHandoff) {
@@ -2177,9 +2186,12 @@ export class Store {
     }
     if (assignment.sourceResultId || hasRange) {
       if (!assignment.sourceResultId) throw new Error("交接来源结果不可用");
-      const result = this.db.prepare("SELECT text FROM results WHERE id = ?").get(assignment.sourceResultId);
-      if (!result) throw new Error("交接来源结果不可用");
-      let text = String(result.text);
+      let text = sourceText;
+      if (text === undefined) {
+        const result = this.db.prepare("SELECT text FROM results WHERE id = ?").get(assignment.sourceResultId);
+        if (!result) throw new Error("交接来源结果不可用");
+        text = String(result.text);
+      }
       if (hasRange) {
         const range: unknown = { start: assignment.sourceStart, end: assignment.sourceEnd };
         if (!isValidSourceRange(text, range)) throw new Error("交接选段范围不可用");

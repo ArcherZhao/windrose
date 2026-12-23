@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { formatHandoffPrompt } from "../handoff.ts";
 import { test } from "node:test";
 import { collectStats } from "../../scripts/memory-eval.ts";
 import { rekeyWorkstation } from "../../scripts/memory-rekey-workstation.ts";
@@ -55,6 +56,82 @@ test("裁决须关联已完成的审稿，单独补充理由须匹配当前裁�
   assert.equal(saved.assignmentId, original.assignmentId);
   assert.deepEqual(store.taskDetail(original.taskId).assignments[0].verdict,
     { verdict: "accepted", reasonTags: ["已复核"], note: "补充说明", updatedAt: saved.updatedAt });
+});
+
+test("修订交接复用已校验来源，完整性与上下文预览保持一致", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { taskId, assignmentId } = store.createTask("project", "codex", "原任务");
+  store.succeed(assignmentId, "原结果", { id: "parent", scope: "scope" });
+  const { assignmentId: reviewId } = store.enqueueReview(store.reviewSource(taskId, assignmentId), { ...draft, changedFiles: [] })!;
+  const reviewText = "甲😀乙" + "x".repeat(499_996);
+  store.succeed(reviewId, reviewText);
+  const sourceResultId = store.taskDetail(taskId).assignments[1].result!.resultId;
+  const originalResultId = store.taskDetail(taskId).assignments[0].result!.resultId;
+  const revision = { revisionOfReviewId: reviewId };
+  const freezeContext = ({ prompt }: { prompt: string }) => ({ ...compiled, compiledPrompt: prompt });
+
+  // Count full strings returned from real SQLite reads, without changing their result.
+  const db = store.memoryWriteDatabase();
+  const prepare = db.prepare.bind(db);
+  let reads = 0;
+  t.mock.method(db, "prepare", (sql: string) => {
+    const statement = prepare(sql);
+    const get = statement.get.bind(statement);
+    statement.get = (...params: SQLInputValue[]) => {
+      const row = get(...params);
+      if (row?.text === reviewText) reads++;
+      return row;
+    };
+    return statement;
+  });
+  const observe = <T>(action: () => T, expectedReads: number) => {
+    reads = 0;
+    const value = action();
+    assert.equal(reads, expectedReads, "审稿全文读取次数");
+    return value;
+  };
+  const excerpt = { start: 1, end: 4 };
+  const preview = (range?: { start: number; end: number }, material?: { text: string }) =>
+    store.previewDispatch(taskId, "codex", "交接", sourceResultId, undefined, undefined, range, { revision, freezeContext, material });
+  const enqueue = (range?: { start: number; end: number }) =>
+    store.enqueue(taskId, "codex", "交接", sourceResultId, undefined, undefined, undefined, undefined, range, { revision });
+
+  assert.equal(observe(() => preview(excerpt), 1).compiledPrompt, formatHandoffPrompt("原任务", "😀乙", "交接"));
+  assert.equal(observe(() => preview(excerpt, { text: "证据" }), 1).compiledPrompt,
+    formatHandoffPrompt("原任务", "😀乙", "交接", "用户提供\n证据"));
+  assert.equal(observe(() => preview(), 1).compiledPrompt, formatHandoffPrompt("原任务", reviewText, "交接"));
+  const submitted = observe(() => store.enqueue(taskId, "codex", "交接", sourceResultId, undefined, undefined,
+    undefined, undefined, excerpt, { revision, freezeContext, material: { text: "证据" } }), 1);
+  assert.equal(store.assignmentContext(taskId, submitted.assignmentId)?.compiledPrompt,
+    formatHandoffPrompt("原任务", "😀乙", "交接", "用户提供\n证据"));
+  const whole = observe(() => enqueue(), 0);
+  const selected = observe(() => enqueue(excerpt), 1);
+  const completeRange = observe(() => enqueue({ start: 0, end: reviewText.length }), 1);
+  const details = store.taskDetail(taskId).assignments;
+  for (const [receipt, kind] of [[submitted, "source"], [whole, "full"], [selected, "source"], [completeRange, "full"]] as const) {
+    const item = details.find(value => value.assignmentId === receipt.assignmentId);
+    assert.equal(item?.revisionOfReviewId, reviewId);
+    assert.equal(item?.revisionQuoteKind, kind);
+  }
+  assert.throws(() => preview({ start: 2, end: 4 }), /选段范围无效/);
+  assert.throws(() => store.enqueue(taskId, "codex", "交接", originalResultId, undefined, undefined,
+    undefined, undefined, undefined, { revision }), { errorCode: "REVISION_SOURCE_INVALID" });
+
+  const resume = { sessionId: "parent", resumeFromAssignmentId: assignmentId, scope: "scope" };
+  const resumeRevision = (instruction: string, range?: { start: number; end: number }) =>
+    store.enqueue(taskId, "codex", instruction, null, resume, undefined, undefined, undefined, undefined,
+      { revision: { ...revision, revisionQuoteRange: range } });
+  const prefix = "修订😀\n";
+  const instruction = prefix + reviewText;
+  const range = { start: prefix.length, end: instruction.length };
+  const exact = observe(() => resumeRevision(instruction, range), 1);
+  const edited = observe(() => resumeRevision(instruction.replace("甲", "丙"), range), 1);
+  const absent = observe(() => resumeRevision("请修订"), 0);
+  const resumed = store.taskDetail(taskId).assignments;
+  for (const [receipt, kind] of [[exact, "full"], [edited, "source"], [absent, "source"]] as const) {
+    assert.equal(resumed.find(value => value.assignmentId === receipt.assignmentId)?.revisionQuoteKind, kind);
+  }
 });
 
 test("同毫秒及回拨时按实际被裁决派发递增时间，重复裁决和旧键重放保留原值", t => {
