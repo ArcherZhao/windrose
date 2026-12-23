@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,7 +129,9 @@ test("明确未注入允许手动再试，promptRequired 不排队，失联后�
     assert.equal((await (await s.notify(key)).json()).outcome, outcome);
   }
   assert.equal(calls, 3);
-  assert.equal((await s.status()).canNotifyParent, undefined);
+  const status = await s.status();
+  assert.equal(status.canNotifyParent, undefined);
+  assert.equal(status.parentNotificationFingerprint, undefined);
   assert.equal((await s.finish()).processFeedback.subagents[0].parentNotification, "unknown");
 });
 
@@ -190,3 +192,30 @@ for (const rejected of ["failed", "promptRequired"] as const) {
     await s.finish();
   });
 }
+
+test("父通知投影仅公开随机请求的不可逆标识，手动重试使用新的标识", async t => {
+  let calls = 0;
+  const s = await fixture(t, 2, async () => ({ outcome: ++calls === 1 ? "failed" : "injected" }));
+  const key = randomUUID();
+  const retryKey = randomUUID();
+  const fingerprint = (requestId: string) => createHash("sha256")
+    .update("windrose-parent-notification-v1:" + requestId).digest("hex");
+  await s.cancel();
+  s.opts.onSubagents!([s.confirmed]);
+
+  assert.equal((await (await s.notify(key)).json()).outcome, "failed");
+  const failed = await s.status();
+  assert.equal(failed.parentNotificationFingerprint, fingerprint(key));
+  assert.equal(failed.canNotifyParent, true);
+  assert.ok(!JSON.stringify(failed).includes(key));
+
+  assert.equal((await (await s.notify(retryKey)).json()).outcome, "injected");
+  const delivered = await s.status();
+  assert.equal(delivered.parentNotificationFingerprint, fingerprint(retryKey));
+  assert.ok(!JSON.stringify(delivered).includes(retryKey));
+  assert.notEqual(delivered.parentNotificationFingerprint, failed.parentNotificationFingerprint);
+
+  const final = await s.finish();
+  assert.equal(final.processFeedback.subagents[0].parentNotificationFingerprint, fingerprint(retryKey));
+  assert.ok(!JSON.stringify(final.processFeedback).includes(retryKey));
+});
