@@ -1976,7 +1976,7 @@ test("派发目录使用项目默认模型的档位，显式模型和原生命�
       }
       if (method === "session/set_config_option") reply({ configOptions: choices(params.value) });
     }
-  `, probes] }];
+  `, probes], defaultMode: "auto" }];
   const service = await launch(config);
   try {
     const base = "/api/tool-options?projectId=test&toolId=one";
@@ -1993,6 +1993,7 @@ test("派发目录使用项目默认模型的档位，显式模型和原生命�
       const catalog = await response.json();
       assert.equal(catalog.model.currentValue, expectedModel);
       assert.deepEqual(catalog.reasoning.choices.map((option: { value: string }) => option.value), [expectedEffort]);
+      assert.equal(catalog.defaultMode, "auto");
     }
     const probeCount = async () => (await readFile(probes, "utf8")).trim().split("\n").length;
     assert.equal(await probeCount(), 3);
@@ -7924,6 +7925,62 @@ test("手动独立审稿受理，审稿执行时原会话仍可续聊，冻结�
     { context: { pinIds: ["explicit-rubric"] } }, "review-disabled-pin");
   assert.equal(unmounted.status, 422);
   assert.equal((await unmounted.json()).errorCode, "CONTEXT_PIN_INVALID");
+});
+
+test("工具配置的默认权限模式只补入未选模式的非审稿派发", async t => {
+  const config = await fixture(t);
+  config.review = { defaultToolId: "two" };
+  config.tools = config.tools.map(tool => ({ ...tool, defaultMode: "auto" }));
+  const cwd = config.projects[0].cwd;
+  const git = promisify(execFile);
+  await git("git", ["init", "-q"], { cwd });
+  await writeFile(join(cwd, "example.txt"), "基线\n");
+  await git("git", ["add", "example.txt"], { cwd });
+  await git("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "initial"], { cwd });
+  await mkdir(join(cwd, "db"));
+  await writeFile(join(cwd, ".git/info/exclude"), "db/\n");
+  config.databasePath = join(cwd, "db", "service.sqlite");
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    return { text: JSON.stringify(options.settings?.sessionOptions ?? {}), sessionId: "mode-session" };
+  } });
+  t.after(() => service.close());
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+  const post = (path: string, value: object, key: string) => service.request(path, value, key, binding);
+  const created = await post("/api/tasks", { projectId: "test", toolId: "one", instruction: "默认模式" }, "default-mode");
+  const { taskId, assignmentId } = await created.json();
+  const first = await readState(service, taskId, 0, "succeeded");
+  assert.equal(first.result.text, JSON.stringify({ mode: "auto" }));
+  assert.equal(first.sessionOptions?.mode, undefined, "默认模式只用于执行，不写入派发记录");
+  await post(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "显式模式",
+    resumeFromAssignmentId: assignmentId, sessionOptions: { "fast-mode": "off", mode: "default" } }, "explicit-mode");
+  const explicit = await readState(service, taskId, 1, "succeeded");
+  assert.equal(explicit.result.text, JSON.stringify({ "fast-mode": "off", mode: "default" }));
+  assert.equal(explicit.sessionOptions?.mode, "default");
+  await post(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "续聊",
+    resumeFromAssignmentId: assignmentId }, "resume-mode");
+  assert.equal((await readState(service, taskId, 2, "succeeded")).result.text, JSON.stringify({ mode: "auto" }));
+  const review = await post(`/api/tasks/${taskId}/assignments/${assignmentId}/review`, { toolId: "two" }, "review-mode");
+  assert.equal(review.status, 201);
+  assert.equal((await readState(service, taskId, 3, "succeeded")).result.text, JSON.stringify({}));
+});
+
+test("tools[].defaultMode 只接受已知工具的安全模式", async t => {
+  const config = await fixture(t);
+  const filename = join(config.projects[0].cwd, "windrose.local.json");
+  const tool = { id: "antigravity", name: "Antigravity", command: process.execPath, args: [] };
+  const write = (value: object) => writeFile(filename, JSON.stringify({ ...config, port: 4317, tools: [{ ...tool, ...value }] }));
+  await write({ defaultMode: "auto" });
+  assert.equal(loadConfig(filename).tools[0]!.defaultMode, "auto");
+  await write({});
+  assert.equal("defaultMode" in loadConfig(filename).tools[0]!, false);
+  for (const [value, pattern] of [["plan", /不允许的模式/], ["bypassPermissions", /不允许的模式/], [1, /defaultMode/]] as const) {
+    await write({ defaultMode: value });
+    assert.throws(() => loadConfig(filename), pattern);
+  }
+  await write({ id: "custom", defaultMode: "auto" });
+  assert.throws(() => loadConfig(filename), /只能用于/);
 });
 
 test("只配置兜底审稿工具时，界面默认选择与手动审稿省略工具一致", async t => {

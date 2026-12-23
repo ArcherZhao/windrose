@@ -1796,6 +1796,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const response = ({ snapshot, checkedAt }: TimedToolSettings) => ({
       ...snapshot, catalogCheckedAt: checkedAt,
       ...(projectReasoningEffort === undefined ? {} : { projectReasoningEffort }),
+      ...(tool.defaultMode ? { defaultMode: tool.defaultMode } : {}),
       ...(cachedCommands?.length ? { availableCommands: cachedCommands } : {}),
     });
     const directorySettings = projectDirectorySettings(project);

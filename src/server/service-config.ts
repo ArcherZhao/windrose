@@ -7,7 +7,7 @@ import { text } from "./request-input.ts";
 import { readAdditionalDirectoryPaths, type Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
-import { isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
+import { allowedModeValues, isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
 
 export const defaultReviewDiffByteLimit = 48 * 1024;
 export type ReviewConfig = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & {
@@ -24,7 +24,19 @@ export type Tool = ToolCommand & {
   id: string;
   name: string;
   previousLaunchPaths?: PreviousLaunchPaths;
+  /** Permission mode applied to non-review dispatches that do not choose one. */
+  defaultMode?: string;
 };
+
+function readDefaultMode(value: unknown, toolId: string) {
+  if (value === undefined) return {};
+  // Only tools with a known mode allowlist; startup then checks the same list the adapter enforces.
+  const allowed = allowedModeValues(undefined, toolId);
+  if (!allowed.length) throw new Error("tool.defaultMode 只能用于有内置权限模式列表的工具");
+  const mode = text(value, "tool.defaultMode", settingLimit);
+  if (!allowed.includes(mode)) throw new Error(`tool.defaultMode 含不允许的模式：${mode}`);
+  return { defaultMode: mode };
+}
 
 export type ServiceConfig = {
   port: number;
@@ -187,14 +199,16 @@ export function loadConfig(filename: string): ServiceConfig {
     if (tool.acpVersion !== undefined && tool.acpVersion !== "auto" && tool.acpVersion !== 1 && tool.acpVersion !== 2) {
       throw new Error("tool.acpVersion 必须是 auto、1 或 2");
     }
+    const id = text(tool.id, "tool.id", 128);
     return {
       ...(tool.acpVersion !== undefined ? { acpVersion: tool.acpVersion } : {}),
-      id: text(tool.id, "tool.id", 128),
+      id,
       name: text(tool.name, "tool.name", 256),
       command,
       args: tool.args,
       env: tool.env,
       previousLaunchPaths: readPreviousLaunchPaths(tool.previousLaunchPaths, [command, ...tool.args]),
+      ...readDefaultMode(tool.defaultMode, id),
     };
   });
   const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);

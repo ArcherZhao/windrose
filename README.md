@@ -37,6 +37,8 @@
 
 `tools[]` 中每个工具默认使用 `"acpVersion": "auto"`，优先协商 ACP v2。仅当握手明确选中 v1 时，Windrose 会重新启动工具并按 v1 连接。数字 `1` 或 `2` 可锁定版本。仅支持 v1 的工具可锁定 `1`，省去协商后的重启。Claude Agent ACP 0.118.1 在 v2 下暂不支持运行中纠偏，需要该功能时可单独锁定 v1。详见[双版本支持方案](docs/acp-v1-v2-dual-support-plan.md)。
 
+`tools[]` 中的 `codex`、`claude`、`antigravity`、`hermes` 可设置 `"defaultMode"`，例如 Antigravity 设为 `"auto"`。派发未选择权限模式时，工作机按该值设置本轮模式，派发栏的模式选项显示「默认 · 对应模式」。显式选择优先。审稿派发不使用该值。只接受派发栏可选的模式，`plan`、`bypassPermissions`、`agent-full-access` 会导致启动报错。 [方案](docs/tool-default-mode-plan.md)
+
 `codexGracefulStop` 和 `claudeGracefulStop` 默认关闭。验证当前工作机的停止与进程清理后，可分别启用协议取消。Claude 仅在 v2 下使用该开关。`remoteToolApprovals` 默认关闭，仅经已认证的远程入口受理决定。启用前确认工具进程无法取得操作者凭据或绕过审批鉴权。使用本机代理时，打开对应的远程工作台处理审批。 [审批验收](docs/in-session-tool-approval.md)
 
 `localToolApprovals` 默认关闭，开启后本机工作台可直接处理工具审批，不依赖远程入口。页面首次处理审批前，需把系统确认框中显示的确认码填进页面；没有图形桌面时，确认码显示在启动终端中。授权在服务重启前有效。 [本机审批](docs/local-tool-approval-plan.md)

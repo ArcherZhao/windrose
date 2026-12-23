@@ -381,6 +381,11 @@ function settleInteractions(live: LiveDispatch, rootOnly = false) {
   }
 }
 
+function withDefaultMode<T extends { sessionOptions?: Record<string, string> }>(settings: T, defaultMode?: string): T {
+  if (!defaultMode || settings.sessionOptions?.mode) return settings;
+  return { ...settings, sessionOptions: { ...settings.sessionOptions, mode: defaultMode } };
+}
+
 function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): ProcessFeedback | undefined {
   let { parts, preview, truncated, activitiesTruncated, steersTruncated, subagents } = live;
   parts = visibleLiveParts(parts);
@@ -692,7 +697,7 @@ export function createDispatchRuntime({
       const scopes = sessionScopes(project, tool);
       scope = scopes.scope;
       const session = store.assignmentSession(assignmentId);
-      const { timeoutMs, collectDiffs: requestedDiffs, ...settings } = store.assignmentSettings(assignmentId) ?? {};
+      const { timeoutMs, collectDiffs: requestedDiffs, ...storedSettings } = store.assignmentSettings(assignmentId) ?? {};
       collectDiffs = requestedDiffs === true && tool.id === "codex";
       const forkRoot = session?.forkFromAssignmentId;
       const validScopes = [scopes.scope, ...scopes.previousScopes].map(item => forkRoot ? forkSessionScope(item) : item);
@@ -753,6 +758,8 @@ export function createDispatchRuntime({
         stopController.signal.throwIfAborted();
         if (current.stopRequested) throw new DOMException("已手动停止执行", "AbortError");
       }
+      // Reviews run without approvals, so a configured default must not widen what they may do.
+      const settings = reviewing ? storedSettings : withDefaultMode(storedSettings, tool.defaultMode);
       const wrappedInstruction = Boolean(context?.includedCount && (context.mode === "new" || context.mode === "handoff"));
       const executionToken = execute === runTool ? randomUUID() : undefined;
       if (executionToken) await retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { executionToken }));
