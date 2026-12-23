@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { resolveApprovalTarget } from "./approval-target.js";
+import { createApprovalLookups, resolveApprovalTarget } from "./approval-target.js";
 import { workstationScope } from "./workstation-scope.js";
 
 const local = workstationScope("/");
@@ -168,4 +168,47 @@ test("尚未找到匹配请求时，继续等待其他工作机响应", async ()
     ],
   });
   assert.equal(await result, expected);
+});
+
+test("同一审批定位共享请求、重试和取消，其他绑定使用独立读取", async () => {
+  const lookups = createApprovalLookups();
+  const reads = [];
+  const results = [[], []];
+  const selectableWorkstations = [{
+    workstation: relay("mac"),
+    request: (_path, { signal }) => {
+      const response = Promise.withResolvers();
+      reads.push({ ...response, signal });
+      return response.promise;
+    },
+  }];
+  const lookup = { ...options, selectableWorkstations };
+  const failed = Promise.withResolvers();
+  const settled = Promise.withResolvers();
+  const releaseFirst = lookups.subscribe("current", lookup, value => {
+    results[0].push(value);
+    if (value?.error) failed.resolve(value);
+    if (value?.href) settled.resolve(value);
+  });
+  const releaseSecond = lookups.subscribe("current", lookup, value => results[1].push(value));
+  const releaseOther = lookups.subscribe("other-binding", lookup, () => {});
+  assert.equal(reads.length, 2);
+  releaseOther();
+  assert.equal(reads[1].signal.aborted, true);
+  assert.equal(reads[0].signal.aborted, false);
+
+  reads[0].resolve({ workstationUuid, pendingApprovals: [] });
+  assert.match((await failed.promise).error, /未找到匹配/);
+  lookups.retry("current", lookup);
+  lookups.retry("current", lookup);
+  assert.equal(reads.length, 3);
+  reads[2].resolve({ workstationUuid, pendingApprovals: [approval] });
+  assert.deepEqual(await settled.promise, { href: expected, requestId });
+  assert.deepEqual(results[0], results[1]);
+  releaseFirst();
+  releaseSecond();
+  const releaseAgain = lookups.subscribe("current", lookup, () => {});
+  assert.equal(reads.length, 4);
+  releaseAgain();
+  assert.equal(reads[3].signal.aborted, true);
 });

@@ -7920,11 +7920,126 @@ test("手动独立审稿受理，审稿执行时原会话仍可续聊，冻结�
   assert.equal((await post(reviewedPath, { ...verdict, note: "冲突" }, "review-verdict")).status, 409);
   assert.deepEqual((await readState(service, taskId, 1, "succeeded")).verdict,
     { verdict: verdict.verdict, reasonTags: verdict.reasonTags, note: verdict.note, updatedAt: receipt.updatedAt });
+  const originalVerdictPath = `${detailPath}/assignments/${assignmentId}/verdict`;
+  const revised = { verdict: "revised", reasonTags: ["旧标签"], note: "旧理由" };
+  assert.equal((await post(reviewedPath, revised, "request-revision")).status, 200);
+  const savedReason = { verdict: "revised", reasonTags: ["新标签"], note: "新理由", reasonOnly: true };
+  const savedResponse = await post(originalVerdictPath, savedReason, "save-revision-reason");
+  assert.equal(savedResponse.status, 200);
+  const savedReceipt = await savedResponse.json();
+  const repeated = await post(reviewedPath, revised, "request-revision-again");
+  assert.equal(repeated.status, 200);
+  assert.deepEqual(await repeated.json(), { ...savedReceipt, reviewAssignmentId: reviewId });
+  assert.deepEqual((await readState(service, taskId, 0, "succeeded")).verdict,
+    { verdict: savedReason.verdict, reasonTags: savedReason.reasonTags, note: savedReason.note, updatedAt: savedReceipt.updatedAt });
+  const accepted = { verdict: "accepted", reasonTags: ["已核对"], note: "接受理由" };
+  const acceptedResponse = await post(originalVerdictPath, accepted, "accept-after-revision");
+  assert.equal(acceptedResponse.status, 200);
+  assert.deepEqual(await (await post(reviewedPath, revised, "request-revision-again")).json(),
+    { ...savedReceipt, reviewAssignmentId: reviewId });
+  assert.deepEqual((await readState(service, taskId, 0, "succeeded")).verdict,
+    { ...accepted, updatedAt: (await acceptedResponse.json()).updatedAt });
+  for (const [path, kind, index] of [
+    [originalVerdictPath, "accepted", 0],
+    [reviewedPath, "review_dismissed", 1],
+  ] as const) {
+    const reason = { verdict: kind, reasonTags: ["最新标签"], note: "最新理由", reasonOnly: true };
+    const reasonResponse = await post(path, reason, `save-reason-${kind}`);
+    assert.equal(reasonResponse.status, 200);
+    const reasonReceipt = await reasonResponse.json();
+    const stale = await post(path, { verdict: kind, reasonTags: ["旧标签"], note: "旧理由" }, `repeat-${kind}`);
+    assert.equal(stale.status, 200);
+    assert.deepEqual(await stale.json(), reasonReceipt);
+    assert.deepEqual((await readState(service, taskId, index, "succeeded")).verdict,
+      { verdict: kind, reasonTags: reason.reasonTags, note: reason.note, updatedAt: reasonReceipt.updatedAt });
+
+    const clear = await post(path, { verdict: kind, reasonOnly: true }, `clear-reason-${kind}`);
+    assert.equal(clear.status, 200);
+    assert.deepEqual((await readState(service, taskId, index, "succeeded")).verdict,
+      { verdict: kind, reasonTags: [], note: null, updatedAt: (await clear.json()).updatedAt });
+  }
   assert.deepEqual(await (await post(reviewPath, reviewOptions, "manual-review")).json(), { taskId, assignmentId: reviewId });
   const unmounted = await post(`${detailPath}/assignments/${assignmentId}/review`,
     { context: { pinIds: ["explicit-rubric"] } }, "review-disabled-pin");
   assert.equal(unmounted.status, 422);
   assert.equal((await unmounted.json()).errorCode, "CONTEXT_PIN_INVALID");
+});
+
+test("审稿修订归因核对原派发、冻结引用范围、重放及紧凑读取", async t => {
+  const config = await fixture(t);
+  config.review = { fallbackToolId: "two" };
+  config.memory = { enabled: true, root: join(dirname(config.databasePath), "memory"), readOnly: true };
+  const reviewText = "## 结论\n**CONCERNS**\n修订甲😀乙";
+  const service = await launch(config, { execute: async (tool, options) => {
+    options.onReady?.();
+    const isReview = tool.id === "two";
+    return { text: isReview ? reviewText : "原交付", sessionId: options.resume?.sessionId ?? (isReview ? "review-session" : "original") };
+  } });
+  t.after(() => service.close());
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  assert.equal(bootstrap.capabilities.reviewRevision, true);
+  const post = (path: string, input: object, key: string) => service.request(path, input, key, {
+    "x-windrose-expected-workstation": bootstrap.workstationUuid,
+  });
+  const create = async (key: string) => {
+    const response = await post("/api/tasks", { projectId: "test", toolId: "one", instruction: "执行" }, key);
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const original = await create("original");
+  const other = await create("other");
+  const taskPath = `/api/tasks/${original.taskId}`;
+  const target = taskPath + "/assignments/context";
+  const origin = await readState(service, original.taskId, 0, "succeeded");
+  await readState(service, other.taskId, 0, "succeeded");
+  const reviewResponse = await post(taskPath + `/assignments/${original.assignmentId}/review`, { toolId: "two" }, "review");
+  assert.equal(reviewResponse.status, 201);
+  const review = await reviewResponse.json();
+  const result = await readState(service, original.taskId, 1, "succeeded");
+  const prefix = "请修订😀\n";
+  const input = {
+    toolId: "one", instruction: prefix + reviewText,
+    resumeFromAssignmentId: original.assignmentId, revisionOfReviewId: review.assignmentId,
+    revisionQuoteRange: { start: prefix.length, end: prefix.length + reviewText.length },
+    context: { enabled: false },
+  };
+  const previewResponse = await post("/api/context/preview", { target, input }, "preview");
+  assert.equal(previewResponse.status, 200);
+  const preview = await previewResponse.json();
+  const frozen = { ...input, context: { ...input.context, previewDigest: preview.previewDigest } };
+  const accepted = await post(target, frozen, "first-revision");
+  assert.equal(accepted.status, 201);
+  const receipt = await accepted.json();
+  assert.deepEqual(await (await post(target, frozen, "first-revision")).json(), receipt);
+  const changedRange = { start: prefix.length + 1, end: prefix.length + reviewText.length };
+  assert.equal((await post(target, { ...frozen, revisionQuoteRange: changedRange }, "first-revision")).status, 409);
+  assert.equal((await post(target, { ...frozen, revisionQuoteRange: changedRange }, "changed-preview")).status, 409);
+  assert.equal((await post("/api/context/preview", {
+    target, input: { ...input, revisionOfReviewId: original.assignmentId },
+  }, "not-review")).status, 400);
+  const crossTask = await post(`/api/tasks/${other.taskId}/assignments/context`, {
+    ...input, resumeFromAssignmentId: other.assignmentId,
+  }, "other-task");
+  assert.equal(crossTask.status, 400);
+  assert.equal((await crossTask.json()).errorCode, "REVISION_SOURCE_INVALID");
+  const edited = await post(target, { ...input, instruction: input.instruction.replace("甲", "丙") }, "edited");
+  assert.equal(edited.status, 201);
+  const handoff = await post(taskPath + "/assignments", {
+    toolId: "one", instruction: "新会话修订", revisionOfReviewId: review.assignmentId, sourceResultId: result.result.resultId,
+  }, "handoff");
+  assert.equal(handoff.status, 201);
+  assert.equal((await post(taskPath + "/assignments", {
+    toolId: "one", instruction: "新会话修订", revisionOfReviewId: review.assignmentId, sourceResultId: origin.result.resultId,
+  }, "wrong-handoff")).status, 400);
+  for (const view of ["", "?view=compact"]) {
+    const detail = await (await service.request(taskPath + view)).json();
+    const revisions = detail.assignments.filter((item: any) => item.revisionOfReviewId === review.assignmentId);
+    assert.equal(revisions.length, 3);
+    assert.equal(revisions[0].assignmentId, receipt.assignmentId);
+    assert.deepEqual(revisions.map((item: any) => item.revisionQuoteKind), ["full", "source", "full"]);
+    assert.deepEqual(revisions[0].revisionQuoteRange, input.revisionQuoteRange);
+    assert.equal(revisions[2].sourceResultId, result.result.resultId);
+  }
 });
 
 test("工具配置的默认权限模式只补入未选模式的非审稿派发", async t => {

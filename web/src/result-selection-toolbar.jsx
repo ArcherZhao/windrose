@@ -12,6 +12,10 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, onExte
   const selectionRef = useRef(selection);
   useLayoutEffect(() => { selectionRef.current = selection; }, [selection]);
   const activeContainer = selection?.container ?? null;
+  const resultId = selection?.resultId;
+  useLayoutEffect(() => {
+    if (resultId) return () => document.dispatchEvent(new Event("windrose:selection-release"));
+  }, [resultId]);
 
   function position() {
     const active = selectionRef.current;
@@ -89,7 +93,7 @@ export function ResultSelectionToolbar({ store, canShow, onQuote, onCopy, onExte
   }, [hasSelection, store]);
 
   if (!selection) return null;
-  return <div ref={toolbar} className="result-selection-toolbar" role="toolbar" aria-label="选段操作"
+  return <div ref={toolbar} className="result-selection-toolbar" role="toolbar" aria-label="选段操作" data-selection-result={selection.resultId}
     onPointerDown={event => { if (event.isPrimary && event.button === 0) event.preventDefault(); }}>
     <Button type="button" variant="ghost" size="sm" data-quote-result={selection.resultId}
       disabled={disabled || (!selection.range && !canQuoteText)} onClick={() => onQuote(selection)}>

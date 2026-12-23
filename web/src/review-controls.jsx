@@ -1,10 +1,11 @@
-import React, { useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import ScanSearch from "lucide-react/icons/scan-search";
 import Settings2 from "lucide-react/icons/settings-2";
 import { optionAllows, unavailableDispatchSettings } from "./composer-model-settings.js";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { ReplyAction } from "./message-actions.jsx";
+import { newerVerdict, reviewReasonInput, verdictDraftKey } from "./review-reason-drafts.js";
 import { defaultReviewTool } from "./review-client.js";
 import { WorkspaceContext } from "./workspace-context.js";
 
@@ -204,7 +205,7 @@ export function ManualReview({ projectId, workstationUuid, defaults, tools, pref
     setError("");
     await requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus,
       assignmentId: item.assignmentId, send, isMounted: () => mounted.current }).then(result => {
-      if (result === "settled") {
+      if (result?.receipt) {
         setOpen(false);
         setInstruction("");
       } else if (result?.message) setError(result.message);
@@ -259,37 +260,88 @@ export function ReviewHeader({ review, source }) {
   </>;
 }
 
-export function ReviewVerdictControls({ item, source, disabled, send, revise }) {
+function useLatestVerdict(reasonDrafts, target) {
+  const assignmentId = target?.assignmentId;
+  const saved = useSyncExternalStore(
+    listener => reasonDrafts.subscribeVerdict(assignmentId, listener), () => reasonDrafts.getVerdict(assignmentId),
+  );
+  return newerVerdict(saved, target?.verdict);
+}
+
+export function ReviewVerdictControls({ item, source, disabled, send, revise, reasonDrafts }) {
   const review = item.review;
   const original = source?.item;
-  const [edit, setEdit] = useState(null);
+  const originalVerdict = useLatestVerdict(reasonDrafts, original);
+  const reviewVerdict = useLatestVerdict(reasonDrafts, item);
+  const reviewKey = item.assignmentId;
+  const reasonState = useSyncExternalStore(
+    listener => reasonDrafts.subscribeKey(reviewKey, listener), () => reasonDrafts.get(reviewKey),
+  );
+  const edit = reasonState?.drafts.get(reasonState.active);
+  const editTarget = edit && [original, item].find(target => target?.assignmentId === edit.assignmentId);
+  const editVerdict = editTarget === original ? originalVerdict : editTarget === item ? reviewVerdict : undefined;
+  const reasonInput = useRef(null);
+  const focusReason = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusReason.current || !reasonInput.current) return;
+    focusReason.current = false;
+    reasonInput.current.focus({ preventScroll: true });
+  }, [reasonState]);
   const [error, setError] = useState("");
-  const selected = original?.verdict?.verdict;
-  const reasonTargets = [[original, "原派发裁决理由", "原派发理由"], [item, "审稿裁决理由", "审稿理由"]];
+  // Keep the first-decision summary and selection driven by the task detail.
+  // The editor can already use a confirmed receipt while that detail is pending.
+  const selected = original?.verdict && originalVerdict?.verdict;
+  const reasonTargets = [[original, original?.verdict && originalVerdict, "原派发裁决理由", "原派发理由"],
+    [item, item.verdict && reviewVerdict, "审稿裁决理由", "审稿理由"]];
   async function save(input, assignmentId) {
     setError("");
-    const result = await send(assignmentId, "verdict", input, "保存裁决");
+    const result = await send(assignmentId, "verdict", input, "保存裁决",
+      command => reasonDrafts.track(command, reviewKey, edit));
     if (result?.message) setError(result.message);
-    return result === "settled";
+    return result?.receipt;
   }
-  function draft(verdict, target) {
-    return target.verdict?.verdict === verdict
-      ? { assignmentId: target.assignmentId, verdict, reasonTags: target.verdict.reasonTags ?? [], note: target.verdict.note ?? "" }
-      : { assignmentId: target.assignmentId, verdict, reasonTags: [], note: "" };
+  function editReason(assignmentId, verdict) {
+    const next = { assignmentId, verdict };
+    const current = reasonDrafts.get(reviewKey);
+    const active = verdictDraftKey(next);
+    const drafts = new Map(current?.drafts);
+    if (!drafts.has(active)) drafts.set(active, next);
+    focusReason.current = true;
+    reasonDrafts.current.set(reviewKey, { active, drafts });
   }
+
+  function updateReason(next) {
+    const current = reasonDrafts.get(reviewKey);
+    const key = verdictDraftKey(next);
+    if (current?.active !== key) return;
+    reasonDrafts.current.set(reviewKey, { ...current, drafts: new Map(current.drafts).set(key, next) });
+  }
+
   async function act(verdict, target, details) {
-    const next = draft(verdict, target);
+    const saved = reasonDrafts.verdictFor(target);
     const revising = verdict === "revised";
-    if (verdict === target.verdict?.verdict && !revising) {
+    if (target.verdict && verdict === saved?.verdict && !revising) {
       setError("");
-      setEdit(next);
+      editReason(target.assignmentId, verdict);
       return;
     }
+    const next = reviewReasonInput({ verdict }, saved?.verdict === verdict ? target.verdict : null);
     const attributionId = revising ? item.assignmentId : target.assignmentId;
-    if (await save({ verdict, reasonTags: next.reasonTags, note: next.note }, attributionId)) {
-      setEdit(details ? next : null);
-      if (revising) revise();
+    const originalState = reasonDrafts.get(reviewKey);
+    const receipt = await save(next, attributionId);
+    if (!receipt) return;
+    if (receipt.assignmentId !== target.assignmentId || receipt.verdict !== verdict) {
+      setError("无法确认裁决回执");
+      return;
     }
+    const current = reasonDrafts.get(reviewKey);
+    // Settling a changed verdict may hide the previous editor without modifying its drafts.
+    // A user edit or close during the request must win over the returned receipt.
+    if (details && (current === originalState || current?.active === null && current.drafts === originalState?.drafts)) {
+      const confirmed = reasonDrafts.verdictFor(target);
+      if (confirmed?.verdict === verdict) editReason(target.assignmentId, verdict);
+    }
+    if (revising) revise();
   }
   return <div className="review-verdicts">
     <div className="actions review-verdict-actions" role="group" aria-label="审稿裁决">
@@ -297,12 +349,12 @@ export function ReviewVerdictControls({ item, source, disabled, send, revise }) 
         onClick={() => act("accepted", original, ["CONCERNS", "BLOCK"].includes(review.parsedVerdict))}>采纳原实现</button>
       <button type="button" className="quiet" aria-pressed={selected === "revised"} disabled={disabled || !original}
         onClick={() => act("revised", original, false)}>带意见回原会话修订</button>
-      <button type="button" className="quiet" aria-pressed={item.verdict?.verdict === "review_dismissed"} disabled={disabled}
+      <button type="button" className="quiet" aria-pressed={Boolean(item.verdict && reviewVerdict?.verdict === "review_dismissed")} disabled={disabled}
         onClick={() => act("review_dismissed", item, true)}>驳回审稿意见</button>
     </div>
-    {reasonTargets.map(([target, label, buttonLabel]) => {
-      if (!target?.verdict) return null;
-      const { verdict, reasonTags, note } = target.verdict;
+    {reasonTargets.map(([target, displayed, label, buttonLabel]) => {
+      if (!displayed) return null;
+      const { verdict, reasonTags, note } = displayed;
       const summary = [reasonTags?.join("、"), note].filter(Boolean).join(" · ");
       const editable = target === original ? verdict === "accepted" || verdict === "revised" : verdict === "review_dismissed";
       if (!summary && !editable) return null;
@@ -310,20 +362,25 @@ export function ReviewVerdictControls({ item, source, disabled, send, revise }) 
         {summary && <span className="muted">{label} · {summary}</span>}
         {editable && <button type="button" className="quiet" disabled={disabled} onClick={() => {
           setError("");
-          setEdit(draft(verdict, target));
+          const saved = reasonDrafts.verdictFor(target);
+          if (saved?.verdict !== verdict) {
+            setError("裁决已变化，请重新打开理由编辑框");
+            return;
+          }
+          editReason(target.assignmentId, verdict);
         }}>{summary ? "编辑" : "补充"}{buttonLabel}</button>}
       </div>;
     })}
-    {edit && <form className="review-fields" onSubmit={async event => {
+    {edit && <form className="review-fields" key={verdictDraftKey(edit)} onSubmit={async event => {
       event.preventDefault();
-      const { assignmentId, ...input } = edit;
-      if (await save({ ...input, reasonOnly: true }, assignmentId)) setEdit(null);
+      const latest = editTarget && reasonDrafts.verdictFor(editTarget);
+      await save({ ...reviewReasonInput(edit, latest), reasonOnly: true }, edit.assignmentId);
     }}>
-      <label>裁决理由（可选）<input autoFocus value={edit.note} maxLength={1000} disabled={disabled}
-        onChange={event => setEdit({ ...edit, note: event.target.value })} /></label>
+      <label>裁决理由（可选）<input ref={reasonInput} value={reviewReasonInput(edit, editVerdict).note} maxLength={1000} disabled={disabled}
+        onChange={event => updateReason({ ...edit, note: event.target.value })} /></label>
       <div className="actions">
         <button className="quiet" disabled={disabled}>保存理由</button>
-        <button type="button" className="quiet" onClick={() => setEdit(null)}>关闭</button>
+        <button type="button" className="quiet" onClick={() => reasonDrafts.close(reviewKey, edit)}>关闭</button>
       </div>
     </form>}
     {error && <InlineNotice>{error}</InlineNotice>}

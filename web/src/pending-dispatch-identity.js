@@ -86,5 +86,6 @@ export function matchesPendingDispatch(command, candidate, assignments) {
   const { workstationUuid } = candidate;
   if (command.receiptMissing !== true || canRestoreCommand(command) ||
       (command.workstationUuid && workstationUuid && command.workstationUuid !== workstationUuid)) return false;
+  // Removing or changing attribution must not bypass protection for the same unresolved execution.
   return matchesDispatchContent(command, candidate, assignments);
 }

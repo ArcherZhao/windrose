@@ -24,8 +24,8 @@
   }
   &:where(:root[data-theme="dark"], :root[data-theme="dark"] *) { @slot; }
 }
-@custom-variant focus-visible (&:where(:root:not([data-pointer-focus]) *):focus-visible);
-@custom-variant input-group-focus-visible (&:where(:root:not([data-pointer-focus]) *):has([data-slot="input-group-control"]:focus-visible));
+@custom-variant focus-visible (&:focus-visible:where(:not([data-pointer-focus])));
+@custom-variant input-group-focus-visible (&:has([data-slot="input-group-control"]:focus-visible:where(:not([data-pointer-focus]))));
 
 @theme inline {
   --color-background: var(--surface);

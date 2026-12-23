@@ -1,0 +1,68 @@
+/* The page measures the task area after the resizable sidebar. Only a docked
+   detail pane is a grid child. Modal content uses the native top layer. */
+.workspace-shell:has(> :is(.task-graph,.workspace-evidence)) {
+  grid-template-columns: var(--sidebar-width) minmax(0,1fr) 312px;
+}
+:root[data-sidebar-collapsed] .workspace-shell:has(> :is(.task-graph,.workspace-evidence)) {
+  grid-template-columns: minmax(0,1fr) 312px;
+}
+.task-graph {
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border-left: 1px solid var(--line);
+  background: var(--sidebar);
+}
+.task-drawer {
+  margin: 0 0 0 auto;
+  border: 0;
+  height: 100%;
+  max-height: 100%;
+  width: min(100%, 392px);
+  max-width: 100%;
+  background: var(--surface);
+  color: var(--text);
+  padding: 0;
+  overscroll-behavior: contain;
+}
+.task-drawer::backdrop { background: var(--scrim); }
+.task-drawer > aside { height: 100%; padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
+.task-drawer .workspace-evidence { padding-block: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-bottom)); }
+.task-drawer .evidence-header button { min-height: 44px; }
+.task-reading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  grid-column: 1/-1;
+  gap: 6px;
+}
+.task-reading-actions button { min-height: 32px; font-size: var(--font-sm); }
+.task-reading-actions button[aria-expanded=true] { color: var(--accent); background: var(--accent-soft); }
+.task-workspace .workspace-topbar-content > .notice { grid-column: 1/-1; }
+.task-workspace .conversation { max-width: calc(760px + var(--content-gutter) * 2); }
+.task-workspace .conversation-messages { gap: 24px; }
+.task-workspace .assignment:focus, .task-workspace .result:focus { outline-offset: -2px; }
+.task-workspace .workspace-scroll { overflow-anchor: none; }
+@media (max-width: 760px) {
+  .task-workspace .conversation { padding: 14px 15px 22px; }
+  .task-reading-actions button { min-height: 44px; }
+  .task-workspace .workspace-topbar-content { row-gap: 0; padding-bottom: 4px; }
+  .task-workspace :is(input,textarea,[contenteditable=true]) { font-size: max(16px, 1em); }
+}
+.task-drawer:has(> .workspace-evidence) { width: 100%; }
+
+/* Keep each unloaded round reachable by Tab and by its result link. Reserve
+   space for the next message without laying out a full set of controls. */
+.task-workspace .assignment[data-body-missing] {
+  display: block;
+  min-block-size: 9rem;
+  padding-block: 1rem;
+}
+.task-workspace [data-body-missing] button {
+  width: 100%;
+  min-height: 44px;
+  overflow-wrap: anywhere;
+  font-size: var(--font-sm);
+}

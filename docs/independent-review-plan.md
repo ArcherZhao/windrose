@@ -236,7 +236,7 @@ CREATE INDEX IF NOT EXISTS assignment_verdicts_updated
 | --- | --- | --- |
 | `POST /api/tasks/reviewable` / `POST /api/tasks/:id/assignments/:mode/reviewable` | 提交携带可选 `autoReview: { toolId, modelId?, reasoningEffort?, sessionOptions? }` 的派发，可同时携带 `context` | 所有携带 `autoReview` 的请求使用此版本化入口，需 `Idempotency-Key` + 工作机 UUID 绑定。旧工作机返回 `404`。新版 `/context` 和普通派发入口拒绝携带 `autoReview` 的请求。上下文预览按实际目标路由校验。 |
 | `POST /api/tasks/:id/assignments/:assignmentId/review` | 对指定已交付派发手动发起一键独立审稿 | 需 `Idempotency-Key` + 工作机 UUID 核验。请求体 `{ toolId?, modelId?, reasoningEffort?, sessionOptions?, instruction?, context?: ContextOptions }`。省略 `toolId` 时默认选异构工具。`instruction` 可追加关注方向。非空 `pinIds` 因记忆不可用、条目无效或预算不足等原因无法全部挂载时，返回 `422 CONTEXT_PIN_INVALID`。 |
-| `POST /api/tasks/:id/assignments/:assignmentId/verdict` | 保存或更新某条已完成派发/审稿的裁决信号 | 需 `Idempotency-Key` + 工作机 UUID 核验。请求体 `{ verdict, reasonTags?: string[], note?: string, reasonOnly?: boolean }`（`note` 上限 1000 字符，`reasonTags` 最多 8 个短标签）。单独编辑理由传 `reasonOnly: true`，仅在当前裁决仍等于请求的 `verdict` 时更新指定派发的标签和理由，否则返回 `409 VERDICT_CHANGED`。 |
+| `POST /api/tasks/:id/assignments/:assignmentId/verdict` | 保存或更新某条已完成派发/审稿的裁决信号 | 需 `Idempotency-Key` + 工作机 UUID 核验。请求体 `{ verdict, reasonTags?: string[], note?: string, reasonOnly?: boolean }`（`note` 上限 1000 字符，`reasonTags` 最多 8 个短标签）。同一对象重复提交相同裁决时保留现有标签、理由和更新时间，回执返回已保存的值。修改或清空理由传 `reasonOnly: true`，仅在当前裁决仍等于请求的 `verdict` 时更新指定派发的标签和理由，否则返回 `409 VERDICT_CHANGED`。 |
 | `GET /api/tasks/:id`（扩展投影字段） | 返回任务详情时附带每条派发的 `reviewPlan`、`review` 元数据与 `verdict` | 向后兼容：普通旧派发这些字段省略或为 `null`；同时在审稿卡片可复用现有 `GET /api/tasks/:id/assignments/:assignmentId/context` 回看冻结的审稿提示词与证据。 |
 
 3. **版本回退与降级保护**：

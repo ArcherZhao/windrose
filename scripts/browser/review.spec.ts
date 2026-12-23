@@ -198,6 +198,7 @@ reviewTest("输入框保存手动审稿设置，结果卡直发审稿，裁决�
   expect(manualReview.request().postDataJSON()).toEqual({
     toolId: "fixture", modelId: "critic-model", reasoningEffort: "high",
   });
+  await original.locator(".collaboration-branch").filter({ hasText: /请 .* 审稿/ }).click();
   const review = page.locator(".assignment").filter({ has: page.locator(".review-badges") });
   await expect(review.locator(".review-badges")).toContainText("CONCERNS");
   await review.getByRole("button", { name: "采纳原实现" }).click();
@@ -221,11 +222,14 @@ reviewTest("输入框保存手动审稿设置，结果卡直发审稿，裁决�
   const reviewId = await review.getAttribute("data-assignment");
   const revision = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/${reviewId}/verdict`));
+  const acceptReplacement = dialog => dialog.accept();
+  page.on("dialog", acceptReplacement);
   await review.getByRole("button", { name: "带意见回原会话修订" }).click();
   expect((await revision).status()).toBe(200);
   expect((await taskAssignments(workstation.origin, request, taskId)).find(item =>
     item.assignmentId === assignmentId)?.verdict?.verdict).toBe("revised");
   await expect(input(page)).toHaveText(/补充边界测试/);
+  page.off("dialog", acceptReplacement);
   await review.getByRole("button", { name: "补充原派发理由" }).click();
   await review.getByRole("textbox", { name: "裁决理由（可选）" }).fill("补上原派发的返工原因");
   const revisedReason = page.waitForResponse(response => response.request().method() === "POST" &&
@@ -242,6 +246,9 @@ reviewTest("输入框保存手动审稿设置，结果卡直发审稿，裁决�
   await page.getByRole("button", { name: "发送消息", exact: true }).click();
   const continuation = (await resumed).request().postDataJSON();
   expect(continuation.resumeFromAssignmentId).toBe(assignmentId);
+  expect(continuation.revisionOfReviewId).toBe(reviewId);
+  const reviewed = (await taskAssignments(workstation.origin, request, taskId)).find(item => item.assignmentId === reviewId);
+  expect(continuation.instruction.slice(continuation.revisionQuoteRange.start, continuation.revisionQuoteRange.end)).toBe(reviewed.result.text);
   expect(continuation).not.toHaveProperty("autoReview");
   await page.unrouteAll({ behavior: "wait" });
 });
@@ -254,6 +261,7 @@ reviewTest("审稿卡的旧理由无法覆盖其他客户端保存的新裁决",
   const original = page.locator(`#assignment-${assignmentId}`);
   const review = page.locator(".assignment").filter({ has: page.locator(".review-badges") });
   await original.getByRole("button", { name: "审稿", exact: true }).click();
+  await original.locator(".collaboration-branch").filter({ hasText: /请 .* 审稿/ }).click();
   await expect(review.locator(".review-badges")).toContainText("CONCERNS");
   await review.getByRole("button", { name: "带意见回原会话修订", exact: true }).click();
   await review.getByRole("button", { name: "补充原派发理由", exact: true }).click();
@@ -277,13 +285,19 @@ reviewTest("审稿卡的旧理由无法覆盖其他客户端保存的新裁决",
   expect((await taskAssignments(workstation.origin, request, taskId))[0].verdict).toMatchObject({
     verdict: "accepted", note: null,
   });
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(review.getByRole("button", { name: "采纳原实现" })).toHaveAttribute("aria-pressed", "true");
+  await review.getByRole("button", { name: "补充原派发理由" }).click();
+  await expect(oldReason).toHaveValue("");
 });
 
 reviewTest("手动审稿显示工作区变化，驳回记录与无会话交接草稿可用", async ({ page, workstation, request }) => {
   const taskId = await createDeliveredTask(workstation.origin, request, "检测文件改动");
   await page.goto(`${workstation.origin}/?task=${taskId}`);
-  const original = page.locator(".assignment").first();
+  const [source] = await taskAssignments(workstation.origin, request, taskId);
+  const original = page.locator(`#assignment-${source.assignmentId}`);
   await original.getByRole("button", { name: "审稿", exact: true }).click();
+  await original.locator(".collaboration-branch").filter({ hasText: /请 .* 审稿/ }).click();
   const review = page.locator(".assignment").filter({ has: page.locator(".review-badges") });
   await expect(review.getByRole("alert")).toContainText("审稿期间检测到项目工作区发生变化");
   await expect(review.getByRole("alert")).toContainText("review-write.txt");
@@ -305,7 +319,10 @@ reviewTest("手动审稿显示工作区变化，驳回记录与无会话交接�
   await review.getByRole("textbox", { name: "裁决理由（可选）" }).fill("原结果已有验证");
   await review.getByRole("button", { name: "保存理由" }).click();
   await expect(review.getByText("原派发裁决理由 · 原结果已有验证", { exact: true })).toBeVisible();
+  await page.goto(`${workstation.origin}/?task=${taskId}#assignment-${source.assignmentId}`);
+  await expect(original).toBeAttached();
   await expect(original.getByRole("button", { name: "编辑理由", exact: true })).toHaveCount(0);
+  await original.locator(".collaboration-branch").filter({ hasText: /请 .* 审稿/ }).click();
   await review.getByRole("button", { name: "编辑原派发理由", exact: true }).click();
   await review.getByRole("textbox", { name: "裁决理由（可选）" }).fill("原结果已有完整验证");
   await review.getByRole("button", { name: "保存理由" }).click();
@@ -319,7 +336,9 @@ reviewTest("手动审稿显示工作区变化，驳回记录与无会话交接�
   const handoff = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments`));
   await page.getByRole("button", { name: "提交交接", exact: true }).click();
-  expect((await handoff).request().postDataJSON().sourceResultId).toBe(publishedReview.result.resultId);
+  expect((await handoff).request().postDataJSON()).toMatchObject({
+    sourceResultId: publishedReview.result.resultId, revisionOfReviewId: publishedReview.assignmentId,
+  });
 });
 
 const touchReviewTest = reviewTest.extend({ hasTouch: true });
@@ -327,7 +346,9 @@ touchReviewTest("手机触屏下审稿裁决占满整行，按钮不低于 44px"
   const taskId = await createDeliveredTask(workstation.origin, request, "触屏裁决按钮");
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`${workstation.origin}/?task=${taskId}`);
-  await page.locator(".assignment").first().getByRole("button", { name: "审稿", exact: true }).tap();
+  const original = page.locator(".assignment").first();
+  await original.getByRole("button", { name: "审稿", exact: true }).tap();
+  await original.locator(".collaboration-branch").filter({ hasText: /请 .* 审稿/ }).tap();
   const review = page.locator(".assignment").filter({ has: page.locator(".review-badges") });
   await expect(review.getByRole("button", { name: "驳回审稿意见" })).toBeVisible();
   await expect(page.getByRole("group", { name: "快捷裁决", exact: true })).toHaveCount(0);

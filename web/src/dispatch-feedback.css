@@ -1,0 +1,10 @@
+.task-feedback-reminder { position: relative; flex-wrap: wrap; }
+.task-feedback-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem .7rem; }
+.task-feedback-menu { min-width: 0; }
+.task-feedback-menu[open] { flex-basis: 100%; }
+.task-feedback-menu summary { cursor: pointer; }
+.task-feedback-menu ul { margin: .5rem 0 0; list-style: none; padding: 0; display: grid; gap: .45rem; max-height: 32vh; overflow: auto; }
+.task-feedback-menu li { display: flex; flex-wrap: wrap; gap: .3rem .75rem; align-items: center; justify-content: space-between; min-width: 0; }
+.task-feedback-menu li div { overflow-wrap: anywhere; min-width: 0; }
+.task-feedback-single { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .75rem; min-width: 0; }
+.task-feedback-target { overflow-wrap: anywhere; min-width: 0; }

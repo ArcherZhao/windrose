@@ -65,7 +65,7 @@
   background: var(--raised);
 }
 
-:root:not([data-pointer-focus]) .reply-toolbar button.reply-action:focus-visible {
+.reply-toolbar button.reply-action:focus-visible:not([data-pointer-focus]) {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }

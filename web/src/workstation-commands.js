@@ -10,7 +10,7 @@ import { documentUrl } from "./workspace-navigation.jsx";
 import { taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewMutation } from "./review-client.js";
-import { taskDetailPath, taskBodyPath } from "./workstation-task-reads.js";
+import { isMissingTask, taskDetailPath, taskBodyPath } from "./workstation-task-reads.js";
 
 const preferencesPath = /^\/api\/tools\/([^/]+)\/preferences$/;
 
@@ -68,7 +68,7 @@ export function hasForkSource(command) {
 }
 
 export async function restorePendingDispatchCommand({
-  client, bootstrap, currentTaskId, dispatchOrigin, forkRefreshRequest, invalidateTaskDetail, originStillOpen,
+  client, bootstrap, clearMissingTask, currentTaskId, dispatchOrigin, forkRefreshRequest, invalidateTaskDetail, originStillOpen,
   projects, recoverDispatch, setBusy, setMessage, setTask,
 }, command) {
   const {
@@ -77,7 +77,7 @@ export async function restorePendingDispatchCommand({
   const targetInstanceId = command.instanceId ?? null;
   if (getBindingError() || !workstation.matchesTarget(command) || command.externalDigest) return;
   const id = dispatchPath(command) === "/api/tasks" ? null : decodeURIComponent(command.path.split("/")[3]);
-  const { sourceResultId, sourceRange, resumeFromAssignmentId, forkFromAssignmentId } = command.input;
+  const { sourceResultId, sourceRange, resumeFromAssignmentId, forkFromAssignmentId, revisionOfReviewId, revisionQuoteRange } = command.input;
   const origin = dispatchOrigin();
   const finishWrite = beginWrite();
   if (!finishWrite) return;
@@ -85,7 +85,7 @@ export async function restorePendingDispatchCommand({
   try {
     const anchorId = sourceResultId ? `result-${sourceResultId}` : resumeFromAssignmentId ? `assignment-${resumeFromAssignmentId}` : undefined;
     const original = id ? await api(taskDetailPath(id, bootstrap?.taskDetailCompact === true, anchorId), undefined, targetInstanceId) : null;
-    if (!originStillOpen(origin)) return;
+    if (!originStillOpen(origin, id)) return;
     if (original?.lifecycle === "archived") {
       setMessage("原任务已归档。恢复任务后可取回派发草稿，也可复制原指令。");
       return;
@@ -97,8 +97,8 @@ export async function restorePendingDispatchCommand({
     const resultSource = sourceResultId && original?.assignments.find(item => item.result?.resultId === sourceResultId);
     let selectedText = resultSource?.result?.text;
     if (sourceRange && resultSource?.bodiesLoaded === false) {
-      const response = await api(taskBodyPath(id, resultSource.assignmentId), undefined, targetInstanceId);
-      if (!originStillOpen(origin)) return;
+      const response = await api(taskBodyPath(id, [resultSource.assignmentId]), undefined, targetInstanceId);
+      if (!originStillOpen(origin, id)) return;
       selectedText = response.bodies?.find(item => item.assignmentId === resultSource.assignmentId &&
         item.result?.resultId === sourceResultId)?.result?.text;
     }
@@ -126,6 +126,18 @@ export async function restorePendingDispatchCommand({
     const source = sourceResultId ? { resultId: sourceResultId, range: sourceRange }
       : resumeFromAssignmentId ? { assignmentId: resumeFromAssignmentId }
       : forkFromAssignmentId ? { forkFromAssignmentId, ...(command.input.cursorId ? { cursorId: command.input.cursorId } : {}) } : null;
+    let removeRevision = false;
+    if (revisionOfReviewId && source) {
+      const review = original?.assignments.find(item => item.assignmentId === revisionOfReviewId && item.state === "succeeded");
+      if (review?.review && ((source.resultId && source.resultId === review.result?.resultId) ||
+        (source.assignmentId && source.assignmentId === review.review.sourceAssignmentId))) {
+        source.revisionOfReviewId = revisionOfReviewId;
+        if (revisionQuoteRange && source.assignmentId) source.revisionQuoteRange = revisionQuoteRange;
+      } else {
+        if (!window.confirm("原审稿关联无法核实。移除关联后取回原指令和派发设置？")) return;
+        removeRevision = true;
+      }
+    }
     const unconfirmed = !canRestoreCommand(command);
     if (unconfirmed &&
       !window.confirm("原派发可能已受理或执行。取回仅结束本地核对，不会撤销原派发。继续吗？")) return;
@@ -134,6 +146,10 @@ export async function restorePendingDispatchCommand({
       ? "取回草稿后，可在不带上下文的情况下重新确认发送。继续取回？"
       : "当前工作机身份已变化。取回后请重新确认项目、文件引用、会话和上下文。继续取回？")) return;
     const input = { ...command.input };
+    if (removeRevision) {
+      delete input.revisionOfReviewId;
+      delete input.revisionQuoteRange;
+    }
     if (contextChanged) delete input.context;
     else if (input.context) {
       const { previewDigest, ...options } = input.context;
@@ -142,6 +158,7 @@ export async function restorePendingDispatchCommand({
     if (command.materialTextMissing) input.material = { ...input.material, requiresText: true };
     await recoverDispatch({ ...command, input }, id, projectId, source, { origin, unconfirmedFork: unconfirmed && isForkCommand(command) });
   } catch (error) {
+    if (id && isMissingTask(error)) clearMissingTask(id, error.message);
     setMessage(error.status === 404 && error.fromApi ? "原任务已不可用。可复制原指令后重新选择。" : error.message);
   } finally {
     setBusy(false);
@@ -171,10 +188,10 @@ export async function copyWorkspaceText({
 
 export async function sendPendingCommand({
   client, acceptedTitle, automaticReceiptChecks, clearMissingTask, composerInput, currentTaskId, dispatchOrigin,
-  getRouteVisit, invalidateTaskDetail, navigate, onTaskLifecycleChange, onWorkstationUpdate, originStillOpen,
+  getRouteVisit, invalidateTaskDetail, onAccepted, onTaskLifecycleChange, onWorkstationUpdate, originStillOpen,
   readReceiptTarget, receiptTarget, refreshAfterAutomaticReceipts, refreshAfterCancel, reportPreferenceFailure,
   setAcceptance, setBusy, setCancelMessage, setDispatchNotice, setMessage, setNeedsLogin, setQueueReload, setReload,
-  setTask, wakeTaskPoll,
+  setTask, wakeTaskPoll, reviewReasonDrafts,
 }, command, checkOnly = false, origin = dispatchOrigin(), { fresh = false, automatic = false } = {}) {
   const {
     api, beginWrite, clearContextRecovery, dispatchDraftJournal, draftJournal, draftRestoreGenerations, drafts,
@@ -224,6 +241,7 @@ export async function sendPendingCommand({
   };
   let checkingReceipt = automatic || checkOnly || command.materialTextMissing || (command.externalDigest && !command.input);
   let foundOriginalReceipt = false;
+  let revisionUnavailable = false;
   let recentRouteMissing = false;
   let contextRouteMissing = false;
   let reviewRouteMissing = false;
@@ -286,6 +304,10 @@ export async function sendPendingCommand({
       }
       if (composerDispatch && target.capabilities?.composerSettings !== true) {
         composerSettingsUnavailable = true;
+        checkingReceipt = true;
+      }
+      if (command.input?.revisionOfReviewId && target.capabilities?.reviewRevision !== true) {
+        revisionUnavailable = true;
         checkingReceipt = true;
       }
       if (structuredDispatch && target.capabilities?.projectFileReferences !== true) {
@@ -409,6 +431,17 @@ export async function sendPendingCommand({
       return;
     }
     if (reviewAction) {
+      const [, , , taskKey, , assignmentKey, operation] = command.path.split("/");
+      const assignmentId = decodeURIComponent(assignmentKey);
+      const revised = command.input.verdict === "revised" && !command.input.reasonOnly;
+      if (receipt.taskId !== decodeURIComponent(taskKey) || typeof receipt.assignmentId !== "string" ||
+          operation === "verdict" && (receipt.verdict !== command.input.verdict ||
+            (revised ? receipt.reviewAssignmentId : receipt.assignmentId) !== assignmentId ||
+            !Array.isArray(receipt.reasonTags) || !(receipt.note === null || typeof receipt.note === "string") ||
+            typeof receipt.updatedAt !== "string" || !Number.isFinite(Date.parse(receipt.updatedAt)))) {
+        throw new Error("无法确认审稿或裁决回执");
+      }
+      if (operation === "verdict") reviewReasonDrafts.settle(command.key, receipt);
       removePending(command.key);
       if (automatic) refreshAfterAutomaticReceipts.current = true;
       else {
@@ -416,7 +449,8 @@ export async function sendPendingCommand({
         wakeTaskPoll.current?.();
         onWorkstationUpdate();
       }
-      return originStillOpen(origin) ? "settled" : undefined;
+      // Navigation and composer changes still belong to the original visit.
+      return originStillOpen(origin) ? { receipt } : undefined;
     }
     if (command.externalDigest && !command.input) {
       client.acceptExternalReceipt(command.key);
@@ -469,13 +503,13 @@ export async function sendPendingCommand({
       });
       client.draftCleared(command.draft.key);
     }
-    if (stillAtOrigin) {
-      if (!automatic && sameDraft && origin.taskId !== receipt.taskId) navigate(receipt.taskId);
-      if (dispatch && (foundOriginalReceipt || command.input?.imageId || !sameDraft)) {
-        setAcceptance({ taskId: receipt.taskId, url: documentUrl(), visit: getRouteVisit(),
-          message: foundOriginalReceipt ? "已查到原回执，工作机已受理。"
-            : command.input?.imageId ? "带图派发已受理。" : "工作机已受理派发。" });
-      }
+    const confirmedNewTaskRetry = origin.taskId === null && !checkOnly && !automatic && !foundOriginalReceipt;
+    const navigateAccepted = Boolean(dispatch && (fresh || confirmedNewTaskRetry) && !automatic && sameDraft && stillAtOrigin && !foundOriginalReceipt);
+    if (dispatch) onAccepted(receipt, navigateAccepted);
+    if (dispatch && (!navigateAccepted || command.input?.imageId)) {
+      setAcceptance({ taskId: receipt.taskId, assignmentId: receipt.assignmentId, url: documentUrl(), visit: getRouteVisit(),
+        message: foundOriginalReceipt ? "已查到原回执，工作机已受理。"
+          : command.input?.imageId ? "带图派发已受理。" : "工作机已受理派发。" });
     }
     if (automatic) refreshAfterAutomaticReceipts.current = true;
     else {
@@ -521,7 +555,7 @@ export async function sendPendingCommand({
         invalidateTaskDetail();
       }
       report(`${error.message}。工作机未受理，恢复任务后可取回派发草稿。`);
-    } else if (!checkingReceipt && dispatch && error.fromApi && error.status === 404 && error.errorCode === "TASK_NOT_FOUND") {
+    } else if (!checkingReceipt && dispatch && isMissingTask(error)) {
       updatePendingRecovery(command, "rejected");
       if (currentTaskId.current && dispatchPath(command).startsWith(`/api/tasks/${encodeURIComponent(currentTaskId.current)}/`)) {
         clearMissingTask(currentTaskId.current, error.message);
@@ -545,12 +579,13 @@ export async function sendPendingCommand({
         report("暂未找到跨机交接回执。重新选择相同材料和指令可用原请求重试。");
         return automatic ? "receipt-missing" : undefined;
       }
-      if (automatic && missingOnOriginalTarget) {
+      if (missingOnOriginalTarget) {
         const current = findPending(command.key);
-        if (current && blocksDispatch(current)) {
+        const unblock = automatic && current && blocksDispatch(current);
+        if (current && !current.receiptMissing && (unblock || revisionUnavailable)) {
           markReceiptMissing(command.key);
-          setDispatchNotice(notice => notice?.pendingKey === command.key ? null : notice);
         }
+        if (unblock) setDispatchNotice(notice => notice?.pendingKey === command.key ? null : notice);
       }
       if (reviewAction && reviewRouteMissing) {
         markContextRecovery(command, "review-action-downgraded");
@@ -583,6 +618,8 @@ export async function sendPendingCommand({
         report("工作机暂未找到回执。可升级后重试，或取回交接草稿。");
       } else if (fork && hasForkSource(command)) {
         report("工作机暂未找到回执。可继续核对，或确认受理状态未知后取回分叉草稿。");
+      } else if (revisionUnavailable) {
+        report("当前工作机无法记录审稿修订归因，且未找到原回执。可取回草稿并明确移除关联。");
       } else if (recentRouteMissing) {
         report("当前工作机不支持自动续聊，且暂未找到原回执。原请求仍待核对。");
       } else if (legacyTargetUnverified || (automatic && legacyWorkstationCommand)) {
@@ -595,7 +632,7 @@ export async function sendPendingCommand({
       const unavailable = error.errorCode === "INPUT_IMAGE_UNAVAILABLE";
       updatePendingRecovery(command, unavailable ? "unavailable" : "verify");
       report(unavailable ? "原截图引用已失效。可取回派发草稿并重新附图。" : `${error.message}。请先核对原回执。`);
-    } else if (!checkingReceipt && dispatch && error.errorCode === "DISPATCH_REJECTED" &&
+    } else if (!checkingReceipt && dispatch && ["DISPATCH_REJECTED", "REVISION_SOURCE_INVALID"].includes(error.errorCode) &&
       (error.status === 400 || error.status === 404)) {
       updatePendingRecovery(command, "rejected");
       report(`${error.message}。工作机未受理，可取回原派发草稿。`);
@@ -633,7 +670,7 @@ export async function sendPendingCommand({
 }
 
 export async function submitCommand({
-  client, bootstrap, busy, dispatchOrigin, pendingDispatchCandidate, pendingDispatchProblem,
+  client, bootstrap, busy, dispatchOrigin, pendingDispatchCandidate, pendingDispatchProblem, onPending,
   reportPreferenceFailure, send, setBusy, setCancelMessage, setMessage, setNeedsLogin, setPending, setReload,
 }, path, input, label, snapshot, cancelTaskId) {
   const {
@@ -683,12 +720,19 @@ export async function submitCommand({
     setCancelMessage("");
   }
   try {
-    if (expectedWorkstation === null) {
+    // A failed capability check has no dispatch receipt. Keep the draft editable
+    // without creating a pending command or uploading an attachment.
+    if (expectedWorkstation === null || input.revisionOfReviewId) {
       try {
         const target = await api("/api/bootstrap", undefined, targetInstanceId);
-        if (target.workstationUuid) {
+        if ((target.workstationUuid ?? null) !== expectedWorkstation) {
           setReload(value => value + 1);
           setMessage("工作机身份已变化。草稿已保留，请在当前工作机重新确认。");
+          return;
+        }
+        if (input.revisionOfReviewId && target.capabilities?.reviewRevision !== true) {
+          setReload(value => value + 1);
+          setMessage("工作机已停止支持修订归因。尚未发送，请核对草稿。");
           return;
         }
       } catch (error) {
@@ -782,6 +826,7 @@ export async function submitCommand({
     }
     if (cancelTaskId) command.cancelTaskId = cancelTaskId;
     savePending(command, { retainInTab: isRecentCommand(command) });
+    onPending?.(command);
     return await send(command, false, origin, { fresh: true });
   } catch {
     const failure = "浏览器无法暂存请求。请允许本地存储后重试。";

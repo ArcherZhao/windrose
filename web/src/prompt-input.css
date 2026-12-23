@@ -58,7 +58,7 @@
 }
 
 @layer windrose {
-  :root:not([data-pointer-focus]) .composer-editor:focus-within { border-color: var(--accent); }
+  .composer-editor:has(:focus:not([data-pointer-focus])) { border-color: var(--accent); }
 }
 
 .windrose-prompt .composer-toolbar {
@@ -312,10 +312,10 @@
   border-top-color: var(--line);
   border-radius: 0 0 var(--radius-xl) var(--radius-xl);
 }
-:root:not([data-pointer-focus]) .dispatch-form:has(> .windrose-prompt.composer-editor:focus-within) > .dispatch-targets {
+.dispatch-form:has(> .windrose-prompt.composer-editor :focus:not([data-pointer-focus])) > .dispatch-targets {
   border-color: var(--accent);
 }
-:root:not([data-pointer-focus]) .dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor:focus-within {
+.dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor:has(:focus:not([data-pointer-focus])) {
   border-top-color: var(--line);
 }
 @media (max-width: 400px) {

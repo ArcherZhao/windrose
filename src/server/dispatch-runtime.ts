@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { realpathSync } from "node:fs";
 import type { DataUIPart, TextUIPart } from "ai";
 import type { FastifyBaseLogger } from "fastify";
+import { isUuid4 } from "../memory/project-key.ts";
 import { contextInstructionSuffix } from "../memory/dialects.ts";
 import type { ProjectIdentity } from "../memory/types.ts";
 import { FileReferenceBindingChanged } from "../project-file-references.ts";
@@ -58,6 +59,7 @@ type Interaction<T> = T & { childKey?: string; projectId: string; toolId: string
 type ParentNotification = {
   generation: number;
   requestId: string;
+  fingerprint?: string;
   outcome: "sending" | "injected" | "unknown" | "failed" | "unavailable";
 };
 
@@ -413,8 +415,8 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
   return {
     parts: processParts,
     ...(subagents?.length ? { subagents: archivedChildren(subagents, true).map(child => {
-      const outcome = notificationFor(live, child)?.outcome;
-      return outcome ? { ...child, parentNotification: outcome === "sending" ? "unknown" : outcome } : child;
+      const notification = notificationFor(live, child);
+      return notification ? { ...child, ...notificationProjection(notification, true) } : child;
     }) } : {}),
     ...(truncated ? { truncated: true } : {}),
     ...(activitiesTruncated ? { activitiesTruncated } : {}),
@@ -433,6 +435,14 @@ export type LiveProjection = "legacy" | "parts";
 function notificationFor(live: LiveDispatch, child: SubagentSnapshot) {
   const notification = live.parentNotifications?.get(child.childKey);
   return notification?.generation === child.generation ? notification : undefined;
+}
+
+function notificationProjection(notification: ParentNotification | undefined, archived = false) {
+  if (!notification) return {};
+  return {
+    parentNotification: archived && notification.outcome === "sending" ? "unknown" : notification.outcome,
+    ...(notification.fingerprint ? { parentNotificationFingerprint: notification.fingerprint } : {}),
+  };
 }
 
 // The steer handle belongs to the root prompt only. A nested child must never
@@ -511,7 +521,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
       ? { subagents: current.subagents.map(child => ({
       ...child,
       ...(canNotifyParent(current, child) ? { canNotifyParent: true } : {}),
-      parentNotification: notificationFor(current, child)?.outcome,
+      ...notificationProjection(notificationFor(current, child)),
       cancelSupported: Boolean(!stopRequested && current.subagentHandle && child.cancelSupported &&
         current.cancelling?.get(child.childKey) !== child.generation),
       ...(current.unconfirmedCancels?.get(child.childKey) === child.generation && child.state !== "idle"
@@ -1167,7 +1177,12 @@ export function createDispatchRuntime({
 
   async function notifyParent(current: LiveDispatch, child: SubagentSnapshot, requestId: string) {
     const { childKey, generation } = child;
-    const notification: ParentNotification = { generation, requestId, outcome: "sending" };
+    // Browser commands use random UUID v4 keys. Publish only their one-way,
+    // domain-separated fingerprint, never a raw idempotency key or a hash of
+    // arbitrary (possibly low-entropy) keys supplied by older callers.
+    const fingerprint = isUuid4(requestId)
+      ? createHash("sha256").update("windrose-parent-notification-v1:" + requestId).digest("hex") : undefined;
+    const notification: ParentNotification = { generation, requestId, fingerprint, outcome: "sending" };
     (current.parentNotifications ??= new Map()).set(childKey, notification);
     const changed = () => { childrenChanged(current); notifyTaskEvent(current.taskId); };
     const handle = current.turnHandle!;

@@ -1261,7 +1261,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const entries = projects.list();
     return {
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
+      capabilities: { independentReview: true, reviewRevision: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
         sessionRead: readers.allowed(request), externalHandoff: true,
         assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request), ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
@@ -1849,7 +1849,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   function contextFreezer(project: Project, toolId: string, instruction: string, context: ContextOptions,
-    preview: boolean, fileReferenceInput?: FileReferenceInput, external?: ExternalHandoff): FreezeContext {
+    preview: boolean, fileReferenceInput?: FileReferenceInput, external?: ExternalHandoff,
+    revision?: { revisionOfReviewId: string; revisionQuoteRange?: { start: number; end: number } }): FreezeContext {
     return draft => {
       const memory = getMemory(true);
       if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
@@ -1861,6 +1862,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
         if (external) {
           const previewDigest = createHash("sha256")
             .update(JSON.stringify(["windrose-external-v1", compiled.previewDigest, external])).digest("hex");
+          compiled = { ...compiled, previewDigest };
+        }
+        if (revision) {
+          const previewDigest = createHash("sha256")
+            .update(JSON.stringify(["windrose-review-revision-v1", compiled.previewDigest, revision])).digest("hex");
           compiled = { ...compiled, previewDigest };
         }
         if (fileReferenceInput) {
@@ -1922,7 +1928,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       } catch (error) { throw new RequestError(400, error instanceof Error ? error.message : "无效交接材料"); }
     }
     if (value.resumeFromAssignmentId != null || value.sourceResultId != null || Object.hasOwn(value, "forkFromAssignmentId") ||
-      Object.hasOwn(value, "sourceRange") || Object.hasOwn(value, "cursorId")) {
+      Object.hasOwn(value, "sourceRange") || Object.hasOwn(value, "cursorId") ||
+      Object.hasOwn(value, "revisionOfReviewId") || Object.hasOwn(value, "revisionQuoteRange")) {
       throw new RequestError(400, "新任务可以选择已有会话，派发记录与结果来源限当前任务");
     }
     const session = sessionId ? { sessionId } : {};
@@ -1963,6 +1970,16 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const sessionId = value.sessionId == null ? null : text(value.sessionId, "sessionId", 1024);
     const resumeFromAssignmentId = value.resumeFromAssignmentId == null
       ? null : text(value.resumeFromAssignmentId, "resumeFromAssignmentId", 128);
+    const revisionOfReviewId = value.revisionOfReviewId === undefined
+      ? undefined : text(value.revisionOfReviewId, "revisionOfReviewId", 128);
+    let revisionQuoteRange: { start: number; end: number } | undefined;
+    if (value.revisionQuoteRange !== undefined) {
+      if (!revisionOfReviewId || !resumeFromAssignmentId || !isSourceRange(value.revisionQuoteRange)) {
+        throw new RequestError(400, "审稿引用范围只用于带归因的续聊");
+      }
+      revisionQuoteRange = { start: value.revisionQuoteRange.start, end: value.revisionQuoteRange.end };
+    }
+    const revision = revisionOfReviewId ? { revisionOfReviewId, ...(revisionQuoteRange ? { revisionQuoteRange } : {}) } : undefined;
     const expectedTaskVersion = mode === "recent" ? text(value.expectedTaskVersion, "expectedTaskVersion", 64) : undefined;
     if (expectedTaskVersion !== undefined) {
       if (!/^[a-f0-9]{64}$/.test(expectedTaskVersion)) throw new RequestError(400, "无效的 expectedTaskVersion");
@@ -2061,13 +2078,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
         ...(forkCursorId ? { forkCursorId } : {}),
         ...(recentScopes ?? sessionScopes(project, tool)),
       } : undefined;
-      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences);
+      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences, undefined, revision);
       if (preview) return { status: 200, body: publicContextPreview(store.previewDispatch(id, toolId, instruction,
-        sourceResultId, resume, settings, sourceRange, { material, freezeContext: freezeContext! }), preview, fileReferences) };
+        sourceResultId, resume, settings, sourceRange, { material, freezeContext: freezeContext!, revision }), preview, fileReferences) };
       return {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
-          collectDiffs, material, freezeContext, fileReferenceInput: fileReferences,
+          collectDiffs, material, freezeContext, fileReferenceInput: fileReferences, revision,
           clientSubmittedAt: readClientSubmittedAt(value.clientSubmittedAt),
         }),
       };
@@ -2075,7 +2092,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (preview) return action();
     return writeDispatch(request, target, {
       toolId, instruction, sourceResultId, ...session, ...settings, ...(expectedTaskVersion ? { expectedTaskVersion } : {}),
-      ...fileReferenceInput,
+      ...fileReferenceInput, ...revision,
       ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
       ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
     }, action);

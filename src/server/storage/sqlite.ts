@@ -372,6 +372,16 @@ export function initializeSchema(db: DatabaseSync) {
     if (!assignments.some(column => column.name === "external_handoff")) {
       db.exec("ALTER TABLE assignments ADD COLUMN external_handoff TEXT");
     }
+    for (const [name, type] of [
+      ["revision_of_review_id", "TEXT REFERENCES assignments(id)"],
+      ["revision_quote_kind", "TEXT CHECK (revision_quote_kind IN ('full', 'source'))"],
+      ["revision_quote_start", "INTEGER"],
+      ["revision_quote_end", "INTEGER"],
+    ]) {
+      if (!assignments.some(column => column.name === name)) {
+        db.exec(`ALTER TABLE assignments ADD COLUMN ${name} ${type}`);
+      }
+    }
     if (!assignments.some(column => column.name === "file_reference_input")) {
       db.exec("ALTER TABLE assignments ADD COLUMN file_reference_input TEXT");
     }
