@@ -1,19 +1,81 @@
 import React, { useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 
-import { dispatchStageLabel, pendingTaskApproval } from "./dispatch-feedback-state.js";
-import { resolveApprovalTarget } from "./approval-target.js";
+import { dispatchStageLabel, hasPendingTaskFeedback, pendingTaskActions, samePendingTaskFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
+import { createApprovalLookups } from "./approval-target.js";
+import { createFeedbackOperations, feedbackOperation, feedbackRequests, operationDeadline, parentNotificationFingerprint } from "./dispatch-feedback-operations.js";
+import "./dispatch-feedback.css";
 
 export function createDispatchFeedback() {
   let snapshot = new Map();
+  let pendingFeedback = new Map();
+  const pendingListeners = new Set();
+  const approvalLookups = createApprovalLookups();
   const listeners = new Map();
   const snapshotListeners = new Set();
+  const operations = createFeedbackOperations(() => snapshot);
+  let scopeIdentity;
+  let approvalVisible = true;
+  let lost = false;
+  const sanitizedEntries = new WeakMap();
+  function sanitized(entry) {
+    if (approvalVisible || !entry || !(entry.approval || entry.approvals)) return entry;
+    if (sanitizedEntries.has(entry)) return sanitizedEntries.get(entry);
+    const { approval, approvals, ...value } = entry;
+    sanitizedEntries.set(entry, value);
+    return value;
+  }
 
   function notify(ids) {
-    for (const id of ids) for (const listener of listeners.get(id) ?? []) listener();
+    let nextPending = pendingFeedback;
+    for (const id of ids) {
+      const value = snapshot.get(id);
+      const previous = pendingFeedback.get(id);
+      const next = hasPendingTaskFeedback(value) ? value : undefined;
+      if (!samePendingTaskFeedback(previous, next)) {
+        if (nextPending === pendingFeedback) nextPending = new Map(pendingFeedback);
+        if (next) nextPending.set(id, next);
+        else nextPending.delete(id);
+      }
+      for (const listener of listeners.get(id) ?? []) listener();
+    }
+    if (nextPending !== pendingFeedback) {
+      pendingFeedback = nextPending;
+      for (const listener of pendingListeners) listener();
+    }
     for (const listener of snapshotListeners) listener();
   }
 
   return {
+    ...operations,
+    approvalLookups,
+    getPendingFeedback: () => pendingFeedback,
+    subscribePendingFeedback(listener) {
+      pendingListeners.add(listener);
+      return () => pendingListeners.delete(listener);
+    },
+    approvalDetailsVisible: () => approvalVisible,
+    setScope(identity, options) {
+      const previousVisible = approvalVisible;
+      approvalVisible = options.approvalVisible !== undefined ? options.approvalVisible : true;
+      const reset = identity !== scopeIdentity || options.accessLost && !lost;
+      scopeIdentity = identity;
+      lost = options.accessLost;
+      operations.setScope(identity, options);
+      if (reset) {
+        const previous = snapshot;
+        snapshot = new Map();
+        notify(previous.keys());
+      } else if (previousVisible !== approvalVisible && !approvalVisible) {
+        snapshot = new Map([...snapshot].map(([id, entry]) => [id, sanitized(entry)]));
+        notify(snapshot.keys());
+      }
+      if (previousVisible !== approvalVisible) {
+        // Permission changes can switch between detail and summary views even
+        // when the next actionable snapshot contains the same records.
+        pendingFeedback = new Map(pendingFeedback);
+        for (const listener of pendingListeners) listener();
+      }
+    },
     getSnapshot: () => snapshot,
     subscribeSnapshot(listener) {
       snapshotListeners.add(listener);
@@ -34,7 +96,8 @@ export function createDispatchFeedback() {
       if (retain) {
         const changed = [];
         let updated = snapshot;
-        for (const [id, entry] of next) {
+        for (const [id, original] of next) {
+          const entry = sanitized(original);
           const previous = snapshot.get(id);
           if (previous === entry || (previous?.revision ?? -1) > entry.revision) continue;
           if (updated === snapshot) updated = new Map(snapshot);
@@ -43,68 +106,111 @@ export function createDispatchFeedback() {
         }
         if (!changed.length) return;
         snapshot = updated;
+        operations.reconcileOperations(new Map(changed.map(id => [id, updated.get(id)])));
         notify(changed);
       } else {
         const changed = new Set([...snapshot.keys(), ...next.keys()]);
-        snapshot = new Map(next);
+        snapshot = new Map([...next].map(([id, entry]) => [id, sanitized(entry)]));
+        operations.reconcileOperations(snapshot);
         notify(changed);
       }
     },
   };
 }
 
-function RemoteApprovalLink({ workstation, workstationUuid, taskId, pending, selectableWorkstations }) {
+function RemoteApprovalLink({ lookups, targetKey, workstation, workstationUuid, taskId, pending,
+  selectableWorkstations, actionId, requested }) {
   const [resolution, setResolution] = useState(null);
-  const [retry, requestRetry] = useState(0);
-  const observedWorkstationUuids = useRef(new Map());
-  const resolve = useEffectEvent(signal => resolveApprovalTarget({
+  const options = () => ({
     workstation, workstationUuid, taskId, assignmentId: pending.assignmentId,
     requestId: pending.requestId, locator: pending.locator, expiresAt: pending.expiresAt, deadline: pending.deadline,
-    selectableWorkstations, observedWorkstationUuids: observedWorkstationUuids.current, signal,
-  }));
-  useEffect(() => {
-    const controller = new AbortController();
-    setResolution(null);
-    void resolve(controller.signal).then(href => {
-      if (!controller.signal.aborted) setResolution({ href });
-    }, error => {
-      if (!controller.signal.aborted) setResolution({ error: error.message });
-    });
-    return () => controller.abort();
-  }, [retry]);
-  if (resolution?.href) return <a className="quiet" href={resolution.href} target="_blank" rel="noopener noreferrer">处理审批</a>;
+    selectableWorkstations,
+  });
+  const subscribe = useEffectEvent(() => lookups.subscribe(targetKey, options(), setResolution));
+  useEffect(() => subscribe(), [lookups, targetKey]);
+  if (resolution?.href) {
+    if (requested && requested !== resolution.requestId) {
+      return <span role="status">无法核对链接中的原审批请求。</span>;
+    }
+    return <a id={actionId} className="quiet" href={resolution.href} target="_blank" rel="noopener noreferrer">处理审批 · 前往授权入口</a>;
+  }
   if (resolution?.error) return <>
     <span role="status">{resolution.error}</span>
-    <button type="button" className="quiet" onClick={() => requestRetry(value => value + 1)}>重试定位审批</button>
+    <button type="button" className="quiet" onClick={() => lookups.retry(targetKey, options())}>重试定位审批</button>
   </>;
   return <span role="status">正在定位审批入口…</span>;
 }
 
-export function TaskApprovalReminder({ store, taskId, assignments, allowed, workstation, workstationUuid, selectableWorkstations, taskHref, onOpen }) {
-  const feedback = useSyncExternalStore(store.subscribeSnapshot, store.getSnapshot);
+function ApprovalEntry({ pending, allowed, workstation, workstationUuid, taskId, selectableWorkstations, taskHref, onOpen, actionId, lookups, requested }) {
+  if (allowed && pending.requestId) return <a id={actionId} className="quiet" href={taskHref(pending.assignmentId, pending.requestId)}
+    onClick={event => onOpen(event, pending.assignmentId, pending.requestId)}>处理审批</a>;
+  const directory = (selectableWorkstations ?? []).map(entry => [
+    entry.workstation.homePath, entry.workstation.targetBinding, entry.workstation.shareOrigin, entry.overviewWorkstationUuid,
+  ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  const targetKey = JSON.stringify([workstation.storageKey(""), workstationUuid, taskId, pending.assignmentId,
+    pending.expiresAt, pending.requestId, pending.locator, directory]);
+  return <RemoteApprovalLink key={targetKey} {...{ lookups, targetKey, workstation, workstationUuid, taskId, pending, selectableWorkstations, actionId, requested }} />;
+}
+
+export function TaskApprovalReminder({ store, taskId, assignments, allowed, workstation, workstationUuid, selectableWorkstations,
+  taskHref, onOpen, sessions, onLocate }) {
+  const feedback = useSyncExternalStore(store.subscribePendingFeedback, store.getPendingFeedback);
+  const operations = useSyncExternalStore(store.subscribePendingOperations, store.getPendingOperations);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [, checkExpiry] = useState(0);
-  const pending = pendingTaskApproval(feedback, taskId, assignments);
-  const deadline = pending?.deadline;
+  const actions = pendingTaskActions(feedback, taskId, assignments, operations, { summaryOnly: !store.approvalDetailsVisible() || !allowed && !workstation.targetBinding, active: store.operationsActive() });
+  const deadline = actions.find(item => item.deadline)?.deadline;
   useEffect(() => {
     if (deadline === undefined) return;
     const timeout = setTimeout(() => checkExpiry(value => value + 1), Math.max(1, deadline - performance.now() + 1));
     return () => clearTimeout(timeout);
   }, [deadline]);
-  if (!pending) return null;
-  const { count, assignmentId, expiresAt, requestId, locator } = pending;
-  const directory = (selectableWorkstations ?? []).map(entry => [
-    entry.workstation.homePath, entry.workstation.targetBinding, entry.workstation.shareOrigin, entry.overviewWorkstationUuid,
-  ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-  const targetKey = JSON.stringify([workstation.storageKey(""), workstationUuid, taskId, assignmentId, expiresAt,
-    requestId, locator, directory]);
-  return <div className="notice task-approval-reminder" aria-label="待审批提醒">
-    <div role="status">
-      <strong>{count} 项待审批</strong>
-      <span> · 最近截止 <time dateTime={expiresAt}>{new Date(expiresAt).toLocaleTimeString()}</time></span>
+  const multiple = actions.length > 1;
+  useEffect(() => {
+    if (!multiple) setMenuOpen(false);
+  }, [multiple]);
+  if (!actions.length) return null;
+  const counts = Object.fromEntries(["approval", "elicitation", "needs_check"].map(kind => [
+    kind, actions.filter(item => item.kind === kind).reduce((sum, item) => sum + item.count, 0)]));
+  const labels = { approval: "待审批", elicitation: "待回答", needs_check: "待核对" };
+  const idFor = item => `task-feedback-${item.assignmentId}-${item.originalKind ?? item.kind}-${item.requestId ?? item.childKey ?? "item"}-${item.generation ?? "parent"}`;
+  function locate(item) {
+    const originId = idFor(item);
+    if (item.originalKind === "approval" && item.requestId && allowed) {
+      onLocate?.(item.assignmentId, { kind: "needs_check", originalKind: "approval", requestId: item.requestId, childKey: item.childKey, originId });
+    } else onLocate?.(item.assignmentId, { kind: item.originalKind === "elicitation" ? "elicitation" : item.kind,
+      requestId: item.requestId, childKey: item.childKey, originalKind: item.originalKind, originId });
+  }
+  const control = item => item.kind === "approval" ? <ApprovalEntry pending={item} actionId={idFor(item)} lookups={store.approvalLookups}
+    {...{ allowed, workstation, workstationUuid, taskId, selectableWorkstations, taskHref, onOpen }} />
+    : <button id={idFor(item)} type="button" className="quiet" onClick={() => locate(item)}>{item.kind === "elicitation" ? "处理提问" : "查看待核对"}</button>;
+  const totals = Object.entries(counts).filter(([, count]) => count).map(([kind, count]) => <strong key={kind}>{count} 项{labels[kind]}</strong>);
+  const { turnNumbers } = taskActionIndex(assignments);
+  const actionLabel = (item, heading = true) => {
+    const turn = turnNumbers.get(item.assignmentId);
+    const session = sessions?.byAssignment?.get(item.assignmentId);
+    return <div className="task-feedback-target">
+      {heading && <strong>{labels[item.kind]} · </strong>}
+      <span>{session ? session.name + " · " + session.toolName + " · " : ""}第 {turn} 次派发</span>
+      {item.childTitle && <span> · 子 Agent {item.childTitle}</span>}
+      {heading && item.count > 1 && <span> · {item.count} 项</span>}
+      {heading && item.expiresAt && <span> · 截止 {new Date(item.expiresAt).toLocaleTimeString()}</span>}
+    </div>;
+  };
+  return <div className="notice task-approval-reminder task-feedback-reminder" aria-label="待审批提醒">
+    <div className="task-feedback-summary" role="status">
+      {totals}
+      {deadline !== undefined && <span>最近截止 <time dateTime={actions[0].expiresAt}>
+        {new Date(actions[0].expiresAt).toLocaleTimeString()}</time></span>}
     </div>
-    {allowed && requestId ? <a className="quiet" href={taskHref(assignmentId, requestId)}
-      onClick={event => onOpen(event, assignmentId, requestId)}>处理审批</a>
-      : <RemoteApprovalLink key={targetKey} {...{ workstation, workstationUuid, taskId, pending, selectableWorkstations }} />}
+    {actions.length === 1 ? <div className="task-feedback-single">{actionLabel(actions[0], false)}{control(actions[0])}</div> : <details className="task-feedback-menu" onToggle={event => setMenuOpen(event.currentTarget.open)}>
+      <summary id="task-feedback-menu-toggle">查看待办</summary>
+      <ul>{menuOpen && actions.map(item => <li key={idFor(item)}>
+          {actionLabel(item)}
+          {control(item)}
+        </li>
+      )}</ul>
+    </details>}
   </div>;
 }
 
@@ -114,6 +220,28 @@ export function useDispatchFeedback(store, taskId, assignmentId) {
     const feedback = store.getSnapshot().get(assignmentId);
     return feedback?.taskId === taskId ? feedback : null;
   });
+}
+
+function useOperation(store, info, initial = {}) {
+  useSyncExternalStore(store.subscribeOperationScope, store.getOperationScopeVersion);
+  const key = store.operationKey(info);
+  const subscribe = useCallback(listener => store.subscribeOperation(key, listener), [store, key]);
+  const value = useSyncExternalStore(subscribe, () => store.getOperations().get(key)) ?? initial;
+  const get = () => store.getOperations().get(key) ?? initial;
+  const update = (patch, attempt) => store.updateOperation(key, info,
+    previous => ({ ...(previous ?? initial), ...(typeof patch === "function" ? patch(previous ?? initial) : patch) }), attempt);
+  return { value, get, update, expire: () => store.expireOperation(key, info), allowed: () => key === store.operationKey(info) && store.operationAllowed(info) };
+}
+
+function useRequestExpiry(feedback, request, expire) {
+  const deadline = operationDeadline(feedback, request);
+  const [, wake] = useState(0);
+  useEffect(() => {
+    if (deadline <= performance.now()) { expire(); return; }
+    const timeout = setTimeout(() => { expire(); wake(value => value + 1); }, Math.max(1, deadline - performance.now() + 1));
+    return () => clearTimeout(timeout);
+  }, [deadline]);
+  return deadline <= performance.now();
 }
 
 function Elapsed({ feedback }) {
@@ -160,11 +288,11 @@ const approvalScopeLabels = {
 };
 
 // A failed transport can still have an idempotent command receipt.
-async function sendFeedbackReply(api, assignmentId, requestId, kind, key, body) {
-  const received = receipt => receipt?.assignmentId === assignmentId && receipt.requestId === requestId;
+async function sendFeedbackReply(api, taskId, assignmentId, requestId, kind, { key, body, headers }) {
+  const received = receipt => receipt?.taskId === taskId && receipt.assignmentId === assignmentId && receipt.requestId === requestId;
   try {
     const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/${kind}/${encodeURIComponent(requestId)}`, {
-      method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
+      method: "POST", headers: { ...headers, "Content-Type": "application/json", "Idempotency-Key": key },
       body: JSON.stringify(body), signal: AbortSignal.timeout(15000),
     });
     return { phase: received(receipt) ? "accepted" : "unknown" };
@@ -173,7 +301,7 @@ async function sendFeedbackReply(api, assignmentId, requestId, kind, key, body) 
     if (error.status === 429) return { phase: "unknown" };
     if (error.status >= 400 && error.status < 500) return { phase: "rejected", error };
     try {
-      const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { signal: AbortSignal.timeout(5000) });
+      const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, { headers, signal: AbortSignal.timeout(5000) });
       return { phase: received(receipt) ? "accepted" : "unknown" };
     } catch {
       return { phase: "unknown" };
@@ -181,38 +309,26 @@ async function sendFeedbackReply(api, assignmentId, requestId, kind, key, body) 
   }
 }
 
-function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publicHref, onUpdate }) {
-  const [phase, setPhase] = useState("ready");
-  const answering = useRef(false);
-  const attempt = useRef(null);
-  const [expired, setExpired] = useState(false);
+function ApprovalRequest({ store, approval, feedback, api, assignmentId, allowed, publicHref, onUpdate }) {
+  const operation = useOperation(store, feedbackOperation(feedback, "approval", approval), { phase: "ready" });
+  const { phase } = operation.value;
+  const expired = useRequestExpiry(feedback, approval, operation.expire);
   const remaining = Date.parse(approval.expiresAt) - Date.parse(feedback.serverTime);
-  useEffect(() => {
-    const timeout = setTimeout(() => setExpired(true), Math.max(0, remaining - (performance.now() - feedback.receivedAt)));
-    return () => clearTimeout(timeout);
-  }, [remaining, feedback.receivedAt]);
-
-  const canAnswer = allowed && !expired && !feedback.stale && !feedback.stopRequested && remaining > 0;
+  const canAnswer = allowed && !expired && operation.allowed();
   const options = Array.isArray(approval.options) && approval.options.length > 0 ? approval.options : null;
 
   async function answer(payload) {
-    if (!canAnswer || answering.current || !["ready", "unknown"].includes(phase) ||
-      navigator.onLine === false || remaining <= performance.now() - feedback.receivedAt) return;
-    if (!attempt.current && payload) attempt.current = { key: crypto.randomUUID(), body: payload };
-    if (!attempt.current) return;
-    const { key, body } = attempt.current;
-    answering.current = true;
-    setPhase("sending");
-    await sendFeedbackReply(api, assignmentId, approval.requestId, "approvals", key, body).then(result => {
-      setPhase(result.phase);
-    }).finally(() => {
-      answering.current = false;
-      onUpdate();
-    });
+    const current = operation.get();
+    if (!allowed || !operation.allowed() || !["ready", "unknown"].includes(current.phase)) return;
+    const attempt = current.attempt ?? (payload && { key: crypto.randomUUID(), body: payload, headers: store.operationHeaders() });
+    if (!attempt || !operation.update({ phase: "sending", attempt })) return;
+    await sendFeedbackReply(api, feedback.taskId, assignmentId, approval.requestId, "approvals", attempt).then(result => {
+      operation.update({ phase: result.phase, attempt: result.phase === "unknown" ? attempt : undefined }, attempt);
+    }).finally(onUpdate);
   }
 
   const heading = approval.kind === "plan" ? "计划审批" : "等待审批";
-  return <section className="notice" aria-label={heading}>
+  return <section className="notice" aria-label={heading} id={`approval-${assignmentId}-${approval.requestId}`} tabIndex={-1}>
     <strong>{approval.childKey ? `子 Agent · ${approval.childTitle ?? approval.childKey} · ` : ""}{heading}{approval.title ? ` · ${approval.title}` : ""}</strong>
     {approval.plan && <pre className="message-live-text">{approval.plan}</pre>}
     {approval.detail && <pre className="message-live-text">{approval.detail}</pre>}
@@ -222,6 +338,7 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
       <p>涉及路径</p>
       <ul>{approval.locations.map(path => <li key={path}><code>{path}</code></li>)}</ul>
     </div>}
+    {(feedback.stale || feedback.stopRequested) && <p role="status">审批状态待确认。</p>}
     <p>截止 <time dateTime={approval.expiresAt}>{new Date(approval.expiresAt).toLocaleTimeString()}</time></p>
     {expired ? <p role="status">审批等待已到期。</p> : phase === "accepted" ? <p role="status">工作机已受理决定。</p>
       : phase === "ended" ? <p role="status">审批已经结束。</p>
@@ -231,6 +348,7 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
           重试原审批决定
         </button>
       </>
+      : phase === "sending" ? <p role="status">正在确认审批决定…</p>
       : phase === "rejected" ? <p role="status">审批请求未受理，请核对入口权限或所选选项。</p>
       : allowed ? <div className="actions">
         {options ? <>
@@ -251,27 +369,46 @@ function ApprovalRequest({ approval, feedback, api, assignmentId, allowed, publi
   </section>;
 }
 
-export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref, onUpdate, onReady }) {
+export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref,
+  onUpdate, onReady, workstation, workstationUuid, selectableWorkstations }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
   const container = useRef(null);
-  const approvals = running && !feedback?.stopRequested && feedback
-    ? feedback.approvals ?? (feedback.approval ? [feedback.approval] : []) : [];
-  const requests = requested ? approvals.filter(item => item.requestId === requested) : approvals;
-  const unavailable = requested && running && feedback && !feedback.stale && !requests.length &&
-    !allowed && !publicHref && feedback.approvalPending;
-  const ended = requested && !unavailable && (!running || feedback && !feedback.stale && !requests.length);
-  const rendered = Boolean(ended || unavailable || requests.length);
+  const [, wake] = useState(0);
+  const allApprovals = running && feedback && store.approvalDetailsVisible() && (allowed || publicHref) ? feedbackRequests(feedback, "approval") : [];
+  const approvals = requested ? allApprovals.filter(item => item.requestId === requested) : allApprovals;
+  const pending = running && feedback && !allApprovals.length && feedback.approvalPending;
+  const deadline = pending ? operationDeadline(feedback, pending) : undefined;
   useEffect(() => {
-    if (requested && rendered) onReady?.(container.current, requested);
-  }, [requested, rendered, onReady]);
+    if (deadline === undefined || deadline <= performance.now()) return;
+    const timeout = setTimeout(() => { wake(value => value + 1); onUpdate?.(); }, Math.max(1, deadline - performance.now() + 1));
+    return () => clearTimeout(timeout);
+  }, [deadline, onUpdate]);
+  const unavailable = requested && running && feedback && !feedback.stale &&
+    !approvals.some(item => item.requestId === requested) && !allowed && pending;
+  const ended = requested && !unavailable && (!running || feedback && !feedback.stale &&
+    !approvals.some(item => item.requestId === requested));
+  const rendered = Boolean(ended || unavailable || approvals.length || pending);
+  useEffect(() => {
+    if (requested && rendered) {
+      const target = document.getElementById(`approval-${assignmentId}-${requested}`);
+      onReady?.(target ?? container.current, requested);
+    }
+  }, [requested, rendered, onReady, assignmentId]);
   if (!rendered) return null;
-  return <div className="dispatch-approvals" id={`approvals-${assignmentId}`} ref={container}>
+  return <div className="dispatch-approvals" id={`approvals-${assignmentId}`} ref={container} tabIndex={-1}>
     {ended && <p className="notice" role="status">链接中的审批请求已结束。</p>}
     {unavailable && <p className="notice" role="status">请在已认证远程工作台核对原审批请求。</p>}
-    {requests.map(approval => <ApprovalRequest key={approval.requestId} {...{ approval, feedback, api, assignmentId, allowed, onUpdate }}
+    {pending && <section className="notice" aria-label="审批摘要">
+      <strong>{pending.count} 项待审批</strong>
+      <p>最近截止 <time dateTime={pending.expiresAt}>{new Date(pending.expiresAt).toLocaleTimeString()}</time></p>
+      {feedback.stale || feedback.stopRequested || deadline <= performance.now() ? <p role="status">审批状态待确认，请刷新。</p>
+        : workstation && <ApprovalEntry pending={{ ...pending, assignmentId, deadline }} allowed={false}
+          lookups={store.approvalLookups} requested={requested}
+          {...{ workstation, workstationUuid, taskId, selectableWorkstations }} />}
+    </section>}
+    {approvals.map(approval => <ApprovalRequest key={approval.requestId} {...{ store, approval, feedback, api, assignmentId, allowed, onUpdate }}
       publicHref={publicHref?.(approval.requestId)} />)}
   </div>;
-
 }
 
 function initialElicitationValues(fields) {
@@ -285,20 +422,14 @@ function initialElicitationValues(fields) {
   return values;
 }
 
-function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate }) {
-  const [values, setValues] = useState(() => initialElicitationValues(elicitation.fields));
-  const [phase, setPhase] = useState("ready");
-  const [errorText, setErrorText] = useState("");
-  const answering = useRef(false);
-  const attempt = useRef(null);
-  const [expired, setExpired] = useState(false);
-  const remaining = Date.parse(elicitation.expiresAt) - Date.parse(feedback.serverTime);
-  useEffect(() => {
-    const timeout = setTimeout(() => setExpired(true), Math.max(0, remaining - (performance.now() - feedback.receivedAt)));
-    return () => clearTimeout(timeout);
-  }, [remaining, feedback.receivedAt]);
-
-  const canAnswer = !expired && !feedback.stale && !feedback.stopRequested && remaining > 0;
+function ElicitationRequest({ store, elicitation, feedback, api, assignmentId, onUpdate }) {
+  const operation = useOperation(store, feedbackOperation(feedback, "elicitation", elicitation),
+    { phase: "ready", values: initialElicitationValues(elicitation.fields), errorText: "" });
+  const { phase, values, errorText } = operation.value;
+  const setValues = update => operation.update(previous => ({ values: update(previous.values) }));
+  const setErrorText = errorText => operation.update({ errorText });
+  const expired = useRequestExpiry(feedback, elicitation, operation.expire);
+  const canAnswer = !expired && operation.allowed();
 
   function buildContent() {
     const content = {};
@@ -326,41 +457,32 @@ function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate
   }
 
   async function submitAction(action) {
-    if (!canAnswer || answering.current || !["ready", "unknown"].includes(phase) ||
-      navigator.onLine === false || remaining <= performance.now() - feedback.receivedAt) return;
+    const current = operation.get();
+    if (!operation.allowed() || !["ready", "unknown"].includes(current.phase)) return;
     setErrorText("");
-    if (!attempt.current && action) {
-      let body;
-      if (action === "accept") {
-        const content = buildContent();
-        if (!content) return;
-        body = { action: "accept", content };
-      } else {
-        body = { action };
-      }
-      attempt.current = { key: crypto.randomUUID(), body };
+    let attempt = current.attempt;
+    if (!attempt && action) {
+      const content = action === "accept" ? buildContent() : undefined;
+      if (action === "accept" && !content) return;
+      attempt = { key: crypto.randomUUID(), body: action === "accept" ? { action, content } : { action }, headers: store.operationHeaders() };
     }
-    if (!attempt.current) return;
-    const { key, body } = attempt.current;
-    answering.current = true;
-    setPhase("sending");
-    await sendFeedbackReply(api, assignmentId, elicitation.requestId, "elicitations", key, body).then(result => {
+    if (!attempt || !operation.update({ phase: "sending", attempt })) return;
+    await sendFeedbackReply(api, feedback.taskId, assignmentId, elicitation.requestId, "elicitations", attempt).then(result => {
       if (result.phase === "rejected") {
-        attempt.current = null;
-        setErrorText(result.error.message || "表单校验未通过");
-        setPhase("ready");
-      } else setPhase(result.phase);
-    }).finally(() => {
-      answering.current = false;
-      onUpdate();
-    });
+        operation.update({ attempt: undefined, errorText: result.error.message || "表单校验未通过", phase: "ready" }, attempt);
+      } else {
+        operation.update({ phase: result.phase, attempt: result.phase === "unknown" ? attempt : undefined,
+          values: result.phase === "unknown" ? current.values : {} }, attempt);
+      }
+    }).finally(onUpdate);
   }
 
-  return <section className="notice" aria-label="等待表单回复">
+  return <section className="notice" aria-label="等待表单回复" id={`elicitation-${assignmentId}-${elicitation.requestId}`} tabIndex={-1}>
     <strong>{elicitation.title ? `工具提问 · ${elicitation.title}` : "工具提问"}</strong>
     {elicitation.childKey && <strong>子 Agent · {elicitation.childTitle ?? elicitation.childKey}</strong>}
     <p>{elicitation.message}</p>
     {elicitation.description && <p className="muted">{elicitation.description}</p>}
+    {(feedback.stale || feedback.stopRequested) && <p role="status">提问状态待确认。</p>}
     {expired ? <p role="status">提问等待已到期。</p> : phase === "accepted" ? <p role="status">工作机已受理回复。</p>
       : phase === "ended" ? <p role="status">提问已经结束。</p>
       : phase === "unknown" ? <>
@@ -445,36 +567,45 @@ export function SubagentTree({ store, taskId, assignmentId, running, history, ap
   return <details className="handoff-history">
     <summary>子 Agent · {active}/{children.length} 活跃</summary>
     {children.filter(child => !child.parentKey || !children.some(parent => parent.childKey === child.parentKey)).map(child =>
-      <SubagentBranch key={child.childKey} {...{ child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
+      <SubagentBranch key={child.childKey} {...{ store, taskId, child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
   </details>;
 }
 
-function SubagentBranch({ child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
-  const [pending, setPending] = useState(null);
-  const [message, setMessage] = useState(null);
+function controlRejected(error) {
+  return error.fromApi && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
+}
+
+function SubagentBranch({ store, taskId, child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
+  const operation = useOperation(store, { taskId, assignmentId, kind: "cancel", childKey: child.childKey, generation: child.generation });
+  const { attempt: pending, message } = operation.value;
   const labels = { running: "运行中", requires_action: "等待操作", idle: "已结束", unknown: "状态未知", disconnected: "已断开", cancelled: "已取消", completed: "已完成", failed: "失败" };
   const active = ["running", "requires_action"].includes(child.state);
   async function cancel() {
-    if (pending === child.generation) return;
-    setPending(child.generation);
+    if (operation.get().attempt || !operation.allowed() || !workstationUuid) return;
+    const attempt = crypto.randomUUID();
+    if (!operation.update({ attempt, phase: "sending", message: undefined })) return;
     await api(`/api/assignments/${encodeURIComponent(assignmentId)}/subagents/${encodeURIComponent(child.childKey)}/cancel`, {
-        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID(),
+        method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": attempt,
           ...(workstationUuid ? { "X-Windrose-Expected-Workstation": workstationUuid } : {}) },
         body: JSON.stringify({ generation: child.generation }),
-      }).then(() => setMessage({ generation: child.generation, text: "停止请求已受理，等待子 Agent 确认。" }),
-        error => setMessage({ generation: child.generation, text: error.message ?? "停止结果未确认" })).finally(() => onUpdate?.());
+      }).then(() => operation.update({ message: "停止请求已受理，等待子 Agent 确认。", phase: "accepted" }, attempt),
+        error => {
+          const rejected = controlRejected(error);
+          operation.update({ message: rejected ? error.message || "停止请求未受理。" : "停止结果未确认。",
+            phase: rejected ? "rejected" : "unknown", attempt: rejected ? undefined : attempt }, attempt);
+        }).finally(() => onUpdate?.());
   }
-  return <section className="subagent-branch">
+  return <section className="subagent-branch" id={`subagent-${assignmentId}-${child.childKey}`} tabIndex={-1}>
     <strong>{child.title || "子 Agent"}</strong> <span className="muted">{labels[child.state] ?? child.state}{child.stopReason ? ` · ${child.stopReason}` : ""}</span>
     {child.description && <p>{child.description}</p>}
     {child.text && <pre className="handoff-text">{child.text}</pre>}
     {child.truncated && <p className="muted" role="status">部分正文或工具活动已省略。</p>}
     {child.activities?.map((activity, i) => <p className="muted" key={i}>{activity.title ?? activity.kind} {activity.status}</p>)}
-    {active && running && child.cancelSupported && <button type="button" className="quiet" disabled={feedback?.stale || feedback?.stopRequested || child.cancelling || child.cancelUnconfirmed || pending === child.generation} onClick={cancel}>停止此子 Agent 的当前工作</button>}
-    {child.cancelUnconfirmed ? <p role="status">停止结果未确认。</p> : child.cancelling ? <p role="status">正在停止…</p> : message?.generation === child.generation && active ? <p role="status">{message.text}</p> : null}
-    <ParentNotification key={child.generation} {...{ child, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
+    {active && running && child.cancelSupported && <button type="button" className="quiet" disabled={!operation.allowed() || child.cancelling || child.cancelUnconfirmed || Boolean(pending)} onClick={cancel}>停止此子 Agent 的当前工作</button>}
+    {child.cancelUnconfirmed ? <p role="status">停止结果未确认。</p> : child.cancelling ? <p role="status">正在停止…</p> : message && active ? <p role="status">{message}</p> : null}
+    <ParentNotification key={child.generation} {...{ store, taskId, child, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
     {children.filter(item => item.parentKey === child.childKey).map(item =>
-      <SubagentBranch key={item.childKey} child={item} {...{ children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
+      <SubagentBranch key={item.childKey} child={item} {...{ store, taskId, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
   </section>;
 }
 
@@ -486,41 +617,53 @@ const parentNotificationMessages = {
   unavailable: "当前父会话无法接收通知。",
 };
 
-function ParentNotification({ child, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
-  const [attempt, setAttempt] = useState(null);
-  const inFlight = useRef(false);
+function ParentNotification({ store, taskId, child, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
+  const operation = useOperation(store, { taskId, assignmentId, kind: "notify", childKey: child.childKey, generation: child.generation });
+  const attempt = operation.value;
   const server = child.parentNotification;
-  const refreshed = !attempt || feedback?.revision > attempt.revision;
-  const outcome = attempt?.outcome === "sending" || attempt?.outcome === "injected" ? attempt.outcome
-    : refreshed && server ? server : attempt?.outcome ?? server;
+  const refreshed = attempt.revision === undefined || feedback?.revision > attempt.revision;
+  const outcome = server === "injected" ? server :
+    ["sending", "injected", "unknown"].includes(attempt?.outcome) ? attempt.outcome
+      : refreshed && server ? server : attempt?.outcome ?? server;
   const cancelled = child.state === "idle" && child.stopReason === "cancelled";
   const available = Boolean(running && feedback?.subagents?.includes(child) && !feedback?.parentDelivered &&
     cancelled && child.canNotifyParent && workstationUuid && !["injected", "unknown"].includes(outcome));
-  const canSend = available && !feedback?.stale && !feedback?.stopRequested && outcome !== "sending" &&
+  const canSend = available && operation.allowed() && outcome !== "sending" &&
     refreshed;
 
   async function notify() {
-    if (!canSend || inFlight.current) return;
-    inFlight.current = true;
-    const revision = feedback.revision;
-    setAttempt({ revision, outcome: "sending" });
+    const prior = operation.get();
+    if (!canSend || !operation.allowed() || ["sending", "unknown", "injected"].includes(prior.outcome)) return;
+    const currentFeedback = () => store.getSnapshot().get(assignmentId);
+    const previousNotification = () => prior.outcome ??
+      currentFeedback()?.subagents?.find(item => item.childKey === child.childKey &&
+        item.generation === child.generation)?.parentNotification ?? null;
+    let revision = currentFeedback()?.revision;
+    const key = crypto.randomUUID();
+    if (!operation.update({ attempt: key, revision, outcome: "sending", previousNotification: previousNotification(),
+      notificationFingerprint: undefined, message: undefined })) return;
+    let fingerprint;
+    try { fingerprint = await parentNotificationFingerprint(key); } catch { /* Older environments can still use direct replies. */ }
+    if (!operation.allowed()) {
+      operation.update({ outcome: undefined, attempt: undefined }, key);
+      return;
+    }
+    revision = currentFeedback()?.revision;
+    if (!operation.update({ notificationFingerprint: fingerprint, revision, previousNotification: previousNotification() }, key)) return;
     await api(`/api/assignments/${encodeURIComponent(assignmentId)}/subagents/${encodeURIComponent(child.childKey)}/notify-parent`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID(),
+      headers: { "Content-Type": "application/json", "Idempotency-Key": key,
         "X-Windrose-Expected-Workstation": workstationUuid },
       body: JSON.stringify({ generation: child.generation }),
       signal: AbortSignal.timeout(20_000),
     }).then(result => {
       const outcome = ["injected", "failed", "unknown", "unavailable"].includes(result?.outcome)
         ? result.outcome : "unknown";
-      setAttempt({ revision, outcome, message: result?.message });
+      operation.update({ revision, outcome, message: result?.message }, key);
     }, error => {
-      const outcome = error.fromApi && error.status < 500 ? "unavailable" : "unknown";
-      setAttempt({ revision, outcome, message: outcome === "unavailable" ? error.message : undefined });
-    }).finally(() => {
-      inFlight.current = false;
-      onUpdate?.();
-    });
+      const outcome = controlRejected(error) ? "unavailable" : "unknown";
+      operation.update({ revision, outcome, message: outcome === "unavailable" ? error.message : undefined }, key);
+    }).finally(() => onUpdate?.());
   }
 
   if (!available && !parentNotificationMessages[outcome]) return null;
@@ -536,18 +679,17 @@ function ParentNotification({ child, running, assignmentId, feedback, api, works
 
 export function DispatchElicitation({ store, taskId, assignmentId, running, api, onUpdate }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const requests = running && !feedback?.stopRequested && feedback
-    ? feedback.elicitations ?? (feedback.elicitation ? [feedback.elicitation] : []) : [];
-  return requests.map(elicitation => <ElicitationRequest key={elicitation.requestId} {...{ elicitation, feedback, api, assignmentId, onUpdate }} />);
+  const requests = running && feedback ? feedbackRequests(feedback, "elicitation") : [];
+  return requests.map(elicitation => <ElicitationRequest key={elicitation.requestId} {...{ store, elicitation, feedback, api, assignmentId, onUpdate }} />);
 
 }
 
-async function sendSteerCommand(api, assignmentId, instruction) {
+async function sendSteerCommand(api, assignmentId, instruction, key, headers) {
   const unknown = "纠偏结果未知，已停止自动重发，请先观察当前轮次输出。";
   try {
     const result = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Idempotency-Key": crypto.randomUUID() },
+      headers: { ...headers, "Content-Type": "application/json", "Idempotency-Key": key },
       body: JSON.stringify({ instruction }),
       signal: AbortSignal.timeout(20000),
     });
@@ -555,52 +697,53 @@ async function sendSteerCommand(api, assignmentId, instruction) {
     if (result?.outcome === "queued") {
       return { accepted: true, tone: "status", message: "当前轮次暂不能直接注入，已排队等待本轮结束后执行。" };
     }
-    return { tone: "alert", message: unknown };
+    return { unknown: true, tone: "alert", message: unknown };
   } catch (error) {
-    const uncertain = error.errorCode === "STEER_OUTCOME_UNKNOWN" || !error.status || error.status >= 500;
-    return { tone: "alert", message: uncertain ? unknown : error.message || "发送中途纠偏失败。" };
+    const uncertain = error.errorCode === "STEER_OUTCOME_UNKNOWN" || !controlRejected(error);
+    return { unknown: uncertain, tone: "alert", message: uncertain ? unknown : error.message || "发送中途纠偏失败。" };
   }
 }
 
 export function DispatchSteer({ store, taskId, assignmentId, running, api, onUpdate }) {
-  const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
-  const [statusMessage, setStatusMessage] = useState("");
-  const [statusTone, setStatusTone] = useState("status");
-  const canSteer = Boolean(running && feedback?.canSteer && !feedback?.stopRequested && !feedback?.stale);
-  if (!canSteer && !sending && !statusMessage) return null;
+  useDispatchFeedback(store, taskId, assignmentId);
+  const operation = useOperation(store, { taskId, assignmentId, kind: "steer" },
+    { text: "", phase: "ready", statusMessage: "", statusTone: "status" });
+  const { text, phase, statusMessage, statusTone, unknown } = operation.value;
+  const sending = phase === "sending";
+  const canSteer = Boolean(running && operation.allowed());
+  if (!canSteer && !sending && !statusMessage && !text) return null;
 
   async function sendSteer(event) {
     event.preventDefault();
-    const instruction = text.trim();
-    if (!instruction || sending) return;
-    setSending(true);
-    setStatusMessage("");
-    setStatusTone("status");
-    await sendSteerCommand(api, assignmentId, instruction).then(({ accepted, message, tone }) => {
-      if (accepted) setText("");
-      setStatusTone(tone);
-      setStatusMessage(message);
-    }).finally(() => {
-      setSending(false);
-      onUpdate?.();
-    });
+    const current = operation.get();
+    const instruction = current.text.trim();
+    if (!instruction || current.phase === "sending" || current.unknown || !operation.allowed()) return;
+    const attempt = crypto.randomUUID();
+    if (!operation.update({ attempt, phase: "sending", statusMessage: "", statusTone: "status" })) return;
+    await sendSteerCommand(api, assignmentId, instruction, attempt, store.operationHeaders()).then(({ accepted, message, tone, unknown }) => {
+      operation.update({ phase: "ready", attempt: unknown ? attempt : undefined, ...(accepted ? { text: "" } : {}), unknown,
+        statusTone: tone, statusMessage: message }, attempt);
+    }).finally(() => onUpdate?.());
   }
 
+  const endCheck = unknown && <button type="button" className="quiet"
+    onClick={() => operation.update({ unknown: false, attempt: undefined, text: "", statusMessage: "" })}>结束本次核对</button>;
   if (!canSteer) {
-    return <div className="dispatch-steer" aria-label="运行中纠偏结果">
-      <p className="muted" role={statusTone}>{sending ? "正在确认纠偏结果…" : statusMessage}</p>
+    return <div className="dispatch-steer" aria-label="运行中纠偏结果" id={`feedback-check-${assignmentId}`} tabIndex={-1}>
+      <p className="muted" role={statusTone}>{sending ? "正在确认纠偏结果…" : statusMessage || "纠偏状态待确认。"}</p>
+      {text && <p className="muted">{text}</p>}
+      {endCheck}
     </div>;
   }
 
-  return <form className="dispatch-steer" aria-label="运行中纠偏" onSubmit={event => void sendSteer(event)}>
-    <input type="text" value={text} disabled={sending} placeholder="向当前运行轮次发送补充指令…"
-      aria-label="中途纠偏内容" onChange={event => setText(event.target.value)} />
-    <button type="submit" className="quiet" disabled={sending || !text.trim()}>
+  return <form className="dispatch-steer" aria-label="运行中纠偏" onSubmit={event => void sendSteer(event)} id={`feedback-check-${assignmentId}`} tabIndex={-1}>
+    <input type="text" value={text} disabled={sending || unknown} placeholder="向当前运行轮次发送补充指令…"
+      aria-label="中途纠偏内容" onChange={event => operation.update({ text: event.target.value })} />
+    <button type="submit" className="quiet" disabled={sending || unknown || !text.trim()}>
       {sending ? "发送中…" : "发送纠偏"}
     </button>
     {statusMessage && <p className="muted" role={statusTone}>{statusMessage}</p>}
+    {endCheck}
   </form>;
 }
 

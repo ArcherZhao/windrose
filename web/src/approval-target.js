@@ -101,3 +101,47 @@ export async function resolveApprovalTarget({
   }
   return href(match.workstation, requests[0].requestId);
 }
+
+// A task page can show the same locator in its reminder and dispatch card.
+// Share its resolution while either consumer is mounted. Keep request IDs that
+// came from deep links out of this cache and check them when rendering the link.
+export function createApprovalLookups() {
+  const lookups = new Map();
+
+  function resolve(lookup, options) {
+    const controller = new AbortController();
+    lookup.controller = controller;
+    function publish(result) {
+      if (controller.signal.aborted) return;
+      lookup.result = result;
+      for (const listener of lookup.listeners) listener(result);
+    }
+    publish(null);
+    void resolveApprovalTarget({ ...options, observedWorkstationUuids: lookup.observed, signal: controller.signal })
+      .then(href => publish({ href, requestId: new URL(href).searchParams.get("approval") }),
+        error => publish({ error: error.message }));
+  }
+
+  return {
+    subscribe(key, options, listener) {
+      let lookup = lookups.get(key);
+      if (!lookup) {
+        lookup = { listeners: new Set(), observed: new Map(), result: null };
+        lookups.set(key, lookup);
+        resolve(lookup, options);
+      }
+      lookup.listeners.add(listener);
+      listener(lookup.result);
+      return () => {
+        lookup.listeners.delete(listener);
+        if (lookup.listeners.size) return;
+        lookup.controller.abort();
+        lookups.delete(key);
+      };
+    },
+    retry(key, options) {
+      const lookup = lookups.get(key);
+      if (lookup?.result?.error) resolve(lookup, options);
+    },
+  };
+}

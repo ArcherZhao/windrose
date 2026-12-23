@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approvalLinkState, dispatchStageLabel, pendingTaskApproval, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
+import { approvalLinkState, dispatchStageLabel, hasPendingTaskFeedback, pendingTaskActions, samePendingTaskFeedback, reconcileDispatchFeedback, reconcileTaskDispatchFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -167,7 +167,8 @@ test("相同子树版本的增量保留完整正文，新版本或新派发不�
   assert.equal(other.subagents, undefined);
 });
 
-test("审批摘要独立刷新，移除和非法值均不保留旧提醒", () => {
+test("审批摘要独立刷新，移除和非法值均不保留旧提醒", t => {
+  t.mock.method(performance, "now", () => 1000);
   const first = reconcileDispatchFeedback(null, "current", live);
   const summary = { count: 2, expiresAt: "2026-11-27T01:05:00Z" };
   const waiting = reconcileDispatchFeedback(first, "current", { ...live, approvalPending: summary });
@@ -181,7 +182,39 @@ test("审批摘要独立刷新，移除和非法值均不保留旧提醒", () =>
   }).approvalPending, undefined);
 });
 
-test("任务审批提醒选取最近截止，兼容旧服务并忽略过期、停止、掉线或其他任务", () => {
+for (const kind of ["approval", "approvals", "approvalPending", "elicitation", "elicitations"]) {
+  test(`同修订号校时改变 ${kind} 截止时间，过期项立即移除提醒`, t => {
+    let now = 100;
+    t.mock.method(performance, "now", () => now);
+    const expiresAt = new Date(Date.parse(live.serverTime) + 1500).toISOString();
+    const approval = { requestId: "req", expiresAt, command: "pwd", cwd: "/tmp" };
+    const form = { requestId: "form", expiresAt, message: "请回复", fields: [] };
+    const value = {
+      approval, approvals: [approval], approvalPending: { count: 1, expiresAt },
+      elicitation: form, elicitations: [form],
+    }[kind];
+    const input = { ...live, [kind]: value };
+    const before = reconcileDispatchFeedback(null, "current", input);
+    const assignments = [{ assignmentId: "first", state: "running" }];
+    const actions = feedback => pendingTaskActions(new Map([["first", feedback]]), "current", assignments, new Map(), { now });
+    assert.equal(actions(before).length, 1);
+    now += 1000;
+    const advancedTime = delta => new Date(Date.parse(live.serverTime) + delta).toISOString();
+    const sameDeadline = reconcileDispatchFeedback(before, "current", { ...input, serverTime: advancedTime(1000) });
+    assert.equal(sameDeadline, before);
+    assert.equal(actions(sameDeadline).length, 1);
+    const corrected = reconcileDispatchFeedback(before, "current", { ...input, serverTime: advancedTime(1950) });
+    assert.notEqual(corrected, before);
+    assert.deepEqual(actions(corrected), []);
+    // 没有时限请求的同修订号仍复用普通正文快照。
+    now = 100;
+    const ordinary = reconcileDispatchFeedback(null, "current", live);
+    now += 1000;
+    assert.equal(reconcileDispatchFeedback(ordinary, "current", { ...live, serverTime: advancedTime(1950) }), ordinary);
+  });
+}
+
+test("任务待办按截止排序，停止和掉线改为待核对，过期或不属于任务的请求不显示", () => {
   const oldApproval = { requestId: "old", command: "pwd", cwd: "/tmp", expiresAt: "2026-11-27T01:02:00Z" };
   const first = reconcileDispatchFeedback(null, "current", { ...live, approval: oldApproval });
   const second = reconcileDispatchFeedback(null, "current", { ...live, assignmentId: "second",
@@ -189,20 +222,86 @@ test("任务审批提醒选取最近截止，兼容旧服务并忽略过期、�
   const assignments = [{ assignmentId: "first", state: "running" }, { assignmentId: "second", state: "running" }];
   const entries = new Map([["first", first], ["second", second]]);
   const now = Math.max(first.receivedAt, second.receivedAt);
-  assert.deepEqual(pendingTaskApproval(entries, "current", assignments, now), {
-    assignmentId: "second", count: 3, expiresAt: second.approvalPending.expiresAt,
-    deadline: second.receivedAt + 59_000,
-  });
-  const next = pendingTaskApproval(entries, "current", assignments, second.receivedAt + 59_001);
+  const actions = (feedback = entries, at = now, taskId = "current", rows = assignments) =>
+    pendingTaskActions(feedback, taskId, rows, new Map(), { now: at });
+  assert.deepEqual(actions().map(({ assignmentId, count }) => [assignmentId, count]), [["second", 2], ["first", 1]]);
+  const [next] = actions(entries, second.receivedAt + 59_001);
   assert.equal(next.assignmentId, "first");
   assert.equal(next.count, 1);
   assert.equal(next.requestId, "old");
-  assert.equal(pendingTaskApproval(entries, "other", assignments, now), undefined);
-  assert.equal(pendingTaskApproval(new Map([
+  assert.deepEqual(actions(entries, now, "other"), []);
+  assert.deepEqual(actions(new Map([
     ["first", { ...first, stale: true }], ["second", { ...second, stopRequested: true }],
-  ]), "current", assignments, now), undefined);
-  assert.equal(pendingTaskApproval(entries, "current", assignments.map(item => ({ ...item, state: "failed" })), now), undefined);
-  assert.equal(pendingTaskApproval(entries, "current", assignments, now + 120_000), undefined);
+  ])).map(action => action.kind), ["needs_check", "needs_check"]);
+  assert.deepEqual(actions(entries, now, "current", assignments.map(item => ({ ...item, state: "failed" }))), []);
+  assert.deepEqual(actions(entries, now + 120_000), []);
+});
+
+test("纯文本更新无需刷新待办，校时和子工作变化仍参与汇总", () => {
+  const base = { taskId: "current", receivedAt: 1000, serverTime: live.serverTime, preview: "a" };
+  assert.equal(hasPendingTaskFeedback({ ...base, preview: "b" }), false);
+  const pending = { ...base, approvalPending: { count: 1, locator: "stable", expiresAt: "2026-11-27T01:02:00Z" } };
+  const text = { ...pending, preview: "ab", revision: 5 };
+  assert.equal(hasPendingTaskFeedback(text), true);
+  assert.equal(samePendingTaskFeedback(pending, text), true);
+  assert.equal(samePendingTaskFeedback(pending, { ...text, receivedAt: 1001 }), false);
+  assert.equal(samePendingTaskFeedback(pending, { ...text, stale: true }), false);
+  const child = { childKey: "child", state: "running", cancelUnconfirmed: true };
+  assert.equal(hasPendingTaskFeedback({ ...base, subagents: [child] }), true);
+  assert.equal(hasPendingTaskFeedback({ ...base, subagents: [{ ...child, state: "completed" }] }), false);
+});
+
+test("千轮顶部待办重复校时不再访问已结束派发，截止时间仍即时更新", () => {
+  let finishedStateReads = 0;
+  let finishedIdReads = 0;
+  const assignments = Array.from({ length: 999 }, (_, index) => ({
+    get state() { finishedStateReads++; return "succeeded"; },
+    get assignmentId() { finishedIdReads++; return "old-" + index; },
+  }));
+  assignments.push({ assignmentId: "first", state: "running" });
+  const base = { ...live, receivedAt: 1000, approvalPending: {
+    count: 1, expiresAt: new Date(Date.parse(live.serverTime) + 60_000).toISOString(), locator: "locator",
+  } };
+  const operations = new Map();
+  const actions = feedback => pendingTaskActions(new Map([["first", feedback]]), "current", assignments, operations, { now: 1000 });
+  assert.equal(actions(base)[0].deadline, 61_000);
+  finishedStateReads = finishedIdReads = 0;
+  for (let i = 1; i <= 25; i++) {
+    const entries = actions({ ...base, receivedAt: base.receivedAt + i });
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].deadline, 61_000 + i);
+    assert.equal(taskActionIndex(assignments).turnNumbers.get(entries[0].assignmentId), 1000);
+  }
+  assert.deepEqual([finishedStateReads, finishedIdReads], [0, 0]);
+  operations.set("unknown", { assignmentId: "old-0", taskId: "current", kind: "steer", phase: "unknown" });
+  const checking = actions(base);
+  assert.deepEqual(checking.map(action => [action.assignmentId, action.kind]), [["first", "approval"], ["old-0", "needs_check"]]);
+  assert.equal(taskActionIndex(assignments).turnNumbers.get(checking[1].assignmentId), 1);
+  assert.deepEqual([finishedStateReads, finishedIdReads], [0, 0]);
+  operations.clear();
+  assert.deepEqual(actions({ ...base, serverTime: base.approvalPending.expiresAt }), []);
+});
+
+test("新详情替换待办索引，按原派发顺序核对未知操作并忽略其他任务和已移除派发", () => {
+  const assignments = [{ assignmentId: "old", state: "succeeded" }, { assignmentId: "first", state: "queued" },
+    { assignmentId: "second", state: "needs_check" }];
+  const feedback = new Map([["first", { ...live, receivedAt: 1000, approvalPending: {
+    count: 1, expiresAt: new Date(Date.parse(live.serverTime) + 10_000).toISOString(),
+  } }]]);
+  const operations = new Map([
+    ["valid", { taskId: "current", assignmentId: "old", kind: "steer", phase: "unknown" }],
+    ["absent", { taskId: "current", assignmentId: "absent", kind: "steer", phase: "unknown" }],
+    ["foreign", { taskId: "other", assignmentId: "first", kind: "steer", phase: "unknown" }],
+    ["expired", { taskId: "current", assignmentId: "first", deadline: 1000, kind: "approval", phase: "unknown" }],
+  ]);
+  const actions = rows => pendingTaskActions(feedback, "current", rows, operations, { now: 1000 });
+  assert.deepEqual(actions(assignments).map(action => [action.assignmentId, action.kind]), [["old", "needs_check"], ["second", "needs_check"]]);
+  const current = [{ ...assignments[1], state: "running" }, assignments[2]];
+  assert.deepEqual(actions(current).map(action => [action.assignmentId, action.kind]), [["first", "approval"], ["second", "needs_check"]]);
+  assert.equal(taskActionIndex(current).turnNumbers.has("old"), false);
+  assert.equal(taskActionIndex(current).turnNumbers.get("first"), 1);
+  const completed = [{ ...current[0], state: "succeeded" }, current[1]];
+  assert.deepEqual(actions(completed).map(action => [action.assignmentId, action.kind]), [["second", "needs_check"]]);
 });
 
 test("同一派发的完整审批列表逐条过期，剩余审批继续提醒", () => {
@@ -214,13 +313,13 @@ test("同一派发的完整审批列表逐条过期，剩余审批继续提醒",
     approvalPending: { count: 2, expiresAt: approvals[0].expiresAt } });
   const entries = new Map([["first", feedback]]);
   const assignments = [{ assignmentId: "first", state: "running" }];
-  const before = pendingTaskApproval(entries, "current", assignments, feedback.receivedAt);
-  assert.equal(before.count, 2);
-  const after = pendingTaskApproval(entries, "current", assignments, before.deadline + 1);
-  assert.equal(after.count, 1);
-  assert.equal(after.expiresAt, approvals[1].expiresAt);
-  assert.equal(before.requestId, "one");
-  assert.equal(after.requestId, "two");
+  const before = pendingTaskActions(entries, "current", assignments, new Map(), { now: feedback.receivedAt });
+  assert.equal(before.length, 2);
+  const after = pendingTaskActions(entries, "current", assignments, new Map(), { now: before[0].deadline + 1 });
+  assert.equal(after.length, 1);
+  assert.equal(after[0].expiresAt, approvals[1].expiresAt);
+  assert.equal(before[0].requestId, "one");
+  assert.equal(after[0].requestId, "two");
 });
 
 
@@ -230,8 +329,8 @@ test("本机审批截止时间相等时仍按定位标识区别新旧请求", ()
   const current = reconcileDispatchFeedback(initial, "current", { ...live,
     approvalPending: { ...summary, locator: "new-locator" } });
   assert.notEqual(current, initial);
-  const pending = pendingTaskApproval(new Map([["first", current]]), "current",
-    [{ assignmentId: "first", state: "running" }], current.receivedAt);
+  const [pending] = pendingTaskActions(new Map([["first", current]]), "current",
+    [{ assignmentId: "first", state: "running" }], new Map(), { now: current.receivedAt });
   assert.equal(pending.locator, "new-locator");
   assert.equal(pending.requestId, undefined);
 });

@@ -1,4 +1,5 @@
 import { liveStates } from "./task-status.js";
+import { feedbackOperation, feedbackRequests, operationDeadline, childWorkEnded, operationNeedsCheck } from "./dispatch-feedback-operations.js";
 
 const stageLabels = {
   starting: "启动工具",
@@ -52,27 +53,90 @@ function currentApprovalPending(value) {
     ...(typeof value.locator === "string" ? { locator: value.locator } : {}) };
 }
 
-export function pendingTaskApproval(feedbackByAssignment, taskId, assignments, now = performance.now()) {
-  let nearest;
-  let count = 0;
-  for (const { assignmentId, state } of assignments) {
+function hasTimedRequests(value) {
+  return value.approval || value.approvalPending || value.approvals?.length ||
+    value.elicitation || value.elicitations?.length;
+}
+
+export function hasPendingTaskFeedback(value) {
+  return Boolean(value && (hasTimedRequests(value) || value.subagents?.some(child =>
+    child.cancelUnconfirmed && !childWorkEnded(child) || child.parentNotification === "unknown")));
+}
+
+// Only deadline, request and control changes can affect the task reminder.
+export function samePendingTaskFeedback(previous, next) {
+  return previous === next || Boolean(previous && next &&
+    previous.taskId === next.taskId && previous.stale === next.stale && previous.stopRequested === next.stopRequested &&
+    (!hasTimedRequests(next) || next.receivedAt - previous.receivedAt === Date.parse(next.serverTime) - Date.parse(previous.serverTime)) &&
+    equalValue(previous.approval, next.approval) && equalValue(previous.approvalPending, next.approvalPending) &&
+    equalValue(previous.approvals, next.approvals) && equalValue(previous.elicitation, next.elicitation) &&
+    equalValue(previous.elicitations, next.elicitations) && equalValue(previous.subagents, next.subagents));
+}
+
+const taskActionIndexes = new WeakMap();
+
+// Assignments are an immutable detail snapshot. Keep their original turn order
+// and membership when feedback or operation deadlines change independently.
+export function taskActionIndex(assignments) {
+  let index = taskActionIndexes.get(assignments);
+  if (!index) {
+    const actionable = [];
+    const turnNumbers = new Map();
+    assignments.forEach((item, turn) => {
+      turnNumbers.set(item.assignmentId, turn + 1);
+      const state = item.state;
+      if (liveStates.has(state) || state === "needs_check") actionable.push(item);
+    });
+    index = { actionable, turnNumbers };
+    taskActionIndexes.set(assignments, index);
+  }
+  return index;
+}
+
+// Complete details take precedence over summaries, and expired locators are never reused.
+export function pendingTaskActions(feedbackByAssignment, taskId, assignments, operations = new Map(),
+  { now = performance.now(), summaryOnly = false, active = true } = {}) {
+  const { actionable, turnNumbers } = taskActionIndex(assignments);
+  const actions = [];
+  for (const { assignmentId, state } of actionable) {
     const feedback = feedbackByAssignment.get(assignmentId);
-    if (!liveStates.has(state) || feedback?.taskId !== taskId || feedback.stale || feedback.stopRequested) continue;
-    const deadlineFor = expiresAt => feedback.receivedAt + (Date.parse(expiresAt) - Date.parse(feedback.serverTime));
-    const detail = feedback.approvals ?? (feedback.approval ? [feedback.approval] : []);
-    const pending = detail.length
-      ? detail.map(({ expiresAt, requestId }) => ({ count: 1, expiresAt, requestId }))
-      : feedback.approvalPending ? [feedback.approvalPending] : [];
-    for (const item of pending) {
-      const deadline = deadlineFor(item.expiresAt);
+    if (state === "needs_check") actions.push({ assignmentId, kind: "needs_check", count: 1 });
+    if (!liveStates.has(state) || feedback?.taskId !== taskId) continue;
+    const checking = !active || feedback.stale || feedback.stopRequested;
+    const details = summaryOnly ? [] : feedbackRequests(feedback, "approval");
+    const approvals = details.length ? details.map(item => ({ ...item, count: 1 })) :
+      feedback.approvalPending ? [feedback.approvalPending] : [];
+    const requests = [...approvals.map(item => ({ ...item, kind: "approval" })),
+      ...feedbackRequests(feedback, "elicitation").map(item => ({ ...item, kind: "elicitation", count: 1 }))];
+    for (const item of requests) {
+      const deadline = operationDeadline(feedback, item);
       if (!(deadline > now)) continue;
-      count += item.count;
-      if (!nearest || deadline < nearest.deadline) nearest = { assignmentId, expiresAt: item.expiresAt, deadline,
-        ...(item.requestId ? { requestId: item.requestId } : {}),
-        ...(item.locator ? { locator: item.locator } : {}) };
+      const { generation } = feedbackOperation(feedback, item.kind, item);
+      actions.push({ assignmentId, kind: checking ? "needs_check" : item.kind,
+        requestId: item.requestId, childKey: item.childKey, generation, childTitle: item.childTitle, count: item.count,
+        deadline, expiresAt: item.expiresAt, locator: item.locator, originalKind: item.kind });
+    }
+    for (const child of feedback.subagents ?? []) {
+      const addControl = originalKind => actions.push({ assignmentId, kind: "needs_check", originalKind,
+        childKey: child.childKey, generation: child.generation, childTitle: child.title, count: 1 });
+      if (child.cancelUnconfirmed && !childWorkEnded(child)) addControl("cancel");
+      if (child.parentNotification === "unknown") addControl("notify");
     }
   }
-  return nearest && { ...nearest, count };
+  for (const entry of operations.values()) {
+    if (entry.taskId !== taskId || entry.deadline <= now || !operationNeedsCheck(entry)) continue;
+    // Uncertain operations can still refer to a terminal dispatch.
+    if (!turnNumbers.has(entry.assignmentId)) continue;
+    const index = actions.findIndex(item => item.assignmentId === entry.assignmentId &&
+      item.originalKind === entry.kind && item.requestId === entry.requestId &&
+      item.childKey === entry.childKey && item.generation === entry.generation);
+    if (index >= 0) actions[index] = { ...actions[index], kind: "needs_check", originalKind: entry.kind };
+    else actions.push({ assignmentId: entry.assignmentId, kind: "needs_check", count: 1,
+      requestId: entry.requestId, childKey: entry.childKey, generation: entry.generation, originalKind: entry.kind });
+  }
+  if (actions.length < 2) return actions;
+  return actions.sort((a, b) => (a.deadline ?? Infinity) - (b.deadline ?? Infinity) ||
+    turnNumbers.get(a.assignmentId) - turnNumbers.get(b.assignmentId));
 }
 
 export function approvalLinkState(link, taskId, workstationUuid, assignments) {
@@ -117,6 +181,12 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   const elicitation = currentElicitation(live.elicitation);
   const approvals = Array.isArray(live.approvals) ? live.approvals.map(currentApproval).filter(Boolean) : undefined;
   const elicitations = Array.isArray(live.elicitations) ? live.elicitations.map(currentElicitation).filter(Boolean) : undefined;
+  // Expiry is a local monotonic deadline derived from the workstation clock.
+  // Even a small calibration can expire or extend a pending request. The
+  // coarser elapsed-time tolerance is safe only when there are no deadlines.
+  const hasDeadline = approval || approvalPending || elicitation || approvals?.length || elicitations?.length;
+  const sameDeadlineClock = !hasDeadline || sameAssignment &&
+    receivedAt - previous.receivedAt === Date.parse(live.serverTime) - Date.parse(previous.serverTime);
   const sameTreeRevision = sameAssignment && Number.isSafeInteger(live.subagentsRevision) &&
     live.subagentsRevision === previous.subagentsRevision;
   const subagents = live.subagents === undefined && sameTreeRevision && Array.isArray(previous.subagents)
@@ -130,11 +200,11 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     previous.promptStatus === live.promptStatus && previous.promptState === live.promptState && previous.parentDelivered === live.parentDelivered &&
     previous.promptAcceptedAt === live.promptAcceptedAt &&
     equalValue(previous.approval, approval) && equalValue(previous.approvalPending, approvalPending) &&
-    previous.elicitation?.requestId === elicitation?.requestId &&
+    equalValue(previous.elicitation, elicitation) &&
     equalValue(previous.approvals, approvals) && equalValue(previous.elicitations, elicitations) &&
     sameTree && previous.subagentsRevision === live.subagentsRevision &&
     sameParts && (live.parts === undefined || previous.parts !== undefined) &&
-    clockDrift < 2000) return previous;
+    sameDeadlineClock && clockDrift < 2000) return previous;
 
   return {
     ...live,
