@@ -1,10 +1,11 @@
-import React, { useId, useMemo, useState } from "react";
-import { defaultComponents, defaultRehypePlugins, Streamdown } from "streamdown";
+import React, { createContext, useContext, useId, useMemo, useState } from "react";
+import { Block, defaultComponents, defaultRehypePlugins, parseMarkdownIntoBlocks, Streamdown } from "streamdown";
+
+import { markReadingBlocks } from "./reading-position.js";
 
 const rehypePlugins = [
   defaultRehypePlugins.sanitize,
   defaultRehypePlugins.undoubleClobberPrefix,
-  defaultRehypePlugins.harden,
 ];
 
 const footnoteId = /^user-content-(?:fn(?:ref)?-|footnote-label$)/u;
@@ -65,9 +66,42 @@ const components = {
     : alt ?? null,
 };
 
+const SourceBlocks = createContext(null);
+
+// Streaming Streamdown parses blocks independently and may append repaired
+// syntax. Keep each block's original source offset. Annotate only a block
+// whose prefix still matches the original input.
+function ReadingBlock({ rehypePlugins: plugins, index, content, ...props }) {
+  const source = useContext(SourceBlocks)?.[index];
+  const offset = source?.offset;
+  const limit = source && content.startsWith(source.text) ? source.text.length
+    : source?.text.startsWith(content) ? content.length : undefined;
+  const lineEndings = source?.lineEndings;
+  const mapped = useMemo(() => limit !== undefined
+    ? [...plugins, [markReadingBlocks, offset, limit, lineEndings], defaultRehypePlugins.harden]
+    : [...plugins, defaultRehypePlugins.harden], [offset, limit, lineEndings, plugins]);
+  return <Block {...props} content={content} index={index} rehypePlugins={mapped}/>;
+}
+
 export default function DispatchMarkdown({ text, streaming }) {
   const id = useId();
-  const plugins = useMemo(() => [...rehypePlugins, [scopeFootnotes, `markdown-${id}-`]], [id]);
-  return <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming}
-    components={components} rehypePlugins={plugins} skipHtml>{text}</Streamdown>;
+  const plugins = useMemo(() => [...rehypePlugins, [scopeFootnotes, `markdown-${id}-`],
+    ...(streaming ? [] : [markReadingBlocks, defaultRehypePlugins.harden])], [id, streaming]);
+  const sourceBlocks = useMemo(() => {
+    if (!streaming) return null;
+    const blocks = parseMarkdownIntoBlocks(text);
+    const normalized = text.replace(/\r\n|\r/g, "\n");
+    if (blocks.join("") !== normalized) return null;
+    const lineEndings = text.includes("\r\n") ? Array.from(text.matchAll(/\r\n/g), match => match.index) : null;
+    let offset = 0;
+    return blocks.map(text => {
+      const block = { text, offset, lineEndings };
+      offset += text.length;
+      return block;
+    });
+  }, [text, streaming]);
+  return <SourceBlocks.Provider value={sourceBlocks}>
+    <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming}
+      BlockComponent={ReadingBlock} components={components} rehypePlugins={plugins} skipHtml>{text}</Streamdown>
+  </SourceBlocks.Provider>;
 }

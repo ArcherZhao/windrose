@@ -2,7 +2,12 @@ import { reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 import { liveStates } from "./task-status.js";
 import { overviewAccessLost as isWorkstationAccessLost } from "./workspace-overview.js";
 import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
+import { readTaskToolIndex } from "./task-tool-index.js";
 import { uuidPattern } from "./workspace-navigation.jsx";
+
+export function isMissingTask(error) {
+  return error.status === 404 && error.fromApi && error.errorCode === "TASK_NOT_FOUND";
+}
 
 export function taskDetailPath(id, compact, anchor) {
   const path = `/api/tasks/${encodeURIComponent(id)}`;
@@ -13,8 +18,8 @@ export function taskDetailPath(id, compact, anchor) {
   return `${path}?${query}`;
 }
 
-export function taskBodyPath(id, assignmentId) {
-  return `/api/tasks/${encodeURIComponent(id)}?${new URLSearchParams({ view: "bodies", ids: assignmentId })}`;
+export function taskBodyPath(id, assignmentIds) {
+  return `/api/tasks/${encodeURIComponent(id)}?${new URLSearchParams({ view: "bodies", ids: assignmentIds.join(",") })}`;
 }
 
 export function activeAnchor() {
@@ -36,7 +41,8 @@ export function startBootstrapPolling({
       const data = await read("/api/bootstrap");
       if (signal.aborted) return;
       client.taskStatuses.observe(data.queue?.snapshotAt);
-      setBootstrap({ ...data, tasks: stampSidebarTasks(data.tasks ?? [], order) });
+      setBootstrap(previous => ({ ...data, tasks: stampSidebarTasks(data.tasks ?? [], order),
+        taskToolIndex: readTaskToolIndex(data.tools, previous?.taskToolIndex) }));
       setConnectionError(null);
       if (followOverviewQueue) setOverviewQueueReady(true);
       if (!visible && !followOverviewQueue) return;
@@ -52,27 +58,10 @@ export function startBootstrapPolling({
   });
 }
 
-export async function readHistoryBody({ api, controller, taskId, task, wakeTaskPoll }, target) {
-  let content;
-  try {
-    const response = await api(taskBodyPath(taskId, target.id), { signal: controller.signal });
-    if (response.version && response.version !== task.version && target.state !== "succeeded") {
-      wakeTaskPoll.current?.();
-      return null;
-    }
-    const body = response.bodies?.find(item => item.assignmentId === target.id);
-    content = body ? { body } : { error: "工作机未返回派发正文。" };
-  } catch (error) {
-    content = { error: error.message };
-  }
-  return [target.id, { ...content, taskId, state: target.state, resultId: target.resultId }];
-}
-
 export function startTaskUpdates({
   client, acceptedTitle, bootstrap, bootstrapReady, clearMissingTask, clearWorkstationReads, connectionBlocked,
-  currentTaskId, feedbackStore, forkRefreshRequest, pendingFeedback, readingAnchor, scrolledTaskId,
+  currentTaskId, feedbackStore, forkRefreshRequest, pendingFeedback, preserveReading,
   setConnectionError, setNeedsLogin, setTask, setTaskError, taskDetailRevision, taskId, visible, wakeTaskPoll,
-  workspaceScroll,
 }) {
   const {
     isLoginError, pollWhileVisible, workstation,
@@ -114,23 +103,7 @@ export function startTaskUpdates({
       if (data.taskRevision < savedTitle.taskRevision) return;
       acceptedTitle.current = null;
     }
-    const viewport = workspaceScroll.current;
-    const atBottom = viewport && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 48;
-    if (viewport && scrolledTaskId.current === taskId && !atBottom) {
-      const top = viewport.getBoundingClientRect().top;
-      for (const turn of viewport.querySelectorAll("article[data-assignment]")) {
-        const column = turn.closest(".parallel-conversation");
-        if (column) {
-          const scroller = column.parentElement.getBoundingClientRect();
-          const bounds = column.getBoundingClientRect();
-          if (bounds.right <= scroller.left || bounds.left >= scroller.right) continue;
-        }
-        const bounds = turn.getBoundingClientRect();
-        if (bounds.bottom <= top) continue;
-        readingAnchor.current = { taskId, id: turn.id, offset: bounds.top - top };
-        break;
-      }
-    }
+    preserveReading();
     const pending = pendingFeedback.current;
     pendingFeedback.current = { data, snapshot: pending?.data.taskId === taskId ? pending.snapshot : new Map() };
     publishFeedback(snapshot);
@@ -257,7 +230,7 @@ export function startTaskUpdates({
         clearWorkstationReads();
         if (isLoginError(error)) setNeedsLogin(true);
         else setConnectionError(error);
-      } else if (error.status === 404 && error.fromApi && error.errorCode === "TASK_NOT_FOUND") {
+      } else if (isMissingTask(error)) {
         clearMissingTask(taskId, error.message);
         streamController?.abort();
         clearTimeout(streamRetryTimer);

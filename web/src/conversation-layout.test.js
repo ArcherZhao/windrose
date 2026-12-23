@@ -1,19 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { conversationGroups } from "./conversation-layout.js";
+import { sessionKey } from "./conversation-layout.js";
 
-function delivered(assignmentId, conversationKey, start, end) {
-  return { item: {
-    assignmentId, conversationKey, state: "succeeded",
-    startedAt: new Date(start).toISOString(), finishedAt: new Date(end).toISOString(),
-  } };
-}
-
-test("并行分栏保留缺少会话身份的历史记录顺序", () => {
-  const first = delivered("first", "a", 0, 300);
-  const legacy = delivered("legacy", null, 50, 100);
-  const second = delivered("second", "b", 150, 250);
-  assert.deepEqual(conversationGroups([first, legacy, second]).map(group => group.id), ["first", "legacy", "second"]);
-  const [parallel] = conversationGroups([first, second]);
-  assert.deepEqual(Array.from(parallel.columns.keys()), ["a", "b"]);
+test("显式空会话键与未确认目标不按旧会话字段归组", () => {
+  const legacy = { toolId: "codex", sessionId: "first" };
+  assert.equal(sessionKey({ ...legacy, conversationKey: null }), null);
+  assert.equal(sessionKey({ ...legacy, sessionTargetUnconfirmed: true }), null);
+  assert.equal(sessionKey({ ...legacy, conversationKey: "confirmed" }), "confirmed");
+  assert.equal(sessionKey(legacy), sessionKey({ toolId: "codex", targetSessionId: "first" }));
+  assert.notEqual(sessionKey(legacy), sessionKey({ ...legacy, toolId: "other" }));
 });
