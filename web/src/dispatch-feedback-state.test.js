@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approvalLinkState, dispatchStageLabel, pendingTaskApproval, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
+import { approvalLinkState, backgroundOutcomeText, dispatchStageLabel, pendingTaskApproval, reconcileDispatchFeedback, reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -248,4 +248,20 @@ test("审批链接仅允许指定工作机、任务和派发的原请求通过",
   assert.deepEqual(approvalLinkState(link, "current", "other", assignments), { status: "invalid" });
   assert.deepEqual(approvalLinkState(link, "current", "target", assignments.slice(1)), { status: "ended" });
   assert.deepEqual(approvalLinkState(link, "current", "target", [{ assignmentId: "first", state: "succeeded" }]), { status: "ended" });
+});
+
+test("后台等待按数量显示阶段，超时和结果按实际上限描述", () => {
+  assert.equal(dispatchStageLabel({ parentDelivered: true, backgroundCount: 2 }), "父答复已交付 · 2 项后台工作运行中");
+  assert.equal(dispatchStageLabel({ parentDelivered: true }), "父答复已交付 · 等待工具收尾");
+  const child = { sessionId: "c", parentId: "root", state: "running" };
+  const followup = { sessionId: "root", parentId: "root", state: "running" };
+  assert.equal(dispatchStageLabel({ parentDelivered: true, subagents: [child] }), "父答复已交付 · 子 Agent 仍在运行");
+  assert.equal(dispatchStageLabel({ parentDelivered: true, subagents: [followup, { ...child, state: "idle" }] }), "父答复已交付 · 等待工具收尾");
+  assert.equal(dispatchStageLabel({ parentDelivered: true, backgroundCount: 1, backgroundTimedOut: true }), "后台等待超时，正在停止");
+  assert.equal(dispatchStageLabel({ parentDelivered: true, backgroundTimedOut: true, stopRequested: true }), "正在停止");
+  assert.equal(backgroundOutcomeText({ outcome: "completed" }), null, "正常结束不显示");
+  assert.equal(backgroundOutcomeText({ outcome: "stopped" }), "已手动停止后台工作");
+  assert.equal(backgroundOutcomeText({ outcome: "timeout", limitMs: 3_600_000 }), "后台工作等待超过 60 分钟，已停止");
+  assert.equal(backgroundOutcomeText({ outcome: "timeout", limitMs: 1500 }), "后台工作等待超过 2 秒，已停止");
+  assert.equal(backgroundOutcomeText(undefined), null);
 });

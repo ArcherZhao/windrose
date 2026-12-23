@@ -38,10 +38,14 @@ function readDefaultMode(value: unknown, toolId: string) {
   return { defaultMode: mode };
 }
 
+export const defaultBackgroundWorkTimeoutMs = 3_600_000;
+
 export type ServiceConfig = {
   port: number;
   databasePath: string;
   timeoutMs: number;
+  /** How long a delivered dispatch may keep the tool running for its background work. */
+  backgroundWorkTimeoutMs?: number;
   projects: Project[];
   tools: Tool[];
   publicOrigin?: string;
@@ -157,6 +161,11 @@ export function loadConfig(filename: string): ServiceConfig {
       !Number.isSafeInteger(raw.timeoutMs) || raw.timeoutMs < 1 || raw.timeoutMs > 2_147_483_647 ||
       !Array.isArray(raw.projects) || !Array.isArray(raw.tools)) {
     throw new Error("配置需要有效的 port、timeoutMs、projects 与 tools");
+  }
+  const { backgroundWorkTimeoutMs } = raw;
+  if (backgroundWorkTimeoutMs !== undefined && (!Number.isSafeInteger(backgroundWorkTimeoutMs) ||
+      backgroundWorkTimeoutMs < 1 || backgroundWorkTimeoutMs > 2_147_483_647)) {
+    throw new Error("backgroundWorkTimeoutMs 必须是 1 至 2147483647 的整数");
   }
   if (raw.pushNotifications !== undefined && typeof raw.pushNotifications !== "boolean") {
     throw new Error("pushNotifications 必须是布尔值");

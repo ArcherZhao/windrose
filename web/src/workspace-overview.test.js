@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   appendUniqueTasks, createHistoryRequestQueue, createOverviewReadQueue, mergedSearchPage, mergeOverviewSnapshot,
-  overviewAccessLost, overviewRows, readOverviewPages, searchHitAnchor, reuseOverviewDisplaySnapshot,
+  overviewAccessLost, overviewRows, queuedSessionBlocker, readOverviewPages, searchHitAnchor, reuseOverviewDisplaySnapshot,
 } from "./workspace-overview.js";
 
 import { activeSidebarObservation, mergeSidebarRows, sidebarObservation, stampSidebarTasks } from "./sidebar-task-order.js";
@@ -256,4 +256,13 @@ test("retained pages reuse display rows without enumerating the same JSON again"
   assert.equal(replacement.sections.active.pageCount, 1);
   assert.equal(replacement.sections.active.items.length, 1);
   assert.equal(reuseOverviewDisplaySnapshot(before, replacement).displayByEntry.has(retained), false);
+});
+
+test("排队派发等待上一条派发的后台工作时，原因和操作指向停止后台工作", () => {
+  const occupant = { taskId: "t", assignmentId: "a", state: "running" };
+  assert.deepEqual(queuedSessionBlocker({ state: "queued", activeSessionOccupant: { ...occupant, backgroundWaiting: true } }), {
+    taskId: "t", assignmentId: "a", state: "running", reason: "等待同一会话 · 上一条派发的后台工作运行中",
+    action: "查看并停止后台工作", anchor: "assignment-a",
+  });
+  assert.equal(queuedSessionBlocker({ state: "queued", activeSessionOccupant: occupant }).reason, "等待同一会话 · 占用派发执行中");
 });

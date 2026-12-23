@@ -53,7 +53,7 @@ import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { acquireSteering, appendLiveSteer, canNotifyParent, createDispatchRuntime, liveSnapshot,
+import { acquireSteering, appendLiveSteer, canNotifyParent, createDispatchRuntime, liveSnapshot, stoppedFeedback,
   type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
@@ -2137,12 +2137,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const input = body(request);
     if (Object.keys(input).length) throw new RequestError(400, "停止执行请求需要空 JSON 对象");
     const current = live.get(id);
+    let backgroundStopped = false;
     const receipt = write(request, `/api/assignments/${id}/stop`, input, () => {
       if (!current?.stopController) return store.requestCheckedExecutionStop(id);
       store.recordLiveStop(id);
+      // A delivered dispatch keeps only its background work running. Record that outcome with the receipt.
+      if (current.parentDelivered && !current.stopRequested) {
+        const feedback = stoppedFeedback(current);
+        if (feedback) store.saveProcessFeedback(id, feedback);
+        backgroundStopped = true;
+      }
       return { status: 202, body: { taskId: current.taskId, assignmentId: id } };
     });
     // Stop only after the receipt commits, and only signal this exact execution.
+    if (backgroundStopped) current!.background = { outcome: "stopped" };
     dispatch.requestStop(current);
     executionRecovery.wake(true);
     return reply.code(receipt.status).send(receipt.body);

@@ -9,7 +9,7 @@ import { extraOptionLabels } from "./composer-model-settings.js";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { MessageFooter } from "./components/ui/message.tsx";
 import {
-  DispatchApproval, DispatchElicitation, SubagentTree, DispatchFailureStage, DispatchStage, DispatchSteer, StopExecution,
+  DispatchApproval, DispatchElicitation, SubagentTree, FollowupWork, DispatchFailureStage, DispatchStage, DispatchSteer, StopExecution,
 } from "./dispatch-feedback.jsx";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
@@ -19,6 +19,7 @@ import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
 import { CancelQueued, StatusBadge, stopPath } from "./task-controls.jsx";
 import { canRecoverAssignment, liveStates } from "./task-status.js";
+import { queuedSessionBlocker } from "./workspace-overview.js";
 import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 import { SessionTag } from "./session-menu.jsx";
@@ -59,6 +60,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
   const executionActive = liveStates.has(item.state);
+  const queueBlocker = queuedSessionBlocker(item);
   const showLive = !item.result && executionActive;
   const statusBadge = <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} />;
   const succeeded = item.state === "succeeded";
@@ -141,6 +143,9 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           live={showLive} processFeedback={item.processFeedback} result={item.result}
           sourceMatch={matchIndex(item.result?.text, query) >= 0 ? query : ""}
           renderSourceText={text => highlightMatch(text, query)} />
+        <FollowupWork store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
+          history={item.processFeedback?.subagents} background={item.processFeedback?.background} api={api}
+          workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
         {accountAlert && (item.state === "failed" || item.state === "interrupted" || item.state === "needs_check") && (() => {
@@ -186,7 +191,9 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         {item.resolution && <p className="muted">核对备注 {item.resolution}</p>}
         {item.cancelledAt && <p className="muted assignment-options">未执行</p>}
         {item.state === "queued" && <MessageFooter className="actions px-0">
-          <span className="muted assignment-options">等待调度。</span>
+          <span className="muted assignment-options">{queueBlocker?.reason ?? "等待调度"}。</span>
+          {queueBlocker && <a href={queueBlocker.taskId === taskId ? `#${queueBlocker.anchor}`
+            : workstation.taskLink(queueBlocker.taskId, queueBlocker.anchor)}>{queueBlocker.action}</a>}
           <CancelQueued assignmentId={item.assignmentId} taskId={taskId}
             onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
         </MessageFooter>}

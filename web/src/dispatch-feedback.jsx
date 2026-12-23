@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 
-import { dispatchStageLabel, pendingTaskApproval } from "./dispatch-feedback-state.js";
+import { backgroundOutcomeText, dispatchStageLabel, isFollowup, pendingTaskApproval } from "./dispatch-feedback-state.js";
 import { resolveApprovalTarget } from "./approval-target.js";
 
 export function createDispatchFeedback() {
@@ -223,9 +223,12 @@ export function DispatchStage({ store, taskId, assignmentId, fallback }) {
 
 export function StopExecution({ store, taskId, assignmentId, disabled, submitting, label = "停止执行", onStop }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const stopping = submitting || feedback?.stopRequested === true;
-  return <button type="button" className="quiet" disabled={disabled || stopping} onClick={onStop}>
-    {stopping ? "正在停止…" : label}
+  const stopping = submitting || feedback?.stopRequested === true || feedback?.backgroundTimedOut === true;
+  // After delivery only the tool's background work remains, and the answer is already saved.
+  const background = feedback?.parentDelivered === true;
+  const stop = background ? () => { if (window.confirm("停止全部后台工作？已交付的答复会保留。")) onStop(); } : onStop;
+  return <button type="button" className="quiet" disabled={disabled || stopping} onClick={stop}>
+    {stopping ? "正在停止…" : background ? "停止后台工作" : label}
   </button>;
 }
 
@@ -517,16 +520,39 @@ function ElicitationRequest({ elicitation, feedback, api, assignmentId, onUpdate
   </section>;
 }
 
-export function SubagentTree({ store, taskId, assignmentId, running, history, api, workstationUuid, onUpdate }) {
+function useChildren(store, taskId, assignmentId, running, history) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const children = running ? feedback?.subagents ?? history ?? [] : history ?? [];
+  return { feedback, all: running ? feedback?.subagents ?? history ?? [] : history ?? [] };
+}
+
+export function SubagentTree({ store, taskId, assignmentId, running, history, api, workstationUuid, onUpdate }) {
+  const { feedback, all } = useChildren(store, taskId, assignmentId, running, history);
+  const children = all.filter(child => !isFollowup(child));
   if (!children.length) return null;
   const active = children.filter(child => ["running", "requires_action"].includes(child.state)).length;
   return <details className="handoff-history">
     <summary>子 Agent · {active}/{children.length} 活跃</summary>
     {children.filter(child => !child.parentKey || !children.some(parent => parent.childKey === child.parentKey)).map(child =>
-      <SubagentBranch key={child.childKey} {...{ child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
+      <SubagentBranch key={child.childKey} {...{ child, children: all, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
   </details>;
+}
+
+// The root session's own turns after delivery, then how its background work ended.
+// The report after background work, such as test results, is what the operator waits for, so it starts open.
+export function FollowupWork({ store, taskId, assignmentId, running, history, background, api, workstationUuid, onUpdate }) {
+  const { feedback, all } = useChildren(store, taskId, assignmentId, running, history);
+  // A tool may flip the root state without writing anything. Hide such a finished, empty turn.
+  const followups = all.filter(child => isFollowup(child) &&
+    (child.text || child.activities?.length || ["running", "requires_action"].includes(child.state)));
+  const outcome = backgroundOutcomeText(background);
+  if (!followups.length && !outcome) return null;
+  return <>
+    {followups.map(child => <details className="handoff-history" open key={child.childKey}>
+      <summary>{child.title || "父会话后续工作"}</summary>
+      <SubagentBranch {...{ child, children: all, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
+    </details>)}
+    {outcome && <p className="muted" role="status">{outcome}</p>}
+  </>;
 }
 
 function SubagentBranch({ child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {

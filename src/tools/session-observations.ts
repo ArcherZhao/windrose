@@ -14,6 +14,8 @@ export const asRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
 const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 1024;
 const active = (state: SubagentSnapshot["state"]) => state === "running" || state === "requires_action";
+// A tool may report a cleared background list before it starts the turn that reports on it.
+export const backgroundGraceMs = 5_000;
 
 function anchorOf(value: unknown): CursorAnchor | undefined {
   if (!asRecord(value) || (value.position !== "before" && value.position !== "after")) return;
@@ -148,6 +150,7 @@ export class Subagents {
   private root?: string;
   private children = new Map<string, TrackedChild>();
   private rootBackground: Record<string, unknown>[] = [];
+  private reportedBackground = 0;
   private rootState: string = "unknown";
   private rootEnded = false;
   private readonly views = new Map<string, MessageView>();
@@ -212,7 +215,13 @@ export class Subagents {
   private tracked(id: string) { return id === this.root && this.rootEnded ? this.followup : this.children.get(id); }
   private changed = Promise.withResolvers<void>();
   private readonly publish: (values: SubagentSnapshot[]) => void;
-  constructor(publish: (values: SubagentSnapshot[]) => void) { this.publish = publish; }
+  private readonly onBackground?: (count: number) => void;
+  private readonly graceMs: number;
+  constructor(publish: (values: SubagentSnapshot[]) => void, onBackground?: (count: number) => void, graceMs = backgroundGraceMs) {
+    this.publish = publish;
+    this.onBackground = onBackground;
+    this.graceMs = graceMs;
+  }
   setRoot(id: string) { this.root = id; }
   snapshot(): SubagentSnapshot[] {
     const replies = this.replyTexts();
@@ -241,7 +250,18 @@ export class Subagents {
         ...(text.length < full.length || this.viewsTruncated || reports.some(item => item.truncated) || (activities?.length ?? 0) < (view.activities?.length ?? 0) ? { truncated: true as const } : {}) };
     });
   }
-  private report() { this.publish(this.snapshot()); this.changed.resolve(); this.changed = Promise.withResolvers<void>(); }
+  private report() { this.publish(this.snapshot()); this.signal(); }
+  private signal() {
+    const count = this.backgroundCount();
+    if (count !== this.reportedBackground) {
+      this.reportedBackground = count;
+      this.onBackground?.(count);
+    }
+    this.changed.resolve();
+    this.changed = Promise.withResolvers<void>();
+  }
+  // The root list includes background subagents.
+  backgroundCount() { return this.rootBackground.length; }
   isChild(id: unknown): id is string { return typeof id === "string" && this.children.has(id); }
   childKey(id: string) { return this.tracked(id)?.childKey; }
   generation(id: string) { return this.tracked(id)?.generation; }
@@ -327,8 +347,7 @@ export class Subagents {
           this.report();
         } else if (previous !== this.rootState || Array.isArray(update.background)) {
           // Waiting uses the root state, but a root-only transition changes no child rows.
-          this.changed.resolve();
-          this.changed = Promise.withResolvers<void>();
+          this.signal();
         }
         return;
       }
@@ -363,11 +382,24 @@ export class Subagents {
   }
   hasWork() {
     return this.rootState === "running" || this.rootState === "requires_action" ||
-      this.rootBackground.some(item => item.type === "subagent") || Boolean(this.followup && (this.followup.pending || this.followup.observedActive || active(this.followup.state))) ||
+      this.rootBackground.length > 0 || Boolean(this.followup && (this.followup.pending || this.followup.observedActive || active(this.followup.state))) ||
       [...this.children.values()].some(child => active(child.state) || child.observedActive ||
         child.pending > 0 || Boolean(child.background?.length));
   }
-  async wait() { while (this.hasWork()) await this.changed.promise; }
+  // Return only after no work has been observed for the whole grace period.
+  async wait() {
+    for (;;) {
+      while (this.hasWork()) await this.changed.promise;
+      const deadline = performance.now() + this.graceMs;
+      while (!this.hasWork()) {
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) return;
+        let timer: NodeJS.Timeout | undefined;
+        await Promise.race([this.changed.promise, new Promise(resolve => { timer = setTimeout(resolve, remaining); })]);
+        clearTimeout(timer);
+      }
+    }
+  }
   canCancel(key: string, generation: number) {
     const child = [...this.children.values()].find(value => value.childKey === key);
     return child && child.generation === generation && child.cancelSupported && active(child.state) ? child.sessionId : undefined;

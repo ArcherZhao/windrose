@@ -23,7 +23,7 @@ import { inputImageByteLimit } from "./input-image.ts";
 import { createApp, loadConfig, type ServiceConfig } from "./main.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { Store } from "./store.ts";
-import { UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
+import { ToolAbortError, UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { pairingFingerprint, pairingRevocationFile } from "../../scripts/remote-runtime.ts";
 
@@ -9523,6 +9523,98 @@ test("SSE 按订阅者已收到的版本省略未变子树，重连和旧客户�
   assert.equal((await legacy(oldChanged.revision)).subagents[0].text, "changed");
 });
 
+test("后台工作正常结束不写后台结果，排队派发显示上一条的后台工作运行中", async t => {
+  const config = await fixture(t);
+  const delivered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let runs = 0;
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    if (++runs > 1) return { text: "next", sessionId: "parent" };
+    opts.onProtocol?.(2);
+    opts.onBackgroundWork?.(1);
+    opts.onPromptTerminal?.("end_turn");
+    const result = { text: "parent answer", sessionId: "parent" };
+    await opts.onParentDelivered!(result);
+    delivered.resolve();
+    await finish.promise;
+    opts.onBackgroundWork?.(0);
+    return result;
+  } });
+  t.after(async () => { finish.resolve(); await service.close(); });
+  const { taskId } = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "run tests" }, "bg-start")).json();
+  await delivered.promise;
+  const live = (await (await service.request(`/api/tasks/${taskId}/status`)).json()).liveAssignments[0];
+  assert.equal(live.parentDelivered, true);
+  assert.equal(live.backgroundCount, 1);
+  assert.equal((await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "done?", sessionId: "parent" },
+    "bg-next")).status, 201);
+  const queued = await readState(service, taskId, 1, "queued");
+  assert.equal(queued.activeSessionOccupant.backgroundWaiting, true);
+  assert.equal(queued.activeSessionOccupant.assignmentId, live.assignmentId);
+  finish.resolve();
+  const first = await readState(service, taskId, 0, "succeeded");
+  assert.equal(first.result.text, "parent answer");
+  assert.equal(first.processFeedback, undefined);
+  await readState(service, taskId, 1, "succeeded");
+});
+
+test("后台等待超时：先落库结果和超时意图再发信号，手动停止优先", async t => {
+  for (const mode of ["timeout", "manual", "timeout-then-manual"] as const) {
+    const config = await fixture(t);
+    config.backgroundWorkTimeoutMs = mode === "manual" ? 60_000 : 150;
+    const delivered = Promise.withResolvers<void>();
+    const signalled = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let atSignal: { stopRequested: number; feedback: unknown } | undefined;
+    let assignmentId = "";
+    const service = await launch(config, { execute: async (_, opts) => {
+      opts.onSession?.("parent");
+      opts.onReady?.();
+      opts.onProtocol?.(2);
+      opts.onBackgroundWork?.(1);
+      opts.onPromptTerminal?.("end_turn");
+      // Without process parts the feedback exists only because of the background outcome.
+      if (mode !== "timeout") opts.onVisibleText?.("parent answer");
+      const result = { text: "parent answer", sessionId: "parent" };
+      await opts.onParentDelivered!(result);
+      delivered.resolve();
+      await new Promise<void>(resolve => opts.signal!.addEventListener("abort", () => {
+        using db = new DatabaseSync(config.databasePath);
+        const row = db.prepare(`SELECT c.stop_requested AS stopRequested, m.process_feedback AS feedback
+          FROM assignment_execution_checkpoints c LEFT JOIN assignment_metrics m ON m.assignment_id = c.assignment_id
+          WHERE c.assignment_id = ?`).get(assignmentId) as { stopRequested: number; feedback: string };
+        atSignal = { stopRequested: row.stopRequested, feedback: JSON.parse(row.feedback).background };
+        resolve();
+      }, { once: true }));
+      signalled.resolve();
+      if (mode === "timeout-then-manual") await release.promise;
+      throw new ToolAbortError("工具执行已中止");
+    } });
+    t.after(service.close);
+    const receipt = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "serve" }, "bg-timeout")).json();
+    assignmentId = receipt.assignmentId;
+    await delivered.promise;
+    const stop = () => service.request(`/api/assignments/${assignmentId}/stop`, {}, "bg-stop");
+    if (mode === "manual") assert.equal((await stop()).status, 202);
+    await signalled.promise;
+    if (mode === "timeout-then-manual") {
+      assert.equal((await (await service.request(`/api/tasks/${receipt.taskId}/status`)).json()).liveAssignments[0].backgroundTimedOut, true);
+      assert.equal((await stop()).status, 202);
+      using db = new DatabaseSync(config.databasePath);
+      const intent = db.prepare("SELECT stop_requested AS value FROM assignment_execution_checkpoints WHERE assignment_id = ?").get(assignmentId);
+      release.resolve();
+      assert.equal(intent?.value, 1, "超时后的手动停止把停止意图改为手动");
+    }
+    const settled = await readState(service, receipt.taskId, 0, "succeeded");
+    const timeout = { outcome: "timeout", limitMs: 150 };
+    assert.equal(settled.result.text, "parent answer");
+    assert.deepEqual(settled.processFeedback.background, mode === "timeout" ? timeout : { outcome: "stopped" });
+    assert.deepEqual(atSignal, mode === "manual" ? { stopRequested: 1, feedback: { outcome: "stopped" } } : { stopRequested: 2, feedback: timeout });
+  }
+});
+
 test("本机审批：确认码只显示在确认框，页面填写后用请求头令牌处理审批，撤销后实时流不再推送详情", async t => {
   const config = await fixture(t);
   config.localToolApprovals = true;
@@ -9648,4 +9740,82 @@ test("本机审批：确认框不可用时打印终端确认码，关闭开关�
   t.after(() => disabled.close());
   assert.equal((await (await disabled.request("/api/bootstrap")).json()).localApprovalUnlock, undefined);
   assert.equal((await disabled.request("/api/local-approval/challenge", {}, "disabled-start")).status, 404);
+});
+
+test("停止后子 Agent 进入 idle 触发重写，后台结果仍在", async t => {
+  const config = await fixture(t);
+  const delivered = Promise.withResolvers<void>();
+  let afterRewrite: unknown;
+  let assignmentId = "";
+  const child = { childKey: randomUUID(), parentId: "parent", sessionId: "child", title: "后台核对", text: "",
+    state: "running" as const, generation: 1, cancelSupported: false };
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    opts.onProtocol?.(2);
+    opts.onSubagents?.([child]);
+    opts.onPromptTerminal?.("end_turn");
+    const result = { text: "parent answer", sessionId: "parent" };
+    await opts.onParentDelivered!(result);
+    delivered.resolve();
+    await new Promise<void>(resolve => opts.signal!.addEventListener("abort", () => resolve(), { once: true }));
+    opts.onSubagents?.([{ ...child, state: "idle", stopReason: "cancelled", text: "已停止" }]);
+    await delay(100);
+    using db = new DatabaseSync(config.databasePath);
+    const row = db.prepare("SELECT process_feedback AS feedback FROM assignment_metrics WHERE assignment_id = ?").get(assignmentId) as { feedback: string };
+    const feedback = JSON.parse(row.feedback);
+    afterRewrite = { background: feedback.background, child: feedback.subagents[0].text };
+    throw new ToolAbortError("工具执行已中止");
+  } });
+  t.after(service.close);
+  const receipt = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "delegate" }, "bg-child")).json();
+  assignmentId = receipt.assignmentId;
+  await delivered.promise;
+  assert.equal((await service.request(`/api/assignments/${assignmentId}/stop`, {}, "bg-child-stop")).status, 202);
+  const settled = await readState(service, receipt.taskId, 0, "succeeded");
+  assert.deepEqual(afterRewrite, { background: { outcome: "stopped" }, child: "已停止" });
+  assert.deepEqual(settled.processFeedback.background, { outcome: "stopped" });
+});
+
+test("后台子 Agent 超过上限同样停止；超时已落库后重启，恢复结算为成功并保留超时结果", async t => {
+  const config = await fixture(t);
+  config.backgroundWorkTimeoutMs = 150;
+  const snapshot = config.databasePath + ".at-signal";
+  const delivered = Promise.withResolvers<void>();
+  let assignmentId = "";
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    opts.onProtocol?.(2);
+    // Only a background sub-agent remains after delivery.
+    opts.onSubagents?.([{ childKey: randomUUID(), parentId: "parent", sessionId: "child", text: "", state: "running",
+      generation: 1, cancelSupported: false }]);
+    opts.onPromptTerminal?.("end_turn");
+    const result = { text: "parent answer", sessionId: "parent" };
+    await opts.onParentDelivered!(result);
+    delivered.resolve();
+    await new Promise<void>(resolve => opts.signal!.addEventListener("abort", () => {
+      // The state a crash right after the stop signal would leave behind.
+      using db = new DatabaseSync(config.databasePath);
+      db.exec(`VACUUM INTO '${snapshot}'`);
+      resolve();
+    }, { once: true }));
+    throw new ToolAbortError("工具执行已中止");
+  } });
+  const receipt = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "delegate" }, "bg-restart")).json();
+  assignmentId = receipt.assignmentId;
+  await delivered.promise;
+  const settled = await readState(service, receipt.taskId, 0, "succeeded");
+  assert.deepEqual(settled.processFeedback.background, { outcome: "timeout", limitMs: 150 });
+  await service.close();
+  {
+    using db = new DatabaseSync(snapshot);
+    assert.equal((db.prepare("SELECT state FROM assignments WHERE id = ?").get(assignmentId) as { state: string }).state, "running");
+    setRecoveredExecutionFixture(db, assignmentId);
+  }
+  const reopened = await launch({ ...config, databasePath: snapshot });
+  t.after(reopened.close);
+  const recovered = await readState(reopened, receipt.taskId, 0, "succeeded", 200);
+  assert.equal(recovered.result.text, "parent answer");
+  assert.deepEqual(recovered.processFeedback.background, { outcome: "timeout", limitMs: 150 });
 });

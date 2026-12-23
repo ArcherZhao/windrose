@@ -20,7 +20,7 @@ import { sessionScopes } from "./dispatch-session.ts";
 import { projectDirectoryBinding, type Project, type ProjectCatalog } from "./project-management.ts";
 import type { createPushService } from "./push-service.ts";
 import { parseReviewVerdict } from "./review-verdict-parser.ts";
-import type { ServiceConfig } from "./service-config.ts";
+import { defaultBackgroundWorkTimeoutMs, type ServiceConfig } from "./service-config.ts";
 import { captureWorktreeFingerprint, changedFingerprintPaths, worktreeFingerprintChanged,
   type PrivatePathCheck, type WorktreeFingerprint } from "./worktree-snapshot.ts";
 import { retryBusy } from "./sqlite-retry.ts";
@@ -48,7 +48,11 @@ type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ steer: { text: string; at: string; truncated?: true } }> & { id: string });
 
 type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
-export type ProcessFeedback = { parts: ProcessPart[]; subagents?: SubagentSnapshot[]; truncated?: true; activitiesTruncated?: true; steersTruncated?: true };
+// Windrose stopped the background work of a delivered dispatch. limitMs is the wait limit that expired.
+// A normal finish is not recorded.
+export type BackgroundOutcome = { outcome: "timeout" | "stopped"; limitMs?: number };
+export type ProcessFeedback = { parts: ProcessPart[]; subagents?: SubagentSnapshot[]; truncated?: true; activitiesTruncated?: true;
+  steersTruncated?: true; background?: BackgroundOutcome };
 
 type Interaction<T> = T & { childKey?: string; projectId: string; toolId: string; objective: string };
 type ParentNotification = {
@@ -93,6 +97,11 @@ export type LiveDispatch = {
   unconfirmedCancels?: Map<string, number>;
   parentEnded?: boolean;
   parentDelivered?: boolean;
+  deliveredText?: string;
+  backgroundCount?: number;
+  backgroundTimedOut?: true;
+  // The only source of the persisted background outcome. Every process feedback write includes it.
+  background?: BackgroundOutcome;
   bytes: number;
   thoughtBytes: number;
   thoughtTruncated?: true;
@@ -387,12 +396,12 @@ function withDefaultMode<T extends { sessionOptions?: Record<string, string> }>(
 }
 
 function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): ProcessFeedback | undefined {
-  let { parts, preview, truncated, activitiesTruncated, steersTruncated, subagents } = live;
+  let { parts, preview, truncated, activitiesTruncated, steersTruncated, subagents, background } = live;
   parts = visibleLiveParts(parts);
   const hasProcessParts = activitiesTruncated || steersTruncated || parts.some(part => part.type !== "text");
   const matchesResult = deliveredText?.startsWith(preview);
   const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
-  if (!hasProcessParts && !hasUndeliveredText && !subagents?.length) return;
+  if (!hasProcessParts && !hasUndeliveredText && !subagents?.length && !background) return;
   // Keep activity/thought/notice positions without storing a second copy of the result prefix.
   let offset = 0;
   const processParts = matchesResult ? parts.map<ProcessPart>(part => {
@@ -410,7 +419,13 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
     ...(truncated ? { truncated: true } : {}),
     ...(activitiesTruncated ? { activitiesTruncated } : {}),
     ...(steersTruncated ? { steersTruncated } : {}),
+    ...(background ? { background } : {}),
   };
+}
+
+// Written with the stop receipt, before the stop signal, so a restart keeps the manual stop outcome.
+export function stoppedFeedback(live: LiveDispatch) {
+  return completedProcessFeedback({ ...live, background: { outcome: "stopped" } }, live.deliveredText);
 }
 
 export type LiveProjection = "legacy" | "parts";
@@ -489,6 +504,8 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
     ...(approvals.length ? { approvals } : {}),
     ...(elicitations.length ? { elicitations } : {}),
     ...(current.parentDelivered ? { parentDelivered: true } : {}),
+    ...(current.parentDelivered && current.backgroundCount ? { backgroundCount: current.backgroundCount } : {}),
+    ...(current.backgroundTimedOut ? { backgroundTimedOut: true } : {}),
     ...(current.subagentsRevision !== undefined ? { subagentsRevision: current.subagentsRevision } : {}),
     ...(current.subagents && (knownSubagents === undefined || knownSubagents !== current.subagentsRevision)
       ? { subagents: current.subagents.map(child => ({
@@ -591,7 +608,15 @@ export function createDispatchRuntime({
       }
     }
     let feedbackWrites: Promise<void> = Promise.resolve();
-    let parentText: string | undefined;
+    // Assemble feedback when the write runs. An earlier queued snapshot must not overwrite a later background outcome.
+    function queueFeedbackWrite() {
+      feedbackWrites = feedbackWrites.then(() => retryBusy(() => {
+        const feedback = completedProcessFeedback(current, current.deliveredText);
+        if (feedback) store.saveProcessFeedback(assignmentId, feedback);
+      }));
+      void feedbackWrites.catch(stopAfterStorageFailure);
+      return feedbackWrites;
+    }
     // Only terminal child transitions are durable. Live deltas travel on the existing task stream.
     function saveChildren(children: SubagentSnapshot[]) {
       if (!accepting) return;
@@ -602,13 +627,7 @@ export function createDispatchRuntime({
         const prior = previous.get(child.childKey);
         return child.state === "idle" && (prior?.state !== "idle" || prior.text !== child.text ||
           prior.generation !== child.generation || prior.stopReason !== child.stopReason);
-      })) {
-        const feedback = completedProcessFeedback(current, parentText);
-        if (feedback) {
-          feedbackWrites = feedbackWrites.then(() => retryBusy(() => store.saveProcessFeedback(assignmentId, feedback)));
-          void feedbackWrites.catch(stopAfterStorageFailure);
-        }
-      }
+      })) queueFeedbackWrite();
     }
     let parentWrite: Promise<void> | undefined;
     async function saveParent(delivered: Awaited<ReturnType<typeof runTool>>, parentTelemetry?: ToolTelemetry) {
@@ -617,7 +636,7 @@ export function createDispatchRuntime({
       current.turnHandle = undefined;
       if (current.stopRequested) stopController.abort();
       await flushPromptEvidence();
-      parentText = delivered.text;
+      current.deliveredText = delivered.text;
       const session = delivered.sessionId ? { id: delivered.sessionId, scope } : undefined;
       feedbackWrites = feedbackWrites.then(() => retryBusy(() => {
         store.succeed(assignmentId, delivered.text, session, parentTelemetry ?? telemetry, delivered.deliveryEvidence, delivered.messageBoundaries,
@@ -627,8 +646,23 @@ export function createDispatchRuntime({
         current.parentDelivered = true;
       }));
       await feedbackWrites;
+      const limitMs = config.backgroundWorkTimeoutMs ?? defaultBackgroundWorkTimeoutMs;
+      // Follow-up turns do not restart the limit, so background work cannot extend it in a chain.
+      backgroundTimer = setTimeout(() => void stopBackgroundWork(limitMs).catch(stopAfterStorageFailure), limitMs);
       reportChildren();
       push.wake();
+    }
+    let backgroundTimer: NodeJS.Timeout | undefined;
+    async function stopBackgroundWork(limitMs: number) {
+      if (!accepting || current.stopRequested || stopController.signal.aborted) return;
+      current.backgroundTimedOut = true;
+      current.background ??= { outcome: "timeout", limitMs };
+      reportChange();
+      // Persist the outcome and the stop intent before the signal, as an execution timeout does.
+      await queueFeedbackWrite();
+      if (!accepting) return;
+      await retryBusy(() => store.recordTimeoutStop(assignmentId));
+      stopController.abort();
     }
     function finishInteractions() {
       accepting = false;
@@ -870,6 +904,11 @@ export function createDispatchRuntime({
         approvalPolicy: { allowPersistentOptions: config.allowPersistentToolApprovals === true },
         isApprovalAvailable: typeof approvalEnabled === "function" ? approvalEnabled : undefined,
         onSubagents: !reviewing ? saveChildren : undefined,
+        onBackgroundWork: !reviewing ? count => {
+          if (!accepting || current.backgroundCount === count) return;
+          current.backgroundCount = count;
+          reportChange();
+        } : undefined,
         onSubagentHandle: !reviewing ? handle => {
           if (accepting) {
             current.subagentHandle = handle;
@@ -1069,10 +1108,11 @@ export function createDispatchRuntime({
     push.wake();
 
     async function finishParent(remaining?: readonly ManagedProcess[]) {
+      clearTimeout(backgroundTimer);
       finishInteractions();
       await feedbackWrites;
       await retryBusy(() => {
-        store.finishDeliveredExecution(assignmentId, completedProcessFeedback(current, parentText), remaining);
+        store.finishDeliveredExecution(assignmentId, completedProcessFeedback(current, current.deliveredText), remaining);
         live.delete(assignmentId);
       });
       notifyTaskEvent(assignment.taskId, current);
