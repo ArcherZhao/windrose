@@ -185,6 +185,7 @@ type EnqueueOptions = {
   collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
   review?: true; fileReferenceInput?: FileReferenceInput;
   clientSubmittedAt?: string; externalHandoff?: ExternalHandoff;
+  revision?: { revisionOfReviewId: string; revisionQuoteRange?: SourceRange };
 };
 
 export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectIdentity | undefined) {
@@ -849,6 +850,8 @@ export class Store {
         SELECT ${ASSIGNMENT_STATE}, a.task_id AS taskId, a.tool_id AS toolId,
           ${compact ? "" : `${assignmentBodyColumns},`}
           a.source_result_id AS sourceResultId, a.source_start AS sourceStart, a.source_end AS sourceEnd,
+          a.revision_of_review_id AS revisionOfReviewId, a.revision_quote_kind AS revisionQuoteKind,
+          a.revision_quote_start AS revisionQuoteStart, a.revision_quote_end AS revisionQuoteEnd,
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
           CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
           CASE WHEN s.fork_from_assignment_id IS NOT NULL THEN coalesce(s.session_id,
@@ -901,6 +904,8 @@ export class Store {
       `).all(taskId) as (Omit<Assignment, "instruction" | "error"> &
         Partial<Omit<BodyRow, "assignmentId" | "resultId">> & {
         resultId: string | null; sessionId: string | null; sessionScope: string | null;
+        revisionOfReviewId: string | null; revisionQuoteKind: "full" | "source" | null;
+        revisionQuoteStart: number | null; revisionQuoteEnd: number | null;
         targetSessionId: string | null; conversationSessionId: string | null;
         resumeFromAssignmentId: string | null; forkFromAssignmentId: string | null;
         cursorId: string | null; forkCursorId: string | null; cursorPosition: string | null; forkPointsJson: string | null;
@@ -940,6 +945,7 @@ export class Store {
           failureStage, resumeConflict, forkFromAssignmentId, forkDeliveredFromAssignmentId, cursorId, forkCursorId, cursorPosition, forkPointsJson,
           sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson,
+          revisionOfReviewId, revisionQuoteKind, revisionQuoteStart, revisionQuoteEnd,
           acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason, ...item }, index) => {
           const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
             ? forkAccess?.(item.toolId) : undefined;
@@ -958,6 +964,9 @@ export class Store {
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           return {
             ...item, ...(hasContext ? { hasContext: true } : {}),
+            ...(revisionOfReviewId ? { revisionOfReviewId, revisionQuoteKind,
+              ...(revisionQuoteStart !== null && revisionQuoteEnd !== null
+                ? { revisionQuoteRange: { start: revisionQuoteStart, end: revisionQuoteEnd } } : {}) } : {}),
             ...(acpVersion ? { acpVersion } : {}),
             ...(promptSessionId !== null ? { promptSessionId } : {}),
             ...(promptMessageId !== null ? { promptMessageId } : {}),
@@ -1165,7 +1174,13 @@ export class Store {
   }
 
   saveVerdict(taskId: string, assignmentId: string, verdict: AssignmentVerdict, reasonTags: string[] = [],
-    note?: string, reasonOnly = false) {
+    note?: string, reasonOnly = false): {
+    taskId: string; assignmentId: string; verdict: AssignmentVerdict; reasonTags: string[];
+    note: string | null; updatedAt: string; reviewAssignmentId?: string;
+  } {
+    if (!this.db.isTransaction) {
+      return writeTransaction(this.db, () => this.saveVerdict(taskId, assignmentId, verdict, reasonTags, note, reasonOnly));
+    }
     this.writableTask(taskId);
     const row = this.db.prepare(`SELECT a.state, ar.source_assignment_id AS sourceAssignmentId FROM assignments a
       LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id WHERE a.id = ? AND a.task_id = ?`).get(assignmentId, taskId) as
@@ -1178,22 +1193,29 @@ export class Store {
           FROM assignment_reviews ar JOIN assignments a ON a.id = ar.assignment_id
           WHERE ar.source_assignment_id = ? AND a.task_id = ? AND a.state = 'succeeded' LIMIT 1`).get(assignmentId, taskId);
     if (!eligible) throw new RequestError(409, "仅支持已完成独立审稿的裁决", "REVIEW_VERDICT_REQUIRED");
-    const updatedAt = new Date().toISOString();
-    const reasonValues = [JSON.stringify(reasonTags), note ?? null, updatedAt] as const;
-    if (reasonOnly) {
-      const updated = this.db.prepare(`UPDATE assignment_verdicts SET reason_tags = ?, note = ?, updated_at = ?
-        WHERE assignment_id = ? AND verdict = ?`).run(...reasonValues, assignmentId, verdict);
-      if (!updated.changes) throw new RequestError(409, "裁决已变化，请重新打开理由编辑框", "VERDICT_CHANGED");
-      return { taskId, assignmentId, verdict, reasonTags, note: note ?? null, updatedAt };
-    }
     const fromReview = verdict === "revised" && row.sourceAssignmentId;
     const verdictAssignmentId = fromReview || assignmentId;
+    const previous = this.db.prepare(`SELECT verdict, reason_tags AS reasonTags, note, updated_at AS updatedAt
+      FROM assignment_verdicts WHERE assignment_id = ?`).get(verdictAssignmentId) as
+      { verdict: AssignmentVerdict; reasonTags: string; note: string | null; updatedAt: string } | undefined;
+    const receipt = { taskId, assignmentId: verdictAssignmentId, verdict,
+      ...(fromReview ? { reviewAssignmentId: assignmentId } : {}) };
+    if (reasonOnly) {
+      if (previous?.verdict !== verdict) throw new RequestError(409, "裁决已变化，请重新打开理由编辑框", "VERDICT_CHANGED");
+    } else if (previous?.verdict === verdict) {
+      // A repeated verdict can arrive from a view that predates a reason-only save.
+      return { ...receipt, reasonTags: JSON.parse(previous.reasonTags) as string[],
+        note: previous.note, updatedAt: previous.updatedAt };
+    }
+    // The client orders confirmed verdicts by updatedAt. Advance it for every
+    // write to this assignment, even within one millisecond or after clock rollback.
+    const now = Date.now();
+    const updatedAt = new Date(previous ? Math.max(now, Date.parse(previous.updatedAt) + 1) : now).toISOString();
     this.db.prepare(`INSERT INTO assignment_verdicts (assignment_id, verdict, reason_tags, note, updated_at)
       VALUES (?, ?, ?, ?, ?) ON CONFLICT (assignment_id) DO UPDATE SET verdict = excluded.verdict,
       reason_tags = excluded.reason_tags, note = excluded.note, updated_at = excluded.updated_at`)
-      .run(verdictAssignmentId, verdict, ...reasonValues);
-    return { taskId, assignmentId: verdictAssignmentId, verdict, reasonTags, note: note ?? null, updatedAt,
-      ...(fromReview ? { reviewAssignmentId: assignmentId } : {}) };
+      .run(verdictAssignmentId, verdict, JSON.stringify(reasonTags), note ?? null, updatedAt);
+    return { ...receipt, reasonTags, note: note ?? null, updatedAt };
   }
 
   materialCandidates(taskId: string, resultId: string) {
@@ -1412,6 +1434,32 @@ export class Store {
       if (!row) throw new RequestError(400, "续聊来源必须是本任务同一工具已交付的可恢复会话");
       requestedSessionId = String(row.sessionId);
     }
+    let revisionQuoteKind: "full" | "source" | undefined;
+    if (options?.revision) {
+      const { revisionOfReviewId, revisionQuoteRange } = options.revision;
+      const reviewed = this.db.prepare(`
+        SELECT review_result.id AS resultId, review_result.text AS text,
+          original.id AS originalId, original.tool_id AS toolId, original_session.session_id AS sessionId
+        FROM assignment_reviews ar
+        JOIN assignments review ON review.id = ar.assignment_id AND review.task_id = ?
+        JOIN results review_result ON review_result.assignment_id = review.id
+        JOIN assignments original ON original.id = ar.source_assignment_id AND original.task_id = review.task_id
+        JOIN results original_result ON original_result.id = ar.source_result_id AND original_result.assignment_id = original.id
+        LEFT JOIN assignment_sessions original_session ON original_session.assignment_id = original.id
+        WHERE review.id = ? AND review.state = 'succeeded' AND original.state = 'succeeded'
+      `).get(taskId, revisionOfReviewId) as { resultId: string; text: string; originalId: string; toolId: string; sessionId: string | null } | undefined;
+      if (!reviewed || options.review || options.newTask || options.externalHandoff || resume?.forkFromAssignmentId ||
+        (resume ? resume.resumeFromAssignmentId !== reviewed.originalId || reviewed.toolId !== toolId ||
+          !reviewed.sessionId || requestedSessionId !== reviewed.sessionId
+          : sourceResultId !== reviewed.resultId)) {
+        throw new RequestError(400, "审稿修订来源无效，请核对原交付或移除审稿关联", "REVISION_SOURCE_INVALID");
+      }
+      const complete = resume
+        ? !!revisionQuoteRange && isValidSourceRange(instruction, revisionQuoteRange) &&
+          instruction.slice(revisionQuoteRange.start, revisionQuoteRange.end) === reviewed.text
+        : handoffSourceText(reviewed.text, sourceRange) === reviewed.text;
+      revisionQuoteKind = complete ? "full" : "source";
+    }
     let forkRootId: string | null = null;
     let forkDeliveredFromId: string | null = null;
     let forkCursorId: string | null = null;
@@ -1467,7 +1515,7 @@ export class Store {
       compiled = options.freezeContext({ mode, prompt, taskId: options.newTask ? undefined : taskId,
         hasMaterial: Boolean(material || externalHandoff), history });
     }
-    return { material, externalHandoff, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, memoryCutoff, compiled };
+    return { material, externalHandoff, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, memoryCutoff, compiled, revisionQuoteKind };
   }
 
   enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
@@ -1475,18 +1523,20 @@ export class Store {
     sourceRange?: SourceRange, options?: EnqueueOptions) {
     const task = this.writableTask(taskId);
     const { projectId } = task;
-    const { material, externalHandoff, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, memoryCutoff, compiled } =
+    const { material, externalHandoff, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, memoryCutoff, compiled, revisionQuoteKind } =
       this.prepareDispatch(task, toolId, instruction, sourceResultId, resume, settings, sourceRange, options);
     const assignmentId = randomUUID();
     const resolvedForkRootId = forkRootId ?? (forkCursorId ? assignmentId : null);
     this.db.prepare(`
       INSERT INTO assignments (id, task_id, tool_id, instruction, file_reference_input, source_result_id, source_start, source_end,
-        material_text, material_source_result_id, external_handoff, state, client_submitted_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?)
+        material_text, material_source_result_id, external_handoff, state, client_submitted_at,
+        revision_of_review_id, revision_quote_kind, revision_quote_start, revision_quote_end)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
     `).run(assignmentId, taskId, toolId, instruction, options?.fileReferenceInput ? JSON.stringify(options.fileReferenceInput) : null,
       sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null,
       material?.text ?? null, material?.sourceResultId ?? null, externalHandoff ? JSON.stringify(externalHandoff) : null,
-      options?.clientSubmittedAt ?? null);
+      options?.clientSubmittedAt ?? null, options?.revision?.revisionOfReviewId ?? null, revisionQuoteKind ?? null,
+      options?.revision?.revisionQuoteRange?.start ?? null, options?.revision?.revisionQuoteRange?.end ?? null);
     if (compiled) this.db.prepare(`INSERT INTO assignment_contexts
       (assignment_id, compiled_prompt, preview_digest, manifest, project_identity)
       VALUES (?, ?, ?, ?, ?)`).run(assignmentId, compiled.compiledPrompt, compiled.previewDigest, JSON.stringify(compiled.manifest),
