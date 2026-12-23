@@ -451,7 +451,9 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
           value={item.id === "fast-mode" ? (explicitSpeed ?? "") : (extraValues[item.id] ?? "")}
           defaultLabel={item.id === "fast-mode" && composerSettings
             ? observedSpeed ? `${defaultLabel} · ${optionLabel(item, observedSpeed) ?? observedSpeed}` : "由工具决定"
-            : defaultLabel}
+            : item.id === "mode" && catalog?.defaultMode
+              ? `默认 · ${optionLabel(item, catalog.defaultMode) ?? catalog.defaultMode}`
+              : defaultLabel}
           disabled={busy || needsModel}
           onChange={value => { if (value) pinModelForOption(); setExtraValues(previous => ({ ...previous, [item.id]: value })); }} />)}
       </div>}

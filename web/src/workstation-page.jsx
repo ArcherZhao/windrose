@@ -1642,6 +1642,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             {visible && task && !connectionBlocked && !connectionError && !currentTaskError &&
               <TaskApprovalReminder store={feedbackStore} taskId={taskId} assignments={task.assignments}
                 allowed={bootstrap?.toolApprovals === true && !workstation.targetBinding}
+                localUnlock={bootstrap?.localApprovalUnlock === true && !workstation.targetBinding}
+                api={api} onUnlocked={() => setReload(value => value + 1)}
                 {...{ workstation, selectableWorkstations }} workstationUuid={bootstrap?.workstationUuid}
                 taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
             {visible && selectedApproval && (approvalScope.status === "invalid" || approvalScope.status === "ended" || currentTaskError?.missing) &&
