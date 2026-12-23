@@ -1,7 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from "node:crypto";
-import { delimiter, join } from "node:path";
-import { accessSync, constants } from "node:fs";
+import { randomBytes, randomInt, randomUUID } from "node:crypto";
 
 // Local pages are unauthenticated, so a tool process can reach the loopback API as well as the
 // browser can. Before a local page may answer tool approvals, a person carries a code from outside
@@ -28,7 +26,6 @@ const codeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const codePattern = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/;
 // The dialog stays up for as long as its code can be used.
 const challengeTimeoutMs = 180_000;
-const dialogTimeoutMs = challengeTimeoutMs;
 const startWindowMs = 60_000;
 const startLimit = 5;
 const codeAttempts = 5;
@@ -51,16 +48,6 @@ function makeCode() {
     code += codeAlphabet[randomInt(codeAlphabet.length)];
   }
   return code;
-}
-
-function digest(token: string) {
-  return createHash("sha256").update(token).digest("hex");
-}
-
-function sameText(a: string, b: string) {
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  return left.length === right.length && timingSafeEqual(left, right);
 }
 
 export function normalizeLocalApprovalCode(value: unknown) {
@@ -88,7 +75,7 @@ export function createLocalApprovalGate(options: {
 
   function current(id: string) {
     const challenge = pending;
-    if (!challenge || challenge.id !== id || challenge.done) return;
+    if (!challenge || challenge.id !== id) return;
     if (challenge.expiresAt <= now()) {
       finish(challenge);
       return;
@@ -99,7 +86,7 @@ export function createLocalApprovalGate(options: {
   return {
     start(origin: string): LocalApprovalStart {
       const at = now();
-      if (pending && !pending.done && pending.expiresAt > at) return { ok: false, reason: "busy" };
+      if (pending && pending.expiresAt > at) return { ok: false, reason: "busy" };
       if (pending) finish(pending);
       while (starts.length && starts[0] <= at - startWindowMs) starts.shift();
       if (starts.length >= startLimit) return { ok: false, reason: "limited" };
@@ -112,7 +99,7 @@ export function createLocalApprovalGate(options: {
       const announce = () => options.announce(challenge.code, new Date(challenge.expiresAt));
       if (options.dialog) {
         void options.dialog({
-          code: challenge.code, origin, timeoutMs: dialogTimeoutMs, signal: challenge.controller.signal,
+          code: challenge.code, origin, timeoutMs: challengeTimeoutMs, signal: challenge.controller.signal,
         }).catch(() => "unavailable" as const).then(result => {
           if (challenge.done) return;
           if (result === "deny") finish(challenge);
@@ -128,10 +115,10 @@ export function createLocalApprovalGate(options: {
       const challenge = current(id);
       if (!challenge) return { status: "expired" };
       const code = normalizeLocalApprovalCode(input);
-      if (code && sameText(code, challenge.code)) {
+      if (code === challenge.code) {
         finish(challenge);
         const token = randomBytes(32).toString("base64url");
-        tokens.add(digest(token));
+        tokens.add(token);
         return { status: "allowed", token };
       }
       challenge.attempts++;
@@ -150,11 +137,11 @@ export function createLocalApprovalGate(options: {
     },
 
     valid(token: unknown) {
-      return typeof token === "string" && token.length > 0 && token.length <= 128 && tokens.has(digest(token));
+      return typeof token === "string" && tokens.has(token);
     },
 
     revoke(token: unknown) {
-      if (typeof token === "string" && token) tokens.delete(digest(token));
+      if (typeof token === "string") tokens.delete(token);
     },
 
     close() {
@@ -163,8 +150,6 @@ export function createLocalApprovalGate(options: {
     },
   };
 }
-
-export type LocalApprovalGate = ReturnType<typeof createLocalApprovalGate>;
 
 function dialogText(code: string, origin: string) {
   return `确认码：${code}\n\n` +
@@ -178,7 +163,7 @@ const dialogTitle = "Windrose 本机审批";
 // both (ps, /proc). It is written to the dialog process's stdin instead.
 function run(command: string, args: string[], signal: AbortSignal, input: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
-    const child = execFile(command, args, { signal, windowsHide: false }, (error, stdout, stderr) => {
+    const child = execFile(command, args, { signal }, (error, stdout, stderr) => {
       const failure = error as (NodeJS.ErrnoException & { code?: string | number }) | null;
       resolve({
         code: failure ? (typeof failure.code === "number" ? failure.code : null) : 0,
@@ -189,19 +174,6 @@ function run(command: string, args: string[], signal: AbortSignal, input: string
     child.stdin?.on("error", () => {});
     child.stdin?.end(input);
   });
-}
-
-function onPath(name: string) {
-  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
-    if (!directory) continue;
-    try {
-      accessSync(join(directory, name), constants.X_OK);
-      return true;
-    } catch {
-      // Keep looking.
-    }
-  }
-  return false;
 }
 
 function appleScriptString(value: string) {
@@ -239,9 +211,8 @@ export function readZenityResult(exitCode: number | null, stderr: string): Local
   return "unavailable";
 }
 
-// kdialog only accepts the text as an argument, so it is not used.
+// kdialog only accepts the text as an argument, so it is not used. A missing zenity exits with ENOENT: unavailable.
 const linuxDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
-  if (!onPath("zenity")) return "unavailable";
   const result = await run("zenity", ["--text-info", `--title=${dialogTitle}`, "--width=480", "--height=240",
     "--ok-label=好", "--cancel-label=拒绝", `--timeout=${Math.ceil(timeoutMs / 1000)}`], signal, dialogText(code, origin));
   if (signal.aborted) return "shown";

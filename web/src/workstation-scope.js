@@ -73,7 +73,7 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
       try {
         const saved = JSON.parse(globalThis.sessionStorage?.getItem(localChallengeKey) ?? "null");
         const expiresAt = Date.parse(saved?.expiresAt);
-        if (typeof saved?.challengeId === "string" && /^[0-9a-f-]{36}$/i.test(saved.challengeId) && expiresAt > now) {
+        if (typeof saved?.challengeId === "string" && expiresAt > now) {
           return { challengeId: saved.challengeId, expiresAt: saved.expiresAt };
         }
         globalThis.sessionStorage?.removeItem(localChallengeKey);

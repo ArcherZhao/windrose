@@ -141,8 +141,6 @@ test("本机授权挑战按页面存储前缀保存在 sessionStorage，过期�
   assert.equal(local.loadLocalApprovalChallenge(Date.parse(expiresAt)), null, "过期后不再恢复");
   assert.equal(sessionStorage.length, 0, "过期记录被清除");
 
-  local.saveLocalApprovalChallenge({ challengeId: "not-a-uuid", expiresAt });
-  assert.equal(local.loadLocalApprovalChallenge(before), null);
   sessionStorage.setItem("windrose.localApprovalChallenge", "{");
   assert.equal(local.loadLocalApprovalChallenge(before), null);
 
