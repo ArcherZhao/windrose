@@ -143,6 +143,7 @@ test("编辑历史问题后分叉带正确游标，原任务草稿独立保留",
   }
   await page.goto(`${origin}/?task=${taskId}`);
   await input(page).fill("未提交的普通草稿");
+  await page.locator(`#collaboration-node-${assignment.assignmentId}`).click();
   const card = page.locator(`#assignment-${assignment.assignmentId}`);
   await card.getByText("历史分叉", { exact: true }).click();
   await expect(card.getByRole("button", { name: /位置 .*从此分叉/ })).toHaveCount(2);
@@ -161,11 +162,13 @@ test("编辑历史问题后分叉带正确游标，原任务草稿独立保留",
   await input(page).fill("分叉新指令");
   await selectModel("m2");
   const other = page.locator(`#assignment-${detail.assignments[1].assignmentId}`);
+  await page.locator(`#collaboration-node-${detail.assignments[1].assignmentId}`).click();
   await other.getByText("历史分叉", { exact: true }).click();
   await other.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
   await expect(input(page)).toBeEmpty();
   await input(page).fill("另一会话分叉草稿");
   await selectModel("m1");
+  await page.goBack();
   await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
   await expect(input(page)).toHaveText("分叉新指令");
   await expect(page.locator('input[name="modelId"]')).toHaveValue("m2");
@@ -188,6 +191,7 @@ test("恢复派发草稿后可从历史分叉切回指定会话", async ({ page,
 
   await page.locator(`#assignment-${failed.assignmentId}`).getByRole("button", { name: "取回派发草稿" }).click();
   await expect(input(page)).toHaveText("固定材料复审失败");
+  await page.locator(`#collaboration-node-${assignment.assignmentId}`).click();
   const card = page.locator(`#assignment-${assignment.assignmentId}`);
   await card.getByText("历史分叉", { exact: true }).click();
   const editFork = card.getByRole("button", { name: "编辑并分叉" });
@@ -369,6 +373,7 @@ test("被明确拒绝的历史分叉可取回原指令后重新选择位置", as
   await failed.getByRole("button", { name: "取回派发草稿" }).click();
   await expect(input(page)).toHaveText("失败分叉指令");
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeDisabled();
+  await page.locator(`#collaboration-node-${original.assignmentId}`).click();
   const card = page.locator(`#assignment-${original.assignmentId}`);
   await card.getByText("历史分叉", { exact: true }).click();
   await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();

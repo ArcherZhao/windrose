@@ -75,7 +75,7 @@ test("打字、回车或程序移交焦点后不显示焦点轮廓", async ({ pa
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "焦点轮廓回归");
   const heading = page.locator(".task-workspace .workspace-title");
-  const pointerMode = page.locator(":root[data-pointer-focus]");
+  const editor = page.locator(".composer-editor");
 
   // Opening a task focuses its heading before any pointer input.
   await page.goto(`${origin}/?task=${taskId}`);
@@ -92,7 +92,7 @@ test("打字、回车或程序移交焦点后不显示焦点轮廓", async ({ pa
     active.focus();
   });
   await expect(instruction).toBeFocused();
-  await expect(pointerMode).toHaveCount(1);
+  await expect(editor).toHaveCSS("box-shadow", "none");
 
   // Saving the title with Enter returns focus to the title button without a ring.
   const titleButton = page.locator(".task-title-button");
@@ -104,9 +104,56 @@ test("打字、回车或程序移交焦点后不显示焦点轮廓", async ({ pa
 
   // Tab still switches to keyboard mode.
   await page.keyboard.press("Tab");
-  await expect(pointerMode).toHaveCount(0);
   const tabbed = page.locator(":focus");
   await expect(tabbed).toHaveCSS("outline-style", "solid");
+});
+
+for (const theme of ["light", "dark"] as const) {
+  test(`命令菜单在${theme === "light" ? "浅色" : "深色"}主题下按输入方式更新组合控件焦点样式`, async ({ page, workstation }) => {
+    const { origin } = workstation;
+    await page.emulateMedia({ colorScheme: theme });
+    await page.goto(origin);
+    await page.getByRole("button", { name: "搜索与命令" }).click();
+    const dialog = page.getByRole("dialog", { name: "命令菜单" });
+    const search = dialog.getByRole("combobox", { name: "搜索命令" });
+    const group = dialog.locator(".workspace-command-input");
+    await expect(search).toBeFocused();
+    const pointerBorder = await group.evaluate(element => getComputedStyle(element).borderColor);
+
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect(search).toBeFocused();
+    await expect(group).not.toHaveCSS("border-color", pointerBorder);
+
+    // Pointer input in an already focused field must update its enclosing group.
+    await search.click();
+    await expect(group).toHaveCSS("border-color", pointerBorder);
+    await search.pressSequentially("搜索");
+    await expect(group).toHaveCSS("border-color", pointerBorder);
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+  });
+}
+
+test("触屏聚焦及键盘导航切换焦点样式，强制颜色模式仍保留轮廓", async ({ browser, workstation }) => {
+  const context = await browser.newContext({ hasTouch: true, forcedColors: "active" });
+  try {
+    const page = await context.newPage();
+    await page.goto(workstation.origin);
+    const search = page.getByRole("searchbox", { name: "搜索任务、指令或结果", exact: true });
+    await search.tap();
+    await expect(search).toBeFocused();
+    await expect(search).toHaveCSS("outline-style", "none");
+
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect(search).toBeFocused();
+    await expect(search).toHaveCSS("outline-style", "solid");
+    await search.tap();
+    await expect(search).toHaveCSS("outline-style", "none");
+  } finally {
+    await context.close();
+  }
 });
 
 test("派发入口展示快捷键，拒绝派发保留草稿，剪贴板失败显示可关闭的 Toast", async ({ page, workstation }) => {
@@ -999,6 +1046,9 @@ for (const width of [320, 390, 768, 1280]) {
     });
     const records = page.getByRole("region", { name: "派发记录" });
     const scroll = records.locator("xpath=ancestor::div[contains(@class,'workspace-scroll')]");
+    // Complete Markdown layout before measuring the position held by the composer popovers.
+    await expect(records.locator(".message-markdown p")).toContainText("用于核对阅读位置的第 1 行");
+    await scroll.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
     await scroll.evaluate(element => { element.scrollTop = Math.round(element.scrollHeight / 2); });
     const measure = () => page.evaluate(() => {
       const rect = (selector: string) => {

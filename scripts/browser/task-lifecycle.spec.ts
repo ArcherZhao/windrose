@@ -1328,3 +1328,60 @@ for (const destination of ["总览", "工作机详情"]) {
     }
   });
 }
+
+test("正文补读确认删除后立即清空已加载内容，迟到详情不能回填", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 compact-delete");
+  const path = "/api/tasks/" + taskId;
+  const original = await (await request.get(origin + path)).json();
+  const first = original.assignments[0];
+  const latestId = await addRound(origin, request, taskId, {
+    instruction: "归档前已读内容", resumeFromAssignmentId: first.assignmentId,
+  });
+  const bootstrap = await (await request.get(origin + "/api/bootstrap")).json();
+  await changeTaskInOtherEntry(request, origin, bootstrap.workstationUuid, taskId, "archive");
+  const detail = await (await request.get(origin + path)).json();
+  const compact = { ...detail, view: "compact", assignments: [
+    { ...first, instruction: undefined, result: { resultId: first.result.resultId }, bodiesLoaded: false },
+    detail.assignments[1],
+  ] };
+  const pendingDetail = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let initial = true;
+  let retry = false;
+  await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, taskEvents: false } }));
+  await page.route(url => url.pathname === path + "/status", route =>
+    route.fulfill({ json: { version: "new", liveAssignments: [] } }));
+  await page.route(url => url.pathname === path, async route => {
+    if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
+      if (!retry) return route.fulfill({ status: 404, json: { error: "仅本轮正文暂不可读" } });
+      return route.continue();
+    }
+    if (!initial) {
+      pendingDetail.resolve();
+      await release.promise;
+    }
+    initial = false;
+    await route.fulfill({ json: compact });
+  });
+  await page.goto(origin + "/?task=" + taskId + "#assignment-" + latestId);
+  const loaded = page.locator("#assignment-" + latestId);
+  const read = page.getByRole("button", { name: /重试读取正文/ });
+  await expect(read).toBeVisible();
+  await expect(loaded).toContainText("归档前已读内容");
+  await wakeSidebarReads(page);
+  await pendingDetail.promise;
+  try {
+    await changeTaskInOtherEntry(request, origin, bootstrap.workstationUuid, taskId, "delete");
+    retry = true;
+    await read.click();
+    await expect(loaded).toHaveCount(0);
+    await expect(page.getByText("找不到任务", { exact: true }).first()).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+  await wakeSidebarReads(page);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.locator("[data-assignment]")).toHaveCount(0);
+  await expect(read).toHaveCount(0);
+});

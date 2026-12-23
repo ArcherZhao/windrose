@@ -279,6 +279,7 @@ test("从较早的回复继续指定会话，刷新恢复草稿后仍发送到�
   await page.getByRole("checkbox", { name: "保留派发设置" }).check();
   await page.keyboard.press("Escape");
   await input(page).fill("继续第一条会话");
+  await page.locator(`#collaboration-node-${first.assignmentId}`).click();
   const firstReply = page.locator(`[data-assignment="${first.assignmentId}"]`);
   await firstReply.getByRole("button", { name: "继续此会话", exact: true }).click();
   await expect(input(page)).toBeFocused();
@@ -544,6 +545,8 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   workstation.releaseDelivery();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe("succeeded");
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(page.locator(`#assignment-${latest}`)).toHaveCount(0);
+  await page.locator(`#collaboration-node-${latest}`).click();
   const delivered = page.locator(`#assignment-${latest}`);
   await expect(delivered.getByText("正式结果", { exact: true })).toBeVisible();
   await expect(delivered.locator("[id^='result-'] .message-markdown")).toHaveText("测试结果 2");
@@ -732,6 +735,7 @@ test("切回最近会话后跟随新交付，移除交接恢复之前的会话�
 
   const round = await addRound(origin, request, taskId, { instruction: "验证默认续聊 session-b" });
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.locator(`#collaboration-node-${round}`).click();
   const handoff = page.locator(`#assignment-${round}`).getByRole("button", { name: "用此结果交接", exact: true });
   const remove = page.locator("#dispatch").getByRole("button", { name: "移除", exact: true });
   await handoff.click();
@@ -768,9 +772,9 @@ test("多个会话时续聊框标明目标会话，可在菜单中切换、定�
   await expect(name).toHaveText("会话 2");
   await expect(detail).toHaveText("最近 · 第 2 次派发");
   await expect(target).toHaveAccessibleDescription("下一条发送到 会话 2 · 最近 · 第 2 次派发");
-  await expect(page.locator(`#assignment-${first} .session-tag`)).toHaveText("会话 1");
+  await expect(page.locator(`#assignment-${first}`)).toHaveCount(0);
   await expect(page.locator(`#assignment-${second} .session-tag`)).toHaveText("会话 2");
-  await expect(page.locator(".conversation-separator")).toContainText("切换到会话 2");
+  await expect(page.locator(`#collaboration-node-${second}`)).toHaveAttribute("aria-current", "location");
 
   let menu = await openSessionMenu(page);
   await expect(menu.getByRole("button", { name: "继续会话 2", exact: true })).toHaveAttribute("aria-pressed", "true");
@@ -778,6 +782,9 @@ test("多个会话时续聊框标明目标会话，可在菜单中切换、定�
   await menu.getByRole("link", { name: "在对话中定位会话 1", exact: true }).click();
   await expect(menu).toBeHidden();
   await expect(page).toHaveURL(new RegExp(`#assignment-${first}$`));
+  await expect(page.locator(`#assignment-${first} .session-tag`)).toHaveText("会话 1");
+  await expect(page.locator(`#assignment-${second}`)).toHaveCount(0);
+  await expect(name).toHaveText("会话 2");
 
   menu = await openSessionMenu(page);
   await menu.getByRole("button", { name: "继续会话 1", exact: true }).click();
@@ -829,12 +836,15 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   const otherId = await addRound(origin, request, taskId, { instruction: "等待会话交付" }, "running");
   const other = page.locator(`#assignment-${otherId}`);
   await expect(assignment.getByText("首条派发的实时输出", { exact: true })).toBeVisible();
+  await page.locator(`#collaboration-node-${otherId}`).click();
   await expect(other.getByText("另一会话的实时输出", { exact: true })).toBeVisible();
+  await page.goBack();
   await assignment.getByRole("button", { name: "停止执行", exact: true }).click();
 
   await expect(assignment.getByText("已手动停止执行", { exact: true })).toBeVisible();
   await expect(assignment.getByRole("button", { name: "停止执行", exact: true })).toHaveCount(0);
   await expect(assignment.getByText("未执行", { exact: true })).toHaveCount(0);
+  await page.locator(`#collaboration-node-${otherId}`).click();
   await expect(other.getByRole("button", { name: "停止执行", exact: true })).toBeVisible();
   await expect(other.getByText("另一会话的实时输出", { exact: true })).toBeVisible();
   await expect(input(page)).toHaveText("保留下一轮草稿");
@@ -842,6 +852,7 @@ test("任务页独立显示并停止并行派发，保留下一轮草稿", async
   expect((await taskAssignments(origin, request, taskId)).map(item => item.state)).toEqual(["interrupted", "running"]);
 
   await page.reload();
+  await page.locator(`#collaboration-node-${assignmentId}`).click();
   await expect(assignment.getByText("已手动停止执行", { exact: true })).toBeVisible();
   const partialReply = assignment.getByText("首条派发的实时输出", { exact: true });
   await expect(partialReply).toHaveCount(0);
@@ -1121,50 +1132,77 @@ for (const legacy of [false, true]) {
   });
 }
 
-test("手机打开长指令审批深链时，异步到达的原审批卡片进入视口", async ({ page, request, workstation }) => {
-  const { origin } = workstation;
-  await page.setViewportSize({ width: 390, height: 844 });
-  const instruction = "长指令".repeat(1000) + "\n本次指令\n等待会话交付";
-  const created = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
-    data: { projectId, toolId, instruction } });
-  const { taskId, assignmentId } = await created.json();
-  const requestId = randomUUID();
-  const ready = Promise.withResolvers<void>();
-  let title = "请求审批";
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
-  });
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    await ready.promise;
-    const response = await route.fetch();
-    const data = await response.json();
-    for (const item of data.liveAssignments) {
-      item.approval = { requestId, title, cwd: "/demo", command: "printf hello",
-        requestedAt: data.serverTime, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+for (const editing of [false, true]) {
+  test(editing ? "审批深链状态迟到不能打断用户编辑或滚动" : "手机打开长指令审批深链时，异步到达的原审批卡片进入视口", async ({ page, request, workstation }) => {
+    const { origin } = workstation;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const instruction = "长指令".repeat(1000) + "\n本次指令\n等待会话交付";
+    const created = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
+      data: { projectId, toolId, instruction } });
+    const { taskId, assignmentId } = await created.json();
+    const requestId = randomUUID();
+    const ready = Promise.withResolvers<void>();
+    let title = "请求审批";
+    await page.route("**/api/bootstrap", async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
+    });
+    await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
+      await ready.promise;
+      const response = await route.fetch();
+      const data = await response.json();
+      for (const item of data.liveAssignments) {
+        item.approval = { requestId, title, cwd: "/demo", command: "printf hello",
+          requestedAt: data.serverTime, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+      }
+      await route.fulfill({ response, json: data });
+    });
+    const viewport = page.getByRole("region", { name: "任务内容" });
+    let position = 0;
+    try {
+      await page.goto(`${origin}/?task=${taskId}&approval=${requestId}&assignment=${assignmentId}`);
+      await expect(page.locator(`#assignment-${assignmentId} .instruction`)).toBeVisible();
+      if (editing) {
+        await input(page).fill("保留编辑焦点");
+        position = await viewport.evaluate(node => node.scrollTop);
+      }
+    } finally {
+      ready.resolve();
     }
-    await route.fulfill({ response, json: data });
+    const approve = page.getByRole("button", { name: "仅本次允许" });
+    if (editing) {
+      await expect(approve).toBeAttached();
+      await expect(input(page)).toBeFocused();
+      await expect(approve).not.toBeInViewport();
+      expect(await viewport.evaluate(node => node.scrollTop)).toBe(position);
+    } else {
+      await expect(approve).toBeInViewport();
+      const open = page.locator("#task-graph-toggle");
+      const drawer = page.getByRole("dialog", { name: "协作图" });
+      await page.locator(`#assignment-${assignmentId} .instruction`).evaluate(node => node.scrollIntoView());
+      await expect(approve).not.toBeInViewport();
+      const readingTop = await viewport.evaluate(node => node.scrollTop);
+      await open.click();
+      await expect(drawer).toBeVisible();
+      await drawer.getByRole("button", { name: "收起协作图" }).click();
+      await expect(drawer).toHaveCount(0);
+      await expect(open).toBeFocused();
+      await expect(approve).not.toBeInViewport();
+      await expect.poll(() => viewport.evaluate(node => node.scrollTop)).toBe(readingTop);
+    }
+    // 切回指令后，用户仍可以通过顶部入口再次定位同一个请求。
+    await page.locator(`#assignment-${assignmentId} .instruction`).evaluate(node => node.scrollIntoView());
+    await expect(approve).not.toBeInViewport();
+    title = "轮询已更新";
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.locator(".dispatch-approvals")).toContainText(title);
+    await expect(approve).not.toBeInViewport();
+    await page.getByLabel("待审批提醒").getByRole("link", { name: "处理审批" }).click();
+    await expect(approve).toBeInViewport();
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "wait" });
   });
-  try {
-    await page.goto(`${origin}/?task=${taskId}&approval=${requestId}&assignment=${assignmentId}`);
-    await expect(page.locator(`#assignment-${assignmentId} .instruction`)).toBeVisible();
-  } finally {
-    ready.resolve();
-  }
-  const approve = page.getByRole("button", { name: "仅本次允许" });
-  await expect(approve).toBeInViewport();
-  // 切回指令后，用户仍可以通过顶部入口再次定位同一个请求。
-  await page.locator(`#assignment-${assignmentId} .instruction`).evaluate(node => node.scrollIntoView());
-  await expect(approve).not.toBeInViewport();
-  title = "轮询已更新";
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await expect(page.locator(".dispatch-approvals")).toContainText(title);
-  await expect(approve).not.toBeInViewport();
-  await page.getByLabel("待审批提醒").getByRole("link", { name: "处理审批" }).click();
-  await expect(approve).toBeInViewport();
-  await page.goto("about:blank");
-  await page.unrouteAll({ behavior: "wait" });
-});
+}
 
 test("旧审批提醒保留原请求定位且不会批准同轮新请求", async ({ page, request, workstation, browserName }) => {
   const { origin } = workstation;
@@ -2275,4 +2313,46 @@ test("恢复已有会话草稿时，目标会话不在首页或列表失败可�
   const dispatched = await posted;
   expect(dispatched.status()).toBe(201);
   expect(dispatched.request().postDataJSON()).toMatchObject({ sessionId: "session-page-2" });
+});
+
+for (const deleted of [false, true]) test(deleted ? "取回交接选段时正文确认任务删除，立即隐藏原任务"
+  : "取回超出紧凑预算的交接选段时单独读取来源", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "大结果交接");
+  const [original] = await taskAssignments(origin, request, taskId);
+  const { workstationUuid } = await (await request.get(origin + "/api/bootstrap")).json();
+  const db = new DatabaseSync(workstation.databasePath);
+  try {
+    db.prepare("UPDATE results SET text=? WHERE id=?").run("选段内容" + "大正文".repeat(30000), original.result.resultId);
+  } finally {
+    db.close();
+  }
+  const path = `/api/tasks/${taskId}`;
+  const task = await (await request.get(`${origin}${path}?view=compact&anchorId=${original.result.resultId}`)).json();
+  expect(task.assignments[0].bodiesLoaded).toBe(false);
+  await page.addInitScript(command => localStorage.setItem("windrose.pending." + command.key, JSON.stringify(command)), {
+    key: randomUUID(), workstationUuid, path: path + "/assignments/excerpt", label: "交接",
+    input: { toolId, instruction: "检查选段", sourceResultId: original.result.resultId, sourceRange: { start: 0, end: 4 } },
+  });
+  await page.goto(origin + "/?task=" + taskId);
+  page.on("dialog", dialog => dialog.accept());
+  const pending = await openPendingNotice(page, "待核对提交");
+  const card = page.locator("#assignment-" + original.assignmentId);
+  if (deleted) {
+    await expect(card.locator("[data-rendered-result]").first()).toBeAttached();
+    await page.route(url => url.pathname === path && url.searchParams.get("view") === "bodies", route =>
+      route.fulfill({ status: 404, json: { error: "找不到任务", errorCode: "TASK_NOT_FOUND" } }));
+  }
+  await pending.getByRole("button", { name: "取回交接草稿" }).click();
+  if (deleted) {
+    await expect(page.getByText("找不到任务", { exact: true }).first()).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await expect(pending).toBeVisible();
+    return;
+  }
+  await expect(input(page)).toHaveText("检查选段");
+  await page.getByRole("button", { name: "查看交接内容" }).click();
+  const preview = page.getByRole("dialog", { name: "交接内容预览" });
+  await expect(preview).toContainText("选段内容");
+  await expect(preview).not.toContainText("大正文");
 });

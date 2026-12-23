@@ -168,7 +168,8 @@ timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后�
   await expect(activities.first()).toBeVisible();
   await process.click();
   await expect(activities.first()).toBeHidden();
-  await expect(assignment.locator(".message-execution")).toContainText(/开始于.*结束于.*总耗时/s);
+  await assignment.locator(".collaboration-turn-info summary").click();
+  await expect(assignment.locator(".collaboration-turn-meta")).toContainText(/开始于.*结束于.*总耗时/s);
   await page.reload();
   await verifyMarkdown();
   await expect(process).toBeVisible();
@@ -317,7 +318,7 @@ test("Markdown 脚本加载失败时仍可查看正式原文", async ({ page, re
   await expect(assignment.locator("pre.result")).toHaveText("测试结果 1");
 });
 
-timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息边界", async ({ page, request, workstation }) => {
+timelineTest("并行会话通过 SSE 各自连续阅读，轮询回退后保留消息边界", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   await page.setViewportSize({ width: 1280, height: 820 });
   const first = await request.post(`${origin}/api/tasks`, {
@@ -342,14 +343,16 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
     data: { toolId: "alternate", instruction: "另一工具并行输出" },
   });
   expect(second.status()).toBe(201);
-  const other = page.locator(`#assignment-${(await second.json()).assignmentId}`);
+  const secondId = (await second.json()).assignmentId;
+  const other = page.locator(`#assignment-${secondId}`);
   const original = page.locator(`#assignment-${assignmentId}`);
   await expect(original).toContainText(/先检查入口。.*读取.*再核对返回值。.*独立说明。/s);
+  await expect(other).toHaveCount(0);
+  await page.locator(`#collaboration-node-${secondId}`).click();
   await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
-  await expect.poll(async () => {
-    const [firstBox, secondBox] = await Promise.all([original.boundingBox(), other.boundingBox()]);
-    return Boolean(firstBox && secondBox && secondBox.x >= firstBox.x + firstBox.width - 1);
-  }).toBe(true);
+  await expect(original).toHaveCount(0);
+  await page.getByRole("button", { name: "返回原位置" }).click();
+  await expect(original).toContainText("独立说明。");
 
   workstation.releaseDelivery();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).map(item => item.state))
@@ -357,9 +360,11 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
   await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
 
   await page.goto(`${origin}/?task=${taskId}&live=poll`);
+  await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
+  await page.locator(`#collaboration-node-${assignmentId}`).click();
   await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
   await expect(original.getByText("先检查入口。再核对返回值。", { exact: true })).toBeVisible();
-  await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
+  await expect(other).toHaveCount(0);
   expect(connections).toBe(2);
   const showUsage = original.getByRole("button", { name: "本轮信息" });
   await showUsage.focus();
@@ -431,11 +436,19 @@ timelineTest("会话消息流通过 SSE 分栏并在轮询回退后保留消息�
     return buttons.length === 7 && buttons.every(button =>
       button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
   })).toBe(true);
-  const columns = page.getByLabel("并行会话", { exact: true });
-  await expect(columns).toHaveCSS("overflow-x", "auto");
-  expect(await columns.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
-  await columns.evaluate(element => { element.scrollLeft = element.scrollWidth; });
-  expect(await columns.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  await expect(page.locator(".parallel-conversations")).toHaveCount(0);
+  const toggle = page.locator("#task-graph-toggle");
+  await toggle.click();
+  const drawer = page.getByRole("dialog", { name: "协作图" });
+  await expect(drawer).toBeVisible();
+  await drawer.locator(`#collaboration-node-${secondId}`).click();
+  await expect(drawer).toBeHidden();
+  await expect(other).toBeVisible();
+  await expect(other.getByRole("button", { name: "用此结果交接" })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(320);
+  await page.goBack();
+  await expect(original).toBeVisible();
+  await expect(toggle).toBeFocused();
 });
 
 for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyPrompt]) {
@@ -477,12 +490,13 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
     if (prompt === activityOnlyPrompt) {
       await expect(messages).toHaveText(["正式回复已交付。"]);
       expect(markdownScripts).toHaveLength(1);
-      const sent = assignment.locator(".message-sent");
+      await assignment.locator(".collaboration-turn-info summary").click();
+      const sent = assignment.locator(".collaboration-turn-meta");
       await expect(sent).toContainText(/发起于.*发出于/s);
       const saved = (await taskAssignments(origin, request, taskId)).find(item => item.assignmentId === assignmentId);
       await expect(sent.locator("time").first()).toHaveAttribute("datetime", "2026-01-01T12:00:00.000Z");
-      await expect(sent.locator("time").last()).toHaveAttribute("datetime", saved.promptSentAt);
-      await sent.getByRole("button", { name: "复制本轮指令" }).click();
+      await expect(sent.locator("span").filter({ hasText: "发出于" }).locator("time")).toHaveAttribute("datetime", saved.promptSentAt);
+      await assignment.getByRole("button", { name: "复制本轮指令" }).click();
       expect(await page.evaluate(() => sessionStorage.getItem("copiedInstruction"))).toBe(prompt);
     } else if (prompt === activityAfterTextPrompt) {
       await expect(messages).toHaveText(["准备。正式回复已交付。"]);
@@ -532,9 +546,7 @@ test("旧派发正文按需加载并保留原结果深链", async ({ page, reque
   await page.goto(`${origin}/?task=${taskId}`);
   const article = page.locator(`#assignment-${first.assignmentId}`);
   await expect(article.getByText("测试结果 1", { exact: true })).toHaveCount(0);
-  const openBody = article.getByRole("button", { name: "读取本轮正文" });
-  await openBody.scrollIntoViewIfNeeded();
-  await openBody.click();
+  await page.locator(`#collaboration-node-${first.assignmentId}`).click();
   await expect(article.getByText("测试结果 1", { exact: true })).toBeVisible();
   expect(bodyReads).toEqual([first.assignmentId]);
   expect(detailViews[0]).toBe("compact");
@@ -717,6 +729,8 @@ forkTest("分叉续聊从写锁失败卡片确认后提交，回执丢失时自�
   expect(body).toEqual({ toolId: "codex", instruction: "在分支核对失败原因", forkFromAssignmentId: assignmentId,
     clientSubmittedAt: expect.any(String), composerSettings: true });
   await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
+  await expect(failed).toBeVisible();
+  await page.getByRole("link", { name: "查看已受理派发" }).click();
   await expect(page.locator(".assignment").last()).toContainText("分支工具已答复");
   expect(posts).toBe(1);
 });
@@ -962,10 +976,10 @@ diffCandidatesTest("报告差异取回后切换来源，不会沿用另一来源
 
   await page.route("**/assignments/material", route => route.abort("connectionreset"));
   await page.goto(`${origin}/?task=${taskId}`);
-  const assignments = page.locator(".assignment");
-  await expect(assignments).toHaveCount(2);
-  const first = assignments.nth(0);
-  const last = assignments.nth(1);
+  const [firstEntry, lastEntry] = await taskAssignments(origin, request, taskId);
+  const first = page.locator(`#assignment-${firstEntry.assignmentId}`);
+  const last = page.locator(`#assignment-${lastEntry.assignmentId}`);
+  await page.locator(`#collaboration-node-${firstEntry.assignmentId}`).click();
   const resultButton = (assignment: Locator) => assignment.getByRole("button", { name: "用此结果交接", exact: true });
   await resultButton(first).click();
   await page.getByText("添加交接材料", { exact: true }).click();
@@ -978,6 +992,7 @@ diffCandidatesTest("报告差异取回后切换来源，不会沿用另一来源
   await pending.getByRole("button", { name: "取回交接草稿" }).click();
   await expect(page.getByRole("checkbox", { name: "选入片段 1 · demo.txt" })).toBeChecked();
 
+  await page.locator(`#collaboration-node-${lastEntry.assignmentId}`).click();
   await resultButton(last).click();
   await expect(page.getByText("交接来源已更换。请重新选择材料，或明确移除材料。")).toBeVisible();
   await expect(page.getByRole("button", { name: "提交交接" })).toBeDisabled();
@@ -1206,76 +1221,92 @@ test("普通续聊已有模型记录时，仅调整推理强度保留 sessionId 
   expect(optionRequests).toHaveLength(1);
 });
 
-test("原轮结束后迟到返回纠偏结果未知时，页面仍保留告警提示", async ({ page, request, workstation }) => {
-  const { origin } = workstation;
-  const taskId = await createDeliveredTask(origin, request, "验证 Steer 结果未知提示不被卸载");
-  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
-  const initialStatus = await (await request.get(`${origin}/api/tasks/${taskId}/status`)).json();
-  const assignmentId = detail.assignments[0].assignmentId;
+for (const replyAfterEnd of [true, false]) {
+  test(replyAfterEnd ? "原轮结束后迟到的未知纠偏可结束核对" : "纠偏结果未知后原轮结束，仍可结束核对", async ({ page, request, workstation }) => {
+    const { origin } = workstation;
+    const taskId = await createDeliveredTask(origin, request, "验证 Steer 结果未知提示不被卸载");
+    const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+    const initialStatus = await (await request.get(`${origin}/api/tasks/${taskId}/status`)).json();
+    const assignmentId = detail.assignments[0].assignmentId;
 
-  let running = true;
-  let releaseSteer!: () => void;
-  const steerGate = new Promise<void>(resolve => { releaseSteer = resolve; });
-  const steerReceived = new Promise<void>(resolve => {
-    page.route(url => isBoundRequest(url, `/api/assignments/${assignmentId}/steer`) || url.pathname === `/api/assignments/${assignmentId}/steer`, async route => {
-      resolve();
-      await steerGate;
+    let running = true;
+    const steerGate = Promise.withResolvers<void>();
+    const steerReceived = Promise.withResolvers<void>();
+    let steerRequests = 0;
+    await page.route(url => isBoundRequest(url, `/api/assignments/${assignmentId}/steer`) || url.pathname === `/api/assignments/${assignmentId}/steer`, async route => {
+      steerRequests++;
+      steerReceived.resolve();
+      await steerGate.promise;
       await route.fulfill({
         status: 503,
         json: { outcome: "unknown", error: "中途纠偏结果未知", errorCode: "STEER_OUTCOME_UNKNOWN" },
       });
     });
+
+    await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}`) || url.pathname === `/api/tasks/${taskId}`, async route => {
+      const body = running ? {
+        ...detail,
+        assignments: [{ ...detail.assignments[0], state: "running", result: null }, ...detail.assignments.slice(1)],
+      } : detail;
+      await route.fulfill({ json: body });
+    });
+    await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}/status`) || url.pathname === `/api/tasks/${taskId}/status`, async route => {
+      const body = running ? {
+        ...initialStatus,
+        version: "v-running",
+        liveAssignments: [{
+          assignmentId,
+          stage: "running",
+          startedAt: new Date().toISOString(),
+          revision: 1,
+          partsRevision: 1,
+          truncated: false,
+          serverTime: new Date().toISOString(),
+          canSteer: true,
+          parts: [],
+        }],
+      } : {
+        ...initialStatus,
+        version: "v-done",
+        liveAssignments: [],
+      };
+      await route.fulfill({ json: body });
+    });
+
+    await page.goto(`${origin}/?task=${taskId}`);
+    const turn = page.locator(`#assignment-${assignmentId}`);
+    const steerInput = turn.getByLabel("中途纠偏内容");
+    await expect(steerInput).toBeVisible();
+    await steerInput.fill("改成只修改接口层");
+    await turn.getByRole("button", { name: "发送纠偏" }).click();
+    await steerReceived.promise;
+    const reminder = page.getByLabel("待审批提醒");
+    const alert = turn.getByRole("alert");
+    if (!replyAfterEnd) {
+      steerGate.resolve();
+      await expect(alert).toContainText("纠偏结果未知，已停止自动重发");
+      await expect(reminder).toContainText("1 项待核对");
+    }
+
+    running = false;
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(steerInput).toHaveCount(0);
+    if (replyAfterEnd) {
+      await expect(turn).toContainText("正在确认纠偏结果");
+      steerGate.resolve();
+    }
+
+    const result = turn.getByLabel("运行中纠偏结果");
+    await expect(result.getByRole("alert")).toContainText("纠偏结果未知，已停止自动重发");
+    await expect(result).toContainText("改成只修改接口层");
+    await expect(reminder).toContainText("1 项待核对");
+    await result.getByRole("button", { name: "结束本次核对" }).click();
+    await expect(result).toHaveCount(0);
+    await expect(reminder).toHaveCount(0);
+    expect(steerRequests).toBe(1);
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   });
-
-  await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}`) || url.pathname === `/api/tasks/${taskId}`, async route => {
-    const body = running ? {
-      ...detail,
-      assignments: [{ ...detail.assignments[0], state: "running", result: null }, ...detail.assignments.slice(1)],
-    } : detail;
-    await route.fulfill({ json: body });
-  });
-  await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}/status`) || url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const body = running ? {
-      ...initialStatus,
-      version: "v-running",
-      liveAssignments: [{
-        assignmentId,
-        stage: "running",
-        startedAt: new Date().toISOString(),
-        revision: 1,
-        partsRevision: 1,
-        truncated: false,
-        serverTime: new Date().toISOString(),
-        canSteer: true,
-        parts: [],
-      }],
-    } : {
-      ...initialStatus,
-      version: "v-done",
-      liveAssignments: [],
-    };
-    await route.fulfill({ json: body });
-  });
-
-  await page.goto(`${origin}/?task=${taskId}`);
-  const turn = page.locator(`#assignment-${assignmentId}`);
-  const steerInput = turn.getByLabel("中途纠偏内容");
-  await expect(steerInput).toBeVisible();
-  await steerInput.fill("改成只修改接口层");
-  await turn.getByRole("button", { name: "发送纠偏" }).click();
-  await steerReceived;
-
-  // Original turn finishes BEFORE steer responds!
-  running = false;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await expect(steerInput).toHaveCount(0);
-  await expect(turn).toContainText("正在确认纠偏结果");
-
-  // Steer later returns 503 STEER_OUTCOME_UNKNOWN -> alert MUST stay visible after turn finished!
-  releaseSteer();
-  await expect(turn.getByRole("alert")).toContainText("纠偏结果未知，已停止自动重发");
-  await page.unrouteAll({ behavior: "ignoreErrors" });
-});
+}
 
 timelineTest("ACP v2 同时展示插入回执和等待状态，消息修订与暂停、取消活动可见", async ({ page, request, workstation }) => {
   const { origin } = workstation;
