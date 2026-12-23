@@ -80,7 +80,71 @@ function RemoteApprovalLink({ workstation, workstationUuid, taskId, pending, sel
   return <span role="status">正在定位审批入口…</span>;
 }
 
-export function TaskApprovalReminder({ store, taskId, assignments, allowed, workstation, workstationUuid, selectableWorkstations, taskHref, onOpen }) {
+const localUnlockPath = "/api/local-approval/challenge";
+
+// Grants this page the right to answer tool approvals. The code is shown only in a system dialog
+// (or the service terminal), never returned to the page that started the request.
+function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
+  const [state, setState] = useState({ phase: "idle" });
+  const [code, setCode] = useState("");
+  const post = (path, payload) => api(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+  }, undefined, { shareCooldown: false });
+
+  async function start(previousId) {
+    setState({ phase: "starting" });
+    setCode("");
+    try {
+      // Restarting cancels this page's own request first, so a closed dialog does not hold the slot.
+      if (previousId) {
+        await api(`${localUnlockPath}/${encodeURIComponent(previousId)}`, { method: "DELETE" }, undefined, { shareCooldown: false });
+      }
+      const challenge = await post(localUnlockPath, {});
+      setState({ phase: "code", challengeId: challenge.challengeId });
+    } catch (error) {
+      setState({ phase: "idle", error: error.message });
+    }
+  }
+
+  async function submitCode(event) {
+    event.preventDefault();
+    const { challengeId } = state;
+    setState({ phase: "checking", challengeId });
+    try {
+      const result = await post(`${localUnlockPath}/${encodeURIComponent(challengeId)}`, { code });
+      if (result.status === "allowed") {
+        workstation.saveLocalApprovalToken(result.token);
+        setState({ phase: "allowed" });
+        onUnlocked();
+      } else {
+        setState({ phase: "code", challengeId, error: `确认码不正确，还可尝试 ${result.remainingAttempts} 次。` });
+      }
+    } catch (error) {
+      setState({ phase: "idle", error: error.message });
+    }
+  }
+
+  if (state.phase === "starting") return <span role="status">正在发起授权…</span>;
+  if (state.phase === "allowed") return <span role="status">已授权，正在加载审批…</span>;
+  if (state.phase === "code" || state.phase === "checking") return <form className="actions" onSubmit={submitCode}>
+    <label>
+      <span>填写系统确认框中的确认码。没有弹出确认框时，确认码显示在启动 Windrose 的终端里</span>
+      <input value={code} onChange={event => setCode(event.target.value)} autoComplete="off" spellCheck={false}
+        maxLength={16} placeholder="XXXX-XXXX" disabled={state.phase === "checking"} />
+    </label>
+    <button type="submit" disabled={state.phase === "checking" || !code.trim()}>确认</button>
+    <button type="button" className="quiet" disabled={state.phase === "checking"}
+      onClick={() => void start(state.challengeId)}>重新发起</button>
+    {state.error && <span role="status">{state.error}</span>}
+  </form>;
+  return <>
+    {state.error && <span role="status">{state.error}</span>}
+    <button type="button" className="quiet" onClick={() => void start()}>允许此页面处理审批</button>
+  </>;
+}
+
+export function TaskApprovalReminder({ store, taskId, assignments, allowed, workstation, workstationUuid, selectableWorkstations, taskHref, onOpen,
+  localUnlock, api, onUnlocked }) {
   const feedback = useSyncExternalStore(store.subscribeSnapshot, store.getSnapshot);
   const [, checkExpiry] = useState(0);
   const pending = pendingTaskApproval(feedback, taskId, assignments);
@@ -104,6 +168,7 @@ export function TaskApprovalReminder({ store, taskId, assignments, allowed, work
     </div>
     {allowed && requestId ? <a className="quiet" href={taskHref(assignmentId, requestId)}
       onClick={event => onOpen(event, assignmentId, requestId)}>处理审批</a>
+      : localUnlock ? <LocalApprovalUnlock api={api} workstation={workstation} onUnlocked={onUnlocked} />
       : <RemoteApprovalLink key={targetKey} {...{ workstation, workstationUuid, taskId, pending, selectableWorkstations }} />}
   </div>;
 }

@@ -31,6 +31,13 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
   const storagePrefix = targetBinding ? `windrose.relay.${instanceId}.${targetBinding}.`
     : instanceId ? `windrose.instance.${instanceId}.` : "windrose.";
 
+  // Kept in origin-scoped storage (scheme, host and port) so other local ports never receive it.
+  const localApprovalKey = storagePrefix + "localApprovalToken";
+  function readLocalApprovalToken() {
+    if (targetBinding) return null;
+    try { return globalThis.localStorage?.getItem(localApprovalKey) ?? null; } catch { return null; }
+  }
+
   function taskLink(id, anchor = "", approvalId, workstationUuid) {
     if (!id) return homePath;
     const hash = anchor ? "#" + encodeURIComponent(anchor) : "";
@@ -56,6 +63,9 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
     storageKey(key) {
       return storagePrefix + key;
     },
+    saveLocalApprovalToken(token) {
+      try { globalThis.localStorage?.setItem(localApprovalKey, token); } catch { /* The grant then lasts for this request only. */ }
+    },
     matchesTarget(command) {
       return (command?.instanceId ?? null) === instanceId && (command?.targetBinding ?? null) === targetBinding;
     },
@@ -67,10 +77,12 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
         throw new Error("无效的 Windrose 请求路径");
       }
       const scopedPost = instanceId && options?.method?.toUpperCase() === "POST";
-      if (targetBinding || scopedPost) {
+      const approvalToken = readLocalApprovalToken();
+      if (targetBinding || scopedPost || approvalToken) {
         const headers = new Headers(options?.headers);
         if (scopedPost) headers.set("X-Windrose-Instance", instanceId);
         if (targetBinding) headers.set("X-Windrose-Target-Binding", targetBinding);
+        if (approvalToken) headers.set("X-Windrose-Local-Approval", approvalToken);
         options = { ...options, headers };
       }
       return { path: scopedPath, options };

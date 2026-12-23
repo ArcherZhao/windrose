@@ -67,6 +67,10 @@ import { registerReviewRoutes } from "./routes/review.ts";
 import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
+import {
+  announceLocalApprovalCode, createLocalApprovalGate, localApprovalHeader, systemLocalApprovalDialog,
+  type LocalApprovalDialog,
+} from "./local-approval.ts";
 import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
 
 export { loadConfig, type ServiceConfig } from "./service-config.ts";
@@ -355,6 +359,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   onFatal?: () => void;
   onAvailable?: (remoteListening: boolean) => void;
   onRemoteDisabled?: () => void;
+  /** Replace the system dialog (null forces the terminal code) and the terminal announcement. */
+  localApproval?: { dialog?: LocalApprovalDialog | null; announce?: (code: string, expiresAt: Date) => void };
 } = {}) {
   const dev = options.dev;
   const databasePath = resolveDatabasePath(dev?.databasePath ?? inputConfig.databasePath);
@@ -554,7 +560,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
     throw error;
   }
   const store = openedStore;
-  const approvalEnabled = () => Boolean(activeRemote?.listener.listening && config.remoteToolApprovals === true);
+  const remoteApprovalEnabled = () => Boolean(activeRemote?.listener.listening && config.remoteToolApprovals === true);
+  const localApproval = config.localToolApprovals === true ? createLocalApprovalGate({
+    dialog: options.localApproval?.dialog === null ? undefined : options.localApproval?.dialog ?? systemLocalApprovalDialog(),
+    announce: options.localApproval?.announce ?? announceLocalApprovalCode,
+  }) : undefined;
+  // Tools wait for a decision when either entry can answer; otherwise requests are cancelled at once.
+  const approvalEnabled = () => remoteApprovalEnabled() || localApproval !== undefined;
   const push = createPushService(store.push, initialVapidSubject, pushTransport,
     false);
   const execute = options.execute ?? runTool;
@@ -694,7 +706,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     isPrivateReviewPath: isPrivateWorkstationFile,
-    isClosing: () => closing, isRemoteClosing: () => !activeRemote?.listener.listening,
+    isClosing: () => closing,
+    // With local approvals, a closed remote entry no longer leaves requests unanswerable.
+    isRemoteClosing: () => !localApproval && !activeRemote?.listener.listening,
     notifyTaskEvent, stopAfterStorageFailure,
     onToolCommands: (projectId, toolId, commands) => {
       cacheToolSnapshot(toolCommandsCache, JSON.stringify([projectId, toolId]), commands);
@@ -803,7 +817,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       closingRemote = undefined;
     });
     for (const socket of generation.sockets) socket.destroy();
-    dispatch.cancelApprovals();
+    // Local pages can still answer pending requests after the remote entry closes.
+    if (!localApproval) dispatch.cancelApprovals();
     void readers.closeFor(generation);
     push.setOptions(fallbackVapidSubject, false);
     return closingRemote;
@@ -848,7 +863,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       listener.listen(endpoint.port, "127.0.0.1");
       await ready;
       if (closing || activeRemote !== generation) throw new Error("远程入口已关闭");
-      push.setOptions(pushSubject(config, endpoint.origin), approvalEnabled() && config.approvalPushNotifications === true);
+      push.setOptions(pushSubject(config, endpoint.origin), remoteApprovalEnabled() && config.approvalPushNotifications === true);
     } catch (error) {
       if (activeRemote === generation) await closeRemote();
       await ready.catch(() => {});
@@ -1031,8 +1046,17 @@ export function createApp(inputConfig: ServiceConfig, options: {
   function canManageProjects(request: FastifyRequest) {
     return !remoteRequests.has(request.raw) || config.remoteProjectManagement === true;
   }
+  function canApproveRemotely(request: FastifyRequest) {
+    return remoteApprovalEnabled() && remoteRequests.get(request.raw) === activeRemote;
+  }
+  // The page keeps the token in origin-scoped storage and sends it as a header. Unlike a cookie it never
+  // reaches other ports on this host, and a cross-site page cannot attach it without a CORS preflight.
+  function localApprovalToken(request: FastifyRequest) {
+    return request.headers[localApprovalHeader];
+  }
   function canApprove(request: FastifyRequest) {
-    return approvalEnabled() && remoteRequests.get(request.raw) === activeRemote;
+    if (remoteRequests.has(request.raw)) return canApproveRemotely(request);
+    return Boolean(localApproval?.valid(localApprovalToken(request)));
   }
   function isLocalRequest(request: FastifyRequest) {
     return !remoteRequests.has(request.raw);
@@ -1211,11 +1235,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   app.get("/api/push", { exposeHeadRoute: false }, async request => {
     const { approvalNotifications, ...status } = push.status();
-    return { ...status, ...(approvalNotifications && canApprove(request) ? { approvalNotifications } : {}) };
+    return { ...status, ...(approvalNotifications && canApproveRemotely(request) ? { approvalNotifications } : {}) };
   });
   app.post("/api/push/subscriptions", async request => {
     const subscription = readPushSubscription(body(request));
-    if (subscription.approvalNotifications && !canApprove(request)) throw new RequestError(403, "此入口未启用审批通知");
+    if (subscription.approvalNotifications && !canApproveRemotely(request)) throw new RequestError(403, "此入口未启用审批通知");
     return push.subscribe(subscription);
   });
   app.post("/api/push/subscriptions/revoke", async request => {
@@ -1254,7 +1278,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       sessionTelemetry: true,
       assignmentStopping: true,
       taskDetailCompact: true,
-      ...(canApprove(request) ? { toolApprovals: true } : {}),
+      ...(canApprove(request) ? { toolApprovals: true }
+        : localApproval && isLocalRequest(request) ? { localApprovalUnlock: true } : {}),
       ...(taskEvents ? { taskEvents: true } : {}),
       projects: [...entries.map(project => {
         const { id, name, previousId, archived } = project;
@@ -1561,8 +1586,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
         for (const item of snapshot.terminalAssignments ?? []) sent.delete(item.assignmentId);
         return { ...snapshot, liveAssignments };
       }
+      const subagentDelta = request.query.subagents === "delta" ? delta : undefined;
+      // Approval frames are shared by every subscriber of the task. Drop the details once this page's
+      // grant is revoked; answering is checked again on submit.
+      const project = includeApproval ? (frame: unknown) => {
+        const projected = subagentDelta ? subagentDelta(frame) : frame as ReturnType<typeof taskEventSnapshot>;
+        if (canApprove(request)) return projected;
+        return { ...projected, liveAssignments: projected.liveAssignments.map(item => {
+          const { approval: _approval, approvals: _approvals, ...rest } = item as typeof item & { approval?: unknown; approvals?: unknown };
+          return rest;
+        }) };
+      } : subagentDelta;
       taskEvents.subscribe(includeApproval ? approvalEventKey(id) : id, reply,
-        () => taskEventSnapshot(id, undefined, includeApproval), request.query.subagents === "delta" ? delta : undefined);
+        () => taskEventSnapshot(id, undefined, includeApproval), project);
       return reply;
     });
   }
@@ -2194,6 +2230,51 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return reply.code(receipt.status).send(receipt.body);
   });
 
+  function requireLocalApproval(request: FastifyRequest) {
+    if (!localApproval || !isLocalRequest(request)) throw new RequestError(404, "未找到入口");
+    requireTrustedRead(request);
+    return localApproval;
+  }
+
+  app.post("/api/local-approval/challenge", async (request, reply) => {
+    const gate = requireLocalApproval(request);
+    const started = gate.start(`http://${request.headers.host}`);
+    if (!started.ok) {
+      throw started.reason === "busy"
+        ? new RequestError(409, "已有授权请求等待填写确认码。如果系统确认框不是你发起的，请点「拒绝」后重试。", "LOCAL_APPROVAL_BUSY")
+        : new RequestError(429, "授权请求过于频繁，请稍后再试", "LOCAL_APPROVAL_LIMITED");
+    }
+    const { ok: _ok, ...challenge } = started;
+    return reply.code(201).send(challenge);
+  });
+
+  app.post<{ Params: { id: string } }>("/api/local-approval/challenge/:id", async (request, reply) => {
+    const gate = requireLocalApproval(request);
+    const { id } = request.params;
+    const input = body(request);
+    if (!uuidPattern.test(id) || Object.keys(input).length !== 1 || typeof input.code !== "string" || input.code.length > 32) {
+      throw new RequestError(400, "无效的授权确认");
+    }
+    // The grant lasts until the service restarts; tokens live only in memory.
+    const result = gate.settle(id, input.code);
+    if (result.status === "allowed") return reply.send(result);
+    if (result.status === "denied") throw new RequestError(403, "授权已被拒绝", "LOCAL_APPROVAL_DENIED");
+    if (result.status === "expired") throw new RequestError(409, "授权请求已结束，请重新发起", "LOCAL_APPROVAL_EXPIRED");
+    return reply.send(result);
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/local-approval/challenge/:id", async (request, reply) => {
+    const gate = requireLocalApproval(request);
+    if (!uuidPattern.test(request.params.id)) throw new RequestError(400, "无效的授权请求");
+    return reply.send({ status: gate.cancel(request.params.id) ? "cancelled" : "expired" });
+  });
+
+  app.delete("/api/local-approval", async (request, reply) => {
+    const gate = requireLocalApproval(request);
+    gate.revoke(localApprovalToken(request));
+    return reply.send({ status: "revoked" });
+  });
+
   for (const path of ["/api/assignments/:id/elicitations/:requestId", boundWorkstationPath("/api/assignments/:id/elicitations/:requestId")]) {
     app.post<{ Params: { id: string; requestId: string } }>(path, async (request, reply) => {
       requireTrustedRead(request);
@@ -2489,6 +2570,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     await memoryWriter?.close();
     await push.close();
     await history?.close();
+    localApproval?.close();
   });
   app.addHook("onClose", async () => {
     try {

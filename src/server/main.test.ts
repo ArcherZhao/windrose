@@ -9465,3 +9465,130 @@ test("SSE 按订阅者已收到的版本省略未变子树，重连和旧客户�
   opts.onVisibleText?.("r");
   assert.equal((await legacy(oldChanged.revision)).subagents[0].text, "changed");
 });
+
+test("本机审批：确认码只显示在确认框，页面填写后用请求头令牌处理审批，撤销后实时流不再推送详情", async t => {
+  const config = await fixture(t);
+  config.localToolApprovals = true;
+  config.taskEvents = true;
+  config.tools = [{ ...tools[0], id: "codex" }];
+  const decisions: unknown[] = [];
+  const dialogs: { code: string; origin: string }[] = [];
+  const running = Promise.withResolvers<Parameters<NonNullable<Parameters<typeof createApp>[1]>["execute"] & {}>[1]>();
+  const service = await launch(config, {
+    localApproval: {
+      dialog: async prompt => {
+        dialogs.push({ code: prompt.code, origin: prompt.origin });
+        return "shown";
+      },
+      announce: () => assert.fail("不应打印终端确认码"),
+    },
+    execute: async (_tool, options) => {
+      options.onReady?.();
+      running.resolve(options);
+      decisions.push(await options.onApproval!({ command: "pwd", cwd: options.cwd }, options.signal!));
+      return { text: "本机审批后继续" };
+    },
+  });
+  const streams: AbortController[] = [];
+  t.after(async () => { for (const stream of streams) stream.abort(); await service.close(); });
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  assert.equal(bootstrap.toolApprovals, undefined);
+  assert.equal(bootstrap.localApprovalUnlock, true);
+
+  const start = await service.request("/api/tasks", { projectId: "test", toolId: "codex", instruction: "本机审批" }, "local-approval-start");
+  assert.equal(start.status, 201);
+  const { taskId, assignmentId } = await start.json();
+  const options = await running.promise;
+  const statusPath = `/api/tasks/${taskId}/status`;
+  let pending: { locator: string } | undefined;
+  for (let attempt = 0; attempt < 50 && !pending; attempt++) {
+    pending = (await (await service.request(statusPath)).json()).liveAssignments[0]?.approvalPending;
+    if (!pending) await delay(20);
+  }
+  assert.ok(pending, "未授权时请求保持等待，页面能看到待审批摘要");
+  assert.equal((await (await service.request(statusPath)).json()).liveAssignments[0].approval, undefined);
+  const guessed = `/api/assignments/${assignmentId}/approvals/${pending.locator}`;
+  assert.equal((await service.request(guessed, { decision: "allow" }, "local-approval-guess")).status, 403);
+
+  // Whoever starts the challenge, a tool included, gets no code back.
+  const challengeRes = await service.request("/api/local-approval/challenge", {}, "local-approval-challenge");
+  assert.equal(challengeRes.status, 201);
+  const challenge = await challengeRes.json();
+  assert.deepEqual(Object.keys(challenge).sort(), ["challengeId", "expiresAt"]);
+  assert.equal(dialogs[0].origin, service.host);
+  assert.ok(!JSON.stringify(challenge).includes(dialogs[0].code));
+  const busy = await service.request("/api/local-approval/challenge", {}, "local-approval-busy");
+  assert.equal(busy.status, 409);
+  assert.equal((await busy.json()).errorCode, "LOCAL_APPROVAL_BUSY");
+
+  const cancelled = await fetch(service.host + `/api/local-approval/challenge/${challenge.challengeId}`, { method: "DELETE" });
+  assert.deepEqual(await cancelled.json(), { status: "cancelled" }, "发起方可取消自己的挑战");
+  const restarted = await (await service.request("/api/local-approval/challenge", {}, "local-approval-restart")).json();
+  assert.equal(dialogs.length, 2);
+  dialogs.shift();
+  const confirmPath = `/api/local-approval/challenge/${restarted.challengeId}`;
+  assert.deepEqual(await (await service.request(confirmPath, { code: "AAAA-AAAA" }, "local-approval-wrong")).json(),
+    { status: "mismatch", remainingAttempts: 4 });
+  const settled = await service.request(confirmPath, { code: dialogs[0].code }, "local-approval-settle");
+  assert.equal(settled.status, 200);
+  assert.equal(settled.headers.get("set-cookie"), null, "令牌不放在 Cookie 中");
+  const { token } = await settled.json();
+  const granted = { "x-windrose-local-approval": token };
+
+  assert.equal((await (await service.request("/api/bootstrap", undefined, undefined, granted)).json()).toolApprovals, true);
+  const approval = (await (await service.request(statusPath, undefined, undefined, granted)).json()).liveAssignments[0].approval;
+  assert.equal(approval.command, "pwd");
+
+  const controller = new AbortController();
+  streams.push(controller);
+  const response = await fetch(service.host + `/api/tasks/${taskId}/events`,
+    { headers: granted, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) });
+  const lines = createInterface({ input: (await import("node:stream")).Readable.fromWeb(response.body!) })[Symbol.asyncIterator]();
+  async function frame(after = -1) {
+    for (;;) {
+      const line = await lines.next();
+      assert.equal(line.done, false);
+      if (!line.value.startsWith("data: ")) continue;
+      const current = JSON.parse(line.value.slice(6)).liveAssignments?.[0];
+      if (current && current.revision > after) return current;
+    }
+  }
+  const streamed = await frame();
+  assert.equal(streamed.approval.requestId, approval.requestId);
+  const revoked = await fetch(service.host + "/api/local-approval", { method: "DELETE", headers: granted });
+  assert.equal(revoked.status, 200);
+  options.onVisibleText?.("撤销后");
+  const afterRevoke = await frame(streamed.revision);
+  assert.equal(afterRevoke.approval, undefined, "撤销后已打开的实时流不再推送审批详情");
+  assert.ok(afterRevoke.approvalPending);
+  const approvalPath = `/api/assignments/${assignmentId}/approvals/${approval.requestId}`;
+  assert.equal((await service.request(approvalPath, { decision: "allow" }, "local-approval-revoked", granted)).status, 403);
+
+  const again = await (await service.request("/api/local-approval/challenge", {}, "local-approval-again")).json();
+  const { token: renewed } = await (await service.request(`/api/local-approval/challenge/${again.challengeId}`,
+    { code: dialogs[1].code }, "local-approval-again-settle")).json();
+  assert.equal((await service.request(approvalPath, { decision: "allow" }, "local-approval-allow",
+    { "x-windrose-local-approval": renewed })).status, 202);
+  const final = await readState(service, taskId, 0, "succeeded");
+  assert.equal(final.result.text, "本机审批后继续");
+  assert.deepEqual(decisions, ["allow"]);
+});
+
+test("本机审批：确认框不可用时打印终端确认码，关闭开关时行为不变", async t => {
+  const config = await fixture(t);
+  config.localToolApprovals = true;
+  const announced: string[] = [];
+  const service = await launch(config, { localApproval: { dialog: null, announce: code => announced.push(code) } });
+  t.after(() => service.close());
+  const challenge = await (await service.request("/api/local-approval/challenge", {}, "terminal-start")).json();
+  assert.equal(announced.length, 1);
+  assert.ok(!JSON.stringify(challenge).includes(announced[0]));
+  const right = await service.request(`/api/local-approval/challenge/${challenge.challengeId}`, { code: announced[0] }, "terminal-right");
+  assert.equal(right.status, 200);
+  assert.equal((await right.json()).status, "allowed");
+
+  const disabled = await launch(await fixture(t));
+  t.after(() => disabled.close());
+  assert.equal((await (await disabled.request("/api/bootstrap")).json()).localApprovalUnlock, undefined);
+  assert.equal((await disabled.request("/api/local-approval/challenge", {}, "disabled-start")).status, 404);
+});

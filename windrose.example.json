@@ -8,6 +8,7 @@
   "codexGracefulStop": false,
   "claudeGracefulStop": false,
   "remoteToolApprovals": false,
+  "localToolApprovals": false,
   "remoteSessionRead": false,
   "approvalPushNotifications": false,
   "review": {
