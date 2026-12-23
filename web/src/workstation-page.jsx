@@ -33,7 +33,7 @@ import { matchesDispatchContent, matchesPendingDispatch } from "./pending-dispat
 import { keepDispatchDrafts, keepTextDrafts, subscribeDispatchDraftPreference } from "./pwa-drafts.js";
 import { PwaNotifications, PwaTitlebar, usePwaBadge } from "./pwa-controls.jsx";
 import { usePinnedTaskSummaries } from "./sidebar-pinned-summaries.jsx";
-import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, uuidPattern, taskDisplayTitle, WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
+import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLink, pendingGroups, taskDisplayTitle, WorkstationPicker, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
 import { toggleSidebar, useSidebarVisible } from "./sidebar-chrome.jsx";
 import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath } from "./task-lifecycle.js";
@@ -641,7 +641,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const anchor = resultId ? `result-${resultId}` : `assignment-${id}`;
     const target = originalKind === "approval" ? (requestId ? `approval-${id}-${requestId}` : `approvals-${id}`) :
       kind === "elicitation" ? `elicitation-${id}-${requestId}` :
-      childKey ? `subagent-${id}-${childKey}` : kind === "needs_check" ? `feedback-check-${id}` : null;
+      childKey ? `subagent-${id}-${childKey}` :
+      originalKind === "steer" ? `feedback-check-${id}` : kind === "needs_check" ? `assignment-check-${id}` : null;
     prime(anchor);
     reading.enter(taskLink(taskId, anchor), anchor, { target, trigger: originId && document.getElementById(originId) || undefined });
     setSelectedAnchor(anchor);

@@ -31,7 +31,8 @@ function snapshot(viewport, selectedId, rail, trigger) {
     railExpanded: rail && [...rail.querySelectorAll("details[open][id]")].map(element => element.id),
     control: owner && [...owner.querySelectorAll(controls)].indexOf(trigger),
     branches: [...viewport.querySelectorAll("[data-expanded-branches]")].map(element => element.dataset.expandedBranches),
-    expanded: [...viewport.querySelectorAll("details[open]")].flatMap(details => {
+    followups: [...viewport.querySelectorAll("details[id^='followup-work-']")].map(details => [details.id, details.open]),
+    expanded: [...viewport.querySelectorAll("details[open]:not([id^='followup-work-'])")].flatMap(details => {
       const article = details.closest("article[data-assignment]");
       return article ? [[article.id, [...article.querySelectorAll("details")].indexOf(details)]] : [];
     }),
@@ -43,6 +44,22 @@ function restoreDetails(viewport, saved) {
     const card = document.getElementById(id);
     const details = card?.querySelectorAll("details")[index];
     if (details && viewport.contains(details)) details.open = true;
+  }
+}
+
+function restoreFollowup(viewport, pending, details) {
+  if (!pending.has(details?.id) || !viewport.contains(details)) return;
+  details.open = pending.get(details.id);
+  pending.delete(details.id);
+}
+
+function restoreAddedFollowups(viewport, pending, mutations) {
+  if (!pending.size) return;
+  for (const mutation of mutations) for (const node of mutation.addedNodes) {
+    if (node.nodeType !== Node.ELEMENT_NODE || !viewport.contains(node)) continue;
+    restoreFollowup(viewport, pending, node);
+    for (const details of node.querySelectorAll("details[id^='followup-work-']")) restoreFollowup(viewport, pending, details);
+    if (!pending.size) return;
   }
 }
 
@@ -65,7 +82,7 @@ function restoreFocus(viewport, rail, saved, fallback) {
 
 function focusedFeedbackTarget(viewport) {
   const focused = document.activeElement;
-  const target = focused?.closest(".dispatch-approvals, [id^='elicitation-'], .subagent-branch, .dispatch-steer");
+  const target = focused?.closest(".dispatch-approvals, [id^='elicitation-'], .subagent-branch, .dispatch-steer, [id^='assignment-check-']");
   if (!target || !viewport.contains(target)) return null;
   const rect = focused.getBoundingClientRect();
   const bounds = viewport.getBoundingClientRect();
@@ -164,6 +181,7 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
   const scrolledTaskId = useRef(null);
   const readingAnchor = useRef(null);
   const applied = useRef(null);
+  const pendingFollowups = useRef(new Map());
   function remember(position) {
     memory.save(scope, position);
   }
@@ -263,6 +281,7 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
       return;
     }
     current.current = null;
+    pendingFollowups.current.clear();
     const serial = navigationSerial.current;
     const observer = new MutationObserver(locate);
     function locate() {
@@ -283,6 +302,10 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
       applied.current = { visit, selectedId };
       if (position && !missing) {
         restoreDetails(viewport, position);
+        pendingFollowups.current = new Map(position.followups);
+        for (const id of pendingFollowups.current.keys()) {
+          restoreFollowup(viewport, pendingFollowups.current, document.getElementById(id));
+        }
         restoreRailDetails(rail.current, position);
         if (!layer) restoreFocus(viewport, rail.current, position, card ?? taskHeading.current);
         compensate(viewport, position, true);
@@ -355,7 +378,8 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     }
     viewport.addEventListener("windrose:before-markdown", beforeMarkdown);
     // Local body subscriptions can commit without re-rendering the page.
-    const bodyChanges = new MutationObserver(() => {
+    const bodyChanges = new MutationObserver(mutations => {
+      if (applied.current?.visit === visit) restoreAddedFollowups(viewport, pendingFollowups.current, mutations);
       const anchor = readingAnchor.current;
       if (!anchor || anchor.taskId !== taskId || anchor.visit !== visit) return;
       readingAnchor.current = null;

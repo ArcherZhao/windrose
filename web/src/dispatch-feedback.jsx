@@ -255,9 +255,7 @@ export function TaskApprovalReminder({ store, taskId, assignments, allowed, work
   const idFor = item => `task-feedback-${item.assignmentId}-${item.originalKind ?? item.kind}-${item.requestId ?? item.childKey ?? "item"}-${item.generation ?? "parent"}`;
   function locate(item) {
     const originId = idFor(item);
-    if (item.originalKind === "approval" && item.requestId && allowed) {
-      onLocate?.(item.assignmentId, { kind: "needs_check", originalKind: "approval", requestId: item.requestId, childKey: item.childKey, originId });
-    } else onLocate?.(item.assignmentId, { kind: item.originalKind === "elicitation" ? "elicitation" : item.kind,
+    onLocate?.(item.assignmentId, { kind: item.originalKind === "elicitation" ? "elicitation" : item.kind,
       requestId: item.requestId, childKey: item.childKey, originalKind: item.originalKind, originId });
   }
   const needsUnlock = !allowed && localUnlock && counts.approval > 0;
@@ -674,7 +672,7 @@ export function FollowupWork({ store, taskId, assignmentId, running, history, ba
   const outcome = backgroundOutcomeText(background);
   if (!followups.length && !outcome) return null;
   return <>
-    {followups.map(child => <details className="handoff-history" open key={child.childKey}>
+    {followups.map(child => <details className="handoff-history" id={`followup-work-${assignmentId}-${child.childKey}`} open key={child.childKey}>
       <summary>{child.title || "父会话后续工作"}</summary>
       <SubagentBranch {...{ store, taskId, child, children: all, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
     </details>)}

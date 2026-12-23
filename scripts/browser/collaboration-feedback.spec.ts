@@ -395,3 +395,60 @@ for (const compact of [false, true]) {
     await page.unrouteAll({ behavior: "wait" });
   });
 }
+
+for (const { delivered, delayed } of [
+  { delivered: false, delayed: false }, { delivered: true, delayed: false }, { delivered: true, delayed: true },
+]) test(`跨会话待核对定位到${delivered ? "已交付的后台执行" : "未确认停止的执行"}${delayed ? "并保留正文补读及排版焦点" : ""}`, async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "核对旧执行");
+  const path = `/api/tasks/${taskId}`;
+  const detail = await (await request.get(origin + path)).json();
+  const [base] = detail.assignments;
+  const instruction = "很长的用户指令。\n".repeat(240);
+  const result = delivered ? { ...base.result, text: "# 已交付结果\n\n" + "已交付正文。\n\n".repeat(80) } : null;
+  const other = { ...base, turn: 2, assignmentId: randomUUID(), sessionId: "other", conversationKey: "other",
+    result: { ...base.result, resultId: randomUUID(), text: "独立会话" }, bodiesLoaded: true };
+  const bodyRequested = Promise.withResolvers<void>();
+  const releaseBody = Promise.withResolvers<void>();
+  const releaseMarkdown = Promise.withResolvers<void>();
+  if (delayed) await page.route(/\/dispatch-markdown-[^/]+\.js$/, async route => {
+    await releaseMarkdown.promise;
+    await route.continue();
+  });
+  await page.route(url => url.pathname === path, async route => {
+    if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
+      bodyRequested.resolve();
+      await releaseBody.promise;
+      return route.fulfill({ json: { version: detail.version, bodies: [{ assignmentId: base.assignmentId, instruction, result }] } });
+    }
+    const record = { ...base, instruction: delayed ? undefined : instruction, state: "needs_check",
+      result: delayed ? { resultId: result.resultId } : result, bodiesLoaded: !delayed };
+    return route.fulfill({ json: { ...detail, view: delayed ? "compact" : undefined, assignments: [record, other] } });
+  });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  try {
+    await page.goto(`${origin}/?task=${taskId}#assignment-${other.assignmentId}`);
+    await page.getByRole("button", { name: "查看待核对" }).click();
+    if (delayed) {
+      await bodyRequested.promise;
+      releaseBody.resolve();
+    }
+    const card = page.locator(`#assignment-${base.assignmentId}`);
+    const description = delivered ? "本轮已交付，工具启动的后台进程仍在运行。" : "工作机尚未确认旧执行已停止。";
+    const target = card.getByText(description, { exact: false });
+    await expect(target).toBeInViewport();
+    await expect(target).toBeFocused();
+    await expect(card.getByRole("button", { name: "在本机确认已停止" })).toBeInViewport();
+    if (delayed) {
+      await expect(card.locator(".message-markdown-fallback")).toContainText("# 已交付结果");
+      releaseMarkdown.resolve();
+      await expect(card.getByRole("heading", { name: "已交付结果" })).toBeAttached();
+      await expect(target).toBeFocused();
+      await expect(target).toBeInViewport();
+      await expect(card.getByRole("button", { name: "在本机确认已停止" })).toBeInViewport();
+    }
+  } finally {
+    releaseBody.resolve();
+    releaseMarkdown.resolve();
+  }
+});

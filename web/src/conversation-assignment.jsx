@@ -216,7 +216,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             revise={reviseFromReview} send={reviewSubmit} />}
         {item.state === "needs_check" && (
           <>
-            <p className="muted">{item.result
+            <p className="muted" id={`assignment-check-${item.assignmentId}`} tabIndex={-1}>{item.result
               ? "本轮已交付，工具启动的后台进程仍在运行。同一会话的后续派发会等它们退出。"
               : "工作机尚未确认旧执行已停止。同一会话的后续派发会继续等待。"}</p>
             {item.executionCheckpoint && <>
