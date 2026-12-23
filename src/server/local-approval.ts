@@ -174,17 +174,20 @@ function dialogText(code: string, origin: string) {
 
 const dialogTitle = "Windrose 本机审批";
 
-function run(command: string, args: string[], signal: AbortSignal, env?: NodeJS.ProcessEnv) {
-  return new Promise<{ code: number | null; stdout: string; stderr: string; missing: boolean }>(resolve => {
-    execFile(command, args, { signal, env: env ? { ...process.env, ...env } : process.env, windowsHide: false },
-      (error, stdout, stderr) => {
-        const failure = error as (NodeJS.ErrnoException & { code?: string | number }) | null;
-        resolve({
-          code: failure ? (typeof failure.code === "number" ? failure.code : null) : 0,
-          stdout: String(stdout), stderr: String(stderr),
-          missing: failure?.code === "ENOENT",
-        });
+// The code must never appear in argv or the environment: other processes of the same user can read
+// both (ps, /proc). It is written to the dialog process's stdin instead.
+function run(command: string, args: string[], signal: AbortSignal, input: string) {
+  return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
+    const child = execFile(command, args, { signal, windowsHide: false }, (error, stdout, stderr) => {
+      const failure = error as (NodeJS.ErrnoException & { code?: string | number }) | null;
+      resolve({
+        code: failure ? (typeof failure.code === "number" ? failure.code : null) : 0,
+        stdout: String(stdout), stderr: String(stderr),
       });
+    });
+    // A dialog that exits before reading closes the pipe; the exit code above reports the outcome.
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(input);
   });
 }
 
@@ -212,49 +215,51 @@ export function readMacDialogResult(exitCode: number | null, stdout: string, std
   return "unavailable";
 }
 
-const macDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
-  const script = [
+function macDialogScript(code: string, origin: string, timeoutMs: number) {
+  return [
     "activate",
     `display dialog ${appleScriptString(dialogText(code, origin))} with title ${appleScriptString(dialogTitle)} ` +
       `buttons {"拒绝", "好"} default button "好" cancel button "拒绝" with icon caution ` +
       `giving up after ${Math.ceil(timeoutMs / 1000)}`,
   ].join("\n");
-  const result = await run("osascript", ["-e", script], signal);
+}
+
+const macDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
+  // Without arguments osascript reads the script from stdin.
+  const result = await run("osascript", [], signal, macDialogScript(code, origin, timeoutMs));
   if (signal.aborted) return "shown";
   return readMacDialogResult(result.code, result.stdout, result.stderr);
 };
 
-const linuxDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
-  const text = dialogText(code, origin);
-  if (onPath("zenity")) {
-    const result = await run("zenity", ["--question", `--title=${dialogTitle}`, `--text=${text}`, "--no-markup",
-      "--ok-label=好", "--cancel-label=拒绝", `--timeout=${Math.ceil(timeoutMs / 1000)}`], signal);
-    if (signal.aborted) return "shown";
-    // 0 = OK, 5 = timed out after showing, 1 = rejected.
-    if (result.code === 0 || result.code === 5) return "shown";
-    if (result.code === 1) return "deny";
-    return "unavailable";
-  }
-  if (onPath("kdialog")) {
-    const timer = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
-    const result = await run("kdialog", ["--title", dialogTitle, "--yes-label", "好", "--no-label", "拒绝",
-      "--warningyesno", text], timer);
-    if (timer.aborted) return "shown";
-    if (result.code === 0) return "shown";
-    if (result.code === 1) return "deny";
-    return "unavailable";
-  }
+// zenity --text-info: 0 = OK, 5 = timed out after showing, 1 = rejected. GTK exits with 1 as well when it
+// cannot open the display, so a display error is reported as unavailable and the code goes to the terminal.
+export function readZenityResult(exitCode: number | null, stderr: string): LocalApprovalDialogResult {
+  if (exitCode === 0 || exitCode === 5) return "shown";
+  if (exitCode === 1 && !/open display/i.test(stderr)) return "deny";
   return "unavailable";
+}
+
+// kdialog only accepts the text as an argument, so it is not used.
+const linuxDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
+  if (!onPath("zenity")) return "unavailable";
+  const result = await run("zenity", ["--text-info", `--title=${dialogTitle}`, "--width=480", "--height=240",
+    "--ok-label=好", "--cancel-label=拒绝", `--timeout=${Math.ceil(timeoutMs / 1000)}`], signal, dialogText(code, origin));
+  if (signal.aborted) return "shown";
+  return readZenityResult(result.code, result.stderr);
 };
+
+// Untested on a real Windows machine. The text arrives on stdin as base64 so the console code page cannot
+// garble it. Without an interactive desktop (service mode) Popup would wait unseen, so exit 3 reports unavailable.
+const windowsDialogScript = (timeoutMs: number) =>
+  "if (-not [Environment]::UserInteractive) { exit 3 }; " +
+  "$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); " +
+  `$r = (New-Object -ComObject WScript.Shell).Popup($t, ${Math.ceil(timeoutMs / 1000)}, '${dialogTitle}', 1 + 48); exit $r`;
 
 const windowsDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
   // WScript.Shell.Popup: 1 = OK/Cancel, 48 = warning icon. Returns 1 (OK), 2 (Cancel) or -1 (timeout).
-  const script = "$r = (New-Object -ComObject WScript.Shell).Popup($env:WINDROSE_DIALOG_TEXT, " +
-    `${Math.ceil(timeoutMs / 1000)}, $env:WINDROSE_DIALOG_TITLE, 1 + 48); exit $r`;
-  const result = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], signal, {
-    WINDROSE_DIALOG_TEXT: `${dialogText(code, origin)}\n\n点「取消」拒绝。`,
-    WINDROSE_DIALOG_TITLE: dialogTitle,
-  });
+  const text = `${dialogText(code, origin)}\n\n点「取消」拒绝。`;
+  const result = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", windowsDialogScript(timeoutMs)],
+    signal, Buffer.from(text, "utf8").toString("base64"));
   if (signal.aborted) return "shown";
   if (result.code === 2) return "deny";
   // Timeout returns -1, which Windows may report as an unsigned exit code.

@@ -85,7 +85,11 @@ const localUnlockPath = "/api/local-approval/challenge";
 // Grants this page the right to answer tool approvals. The code is shown only in a system dialog
 // (or the service terminal), never returned to the page that started the request.
 function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
-  const [state, setState] = useState({ phase: "idle" });
+  // A challenge started before a reload, or before the reminder last unmounted, is resumed rather than lost.
+  const [state, setState] = useState(() => {
+    const saved = workstation.loadLocalApprovalChallenge();
+    return saved ? { phase: "code", challengeId: saved.challengeId } : { phase: "idle" };
+  });
   const [code, setCode] = useState("");
   const post = (path, payload) => api(path, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
@@ -98,11 +102,15 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
       // Restarting cancels this page's own request first, so a closed dialog does not hold the slot.
       if (previousId) {
         await api(`${localUnlockPath}/${encodeURIComponent(previousId)}`, { method: "DELETE" }, undefined, { shareCooldown: false });
+        workstation.clearLocalApprovalChallenge();
       }
       const challenge = await post(localUnlockPath, {});
+      workstation.saveLocalApprovalChallenge(challenge);
       setState({ phase: "code", challengeId: challenge.challengeId });
     } catch (error) {
-      setState({ phase: "idle", error: error.message });
+      // Keep the previous challenge if cancelling it failed, so the page can still try again.
+      setState(previousId && workstation.loadLocalApprovalChallenge()
+        ? { phase: "code", challengeId: previousId, error: error.message } : { phase: "idle", error: error.message });
     }
   }
 
@@ -113,6 +121,7 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
     try {
       const result = await post(`${localUnlockPath}/${encodeURIComponent(challengeId)}`, { code });
       if (result.status === "allowed") {
+        workstation.clearLocalApprovalChallenge();
         workstation.saveLocalApprovalToken(result.token);
         setState({ phase: "allowed" });
         onUnlocked();
@@ -120,7 +129,13 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
         setState({ phase: "code", challengeId, error: `确认码不正确，还可尝试 ${result.remainingAttempts} 次。` });
       }
     } catch (error) {
-      setState({ phase: "idle", error: error.message });
+      // Only an ended challenge is forgotten; after a network error the same code can be submitted again.
+      if (error.errorCode === "LOCAL_APPROVAL_EXPIRED" || error.errorCode === "LOCAL_APPROVAL_DENIED") {
+        workstation.clearLocalApprovalChallenge();
+        setState({ phase: "idle", error: error.message });
+      } else {
+        setState({ phase: "code", challengeId, error: error.message });
+      }
     }
   }
 

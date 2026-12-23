@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
 import {
-  createLocalApprovalGate, normalizeLocalApprovalCode, readMacDialogResult, systemLocalApprovalDialog,
+  createLocalApprovalGate, normalizeLocalApprovalCode, readMacDialogResult, readZenityResult, systemLocalApprovalDialog,
   type LocalApprovalDialogResult,
 } from "./local-approval.ts";
 
@@ -117,6 +120,52 @@ test("解析 macOS 确认框结果", () => {
   assert.equal(readMacDialogResult(1, "", "execution error: User canceled. (-128)\n"), "deny");
   assert.equal(readMacDialogResult(1, "", "execution error: No user interaction allowed. (-1713)\n"), "unavailable");
   assert.equal(readMacDialogResult(null, "", ""), "unavailable");
+});
+
+test("解析 zenity 结果，无法打开显示器时不当作拒绝", () => {
+  assert.equal(readZenityResult(0, ""), "shown");
+  assert.equal(readZenityResult(5, ""), "shown");
+  assert.equal(readZenityResult(1, ""), "deny");
+  assert.equal(readZenityResult(1, "Gtk-WARNING **: GtkDialog mapped without a transient parent\n"), "deny");
+  assert.equal(readZenityResult(1, "(zenity:42): Gtk-WARNING **: cannot open display: :0\n"), "unavailable");
+  assert.equal(readZenityResult(null, ""), "unavailable");
+  assert.equal(readZenityResult(255, ""), "unavailable");
+});
+
+// Same-user processes can read any process's argv and environment, so the code may only travel on stdin.
+test("确认码只经 stdin 交给确认框进程，不出现在参数和环境变量中", { skip: process.platform === "win32" }, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "windrose-dialog-"));
+  const record = join(directory, "record.json");
+  const stub = `#!/usr/bin/env node
+const { readFileSync, writeFileSync } = require("node:fs");
+writeFileSync(${JSON.stringify(record)}, JSON.stringify({
+  argv: process.argv.slice(2), env: Object.values(process.env).join("\\n"), stdin: readFileSync(0, "utf8"),
+}));
+process.exit(5);
+`;
+  for (const name of ["osascript", "zenity", "powershell.exe"]) {
+    writeFileSync(join(directory, name), stub);
+    chmodSync(join(directory, name), 0o755);
+  }
+  const previousPath = process.env.PATH;
+  process.env.PATH = directory + delimiter + previousPath;
+  try {
+    for (const platform of ["darwin", "linux", "win32"] as const) {
+      const dialog = systemLocalApprovalDialog(platform, { DISPLAY: ":0" });
+      assert.ok(dialog);
+      const code = "K7QH-M2XD";
+      await dialog({ code, origin: "http://127.0.0.1:4317", timeoutMs: 3000, signal: AbortSignal.timeout(5000) });
+      const seen = JSON.parse(readFileSync(record, "utf8")) as { argv: string[]; env: string; stdin: string };
+      rmSync(record);
+      assert.ok(!seen.argv.join("\n").includes(code), `${platform} 参数中不含确认码`);
+      assert.ok(!seen.env.includes(code), `${platform} 环境变量中不含确认码`);
+      const stdin = platform === "win32" ? Buffer.from(seen.stdin.trim(), "base64").toString("utf8") : seen.stdin;
+      assert.ok(stdin.includes(code), `${platform} 确认码经 stdin 传入`);
+    }
+  } finally {
+    process.env.PATH = previousPath;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("确认码解析与平台选择", () => {

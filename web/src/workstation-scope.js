@@ -33,6 +33,7 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
 
   // Kept in origin-scoped storage (scheme, host and port) so other local ports never receive it.
   const localApprovalKey = storagePrefix + "localApprovalToken";
+  const localChallengeKey = storagePrefix + "localApprovalChallenge";
   function readLocalApprovalToken() {
     if (targetBinding) return null;
     try { return globalThis.localStorage?.getItem(localApprovalKey) ?? null; } catch { return null; }
@@ -65,6 +66,25 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
     },
     saveLocalApprovalToken(token) {
       try { globalThis.localStorage?.setItem(localApprovalKey, token); } catch { /* The grant then lasts for this request only. */ }
+    },
+    // The pending challenge ID survives a reload or the reminder unmounting, so the page can still enter
+    // the code or cancel its own challenge instead of waiting for it to expire.
+    loadLocalApprovalChallenge(now = Date.now()) {
+      try {
+        const saved = JSON.parse(globalThis.sessionStorage?.getItem(localChallengeKey) ?? "null");
+        const expiresAt = Date.parse(saved?.expiresAt);
+        if (typeof saved?.challengeId === "string" && /^[0-9a-f-]{36}$/i.test(saved.challengeId) && expiresAt > now) {
+          return { challengeId: saved.challengeId, expiresAt: saved.expiresAt };
+        }
+        globalThis.sessionStorage?.removeItem(localChallengeKey);
+      } catch { /* Storage unavailable or corrupt: start over. */ }
+      return null;
+    },
+    saveLocalApprovalChallenge({ challengeId, expiresAt }) {
+      try { globalThis.sessionStorage?.setItem(localChallengeKey, JSON.stringify({ challengeId, expiresAt })); } catch { /* Kept in memory only. */ }
+    },
+    clearLocalApprovalChallenge() {
+      try { globalThis.sessionStorage?.removeItem(localChallengeKey); } catch { /* Nothing to clear. */ }
     },
     matchesTarget(command) {
       return (command?.instanceId ?? null) === instanceId && (command?.targetBinding ?? null) === targetBinding;
