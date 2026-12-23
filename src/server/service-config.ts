@@ -7,7 +7,7 @@ import { text } from "./request-input.ts";
 import { readAdditionalDirectoryPaths, type Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
-import { isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
+import { allowedModeValues, isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings } from "../tools/session-settings.ts";
 
 export const defaultReviewDiffByteLimit = 48 * 1024;
 export type ReviewConfig = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & {
@@ -24,12 +24,28 @@ export type Tool = ToolCommand & {
   id: string;
   name: string;
   previousLaunchPaths?: PreviousLaunchPaths;
+  /** Permission mode applied to non-review dispatches that do not choose one. */
+  defaultMode?: string;
 };
+
+function readDefaultMode(value: unknown, toolId: string) {
+  if (value === undefined) return {};
+  // Only tools with a known mode allowlist; startup then checks the same list the adapter enforces.
+  const allowed = allowedModeValues(undefined, toolId);
+  if (!allowed.length) throw new Error("tool.defaultMode 只能用于有内置权限模式列表的工具");
+  const mode = text(value, "tool.defaultMode", settingLimit);
+  if (!allowed.includes(mode)) throw new Error(`tool.defaultMode 含不允许的模式：${mode}`);
+  return { defaultMode: mode };
+}
+
+export const defaultBackgroundWorkTimeoutMs = 3_600_000;
 
 export type ServiceConfig = {
   port: number;
   databasePath: string;
   timeoutMs: number;
+  /** How long a delivered dispatch may keep the tool running for its background work. */
+  backgroundWorkTimeoutMs?: number;
   projects: Project[];
   tools: Tool[];
   publicOrigin?: string;
@@ -43,6 +59,8 @@ export type ServiceConfig = {
   pushVapidSubject?: string;
   pushDnsServer?: string;
   remoteToolApprovals?: boolean;
+  /** Let the local page answer tool approvals after a person confirms the grant outside the browser. */
+  localToolApprovals?: boolean;
   remoteSessionRead?: boolean;
   allowPersistentToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
@@ -144,6 +162,11 @@ export function loadConfig(filename: string): ServiceConfig {
       !Array.isArray(raw.projects) || !Array.isArray(raw.tools)) {
     throw new Error("配置需要有效的 port、timeoutMs、projects 与 tools");
   }
+  const { backgroundWorkTimeoutMs } = raw;
+  if (backgroundWorkTimeoutMs !== undefined && (!Number.isSafeInteger(backgroundWorkTimeoutMs) ||
+      backgroundWorkTimeoutMs < 1 || backgroundWorkTimeoutMs > 2_147_483_647)) {
+    throw new Error("backgroundWorkTimeoutMs 必须是 1 至 2147483647 的整数");
+  }
   if (raw.pushNotifications !== undefined && typeof raw.pushNotifications !== "boolean") {
     throw new Error("pushNotifications 必须是布尔值");
   }
@@ -156,7 +179,7 @@ export function loadConfig(filename: string): ServiceConfig {
   if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
     throw new Error("taskEvents 必须是布尔值");
   }
-  for (const option of ["remoteSessionRead", "remoteToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
+  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
   }
   const database = text(raw.databasePath, "databasePath");
@@ -185,14 +208,16 @@ export function loadConfig(filename: string): ServiceConfig {
     if (tool.acpVersion !== undefined && tool.acpVersion !== "auto" && tool.acpVersion !== 1 && tool.acpVersion !== 2) {
       throw new Error("tool.acpVersion 必须是 auto、1 或 2");
     }
+    const id = text(tool.id, "tool.id", 128);
     return {
       ...(tool.acpVersion !== undefined ? { acpVersion: tool.acpVersion } : {}),
-      id: text(tool.id, "tool.id", 128),
+      id,
       name: text(tool.name, "tool.name", 256),
       command,
       args: tool.args,
       env: tool.env,
       previousLaunchPaths: readPreviousLaunchPaths(tool.previousLaunchPaths, [command, ...tool.args]),
+      ...readDefaultMode(tool.defaultMode, id),
     };
   });
   const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);

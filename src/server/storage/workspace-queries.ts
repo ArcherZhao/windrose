@@ -17,7 +17,8 @@ type QueueEntry = {
   assignmentId: string; taskId: string; projectId: string; toolId: string; state: string;
   startedAt: string | null; instruction: string;
 };
-type ActiveSessionOccupant = { taskId: string; assignmentId: string; state: "starting" | "running" };
+// backgroundWaiting: the occupant has delivered its answer and keeps the tool running for background work.
+type ActiveSessionOccupant = { taskId: string; assignmentId: string; state: "starting" | "running"; backgroundWaiting?: true };
 type QueueOccupancy = {
   blockerTaskId?: string; blockerAssignmentId?: string; activeSessionOccupant?: ActiveSessionOccupant;
 };
@@ -117,7 +118,7 @@ export class WorkspaceQueries {
     }
   }
 
-  private queuedOccupancy(assignmentIds: string[]) {
+  queuedOccupancy(assignmentIds: string[]) {
     const occupancy = new Map<string, QueueOccupancy>();
     if (!assignmentIds.length) return occupancy;
     // Resolve legacy session IDs once per page, with tools from this read transaction.
@@ -134,7 +135,8 @@ export class WorkspaceQueries {
         ${dispatchSessionJoins}
         WHERE ${legacyOccupantCondition}
       )
-      SELECT q.id AS queuedId, o.task_id AS taskId, o.id AS assignmentId, o.state
+      SELECT q.id AS queuedId, o.task_id AS taskId, o.id AS assignmentId, o.state,
+        o.state = 'running' AND EXISTS (SELECT 1 FROM results r WHERE r.assignment_id = o.id) AS backgroundWaiting
       FROM queued q JOIN assignments o ON o.rowid = (
         SELECT ordinal FROM (
           ${indexedExecutionOccupants("q.tool_id", "q.session_id")}
@@ -142,12 +144,12 @@ export class WorkspaceQueries {
         )
         ORDER BY (state = 'needs_check') DESC, ordinal LIMIT 1
       )
-    `).all(JSON.stringify(assignmentIds)) as (Omit<ActiveSessionOccupant, "state"> & {
-      queuedId: string; state: ActiveSessionOccupant["state"] | "needs_check";
+    `).all(JSON.stringify(assignmentIds)) as (Omit<ActiveSessionOccupant, "state" | "backgroundWaiting"> & {
+      queuedId: string; state: ActiveSessionOccupant["state"] | "needs_check"; backgroundWaiting: number;
     })[];
-    for (const { queuedId, taskId, assignmentId, state } of rows) {
+    for (const { queuedId, taskId, assignmentId, state, backgroundWaiting } of rows) {
       occupancy.set(queuedId, state === "needs_check" ? { blockerTaskId: taskId, blockerAssignmentId: assignmentId }
-        : { activeSessionOccupant: { taskId, assignmentId, state } });
+        : { activeSessionOccupant: { taskId, assignmentId, state, ...(backgroundWaiting ? { backgroundWaiting: true as const } : {}) } });
     }
     return occupancy;
   }

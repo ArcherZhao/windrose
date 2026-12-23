@@ -123,3 +123,28 @@ test("审批链接在查询中保留派发 ID 和可选工作机 UUID", () => {
   assert.equal(scope.shareTaskLink(task, `assignment-${assignment}`, "http://localhost", request, workstation),
     `https://ecs.example${target}&workstation=${workstation}#assignment-${assignment}`);
 });
+
+test("本机授权挑战按页面存储前缀保存在 sessionStorage，过期或无效时丢弃", t => {
+  // Node provides an in-memory sessionStorage.
+  sessionStorage.clear();
+  t.after(() => sessionStorage.clear());
+  const local = workstationScope("/");
+  const instance = workstationScope("/w/pc/");
+  const challengeId = "6f1c2c1e-8d4b-4c2a-9a55-1b2f3c4d5e6f";
+  const expiresAt = "2026-12-23T08:03:00.000Z";
+  const before = Date.parse(expiresAt) - 1000;
+
+  local.saveLocalApprovalChallenge({ challengeId, expiresAt, ok: true });
+  assert.deepEqual(Object.keys(sessionStorage), ["windrose.localApprovalChallenge"]);
+  assert.deepEqual(local.loadLocalApprovalChallenge(before), { challengeId, expiresAt });
+  assert.equal(instance.loadLocalApprovalChallenge(before), null, "其他实例读不到");
+  assert.equal(local.loadLocalApprovalChallenge(Date.parse(expiresAt)), null, "过期后不再恢复");
+  assert.equal(sessionStorage.length, 0, "过期记录被清除");
+
+  sessionStorage.setItem("windrose.localApprovalChallenge", "{");
+  assert.equal(local.loadLocalApprovalChallenge(before), null);
+
+  local.saveLocalApprovalChallenge({ challengeId, expiresAt });
+  local.clearLocalApprovalChallenge();
+  assert.equal(local.loadLocalApprovalChallenge(before), null);
+});

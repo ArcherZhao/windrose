@@ -25,10 +25,11 @@ export function queuedSessionBlocker(item) {
   if (!hasTarget(occupant?.taskId) || !hasTarget(occupant.assignmentId) ||
       (!needsCheck && occupant.state !== "starting" && occupant.state !== "running")) return null;
   const { taskId, assignmentId, state } = occupant;
+  const background = !needsCheck && occupant.backgroundWaiting === true;
   return {
     taskId, assignmentId, state,
-    reason: `等待同一会话 · 占用派发${overviewStatusNames[state]}`,
-    action: needsCheck ? "查看阻塞此派发的待核对记录" : "查看占用派发",
+    reason: background ? "等待同一会话 · 上一条派发的后台工作运行中" : `等待同一会话 · 占用派发${overviewStatusNames[state]}`,
+    action: needsCheck ? "查看阻塞此派发的待核对记录" : background ? "查看并停止后台工作" : "查看占用派发",
     anchor: `assignment-${assignmentId}`,
   };
 }

@@ -11,7 +11,12 @@ const stageLabels = {
 
 export function dispatchStageLabel(feedback) {
   if (feedback.stopRequested) return "正在停止";
-  if (feedback.parentDelivered) return "父答复已交付 · 子 Agent 仍在运行";
+  if (feedback.backgroundTimedOut) return "后台等待超时，正在停止";
+  if (feedback.parentDelivered) {
+    if (feedback.backgroundCount > 0) return `父答复已交付 · ${feedback.backgroundCount} 项后台工作运行中`;
+    const childActive = feedback.subagents?.some(child => !isFollowup(child) && (child.state === "running" || child.state === "requires_action"));
+    return childActive ? "父答复已交付 · 子 Agent 仍在运行" : "父答复已交付 · 等待工具收尾";
+  }
   if (feedback.acpVersion === 2 && feedback.stage === "running") {
     if (feedback.promptState === "requires_action") return "等待操作";
     if (feedback.promptState === "running") return "执行中";
@@ -22,6 +27,19 @@ export function dispatchStageLabel(feedback) {
   }
   return stageLabels[feedback.stage] ?? "执行中";
 }
+
+// How Windrose stopped the background work a delivered dispatch waited for. A normal finish has no line.
+export function backgroundOutcomeText(background) {
+  if (background?.outcome === "stopped") return "已手动停止后台工作";
+  if (background?.outcome !== "timeout") return null;
+  const ms = background.limitMs;
+  if (!Number.isSafeInteger(ms) || ms < 1) return "后台工作等待超出上限，已停止";
+  const limit = ms % 60_000 === 0 ? `${ms / 60_000} 分钟` : `${Math.ceil(ms / 1000)} 秒`;
+  return `后台工作等待超过 ${limit}，已停止`;
+}
+
+// A follow-up is the root session's own turn after delivery, so it has no separate session.
+export const isFollowup = child => typeof child.sessionId === "string" && child.sessionId === child.parentId;
 
 function reconcileTelemetry(previous, telemetry) {
   if (!previous || !telemetry) return telemetry;
@@ -198,6 +216,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
     previous.canSteer === live.canSteer && previous.acpVersion === live.acpVersion &&
     previous.promptStatus === live.promptStatus && previous.promptState === live.promptState && previous.parentDelivered === live.parentDelivered &&
+    previous.backgroundCount === live.backgroundCount && previous.backgroundTimedOut === live.backgroundTimedOut &&
     previous.promptAcceptedAt === live.promptAcceptedAt &&
     equalValue(previous.approval, approval) && equalValue(previous.approvalPending, approvalPending) &&
     equalValue(previous.elicitation, elicitation) &&

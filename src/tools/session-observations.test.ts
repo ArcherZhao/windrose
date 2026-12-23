@@ -25,7 +25,7 @@ test("fork point patches retain null anchor, revoke capability and reject uniden
 });
 
 test("子级生命周期保留后台工作与独立取消代次", async () => {
-  const tracker = new Subagents(() => {});
+  const tracker = new Subagents(() => {}, undefined, 10);
   tracker.setRoot("root");
   tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "child",
     capabilities: { cancel: {} }, state: { state: "running" } });
@@ -112,7 +112,7 @@ for (const acpVersion of [1,2] as const) {
     let handle: import("./adapter.ts").SubagentHandle | undefined;
     let delivered = false;
     const result = await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",childScript,String(acpVersion)]},{
-      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,
+      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50,
       onSubagents: value=>{ snapshots=value; },
       onSubagentHandle:value=>{ handle=value; },
       async onParentDelivered(result) {
@@ -169,7 +169,7 @@ for (const acpVersion of [1,2] as const) {
     let delivered = false;
     const stop = AbortSignal.timeout(4000);
     const result = await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",formScript,String(acpVersion)]},{
-      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, signal:stop,
+      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:stop,
       onSubagents: value=>{ snapshots=value; },
       onParentDelivered(){ delivered=true; },
       async onElicitation(form, _signal, childKey) {
@@ -214,7 +214,7 @@ test("ACP v2 终态早于回执且有后续根会话时单独展示和等待", a
   let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
   let delivered = false;
   const result=await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",script]},{
-    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, onSubagents: value=>{ snapshots=value; },
+    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, onSubagents: value=>{ snapshots=value; },
     onParentDelivered(value){ assert.equal(value.text,"initial reply"); delivered=true; },
   });
   assert.equal(delivered,true);
@@ -247,7 +247,7 @@ test("ACP v2 子级撤回表单不撤销并行兄弟请求", async () => {
   const entered: string[] = [];
   let delivered = false;
   const result = await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",script,"2"]},{
-    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, signal:AbortSignal.timeout(4000),
+    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:AbortSignal.timeout(4000),
     onSubagents:value=>{snapshots=value;}, onParentDelivered(){delivered=true;},
     async onElicitation(form, signal, childKey) {
       assert(delivered);
@@ -276,7 +276,7 @@ for (const acpVersion of [1,2] as const) {
     let persisted = false;
     let handle: import("./adapter.ts").SubagentHandle | undefined;
     const pending = runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",childScript,String(acpVersion)]},{
-      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, signal:stop.signal,
+      cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true,backgroundGraceMs:50, signal:stop.signal,
       onSubagents() {},
       onSubagentHandle:value=>{ handle=value; },
       onPromptTerminal:()=>stop.abort(),
@@ -320,7 +320,7 @@ test("ACP v1 主轮与子级同时请求表单，拒绝子级仍保留父答复"
   const concurrent=Promise.withResolvers<void>();
   let snapshots: import("./adapter.ts").SubagentSnapshot[]=[];
   const result=await runTool({acpVersion:1,command:process.execPath,args:["--input-type=module","-e",script]},{
-    cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,signal:AbortSignal.timeout(4000),
+    cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
     onSubagents:value=>{snapshots=value;},
     async onElicitation(form,_signal,childKey){
       if(form.message==="parent")assert.equal(childKey,undefined);
@@ -374,7 +374,7 @@ for (const acpVersion of [1, 2] as const) {
     let delivered = 0;
     let latest: import("./adapter.ts").SubagentSnapshot[] = [];
     const result = await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",script,String(acpVersion)]},{
-      cwd:tmpdir(),timeoutMs:2500,prompt:"q",unlimitedExecution:true,signal:AbortSignal.timeout(4200),
+      cwd:tmpdir(),timeoutMs:2500,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4200),
       onSubagents: value=>{ latest=value; },onParentDelivered:()=>{ delivered++; },
     });
     assert.equal(delivered, 1);
@@ -490,7 +490,7 @@ for (const acpVersion of [1,2] as const) {
       .replace('},50);','},50); setTimeout(()=>mirror("a","requires_action"),110);');
     let snapshots: import("./adapter.ts").SubagentSnapshot[]=[];
     const result=await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",script,String(acpVersion)]},{
-      cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,signal:AbortSignal.timeout(4000),
+      cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
       onSubagents:children=>snapshots=children,onParentDelivered(){},
       async onElicitation(form){ await new Promise(resolve=>setTimeout(resolve,200));return {action:"accept",content:{x:form.message}}; }
     });
@@ -507,7 +507,7 @@ for (const acpVersion of [1,2] as const) {
     let handle: import("./adapter.ts").SubagentHandle | undefined;
     let frozen: import("./telemetry.ts").ToolTelemetry | undefined;
     const result=await runTool({acpVersion,command:process.execPath,args:["--input-type=module","-e",script,String(acpVersion)]},{
-      cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,signal:AbortSignal.timeout(4000),
+      cwd:tmpdir(),timeoutMs:3000,prompt:"q",unlimitedExecution:true,backgroundGraceMs:50,signal:AbortSignal.timeout(4000),
       onSubagents:items=>children=items,onSubagentHandle:value=>handle=value,
       async onParentDelivered(result,telemetry) {
         assert.equal(result.text,"parent reply");
@@ -582,7 +582,7 @@ for (const acpVersion of [1, 2] as const) {
     const result = await runTool({
       acpVersion, command: process.execPath, args: ["--input-type=module", "-e", script, String(acpVersion)],
     }, {
-      cwd: tmpdir(), timeoutMs: 3000, prompt: "q", unlimitedExecution: true, signal: AbortSignal.timeout(4000),
+      cwd: tmpdir(), timeoutMs: 3000, prompt: "q", unlimitedExecution: true,backgroundGraceMs:50, signal: AbortSignal.timeout(4000),
       onSubagents(items) { snapshots = items; },
       onParentDelivered() {},
       async onElicitation(form) { return { action: "accept", content: { x: form.message } }; },
@@ -593,3 +593,97 @@ for (const acpVersion of [1, 2] as const) {
     assert.equal(child.state, "disconnected");
   });
 }
+
+test("根会话任何后台项都计入工作，null 沿用上次列表，[] 表示全部结束", () => {
+  const counts: number[] = [];
+  const tracker = new Subagents(() => {}, count => counts.push(count));
+  tracker.setRoot("root");
+  tracker.parentEnded();
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [{ type: "terminal", terminalId: "t" }] });
+  assert.equal(tracker.hasWork(), true);
+  assert.equal(tracker.backgroundCount(), 1);
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", background: null });
+  assert.equal(tracker.hasWork(), true);
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", background: [{ type: "tool_call", toolCallId: "m" }, { type: "terminal", terminalId: "t" }] });
+  assert.equal(tracker.backgroundCount(), 2);
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", background: [] });
+  assert.equal(tracker.hasWork(), false);
+  assert.deepEqual(counts, [1, 2, 0]);
+});
+
+test("后台清空后宽限期内开启后续轮时继续等待", async () => {
+  const tracker = new Subagents(() => {}, undefined, 200);
+  tracker.setRoot("root");
+  tracker.parentEnded();
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [{ type: "terminal", terminalId: "t" }] });
+  let done = false;
+  const waiting = tracker.wait().then(() => { done = true; });
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", background: [] });
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(done, false);
+  tracker.observe("root", { sessionUpdate: "state_update", state: "running" });
+  await new Promise(resolve => setTimeout(resolve, 250));
+  assert.equal(done, false, "后续轮运行时仍在等待");
+  tracker.observe("root", { sessionUpdate: "agent_message_chunk", messageId: "f", content: { type: "text", text: "FINISHED" } });
+  tracker.observe("root", { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn", background: [] });
+  const started = performance.now();
+  await waiting;
+  assert.ok(performance.now() - started >= 150, "后续轮结束后仍要经过宽限期");
+  assert.equal(tracker.snapshot().at(-1)?.text, "FINISHED");
+});
+
+// Leaves one background terminal after the turn. "finish" ends it and starts an autonomous follow-up turn.
+const backgroundScript = String.raw`
+import { createInterface } from "node:readline";
+const mode = process.argv[1];
+const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+const update = update => send({method:"session/update",params:{sessionId:"parent",update}});
+const state = (state,stopReason,background) => update({sessionUpdate:"state_update",state,stopReason,background});
+const chunk = (messageId,text) => update({sessionUpdate:"agent_message_chunk",messageId,content:{type:"text",text}});
+const later = ms => new Promise(resolve => setTimeout(resolve, ms));
+for await(const line of createInterface({input:process.stdin})) {
+ const {id,method} = JSON.parse(line);
+ if(method==="initialize") send({id,result:{protocolVersion:2,info:{name:"fake",version:"1"},capabilities:{session:{}}}});
+ else if(method==="session/new") {state("idle"); send({id,result:{sessionId:"parent"}});}
+ else if(method==="session/prompt") {
+  send({id,result:{messageId:"u"}});state("running");update({sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
+  chunk("answer","parent reply");
+  state("idle","end_turn",[{type:"terminal",terminalId:"t1"}]);
+  if(mode!=="finish") continue;
+  await later(300);
+  state("idle",undefined,[]);
+  await later(100);
+  state("running");
+  chunk("followup","FINISHED");
+  state("idle","end_turn",[]);
+ }
+}`;
+test("ACP v2 交付后保留后台终端，结束后收取后续轮再收尾", async () => {
+  let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
+  const counts: number[] = [];
+  let delivered = false;
+  const result = await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",backgroundScript,"finish"]},{
+    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:250, signal:AbortSignal.timeout(4000),
+    onSubagents: value => { snapshots = value; },
+    onBackgroundWork: count => counts.push(count),
+    onParentDelivered(value) { delivered = true; assert.equal(value.text, "parent reply"); },
+  });
+  assert.equal(delivered, true);
+  assert.equal(result.text, "parent reply");
+  assert.deepEqual(counts, [1, 0]);
+  assert.equal(snapshots.length, 1);
+  assert.equal(snapshots[0].title, "父会话后续工作");
+  assert.equal(snapshots[0].text, "FINISHED");
+  assert.equal(snapshots[0].state, "idle");
+});
+
+test("ACP v2 后台等待中收到停止信号立即收尾", async () => {
+  const stop = new AbortController();
+  const started = performance.now();
+  await assert.rejects(runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",backgroundScript,"hang"]},{
+    cwd:tmpdir(), timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:50, signal:stop.signal,
+    onSubagents: () => {},
+    onParentDelivered() { setTimeout(() => stop.abort(), 200); },
+  }), /工具执行已中止/);
+  assert.ok(performance.now() - started < 2500);
+});

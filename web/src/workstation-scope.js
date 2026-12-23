@@ -31,6 +31,14 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
   const storagePrefix = targetBinding ? `windrose.relay.${instanceId}.${targetBinding}.`
     : instanceId ? `windrose.instance.${instanceId}.` : "windrose.";
 
+  // Kept in origin-scoped storage (scheme, host and port) so other local ports never receive it.
+  const localApprovalKey = storagePrefix + "localApprovalToken";
+  const localChallengeKey = storagePrefix + "localApprovalChallenge";
+  function readLocalApprovalToken() {
+    if (targetBinding) return null;
+    try { return globalThis.localStorage?.getItem(localApprovalKey) ?? null; } catch { return null; }
+  }
+
   function taskLink(id, anchor = "", approvalId, workstationUuid) {
     if (!id) return homePath;
     const hash = anchor ? "#" + encodeURIComponent(anchor) : "";
@@ -56,6 +64,28 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
     storageKey(key) {
       return storagePrefix + key;
     },
+    saveLocalApprovalToken(token) {
+      try { globalThis.localStorage?.setItem(localApprovalKey, token); } catch { /* The grant then lasts for this request only. */ }
+    },
+    // The pending challenge ID survives a reload or the reminder unmounting, so the page can still enter
+    // the code or cancel its own challenge instead of waiting for it to expire.
+    loadLocalApprovalChallenge(now = Date.now()) {
+      try {
+        const saved = JSON.parse(globalThis.sessionStorage?.getItem(localChallengeKey) ?? "null");
+        const expiresAt = Date.parse(saved?.expiresAt);
+        if (typeof saved?.challengeId === "string" && expiresAt > now) {
+          return { challengeId: saved.challengeId, expiresAt: saved.expiresAt };
+        }
+        globalThis.sessionStorage?.removeItem(localChallengeKey);
+      } catch { /* Storage unavailable or corrupt: start over. */ }
+      return null;
+    },
+    saveLocalApprovalChallenge({ challengeId, expiresAt }) {
+      try { globalThis.sessionStorage?.setItem(localChallengeKey, JSON.stringify({ challengeId, expiresAt })); } catch { /* Kept in memory only. */ }
+    },
+    clearLocalApprovalChallenge() {
+      try { globalThis.sessionStorage?.removeItem(localChallengeKey); } catch { /* Nothing to clear. */ }
+    },
     matchesTarget(command) {
       return (command?.instanceId ?? null) === instanceId && (command?.targetBinding ?? null) === targetBinding;
     },
@@ -67,10 +97,12 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
         throw new Error("无效的 Windrose 请求路径");
       }
       const scopedPost = instanceId && options?.method?.toUpperCase() === "POST";
-      if (targetBinding || scopedPost) {
+      const approvalToken = readLocalApprovalToken();
+      if (targetBinding || scopedPost || approvalToken) {
         const headers = new Headers(options?.headers);
         if (scopedPost) headers.set("X-Windrose-Instance", instanceId);
         if (targetBinding) headers.set("X-Windrose-Target-Binding", targetBinding);
+        if (approvalToken) headers.set("X-Windrose-Local-Approval", approvalToken);
         options = { ...options, headers };
       }
       return { path: scopedPath, options };

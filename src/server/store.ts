@@ -935,6 +935,8 @@ export class Store {
       }
       const bodies = includeBodies ? this.readTaskBodies(taskId, bodyIds, false) : undefined;
       const { revision: taskRevision, resumeRevision } = this.taskVersionNumbers(taskId);
+      // Queued turns show the same session blocker as the overview.
+      const blockers = this.workspaceQueries.queuedOccupancy(assignments.filter(item => item.state === "queued").map(item => item.assignmentId));
       return {
         ...task, canArchive: task.lifecycle === "active" && this.taskCanArchive(taskId),
         taskRevision, version: taskVersionToken(taskId, taskRevision),
@@ -963,7 +965,7 @@ export class Store {
           const body = bodies?.get(item.assignmentId);
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           return {
-            ...item, ...(hasContext ? { hasContext: true } : {}),
+            ...item, ...(hasContext ? { hasContext: true } : {}), ...blockers.get(item.assignmentId),
             ...(revisionOfReviewId ? { revisionOfReviewId, revisionQuoteKind,
               ...(revisionQuoteStart !== null && revisionQuoteEnd !== null
                 ? { revisionQuoteRange: { start: revisionQuoteStart, end: revisionQuoteEnd } } : {}) } : {}),

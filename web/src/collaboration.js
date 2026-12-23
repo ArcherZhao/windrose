@@ -2,7 +2,7 @@ import { liveStates as feedbackStates } from "./task-status.js";
 import { sessionKey } from "./conversation-layout.js";
 import { statusNames } from "./task-status.js";
 import { isValidSourceRange } from "../../src/handoff.ts";
-import { pendingTaskActions, samePendingTaskFeedback } from "./dispatch-feedback-state.js";
+import { isFollowup, pendingTaskActions, samePendingTaskFeedback } from "./dispatch-feedback-state.js";
 
 const liveStates = new Set(["queued", "starting", "running"]);
 const terminalErrors = new Set(["failed", "interrupted", "needs_check"]);
@@ -103,7 +103,7 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
       childrenById.get(edge.sourceId).push(node);
     }
   }
-  const supportsChildren = entries.some(({item}) => item.processFeedback?.subagents?.length);
+  const supportsChildren = entries.some(({item}) => item.processFeedback?.subagents?.some(child => !isFollowup(child)));
   function bodyFor(id) {
     const item = byId.get(id)?.item;
     if (!item) return;
@@ -184,10 +184,11 @@ export function createCollaborationFeedback(projection, store, taskId) {
   function childSummary(id, archived, live) {
     const source = live ? live.subagents : archived;
     if (!source?.length) return;
-    const children = source.map(child => ({
+    const children = source.filter(child => !isFollowup(child)).map(child => ({
       childKey: child.childKey, parentKey: child.parentKey, title: child.title, description: child.description,
       state: live?.stale ? "unknown" : child.state,
     }));
+    if (!children.length) return;
     const previous = childrenById.get(id);
     return previous && JSON.stringify(previous) === JSON.stringify(children) ? previous : children;
   }

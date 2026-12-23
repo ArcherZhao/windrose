@@ -241,6 +241,20 @@ test("补齐旧轮历史子项通知图和待办，实时树优先，缓存失�
   assert.equal(feedbackListeners.size,0);
 });
 
+test("父会话后续工作不产生子 Agent 节点或子项待办，混合树保留真正的子 Agent", () => {
+  const followup = {childKey:"root-turn", sessionId:"root", parentId:"root", state:"requires_action"};
+  const child = {childKey:"child", sessionId:"other", parentId:"root", state:"running"};
+  for (const state of ["running","succeeded"]) {
+    for (const subagents of [[followup], [followup, child]]) {
+      const p = projection([e("a","a","1",{state,processFeedback:{subagents}})]);
+      const map = new Map([["a",{taskId:"task",parentDelivered:true,subagents}]]);
+      const graph = createCollaborationFeedback(p,{getSnapshot:()=>map},"task").getSnapshot();
+      assert.deepEqual(graph.childrenById.get("a")?.map(item => item.childKey),subagents.length === 1 ? undefined : ["child"]);
+      assert.ok(!graph.countsById.get("a")?.childWaiting);
+    }
+  }
+});
+
 test("父答复交付后子项仍可运行，派发结束时归档替换轮询保留的旧树", () => {
   const waiting = {childKey:"child", title:"子项", state:"requires_action"};
   const archived = {...waiting, state:"idle"};

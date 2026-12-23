@@ -704,6 +704,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   const approvalVisible = bootstrap?.toolApprovals === true;
   const approvalAllowed = approvalVisible && !workstation.targetBinding;
+  const localUnlock = bootstrap?.localApprovalUnlock === true && !workstation.targetBinding;
   useLayoutEffect(() => {
     // Missing detail during loading keeps unfinished operations. Confirmed deletion removes them.
     feedbackStore.setScope(binding, { workstationUuid: bootstrap?.workstationUuid, taskId,
@@ -1569,7 +1570,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     feedbackStore={feedbackStore} taskId={taskId}
     approvalConnection={!connectionBlocked && (approvalScope.status === "none" ||
       approvalScope.status === "selected" && approvalScope.assignmentId === item.assignmentId)}
-    approvalsAvailable={bootstrap?.toolApprovals === true}
+    approvalsAvailable={approvalVisible} localUnlock={localUnlock}
     requestedApproval={approvalScope.status === "selected" && approvalScope.assignmentId === item.assignmentId
       ? approvalScope.requestId : null}
     onApprovalReady={(target, requestId) => revealApproval(target, item.assignmentId, requestId)}
@@ -1697,7 +1698,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             </div>
             {visible && task && !connectionBlocked &&
               <TaskApprovalReminder sessions={sessionsByTask} onLocate={navigateAssignment} store={feedbackStore} taskId={taskId} assignments={task.assignments}
-                allowed={bootstrap?.toolApprovals === true && !workstation.targetBinding}
+                allowed={approvalAllowed} localUnlock={localUnlock}
+                api={api} onUnlocked={() => setReload(value => value + 1)}
                 {...{ workstation, selectableWorkstations }} workstationUuid={bootstrap?.workstationUuid}
                 taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
             {task && (graphVisible || reading.back || selectedAnchor) && <div className="task-reading-actions">

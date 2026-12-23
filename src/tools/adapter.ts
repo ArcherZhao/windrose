@@ -179,6 +179,10 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onForkCursorRevoked?(sessionId: string, cursorId: string): void;
   onInvalidForkCursor?(): void;
   onSubagents?(children: SubagentSnapshot[]): void;
+  /** Called when the number of reported background work items changes. Requires onSubagents. */
+  onBackgroundWork?(count: number): void;
+  /** How long cleared background work must stay clear before the delivered turn finishes. Tests shorten it. */
+  backgroundGraceMs?: number;
   onSubagentHandle?(handle: SubagentHandle | undefined): void;
   onParentDelivered?(result: ToolResult, telemetry?: ToolTelemetry): void | Promise<void>;
   onStage?(stage: ToolStage): void;
@@ -1475,7 +1479,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
   let deliveredParent = false;
   const collectForkPoints = Boolean(options.collectForkPoints || options.onForkPoints);
   const forkPoints = collectForkPoints || options.onCursor ? new SessionCursors() : undefined;
-  const subagents = options.onSubagents ? new Subagents(options.onSubagents) : undefined;
+  const subagents = options.onSubagents ? new Subagents(options.onSubagents, options.onBackgroundWork, options.backgroundGraceMs) : undefined;
   const buffered: SessionUpdateEvent[] = [];
   let bufferedBytes = 0;
   let incompleteReplay = false;

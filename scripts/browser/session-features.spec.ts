@@ -111,8 +111,61 @@ test("父轮已有正文仍显示子 Agent 审批与独立停止", async ({ page
   await card.getByRole("button", { name: "停止此子 Agent 的当前工作" }).click();
   await expect.poll(() => approvals).toBe(1);
   await expect.poll(() => cancellations).toBe(1);
-  await expect(card.getByRole("button", { name: "停止执行", exact: true })).toBeVisible();
+  await expect(card.getByRole("button", { name: "停止后台工作", exact: true })).toBeVisible();
   await expect(card).toContainText(detail.assignments[0].result.text);
+  // A status poll still in flight must not fetch from the workstation while it shuts down.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+for (const width of [1280, 390]) test(`后台等待显示数量、展开后续轮、确认后停止，排队和结果卡说明后台状态（${width}px）`, async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "后台跑测试");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const [first] = detail.assignments;
+  const queuedId = randomUUID();
+  const live = {
+    assignmentId: first.assignmentId, stage: "running", startedAt: new Date().toISOString(), revision: 1, partsRevision: 1,
+    truncated: false, serverTime: new Date().toISOString(), parentDelivered: true, backgroundCount: 2, parts: [], subagentsRevision: 1,
+    subagents: [{ childKey: "followup", sessionId: "root", parentId: "root", title: "父会话后续工作", state: "running", generation: 1, cancelSupported: false, text: "测试全部通过" }],
+  };
+  let settled = false;
+  const queued = { ...first, assignmentId: queuedId, state: "queued", result: null, processFeedback: undefined,
+    activeSessionOccupant: { taskId, assignmentId: first.assignmentId, state: "running", backgroundWaiting: true } };
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
+    route.fulfill({ json: { ...detail, assignments: settled
+      ? [{ ...first, processFeedback: { parts: [], subagents: [{ ...live.subagents[0], state: "idle" }], background: { outcome: "timeout", limitMs: 300_000 } } }]
+      : [{ ...first, state: "running" }, queued] } }));
+  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), version: detail.version, resumeRevision: detail.resumeRevision,
+      active: !settled, liveAssignments: settled ? [] : [live] } });
+  });
+  let stops = 0;
+  await page.route(`**/api/assignments/${first.assignmentId}/stop`, route => {
+    stops++;
+    return route.fulfill({ status: 202, json: { taskId, assignmentId: first.assignmentId } });
+  });
+  await page.setViewportSize({ width, height: 900 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const card = page.locator(`#assignment-${first.assignmentId}`);
+  await expect(page.locator(`#assignment-${queuedId}`)).toContainText("等待同一会话 · 上一条派发的后台工作运行中");
+  await expect(page.locator(`#assignment-${queuedId}`).getByRole("link", { name: "查看并停止后台工作" }))
+    .toHaveAttribute("href", `#assignment-${first.assignmentId}`);
+  await page.locator(`#assignment-${queuedId}`).getByRole("link", { name: "查看并停止后台工作" }).click();
+  await expect(card).toContainText("父答复已交付 · 2 项后台工作运行中");
+  await expect(card.locator("details[open]", { hasText: "父会话后续工作" })).toContainText("测试全部通过");
+  const stop = card.getByRole("button", { name: "停止后台工作", exact: true });
+  page.once("dialog", dialog => dialog.dismiss());
+  await stop.click();
+  expect(stops).toBe(0);
+  page.once("dialog", dialog => { expect(dialog.message()).toContain("已交付的答复会保留"); return dialog.accept(); });
+  await stop.click();
+  await expect.poll(() => stops).toBe(1);
+  settled = true;
+  await page.reload();
+  await expect(card).toContainText("后台工作等待超过 5 分钟，已停止");
+  await expect(card.locator("details[open]", { hasText: "父会话后续工作" })).toContainText("测试全部通过");
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("编辑历史问题后分叉带正确游标，原任务草稿独立保留", async ({ page, request, workstation }) => {

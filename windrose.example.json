@@ -3,11 +3,13 @@
   "databasePath": "./var/windrose.sqlite",
   "webRoot": "./dist",
   "timeoutMs": 120000,
+  "backgroundWorkTimeoutMs": 3600000,
   "remoteProjectManagement": false,
   "taskEvents": false,
   "codexGracefulStop": false,
   "claudeGracefulStop": false,
   "remoteToolApprovals": false,
+  "localToolApprovals": false,
   "remoteSessionRead": false,
   "approvalPushNotifications": false,
   "review": {

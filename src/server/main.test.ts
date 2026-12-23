@@ -23,7 +23,7 @@ import { inputImageByteLimit } from "./input-image.ts";
 import { createApp, loadConfig, type ServiceConfig } from "./main.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { Store } from "./store.ts";
-import { UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
+import { ToolAbortError, UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { pairingFingerprint, pairingRevocationFile } from "../../scripts/remote-runtime.ts";
 
@@ -1976,7 +1976,7 @@ test("派发目录使用项目默认模型的档位，显式模型和原生命�
       }
       if (method === "session/set_config_option") reply({ configOptions: choices(params.value) });
     }
-  `, probes] }];
+  `, probes], defaultMode: "auto" }];
   const service = await launch(config);
   try {
     const base = "/api/tool-options?projectId=test&toolId=one";
@@ -1993,6 +1993,7 @@ test("派发目录使用项目默认模型的档位，显式模型和原生命�
       const catalog = await response.json();
       assert.equal(catalog.model.currentValue, expectedModel);
       assert.deepEqual(catalog.reasoning.choices.map((option: { value: string }) => option.value), [expectedEffort]);
+      assert.equal(catalog.defaultMode, "auto");
     }
     const probeCount = async () => (await readFile(probes, "utf8")).trim().split("\n").length;
     assert.equal(await probeCount(), 3);
@@ -8041,6 +8042,62 @@ test("审稿修订归因核对原派发、冻结引用范围、重放及紧凑�
   }
 });
 
+test("工具配置的默认权限模式只补入未选模式的非审稿派发", async t => {
+  const config = await fixture(t);
+  config.review = { defaultToolId: "two" };
+  config.tools = config.tools.map(tool => ({ ...tool, defaultMode: "auto" }));
+  const cwd = config.projects[0].cwd;
+  const git = promisify(execFile);
+  await git("git", ["init", "-q"], { cwd });
+  await writeFile(join(cwd, "example.txt"), "基线\n");
+  await git("git", ["add", "example.txt"], { cwd });
+  await git("git", ["-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "-qm", "initial"], { cwd });
+  await mkdir(join(cwd, "db"));
+  await writeFile(join(cwd, ".git/info/exclude"), "db/\n");
+  config.databasePath = join(cwd, "db", "service.sqlite");
+  const service = await launch(config, { execute: async (_tool, options) => {
+    options.onReady?.();
+    return { text: JSON.stringify(options.settings?.sessionOptions ?? {}), sessionId: "mode-session" };
+  } });
+  t.after(() => service.close());
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  const binding = { "x-windrose-expected-workstation": bootstrap.workstationUuid };
+  const post = (path: string, value: object, key: string) => service.request(path, value, key, binding);
+  const created = await post("/api/tasks", { projectId: "test", toolId: "one", instruction: "默认模式" }, "default-mode");
+  const { taskId, assignmentId } = await created.json();
+  const first = await readState(service, taskId, 0, "succeeded");
+  assert.equal(first.result.text, JSON.stringify({ mode: "auto" }));
+  assert.equal(first.sessionOptions?.mode, undefined, "默认模式只用于执行，不写入派发记录");
+  await post(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "显式模式",
+    resumeFromAssignmentId: assignmentId, sessionOptions: { "fast-mode": "off", mode: "default" } }, "explicit-mode");
+  const explicit = await readState(service, taskId, 1, "succeeded");
+  assert.equal(explicit.result.text, JSON.stringify({ "fast-mode": "off", mode: "default" }));
+  assert.equal(explicit.sessionOptions?.mode, "default");
+  await post(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "续聊",
+    resumeFromAssignmentId: assignmentId }, "resume-mode");
+  assert.equal((await readState(service, taskId, 2, "succeeded")).result.text, JSON.stringify({ mode: "auto" }));
+  const review = await post(`/api/tasks/${taskId}/assignments/${assignmentId}/review`, { toolId: "two" }, "review-mode");
+  assert.equal(review.status, 201);
+  assert.equal((await readState(service, taskId, 3, "succeeded")).result.text, JSON.stringify({}));
+});
+
+test("tools[].defaultMode 只接受已知工具的安全模式", async t => {
+  const config = await fixture(t);
+  const filename = join(config.projects[0].cwd, "windrose.local.json");
+  const tool = { id: "antigravity", name: "Antigravity", command: process.execPath, args: [] };
+  const write = (value: object) => writeFile(filename, JSON.stringify({ ...config, port: 4317, tools: [{ ...tool, ...value }] }));
+  await write({ defaultMode: "auto" });
+  assert.equal(loadConfig(filename).tools[0]!.defaultMode, "auto");
+  await write({});
+  assert.equal("defaultMode" in loadConfig(filename).tools[0]!, false);
+  for (const [value, pattern] of [["plan", /不允许的模式/], ["bypassPermissions", /不允许的模式/], [1, /defaultMode/]] as const) {
+    await write({ defaultMode: value });
+    assert.throws(() => loadConfig(filename), pattern);
+  }
+  await write({ id: "custom", defaultMode: "auto" });
+  assert.throws(() => loadConfig(filename), /只能用于/);
+});
+
 test("只配置兜底审稿工具时，界面默认选择与手动审稿省略工具一致", async t => {
   const config = await fixture(t);
   config.tools = [...config.tools, { id: "three", name: "Three", command: process.execPath, args: [] }];
@@ -9579,4 +9636,301 @@ test("SSE 按订阅者已收到的版本省略未变子树，重连和旧客户�
   const oldChanged = await legacy(old.revision);
   opts.onVisibleText?.("r");
   assert.equal((await legacy(oldChanged.revision)).subagents[0].text, "changed");
+});
+
+test("后台工作正常结束不写后台结果，排队派发显示上一条的后台工作运行中", async t => {
+  const config = await fixture(t);
+  const delivered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let runs = 0;
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    if (++runs > 1) return { text: "next", sessionId: "parent" };
+    opts.onProtocol?.(2);
+    opts.onBackgroundWork?.(1);
+    opts.onPromptTerminal?.("end_turn");
+    const result = { text: "parent answer", sessionId: "parent" };
+    await opts.onParentDelivered!(result);
+    delivered.resolve();
+    await finish.promise;
+    opts.onBackgroundWork?.(0);
+    return result;
+  } });
+  t.after(async () => { finish.resolve(); await service.close(); });
+  const { taskId } = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "run tests" }, "bg-start")).json();
+  await delivered.promise;
+  const live = (await (await service.request(`/api/tasks/${taskId}/status`)).json()).liveAssignments[0];
+  assert.equal(live.parentDelivered, true);
+  assert.equal(live.backgroundCount, 1);
+  assert.equal((await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "done?", sessionId: "parent" },
+    "bg-next")).status, 201);
+  const queued = await readState(service, taskId, 1, "queued");
+  assert.equal(queued.activeSessionOccupant.backgroundWaiting, true);
+  assert.equal(queued.activeSessionOccupant.assignmentId, live.assignmentId);
+  finish.resolve();
+  const first = await readState(service, taskId, 0, "succeeded");
+  assert.equal(first.result.text, "parent answer");
+  assert.equal(first.processFeedback, undefined);
+  await readState(service, taskId, 1, "succeeded");
+});
+
+test("后台等待超时：先落库结果和超时意图再发信号，手动停止优先", async t => {
+  for (const mode of ["timeout", "manual", "timeout-then-manual"] as const) {
+    const config = await fixture(t);
+    config.backgroundWorkTimeoutMs = mode === "manual" ? 60_000 : 150;
+    const delivered = Promise.withResolvers<void>();
+    const signalled = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let atSignal: { stopRequested: number; feedback: unknown } | undefined;
+    let assignmentId = "";
+    const service = await launch(config, { execute: async (_, opts) => {
+      opts.onSession?.("parent");
+      opts.onReady?.();
+      opts.onProtocol?.(2);
+      opts.onBackgroundWork?.(1);
+      opts.onPromptTerminal?.("end_turn");
+      // Without process parts the feedback exists only because of the background outcome.
+      if (mode !== "timeout") opts.onVisibleText?.("parent answer");
+      const result = { text: "parent answer", sessionId: "parent" };
+      await opts.onParentDelivered!(result);
+      delivered.resolve();
+      await new Promise<void>(resolve => opts.signal!.addEventListener("abort", () => {
+        using db = new DatabaseSync(config.databasePath);
+        const row = db.prepare(`SELECT c.stop_requested AS stopRequested, m.process_feedback AS feedback
+          FROM assignment_execution_checkpoints c LEFT JOIN assignment_metrics m ON m.assignment_id = c.assignment_id
+          WHERE c.assignment_id = ?`).get(assignmentId) as { stopRequested: number; feedback: string };
+        atSignal = { stopRequested: row.stopRequested, feedback: JSON.parse(row.feedback).background };
+        resolve();
+      }, { once: true }));
+      signalled.resolve();
+      if (mode === "timeout-then-manual") await release.promise;
+      throw new ToolAbortError("工具执行已中止");
+    } });
+    t.after(service.close);
+    const receipt = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "serve" }, "bg-timeout")).json();
+    assignmentId = receipt.assignmentId;
+    await delivered.promise;
+    const stop = () => service.request(`/api/assignments/${assignmentId}/stop`, {}, "bg-stop");
+    if (mode === "manual") assert.equal((await stop()).status, 202);
+    await signalled.promise;
+    if (mode === "timeout-then-manual") {
+      assert.equal((await (await service.request(`/api/tasks/${receipt.taskId}/status`)).json()).liveAssignments[0].backgroundTimedOut, true);
+      assert.equal((await stop()).status, 202);
+      using db = new DatabaseSync(config.databasePath);
+      const intent = db.prepare("SELECT stop_requested AS value FROM assignment_execution_checkpoints WHERE assignment_id = ?").get(assignmentId);
+      release.resolve();
+      assert.equal(intent?.value, 1, "超时后的手动停止把停止意图改为手动");
+    }
+    const settled = await readState(service, receipt.taskId, 0, "succeeded");
+    const timeout = { outcome: "timeout", limitMs: 150 };
+    assert.equal(settled.result.text, "parent answer");
+    assert.deepEqual(settled.processFeedback.background, mode === "timeout" ? timeout : { outcome: "stopped" });
+    assert.deepEqual(atSignal, mode === "manual" ? { stopRequested: 1, feedback: { outcome: "stopped" } } : { stopRequested: 2, feedback: timeout });
+  }
+});
+
+test("本机审批：确认码只显示在确认框，页面填写后用请求头令牌处理审批，撤销后实时流不再推送详情", async t => {
+  const config = await fixture(t);
+  config.localToolApprovals = true;
+  config.taskEvents = true;
+  config.tools = [{ ...tools[0], id: "codex" }];
+  const decisions: unknown[] = [];
+  const dialogs: { code: string; origin: string }[] = [];
+  const running = Promise.withResolvers<Parameters<NonNullable<Parameters<typeof createApp>[1]>["execute"] & {}>[1]>();
+  const service = await launch(config, {
+    localApproval: {
+      dialog: async prompt => {
+        dialogs.push({ code: prompt.code, origin: prompt.origin });
+        return "shown";
+      },
+      announce: () => assert.fail("不应打印终端确认码"),
+    },
+    execute: async (_tool, options) => {
+      options.onReady?.();
+      running.resolve(options);
+      decisions.push(await options.onApproval!({ command: "pwd", cwd: options.cwd }, options.signal!));
+      return { text: "本机审批后继续" };
+    },
+  });
+  const streams: AbortController[] = [];
+  t.after(async () => { for (const stream of streams) stream.abort(); await service.close(); });
+  const bootstrap = await (await service.request("/api/bootstrap")).json();
+  assert.equal(bootstrap.toolApprovals, undefined);
+  assert.equal(bootstrap.localApprovalUnlock, true);
+
+  const start = await service.request("/api/tasks", { projectId: "test", toolId: "codex", instruction: "本机审批" }, "local-approval-start");
+  assert.equal(start.status, 201);
+  const { taskId, assignmentId } = await start.json();
+  const options = await running.promise;
+  const statusPath = `/api/tasks/${taskId}/status`;
+  let pending: { locator: string } | undefined;
+  for (let attempt = 0; attempt < 50 && !pending; attempt++) {
+    pending = (await (await service.request(statusPath)).json()).liveAssignments[0]?.approvalPending;
+    if (!pending) await delay(20);
+  }
+  assert.ok(pending, "未授权时请求保持等待，页面能看到待审批摘要");
+  assert.equal((await (await service.request(statusPath)).json()).liveAssignments[0].approval, undefined);
+  const guessed = `/api/assignments/${assignmentId}/approvals/${pending.locator}`;
+  assert.equal((await service.request(guessed, { decision: "allow" }, "local-approval-guess")).status, 403);
+
+  // Whoever starts the challenge, a tool included, gets no code back.
+  const challengeRes = await service.request("/api/local-approval/challenge", {}, "local-approval-challenge");
+  assert.equal(challengeRes.status, 201);
+  const challenge = await challengeRes.json();
+  assert.deepEqual(Object.keys(challenge).sort(), ["challengeId", "expiresAt"]);
+  assert.equal(dialogs[0].origin, service.host);
+  assert.ok(!JSON.stringify(challenge).includes(dialogs[0].code));
+  const busy = await service.request("/api/local-approval/challenge", {}, "local-approval-busy");
+  assert.equal(busy.status, 409);
+  assert.equal((await busy.json()).errorCode, "LOCAL_APPROVAL_BUSY");
+
+  const cancelled = await fetch(service.host + `/api/local-approval/challenge/${challenge.challengeId}`, { method: "DELETE" });
+  assert.deepEqual(await cancelled.json(), { status: "cancelled" }, "发起方可取消自己的挑战");
+  const restarted = await (await service.request("/api/local-approval/challenge", {}, "local-approval-restart")).json();
+  assert.equal(dialogs.length, 2);
+  dialogs.shift();
+  const confirmPath = `/api/local-approval/challenge/${restarted.challengeId}`;
+  assert.deepEqual(await (await service.request(confirmPath, { code: "AAAA-AAAA" }, "local-approval-wrong")).json(),
+    { status: "mismatch", remainingAttempts: 4 });
+  const settled = await service.request(confirmPath, { code: dialogs[0].code }, "local-approval-settle");
+  assert.equal(settled.status, 200);
+  assert.equal(settled.headers.get("set-cookie"), null, "令牌不放在 Cookie 中");
+  const { token } = await settled.json();
+  const granted = { "x-windrose-local-approval": token };
+
+  assert.equal((await (await service.request("/api/bootstrap", undefined, undefined, granted)).json()).toolApprovals, true);
+  const approval = (await (await service.request(statusPath, undefined, undefined, granted)).json()).liveAssignments[0].approval;
+  assert.equal(approval.command, "pwd");
+
+  const controller = new AbortController();
+  streams.push(controller);
+  const response = await fetch(service.host + `/api/tasks/${taskId}/events`,
+    { headers: granted, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) });
+  const lines = createInterface({ input: (await import("node:stream")).Readable.fromWeb(response.body!) })[Symbol.asyncIterator]();
+  async function frame(after = -1) {
+    for (;;) {
+      const line = await lines.next();
+      assert.equal(line.done, false);
+      if (!line.value.startsWith("data: ")) continue;
+      const current = JSON.parse(line.value.slice(6)).liveAssignments?.[0];
+      if (current && current.revision > after) return current;
+    }
+  }
+  const streamed = await frame();
+  assert.equal(streamed.approval.requestId, approval.requestId);
+  const revoked = await fetch(service.host + "/api/local-approval", { method: "DELETE", headers: granted });
+  assert.equal(revoked.status, 200);
+  options.onVisibleText?.("撤销后");
+  const afterRevoke = await frame(streamed.revision);
+  assert.equal(afterRevoke.approval, undefined, "撤销后已打开的实时流不再推送审批详情");
+  assert.ok(afterRevoke.approvalPending);
+  const approvalPath = `/api/assignments/${assignmentId}/approvals/${approval.requestId}`;
+  assert.equal((await service.request(approvalPath, { decision: "allow" }, "local-approval-revoked", granted)).status, 403);
+
+  const again = await (await service.request("/api/local-approval/challenge", {}, "local-approval-again")).json();
+  const { token: renewed } = await (await service.request(`/api/local-approval/challenge/${again.challengeId}`,
+    { code: dialogs[1].code }, "local-approval-again-settle")).json();
+  assert.equal((await service.request(approvalPath, { decision: "allow" }, "local-approval-allow",
+    { "x-windrose-local-approval": renewed })).status, 202);
+  const final = await readState(service, taskId, 0, "succeeded");
+  assert.equal(final.result.text, "本机审批后继续");
+  assert.deepEqual(decisions, ["allow"]);
+});
+
+test("本机审批：确认框不可用时打印终端确认码，关闭开关时行为不变", async t => {
+  const config = await fixture(t);
+  config.localToolApprovals = true;
+  const announced: string[] = [];
+  const service = await launch(config, { localApproval: { dialog: null, announce: code => announced.push(code) } });
+  t.after(() => service.close());
+  const challenge = await (await service.request("/api/local-approval/challenge", {}, "terminal-start")).json();
+  assert.equal(announced.length, 1);
+  assert.ok(!JSON.stringify(challenge).includes(announced[0]));
+  const right = await service.request(`/api/local-approval/challenge/${challenge.challengeId}`, { code: announced[0] }, "terminal-right");
+  assert.equal(right.status, 200);
+  assert.equal((await right.json()).status, "allowed");
+
+  const disabled = await launch(await fixture(t));
+  t.after(() => disabled.close());
+  assert.equal((await (await disabled.request("/api/bootstrap")).json()).localApprovalUnlock, undefined);
+  assert.equal((await disabled.request("/api/local-approval/challenge", {}, "disabled-start")).status, 404);
+});
+
+test("停止后子 Agent 进入 idle 触发重写，后台结果仍在", async t => {
+  const config = await fixture(t);
+  const delivered = Promise.withResolvers<void>();
+  let afterRewrite: unknown;
+  let assignmentId = "";
+  const child = { childKey: randomUUID(), parentId: "parent", sessionId: "child", title: "后台核对", text: "",
+    state: "running" as const, generation: 1, cancelSupported: false };
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    opts.onProtocol?.(2);
+    opts.onSubagents?.([child]);
+    opts.onPromptTerminal?.("end_turn");
+    const result = { text: "parent answer", sessionId: "parent" };
+    await opts.onParentDelivered!(result);
+    delivered.resolve();
+    await new Promise<void>(resolve => opts.signal!.addEventListener("abort", () => resolve(), { once: true }));
+    opts.onSubagents?.([{ ...child, state: "idle", stopReason: "cancelled", text: "已停止" }]);
+    await delay(100);
+    using db = new DatabaseSync(config.databasePath);
+    const row = db.prepare("SELECT process_feedback AS feedback FROM assignment_metrics WHERE assignment_id = ?").get(assignmentId) as { feedback: string };
+    const feedback = JSON.parse(row.feedback);
+    afterRewrite = { background: feedback.background, child: feedback.subagents[0].text };
+    throw new ToolAbortError("工具执行已中止");
+  } });
+  t.after(service.close);
+  const receipt = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "delegate" }, "bg-child")).json();
+  assignmentId = receipt.assignmentId;
+  await delivered.promise;
+  assert.equal((await service.request(`/api/assignments/${assignmentId}/stop`, {}, "bg-child-stop")).status, 202);
+  const settled = await readState(service, receipt.taskId, 0, "succeeded");
+  assert.deepEqual(afterRewrite, { background: { outcome: "stopped" }, child: "已停止" });
+  assert.deepEqual(settled.processFeedback.background, { outcome: "stopped" });
+});
+
+test("后台子 Agent 超过上限同样停止；超时已落库后重启，恢复结算为成功并保留超时结果", async t => {
+  const config = await fixture(t);
+  config.backgroundWorkTimeoutMs = 150;
+  const snapshot = config.databasePath + ".at-signal";
+  const delivered = Promise.withResolvers<void>();
+  let assignmentId = "";
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onSession?.("parent");
+    opts.onReady?.();
+    opts.onProtocol?.(2);
+    // Only a background sub-agent remains after delivery.
+    opts.onSubagents?.([{ childKey: randomUUID(), parentId: "parent", sessionId: "child", text: "", state: "running",
+      generation: 1, cancelSupported: false }]);
+    opts.onPromptTerminal?.("end_turn");
+    const result = { text: "parent answer", sessionId: "parent" };
+    await opts.onParentDelivered!(result);
+    delivered.resolve();
+    await new Promise<void>(resolve => opts.signal!.addEventListener("abort", () => {
+      // The state a crash right after the stop signal would leave behind.
+      using db = new DatabaseSync(config.databasePath);
+      db.exec(`VACUUM INTO '${snapshot}'`);
+      resolve();
+    }, { once: true }));
+    throw new ToolAbortError("工具执行已中止");
+  } });
+  const receipt = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "delegate" }, "bg-restart")).json();
+  assignmentId = receipt.assignmentId;
+  await delivered.promise;
+  const settled = await readState(service, receipt.taskId, 0, "succeeded");
+  assert.deepEqual(settled.processFeedback.background, { outcome: "timeout", limitMs: 150 });
+  await service.close();
+  {
+    using db = new DatabaseSync(snapshot);
+    assert.equal((db.prepare("SELECT state FROM assignments WHERE id = ?").get(assignmentId) as { state: string }).state, "running");
+    setRecoveredExecutionFixture(db, assignmentId);
+  }
+  const reopened = await launch({ ...config, databasePath: snapshot });
+  t.after(reopened.close);
+  const recovered = await readState(reopened, receipt.taskId, 0, "succeeded", 200);
+  assert.equal(recovered.result.text, "parent answer");
+  assert.deepEqual(recovered.processFeedback.background, { outcome: "timeout", limitMs: 150 });
 });

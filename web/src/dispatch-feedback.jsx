@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 
-import { dispatchStageLabel, hasPendingTaskFeedback, pendingTaskActions, samePendingTaskFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
+import { backgroundOutcomeText, dispatchStageLabel, hasPendingTaskFeedback, isFollowup, pendingTaskActions, samePendingTaskFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
 import { createApprovalLookups } from "./approval-target.js";
 import { createFeedbackOperations, feedbackOperation, feedbackRequests, operationDeadline, parentNotificationFingerprint } from "./dispatch-feedback-operations.js";
 import "./dispatch-feedback.css";
@@ -141,9 +141,88 @@ function RemoteApprovalLink({ lookups, targetKey, workstation, workstationUuid, 
   return <span role="status">正在定位审批入口…</span>;
 }
 
-function ApprovalEntry({ pending, allowed, workstation, workstationUuid, taskId, selectableWorkstations, taskHref, onOpen, actionId, lookups, requested }) {
+const localUnlockPath = "/api/local-approval/challenge";
+
+// Grants this page the right to answer tool approvals. The code is shown only in a system dialog
+// (or the service terminal), never returned to the page that started the request.
+function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
+  // A challenge started before a reload, or before the reminder last unmounted, is resumed rather than lost.
+  const [state, setState] = useState(() => {
+    const saved = workstation.loadLocalApprovalChallenge();
+    return saved ? { phase: "code", challengeId: saved.challengeId } : { phase: "idle" };
+  });
+  const [code, setCode] = useState("");
+  const post = (path, payload) => api(path, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+  }, undefined, { shareCooldown: false });
+
+  async function start(previousId) {
+    setState({ phase: "starting" });
+    setCode("");
+    try {
+      // Restarting cancels this page's own request first, so a closed dialog does not hold the slot.
+      if (previousId) {
+        await api(`${localUnlockPath}/${encodeURIComponent(previousId)}`, { method: "DELETE" }, undefined, { shareCooldown: false });
+        workstation.clearLocalApprovalChallenge();
+      }
+      const challenge = await post(localUnlockPath, {});
+      workstation.saveLocalApprovalChallenge(challenge);
+      setState({ phase: "code", challengeId: challenge.challengeId });
+    } catch (error) {
+      // Keep the previous challenge if cancelling it failed, so the page can still try again.
+      setState(previousId && workstation.loadLocalApprovalChallenge()
+        ? { phase: "code", challengeId: previousId, error: error.message } : { phase: "idle", error: error.message });
+    }
+  }
+
+  async function submitCode(event) {
+    event.preventDefault();
+    const { challengeId } = state;
+    setState({ phase: "checking", challengeId });
+    try {
+      const result = await post(`${localUnlockPath}/${encodeURIComponent(challengeId)}`, { code });
+      if (result.status === "allowed") {
+        workstation.clearLocalApprovalChallenge();
+        workstation.saveLocalApprovalToken(result.token);
+        setState({ phase: "allowed" });
+        onUnlocked();
+      } else {
+        setState({ phase: "code", challengeId, error: `确认码不正确，还可尝试 ${result.remainingAttempts} 次。` });
+      }
+    } catch (error) {
+      // Only an ended challenge is forgotten; after a network error the same code can be submitted again.
+      if (error.errorCode === "LOCAL_APPROVAL_EXPIRED" || error.errorCode === "LOCAL_APPROVAL_DENIED") {
+        workstation.clearLocalApprovalChallenge();
+        setState({ phase: "idle", error: error.message });
+      } else {
+        setState({ phase: "code", challengeId, error: error.message });
+      }
+    }
+  }
+
+  if (state.phase === "starting") return <span role="status">正在发起授权…</span>;
+  if (state.phase === "allowed") return <span role="status">已授权，正在加载审批…</span>;
+  if (state.phase === "code" || state.phase === "checking") return <form className="actions" onSubmit={submitCode}>
+    <label>
+      <span>填写系统确认框中的确认码。没有弹出确认框时，确认码显示在启动 Windrose 的终端里</span>
+      <input value={code} onChange={event => setCode(event.target.value)} autoComplete="off" spellCheck={false}
+        maxLength={16} placeholder="XXXX-XXXX" disabled={state.phase === "checking"} />
+    </label>
+    <button type="submit" disabled={state.phase === "checking" || !code.trim()}>确认</button>
+    <button type="button" className="quiet" disabled={state.phase === "checking"}
+      onClick={() => void start(state.challengeId)}>重新发起</button>
+    {state.error && <span role="status">{state.error}</span>}
+  </form>;
+  return <>
+    {state.error && <span role="status">{state.error}</span>}
+    <button type="button" className="quiet" onClick={() => void start()}>允许此页面处理审批</button>
+  </>;
+}
+
+function ApprovalEntry({ pending, allowed, localUnlock, workstation, workstationUuid, taskId, selectableWorkstations, taskHref, onOpen, actionId, lookups, requested }) {
   if (allowed && pending.requestId) return <a id={actionId} className="quiet" href={taskHref(pending.assignmentId, pending.requestId)}
     onClick={event => onOpen(event, pending.assignmentId, pending.requestId)}>处理审批</a>;
+  if (localUnlock && !selectableWorkstations?.some(({ workstation }) => workstation.targetBinding && workstation.shareOrigin)) return null;
   const directory = (selectableWorkstations ?? []).map(entry => [
     entry.workstation.homePath, entry.workstation.targetBinding, entry.workstation.shareOrigin, entry.overviewWorkstationUuid,
   ]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
@@ -153,7 +232,7 @@ function ApprovalEntry({ pending, allowed, workstation, workstationUuid, taskId,
 }
 
 export function TaskApprovalReminder({ store, taskId, assignments, allowed, workstation, workstationUuid, selectableWorkstations,
-  taskHref, onOpen, sessions, onLocate }) {
+  taskHref, onOpen, sessions, onLocate, localUnlock, api, onUnlocked }) {
   const feedback = useSyncExternalStore(store.subscribePendingFeedback, store.getPendingFeedback);
   const operations = useSyncExternalStore(store.subscribePendingOperations, store.getPendingOperations);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -181,9 +260,14 @@ export function TaskApprovalReminder({ store, taskId, assignments, allowed, work
     } else onLocate?.(item.assignmentId, { kind: item.originalKind === "elicitation" ? "elicitation" : item.kind,
       requestId: item.requestId, childKey: item.childKey, originalKind: item.originalKind, originId });
   }
-  const control = item => item.kind === "approval" ? <ApprovalEntry pending={item} actionId={idFor(item)} lookups={store.approvalLookups}
-    {...{ allowed, workstation, workstationUuid, taskId, selectableWorkstations, taskHref, onOpen }} />
-    : <button id={idFor(item)} type="button" className="quiet" onClick={() => locate(item)}>{item.kind === "elicitation" ? "处理提问" : "查看待核对"}</button>;
+  const needsUnlock = !allowed && localUnlock && counts.approval > 0;
+  function control(item) {
+    if (item.kind === "approval") {
+      return <ApprovalEntry localUnlock={localUnlock} pending={item} actionId={idFor(item)} lookups={store.approvalLookups}
+        {...{ allowed, workstation, workstationUuid, taskId, selectableWorkstations, taskHref, onOpen }} />;
+    }
+    return <button id={idFor(item)} type="button" className="quiet" onClick={() => locate(item)}>{item.kind === "elicitation" ? "处理提问" : "查看待核对"}</button>;
+  }
   const totals = Object.entries(counts).filter(([, count]) => count).map(([kind, count]) => <strong key={kind}>{count} 项{labels[kind]}</strong>);
   const { turnNumbers } = taskActionIndex(assignments);
   const actionLabel = (item, heading = true) => {
@@ -211,6 +295,7 @@ export function TaskApprovalReminder({ store, taskId, assignments, allowed, work
         </li>
       )}</ul>
     </details>}
+    {needsUnlock && <LocalApprovalUnlock api={api} workstation={workstation} onUnlocked={onUnlocked} />}
   </div>;
 }
 
@@ -271,9 +356,12 @@ export function DispatchStage({ store, taskId, assignmentId, fallback }) {
 
 export function StopExecution({ store, taskId, assignmentId, disabled, submitting, label = "停止执行", onStop }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const stopping = submitting || feedback?.stopRequested === true;
-  return <button type="button" className="quiet" disabled={disabled || stopping} onClick={onStop}>
-    {stopping ? "正在停止…" : label}
+  const stopping = submitting || feedback?.stopRequested === true || feedback?.backgroundTimedOut === true;
+  // After delivery only the tool's background work remains, and the answer is already saved.
+  const background = feedback?.parentDelivered === true;
+  const stop = background ? () => { if (window.confirm("停止全部后台工作？已交付的答复会保留。")) onStop(); } : onStop;
+  return <button type="button" className="quiet" disabled={disabled || stopping} onClick={stop}>
+    {stopping ? "正在停止…" : background ? "停止后台工作" : label}
   </button>;
 }
 
@@ -369,7 +457,7 @@ function ApprovalRequest({ store, approval, feedback, api, assignmentId, allowed
   </section>;
 }
 
-export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, publicHref,
+export function DispatchApproval({ store, taskId, assignmentId, running, requested, api, allowed, localUnlock, publicHref,
   onUpdate, onReady, workstation, workstationUuid, selectableWorkstations }) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
   const container = useRef(null);
@@ -397,12 +485,12 @@ export function DispatchApproval({ store, taskId, assignmentId, running, request
   if (!rendered) return null;
   return <div className="dispatch-approvals" id={`approvals-${assignmentId}`} ref={container} tabIndex={-1}>
     {ended && <p className="notice" role="status">链接中的审批请求已结束。</p>}
-    {unavailable && <p className="notice" role="status">请在已认证远程工作台核对原审批请求。</p>}
+    {unavailable && <p className="notice" role="status">{localUnlock ? "请先授权此页面或在已认证远程工作台核对原审批请求。" : "请在已认证远程工作台核对原审批请求。"}</p>}
     {pending && <section className="notice" aria-label="审批摘要">
       <strong>{pending.count} 项待审批</strong>
       <p>最近截止 <time dateTime={pending.expiresAt}>{new Date(pending.expiresAt).toLocaleTimeString()}</time></p>
       {feedback.stale || feedback.stopRequested || deadline <= performance.now() ? <p role="status">审批状态待确认，请刷新。</p>
-        : workstation && <ApprovalEntry pending={{ ...pending, assignmentId, deadline }} allowed={false}
+        : workstation && <ApprovalEntry localUnlock={localUnlock} pending={{ ...pending, assignmentId, deadline }} allowed={false}
           lookups={store.approvalLookups} requested={requested}
           {...{ workstation, workstationUuid, taskId, selectableWorkstations }} />}
     </section>}
@@ -559,9 +647,14 @@ function ElicitationRequest({ store, elicitation, feedback, api, assignmentId, o
   </section>;
 }
 
-export function SubagentTree({ store, taskId, assignmentId, running, history, api, workstationUuid, onUpdate }) {
+function useChildren(store, taskId, assignmentId, running, history) {
   const feedback = useDispatchFeedback(store, taskId, assignmentId);
-  const children = running ? feedback?.subagents ?? history ?? [] : history ?? [];
+  return { feedback, all: running ? feedback?.subagents ?? history ?? [] : history ?? [] };
+}
+
+export function SubagentTree({ store, taskId, assignmentId, running, history, api, workstationUuid, onUpdate }) {
+  const { feedback, all } = useChildren(store, taskId, assignmentId, running, history);
+  const children = all.filter(child => !isFollowup(child));
   if (!children.length) return null;
   const active = children.filter(child => ["running", "requires_action"].includes(child.state)).length;
   return <details className="handoff-history">
@@ -569,6 +662,24 @@ export function SubagentTree({ store, taskId, assignmentId, running, history, ap
     {children.filter(child => !child.parentKey || !children.some(parent => parent.childKey === child.parentKey)).map(child =>
       <SubagentBranch key={child.childKey} {...{ store, taskId, child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
   </details>;
+}
+
+// The root session's own turns after delivery, then how its background work ended.
+// The report after background work, such as test results, is what the operator waits for, so it starts open.
+export function FollowupWork({ store, taskId, assignmentId, running, history, background, api, workstationUuid, onUpdate }) {
+  const { feedback, all } = useChildren(store, taskId, assignmentId, running, history);
+  // A tool may flip the root state without writing anything. Hide such a finished, empty turn.
+  const followups = all.filter(child => isFollowup(child) &&
+    (child.text || child.activities?.length || ["running", "requires_action"].includes(child.state)));
+  const outcome = backgroundOutcomeText(background);
+  if (!followups.length && !outcome) return null;
+  return <>
+    {followups.map(child => <details className="handoff-history" open key={child.childKey}>
+      <summary>{child.title || "父会话后续工作"}</summary>
+      <SubagentBranch {...{ store, taskId, child, children: all, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
+    </details>)}
+    {outcome && <p className="muted" role="status">{outcome}</p>}
+  </>;
 }
 
 function controlRejected(error) {

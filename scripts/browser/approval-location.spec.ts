@@ -3,7 +3,7 @@ import { expect } from "@playwright/test";
 import { projectId, test, toolId } from "./fixtures.ts";
 import { createDeliveredTask } from "./helpers.ts";
 
-test("本机审批摘要共享远端定位，旧深链不会切换为另一项审批", async ({ page, request, workstation }) => {
+for (const localApprovalUnlock of [false, true]) test(`本机审批摘要共享远端定位，旧深链不会切换为另一项审批（本机授权入口 ${localApprovalUnlock}）`, async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const created = await request.post(origin + "/api/tasks", {
     headers: { "Idempotency-Key": randomUUID() },
@@ -30,7 +30,7 @@ test("本机审批摘要共享远端定位，旧深链不会切换为另一项�
   });
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: false, taskEvents: false } });
+    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: false, localApprovalUnlock, taskEvents: false } });
   });
   await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
     const response = await route.fetch();
@@ -43,6 +43,7 @@ test("本机审批摘要共享远端定位，旧深链不会切换为另一项�
   const destination = new RegExp(`approval=${requestId}`);
   await page.goto(`${origin}/?task=${taskId}`);
   await expect(reminder).toHaveAttribute("href", destination);
+  await expect(page.getByRole("button", { name: "允许此页面处理审批" })).toHaveCount(localApprovalUnlock ? 1 : 0);
   await expect(summary.getByRole("link")).toHaveAttribute("href", destination);
   expect(lookups).toBe(1);
 
