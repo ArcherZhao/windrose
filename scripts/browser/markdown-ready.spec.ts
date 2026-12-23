@@ -213,6 +213,46 @@ test("全量详情优先排版视口内的末轮，屏外片段分帧就绪且�
   expect(frames.flat().sort()).toEqual(assignments.map(row => row.result.resultId).sort());
 });
 
+test("大量消息片段分帧就绪，布局读取不随剩余队列重复增长", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "多片段分批排版");
+  const url = `${origin}/api/tasks/${taskId}`;
+  const data = await (await request.get(url)).json();
+  const base = data.assignments[0];
+  const fragments = 20;
+  const assignments = Array.from({ length: 24 }, (_, i) => ({
+    ...base, bodiesLoaded: true, assignmentId: randomUUID(), turn: i + 1, sessionId: "A", conversationKey: "A",
+    result: {
+      ...base.result, resultId: randomUUID(), text: "正文A".repeat(fragments),
+      messageBoundaries: Array.from({ length: fragments }, (_, index) => ({
+        id: String(index), start: index * 3, end: (index + 1) * 3,
+      })),
+    },
+  }));
+  await page.route(url + "?**", route => route.fulfill({ json: { ...data, view: "compact", assignments } }));
+  await page.setViewportSize({ width: 1440, height: 820 });
+  const markdown = await delayMarkdown(page);
+  await page.goto(`${origin}/?task=${taskId}`);
+  const count = assignments.length * fragments;
+  await expect(page.locator(".message-markdown-fallback")).toHaveCount(count);
+  await page.evaluate(() => {
+    const probe = { reads: 0, upgrades: 0 };
+    Object.assign(window, { markdownProbe: probe });
+    const original = Element.prototype.getBoundingClientRect;
+    Element.prototype.getBoundingClientRect = function () {
+      if (this.className === "message-markdown") probe.reads++;
+      return original.call(this);
+    };
+    document.addEventListener("windrose:before-markdown", () => probe.upgrades++);
+  });
+  await markdown.release();
+  await expect(page.locator(".message-markdown p")).toHaveCount(count);
+  const probe = await page.evaluate(() => (window as any).markdownProbe);
+  expect(probe.upgrades).toBe(count);
+  // Allow other layout work, including reading position compensation.
+  expect(probe.reads).toBeLessThanOrEqual(count * 4);
+});
+
 test("排版升级期间输入法组合继续持有焦点和草稿，回车不发送", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "组合输入期间排版");

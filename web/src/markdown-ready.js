@@ -5,6 +5,10 @@ let request = null;
 let failed = false;
 let frame = null;
 const pending = new Map();
+const visible = new Set();
+const offscreen = new Set();
+const protectedEntries = new Map();
+let visibilityObserver;
 const pointers = new Set();
 
 // A result selection has stricter rules than native copy. Check every native
@@ -25,8 +29,13 @@ function protectedBySelection(element) {
   return false;
 }
 
+const batchSize = 12;
 function schedule() {
-  if (component && pending.size && frame === null) frame = requestAnimationFrame(upgrade);
+  const hasReady = visible.size || offscreen.size ||
+    pending.size <= batchSize && pending.size > protectedEntries.size;
+  if (component && !pointers.size && hasReady && frame === null) {
+    frame = requestAnimationFrame(upgrade);
+  }
 }
 
 function pointerDown(event) {
@@ -35,73 +44,116 @@ function pointerDown(event) {
 }
 function pointerEnd(event) {
   pointers.delete(event.pointerId);
-  schedule();
+  if (!pointers.size) resumeProtected();
 }
-function blur() {
-  pointers.clear();
+function resumeProtected() {
+  for (const [element, isVisible] of protectedEntries) (isVisible ? visible : offscreen).add(element);
+  protectedEntries.clear();
   schedule();
 }
 
+function blur() {
+  pointers.clear();
+  resumeProtected();
+}
+
 function listen() {
-  document.addEventListener("selectionchange", schedule);
-  document.addEventListener("focusin", schedule);
-  document.addEventListener("focusout", schedule);
+  visibilityObserver = new IntersectionObserver((entries, observer) => {
+    if (visibilityObserver !== observer) return;
+    classify(entries);
+    schedule();
+  });
+  document.addEventListener("selectionchange", resumeProtected);
+  document.addEventListener("focusin", resumeProtected);
+  document.addEventListener("focusout", resumeProtected);
   document.addEventListener("pointerdown", pointerDown, true);
   document.addEventListener("pointerup", pointerEnd, true);
   document.addEventListener("pointercancel", pointerEnd, true);
-  document.addEventListener("windrose:selection-release", schedule);
+  document.addEventListener("windrose:selection-release", resumeProtected);
   window.addEventListener("blur", blur);
 }
 function unlisten() {
-  document.removeEventListener("selectionchange", schedule);
-  document.removeEventListener("focusin", schedule);
-  document.removeEventListener("focusout", schedule);
+  visibilityObserver?.disconnect();
+  visibilityObserver = undefined;
+  visible.clear();
+  offscreen.clear();
+  protectedEntries.clear();
+  document.removeEventListener("selectionchange", resumeProtected);
+  document.removeEventListener("focusin", resumeProtected);
+  document.removeEventListener("focusout", resumeProtected);
   document.removeEventListener("pointerdown", pointerDown, true);
   document.removeEventListener("pointerup", pointerEnd, true);
   document.removeEventListener("pointercancel", pointerEnd, true);
-  document.removeEventListener("windrose:selection-release", schedule);
+  document.removeEventListener("windrose:selection-release", resumeProtected);
   window.removeEventListener("blur", blur);
   pointers.clear();
   if (frame !== null) cancelAnimationFrame(frame);
   frame = null;
 }
 
-// A compact open usually has only a few loaded rows. A full detail may
-// expose hundreds at once. Keep a single layout read phase before the swap.
-const batchSize = 12;
-function visibleFirst(entries) {
-  const visible = [], remaining = [];
+// Keep one shared visibility observation while fallback elements are mounted.
+// Each frame consumes only the ready prefix instead of scanning all remaining messages.
+function classify(entries) {
   for (const entry of entries) {
-    const rect = entry[0].getBoundingClientRect();
-    (rect.height && rect.bottom > 0 && rect.top < window.innerHeight ? visible : remaining).push(entry);
-    if (visible.length === batchSize) return visible;
+    const element = entry.target;
+    if (!pending.has(element)) continue;
+    const isVisible = entry.isIntersecting;
+    if (protectedEntries.has(element)) protectedEntries.set(element, isVisible);
+    else {
+      (isVisible ? offscreen : visible).delete(element);
+      (isVisible ? visible : offscreen).add(element);
+    }
   }
-  return visible.concat(remaining.slice(0, batchSize - visible.length));
+}
+
+function remove(element) {
+  pending.delete(element);
+  visible.delete(element);
+  offscreen.delete(element);
+  protectedEntries.delete(element);
+  visibilityObserver?.unobserve(element);
+}
+
+function nextBatch() {
+  // A small queue fits in one frame, even before its first visibility delivery.
+  if (pending.size <= batchSize) {
+    for (const element of pending.keys()) {
+      if (!protectedEntries.has(element) && !visible.has(element)) offscreen.add(element);
+    }
+  }
+  const batch = [];
+  for (const queue of [visible, offscreen]) {
+    for (const element of queue) {
+      queue.delete(element);
+      if (!element.isConnected) remove(element);
+      else if (protectedBySelection(element)) protectedEntries.set(element, queue === visible);
+      else batch.push([element, pending.get(element)]);
+      if (batch.length === batchSize) return batch;
+    }
+  }
+  return batch;
 }
 
 function upgrade() {
   frame = null;
   if (pointers.size) return;
-  const ready = [];
-  for (const [element, receive] of pending) {
-    if (!element.isConnected) pending.delete(element);
-    else if (!protectedBySelection(element)) ready.push([element, receive]);
-  }
-
-  if (ready.length) {
+  // Include any intersection changes queued since the last callback.
+  classify(visibilityObserver.takeRecords());
+  const batch = nextBatch();
+  if (batch.length) {
     // Keep reading's pre-change snapshot and the visual update in the same
     // task. A pointer event cannot start a new selection between the two.
-    const batch = ready.length > batchSize ? visibleFirst(ready) : ready;
     flushSync(() => {
       for (const [element, receive] of batch) {
-        pending.delete(element);
+        if (pending.get(element) !== receive) continue;
+        remove(element);
         element.dispatchEvent(new CustomEvent("windrose:before-markdown", { bubbles: true }));
         receive(component);
       }
     });
-    if (ready.length > batch.length) schedule();
   }
-  if (!pending.size) unlisten();
+  if (pending.size) schedule();
+  else unlisten();
 }
 
 export function getMarkdownComponent() {
@@ -114,6 +166,7 @@ export function subscribeMarkdownReady(element, receive) {
   if (failed) return () => {};
   if (!pending.size) listen();
   pending.set(element, receive);
+  visibilityObserver.observe(element);
   if (!request) {
     request = import("./dispatch-markdown.jsx").then(module => {
       component = module.default;
@@ -127,7 +180,7 @@ export function subscribeMarkdownReady(element, receive) {
   schedule();
   return () => {
     if (pending.get(element) !== receive) return;
-    pending.delete(element);
+    remove(element);
     if (!pending.size) unlisten();
   };
 }
