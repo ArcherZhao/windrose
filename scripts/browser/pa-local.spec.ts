@@ -1,3 +1,4 @@
+import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { createServer } from "node:http";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
@@ -7,11 +8,7 @@ import { createApp } from "../../src/server/main.ts";
 import { test } from "./fixtures.ts";
 import { input, isBoundRequest, pickFork, send, taskAssignments } from "./helpers.ts";
 
-test("零项目双页确认幂等、状态直达及模型缺失时原助理新建续聊分叉", async ({ page, context, browserBuild, request }) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-zero-projects-")));
-  const key = "WINDROSE_PA_BROWSER_TEST_KEY";
-  const old = process.env[key];
-  process.env[key] = "pa-browser-fixture";
+async function startModel(source?: { taskId: string; assignmentId: string }) {
   const requests: string[] = [];
   const model = createServer(async (req, res) => {
     let data = "";
@@ -21,19 +18,23 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
       kind: "assistant",
       projectId: "@windrose-assistant",
       tool: "codex",
-      instruction: "生成行程表",
-      resultGrant: "status",
+      instruction: source ? "验证重启恢复" : "生成行程表",
+      resultGrant: source ? "full" : "status",
     };
+    const summary = source && requests.length === 2;
+    const continuation = source && requests.length === 3;
     const tool = {
       index: 0,
       id: "draft",
       type: "function",
-      function: { name: "proposeDispatch", arguments: JSON.stringify(args) },
+      function: continuation
+        ? { name: "proposeContinuation", arguments: JSON.stringify({ ...source, instruction: "补测首次写入" }) }
+        : { name: "proposeDispatch", arguments: JSON.stringify(args) },
     };
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const [delta, finish_reason] of [
-      [{ role: "assistant", tool_calls: [tool] }, null],
-      [{}, "tool_calls"],
+      [{ role: "assistant", ...(summary ? { content: "[需核对]\n首次写入失败，需要补测" } : { tool_calls: [tool] }) }, null],
+      [{}, summary ? "stop" : "tool_calls"],
     ]) {
       res.write(
         "data: " +
@@ -51,6 +52,15 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
   const { port } = model.address() as { port: number };
+  return { model, requests, port };
+}
+
+test("零项目双页确认幂等、状态直达及模型缺失时原助理新建续聊分叉", async ({ page, context, browserBuild, request }) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-zero-projects-")));
+  const key = "WINDROSE_PA_BROWSER_TEST_KEY";
+  const old = process.env[key];
+  process.env[key] = "pa-browser-fixture";
+  const { model, requests, port } = await startModel();
   const prompts: string[] = [];
   const app = createApp(
     {
@@ -185,6 +195,110 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
     expect(prompts).toEqual(["生成行程表", "原助理手动工作", "手动继续原助理", "手动分叉助理"]);
     expect(requests).toHaveLength(1);
   } finally {
+    await Promise.all(context.pages().map(current => current.close()));
+    app.server.closeIdleConnections();
+    await app.close();
+    model.closeAllConnections();
+    model.close();
+    if (old === undefined) delete process.env[key];
+    else process.env[key] = old;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("B01 关闭页面后收到后台失败报告，重启工作机后只引用本次总结准备补测", async ({ page, context, browserBuild, request }) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-followup-")));
+  const key = "WINDROSE_PA_FOLLOWUP_TEST_KEY";
+  const old = process.env[key];
+  process.env[key] = "pa-browser-fixture";
+  const source = { taskId: "", assignmentId: "" };
+  const { model, requests, port } = await startModel(source);
+  const finish = Promise.withResolvers<void>();
+  const prompts: string[] = [];
+  const open = () => createApp(
+    {
+      port: 0,
+      databasePath: join(root, "main.sqlite"),
+      webRoot: browserBuild,
+      timeoutMs: 5000,
+      pushNotifications: false,
+      projects: [],
+      tools: [{ id: "codex", name: "Codex", command: process.execPath, args: [], acpVersion: 1, defaultMode: "workspace-write" }],
+      memory: { enabled: false, root: join(root, "memory") },
+      personalAgent: { followUp: true, enabled: true, apiKeyEnv: key, model: "local", baseUrl: "http://127.0.0.1:" + port + "/v1" },
+    },
+    {
+      assistantCwd: join(root, "assistant"),
+      execute: async (_tool, options) => {
+        const sessionId = "parent";
+        options.onProtocol?.(1);
+        options.workspace.bindSession(options.cwd, []);
+        options.onSession?.(sessionId);
+        options.onReady?.();
+        options.onConfirmedSessionMode?.("workspace-write");
+        options.beforePromptWrite?.();
+        options.onPromptAttempt?.(options.cwd, sessionId);
+        prompts.push(options.prompt);
+        options.onBackgroundWork?.(1);
+        const result = { sessionId, text: "已启动测试" };
+        options.onPromptTerminal?.("end_turn");
+        await options.onParentDelivered!(result);
+        await finish.promise;
+        options.onBackgroundWork?.(0);
+        options.onSubagents?.([{ sessionId, parentId: sessionId, childKey: "report", state: "idle", generation: 1,
+          text: "后台报告：重启后首次写入失败", cancelSupported: false, stopReason: "end_turn" }]);
+        return result;
+      },
+    },
+  );
+  let app = open();
+  try {
+    let url = await app.listen({ host: "127.0.0.1", port: 0 });
+    await page.goto(url + "/?new");
+    await page.getByRole("link", { name: "交给 PA", exact: true }).click();
+    const pa = page.getByRole("region", { name: "个人助理对话" });
+    await pa.getByRole("checkbox", { name: /（个人助理）/ }).check();
+    await pa.getByRole("textbox", { name: "消息" }).fill("验证重启恢复");
+    await pa.getByRole("button", { name: "发送给 PA" }).click();
+    await pa.getByRole("button", { name: "确认派发", exact: true }).click();
+    await page.close();
+    const read = async () => (await request.get(url + "/api/pa/events")).json();
+    await expect.poll(async () => (await read()).mandates[0]?.links[0]?.resultId).toBeTruthy();
+    expect(requests).toHaveLength(1);
+    finish.resolve();
+    // Observe background settlement without triggering a PA snapshot refresh.
+    const db = new DatabaseSync(join(root, "main.sqlite"), { readOnly: true });
+    try {
+      await expect.poll(() => db.prepare("SELECT reason FROM pa_attention").get()?.reason).toBe("gap");
+    } finally {
+      db.close();
+    }
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toContain("重启后首次写入失败");
+    const [item] = (await read()).attention;
+    source.taskId = item.taskId;
+    source.assignmentId = item.assignmentId;
+    app.server.closeIdleConnections();
+    await app.close();
+    app = open();
+    url = await app.listen({ host: "127.0.0.1", port: 0 });
+    const reopened = await context.newPage();
+    await reopened.goto(url + "/?pa");
+    const attention = reopened.getByRole("region", { name: "待处理" });
+    await expect(attention).toContainText("首次写入失败，需要补测");
+    await expect(attention.getByRole("link", { name: "查看原结果" })).toHaveAttribute("href", new RegExp(item.resultId));
+    await attention.getByRole("button", { name: "准备补测" }).click();
+    expect(requests).toHaveLength(2);
+    const submit = reopened.waitForRequest(req => req.url().endsWith("/api/pa/inputs"));
+    await reopened.getByRole("button", { name: "发送给 PA" }).click();
+    expect((await submit).postDataJSON()).toMatchObject({ projectIds: [], allowTasks: false, referenceInputId: item.eventId });
+    await expect(reopened.getByRole("button", { name: "确认续聊", exact: true })).toBeVisible({ timeout: 10000 });
+    await expect(reopened.getByText("委托目标已更新，以下总结仅对应当时的要求。")).toBeVisible();
+    expect(requests).toHaveLength(3);
+    expect(prompts).toEqual(["验证重启恢复"]);
+    expect(await taskAssignments(url, request, item.taskId)).toHaveLength(1);
+  } finally {
+    finish.resolve();
     await Promise.all(context.pages().map(current => current.close()));
     app.server.closeIdleConnections();
     await app.close();
