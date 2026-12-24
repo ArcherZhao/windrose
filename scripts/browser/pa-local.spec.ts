@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createApp } from "../../src/server/main.ts";
 import { test } from "./fixtures.ts";
-import { input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
+import { input, isBoundRequest, pickFork, send, taskAssignments } from "./helpers.ts";
 
 async function startModel(source?: { taskId: string; assignmentId: string }) {
   const requests: string[] = [];
@@ -185,8 +185,7 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
     expect((await taskAssignments(url, request, taskId))[1].sessionId).toBe(original.sessionId);
     await page.goto(url + `/?task=${taskId}#assignment-${assignmentId}`);
     const originalCard = page.locator(`#assignment-${assignmentId}`);
-    await originalCard.getByText("历史分叉", { exact: true }).click();
-    await originalCard.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+    await pickFork(page, originalCard, /答复之后.*从此分叉/);
     await input(page).fill("手动分叉助理");
     const fork = page.waitForResponse(response => response.status() === 201 && isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/fork`));
     await page.getByRole("button", { name: "确认分叉并发送" }).click();

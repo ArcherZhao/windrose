@@ -1398,8 +1398,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   function focusComposer() {
-    if (composerInput.current) composerInput.current.focus({ preventScroll: true });
-    else focusTaskComposer.current = true;
+    if (!composerInput.current) {
+      focusTaskComposer.current = true;
+      return;
+    }
+    composerInput.current.focus({ preventScroll: true });
+    // The editor is keyed by draft, so switching drafts (e.g. to a fork draft) remounts it after this call
+    // and drops focus to the page. Refocus the new editor only if nothing else took focus meanwhile.
+    requestAnimationFrame(() => {
+      const active = document.activeElement;
+      if (!active || active === document.body) composerInput.current?.focus({ preventScroll: true });
+    });
   }
 
   function closeEvidence() {
@@ -1605,15 +1614,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     materialSourceLabel={resultId => results.get(resultId)?.label}
     resumeSource={assignmentsById.get(item.resumeFromAssignmentId)}
     forkSource={assignmentsById.get(item.forkDeliveredFromAssignmentId ?? item.forkFromAssignmentId)}
-    onRefreshForkPoints={bootstrap?.capabilities?.sessionRead === true && item.sessionId ? () => {
-      void readForkPoints(api, { projectId: task.projectId, toolId: item.toolId, sessionId: item.sessionId, taskId, assignmentId: item.assignmentId }).then(points => {
-        if (currentTaskId.current !== taskId) return;
+    onRefreshForkPoints={bootstrap?.capabilities?.sessionRead === true && item.state === "succeeded" &&
+      !item.review && item.sessionId && item.canResume !== false ? () =>
+      // The fork menu shows progress, result and errors itself, so this only resolves or rejects.
+      readForkPoints(api, { projectId: task.projectId, toolId: item.toolId, sessionId: item.sessionId, taskId, assignmentId: item.assignmentId }).then(points => {
+        if (currentTaskId.current !== taskId) return points;
         setTask(previous => previous?.data.taskId === taskId ? { ...previous, data: { ...previous.data,
           assignments: previous.data.assignments.map(record => record.assignmentId === item.assignmentId ? { ...record, forkPoints: points } : record),
         } } : previous);
         wakeTaskPoll.current?.();
-      }).catch(error => setMessage(error.message));
-    } : undefined}
+        return points;
+      }) : undefined}
     onForkPoint={(point, edit) => {
       const source = { forkFromAssignmentId: item.assignmentId, cursorId: point.cursorId };
       const key = forkPointDraftKey(taskId, source);

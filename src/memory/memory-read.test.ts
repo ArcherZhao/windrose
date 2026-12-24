@@ -15,7 +15,7 @@ import { handoffPromptByteLimit } from "../handoff.ts";
 import { Store, type FreezeContext } from "../server/store.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "./config.ts";
 import { createContextSnapshotCompiler } from "./context-compiler.ts";
-import { indexTempPrefix, isMemoryPrivateFile, readGit } from "./fs-store.ts";
+import { gitDiffBudget, indexTempPrefix, isMemoryPrivateFile, readGit } from "./fs-store.ts";
 import { openMemoryIndex } from "./index-db.ts";
 import { corruptMemoryIndexBaseWithWal } from "./index-db.test-fixture.ts";
 import { MemoryIndexer } from "./indexer.ts";
@@ -23,6 +23,9 @@ import { canonicalOrigin, checkProjectIdentity, checkTrajectoryProject, getProje
 import { retrieveMemory } from "./retriever.ts";
 import { MemoryService } from "./service.ts";
 import type { CompileContextInput, MemorySource, MemoryTask, ProjectIdentity } from "./types.ts";
+
+// These tests check diff content, not the time budget; a busy machine must not truncate them.
+gitDiffBudget.timeMs = 30_000;
 
 function setup(t: TestContext, fileDatabase = false, overrides = {}) {
   const dir = mkdtempSync(join(tmpdir(), "windrose-memory-"));
