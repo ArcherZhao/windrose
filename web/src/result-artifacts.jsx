@@ -200,7 +200,9 @@ export function ResultArtifacts({ taskId, resultId, version }) {
     if (!visible) return;
     const controller = new AbortController();
     readArtifact(artifactPath(taskId, resultId), { signal: controller.signal })
-      .then(data => setList(data), error => !controller.signal.aborted && setList({ error: error.message }));
+      // A workstation without this route, or without this result, simply has nothing to list.
+      .then(data => setList(data), error => !controller.signal.aborted &&
+        setList(error.status === 404 ? null : { error: error.message }));
     return () => controller.abort();
   }, [readArtifact, taskId, resultId, version, visible]);
 

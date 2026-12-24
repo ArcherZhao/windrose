@@ -6,19 +6,24 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
+import { assistantProjectId } from "../assistant-id.ts";
 import { createApp, type ServiceConfig } from "./main.ts";
 
 const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ff" +
   "ff3f0005fe02fea7d6a4b30000000049454e44ae426082", "hex");
 
-async function fixture(t: TestContext, answer: (paths: { tmp: string; project: string; outside: string }) => string) {
+async function fixture(t: TestContext, answer: (paths: { tmp: string; project: string; outside: string; assistant: string }) => string,
+  { assistantTask = false } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "windrose-artifacts-")));
   // Answers usually spell /tmp, whose realpath on macOS is /private/tmp.
   const tmp = await mkdtemp("/tmp/windrose-artifacts-");
   t.after(() => Promise.all([rm(directory, { recursive: true, force: true }), rm(tmp, { recursive: true, force: true })]));
   const project = join(directory, "project");
   const outside = join(directory, "outside");
+  const assistant = join(directory, "assistant");
   await mkdir(join(project, "docs"), { recursive: true });
+  await mkdir(assistant);
+  await writeFile(join(assistant, "plan.md"), "# 行程\n");
   await mkdir(join(project, "var", "copy"), { recursive: true });
   await mkdir(outside);
   await writeFile(join(tmp, "shot.png"), png);
@@ -49,13 +54,14 @@ async function fixture(t: TestContext, answer: (paths: { tmp: string; project: s
     projects: [{ id: "test", name: "Test", cwd: project }], artifactRoots: [join(directory, "all")], memory: { enabled: false },
     tools: [{ id: "one", name: "one", command: process.execPath, args: [], acpVersion: 1 }],
   };
-  const text = answer({ tmp, project, outside });
-  const app = createApp(config, { execute: async () => ({ text, sessionId: "artifact-session" }) });
+  const text = answer({ tmp, project, outside, assistant });
+  const app = createApp(config, { assistantCwd: assistant, execute: async () => ({ text, sessionId: "artifact-session" }) });
   const host = await app.listen({ host: "127.0.0.1", port: 0 });
   t.after(() => app.close());
   const created = await fetch(host + "/api/tasks", {
     method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": "artifact-task" },
-    body: JSON.stringify({ projectId: "test", toolId: "one", instruction: "生成产物" }),
+    body: JSON.stringify(assistantTask ? { kind: "assistant", projectId: assistantProjectId, toolId: "one", instruction: "生成产物" }
+      : { projectId: "test", toolId: "one", instruction: "生成产物" }),
   });
   assert.equal(created.status, 201);
   const { taskId } = await created.json();
@@ -153,4 +159,14 @@ test("running dispatches and parent follow-up text contribute artifacts", async 
   assert.equal(artifacts[0].changedAfterResult, false);
   assert.equal(artifacts[1].status, "ok");
   assert.equal(artifacts[1].changedAfterResult, undefined);
+});
+
+test("personal assistant tasks resolve relative paths in the assistant workspace", async t => {
+  const service = await fixture(t, () => "[行程](./plan.md) [项目文档](docs/x.md)", { assistantTask: true });
+  const statuses = Object.fromEntries((await service.list()).artifacts
+    .map((item: { source: string; status: string }) => [item.source, item.status]));
+  assert.deepEqual(statuses, { "./plan.md": "ok", "docs/x.md": "missing" });
+  const content = await service.content("./plan.md");
+  assert.equal(content.status, 200);
+  assert.equal(await content.text(), "# 行程\n");
 });

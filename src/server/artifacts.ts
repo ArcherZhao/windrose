@@ -62,7 +62,10 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
   async function load(taskId: string, resultId: string) {
     const result = store.artifactResult(taskId, resultId);
     if (!result) throw new RequestError(404, "找不到这条结果");
-    const project = projects.list().find(item => item.id === result.projectId || item.previousId === result.projectId);
+    // The personal assistant's workspace is not in the project list.
+    const assistant = projects.assistant();
+    const project = [...projects.list(), ...(assistant ? [assistant] : [])]
+      .find(item => item.id === result.projectId || item.previousId === result.projectId);
     const cwd = project && !projectAvailability(project, projects.platform).directoryUnavailable ? project.cwd : undefined;
     const roots = await readableRoots([...(cwd ? [cwd, ...(project?.additionalDirectories ?? [])] : []),
       ...tempRoots, ...artifactRoots]);
