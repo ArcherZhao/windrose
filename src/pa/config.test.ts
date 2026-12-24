@@ -26,6 +26,10 @@ test("personalAgent 的 openai provider 与 memory.dreaming 规则一致", () =>
     () => readPaConfig({ provider: "openai", model: "gpt-x", baseUrl: "https://proxy.example.com/v1" }),
     /须显式填写 apiKeyEnv/,
   );
+  assert.throws(
+    () => readPaConfig({ provider: "openai", model: "gpt-x", baseUrl: "https://proxy.example.com/v1", apiKeyEnv: null as never }),
+    /须显式填写 apiKeyEnv/,
+  );
   assert.equal(
     readPaConfig({ provider: "openai", model: "gpt-x", baseUrl: "https://proxy.example.com/v1", apiKeyEnv: "PROXY_KEY" }).baseUrl,
     "https://proxy.example.com/v1",

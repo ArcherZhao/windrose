@@ -65,7 +65,7 @@ export function readPaConfig(
     ) {
       throw new Error("请检查 personalAgent 的模型地址和协议");
     }
-    if (provider === "openai" && url.origin !== "https://api.openai.com" && input.apiKeyEnv === undefined) {
+    if (provider === "openai" && url.origin !== "https://api.openai.com" && input.apiKeyEnv == null) {
       throw new Error("personalAgent.provider 为 openai 且使用自定义服务地址时须显式填写 apiKeyEnv");
     }
     baseUrl = url.href.replace(/\/+$/, "");
