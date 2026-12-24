@@ -339,7 +339,7 @@ test("单会话提问变化不关闭或重新打开移动协作图，退出后�
   await expect(toggle).toBeFocused();
 });
 
-test("跨层协作图的选中状态、后续折叠和未选中会话反馈独立更新", async ({page,request,workstation}) => {
+test("交接链连续展示，跨层选中和独立会话反馈正常更新", async ({page,request,workstation}) => {
   const {origin} = workstation;
   const taskId = await createDeliveredTask(origin, request, "跨层协作图");
   const url = `${origin}/api/tasks/${taskId}`;
@@ -352,8 +352,9 @@ test("跨层协作图的选中状态、后续折叠和未选中会话反馈独�
   });
   const child = branch("接手一层", 2, first);
   const deeper = branch("接手二层", 3, child);
-  const unrelated = { ...branch("独立执行", 4), state: "running", result: null, finishedAt: null };
-  const assignments = [first, child, deeper, unrelated];
+  const unrelated = { ...branch("独立执行", 5), state: "running", result: null, finishedAt: null };
+  const last = branch("接手三层", 4, deeper);
+  const assignments = [first, child, deeper, last, unrelated];
   const childKey = randomUUID();
   const questionId = randomUUID();
   let revision = 1;
@@ -386,20 +387,20 @@ test("跨层协作图的选中状态、后续折叠和未选中会话反馈独�
   };
 
   await selected(first.assignmentId);
-  const further=graph.locator("#collaboration-further-"+child.assignmentId);
-  await further.locator("summary").click();
-  const next=further.locator("#collaboration-next-"+deeper.assignmentId);
+  const under = (sourceId: string, targetId: string) => node(sourceId)
+    .locator("..").locator(`#collaboration-node-${targetId}`);
+  await expect(under(first.assignmentId, child.assignmentId)).toBeVisible();
+  await expect(under(child.assignmentId, deeper.assignmentId)).toBeVisible();
+  const next = under(deeper.assignmentId, last.assignmentId);
   await expect(next).toBeVisible();
 
   await node(child.assignmentId).click();
   await selected(child.assignmentId);
-  await expect(further).toHaveJSProperty("open",true);
   await next.click();
-  await selected(deeper.assignmentId);
-  await expect(further).toHaveJSProperty("open",true);
+  await selected(last.assignmentId);
 
   // Feedback for a scope that the user is not reading updates its graph row,
-  // without disturbing current selection or mounted nested relation details.
+  // without disturbing current selection or the nested branch.
   const liveNode=node(unrelated.assignmentId);
   const agent=graph.locator(`#collaboration-child-${unrelated.assignmentId}-${childKey}`);
   await expect(agent).toContainText("执行中");
@@ -408,13 +409,11 @@ test("跨层协作图的选中状态、后续折叠和未选中会话反馈独�
   await page.evaluate(()=>window.dispatchEvent(new Event("online")));
   await expect(liveNode).toContainText("1 项待回答");
   await expect(agent).toContainText("等待操作");
-  await selected(deeper.assignmentId);
-  await expect(further).toHaveJSProperty("open",true);
+  await selected(last.assignmentId);
 
   await page.goBack();
   await selected(child.assignmentId);
   await expect(next).toBeFocused();
-  await expect(further).toHaveJSProperty("open",true);
   await page.goBack();
   await selected(first.assignmentId);
   await expect(node(child.assignmentId)).toBeFocused();
@@ -426,7 +425,6 @@ test("跨层协作图的选中状态、后续折叠和未选中会话反馈独�
   await expect(liveNode).not.toContainText("待回答");
   await expect(agent).toContainText("执行中");
   await selected(first.assignmentId);
-  await expect(further).toHaveJSProperty("open",true);
 });
 
 test("修订来源区分审稿归因、完整引用及确认回流", async ({ page, request, workstation }) => {

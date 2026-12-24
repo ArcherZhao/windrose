@@ -334,12 +334,14 @@ test("桌面侧栏悬停显示置顶和归档图标，置顶跨页面和刷新�
   const row = sidebar.locator(".task-list-row").filter({ hasText: title });
   const actions = row.locator(".task-list-row-actions");
   const link = row.getByRole("link");
+  const menu = row.getByRole("button", { name: "任务操作" });
   const pin = row.getByRole("button", { name: "置顶", exact: true });
   const archive = row.getByRole("button", { name: "归档", exact: true });
 
   await expect(actions).toHaveCSS("opacity", "0");
   await row.hover();
   await expect(actions).toHaveCSS("opacity", "1");
+  await expect(menu).toHaveCSS("opacity", "0");
   expect((await pin.boundingBox())!.x).toBeLessThan((await archive.boundingBox())!.x);
   await expect(actions).toHaveText("");
   await page.mouse.move(0, 0);

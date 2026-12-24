@@ -106,7 +106,7 @@ function ChildNodes({ entry, children = [], onNavigate }) {
 // Selection, draft and feedback props are specific to this row. A neighboring
 // body's update only reaches its own summary subscription, not the rail.
 const RailPoint = memo(function RailPoint({ entry, projection, selected, actionLabel, children, draft, pending, onNavigate,
-  related, depth, nestedGraph, nestedSelectedId }) {
+  related, depth, nestedGraph, selection }) {
   const id = idOf(entry), { item } = entry;
   const node = projection.scopeFor(id);
   const relations = projection.incoming.get(id) ?? [];
@@ -137,39 +137,28 @@ const RailPoint = memo(function RailPoint({ entry, projection, selected, actionL
     </div>)}
     <ChildNodes entry={entry} children={children} onNavigate={onNavigate}/>
     <DraftState draft={draft} pending={pending}/>
-    {related?.length > 0 && (depth < 1 ? related.map(child => <RailScope key={child.key}
-      node={child} depth={depth + 1} graph={nestedGraph}
-      selectedId={projection.scopeFor(nestedSelectedId) === child ? nestedSelectedId : undefined}/>) :
-      <details className="collaboration-further" id={`collaboration-further-${id}`}>
-        <summary>另有 {related.length} 个后续</summary>
-        {related.map(child => <button className="collaboration-node" key={child.key}
-          type="button" id={`collaboration-next-${idOf(child.entries[0])}`}
-          onClick={() => goto(onNavigate, child.entries[0], `collaboration-next-${idOf(child.entries[0])}`, {pickSession:true})}>
-          {describe(projection, child.entries[0])}<ChevronRight size={14}/>
-        </button>)}
-      </details>)}
+    {related?.map(child => <RailScope key={child.key} node={child} depth={depth + 1} graph={nestedGraph}
+      selection={selection?.rows.has(child) ? selection : undefined}/>)}
   </div>;
 });
 
 // Scope identity and graph inputs are stable across a selection-only change.
-// Forward the current selection just to the scope containing the selected row
-// and, when it is displayed as a direct branch, its hosting scope and row.
-const RailScope = memo(function RailScope({ node, depth = 0, graph, selectedId }) {
+// Forward selection only along the branch leading to the selected row.
+const RailScope = memo(function RailScope({ node, depth = 0, graph, selection }) {
   const { projection, feedback, draftReviewId, pendingReviewIds, onNavigate } = graph;
-  const selectedScope = projection.scopeFor(selectedId);
-  const selectedBranchParent = depth < 1 ? selectedScope?.parent?.sourceId : undefined;
+  const selectedRow = selection?.rows.get(node);
   return <section className={`collaboration-scope${depth ? " collaboration-scope-branch" : ""}`}
     data-tone={node.session?.tone} aria-label={node.session?.name ?? "其他派发"}>
     {node.session && !depth && <h3>{node.session.name} · {node.session.toolName}<small>{node.entries.length} 轮</small></h3>}
     {node.entries.map(entry => {
       const id = idOf(entry);
       const related = projection.childrenById.get(id);
-      return <RailPoint key={id} entry={entry} projection={projection} selected={selectedId === id}
+      return <RailPoint key={id} entry={entry} projection={projection} selected={selection?.id === id}
         actionLabel={collaborationActionLabel(feedback.countsById.get(id))} children={feedback.childrenById.get(id)}
         draft={draftReviewId === id} pending={pendingReviewIds?.has(id)} onNavigate={onNavigate}
         related={related} depth={depth}
-        nestedGraph={depth < 1 && related?.length ? graph : undefined}
-        nestedSelectedId={selectedBranchParent === id ? selectedId : undefined}/>;
+        nestedGraph={related?.length ? graph : undefined}
+        selection={selectedRow === id && related?.length ? selection : undefined}/>;
     })}
   </section>;
 });
@@ -182,23 +171,30 @@ function railSections(projection) {
       projection.scopeFor(edge.sourceId) !== projection.scopeFor(edge.targetId)))));
   const independent = otherSessions.filter(node=>!relatedSessions.has(node));
   const unassigned = projection.nodes.filter(node => !node.parent && node !== root && !node.session);
-  // Deeper relationships use a cross-reference and one full section instead of unbounded nesting.
-  const deeper = projection.nodes.filter(node => node.parent && projection.scopeFor(node.parent.sourceId)?.parent);
-  return { root, independent, relatedSessions, unassigned, deeper };
+  return { root, independent, relatedSessions, unassigned };
 }
 
 export function CollaborationRail({ projection, selectedId, onNavigate, feedbackStore, taskId,
   draftReviewId, pendingReviewIds, onClose }) {
   const feedback = useCollaborationFeedback(projection, feedbackStore, taskId);
-  const { root, independent, relatedSessions, unassigned, deeper } = useMemo(() => railSections(projection), [projection]);
+  const { root, independent, relatedSessions, unassigned } = useMemo(() => railSections(projection), [projection]);
   const graph = useMemo(() => ({ projection, feedback, draftReviewId, pendingReviewIds, onNavigate }),
     [projection, feedback, draftReviewId, pendingReviewIds, onNavigate]);
+  const selection = useMemo(() => {
+    const rows = new Map();
+    let id = selectedId;
+    let node = projection.scopeFor(id);
+    while (node) {
+      rows.set(node, id);
+      id = node.parent?.sourceId;
+      node = projection.scopeFor(id);
+    }
+    return { id: selectedId, rows };
+  }, [projection, selectedId]);
   if (!root) return null;
-  const selectedScope = projection.scopeFor(selectedId);
-  const parent = projection.scopeFor(selectedScope?.parent?.sourceId);
-  function renderScope(node, depth = 0) {
-    return <RailScope key={node.key} node={node} depth={depth} graph={graph}
-      selectedId={selectedScope === node || depth < 1 && parent === node ? selectedId : undefined}/>;
+  function renderScope(node) {
+    return <RailScope key={node.key} node={node} graph={graph}
+      selection={selection.rows.has(node) ? selection : undefined}/>;
   }
   return <div className="collaboration-rail">
     <header><h2>任务协作</h2>{onClose && <button className="quiet" type="button" aria-label="收起协作图" onClick={onClose}><X size={17}/></button>}</header>
@@ -207,7 +203,6 @@ export function CollaborationRail({ projection, selectedId, onNavigate, feedback
     {!!independent.length && <div className="collaboration-section"><h3>同任务的独立会话</h3>{independent.map(node=>renderScope(node))}</div>}
     {!!relatedSessions.size && <div className="collaboration-section"><h3>其他协作会话</h3>{[...relatedSessions].map(node=>renderScope(node))}</div>}
     {!!unassigned.length && <div className="collaboration-section"><h3>尚未归属会话的派发</h3>{unassigned.map(node=>renderScope(node))}</div>}
-    {!!deeper.length && <div className="collaboration-section"><h3>后续协作</h3>{deeper.map(node=>renderScope(node,1))}</div>}
   </div>;
 }
 

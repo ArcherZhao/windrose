@@ -257,6 +257,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   opacity: .8;
 }
 .group-heading .group-new-task { flex: none; width: 34px; margin-left: auto; padding: 2px; }
+.group-heading .group-new-task.quiet { border-color: transparent; }
 .sidebar-pinned-tasks > .group-heading::before { content: none; }
 .sidebar-scroll nav > .muted { margin: 8px 8px; }
 .sidebar-workstation { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
@@ -428,7 +429,10 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
 .task-list-row-actions, .task-list-row-archive { display: none; }
 @media (min-width: 761px) and (hover: hover) and (pointer: fine) {
   .task-list-row[data-sidebar-actions] { position: relative; }
-  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible, .task-list-row-menu[data-popup-open])) .task-link {
+  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible)) .task-link {
+    padding-inline-end: 58px;
+  }
+  .task-list-row[data-sidebar-actions]:has(.task-list-row-menu:is(:focus-visible, [data-popup-open])) .task-link {
     padding-inline-end: 88px;
   }
   .task-list-row[data-sidebar-actions] .task-list-row-menu {
@@ -437,20 +441,22 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
     opacity: 0;
     pointer-events: none;
   }
-  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible)) .task-list-row-menu,
-  .task-list-row[data-sidebar-actions] .task-list-row-menu[data-popup-open] {
+  .task-list-row[data-sidebar-actions] .task-list-row-menu:is(:focus-visible, [data-popup-open]) {
     opacity: 1;
     pointer-events: auto;
   }
   .task-list-row-actions {
     position: absolute;
-    inset: 0 30px 0 auto;
+    inset: 0 0 0 auto;
     display: flex;
     align-items: center;
     gap: 2px;
     padding-inline-end: 2px;
     opacity: 0;
     pointer-events: none;
+  }
+  .task-list-row:has(.task-list-row-menu:is(:focus-visible, [data-popup-open])) .task-list-row-actions {
+    inset-inline-end: 30px;
   }
   .task-list-row:is(:hover, :has(:focus-visible)) .task-list-row-actions {
     opacity: 1;

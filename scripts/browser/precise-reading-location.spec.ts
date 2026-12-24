@@ -96,7 +96,7 @@ for (const branch of ["提问", "子 Agent", "提问编辑", "用户接管"] as 
 }
 
 for (const reopen of [true, false]) test(reopen
-  ? "协作图重新挂载后历史返回恢复深层后续和来源焦点"
+  ? "协作图重新挂载后历史返回恢复深层节点的焦点"
   : "协作图来源入口卸载后历史返回回退至派发焦点", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "跨层协作图");
@@ -115,9 +115,7 @@ for (const reopen of [true, false]) test(reopen
   await page.setViewportSize({ width: 1440, height: 700 });
   await page.goto(`${origin}/?task=${taskId}#assignment-${first.assignmentId}`);
   const graph = page.getByRole("complementary", { name: "协作图" });
-  const further = graph.locator(`#collaboration-further-${child.assignmentId}`);
-  await further.locator("summary").click();
-  const next = further.locator(`#collaboration-next-${deeper.assignmentId}`);
+  const next = graph.locator(`#collaboration-node-${deeper.assignmentId}`);
   await next.scrollIntoViewIfNeeded();
   await graph.evaluate(element => { element.scrollTop += 50; });
   const saved = await graph.evaluate(element => element.scrollTop);
@@ -134,7 +132,6 @@ for (const reopen of [true, false]) test(reopen
   const original = page.locator(`#assignment-${first.assignmentId}`);
   await expect(original).toBeVisible();
   if (reopen) {
-    await expect(further).toHaveJSProperty("open", true);
     await expect(next).toBeFocused();
     await expect(next).toBeInViewport();
     await expect.poll(() => graph.evaluate(element => element.scrollTop)).toBeCloseTo(saved, 0);

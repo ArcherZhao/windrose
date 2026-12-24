@@ -84,6 +84,12 @@
 .collaboration-scope-branch::before { content: ""; position: absolute; inset: -9px auto auto -21px; width: 29px; height: 33px;
   border-left: 1px solid var(--session-color, var(--accent)); border-bottom: 1px solid var(--session-color, var(--accent));
   border-bottom-left-radius: 12px; }
+/* Keep deep branches aligned so long chains fit the sidebar. */
+.collaboration-scope-branch .collaboration-scope-branch .collaboration-scope-branch { margin-inline-start: -21px; }
+.collaboration-scope-branch .collaboration-scope-branch .collaboration-scope-branch::before {
+  inset-inline-start: 0;
+  width: 8px;
+}
 .collaboration-section { margin-top: 19px; padding-top: 12px; border-top: 1px solid var(--line); }
 .collaboration-section > h3 { font-size: var(--font-sm); margin: 0 0 10px; font-weight: 600; color: var(--muted); }
 .collaboration-node {
@@ -117,8 +123,6 @@
 .collaboration-edge-source .collaboration-link { min-height: 32px; font-size: var(--font-xs); }
 .collaboration-children { margin: 2px 0 4px 10px; border-left: 1px dashed var(--warning); }
 .collaboration-child { min-height: 44px; padding-inline-start: calc(8px + var(--child-depth,0) * 8px); }
-.collaboration-further { color: var(--muted); margin: 4px 12px; }
-.collaboration-further summary { cursor: pointer; min-height: 44px; align-content: center; }
 
 .collaboration-link {
   border: 0; padding: 4px; margin: 0; border-radius: var(--radius-sm); color: var(--accent); background: transparent;
