@@ -689,6 +689,64 @@ test("ACP 模型设置探测使用项目额外目录", async () => {
   assert.deepEqual(JSON.parse(model.label), { method: "session/new", params: { cwd, mcpServers: [], additionalDirectories } });
 });
 
+test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "windrose-worktree-session-")));
+  try {
+    const cwd = join(root, "repo");
+    const worktree = join(cwd, ".claude", "worktrees", "feat");
+    const other = join(root, "other");
+    const git = (dir: string, ...args: string[]) => promisify(execFile)("git", ["-C", dir, ...args]);
+    for (const dir of [cwd, other]) {
+      mkdirSync(dir);
+      await git(dir, "init", "-q");
+      await git(dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init");
+    }
+    await git(cwd, "worktree", "add", "-q", "-b", "feat", worktree);
+    await git(cwd, "worktree", "add", "-q", "-b", "outside", join(root, "outside"));
+    mkdirSync(join(worktree, "sub"));
+    const script = String.raw`
+      import { createInterface } from "node:readline";
+      const [, canonical, worktree, other, outside, failWorktreeList] = process.argv;
+      let sessionId;
+      for await (const line of createInterface({input:process.stdin})) {
+        const {id,method,params} = JSON.parse(line);
+        const send = data => console.log(JSON.stringify({jsonrpc:"2.0",...data}));
+        const reply = result => send({id,result});
+        if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
+        if (method === "session/list" && failWorktreeList && params.cwd === worktree) send({id,error:{code:-32603,message:"boom"}});
+        else if (method === "session/list") reply({sessions:[
+          {sessionId:"moved",cwd:worktree,global:!!failWorktreeList}, {sessionId:"nested",cwd:worktree + "/sub"},
+          {sessionId:"foreign",cwd:other}, {sessionId:"outside",cwd:outside},
+        ].filter(entry => params.cwd === undefined ? entry.global !== false : entry.cwd === params.cwd)});
+        if (method === "session/resume") {
+          if (params.cwd !== canonical) process.exit(3);
+          sessionId = params.sessionId;
+          reply({sessionId});
+        }
+        if (method === "session/prompt") {
+          send({method:"session/update",params:{sessionId,update:{sessionUpdate:"agent_message_chunk",content:{type:"text",text:sessionId}}}});
+          reply({stopReason:"end_turn"});
+        }
+      }
+    `;
+    const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script,
+      cwd, worktree, other, join(root, "outside")] };
+    const projectOptions = { ...options, cwd };
+    const delivered = (sessionId: string) => ({ sessionId, requireListed: false, previouslyDelivered: true });
+    assert.equal((await runTool(tool, { ...projectOptions, resume: delivered("moved") })).sessionId, "moved");
+    assert.deepEqual((await listToolSessions(tool, projectOptions)).sessions, []);
+    await assert.rejects(runTool(tool, { ...projectOptions, resume: { sessionId: "moved", requireListed: true } }),
+      /会话不在当前项目/);
+    await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("nested") }), /会话不在当前项目/);
+    await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("foreign") }), /会话不在当前项目/);
+    await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("outside") }), /会话不在当前项目/);
+    const failingList = { ...tool, args: [...tool.args, "fail"] };
+    assert.equal((await runTool(failingList, { ...projectOptions, resume: delivered("moved") })).sessionId, "moved");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("仅显式旧目录或仍同属原项目的已交付派发可恢复符号链接会话", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "windrose-linked-project-")));
   try {

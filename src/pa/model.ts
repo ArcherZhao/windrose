@@ -17,8 +17,9 @@ function limit(value: number | undefined, maximum: number): number {
 }
 
 export function makePaModel(config: PaModelConfig): Model<"openai-completions"> {
-  if (config.provider !== undefined && config.provider !== "openai-compatible") {
-    throw new Error("PA 仅支持配置的 OpenAI-compatible 模型");
+  // Both providers use the same Chat Completions transport.
+  if (config.provider !== undefined && config.provider !== "openai" && config.provider !== "openai-compatible") {
+    throw new Error("PA 仅支持 OpenAI 或 OpenAI-compatible 模型");
   }
   let url: URL;
   try {
