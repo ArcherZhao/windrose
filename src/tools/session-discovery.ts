@@ -5,10 +5,13 @@ import { hasCodexSession } from "./codex-sessions.ts";
 import { hermesPageSize, readHermesSessions, readRecentHermesSessionDirectories } from "./hermes-sessions.ts";
 import { encodeSessionCursor, nativeSessionCursorLimit, type SessionListCursor } from "./session-list-cursor.ts";
 import { ToolFailure } from "./tool-failure.ts";
+import type { ToolWorkspace } from "./tool-workspace.ts";
 import { directoryIdentity, identifyProjectDirectory, isDirectDirectoryCaseVariant } from "./working-directory.ts";
 
-type Agent = Pick<import("./acp-protocol.ts").Agent, "request">;
+type Agent = Pick<import("./acp-protocol.ts").GuardedAgent, "request">;
 type SessionQueryState = {
+  cwd: string;
+  workspace: ToolWorkspace;
   protocolVersion?: 1 | 2;
   finishing: boolean;
   needsInteraction: boolean;
@@ -73,6 +76,7 @@ async function sessionPage(agent: Agent, execution: SessionQueryState, cwd: stri
   const { sessions, nextCursor } = await agent.request(methods.agent.session.list, {
     ...(cursor !== undefined ? { cursor } : {}), ...(mode === "native-cwd" ? { cwd: request?.listCwd ?? cwd } : {}),
   }, request ? { cancellationSignal: request.signal, stopWaitingOnCancel: true } : undefined);
+  execution.workspace.check();
   const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, previouslyDelivered);
   return {
     sessions: scopedSessions(sessions, directory => (mode !== "aliases" || directory !== cwd) && matchesDirectory(directory)),
@@ -153,6 +157,7 @@ export async function discoverSessionDirectories(agent: Agent, capabilities: Age
   }
 
   if (execution.hermesDatabase && performance.now() < pagingDeadline) {
+    execution.workspace.check();
     const supplemental = readRecentHermesSessionDirectories(execution.hermesDatabase, sessionLimit + 1);
     truncated ||= supplemental.length > sessionLimit;
     add(supplemental.slice(0, sessionLimit));
@@ -166,7 +171,8 @@ export async function discoverSessionDirectories(agent: Agent, capabilities: Age
   };
 }
 
-function hermesSessionPage(database: string, cwd: string, previousCwd: string | undefined, offset: number) {
+function hermesSessionPage(workspace: ToolWorkspace, database: string, cwd: string, previousCwd: string | undefined, offset: number) {
+  workspace.check();
   const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd);
   const rows = readHermesSessions(database, offset, matchesDirectory);
   return {
@@ -182,7 +188,7 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
     throw new ToolFailure("工具不支持恢复会话");
   }
   if (!capabilities.sessionCapabilities?.list) throw new ToolFailure("工具不支持列出会话");
-  const cwd = realpathSync(options.cwd);
+  const cwd = execution.cwd;
   const { previousCwd } = options;
   const searchAliases = cwd === options.cwd && !activePreviousCwd(cwd, previousCwd);
   if (cursor?.stage === "aliases") {
@@ -193,7 +199,7 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   }
   if (cursor?.stage === "hermes") {
     if (!execution.hermesDatabase) throw new ToolFailure("当前 Hermes 档案不可用，请重新打开会话列表");
-    const page = hermesSessionPage(execution.hermesDatabase, cwd, previousCwd, cursor.offset);
+    const page = hermesSessionPage(execution.workspace, execution.hermesDatabase, cwd, previousCwd, cursor.offset);
     return { ...page, nextCursor: page.nextCursor ?? (searchAliases ? startAliasPages : undefined) };
   }
   const mode = searchAliases ? "native-cwd" : "all";
@@ -204,7 +210,7 @@ export async function readSessionListPage(agent: Agent, capabilities: AgentCapab
   if (token !== undefined && token === cursor?.token) throw new ToolFailure("工具返回了重复的会话分页");
   if (token !== undefined) return { ...page, nextCursor: encodeSessionCursor({ stage: "native", mode, token }) };
   if (execution.hermesDatabase) {
-    const supplemental = hermesSessionPage(execution.hermesDatabase, cwd, previousCwd, 0);
+    const supplemental = hermesSessionPage(execution.workspace, execution.hermesDatabase, cwd, previousCwd, 0);
     const listed = new Set(page.sessions.map(session => session.sessionId));
     page.sessions.push(...supplemental.sessions.filter(session => !listed.has(session.sessionId)));
     page.nextCursor = supplemental.nextCursor;
@@ -235,8 +241,9 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
 },
   cwd: string, previousCwd: string | undefined, resume: { sessionId: string; previouslyDelivered?: boolean }) {
   const progress = execution.resumeProgress;
-  const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, resume.previouslyDelivered);
-  if (sessionIdIsValid(resume.sessionId) && hasCodexSession(execution.codexDatabase, resume.sessionId, matchesDirectory)) return;
+  execution.workspace.check();
+  if (sessionIdIsValid(resume.sessionId) && hasCodexSession(execution.codexDatabase, resume.sessionId,
+    sessionDirectoryMatcher(cwd, previousCwd, resume.previouslyDelivered))) return;
   // Some adapters accept or create missing IDs rather than rejecting the resume.
   async function findListedSession(signal: AbortSignal, pageLimit: number, listCwd?: string): Promise<SessionLookupOutcome> {
     const cursors = new Set<string>();
@@ -290,6 +297,8 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
   const prior = activePreviousCwd(cwd, previousCwd);
   if (listed !== "found" && prior) listed = await findListedSession(directed, 4, prior);
   if (listed !== "found") {
+    execution.workspace.check();
+    const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, resume.previouslyDelivered);
     const supplemental = readHermesSessions(execution.hermesDatabase, resume.sessionId, matchesDirectory);
     if (scopedSessions(supplemental, matchesDirectory).length > 0) listed = "found";
   }

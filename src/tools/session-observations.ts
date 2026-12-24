@@ -13,7 +13,7 @@ export type SubagentSnapshot = {
 export const asRecord = (value: unknown): value is Record<string, unknown> =>
   Boolean(value && typeof value === "object" && !Array.isArray(value));
 const validId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 1024;
-const active = (state: SubagentSnapshot["state"]) => state === "running" || state === "requires_action";
+const active = (state: string) => state === "running" || state === "requires_action";
 // A tool may report a cleared background list before it starts the turn that reports on it.
 export const backgroundGraceMs = 5_000;
 
@@ -153,6 +153,7 @@ export class Subagents {
   private reportedBackground = 0;
   private rootState: string = "unknown";
   private rootEnded = false;
+  private observedBackgroundWork = false;
   private readonly views = new Map<string, MessageView>();
   private viewsTruncated = false;
   private replies?: Map<string, Map<string, MessageView>>;
@@ -252,6 +253,11 @@ export class Subagents {
   }
   private report() { this.publish(this.snapshot()); this.signal(); }
   private signal() {
+    // A terminal's list can be populated and cleared before the parent result
+    // is received. Keep the observation for that turn without counting its prompt.
+    if (!this.observedBackgroundWork) {
+      this.observedBackgroundWork = this.hasBackgroundWork() || (this.rootEnded && active(this.rootState));
+    }
     const count = this.backgroundCount();
     if (count !== this.reportedBackground) {
       this.reportedBackground = count;
@@ -380,12 +386,13 @@ export class Subagents {
     } else return;
     this.report();
   }
-  hasWork() {
-    return this.rootState === "running" || this.rootState === "requires_action" ||
-      this.rootBackground.length > 0 || Boolean(this.followup && (this.followup.pending || this.followup.observedActive || active(this.followup.state))) ||
+  private hasBackgroundWork() {
+    return this.rootBackground.length > 0 || Boolean(this.followup && (this.followup.pending || this.followup.observedActive || active(this.followup.state))) ||
       [...this.children.values()].some(child => active(child.state) || child.observedActive ||
         child.pending > 0 || Boolean(child.background?.length));
   }
+  hasWork() { return active(this.rootState) || this.hasBackgroundWork(); }
+  hadBackgroundWork() { return this.observedBackgroundWork; }
   // Return only after no work has been observed for the whole grace period.
   async wait() {
     for (;;) {

@@ -79,7 +79,16 @@ export function isCurrentGitProjectKey(key: string, canonicalOriginUrl: string) 
   return key === gitProjectKey(canonicalOriginUrl, true);
 }
 
+export function localProjectIdentity(projectId: string, workstationUuid: string, assistant = false): ProjectIdentity {
+  if (!isUuid4(workstationUuid)) throw new Error("工作机身份无效");
+  // 0xff cannot occur in a UTF-8 encoded ordinary project ID.
+  const seed = assistant ? Buffer.concat([Buffer.from([0xff]), Buffer.from(projectId)]) : projectId;
+  return { key: `local~${workstationUuid.toLowerCase()}~${contentHash(seed).slice(0, 16)}`,
+    metadata: { kind: "local", workstationUuid: workstationUuid.toLowerCase(), projectId } };
+}
+
 export function getProjectIdentity(project: MemoryProject, workstationUuid: string): ProjectIdentity {
+  if (project.kind === "assistant") return localProjectIdentity(project.id, workstationUuid, true);
   const memoryKey = validateMemoryKey(project.memoryKey);
   if (memoryKey) return { key: `shared~${memoryKey}`, metadata: { kind: "shared", memoryKey } };
   // A subdirectory registered as an independent project must not inherit its parent's origin.
@@ -117,10 +126,7 @@ export function getProjectIdentity(project: MemoryProject, workstationUuid: stri
       throw new Error("无法确认 Git origin 的有效地址，请配置 project.memoryKey");
     }
   }
-  if (!isUuid4(workstationUuid)) throw new Error("工作机身份无效");
-  const projectId = project.id;
-  return { key: `local~${workstationUuid.toLowerCase()}~${contentHash(projectId).slice(0, 16)}`,
-    metadata: { kind: "local", workstationUuid: workstationUuid.toLowerCase(), projectId } };
+  return localProjectIdentity(project.id, workstationUuid);
 }
 
 export function matchingProjectMetadata(content: string, expected: ProjectMetadata) {

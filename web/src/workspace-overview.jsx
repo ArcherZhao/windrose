@@ -1,3 +1,4 @@
+import { dispatchTargets } from "./dispatch-targets.js";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Plus from "lucide-react/icons/plus";
 import Search from "lucide-react/icons/search";
@@ -365,7 +366,7 @@ function SearchCard({ workstation, snapshot, item, query, open, taskHref }) {
       <strong className="overview-task-title">{taskDisplayTitle(item)}</strong>
       <span className="overview-task-state" data-state={state ?? undefined}>{overviewStatusNames[state] ?? state}</span>
       <span className="muted overview-task-meta">
-        {[workstation.name, nameFor(snapshot.projects, item.projectId)].filter(Boolean).join(" · ")}
+        {[workstation.name, nameFor(dispatchTargets(snapshot), item.projectId)].filter(Boolean).join(" · ")}
         {hit && ` · ${nameFor(snapshot.tools, hit.toolId)} · 第 ${hit.turn} 轮${hitNames[hit.kind] ?? ""}`}
       </span>
       {hit && <span className="overview-task-excerpt">
@@ -562,7 +563,7 @@ export function WorkspaceOverview({
     () => overviewScope(workstations, status, selected, active), [workstations, status, selected, active]);
   const catalogMachine = selected ?? searchMachine;
   const catalog = catalogMachine ? status.get(catalogMachine)?.snapshot : null;
-  const searchProjects = catalog?.projects?.filter(project => project.hasHistory !== false || project.id === searchProject);
+  const searchProjects = dispatchTargets(catalog).filter(project => project.hasHistory !== false || project.id === searchProject);
   const filterScope = searchRequest?.machine ?? selected;
   const searchScope = workstations.filter(machine => filterScope == null || filterScope === machine.key);
   const searchEntries = searchScope.flatMap(workstation => {

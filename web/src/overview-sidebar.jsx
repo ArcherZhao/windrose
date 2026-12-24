@@ -1,3 +1,5 @@
+import { dispatchTargets } from "./dispatch-targets.js";
+import Plus from "lucide-react/icons/plus";
 import React from "react";
 import { TaskListRow } from "./task-list-row.jsx";
 import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
@@ -23,20 +25,23 @@ function OverviewSidebarRow({
   </TaskListRow>;
 }
 
-export function OverviewTaskNavigation({ workstations, snapshots, displaySnapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask,
+export function OverviewTaskNavigation({ workstations, snapshots, displaySnapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask, onNewTask,
   archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin }) {
   const taskSearch = useSidebarTaskSearch();
   const pinnedRows = new Map();
   const groups = workstations.map(workstation => {
     const snapshot = snapshots.get(workstation.key);
     if (!snapshot) return null;
-    const { projects: projectList, tools } = snapshot;
+    const { tools } = snapshot;
+    const projectList = dispatchTargets(snapshot);
+    const assistant = projectList.find(project => project.kind === "assistant");
     const summaries = pinnedSummaries.get(workstation.key);
     const pinned = summaries?.uuid === snapshot.workstationUuid ? summaries : undefined;
     const cached = [...(pinned?.tasks ?? [])].filter(([id]) => taskPins.isPinned(workstation.key, id));
     const rows = mergeSidebarRows(sidebarRecentTasks(snapshot), cached, getLifecycleFacts(snapshot.workstationUuid));
     const displayByEntry = displaySnapshots.get(workstation.key)?.displayByEntry;
     const projects = new Map();
+    if (assistant) projects.set(assistant.id, { name: assistant.name, rows: [] });
     for (const { entry, stale, statusPending } of rows.values()) {
       const display = displayByEntry?.get(entry) ?? entry;
       const item = entry.assignmentId !== undefined ? (display.pinnedSummaryStale === stale ? display : { ...display, pinnedSummaryStale: stale }) : {
@@ -49,7 +54,7 @@ export function OverviewTaskNavigation({ workstations, snapshots, displaySnapsho
         updatedAt: entry.latestFinishedAt,
         pinnedSummaryStale: stale,
       };
-      const project = item.projectName ?? item.projectId;
+      const project = projectList.find(target => target.id === item.projectId)?.name ?? item.projectName ?? item.projectId;
       const tool = statusPending ? "" : item.toolName ?? item.toolId;
       if (!matchesSidebarTask(taskSearch, item, project, tool)) continue;
       const pin = taskPins.rowState(workstation.key, item.taskId);
@@ -69,17 +74,20 @@ export function OverviewTaskNavigation({ workstations, snapshots, displaySnapsho
       }
     }
     if (!projects.size) return null;
-    return <section key={workstation.key} className="sidebar-machine-group">
+    return { hasTasks: [...projects.values()].some(project => project.rows.length > 0), content: <section key={workstation.key} className="sidebar-machine-group">
       <h2 className="sidebar-machine-heading">{workstation.name}</h2>
       {[...projects].map(([id, project]) => <section key={id} className="task-group">
-        <h3 className="group-heading">{project.name}</h3>
+        <h3 className="group-heading">{project.name}
+          {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${workstation.name}的${project.name}新建任务`}
+            onClick={() => onNewTask?.(workstation.key, id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
+        </h3>
         {project.rows}
       </section>)}
-    </section>;
+    </section> };
   });
   return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">
-    {taskSearch && snapshots.size > 0 && !groups.some(Boolean) && !pinnedRows.size && <p className="muted">没有匹配的任务</p>}
+    {taskSearch && snapshots.size > 0 && !groups.some(group => group?.hasTasks) && !pinnedRows.size && <p className="muted">没有匹配的任务</p>}
     <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
-    {groups}
+    {groups.map(group => group?.content)}
   </nav>;
 }

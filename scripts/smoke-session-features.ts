@@ -32,7 +32,7 @@ const protocols = protocol === "both" ? ["auto", 1] as const : [protocol === "1"
 async function smoke(entry: ServiceConfig["tools"][number], mode: "auto" | 1) {
   const directory = await mkdtemp(join(tmpdir(), "windrose-session-smoke-"));
   const { start, close, http, markUncertainExit, cleanup } = createSmokeWorkstation(directory, entry, mode, {
-    projectName: "临时会话验收", httpTimeoutMs: 110_000,
+    projectName: "临时会话验收", httpTimeoutMs: 110_000, paApiKeyEnv: configured.personalAgent?.apiKeyEnv,
   });
   const readers = new Set<string>();
   const observations: Record<string, unknown> = { tool: entry.id, requested: mode, dispatched: false, initialRead: false,

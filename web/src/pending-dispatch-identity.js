@@ -1,3 +1,4 @@
+import { projectDraftKey } from "./dispatch-targets.js";
 import { externalHandoffDigestInput } from "../../src/handoff.ts";
 import { sameDraftInstruction } from "./composer-draft.js";
 import { dispatchPath } from "./memory-client.js";
@@ -59,8 +60,8 @@ export function matchesDispatchContent(command, candidate, assignments = []) {
   if (!route) return false;
   const [, taskId, mode] = route;
   const original = command.input;
-  const originalKey = command.draft?.key ?? JSON.stringify(taskId ? ["task", taskId] : ["project", original.projectId]);
-  if (originalKey !== draftKey || original.toolId !== input.toolId || !sameDraftInstruction(original, input) ||
+  const originalKey = command.draft?.key ?? (taskId ? JSON.stringify(["task", taskId]) : projectDraftKey(original.projectId, command.workstationUuid, original.kind === "assistant"));
+  if (originalKey !== draftKey || (!taskId && (original.kind === "assistant") !== (input.kind === "assistant")) || original.toolId !== input.toolId || !sameDraftInstruction(original, input) ||
       Boolean(original.imageId) !== Boolean(hasImage)) return false;
   if (hasImage && (!imageDraftId || command.draft?.imageDraftId !== imageDraftId) &&
       command.dispatchIdentity?.imageDigest && dispatchIdentity?.imageDigest &&

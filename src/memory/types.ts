@@ -1,7 +1,7 @@
 import type { DeliveryEvidence } from "../tools/delivery-evidence.ts";
 
 export type MemoryIdentity = { workstationUuid: string; dbUuid: string };
-export type MemoryProject = { id: string; cwd: string; memoryKey?: string };
+export type MemoryProject = { id: string; cwd: string; memoryKey?: string; kind?: "project" | "assistant" };
 export type ProjectMetadata =
   | { kind: "shared"; memoryKey: string }
   | { kind: "git"; canonicalOriginUrl: string }

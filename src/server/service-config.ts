@@ -4,6 +4,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { readMemoryConfig, type MemoryConfig } from "../memory/config.ts";
 import { validateMemoryKey } from "../memory/project-key.ts";
 import { text } from "./request-input.ts";
+import { assistantProjectId } from "../assistant-id.ts";
 import { readAdditionalDirectoryPaths, type Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
@@ -73,6 +74,8 @@ export type ServiceConfig = {
   remoteToolApprovals?: boolean;
   /** Let the local page answer tool approvals after a person confirms the grant outside the browser. */
   localToolApprovals?: boolean;
+  /** Let the local page manage tool authentication (defaults to localToolApprovals when omitted). */
+  localToolAuth?: boolean;
   remoteSessionRead?: boolean;
   /** Extra absolute directories whose files can be previewed as dispatch artifacts. */
   artifactRoots?: string[];
@@ -81,6 +84,7 @@ export type ServiceConfig = {
   codexGracefulStop?: boolean;
   claudeGracefulStop?: boolean;
   memory?: Partial<Omit<MemoryConfig, "dreaming">> & { dreaming?: Partial<MemoryConfig["dreaming"]> };
+  personalAgent?: Partial<import("../pa/config.ts").PaConfig>;
   review?: ReviewConfig;
 };
 
@@ -193,7 +197,7 @@ export function loadConfig(filename: string): ServiceConfig {
   if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
     throw new Error("taskEvents 必须是布尔值");
   }
-  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
+  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "localToolAuth", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
   }
   const database = text(raw.databasePath, "databasePath");
@@ -236,6 +240,7 @@ export function loadConfig(filename: string): ServiceConfig {
   });
   const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);
   if (projectIds.includes("*")) throw new Error("项目 ID 不能使用审核名单的保留值 *");
+  if (projectIds.includes(assistantProjectId)) throw new Error("项目 ID 不能使用个人助理的保留值 " + assistantProjectId);
   const priorPaths = projects.flatMap(project => project.previousCwd ? [project.previousCwd] : []);
   if (new Set(priorPaths).size !== priorPaths.length ||
       priorPaths.some(path => projects.some(project => project.cwd === path))) {

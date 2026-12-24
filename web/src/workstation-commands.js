@@ -1,3 +1,4 @@
+import { sameTargetKind } from "./dispatch-targets.js";
 import { externalRequestDigest } from "./pending-dispatch-identity.js";
 import { dismissToast, notifyError, notifyStatus } from "./components/ui/toast.jsx";
 import { setDraft } from "./composer-draft.js";
@@ -105,6 +106,10 @@ export async function restorePendingDispatchCommand({
     const originalProjectId = original?.projectId ?? command.input.projectId;
     const originalProject = projects.find(project => project.id === originalProjectId ||
       (originalProjectId && project.previousId === originalProjectId));
+    if (!id && originalProject && !sameTargetKind(originalProject, command.input.kind)) {
+      setMessage("原项目类型或归属已变化。可复制原指令并重新选择目标。");
+      return;
+    }
     if (originalProject?.deleted) {
       setMessage("原项目已删除。可复制原指令后重新选择项目。");
       return;
@@ -484,7 +489,7 @@ export async function sendPendingCommand({
           if (transient.beforeFork) client.dispatchSources.set(receipt.taskId, transient.beforeFork);
           else client.dispatchSources.delete(receipt.taskId);
         }
-      } else if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId)) {
+      } else if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId && sameTargetKind(choice, command.input.kind))) {
         client.dispatchChoices.delete(choiceKey);
       } else if (choiceKey !== null && choice && choice.sessionMode !== "recent") {
         if (choice.tool) client.dispatchChoices.set(choiceKey, { ...choice, sessionMode: "recent", sessionId: "" });
@@ -650,7 +655,7 @@ export async function sendPendingCommand({
       removePending(command.key);
       if ((lifecycle || titleChange) && [404, 409].includes(error.status)) setReload(value => value + 1);
       if (cancellation && error.status === 409) refreshAfterCancel(command.cancelTaskId);
-      if (preferences) reportPreferenceFailure(error.message, preferences[1], command.input.projectId, origin);
+      if (preferences) reportPreferenceFailure(error.message, preferences[1], command.input.projectId, origin, command.input.kind);
       else report(error.message);
     } else {
       report(`${error.message}。请求已暂存，恢复连接后可核对。`);
@@ -685,12 +690,12 @@ export async function submitCommand({
   const reviewAction = reviewMutation(path);
   const lifecycle = taskLifecyclePath.test(path);
   if ((preferences || cancelTaskId || reviewAction || lifecycle || titleChange) && commands.some(command => !canRestoreCommand(command) &&
-      command.path === path && (!preferences || command.input?.projectId === input.projectId))) {
+      command.path === path && (!preferences || command.input?.projectId === input.projectId && sameTargetKind(command.input, input.kind)))) {
     const message = "同一操作的原请求仍待核对，请在卡片中重试原请求。";
     if (reviewAction || titleChange) return { message };
     if (lifecycle) notifyError(message);
     else if (cancelTaskId) setCancelMessage(message);
-    else reportPreferenceFailure(message, preferences[1], input.projectId, dispatchOrigin());
+    else reportPreferenceFailure(message, preferences[1], input.projectId, dispatchOrigin(), input.kind);
     return;
   }
   const dispatchCandidate = snapshot && pendingDispatchCandidate(snapshot.key, path, input, snapshot.image,
@@ -833,7 +838,7 @@ export async function submitCommand({
     if (reviewAction || titleChange) return { message: failure };
     if (lifecycle) notifyError(failure);
     else if (cancelTaskId) setCancelMessage(failure);
-    else if (preferences) reportPreferenceFailure(failure, preferences[1], input.projectId, origin);
+    else if (preferences) reportPreferenceFailure(failure, preferences[1], input.projectId, origin, input.kind);
     else setMessage(failure);
   } finally {
     if (finishWrite) {

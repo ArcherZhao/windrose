@@ -6,6 +6,7 @@ import type { MemoryService } from "../../memory/service.ts";
 import type { ContextOptions } from "../../memory/types.ts";
 import { abandonMemoryWrite, inspectMemoryWrite } from "../../memory/write-intent.ts";
 import type { MemoryWriteService } from "../../memory/write-service.ts";
+import { assistantProjectId } from "../assistant-workspace.ts";
 import type { ProjectCatalog } from "../project-management.ts";
 import { RequestError } from "../request-error.ts";
 import { body, expectedWorkstationHeader, text } from "../request-input.ts";
@@ -127,6 +128,20 @@ export function registerMemoryRoutes(app: FastifyInstance, { actor, store, proje
     return memory;
   }
 
+  function memoryProject(input: unknown, kind: unknown) {
+    const id = text(input, "projectId", 128);
+    if ((kind !== undefined && kind !== "project" && kind !== "assistant") ||
+        (kind === "assistant") !== (id === assistantProjectId)) {
+      throw new RequestError(409, "记忆范围的目标类型已变化，请重新选择", "MEMORY_PROJECT_MISMATCH");
+    }
+    if (id === assistantProjectId) {
+      const assistant = projects.assistant();
+      if (!assistant) throw new RequestError(400, "个人助理不可用");
+      return assistant;
+    }
+    return projects.requireActive(id, true);
+  }
+
   function requireLocalRecovery(request: FastifyRequest) {
     if (!isLocalRequest(request)) {
       throw new RequestError(403, "请在该工作机的本机工作台修复记忆索引", "MEMORY_INDEX_RECOVERY_LOCAL_ONLY");
@@ -163,21 +178,21 @@ export function registerMemoryRoutes(app: FastifyInstance, { actor, store, proje
     return { ...writer?.overview(), workstationUuid: store.memoryIdentity().workstationUuid, git: activeMemory().git(),
       writable: Boolean(writer?.writable && canWriteRemotely(request)), canReindex: canWriteRemotely(request) };
   });
-  app.get<{ Querystring: { projectId?: string; q?: string } }>("/api/memory/items", request => {
+  app.get<{ Querystring: { projectId?: string; kind?: string; q?: string } }>("/api/memory/items", request => {
     requireTrustedRead(request);
-    const { projectId, q } = request.query;
+    const { projectId, kind, q } = request.query;
     if (q !== undefined && (typeof q !== "string" || q.length > 256)) throw new RequestError(400, "无效的记忆筛选词");
-    const project = projectId === undefined ? undefined : projects.requireActive(text(projectId, "projectId", 128), true);
+    const project = projectId === undefined ? undefined : memoryProject(projectId, kind);
     return activeMemory().items(project, q);
   });
-  app.get<{ Querystring: { path?: string; projectId?: string; intentionId?: string } }>("/api/memory/file", request => {
+  app.get<{ Querystring: { path?: string; projectId?: string; kind?: string; intentionId?: string } }>("/api/memory/file", request => {
     requireTrustedRead(request);
     activeMemory();
     const path = text(request.query.path, "path", 512);
-    const { projectId, intentionId } = request.query;
+    const { projectId, kind, intentionId } = request.query;
     let projectKey: string | undefined;
     if (projectId !== undefined) {
-      const project = projects.requireActive(text(projectId, "projectId", 128), true);
+      const project = memoryProject(projectId, kind);
       try { projectKey = getProjectIdentity(project, store.memoryIdentity().workstationUuid).key; }
       catch { throw new RequestError(422, "无法确认项目记忆身份", "MEMORY_PROJECT_UNVERIFIED"); }
     }

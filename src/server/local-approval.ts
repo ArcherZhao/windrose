@@ -1,3 +1,4 @@
+import { filterPrivateEnvironment } from "../tools/tool-environment.ts";
 import { execFile } from "node:child_process";
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 
@@ -151,19 +152,42 @@ export function createLocalApprovalGate(options: {
   };
 }
 
-function dialogText(code: string, origin: string) {
-  return `确认码：${code}\n\n` +
-    `请在本机 Windrose 工作台（${origin}）中填写此确认码，允许该页面处理工具审批。\n\n` +
-    "如果你没有刚刚在页面上点「允许此页面处理审批」，请点「拒绝」，也不要把确认码填到别处。";
+export type LocalApprovalScope = "approval" | "auth" | "both";
+
+function dialogCopy(scope: LocalApprovalScope) {
+  if (scope === "auth") {
+    return {
+      title: "Windrose 本机认证授权",
+      purpose: "管理本机工具认证",
+      action: "「允许此页面管理本机工具认证」",
+    };
+  }
+  if (scope === "both") {
+    return {
+      title: "Windrose 本机授权",
+      purpose: "处理工具审批与管理本机工具认证",
+      action: "「允许此页面处理审批」或「允许此页面管理本机工具认证」",
+    };
+  }
+  return {
+    title: "Windrose 本机审批",
+    purpose: "处理工具审批",
+    action: "「允许此页面处理审批」",
+  };
 }
 
-const dialogTitle = "Windrose 本机审批";
+function dialogText(code: string, origin: string, scope: LocalApprovalScope = "approval") {
+  const copy = dialogCopy(scope);
+  return `确认码：${code}\n\n` +
+    `请在本机 Windrose 工作台（${origin}）中填写此确认码，允许该页面${copy.purpose}。\n\n` +
+    `如果你没有刚刚在页面上点${copy.action}，请点「拒绝」，也不要把确认码填到别处。`;
+}
 
 // The code must never appear in argv or the environment: other processes of the same user can read
 // both (ps, /proc). It is written to the dialog process's stdin instead.
 function run(command: string, args: string[], signal: AbortSignal, input: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
-    const child = execFile(command, args, { signal }, (error, stdout, stderr) => {
+    const child = execFile(command, args, { signal, env: filterPrivateEnvironment() }, (error, stdout, stderr) => {
       const failure = error as (NodeJS.ErrnoException & { code?: string | number }) | null;
       resolve({
         code: failure ? (typeof failure.code === "number" ? failure.code : null) : 0,
@@ -187,18 +211,19 @@ export function readMacDialogResult(exitCode: number | null, stdout: string, std
   return "unavailable";
 }
 
-function macDialogScript(code: string, origin: string, timeoutMs: number) {
+function macDialogScript(code: string, origin: string, timeoutMs: number, scope: LocalApprovalScope) {
+  const { title } = dialogCopy(scope);
   return [
     "activate",
-    `display dialog ${appleScriptString(dialogText(code, origin))} with title ${appleScriptString(dialogTitle)} ` +
+    `display dialog ${appleScriptString(dialogText(code, origin, scope))} with title ${appleScriptString(title)} ` +
       `buttons {"拒绝", "好"} default button "好" cancel button "拒绝" with icon caution ` +
       `giving up after ${Math.ceil(timeoutMs / 1000)}`,
   ].join("\n");
 }
 
-const macDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
+const macDialog = (scope: LocalApprovalScope): LocalApprovalDialog => async ({ code, origin, timeoutMs, signal }) => {
   // Without arguments osascript reads the script from stdin.
-  const result = await run("osascript", [], signal, macDialogScript(code, origin, timeoutMs));
+  const result = await run("osascript", [], signal, macDialogScript(code, origin, timeoutMs, scope));
   if (signal.aborted) return "shown";
   return readMacDialogResult(result.code, result.stdout, result.stderr);
 };
@@ -212,24 +237,26 @@ export function readZenityResult(exitCode: number | null, stderr: string): Local
 }
 
 // kdialog only accepts the text as an argument, so it is not used. A missing zenity exits with ENOENT: unavailable.
-const linuxDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
-  const result = await run("zenity", ["--text-info", `--title=${dialogTitle}`, "--width=480", "--height=240",
-    "--ok-label=好", "--cancel-label=拒绝", `--timeout=${Math.ceil(timeoutMs / 1000)}`], signal, dialogText(code, origin));
+const linuxDialog = (scope: LocalApprovalScope): LocalApprovalDialog => async ({ code, origin, timeoutMs, signal }) => {
+  const { title } = dialogCopy(scope);
+  const result = await run("zenity", ["--text-info", `--title=${title}`, "--width=480", "--height=240",
+    "--ok-label=好", "--cancel-label=拒绝", `--timeout=${Math.ceil(timeoutMs / 1000)}`], signal, dialogText(code, origin, scope));
   if (signal.aborted) return "shown";
   return readZenityResult(result.code, result.stderr);
 };
 
 // Untested on a real Windows machine. The text arrives on stdin as base64 so the console code page cannot
 // garble it. Without an interactive desktop (service mode) Popup would wait unseen, so exit 3 reports unavailable.
-const windowsDialogScript = (timeoutMs: number) =>
+const windowsDialogScript = (timeoutMs: number, title: string) =>
   "if (-not [Environment]::UserInteractive) { exit 3 }; " +
   "$t = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadToEnd().Trim())); " +
-  `$r = (New-Object -ComObject WScript.Shell).Popup($t, ${Math.ceil(timeoutMs / 1000)}, '${dialogTitle}', 1 + 48); exit $r`;
+  `$r = (New-Object -ComObject WScript.Shell).Popup($t, ${Math.ceil(timeoutMs / 1000)}, '${title}', 1 + 48); exit $r`;
 
-const windowsDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, signal }) => {
+const windowsDialog = (scope: LocalApprovalScope): LocalApprovalDialog => async ({ code, origin, timeoutMs, signal }) => {
   // WScript.Shell.Popup: 1 = OK/Cancel, 48 = warning icon. Returns 1 (OK), 2 (Cancel) or -1 (timeout).
-  const text = `${dialogText(code, origin)}\n\n点「取消」拒绝。`;
-  const result = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", windowsDialogScript(timeoutMs)],
+  const { title } = dialogCopy(scope);
+  const text = `${dialogText(code, origin, scope)}\n\n点「取消」拒绝。`;
+  const result = await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", windowsDialogScript(timeoutMs, title)],
     signal, Buffer.from(text, "utf8").toString("base64"));
   if (signal.aborted) return "shown";
   if (result.code === 2) return "deny";
@@ -239,14 +266,19 @@ const windowsDialog: LocalApprovalDialog = async ({ code, origin, timeoutMs, sig
 };
 
 // Pick the system dialog for this machine. Without a desktop session, callers fall back to the terminal code.
-export function systemLocalApprovalDialog(platform = process.platform, env = process.env): LocalApprovalDialog | undefined {
-  if (platform === "darwin") return macDialog;
-  if (platform === "linux") return env.DISPLAY || env.WAYLAND_DISPLAY ? linuxDialog : undefined;
-  if (platform === "win32") return windowsDialog;
+export function systemLocalApprovalDialog(
+  platform = process.platform,
+  env = process.env,
+  scope: LocalApprovalScope = "approval",
+): LocalApprovalDialog | undefined {
+  if (platform === "darwin") return macDialog(scope);
+  if (platform === "linux") return env.DISPLAY || env.WAYLAND_DISPLAY ? linuxDialog(scope) : undefined;
+  if (platform === "win32") return windowsDialog(scope);
   return undefined;
 }
 
-export function announceLocalApprovalCode(code: string, expiresAt: Date) {
-  process.stderr.write(`\n[Windrose 本机审批] 系统确认框不可用。页面请求处理工具审批的权限，确认码：${code}` +
+export function announceLocalApprovalCode(code: string, expiresAt: Date, scope: LocalApprovalScope = "approval") {
+  const copy = dialogCopy(scope);
+  process.stderr.write(`\n[${copy.title}] 系统确认框不可用。页面请求${copy.purpose}的权限，确认码：${code}` +
     `（${expiresAt.toLocaleTimeString()} 前在页面填写有效）。如果不是你发起的，请忽略。\n\n`);
 }

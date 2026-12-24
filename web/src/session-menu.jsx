@@ -82,12 +82,12 @@ export function SessionMenu({ anchor, id, sessions, currentKey, recentKey, newSe
         <span className="session-menu-title">新会话</span>
         {newSelected && <Check className="session-menu-check" size={16} aria-hidden="true" />}
       </button>
-      <button type="button" className="session-menu-option" aria-pressed={existingSelected}
+      {onExisting && <button type="button" className="session-menu-option" aria-pressed={existingSelected}
         disabled={busy} onClick={onExisting}>
         <MessagesSquare size={16} aria-hidden="true" />
         <span className="session-menu-title">{existingToolName ? `选择 ${existingToolName} 的已有会话…` : "选择工具的已有会话…"}</span>
         {existingSelected && <Check className="session-menu-check" size={16} aria-hidden="true" />}
-      </button>
+      </button>}
     </div>
   </ComposerPopover>;
 }

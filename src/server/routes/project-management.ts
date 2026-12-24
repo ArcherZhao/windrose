@@ -88,16 +88,26 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
 
   app.post(projectManagementPath + "/discover", async request => {
     const tool = requireTool(text(body(request).toolId, "工具 ID", 128));
-    let probe = directoryProbes.get(tool.id);
+    let workspace;
+    try { workspace = projects.systemToolWorkspace(discoveryCwd); workspace.check(); }
+    catch (error) {
+      throw new RequestError(422, error instanceof Error ? error.message : "系统探测目录不可用", "PROJECT_DISCOVERY_FAILED");
+    }
+    const key = JSON.stringify([tool.id, workspace.key]);
+    let probe = directoryProbes.get(key);
     if (!probe) {
       if (directoryProbes.size >= 2) throw new RequestError(409, "正在发现项目目录，请稍后重试");
-      probe = discoverToolDirectories(tool, { toolId: tool.id, cwd: discoveryCwd, timeoutMs: Math.min(config.timeoutMs, 6500) })
-        .finally(() => directoryProbes.delete(tool.id));
-      directoryProbes.set(tool.id, probe);
+      probe = discoverToolDirectories(tool, { toolId: tool.id, cwd: workspace.path, workspace, timeoutMs: Math.min(config.timeoutMs, 6500) })
+        .finally(() => directoryProbes.delete(key));
+      directoryProbes.set(key, probe);
     }
     const result = await probe.catch((error: unknown) => {
       throw new RequestError(422, error instanceof Error ? error.message : "读取工具目录失败", "PROJECT_DISCOVERY_FAILED");
     });
+    try { workspace.check(); }
+    catch (error) {
+      throw new RequestError(422, error instanceof Error ? error.message : "系统探测目录不可用", "PROJECT_DISCOVERY_FAILED");
+    }
     if (!result.supported) throw new RequestError(422, "工具不支持列出会话目录", "PROJECT_DISCOVERY_UNSUPPORTED");
     return { directories: projects.excludeReservedDirectories(result.directories), truncated: result.truncated };
   });

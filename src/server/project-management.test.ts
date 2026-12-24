@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rename, rm } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdir, mkdtemp, realpath, rename, rm, symlink, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import Fastify from "fastify";
-import { ProjectCatalog } from "./project-management.ts";
+import { assistantProjectId } from "./assistant-workspace.ts";
+import { ProjectCatalog, projectDirectoryBinding } from "./project-management.ts";
 import { RequestError } from "./request-error.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { Store } from "./store.ts";
@@ -71,4 +73,74 @@ test("额外目录不可用后仍可重放登记回执", async t => {
     assert.deepEqual(replay.json(), initial.json());
     assert.equal((await post(editPath, "new-request")).statusCode, 400);
   } finally { await app.close(); }
+});
+
+test("一次工作区复核仅读取各实际目录一次，续排沿用会话绑定并复核目录重建", async t => {
+  const { store, shared, other } = await fixture(t);
+  const cwd = join(other, "project");
+  await mkdir(cwd);
+  const assistant = join(other, "assistant");
+  const projects = new ProjectCatalog([{ id: "plain", name: "plain", cwd, additionalDirectories: [shared] }], store,
+    process.platform, { cwd: assistant, memoryRoot: join(other, "memory"), privatePaths: [] });
+  projects.requireActive(assistantProjectId);
+
+  const workspace = projects.toolWorkspace("plain");
+  const prepared = await projects.additionalDirectoriesForSession("plain");
+  workspace.bindSession(workspace.cwd, prepared.directories, prepared.assertCurrent, prepared.bindings);
+  const expected = { primary: projectDirectoryBinding(cwd), additional: prepared.bindings };
+
+  const observe = t.mock.method(realpathSync, "native");
+  const assistantBinding = t.mock.method(store, "assistantWorkspace");
+  const count = (path: string) => observe.mock.calls.filter(call => call.arguments[0] === path).length;
+
+  workspace.check();
+  assert.equal(count(cwd), 1);
+  assert.equal(count(shared), 1);
+  assert.equal(assistantBinding.mock.callCount(), 1);
+
+  observe.mock.resetCalls();
+  assistantBinding.mock.resetCalls();
+  assert.deepEqual(workspace.captureSessionBinding(), expected);
+  assert.equal(count(cwd), 1);
+  assert.equal(count(shared), 1);
+  assert.equal(assistantBinding.mock.callCount(), 1);
+
+  await rename(shared, join(other, "saved-shared"));
+  await mkdir(shared);
+  assert.throws(workspace.check, /额外目录配置已变化/);
+  assert.throws(workspace.captureSessionBinding, /额外目录配置已变化/);
+  await rm(shared, { recursive: true });
+  await rename(join(other, "saved-shared"), shared);
+  assert.deepEqual(workspace.captureSessionBinding(), expected);
+});
+
+test("单次复核分别检查配置别名和规范路径，别名换向时不使用上次读数", async t => {
+  const { store, shared, other } = await fixture(t);
+  const cwd = join(other, "project");
+  const alias = join(other, "extra-alias");
+  const replacement = join(other, "replacement");
+  await Promise.all([mkdir(cwd), mkdir(replacement)]);
+  await symlink(shared, alias, "junction");
+  const projects = new ProjectCatalog([{ id: "plain", name: "plain", cwd, additionalDirectories: [alias] }], store);
+  const workspace = projects.toolWorkspace("plain");
+  const prepared = await projects.additionalDirectoriesForSession("plain");
+  workspace.bindSession(workspace.cwd, prepared.directories, prepared.assertCurrent, prepared.bindings);
+  const observe = t.mock.method(realpathSync, "native");
+  workspace.check();
+  assert.equal(observe.mock.calls.filter(call => call.arguments[0] === alias).length, 1);
+  assert.equal(observe.mock.calls.filter(call => call.arguments[0] === shared).length, 1);
+
+  await unlink(alias);
+  await symlink(replacement, alias, "junction");
+  assert.throws(workspace.check, /额外目录配置已变化/);
+  assert.throws(workspace.captureSessionBinding, /额外目录配置已变化/);
+});
+
+test("网页项目复核不会为无关配置项目及旧会话路径增加完整目录解析", async t => {
+  const { store, id, shared, other } = await fixture(t);
+  const projects = new ProjectCatalog([{ id: "plain", name: "plain", cwd: shared, previousCwd: other }], store);
+  const workspace = projects.toolWorkspace(id);
+  const observe = t.mock.method(realpathSync, "native");
+  workspace.check();
+  assert.deepEqual(observe.mock.calls.map(call => call.arguments[0]).filter(path => path === shared || path === other), []);
 });

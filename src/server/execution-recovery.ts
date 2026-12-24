@@ -196,6 +196,9 @@ export function createExecutionRecovery(store: Store, onChange: (taskId: string)
       if (isClosing()) throw new RequestError(409, "工作机正在关闭");
       const current = store.checkedExecutions(execution.assignmentId)[0];
       if (!current || current.executionToken !== execution.executionToken) throw new RequestError(409, "旧执行状态已变化，请刷新后重试");
+      if (keepRunning && store.isPaOriginated(execution.assignmentId)) {
+        throw new RequestError(409, "PA 派发须确认后台实际停止后才能释放会话");
+      }
       previousAbsent.delete(execution.assignmentId);
       await flushObservation(current);
       if (keepRunning) return settle();

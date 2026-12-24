@@ -56,7 +56,15 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
     homePath,
     newTaskLink: homePath + "?new",
     toolsLink: homePath + "?tools",
+    toolsLinkFor(toolId, projectId, anchor = "") {
+      const params = ["tools"];
+      if (toolId) params.push("tool=" + encodeURIComponent(toolId));
+      if (projectId) params.push("project=" + encodeURIComponent(projectId));
+      const hash = anchor ? "#" + encodeURIComponent(anchor) : "";
+      return `${homePath}?${params.join("&")}${hash}`;
+    },
     memoryLink: homePath + "?memory",
+    personalAgentLink: homePath + "?pa",
     taskLink,
     shareTaskLink(id, anchor, currentOrigin, approvalId, workstationUuid) {
       return new URL(taskLink(id, anchor, approvalId, workstationUuid), shareOrigin ?? currentOrigin).href;

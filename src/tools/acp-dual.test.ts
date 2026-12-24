@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings, runTool, ToolAbortError,
   type ToolCommand } from "./adapter.ts";
+import { projectWorkspace, standaloneWorkspace } from "./tool-workspace.ts";
 import { readManagedProcess, supportsManagedProcessIdentity } from "./managed-execution.ts";
 import { decodeSessionCursor, encodeSessionCursor } from "./session-list-cursor.ts";
 
@@ -161,7 +162,7 @@ function fixture(t: TestContext, mode: string, acpVersion?: ToolCommand["acpVers
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const pids: number[] = [];
   const tool = { command: process.execPath, args: ["--input-type=module", "-e", script, mode], acpVersion };
-  const options = { cwd, timeoutMs: 6000, prompt: "hello", assignmentId: "assignment", onSpawn(pid: number) { pids.push(pid); } };
+  const options = { cwd, workspace: standaloneWorkspace(cwd), timeoutMs: 6000, prompt: "hello", assignmentId: "assignment", onSpawn(pid: number) { pids.push(pid); } };
   const calls = (method: string) => readFileSync(join(cwd, "calls"), "utf8").trim().split("\n")
     .map(line => JSON.parse(line)).filter(call => call.method === method).map(call => call.params);
   return { tool, options, pids, calls };
@@ -177,6 +178,25 @@ for (const version of [undefined, "auto"] as const) test(`${version ?? "省略�
   assert.ok(init[1].clientCapabilities);
   assert.equal(calls("session/new").length, 1);
   assert.equal(calls("session/prompt").length, 1);
+});
+
+test("项目目录别名在协议回退前后均校验真实目录，会话使用同一目录", async t => {
+  const { tool, options, calls } = fixture(t, "legacy", "auto");
+  const cwd = realpathSync(options.cwd);
+  const alias = join(cwd, "alias");
+  symlinkSync(cwd, alias, "junction");
+  let checked: string | undefined;
+  const launched: (string | undefined)[] = [];
+  await runTool(tool, {
+    ...options, cwd: alias,
+    workspace: projectWorkspace(alias, "test", path => { checked = path; }),
+    onSpawn() {
+      launched.push(checked);
+      checked = undefined;
+    },
+  });
+  assert.deepEqual(launched, [cwd, cwd]);
+  assert.deepEqual(calls("session/new").map(params => params.cwd), [cwd]);
 });
 
 test("握手异常和强制版本不匹配不重试，锁 1 不探测 v2", async t => {

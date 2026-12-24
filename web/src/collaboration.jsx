@@ -92,7 +92,7 @@ function ChildNodes({ entry, children = [], onNavigate }) {
     visited.add(child.childKey);
     const id = `collaboration-child-${idOf(entry)}-${child.childKey}`;
     rows.push(<button className="collaboration-node collaboration-child" type="button" key={child.childKey} id={id}
-      style={{"--child-depth":Math.min(2, depth)}} onClick={() => goto(onNavigate, entry, id, {childKey:child.childKey})}>
+      style={{"--child-depth":Math.min(2, depth)}} onClick={() => goto(onNavigate, entry, id, {childKey:child.childKey, pickSession:true})}>
       <b>{child.title || child.description || "子 Agent"}</b>
       <small>子 Agent · {childStates[child.state] ?? "待确认"}</small>
     </button>);
@@ -121,7 +121,7 @@ const RailPoint = memo(function RailPoint({ entry, projection, selected, actionL
     data-relation={relationship?.kind}>
     <button className="collaboration-node"
       id={`collaboration-node-${id}`} type="button" aria-current={selected ? "location" : undefined}
-      data-state={actionLabel && statusTone(item) !== "error" ? "pending" : statusTone(item)} onClick={() => goto(onNavigate, entry, `collaboration-node-${id}`)}>
+      data-state={actionLabel && statusTone(item) !== "error" ? "pending" : statusTone(item)} onClick={() => goto(onNavigate, entry, `collaboration-node-${id}`, {pickSession:true})}>
       <b><AgentIcon entry={entry}/>{isBack && <ArrowUpLeft size={14} aria-label="已确认回流" />}
         <span>{title}</span>{selected && <em>当前</em>}</b>
       <small>{describe(projection, entry)} · {stateText(item)}{actionLabel && ` · ${actionLabel}`}</small>
@@ -144,7 +144,7 @@ const RailPoint = memo(function RailPoint({ entry, projection, selected, actionL
         <summary>另有 {related.length} 个后续</summary>
         {related.map(child => <button className="collaboration-node" key={child.key}
           type="button" id={`collaboration-next-${idOf(child.entries[0])}`}
-          onClick={() => goto(onNavigate, child.entries[0], `collaboration-next-${idOf(child.entries[0])}`)}>
+          onClick={() => goto(onNavigate, child.entries[0], `collaboration-next-${idOf(child.entries[0])}`, {pickSession:true})}>
           {describe(projection, child.entries[0])}<ChevronRight size={14}/>
         </button>)}
       </details>)}
@@ -208,22 +208,6 @@ export function CollaborationRail({ projection, selectedId, onNavigate, feedback
     {!!relatedSessions.size && <div className="collaboration-section"><h3>其他协作会话</h3>{[...relatedSessions].map(node=>renderScope(node))}</div>}
     {!!unassigned.length && <div className="collaboration-section"><h3>尚未归属会话的派发</h3>{unassigned.map(node=>renderScope(node))}</div>}
     {!!deeper.length && <div className="collaboration-section"><h3>后续协作</h3>{deeper.map(node=>renderScope(node,1))}</div>}
-  </div>;
-}
-
-export function CollaborationHeading({ projection, selectedId, onContinue, composerLabel, composerMismatch }) {
-  const entry = projection.byId.get(selectedId);
-  if (!entry) return null;
-  const scope = projection.scopeFor(selectedId);
-  return <div className="collaboration-heading" id="collaboration-heading" tabIndex={-1}>
-    <div className="collaboration-heading-row">
-      <AgentIcon entry={entry}/><h2>{scope.session ? `${scope.session.name} · ${scope.session.toolName}` : entry.item.review ? `独立审稿 · ${entry.toolName}` :
-        `${entry.item.state === "failed" ? "启动失败" : "待确认会话"} · ${entry.toolName}`}</h2>
-      {scope.session && <small>{scope.entries.length} 轮</small>}
-      {scope.session?.resumable && onContinue && composerMismatch &&
-        <button type="button" className="collaboration-link" onClick={()=>onContinue(idOf(scope.session.resumable))}>继续此会话</button>}
-    </div>
-    {composerMismatch && composerLabel && <small>当前发送目标 · {composerLabel}</small>}
   </div>;
 }
 

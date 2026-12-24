@@ -30,3 +30,9 @@ export function taskSessions(entries, canResume = () => false, aliases = new Map
   const sessions = [...byKey.values()];
   return { sessions, byKey, byAssignment, multiple: sessions.length > 1 };
 }
+
+export function taskSessionTarget(sessions, assignmentId, existingKey) {
+  if (assignmentId) return sessions.byAssignment.get(assignmentId);
+  if (existingKey) return sessions.byKey.get(existingKey);
+  return undefined;
+}

@@ -37,8 +37,9 @@ function ReviewOption({ label, option, value = "", defaultValue, defaultLabel, o
 
 const invalidReviewSettings = "所选审稿模型或推理强度已不可用，请重新选择。";
 
-function reviewCatalogQueries(projectId, defaultModel, value) {
-  const params = new URLSearchParams({ projectId: projectId ?? "", toolId: value.toolId, useProjectDefaults: "1" });
+function reviewCatalogQueries(projectId, isAssistant, defaultModel, value) {
+  const params = new URLSearchParams({ projectId: projectId ?? "", toolId: value.toolId,
+    ...(isAssistant ? { kind: "assistant" } : {}), useProjectDefaults: "1" });
   const baseQuery = params.toString();
   const selectedModel = value.modelId?.trim() || defaultModel;
   if (selectedModel) params.set("modelId", selectedModel);
@@ -54,13 +55,13 @@ function reviewSettingsInvalid(value, catalog, modelEvidence) {
   return verdict.model || verdict.reasoning;
 }
 
-function ReviewSettings({ projectId, workstationUuid, defaults, tools, executor, value, onChange, disabled, toolRef, actions }) {
+function ReviewSettings({ projectId, isAssistant, workstationUuid, defaults, tools, executor, value, onChange, disabled, toolRef, actions }) {
   const { api, modelCatalogs } = useContext(WorkspaceContext);
   const configured = reviewSettingDefaults(defaults, value);
   const selectedTool = tools.find(tool => tool.id === value.toolId);
   const toolAvailable = selectedTool?.available === true;
   const canRead = Boolean(projectId && toolAvailable);
-  const { baseQuery, query } = reviewCatalogQueries(projectId, configured.modelId, value);
+  const { baseQuery, query } = reviewCatalogQueries(projectId, isAssistant, configured.modelId, value);
   const generation = useSyncExternalStore(modelCatalogs.subscribe, modelCatalogs.getGeneration);
   const entry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(workstationUuid, query));
   const baseEntry = useSyncExternalStore(modelCatalogs.subscribe, () => modelCatalogs.get(workstationUuid, baseQuery));
@@ -116,7 +117,7 @@ function reviewSummary(defaults, tools, value) {
   return [tool.name, model ? `模型 ${model}` : "默认模型", effort ? `推理 ${effort}` : "默认推理"].join(" · ");
 }
 
-export function ComposerReviewControl({ projectId, workstationUuid, defaults, tools, executor, value, onChange, disabled }) {
+export function ComposerReviewControl({ projectId, isAssistant, workstationUuid, defaults, tools, executor, value, onChange, disabled }) {
   const [selection, setSelection] = useState(null);
   const open = selection !== null;
   const trigger = useRef(null);
@@ -144,7 +145,7 @@ export function ComposerReviewControl({ projectId, workstationUuid, defaults, to
     </button>
     {open && <ComposerPopover anchor={trigger} id={id} label="审稿设置" kind="model"
       className="review-settings-panel" onClose={close} initialFocus={toolRef}>
-      <ReviewSettings {...{ projectId, workstationUuid, defaults, tools, executor, disabled, toolRef }}
+      <ReviewSettings {...{ projectId, isAssistant, workstationUuid, defaults, tools, executor, disabled, toolRef }}
         value={selection} onChange={setSelection} actions={invalid => <div className="review-settings-actions">
           {value && <button type="button" className="quiet" disabled={disabled}
             onClick={() => save(undefined)}>恢复默认审稿设置</button>}
@@ -155,10 +156,10 @@ export function ComposerReviewControl({ projectId, workstationUuid, defaults, to
   </>;
 }
 
-async function requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus, assignmentId, send, isMounted }) {
+async function requestManualReview({ api, modelCatalogs, projectId, isAssistant, workstationUuid, defaults, selection, focus, assignmentId, send, isMounted }) {
   if (selection.modelId || selection.reasoningEffort) {
     const { modelId } = reviewSettingDefaults(defaults, selection);
-    const { baseQuery, query } = reviewCatalogQueries(projectId, modelId, selection);
+    const { baseQuery, query } = reviewCatalogQueries(projectId, isAssistant, modelId, selection);
     // A 422 refreshes the base catalogue. A transport failure supplies no new evidence.
     await modelCatalogs.load(api, workstationUuid, baseQuery, query,
       { recoverWith: query !== baseQuery ? baseQuery : undefined }).catch(error => {
@@ -178,12 +179,12 @@ async function requestManualReview({ api, modelCatalogs, projectId, workstationU
   }, "独立审稿");
 }
 
-export function ManualReview({ projectId, workstationUuid, defaults, tools, preference, item, disabled, send }) {
+export function ManualReview({ projectId, isAssistant, workstationUuid, defaults, tools, preference, item, disabled, send }) {
   const [open, setOpen] = useState(false);
   const [override, setOverride] = useState(null);
   const [instruction, setInstruction] = useState("");
   const [error, setError] = useState("");
-  const props = { projectId, workstationUuid, defaults, tools, executor: item.toolId };
+  const props = { projectId, isAssistant, workstationUuid, defaults, tools, executor: item.toolId };
   const { api, modelCatalogs } = useContext(WorkspaceContext);
   const requesting = useRef(false);
   const mounted = useRef(false);
@@ -203,7 +204,7 @@ export function ManualReview({ projectId, workstationUuid, defaults, tools, pref
     if (requesting.current) return;
     requesting.current = true;
     setError("");
-    await requestManualReview({ api, modelCatalogs, projectId, workstationUuid, defaults, selection, focus,
+    await requestManualReview({ api, modelCatalogs, projectId, isAssistant, workstationUuid, defaults, selection, focus,
       assignmentId: item.assignmentId, send, isMounted: () => mounted.current }).then(result => {
       if (result?.receipt) {
         setOpen(false);

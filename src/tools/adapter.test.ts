@@ -7,7 +7,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings, runTool, toolLaunchIdentity,
+import * as adapter from "./adapter.ts";
+import { standaloneWorkspace, type ToolWorkspace } from "./tool-workspace.ts";
+import { toolLaunchIdentity,
   UnconfirmedExitError, type ActiveTurnHandle, type AvailableCommandSummary, type ResumeFailureDiagnostic, type SessionCompactionSummary,
   type SessionNoticeSummary, type ToolActivity } from "./adapter.ts";
 import type { ToolApproval } from "./approval.ts";
@@ -17,6 +19,19 @@ import { supportsManagedProcessIdentity } from "./managed-execution.ts";
 import type { ToolTelemetry } from "./telemetry.ts";
 import { identifyProjectDirectory } from "./working-directory.ts";
 import { createDispatchApproval } from "../server/dispatch-approvals.ts";
+
+// Each invocation owns its own session bindings, even when fixtures reuse options.
+function standalone<T extends { cwd: string; workspace: ToolWorkspace }, R>(
+  invoke: (tool: adapter.ToolCommand, options: T) => R,
+) {
+  return (tool: adapter.ToolCommand, options: Omit<T, "workspace">) =>
+    invoke(tool, { ...options, workspace: standaloneWorkspace(options.cwd) } as T);
+}
+const runTool = standalone(adapter.runTool);
+const readToolSettings = standalone(adapter.readToolSettings);
+const readToolHandshake = standalone(adapter.readToolHandshake);
+const listToolSessions = standalone(adapter.listToolSessions);
+const discoverToolDirectories = standalone(adapter.discoverToolDirectories);
 
 test("工具启动标识包含生效的工具配置目录", () => {
   for (const [id, variable] of [["codex", "CODEX_HOME"], ["hermes", "HERMES_HOME"]]) {
@@ -615,6 +630,11 @@ test("ACP 会话携带主目录和声明支持的完整额外目录列表", asyn
     };
     const result = await runTool(workspaceTool(capabilities, method === "load"), {
       ...options,
+      onSessionWorkspace(directories, actualCwd) {
+        assert.equal(actualCwd, cwd);
+        assert.deepEqual(directories, additionalDirectories);
+        events.push("workspace");
+      },
       additionalDirectories: async () => {
         events.push("directories");
         return { directories: additionalDirectories, assertCurrent: () => { events.push("check"); } };
@@ -622,7 +642,10 @@ test("ACP 会话携带主目录和声明支持的完整额外目录列表", asyn
       ...(method === "new" ? {} : { resume }),
       ...(method === "fork" ? { fork } : {}),
     });
-    assert.deepEqual(events, method === "fork" ? ["directories", "check", "fork"] : ["directories", "check"]);
+    const checks = ["directories", "workspace", "check"];
+    assert.deepEqual(events.slice(0, checks.length), checks);
+    assert.deepEqual(events.slice(checks.length).filter(event => event !== "check"), method === "fork" ? ["fork"] : []);
+    assert.ok(events.filter(event => event === "check").length >= 2, "会话建立和任务发送均要复核");
     assert.deepEqual(JSON.parse(result.text), {
       method: `session/${method}`,
       params: { cwd, mcpServers: [], additionalDirectories, ...(method === "new" ? {} : { sessionId: "prior" }) },
@@ -632,10 +655,17 @@ test("ACP 会话携带主目录和声明支持的完整额外目录列表", asyn
 
 test("ACP 附加目录为空或能力未声明时省略请求字段", async () => {
   const cwd = realpathSync(options.cwd);
+  let checked = false;
   const unsupported = await runTool(workspaceTool({ resume: {} }), {
     ...options, additionalDirectories: () => { throw new Error("Agent 未声明额外目录能力"); },
+    onSessionWorkspace(directories, actualCwd) {
+      assert.equal(actualCwd, cwd);
+      assert.deepEqual(directories, []);
+      checked = true;
+    },
     resume: { sessionId: "prior", requireListed: false },
   });
+  assert.ok(checked);
   assert.deepEqual(JSON.parse(unsupported.text), {
     method: "session/resume", params: { sessionId: "prior", cwd, mcpServers: [] },
   });
@@ -646,9 +676,14 @@ test("ACP 附加目录为空或能力未声明时省略请求字段", async () =
 test("ACP 模型设置探测使用项目额外目录", async () => {
   const cwd = realpathSync(options.cwd);
   const additionalDirectories = [join(dirname(cwd), "shared")];
+  const checked: unknown[] = [];
   const settings = await readToolSettings(workspaceTool({ additionalDirectories: {} }), {
     ...options, cwd, additionalDirectories,
+    onSessionWorkspace(directories, actualCwd) {
+      checked.push({ cwd: actualCwd, additionalDirectories: directories });
+    },
   });
+  assert.deepEqual(checked, [{ cwd, additionalDirectories }]);
   const model = settings.model?.choices[0];
   assert.ok(model);
   assert.deepEqual(JSON.parse(model.label), { method: "session/new", params: { cwd, mcpServers: [], additionalDirectories } });
@@ -1451,7 +1486,7 @@ for await (const line of createInterface({input:process.stdin})) {
     assert.equal(settings.model?.currentValue, "demo");
     assert.deepEqual((await listToolSessions(tool, probeOptions)).sessions, []);
     const call = JSON.parse(readFileSync(log, "utf8"));
-    assert.equal(call.cwd, directory);
+    assert.equal(call.cwd, realpathSync(directory));
     assert.deepEqual(call.args, ["acp", "--patch", "existing.yml", "--patch", call.patch, "--", "inner-option"]);
     assert.equal(existsSync(dirname(call.store)), false);
   } finally {
@@ -1874,6 +1909,7 @@ for (const scanDelay of [100, 5000]) test(`进程扫描失败或超时(${scanDel
       return exec(process.execPath, ["-e", "setTimeout(() => process.exit(1), ${scanDelay})"], options, cb);
     };
     syncBuiltinESMExports();
+    const { standaloneWorkspace } = await import(${JSON.stringify(new URL("./tool-workspace.ts", import.meta.url).href)});
     const { runTool } = await import(${JSON.stringify(new URL("./adapter.ts", import.meta.url).href)});
     const rootDir = mkdtempSync(join(tmpdir(), "windrose-adapter-budget-"));
     const termFile = join(rootDir, "term");
@@ -1904,7 +1940,7 @@ for (const scanDelay of [100, 5000]) test(`进程扫描失败或超时(${scanDel
     }, 10);
     try {
       await runTool({ acpVersion: 1, command: process.execPath, args: ["-e", fixture, termFile] }, {
-        cwd: process.cwd(), prompt: "stop", timeoutMs: 2000,
+        cwd: process.cwd(), workspace: standaloneWorkspace(process.cwd()), prompt: "stop", timeoutMs: 2000,
         signal: abort.signal, onSpawn(value) { pid = value; },
         onVisibleText() { aborted = Date.now(); abort.abort(); },
       });
@@ -2750,6 +2786,18 @@ test("readToolSettings 传入 sessionId 且命中会话当前模型时不建空�
     assert.equal(switched.sessionScoped, undefined);
     assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"),
       ["initialize", "session/options", "session/new", "session/set_config_option", "session/close"]);
+
+    // The first probe may have yielded while the workspace changed.
+    writeFileSync(log, "");
+    let checks = 0;
+    await assert.rejects(readToolSettings(tool, {
+      ...options, sessionId: "s-active", modelId: "m-other",
+      onSessionWorkspace() {
+        if (++checks === 2) throw new Error("目录已变化");
+      },
+    }));
+    assert.equal(checks, 2);
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["initialize", "session/options"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

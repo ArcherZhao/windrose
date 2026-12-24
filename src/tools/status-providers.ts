@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { accessSync, constants, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, resolve } from "node:path";
@@ -8,6 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { hermesSessionDatabase } from "./hermes-sessions.ts";
 import type { ToolCommand } from "./adapter.ts";
 import { toolEnvironment } from "./tool-environment.ts";
+import { requireWorkspace, spawnTool, type ToolWorkspace } from "./tool-workspace.ts";
+import { ToolFailure } from "./tool-failure.ts";
 
 export interface StatusSection {
   title: string;
@@ -98,10 +100,10 @@ function killProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.
   try { process.kill(-child.pid, signal); } catch { /* Already reaped. */ }
 }
 
-async function probe<T>(launch: Launch, cwd: string, env: NodeJS.ProcessEnv, run: (
+async function probe<T>(launch: Launch, workspace: ToolWorkspace, env: NodeJS.ProcessEnv, run: (
   child: ChildProcessWithoutNullStreams, closed: Promise<number | null>,
 ) => Promise<T>): Promise<T> {
-  const child = spawn(launch.command, launch.args, { cwd, env, stdio: "pipe", detached: true });
+  const child = spawnTool(workspace, launch.command, launch.args, { env, stdio: "pipe", detached: true });
   const closed = new Promise<number | null>(done => child.once("close", done));
   const failed = new Promise<never>((_, reject) => {
     child.once("error", reject);
@@ -120,7 +122,9 @@ async function probe<T>(launch: Launch, cwd: string, env: NodeJS.ProcessEnv, run
     });
   });
   try {
-    return await Promise.race([run(child, closed), failed, limit]);
+    const result = await Promise.race([run(child, closed), failed, limit]);
+    workspace.check();
+    return result;
   } finally {
     clearTimeout(timer);
     child.stdin.destroy();
@@ -133,14 +137,19 @@ async function probe<T>(launch: Launch, cwd: string, env: NodeJS.ProcessEnv, run
   }
 }
 
-function stdout(launch: Launch, cwd: string, env: NodeJS.ProcessEnv) {
-  return probe(launch, cwd, env, async (child, closed) => {
+function stdout(launch: Launch, workspace: ToolWorkspace, env: NodeJS.ProcessEnv) {
+  return probe(launch, workspace, env, async (child, closed) => {
     const chunks: Buffer[] = [];
     child.stdout.on("data", chunk => chunks.push(chunk));
     child.stdin.end();
     const code = await closed;
     return { code, output: Buffer.concat(chunks).toString("utf8") };
   });
+}
+
+function sendNativeRequest(child: ChildProcessWithoutNullStreams, workspace: ToolWorkspace, message: Json) {
+  workspace.check();
+  child.stdin.write(JSON.stringify(message) + "\n");
 }
 
 const codexReads = [
@@ -233,23 +242,23 @@ function codexConfig(data: Json): [string, Value | undefined][] {
 
 const codexProject = [codexAccount, codexRateLimits, codexUsage, codexConfig];
 
-async function codexStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
+async function codexStatus(tool: Tool, workspace: ToolWorkspace, env: NodeJS.ProcessEnv) {
   const source = "Codex App Server · 当前配置档";
-  const launch = codexLaunch(tool, cwd, env);
+  const launch = codexLaunch(tool, workspace.cwd, env);
   if (!launch) return [section("Codex 账户与配置", source, [
     ["状态", "当前 ACP 入口或启动覆盖项无法确认同一 App Server 配置档"],
   ], "unsupported")];
 
   const statuses = new Map<number, StatusSection>();
   try {
-    await probe({ ...launch, args: [...launch.args, "app-server", "--listen", "stdio://"] }, cwd, env, async (child) => {
+    await probe({ ...launch, args: [...launch.args, "app-server", "--listen", "stdio://"] }, workspace, env, async (child) => {
       const lines = createInterface({ input: child.stdout });
-      const send = (message: Json) => child.stdin.write(JSON.stringify(message) + "\n");
-      send({
-        id: 0, method: "initialize",
-        params: { clientInfo: { name: "windrose-status", version: "0.1.0" }, capabilities: { experimentalApi: true } },
-      });
+      const send = (message: Json) => sendNativeRequest(child, workspace, message);
       try {
+        send({
+          id: 0, method: "initialize",
+          params: { clientInfo: { name: "windrose-status", version: "0.1.0" }, capabilities: { experimentalApi: true } },
+        });
         for await (const line of lines) {
           let packet: Json;
           try { packet = object(JSON.parse(line)); } catch { continue; }
@@ -257,12 +266,13 @@ async function codexStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
             if (!packet.result) break;
             send({ method: "initialized" });
             for (const { title: _, ...request } of codexReads) {
-              send(request.method === "config/read" ? { ...request, params: { ...request.params, cwd } } : request);
+              send(request.method === "config/read" ? { ...request, params: { ...request.params, cwd: workspace.cwd } } : request);
             }
             continue;
           }
           const index = codexReads.findIndex(request => request.id === packet.id);
           if (index < 0 || statuses.has(index)) continue;
+          workspace.check();
           const title = codexReads[index].title;
           const code = object(packet.error).code;
           const state = packet.error ? code === -32601 ? "unsupported" : code === -32600 ? "unavailable" : "failed" : undefined;
@@ -273,7 +283,10 @@ async function codexStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
         lines.close();
       }
     });
-  } catch { /* Preserve successful reads if another App Server operation times out. */ }
+  } catch (error) {
+    if (error instanceof ToolFailure) throw error;
+    // Preserve successful reads if another App Server operation times out.
+  }
   return codexReads.map(({ title }, index) => statuses.get(index) ?? section(title, source, [], "failed"));
 }
 
@@ -311,10 +324,11 @@ function hermesAccounting(data: Json): [string, Value | undefined][] {
   return metrics;
 }
 
-function hermesHistory(path: string | undefined, cwd: string): StatusSection {
+function hermesHistory(path: string | undefined, workspace: ToolWorkspace): StatusSection {
   const title = "Hermes 项目会话累计用量";
   const source = "Hermes state.db · 同配置档及项目";
   if (!path) return section(title, source, [], "unsupported");
+  workspace.check();
   try {
     const db = new DatabaseSync(path, { readOnly: true, timeout: 250 });
     try {
@@ -329,7 +343,7 @@ function hermesHistory(path: string | undefined, cwd: string): StatusSection {
         WHERE cwd IN (?, ?) AND hidden = 0
           AND (source = 'acp' OR (source = 'local' AND created_source = 'acp'))
           AND (message_count > 0 OR api_call_count > 0)
-      `).get(realpathSync(cwd), cwd) ?? {};
+      `).get(workspace.cwd, workspace.path) ?? {};
       return section(title, source, [
         ["会话记录数", count(row.sessions)],
         ["输入 token", count(row.input)], ["输出 token", count(row.output)],
@@ -346,12 +360,12 @@ function hermesHistory(path: string | undefined, cwd: string): StatusSection {
   }
 }
 
-async function hermesStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
+async function hermesStatus(tool: Tool, workspace: ToolWorkspace, env: NodeJS.ProcessEnv) {
   const account = "Hermes 提供商额度";
   const gateway = "Hermes Gateway";
-  const adapter = executable(tool.command, env, cwd);
+  const adapter = executable(tool.command, env, workspace.cwd);
   const launcher = adapter && basename(adapter) === "hermes-acp" && !tool.args.length
-    ? executable(resolve(dirname(adapter), "hermes"), env, cwd) : undefined;
+    ? executable(resolve(dirname(adapter), "hermes"), env, workspace.cwd) : undefined;
   const database = hermesSessionDatabase(env, tool.args);
   if (!launcher || !database) return [
     section(account, "Hermes CLI", [], "unsupported"), section(gateway, "Hermes CLI", [], "unsupported"),
@@ -360,8 +374,8 @@ async function hermesStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
   const probeEnv = { ...env, HERMES_HOME: home };
   // A named HERMES_HOME already pins the CLI. Pin the root profile explicitly to bypass active_profile.
   const profile = basename(dirname(home)) === "profiles" ? [] : ["--profile", "default"];
-  const reads = await Promise.all([
-    stdout({ command: launcher, args: [...profile, "usage", "--json"] }, cwd, probeEnv).then(({ code, output }) => {
+  const reads = await Promise.allSettled([
+    stdout({ command: launcher, args: [...profile, "usage", "--json"] }, workspace, probeEnv).then(({ code, output }) => {
       if (code === 1) return section(account, "hermes usage --json", [
         ["状态", "当前提供商没有返回可用额度快照"],
       ], "unavailable");
@@ -369,8 +383,11 @@ async function hermesStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
       const result = object(JSON.parse(output));
       return section(account, "hermes usage --json", hermesAccounting(result),
         result.unavailable_reason ? "unavailable" : undefined);
-    }).catch(() => section(account, "hermes usage --json", [], "failed")),
-    stdout({ command: launcher, args: [...profile, "gateway", "status"] }, cwd, probeEnv).then(({ code, output }) => {
+    }).catch(error => {
+      if (error instanceof ToolFailure) throw error;
+      return section(account, "hermes usage --json", [], "failed");
+    }),
+    stdout({ command: launcher, args: [...profile, "gateway", "status"] }, workspace, probeEnv).then(({ code, output }) => {
       if (code !== 0) return section(gateway, "hermes gateway status", [], "failed");
       const lines = output.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
       if (lines.some(line => /^✗ Gateway is not running\s*$/.test(line))) {
@@ -387,9 +404,17 @@ async function hermesStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
         return section(gateway, "hermes gateway status", [["运行状态", "手动运行"]]);
       }
       return section(gateway, "hermes gateway status", [], "unavailable");
-    }).catch(() => section(gateway, "hermes gateway status", [], "failed")),
+    }).catch(error => {
+      if (error instanceof ToolFailure) throw error;
+      return section(gateway, "hermes gateway status", [], "failed");
+    }),
   ]);
-  return [...reads, hermesHistory(database, cwd)];
+  workspace.check();
+  const sections = reads.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+  return workspace.kind === "system" ? sections : [...sections, hermesHistory(database, workspace)];
 }
 
 function deepseekStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
@@ -411,12 +436,16 @@ function deepseekStatus(tool: Tool, cwd: string, env: NodeJS.ProcessEnv) {
   ];
 }
 
-export function readProviderStatus(tool: Tool, cwd: string): Promise<StatusSection[]> {
+export async function readProviderStatus(tool: Tool, workspace: ToolWorkspace): Promise<StatusSection[]> {
+  requireWorkspace(workspace, "any");
   const env = toolEnvironment(tool);
+  let result: StatusSection[];
   switch (tool.id) {
-    case "codex": return codexStatus(tool, cwd, env);
-    case "hermes": return hermesStatus(tool, cwd, env);
-    case "deepseek": return Promise.resolve(deepseekStatus(tool, cwd, env));
-    default: return Promise.resolve([section("工具原生状态", "当前工具适配器", [], "unsupported")]);
+    case "codex": result = await codexStatus(tool, workspace, env); break;
+    case "hermes": result = await hermesStatus(tool, workspace, env); break;
+    case "deepseek": result = deepseekStatus(tool, workspace.cwd, env); break;
+    default: result = [section("工具原生状态", "当前工具适配器", [], "unsupported")];
   }
+  workspace.check();
+  return result;
 }

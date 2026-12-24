@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { initializeMemoryWrites } from "../../memory/write-intent.ts";
+import { initializeMemoryWrites, requestDigest } from "../../memory/write-intent.ts";
 import { activeAssignmentStates } from "../task-history.ts";
 import { occupiedAssignmentStates } from "./dispatch-session-sql.ts";
 
@@ -17,11 +17,37 @@ const createProjectRegistrations = `
   );
 `;
 
+export function assistantProjectIdOccupied(db: DatabaseSync, projectId: string) {
+  return db.prepare(`SELECT 1 FROM project_registrations WHERE id = $id
+    UNION ALL SELECT 1 FROM tasks WHERE project_id = $id
+    UNION ALL SELECT 1 FROM tool_preferences WHERE project_id = $id
+    UNION ALL SELECT 1 FROM recent_composer_settings WHERE project_id = $id
+    UNION ALL SELECT 1 FROM input_images WHERE project_id = $id
+    LIMIT 1`).get({ $id: projectId }) !== undefined;
+}
+
+/** PA tables can be absent until the PA host initializes its records. */
+export function paOriginPredicate(db: DatabaseSync, alias: "a") {
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('pa_actions','pa_task_links')").all()
+    .map(row => row.name));
+  const terms = [`${alias}.pa_action_id IS NOT NULL`, `${alias}.pa_execution_snapshot IS NOT NULL`];
+  if (tables.has("pa_actions")) terms.push(`EXISTS (SELECT 1 FROM pa_actions p WHERE p.assignmentId=${alias}.id)`);
+  if (tables.has("pa_task_links")) {
+    terms.push(`EXISTS (SELECT 1 FROM pa_task_links l WHERE l.assignmentId=${alias}.id AND l.actionId IS NOT NULL)`);
+  }
+  return terms.join(" OR ");
+}
+
 export function initializeSchema(db: DatabaseSync) {
+  // Only the current layout guarantees that every binding names its owner.
+  db.exec("PRAGMA busy_timeout = 3000");
+  const workspace = db.prepare("PRAGMA table_info(assistant_workspace)").all();
+  if (workspace.length && !workspace.some(column => column.name === "project_id" && column.notnull === 1)) {
+    throw new Error("不支持旧版个人助理表。请保留原数据库，使用新的 databasePath 新建独立开发库。");
+  }
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 3000;
 
     CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL,
@@ -42,7 +68,8 @@ export function initializeSchema(db: DatabaseSync) {
       error TEXT, pid INTEGER, started_at TEXT, resolution TEXT, cancelled_at TEXT, execution_session_id TEXT,
       client_submitted_at TEXT, prompt_sent_at TEXT,
       acp_version INTEGER, prompt_session_id TEXT, prompt_message_id TEXT, prompt_accepted_at TEXT,
-      prompt_rejected_code INTEGER, prompt_rejected_reason TEXT
+      prompt_rejected_code INTEGER, prompt_rejected_reason TEXT,
+      pa_action_id TEXT, pa_execution_snapshot TEXT, settlement_kind TEXT
     );
     CREATE TABLE IF NOT EXISTS results (
       id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id),
@@ -91,6 +118,7 @@ export function initializeSchema(db: DatabaseSync) {
       resume_from_assignment_id TEXT REFERENCES assignments(id),
       fork_from_assignment_id TEXT REFERENCES assignments(id),
       fork_delivered_from_assignment_id TEXT REFERENCES assignments(id),
+      steer_workspace TEXT,
       session_id TEXT
     );
     CREATE INDEX IF NOT EXISTS assignment_sessions_lookup ON assignment_sessions(session_id, scope)
@@ -133,6 +161,12 @@ export function initializeSchema(db: DatabaseSync) {
       PRIMARY KEY (project_id, tool_id)
     );
     ${createProjectRegistrations}
+    CREATE TABLE IF NOT EXISTS assistant_workspace (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      cwd TEXT, directory_identity TEXT,
+      project_id TEXT NOT NULL,
+      CHECK ((cwd IS NULL) = (directory_identity IS NULL))
+    );
     CREATE TABLE IF NOT EXISTS input_images (
       id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
       name TEXT NOT NULL, mime_type TEXT NOT NULL, byte_length INTEGER NOT NULL,
@@ -313,6 +347,9 @@ export function initializeSchema(db: DatabaseSync) {
     if (!sessions.some(column => column.name === "fork_cursor_id")) {
       db.exec("ALTER TABLE assignment_sessions ADD COLUMN fork_cursor_id TEXT");
     }
+    if (!sessions.some(column => column.name === "steer_workspace")) {
+      db.exec("ALTER TABLE assignment_sessions ADD COLUMN steer_workspace TEXT");
+    }
     db.exec(`
       CREATE INDEX IF NOT EXISTS assignment_sessions_fork_source ON assignment_sessions(fork_from_assignment_id)
         WHERE fork_from_assignment_id IS NOT NULL;
@@ -340,11 +377,33 @@ export function initializeSchema(db: DatabaseSync) {
     for (const [name, type] of [
       ["acp_version", "INTEGER"], ["prompt_session_id", "TEXT"], ["prompt_message_id", "TEXT"],
       ["prompt_accepted_at", "TEXT"], ["prompt_rejected_code", "INTEGER"], ["prompt_rejected_reason", "TEXT"],
+      ["pa_action_id", "TEXT"], ["pa_execution_snapshot", "TEXT"],
     ]) {
       if (!assignments.some(column => column.name === name)) {
         db.exec(`ALTER TABLE assignments ADD COLUMN ${name} ${type}`);
       }
     }
+    if (!assignments.some(column => column.name === "settlement_kind")) {
+      db.exec("ALTER TABLE assignments ADD COLUMN settlement_kind TEXT");
+      // Prior releases stored the operator's note for both stop and background
+      // retention. Use a matching command receipt to recover the distinction.
+      const receipts = db.prepare("SELECT 1 FROM command_receipts WHERE actor='owner' AND digest=? AND status=200");
+      const update = db.prepare("UPDATE assignments SET settlement_kind=? WHERE id=?");
+      for (const row of db.prepare(`SELECT id, resolution
+        FROM assignments WHERE resolution IS NOT NULL AND state IN ('succeeded','failed','interrupted')`).all()) {
+        const note = String(row.resolution);
+        const path = "/api/assignments/" + encodeURIComponent(String(row.id)) + "/confirm-stopped";
+        const kind = !note ? "automatic_check" :
+          receipts.get(requestDigest(path, { keepRunning: true, note })) ? "background_retained" :
+          receipts.get(requestDigest(path, { confirmedStopped: true, note })) ? "manual_stop" : "legacy_unverified";
+        update.run(kind, row.id);
+      }
+    }
+    // Include legacy rows whose forward marker was lost but whose reverse PA
+    // association still proves origin, including logically deleted tasks.
+    db.exec(`UPDATE assignments AS a SET state='needs_check'
+      WHERE state='succeeded' AND settlement_kind IN ('background_retained','legacy_unverified')
+        AND (${paOriginPredicate(db, "a")})`);
     if (!assignments.some(column => column.name === "execution_session_id")) {
       db.exec("ALTER TABLE assignments ADD COLUMN execution_session_id TEXT");
     }
@@ -352,6 +411,8 @@ export function initializeSchema(db: DatabaseSync) {
       WHERE state IN (${occupiedAssignmentStates});
       CREATE INDEX IF NOT EXISTS assignments_failed_execution_session ON assignments(tool_id, execution_session_id)
       WHERE state IN ('failed', 'interrupted') AND execution_session_id IS NOT NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS assignments_pa_action ON assignments(pa_action_id)
+      WHERE pa_action_id IS NOT NULL;
       DROP INDEX IF EXISTS assignments_dispatch_occupants`);
     db.exec("DROP INDEX IF EXISTS one_workstation_slot");
     if (!assignments.some(column => column.name === "cancelled_at")) {

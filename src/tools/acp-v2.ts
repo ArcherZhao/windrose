@@ -477,15 +477,21 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
     switch (method) {
       case "initialize": {
         const v1 = record(params.clientCapabilities) ? params.clientCapabilities : {};
+        const capabilities: acp.ClientCapabilities = {
+          ...(record(v1.elicitation) && v1.elicitation.form != null ? { elicitation: { form: {} } } : {}),
+          ...(record(v1.auth) && v1.auth.terminal ? { auth: { terminal: {} } } : {}),
+        };
         const initialized = await agent.request(acp.methods.agent.initialize, {
           protocolVersion: 2, info: { name: "windrose", version: "0.1.0" },
-          capabilities: record(v1.elicitation) && v1.elicitation.form != null ? { elicitation: { form: {} } } : {},
+          capabilities,
         });
         caps = initialized.capabilities;
         codex = isSupportedCodex(initialized.info.name, initialized.info.version);
         return { protocolVersion: 2, agentInfo: initialized.info,
           agentCapabilities: v2Capabilities(caps), authMethods: initialized.authMethods ?? [], _meta: initialized._meta };
       }
+      case "authenticate": return agent.request(acp.methods.agent.auth.login, { methodId: String(params.methodId ?? "") }, opts);
+      case "logout": return agent.request(acp.methods.agent.auth.logout, {}, opts);
       case "auth/status": return agent.request(acp.methods.agent.auth.status, {}, opts);
       case "quota/status": return agent.request(acp.methods.agent.quota.status, {}, opts);
     }

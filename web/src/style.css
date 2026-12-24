@@ -256,6 +256,7 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   border-radius: var(--radius-xs);
   opacity: .8;
 }
+.group-heading .group-new-task { flex: none; margin-left: auto; padding: 2px; }
 .sidebar-pinned-tasks > .group-heading::before { content: none; }
 .sidebar-scroll nav > .muted { margin: 8px 8px; }
 .sidebar-workstation { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
@@ -1473,7 +1474,12 @@ select:where(:not([multiple], [size])):dir(rtl) {
   border-radius: var(--radius-lg);
 }
 .tool-card h2 { font-size: var(--font-base); }
-#tool-dispatch-preferences { scroll-margin-block-start: 16px; }
+#tool-auth, #tool-dispatch-preferences { scroll-margin-block-start: 16px; }
+.tool-auth-methods { display: grid; gap: 8px; }
+.tool-auth-method { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+.tool-auth-method-meta { min-width: 0; display: grid; gap: 2px; }
+.tool-auth-command { display: block; margin-top: 2px; padding: 4px 8px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); font-size: var(--font-xs); overflow-wrap: anywhere; }
+.tool-auth-confirm { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--raised); }
 .tool-card-heading, .tool-recent-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .tool-section-status {
   flex: none;

@@ -1,3 +1,7 @@
+import { readPaConfig } from "../pa/config.ts";
+import { configurePrivateEnvironmentKeys } from "../tools/tool-environment.ts";
+import { PersonalAgent } from "./pa-service.ts";
+import { registerPaRoutes } from "./routes/pa.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
@@ -5,9 +9,11 @@ import { readFile, realpath, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
+import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { setImmediate as yieldToRequests, setTimeout as sleep } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
+import { serviceConfigPath } from "../config-path.ts";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
   isSourceRange, normalizeExternalHandoff, type ExternalHandoff } from "../handoff.ts";
 import { allowsReviewProject, effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
@@ -18,7 +24,6 @@ import { checkProjectIdentity, checkTrajectoryProject, getProjectIdentity, isUui
 import { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions, ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
 import { MemoryWriteService } from "../memory/write-service.ts";
-import { serviceConfigPath } from "../config-path.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { composerSettingsMediaType, instructionPartsMediaType, projectFilePaths, sameFileReferenceBinding,
   type FileReferenceBinding } from "../instruction-parts.ts";
@@ -26,7 +31,8 @@ import { FileReferenceBindingChanged, identifyFileReferenceDirectory, ProjectFil
   type FileReferenceInput } from "../project-file-references.ts";
 import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
   validRemotePort } from "../remote-config.ts";
-import { listToolSessions, readToolHandshake, readToolSettings, runTool, type AvailableCommandSummary } from "../tools/adapter.ts";
+import { listToolSessions, readToolHandshake, readToolSettings, runTool, runToolAgentAuth, type AvailableCommandSummary } from "../tools/adapter.ts";
+import { runToolTerminalAuth, type AcpAuthMethod, type ToolAuthCapability } from "../tools/acp-auth.ts";
 import {
   authStatusSection, quotaStatusSection, summarizeAcpAccount,
   type AcpAccountSummary, type AcpAuthStatus, type AcpQuotaStatus,
@@ -35,12 +41,14 @@ import {
   isAllowedCollaborationModeValue, isAllowedDispatchMode, sessionOptionLabels, settingLimit, type DispatchSettings,
 } from "../tools/session-settings.ts";
 import { sessionCursorLimit } from "../tools/session-list-cursor.ts";
+import { workspaceKey, type ToolWorkspace } from "../tools/tool-workspace.ts";
+import { ToolFailure } from "../tools/tool-failure.ts";
 import { readProviderStatus, type StatusSection } from "../tools/status-providers.ts";
 import type { ApprovalDecision } from "../tools/approval.ts";
 import { validateElicitationContent, type ElicitationDecision } from "../tools/elicitation.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles } from "./project-files.ts";
-import { projectDirectorySettings, projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
+import { projectDirectoriesKey, projectDirectoryBinding, projectDirectorySettings, projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
 import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
@@ -71,8 +79,9 @@ import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
 import {
   announceLocalApprovalCode, createLocalApprovalGate, localApprovalHeader, systemLocalApprovalDialog,
-  type LocalApprovalDialog,
+  type LocalApprovalDialog, type LocalApprovalScope,
 } from "./local-approval.ts";
+import { createToolAuthRuntime } from "./tool-auth.ts";
 import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
 
 export { loadConfig, type ServiceConfig } from "./service-config.ts";
@@ -83,13 +92,14 @@ const taskSidebarLimit = 50;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type ToolStatusSnapshot = {
   checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number;
-  accountSummary?: AcpAccountSummary;
+  accountSummary?: AcpAccountSummary; auth?: ToolAuthCapability;
 };
 type HandshakeSnapshot = {
   section: StatusSection; imagePrompt?: boolean; sessionList?: boolean; sessionFork?: boolean; sessionResume?: boolean;
   additionalDirectories?: boolean; sessionOptions?: boolean; authStatus?: boolean; quotaStatus?: boolean; steering?: boolean;
   accountStatusChecked?: boolean; accountSeq?: number; auth?: AcpAuthStatus; quota?: AcpQuotaStatus;
   accountSections?: StatusSection[]; accountSummary?: AcpAccountSummary;
+  authMethodList?: AcpAuthMethod[]; canLogout?: boolean; authCapability?: ToolAuthCapability;
 };
 type ObservedAccountSnapshot = {
   auth?: AcpAuthStatus;
@@ -244,6 +254,14 @@ function readSettings(input: Record<string, unknown>, toolId?: string, allowPlan
   return settings;
 }
 
+function readDispatchTargetKind(value: unknown) {
+  const kind = value === undefined ? "project" : value;
+  if (kind !== "project" && kind !== "assistant") {
+    throw new RequestError(400, "无效的派发目标类型", "DISPATCH_REJECTED");
+  }
+  return kind;
+}
+
 function readPreferences(input: Record<string, unknown>): ToolPreferences {
   if (input.sessionOptions != null) throw new RequestError(400, "额外会话选项请随派发设置");
   const { modelId, reasoningEffort } = readSettings(input);
@@ -354,8 +372,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
   pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
   execute?: typeof runTool;
+  /** Test override. Production and dev always use separate, fixed paths. */
+  assistantCwd?: string | false;
   projectDirectoryPlatform?: NodeJS.Platform;
   readHandshake?: typeof readToolHandshake;
+  readSettings?: typeof readToolSettings;
+  runAgentAuth?: typeof runToolAgentAuth;
+  runTerminalAuth?: typeof runToolTerminalAuth;
+  toolAuthTimeouts?: { loginMs?: number; logoutMs?: number };
   openReader?: typeof import("../tools/adapter.ts").openSessionReader;
   sendPush?: PushTransport;
   onFatal?: () => void;
@@ -367,10 +391,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const dev = options.dev;
   const databasePath = resolveDatabasePath(dev?.databasePath ?? inputConfig.databasePath);
   const memoryConfig = readMemoryConfig(inputConfig.memory, process.cwd());
+  const paConfig = readPaConfig(inputConfig.personalAgent, inputConfig.tools);
+  configurePrivateEnvironmentKeys([memoryConfig.dreaming.apiKeyEnv,paConfig.apiKeyEnv]);
   const config = {
     ...inputConfig,
     tools: inputConfig.tools.map(tool => ({
-      ...tool, privateEnvKeys: [...(tool.privateEnvKeys ?? []), memoryConfig.dreaming.apiKeyEnv],
+      ...tool, privateEnvKeys: [...(tool.privateEnvKeys ?? []), memoryConfig.dreaming.apiKeyEnv, paConfig.apiKeyEnv],
     })),
   };
   const effectiveMemory = effectiveMemoryConfig(memoryConfig, databasePath, Boolean(dev));
@@ -457,11 +483,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const vapidSubject = pushSubject(config, configuredRemote?.origin);
   const fallbackVapidSubject = config.pushVapidSubject === undefined ? undefined : vapidSubject;
   const initialVapidSubject = options.resumePairing ? fallbackVapidSubject : vapidSubject;
+  const privatePaths = [...databaseFiles, ...remoteFiles, ...(remoteStateDirectory ? [remoteStateDirectory] : []),
+    ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])];
   function openMemory(store: Store, recover = false) {
     return new MemoryService(effectiveMemory, store, {
-      privatePaths: [...databaseFiles, ...remoteFiles, ...(remoteStateDirectory ? [remoteStateDirectory] : []),
-        ...(config.remoteWorkstations ? [config.remoteWorkstations.credentialsFile] : [])],
-      projects: () => projects.list().filter(project => !project.archived),
+      privatePaths,
+      projects: () => projects.listDispatchTargets().filter(project => !project.archived),
       onError: error => app.log.warn({ err: error }, "无法更新任务工作记忆"),
       recover,
     });
@@ -478,7 +505,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   try {
     openedStore = new Store(databasePath, initialVapidSubject !== undefined, options.resumePairing);
-    projects = new ProjectCatalog(config.projects, openedStore, options.projectDirectoryPlatform);
+    const protectedPaths = new Set([...privatePaths, serviceConfigPath()]);
+    for (const memory of privateMemoryConfigs) {
+      if (memory.root !== effectiveMemory.root) protectedPaths.add(memory.root);
+      if (memory.indexDatabasePath !== ":memory:") protectedPaths.add(memory.indexDatabasePath);
+      protectedPaths.add(memory.backupsPath);
+    }
+    projects = new ProjectCatalog(config.projects, openedStore, options.projectDirectoryPlatform,
+      options.assistantCwd === false ? undefined : {
+        cwd: options.assistantCwd ?? resolve(homedir(), ".windrose", dev ? "assistant.dev" : "assistant"),
+        memoryRoot: effectiveMemory.root,
+        privatePaths: [...protectedPaths],
+      });
+    if (projects.assistantConflict) console.warn("个人助理未启用，无法确认其保留 ID 及记忆目录可用");
     const store = openedStore;
     const identity = store.memoryIdentity();
     function projectIdentity(project: Project) {
@@ -517,12 +556,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
           memoryConfig.root === readMemoryConfig(undefined, process.cwd()).root),
         dreaming: effectiveMemory.dreaming, isIdle: () => memoryIdle(),
         project: key => {
-          for (const project of projects.list()) {
+          for (const project of projects.listDispatchTargets()) {
             const match = projectIdentity(project);
             if (match?.key === key) return match;
           }
         },
-        legacyMigrationProject: id => projectIdentity(projects.requireActive(id)),
+        legacyMigrationProject: id => id === projects.assistant()?.id ? undefined : projectIdentity(projects.requireActive(id)),
         taste: {
           candidates: (cutoff, allowedIds) => store.memoryTrajectoryCandidates(cutoff,
             projects.list().filter(project => !project.archived && allowsReviewProject(allowedIds, project.id)).map(project => project.id)),
@@ -562,6 +601,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
           const delivered = store.memoryDeliveryEvidence(afterRevision);
           if (!delivered.length) return [];
           const used = new Set(delivered.map(item => item.projectId));
+          // Only ordinary projects are eligible. Keep skipped revisions so the Dreamer cursor advances.
           const candidates = new Map(projects.list().filter(project => !project.archived && used.has(project.id))
             .map(project => [project.id, { name: project.name, identity: verifiedProjectIdentity(project) }]));
           return delivered.map(({ revision, projectId, resultId, text, files, projectIdentity: deliveredProject }) => {
@@ -584,12 +624,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   const store = openedStore;
   const remoteApprovalEnabled = () => Boolean(activeRemote?.listener.listening && config.remoteToolApprovals === true);
-  const localApproval = config.localToolApprovals === true ? createLocalApprovalGate({
-    dialog: options.localApproval?.dialog === null ? undefined : options.localApproval?.dialog ?? systemLocalApprovalDialog(),
-    announce: options.localApproval?.announce ?? announceLocalApprovalCode,
+  const localToolApprovalsEnabled = config.localToolApprovals === true;
+  const localToolAuthEnabled = config.localToolAuth ?? localToolApprovalsEnabled;
+  const localGateScope: LocalApprovalScope = localToolApprovalsEnabled && localToolAuthEnabled
+    ? "both" : localToolAuthEnabled ? "auth" : "approval";
+  const localGate = (localToolApprovalsEnabled || localToolAuthEnabled) ? createLocalApprovalGate({
+    dialog: options.localApproval?.dialog === null
+      ? undefined : options.localApproval?.dialog ?? systemLocalApprovalDialog(process.platform, process.env, localGateScope),
+    announce: options.localApproval?.announce ?? ((code, expiresAt) => announceLocalApprovalCode(code, expiresAt, localGateScope)),
   }) : undefined;
-  // Tools wait for a decision when either entry can answer; otherwise requests are cancelled at once.
-  const approvalEnabled = () => remoteApprovalEnabled() || localApproval !== undefined;
+  // Tools wait for a decision when either approval entry can answer; localToolAuth alone never enables approvals.
+  const approvalEnabled = () => remoteApprovalEnabled() || localToolApprovalsEnabled;
+  const authEpochs = new Map<string, number>();
+  const toolAuthEpoch = (toolId: string) => authEpochs.get(toolId) ?? 0;
   const push = createPushService(store.push, initialVapidSubject, pushTransport,
     false);
   const execute = options.execute ?? runTool;
@@ -616,7 +663,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const reviews = createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable: available,
     isPrivatePath: isPrivateWorkstationFile,
     supportsAdditionalDirectories: async (tool, project) => {
-      const snapshot = await toolHandshake(tool, project.cwd, project.id);
+      const snapshot = await projectHandshake(tool, project.id);
       if (snapshot.section.state !== "available") throw new RequestError(422, "无法确认审稿工具的额外目录能力，请重试");
       return snapshot.additionalDirectories === true;
     },
@@ -624,7 +671,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
   let accountObservationSeq = 0;
 
-  function recordObservedAccount(toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus },
+  function recordObservedAccount(toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus; preserveQuota?: boolean },
     source: "probe" | "update", fixedSeq?: number) {
     const previous = observedAccountCache.get(toolId) ?? {};
     const now = new Date().toISOString();
@@ -636,7 +683,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       next.authCheckedAt = now;
       next.authSeq = seq;
       changed = true;
-      if (update.auth.state === "unauthenticated" && (source === "update" || (previous.quotaSeq ?? 0) <= seq)) {
+      if (!update.preserveQuota && update.auth.state === "unauthenticated" && (source === "update" || (previous.quotaSeq ?? 0) <= seq)) {
         next.quota = { pools: [] };
         next.quotaCheckedAt = now;
         next.quotaSeq = seq;
@@ -650,6 +697,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     if (changed) cacheToolSnapshot(observedAccountCache, toolId, next);
     return seq;
+  }
+
+  function invalidateToolAccountCaches(toolId: string) {
+    authEpochs.set(toolId, toolAuthEpoch(toolId) + 1);
+    for (const key of [...handshakeSnapshots.keys()]) {
+      try {
+        if (JSON.parse(key)[0] === toolId) handshakeSnapshots.delete(key);
+      } catch { /* Ignore non-JSON keys. */ }
+    }
+    for (const key of [...settingsSnapshots.keys()]) {
+      try {
+        if (JSON.parse(key)[1] === toolId) settingsSnapshots.delete(key);
+      } catch { /* Ignore non-JSON keys. */ }
+    }
   }
 
   function mergedToolAccount(toolId: string, local?: HandshakeSnapshot): {
@@ -726,26 +787,68 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return alerts;
   }
 
+  const pa = new PersonalAgent({config,store,projects,requireTool,approvalEnabled,log:app.log,
+    schedule: () => schedule()},paConfig);
+  let toolAuth!: ReturnType<typeof createToolAuthRuntime>;
   const dispatch = createDispatchRuntime({
+    validatePaAssignment: (assignment,action) => pa.validateAssignment(assignment,action),
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing,
     // With local approvals, a closed remote entry no longer leaves requests unanswerable.
-    isRemoteClosing: () => !localApproval && !activeRemote?.listener.listening,
+    isRemoteClosing: () => !localToolApprovalsEnabled && !activeRemote?.listener.listening,
     notifyTaskEvent, stopAfterStorageFailure,
-    onToolCommands: (projectId, toolId, commands) => {
-      cacheToolSnapshot(toolCommandsCache, JSON.stringify([projectId, toolId]), commands);
+    blockedToolIds: () => toolAuth.activeToolIds(),
+    onToolCommands: (projectId, workspace, toolId, commands) => {
+      const project = projects.requireActive(projectId);
+      cacheToolSnapshot(toolCommandsCache, JSON.stringify([workspace.key, toolId, projectDirectoriesKey(project)]), commands);
     },
     onToolAccountStatus: (toolId, update) => {
       recordObservedAccount(toolId, update, "update");
     },
+    onToolAuthFailed: toolId => {
+      invalidateToolAccountCaches(toolId);
+    },
     onSettled: (taskId, unconfirmed) => {
+      pa.wake();
       memory?.scheduleTask(taskId);
       memoryWriter?.noteDispatchActivity();
       if (unconfirmed) executionRecovery.wake(true);
     },
   });
   const { assignments: live, schedule } = dispatch;
+  toolAuth = createToolAuthRuntime({
+    isClosing: () => closing,
+    hasBusyDispatch: toolId => [...live.values()].some(item => item.toolId === toolId) || store.hasPendingAssignmentsForTool(toolId),
+    resolveCapabilities: async (tool, workspace) => {
+      const snap = await toolHandshake(tool, workspace, false, false);
+      // A busy or failed probe says nothing about the tool's auth methods.
+      if (snap.section.state !== "available") {
+        throw new RequestError(503, "暂时无法读取工具的认证能力，请稍后重试", "TOOL_AUTH_CAPABILITIES_UNAVAILABLE");
+      }
+      return {
+        methods: snap.authMethodList ?? [],
+        canLogout: snap.canLogout === true,
+        hasAuthStatus: snap.authStatus === true,
+      };
+    },
+    onAccountChanged: (toolId, update) => {
+      invalidateToolAccountCaches(toolId);
+      // Drop any previous account's observed auth/quota before recording the new account state.
+      observedAccountCache.delete(toolId);
+      if (update.auth || update.quota) {
+        recordObservedAccount(toolId, { auth: update.auth, quota: update.quota }, "update");
+      } else if (update.loggedOut && update.hasAuthStatus) {
+        recordObservedAccount(toolId, { auth: { state: "unauthenticated", accounts: [] } }, "update");
+      }
+    },
+    onFinished: () => { schedule(); },
+    readHandshake: options.readHandshake,
+    runAgentAuth: options.runAgentAuth,
+    runTerminalAuth: options.runTerminalAuth,
+    loginTimeoutMs: options.toolAuthTimeouts?.loginMs,
+    logoutTimeoutMs: options.toolAuthTimeouts?.logoutMs,
+  });
   const executionRecovery = createExecutionRecovery(store, taskId => {
     notifyTaskEvent(taskId);
     memory?.scheduleTask(taskId);
@@ -754,29 +857,49 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }, () => closing);
   memoryIdle = () => Boolean(memory) && recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
 
-  const handshakeKey = (toolId: string, cwd: string, projectId?: string) => JSON.stringify([toolId, projectId, cwd]);
+  const handshakeKey = (toolId: string, cwd: string, projectId?: string) => {
+    const binding = projectDirectoryBinding(cwd);
+    return JSON.stringify([toolId, binding && workspaceKey(projectId ?? "", binding)]);
+  };
 
-  function toolHandshake(tool: Tool, cwd: string, projectId?: string, refresh = false,
+  const handshakeSection: StatusSection = { title: "工具握手", source: "ACP initialize", state: "unavailable", metrics: [] };
+  function failedHandshake(): HandshakeSnapshot {
+    return { section: { ...handshakeSection, state: "failed", checkedAt: new Date().toISOString() } };
+  }
+
+  function projectHandshake(tool: Tool, projectId: string, refresh = false): Promise<HandshakeSnapshot> {
+    try { return toolHandshake(tool, projects.toolWorkspace(projectId), refresh); }
+    catch (error) {
+      if (!(error instanceof ToolFailure || error instanceof RequestError)) throw error;
+      return Promise.resolve(failedHandshake());
+    }
+  }
+
+  function toolHandshake(tool: Tool, workspace: ToolWorkspace, refresh = false,
     includeAccountStatus = false): Promise<HandshakeSnapshot> {
-    const key = handshakeKey(tool.id, cwd, projectId);
-    const probeKey = includeAccountStatus ? `${key}:account` : key;
-    const ongoing = handshakeProbes.get(probeKey) ?? (!includeAccountStatus ? handshakeProbes.get(`${key}:account`) : undefined);
-    if (ongoing) return ongoing;
+    workspace.check();
+    const key = JSON.stringify([tool.id, workspace.key]);
+    // A probe started before an auth change must not answer for the new account.
+    const startedEpoch = toolAuthEpoch(tool.id);
+    const probeKey = `${startedEpoch}:${includeAccountStatus ? `${key}:account` : key}`;
+    const accountProbeKey = `${startedEpoch}:${key}:account`;
+    const ongoing = handshakeProbes.get(probeKey) ?? (!includeAccountStatus ? handshakeProbes.get(accountProbeKey) : undefined);
+    if (ongoing) return ongoing.then(result => {
+      try { workspace.check(); return result; } catch { return failedHandshake(); }
+    });
     const cached = handshakeSnapshots.get(key);
     if (!refresh && cached && cached.expiresAt > Date.now() && (!includeAccountStatus || cached.snapshot.accountStatusChecked)) {
       return Promise.resolve(cached.snapshot);
     }
-    const handshake: StatusSection = { title: "工具握手", source: "ACP initialize", state: "unavailable", metrics: [] };
-    const failed = (): HandshakeSnapshot => ({
-      section: { ...handshake, state: "failed", checkedAt: new Date().toISOString() },
-    });
-    if (handshakeProbes.size >= 4) return Promise.resolve(failed());
+    if (handshakeProbes.size >= 4) return Promise.resolve(failedHandshake());
     const probeStartedSeq = includeAccountStatus ? ++accountObservationSeq : undefined;
     const probe = (options.readHandshake ?? readToolHandshake)(tool, {
-      toolId: tool.id, cwd, timeoutMs: Math.min(config.timeoutMs, 8000), ...(includeAccountStatus ? { includeAccountStatus: true } : {}),
+      toolId: tool.id, cwd: workspace.path, workspace, timeoutMs: Math.min(config.timeoutMs, 8000), ...(includeAccountStatus ? { includeAccountStatus: true } : {}),
     }).then(result => {
+      workspace.check();
       const now = Date.now();
-      const accountSeq = includeAccountStatus && (result.auth || result.quota)
+      const staleEpoch = startedEpoch !== toolAuthEpoch(tool.id);
+      const accountSeq = !staleEpoch && includeAccountStatus && (result.auth || result.quota)
         ? recordObservedAccount(tool.id, { auth: result.auth, quota: result.quota }, "probe", probeStartedSeq)
         : probeStartedSeq;
       const snapshot: HandshakeSnapshot = {
@@ -784,13 +907,16 @@ export function createApp(inputConfig: ServiceConfig, options: {
         sessionList: result.sessionList, additionalDirectories: result.additionalDirectories,
         sessionOptions: result.sessionOptions, authStatus: result.authStatus, quotaStatus: result.quotaStatus,
         steering: result.steering,
+        ...(result.authMethodList ? { authMethodList: result.authMethodList } : {}),
+        ...(result.canLogout !== undefined ? { canLogout: result.canLogout } : {}),
+        ...(result.authCapability ? { authCapability: result.authCapability } : {}),
         ...(includeAccountStatus ? { accountStatusChecked: true } : {}),
         ...(accountSeq !== undefined ? { accountSeq } : {}),
         ...(result.auth ? { auth: result.auth } : {}),
         ...(result.quota ? { quota: result.quota } : {}),
         ...(result.accountSections ? { accountSections: result.accountSections } : {}),
         ...(result.accountSummary ? { accountSummary: result.accountSummary } : {}),
-        section: { ...handshake, state: "available", checkedAt: new Date(now).toISOString(), metrics: [
+        section: { ...handshakeSection, state: "available", checkedAt: new Date(now).toISOString(), metrics: [
           ...(result.version ? [{ label: "适配器版本", value: result.version }] : []),
           { label: "ACP 版本", value: String(result.protocolVersion) },
           { label: "认证入口数", value: String(result.authMethods) },
@@ -806,14 +932,16 @@ export function createApp(inputConfig: ServiceConfig, options: {
           { label: "图像输入", value: result.imagePrompt ? "支持" : "未声明" },
         ] },
       };
-      cacheToolSnapshot(handshakeSnapshots, key, { expiresAt: now + toolStatusTtlMs, snapshot });
+      if (!staleEpoch) {
+        cacheToolSnapshot(handshakeSnapshots, key, { expiresAt: now + toolStatusTtlMs, snapshot });
+      }
       cacheToolSnapshot(resumeCapabilities, key, {
         supported: result.sessionResume, expiresAt: now + toolStatusTtlMs, retryAt: now + toolStatusTtlMs,
       });
       return snapshot;
-    }, () => {
-      handshakeSnapshots.delete(key);
-      return failed();
+    }).catch(() => {
+      if (startedEpoch === toolAuthEpoch(tool.id)) handshakeSnapshots.delete(key);
+      return failedHandshake();
     }).finally(() => handshakeProbes.delete(probeKey));
     handshakeProbes.set(probeKey, probe);
     return probe;
@@ -841,7 +969,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
     for (const socket of generation.sockets) socket.destroy();
     // Local pages can still answer pending requests after the remote entry closes.
-    if (!localApproval) dispatch.cancelApprovals();
+    if (!localToolApprovalsEnabled) dispatch.cancelApprovals();
     void readers.closeFor(generation);
     push.setOptions(fallbackVapidSubject, false);
     return closingRemote;
@@ -1079,10 +1207,37 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   function canApprove(request: FastifyRequest) {
     if (remoteRequests.has(request.raw)) return canApproveRemotely(request);
-    return Boolean(localApproval?.valid(localApprovalToken(request)));
+    return localToolApprovalsEnabled && Boolean(localGate?.valid(localApprovalToken(request)));
   }
   function isLocalRequest(request: FastifyRequest) {
     return !remoteRequests.has(request.raw);
+  }
+  function toolAuthCapabilityFor(request: FastifyRequest): {
+    enabled: boolean;
+    reason?: "local_only" | "local_disabled" | "local_unlock_required";
+  } {
+    if (!isLocalRequest(request)) return { enabled: false, reason: "local_only" };
+    if (!localToolAuthEnabled) return { enabled: false, reason: "local_disabled" };
+    if (!localGate?.valid(localApprovalToken(request))) return { enabled: false, reason: "local_unlock_required" };
+    return { enabled: true };
+  }
+  function requireLocalToolAuth(request: FastifyRequest, requireExpectedWorkstation = false) {
+    requireTrustedRead(request);
+    if (!isLocalRequest(request)) {
+      throw new RequestError(403, "工具认证仅支持在工作机本机操作", "TOOL_AUTH_LOCAL_ONLY");
+    }
+    if (!localToolAuthEnabled) {
+      throw new RequestError(403, "工作机未开启本机工具认证，请在配置中设置 localToolAuth: true（或 localToolApprovals: true）", "LOCAL_TOOL_AUTH_DISABLED");
+    }
+    if (!localGate?.valid(localApprovalToken(request))) {
+      throw new RequestError(403, "请先通过本机确认码授权此页面后再操作工具认证", "LOCAL_APPROVAL_REQUIRED");
+    }
+    if (requireExpectedWorkstation) {
+      const expected = request.headers[expectedWorkstationHeader];
+      if (typeof expected !== "string" || !isUuid4(expected)) {
+        throw new RequestError(400, "缺少有效的预期工作机 UUID");
+      }
+    }
   }
   function canWriteMemoryRemotely(request: FastifyRequest) {
     return isLocalRequest(request) || memoryConfig.remoteWrites;
@@ -1232,7 +1387,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return config.tools.flatMap(tool => {
       const key = handshakeKey(tool.id, project.cwd, project.id);
       const known = resumeCapabilities.get(key);
-      const ongoing = handshakeProbes.get(key);
+      const epoch = toolAuthEpoch(tool.id);
+      const ongoing = handshakeProbes.get(`${epoch}:${key}`) ?? handshakeProbes.get(`${epoch}:${key}:account`);
       if (known?.supported !== false || (!ongoing && known.expiresAt > now) ||
         !available(tool) || !store.hasDeliveredSession(taskId, tool.id)) return [];
       return [{ tool, known, ongoing }];
@@ -1246,7 +1402,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (known.retryAt > now) return [];
       // Keep a previous denial while the tool cannot be queried. Retry on a later active task poll.
       known.retryAt = now + toolStatusTtlMs;
-      return [toolHandshake(tool, project.cwd, project.id, true)];
+      return [projectHandshake(tool, project.id, true)];
     });
     if (probes.length) return Promise.all(probes);
   }
@@ -1283,15 +1439,54 @@ export function createApp(inputConfig: ServiceConfig, options: {
     openReader: options.openReader, timeoutMs: Math.min(14_000, config.timeoutMs),
   });
 
+  registerPaRoutes(app,pa,request => {
+    if (remoteRequests.has(request.raw)) throw new RequestError(404,"未找到入口");
+    requireTrustedRead(request);
+    if (request.headers.origin && request.headers.origin !== "http://" + request.headers.host) {
+      throw new RequestError(403,"请求来源不受信任");
+    }
+  });
+
   app.get("/api/bootstrap", async request => {
     const now = Date.now();
     const queue = store.queueSummary();
-    const entries = projects.list();
+    const targets = projects.listDispatchTargets();
+    const entries = targets.filter(project => project.kind !== "assistant");
+    const assistant = targets.find(project => project.kind === "assistant");
+    const hasImageCapabilities = handshakeSnapshots.values().some(entry =>
+      entry.expiresAt > now && entry.snapshot.imagePrompt !== undefined);
+    const imageCapabilities = !hasImageCapabilities ? [] : targets.flatMap(project => {
+      if (project.archived || (project.kind === "assistant" && !project.directoryIdentity)) return [];
+      const binding = projectDirectoryBinding(project.cwd);
+      if (!binding) return [];
+      const key = workspaceKey(project.id, binding);
+      const cachedEntries = config.tools.flatMap(tool => {
+        const cached = handshakeSnapshots.get(JSON.stringify([tool.id, key]));
+        return cached && cached.expiresAt > now && cached.snapshot.imagePrompt !== undefined ? [[tool.id, cached] as const] : [];
+      });
+      if (!cachedEntries.length) return [];
+      try { projects.requireActive(project.id); }
+      catch (error) {
+        if (error instanceof RequestError) return [];
+        throw error;
+      }
+      return [{ id: project.id, tools: new Map(cachedEntries) }];
+    });
     return {
+      ...(!remoteRequests.has(request.raw) && isLocalRequest(request)
+        ? paConfig.enabled ? { personalAgent: pa.info() }
+          : store.deletedPaChecks().length ? { personalAgent: { enabled: false, recoveryOnly: true } } : {}
+        : {}),
+      ...(assistant ? { assistant: { id: assistant.id, kind: assistant.kind, name: assistant.name,
+        ...projectAvailability(assistant, projects.platform) } } : {}),
+      ...(projects.assistantConflict ? { assistantConflict: true } : {}),
       workstationUuid: store.memoryIdentity().workstationUuid,
-      capabilities: { independentReview: true, reviewRevision: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
+      capabilities: {
+        independentReview: true, reviewRevision: true, projectFileReferences: true, composerSettings: true,
+        taskLifecycle: true, taskTitleEditing: true,
         sessionRead: readers.allowed(request), externalHandoff: true,
-        assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request), ...(memory ? {
+        assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request),
+        toolAuth: toolAuthCapabilityFor(request), ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: {
@@ -1307,7 +1502,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       assignmentStopping: true,
       taskDetailCompact: true,
       ...(canApprove(request) ? { toolApprovals: true }
-        : localApproval && isLocalRequest(request) ? { localApprovalUnlock: true } : {}),
+        : localToolApprovalsEnabled && isLocalRequest(request) ? { localApprovalUnlock: true } : {}),
       ...(taskEvents ? { taskEvents: true } : {}),
       projects: [...entries.map(project => {
         const { id, name, previousId, archived } = project;
@@ -1315,11 +1510,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
           ...projectAvailability(project, projects.platform) };
       }), ...store.deletedProjectNames().map(project => ({ ...project, archived: true }))],
       tools: config.tools.map(tool => {
-        const cachedEntries = entries.flatMap(project => {
-          if (project.archived) return [];
-          const cached = handshakeSnapshots.get(handshakeKey(tool.id, project.cwd, project.id));
-          if (!cached || cached.expiresAt <= now || cached.snapshot.imagePrompt === undefined) return [];
-          return [[project.id, cached] as const];
+        const cachedEntries = imageCapabilities.flatMap(project => {
+          const cached = project.tools.get(tool.id);
+          return cached ? [[project.id, cached] as const] : [];
         });
         return {
           id: tool.id, name: tool.name, available: available(tool),
@@ -1367,10 +1560,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
     const query = readOverviewQuery(request.query);
-    const entries = projects.list();
-    const overviewProjects = [...entries.map(({ id, name }) => ({ id, name })), ...store.deletedProjectNames()];
+    const entries = projects.listDispatchTargets();
+    const overviewProjects = [...entries.map(({ id, name, kind }) => ({ id, name, ...(kind ? { kind } : {}) })), ...store.deletedProjectNames()];
     const overviewTools = config.tools.map(({ id, name }) => ({ id, name }));
-    const projectNames = new Map(overviewProjects.map(({ id, name }) => [id, name]));
+    const assistant = entries.find(entry => entry.kind === "assistant");
+    const projectNames = new Map(overviewProjects.map(({ id, name }) =>
+      [id, assistant && id !== assistant.id && name === assistant.name ? name + "（项目）" : name]));
     const toolNames = new Map(overviewTools.map(({ id, name }) => [id, name]));
     const recoverableProjectIds = entries
       .filter(project => !project.archived && !projectAvailability(project, projects.platform).directoryUnavailable)
@@ -1464,7 +1659,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const tool = findTool(text(request.params.id, "toolId", 128));
       const projectId = request.query.projectId == null ? undefined : text(request.query.projectId, "projectId", 128);
       const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
-      const cwd = project?.cwd ?? discoveryCwd;
+      let workspace: ToolWorkspace;
+      try {
+        workspace = project ? projects.toolWorkspace(project.id) : projects.systemToolWorkspace(discoveryCwd);
+        workspace.check();
+      } catch (error) {
+        throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用");
+      }
       const toolDescription = { id: tool.id, name: tool.name, available: available(tool) };
       const sections = (): Promise<ToolStatusSnapshot> => {
         const handshake: StatusSection = { title: "工具握手", source: "ACP initialize", state: "unavailable", metrics: [] };
@@ -1472,20 +1673,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
           const checkedAt = new Date().toISOString();
           return Promise.resolve({ checkedAt, sections: [{ ...handshake, checkedAt }] });
         }
-        const key = JSON.stringify([tool.id, project?.id, cwd]);
+        const startedEpoch = toolAuthEpoch(tool.id);
+        const key = JSON.stringify([startedEpoch, tool.id, workspace.key]);
         const ongoing = statusProbes.get(key);
         if (ongoing) return ongoing;
         if (statusProbes.size >= 4) throw new RequestError(409, "正在读取工具状态，请稍后重试");
-        const transport = toolHandshake(tool, cwd, project?.id, request.query.refresh === "1", true);
+        const transport = toolHandshake(tool, workspace, request.query.refresh === "1", true);
         // The account behind a native tool can change without changing its launch arguments.
-        const provider = readProviderStatus(tool, cwd).catch((): StatusSection[] => [
-          { title: "提供商状态", source: "原生工具接口", state: "failed", checkedAt: new Date().toISOString(), metrics: [] },
-        ]);
+        const provider = readProviderStatus(tool, workspace).catch((error): StatusSection[] => {
+          if (error instanceof ToolFailure) throw error;
+          return [{ title: "提供商状态", source: "原生工具接口", state: "failed", checkedAt: new Date().toISOString(), metrics: [] }];
+        });
         const probe = Promise.all([transport, provider]).then(([local, native]): ToolStatusSnapshot => {
+          workspace.check();
           const account = mergedToolAccount(tool.id, local);
           return {
             checkedAt: new Date().toISOString(), sections: [local.section, ...account.sections, ...native],
             ...(account.summary ? { accountSummary: account.summary } : {}),
+            ...(local.authCapability ? { auth: local.authCapability } : {}),
             ...(typeof local.imagePrompt === "boolean" && local.section.checkedAt ? {
               imagePrompt: local.imagePrompt, imagePromptExpiresAt: Date.parse(local.section.checkedAt) + toolStatusTtlMs,
             } : {}),
@@ -1494,7 +1699,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
         statusProbes.set(key, probe);
         return probe;
       };
-      const native = await sections();
+      let native: ToolStatusSnapshot;
+      try { native = await sections(); workspace.check(); }
+      catch (error) {
+        if (error instanceof RequestError) throw error;
+        throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用");
+      }
       return {
         tool: toolDescription,
         ...store.toolActivity(tool.id, projectId),
@@ -1504,12 +1714,84 @@ export function createApp(inputConfig: ServiceConfig, options: {
     },
   );
 
+  app.get<{ Params: { id: string } }>("/api/tools/:id/auth", async request => {
+    requireLocalToolAuth(request);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    const operation = toolAuth.get(tool.id);
+    const { summary } = mergedToolAccount(tool.id);
+    return {
+      ...(operation ? { operation } : {}),
+      ...(summary ? { accountSummary: summary } : {}),
+    };
+  });
+
+  // Auth runs in the same directory the tool status was read from.
+  function authWorkspace(projectId?: string): ToolWorkspace {
+    const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
+    try {
+      const workspace = project ? projects.toolWorkspace(project.id) : projects.systemToolWorkspace(discoveryCwd);
+      workspace.check();
+      return workspace;
+    } catch (error) {
+      throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用");
+    }
+  }
+
+  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/login", async (request, reply) => {
+    requireLocalToolAuth(request, true);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    if (!available(tool)) throw new RequestError(409, "当前工具入口不可用，无法发起认证", "TOOL_UNAVAILABLE");
+    const input = body(request);
+    for (const key of Object.keys(input)) {
+      if (key !== "methodId" && key !== "projectId" && key !== "switchAccount") {
+        throw new RequestError(400, "无效的认证请求参数");
+      }
+    }
+    const methodId = text(input.methodId, "methodId", 128);
+    const projectId = input.projectId === undefined ? undefined : text(input.projectId, "projectId", 128);
+    if (input.switchAccount !== undefined && typeof input.switchAccount !== "boolean") {
+      throw new RequestError(400, "switchAccount 必须是布尔值");
+    }
+    const operation = await toolAuth.startLogin(tool, {
+      workspace: authWorkspace(projectId), methodId, switchAccount: input.switchAccount === true,
+    });
+    return reply.code(202).send({ operation });
+  });
+
+  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/logout", async (request, reply) => {
+    requireLocalToolAuth(request, true);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    if (!available(tool)) throw new RequestError(409, "当前工具入口不可用，无法退出登录", "TOOL_UNAVAILABLE");
+    const input = body(request);
+    for (const key of Object.keys(input)) {
+      if (key !== "projectId") throw new RequestError(400, "无效的退出登录参数");
+    }
+    const projectId = input.projectId === undefined ? undefined : text(input.projectId, "projectId", 128);
+    const operation = await toolAuth.startLogout(tool, { workspace: authWorkspace(projectId) });
+    return reply.code(202).send({ operation });
+  });
+
+  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/cancel", async (request, reply) => {
+    requireLocalToolAuth(request, true);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    const input = body(request);
+    if (Object.keys(input).length !== 1 || typeof input.operationId !== "string" || !uuidPattern.test(input.operationId)) {
+      throw new RequestError(400, "无效的认证操作 ID");
+    }
+    const operation = await toolAuth.cancel(tool.id, input.operationId);
+    return reply.send({ operation });
+  });
+
   app.post<{ Params: { id: string } }>("/api/tools/:id/preferences", async (request, reply) => {
     const toolId = text(request.params.id, "toolId", 128);
     const value = body(request);
     const projectId = text(value.projectId, "projectId", 128);
+    const kind = readDispatchTargetKind(value.kind);
     const preferences = readPreferences(value);
-    const receipt = write(request, `/api/tools/${toolId}/preferences`, { projectId, ...preferences }, () => {
+    const receipt = write(request, `/api/tools/${toolId}/preferences`, {
+      ...(kind === "assistant" ? { kind } : {}), projectId, ...preferences,
+    }, () => {
+      requireDispatchTargetKind(projectId, kind);
       const project = projects.requireActive(projectId, true);
       findTool(toolId);
       return { status: 200, body: { preferences: store.saveToolPreferences(project.id, toolId, preferences) } };
@@ -1699,12 +1981,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (!access.project || !forkToolIds.length) return detail;
     requireTrustedRead(request);
     const projectCwd = access.project.cwd;
+    const beforeWorkspaceKey = handshakeKey("", projectCwd, projectId);
     const checked = new Map(await Promise.all(forkToolIds.map(async toolId => {
       const tool = config.tools.find(item => item.id === toolId);
-      const capabilities = tool ? await toolHandshake(tool, projectCwd, projectId) : undefined;
+      const capabilities = tool ? await projectHandshake(tool, projectId) : undefined;
       return [toolId, capabilities] as const;
     })));
     const updated = taskResumeAccess(projectId);
+    if (!updated.project || handshakeKey("", updated.project.cwd, projectId) !== beforeWorkspaceKey) checked.clear();
     const updatedLookup = (toolId: string) => updated.scopes.get(toolId);
     const current = store.taskDetail(id, updatedLookup, updatedLookup, compact);
     const updatedAlerts = cachedTaskAccountAlerts([...new Set(current.assignments.map(item => item.toolId))], updated.project);
@@ -1754,6 +2038,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     requireTrustedRead(request);
     const { projectId, toolId, sessionId } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
+    requireExternalSessions(project);
     const tool = requireTool(text(toolId, "toolId", 128));
     const { scope, previousScopes } = sessionScopes(project, tool);
     return { preview: store.sessionPreview(project.id, tool.id, scope, text(sessionId, "sessionId", 1024), previousScopes) };
@@ -1782,19 +2067,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
     requireTrustedRead(request);
     const { projectId, toolId, cursor } = request.query;
     const project = projects.requireActive(text(projectId, "projectId", 128));
+    requireExternalSessions(project);
     const tool = requireTool(text(toolId, "toolId", 128));
     const page = cursor == null ? undefined : text(cursor, "cursor", sessionCursorLimit);
-    const key = JSON.stringify([project.id, project.cwd, project.previousCwd, tool.id, page]);
+    const settings = projectDirectorySettings(project);
+    const workspace = projects.toolWorkspace(project.id, settings);
+    const key = JSON.stringify([workspace.key, settings, project.previousCwd, tool.id, page]);
     let probe = sessionListProbes.get(key);
     if (!probe) {
       if (sessionListProbes.size >= 4) throw new RequestError(409, "正在读取会话列表，请稍后重试");
       probe = listToolSessions(tool, {
         toolId: tool.id, cwd: project.cwd, previousCwd: project.previousCwd, cursor: page, timeoutMs: Math.min(config.timeoutMs, 8000),
+        workspace,
       }).finally(() => sessionListProbes.delete(key));
       sessionListProbes.set(key, probe);
     }
     try {
-      return await probe;
+      const result = await probe;
+      workspace.check();
+      return result;
     } catch (error) {
       throw new RequestError(422, error instanceof Error ? error.message : "读取会话列表失败");
     }
@@ -1812,53 +2103,73 @@ export function createApp(inputConfig: ServiceConfig, options: {
     reply.header("Cache-Control", "no-store");
     requireTrustedRead(request);
     const { projectId, toolId, modelId, sessionId, useProjectDefaults, prefetch, refresh } = request.query;
-    const project = projects.requireActive(text(projectId, "projectId", 128));
+    const { project, workspace, directoriesKey: initialDirectories } = projects.toolOptionsTarget(text(projectId, "projectId", 128));
     const tool = requireTool(text(toolId, "toolId", 128));
     const explicitModel = modelId == null ? undefined : text(modelId, "modelId", settingLimit);
     const explicitSessionId = sessionId == null ? undefined : text(sessionId, "sessionId", 1024);
+    if (project.kind === "assistant" && explicitSessionId &&
+        !store.hasDeliveredProjectSession(project.id, tool.id, explicitSessionId, sessionScopes(project, tool))) {
+      throw new RequestError(400, "个人助理仅支持从任务历史续聊");
+    }
     const defaults = useProjectDefaults === "1" ? store.toolPreferences(project.id, tool.id) : undefined;
     const defaultModel = explicitModel === undefined ? defaults?.modelId : undefined;
     const model = explicitModel ?? defaultModel;
     const projectReasoningEffort = model === defaults?.modelId ? defaults?.reasoningEffort : undefined;
-    const cachedCommands = toolCommandsCache.get(JSON.stringify([project.id, tool.id]));
-    const response = ({ snapshot, checkedAt }: TimedToolSettings) => ({
-      ...snapshot, catalogCheckedAt: checkedAt,
-      ...(projectReasoningEffort === undefined ? {} : { projectReasoningEffort }),
-      ...(tool.defaultMode ? { defaultMode: tool.defaultMode } : {}),
-      ...(cachedCommands?.length ? { availableCommands: cachedCommands } : {}),
-    });
-    const directorySettings = projectDirectorySettings(project);
+    const cachedCommands = toolCommandsCache.get(JSON.stringify([workspace.key, tool.id, initialDirectories]));
+    const response = ({ snapshot, checkedAt }: TimedToolSettings) => {
+      return {
+        ...snapshot, catalogCheckedAt: checkedAt,
+        ...(projectReasoningEffort === undefined ? {} : { projectReasoningEffort }),
+        ...(tool.defaultMode ? { defaultMode: tool.defaultMode } : {}),
+        ...(cachedCommands?.length ? { availableCommands: cachedCommands } : {}),
+      };
+    };
     const allowPlanMode = approvalEnabled();
-    const key = JSON.stringify([project.id, tool.id, model, explicitSessionId, directorySettings, allowPlanMode]);
+    const key = JSON.stringify([workspace.key, tool.id, model, explicitSessionId, initialDirectories, allowPlanMode]);
+    const startedEpoch = toolAuthEpoch(tool.id);
+    const probeKey = JSON.stringify([startedEpoch, key]);
     const forceRefresh = refresh === "1";
     const cached = forceRefresh ? undefined : settingsSnapshots.get(key);
     const now = Date.now();
     if (cached && now - cached.checkedAt < toolSettingsTtlMs) return response(cached);
+    const directorySettings = projectDirectorySettings(project);
+    const assertCurrent = () => {
+      workspace.check();
+      if (projectDirectoriesKey(project) !== initialDirectories) throw new ToolFailure("项目额外目录配置已变化，请重试");
+    };
     const stale = cached && now - cached.checkedAt < toolSettingsMaxAgeMs ? cached : undefined;
-    let probe = settingsProbes.get(key);
+    let probe = settingsProbes.get(probeKey);
     // Start speculative work only when nothing else is probing. The remaining slots serve interactive requests.
     const speculative = !forceRefresh && (prefetch === "1" || Boolean(stale));
     if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
-      probe = readToolSettings(tool, {
+      probe = (options.readSettings ?? readToolSettings)(tool, {
         toolId: tool.id, cwd: project.cwd, modelId: model, sessionId: explicitSessionId,
         allowPlanMode,
         timeoutMs: Math.min(config.timeoutMs, 8000),
+        workspace,
         additionalDirectories: () => projects.additionalDirectoriesForSession(project.id, directorySettings),
       }).then(snapshot => {
+        assertCurrent();
         const observed = { checkedAt: Date.now(), snapshot };
-        cacheToolSnapshot(settingsSnapshots, key, observed);
+        if (startedEpoch === toolAuthEpoch(tool.id)) cacheToolSnapshot(settingsSnapshots, key, observed);
         return observed;
-      }, error => {
-        settingsSnapshots.delete(key);
+      }).catch(error => {
+        if (startedEpoch === toolAuthEpoch(tool.id)) settingsSnapshots.delete(key);
         throw error;
-      }).finally(() => settingsProbes.delete(key));
-      settingsProbes.set(key, probe);
+      }).finally(() => settingsProbes.delete(probeKey));
+      settingsProbes.set(probeKey, probe);
       if (stale) void probe.catch(() => {});
     }
-    if (stale) return response(stale);
+    if (stale) {
+      try { assertCurrent(); }
+      catch (error) { throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用"); }
+      return response(stale);
+    }
     if (!probe) throw new RequestError(409, "正在读取工具选项，请稍后重试", "TOOL_OPTIONS_BUSY");
     try {
-      return response(await probe);
+      const observed = await probe;
+      assertCurrent();
+      return response(observed);
     } catch (error) {
       const message = error instanceof Error ? error.message : "读取工具选项失败";
       throw new RequestError(422, defaultModel ? `${message}。可在「工具」页调整项目默认模型` : message);
@@ -1918,12 +2229,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
   type DispatchVariant = "legacy" | "context";
   const dispatchSuffix = (variant: DispatchVariant) => variant === "legacy" ? "" : "/" + variant;
 
+  function requireExternalSessions(project: Project) {
+    if (project.kind === "assistant") throw new RequestError(400, "个人助理仅支持从任务历史续聊");
+  }
+
   function projectForFileReferences(projectId: string, binding?: FileReferenceBinding, allowPreviousId = false) {
     try {
       return projects.requireActive(projectId, allowPreviousId);
     } catch (error) {
       if (binding && error instanceof RequestError && error.status === 400) throw referenceBindingChanged();
       throw error;
+    }
+  }
+
+  function requireDispatchTargetKind(projectId: string, kind: ReturnType<typeof readDispatchTargetKind>) {
+    // Replay receipts before checking today's target. Never resolve a stale
+    // request in a different workspace that has since acquired the same ID.
+    if ((kind === "assistant") !== projects.isAssistantTarget(projectId)) {
+      throw new RequestError(400, "派发目标类型已变化，请重新选择项目或个人助理", "DISPATCH_REJECTED");
     }
   }
 
@@ -1934,6 +2257,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(400, "任务版本仅用于默认续聊入口");
     }
     const projectId = text(value.projectId, "projectId", 128);
+    const kind = readDispatchTargetKind(value.kind);
     const toolId = text(value.toolId, "toolId", 128);
     const collectDiffs = readCollectDiffs(value.collectDiffs, toolId);
     const { instruction, fileReferenceInput } = readDispatchInstruction(value);
@@ -1963,7 +2287,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const session = sessionId ? { sessionId } : {};
     const settings = readDispatchSettings(request, value, Boolean(preview), toolId, approvalEnabled());
     const action = () => {
+      requireDispatchTargetKind(projectId, kind);
       const project = projectForFileReferences(projectId, fileReferenceInput?.fileReferenceBinding, true);
+      if (sessionId) requireExternalSessions(project);
       const tool = requireTool(toolId);
       const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId ? { sessionId, resumeFromAssignmentId: null, ...sessionScopes(project, tool) } : undefined;
@@ -1979,6 +2305,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     if (preview) return action();
     const payload = {
       ...(externalHandoff ? { material: externalHandoff } : {}),
+      ...(kind === "assistant" ? { kind } : {}),
       projectId, toolId, instruction, ...session, ...settings, ...(imageId ? { imageId } : {}),
       ...fileReferenceInput,
       ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
@@ -2060,7 +2387,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
           const project = access.project;
           const checkSelected = candidate && access.scopes.has(toolId);
           const [selected] = await Promise.all([
-            checkSelected ? toolHandshake(candidate, project.cwd, project.id) : undefined,
+            checkSelected ? projectHandshake(candidate, project.id) : undefined,
             refreshDeniedResumeAccess(id, project),
           ]);
           access = taskResumeAccess(projectId);
@@ -2098,6 +2425,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         if (!changed && recentUnverified) throw new RequestError(503, "暂时无法确认会话恢复能力，请稍后重试", "AUTO_RESUME_UNVERIFIED");
         if (changed || !recentScopes) throw new RequestError(409, "任务已更新，请确认当前会话后再发送", "AUTO_RESUME_STALE");
       }
+      if (sessionId) requireExternalSessions(project);
       const tool = requireTool(toolId);
       const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId || resumeFromAssignmentId || forkFromAssignmentId ? {
@@ -2220,13 +2548,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const input = keepRunning ? { keepRunning: true, note } : { confirmedStopped: true, note };
       const target = executionConfirmationPath.replace(":id", encodeURIComponent(id));
       const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      if (keepRunning && store.isPaOriginated(id)) throw new RequestError(409, "PA 派发须确认后台实际停止后才能释放会话");
       const prior = store.commandReplay(actor, requestId, target, input);
       if (prior) return reply.code(prior.status).send(prior.body);
       const execution = store.checkedExecutions(id)[0];
       if (!execution) throw new RequestError(409, "派发当前不在待核对状态");
       if (keepRunning && !store.hasDeliveredResult(id)) throw new RequestError(409, "只有已交付的派发可以保留后台进程");
       const receipt = await executionRecovery.confirmStopped(execution, () => write(request, target, input, () => {
-        const result = store.finishCheckedExecution(execution, note);
+        const result = store.finishCheckedExecution(execution, note, keepRunning);
         if (!result) throw new RequestError(409, "待核对派发状态已变化，请刷新");
         return { status: 200, body: result };
       }), keepRunning).catch(error => {
@@ -2285,9 +2614,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
 
   function requireLocalApproval(request: FastifyRequest) {
-    if (!localApproval || !isLocalRequest(request)) throw new RequestError(404, "未找到入口");
+    if (!localGate || !isLocalRequest(request)) throw new RequestError(404, "未找到入口");
     requireTrustedRead(request);
-    return localApproval;
+    return localGate;
   }
 
   app.post("/api/local-approval/challenge", async (request, reply) => {
@@ -2509,23 +2838,31 @@ export function createApp(inputConfig: ServiceConfig, options: {
           return reply.code(receipt.status).send(receipt.body);
         }
         if (steerResult.outcome === "promptRequired") {
-          if (current.stopRequested) {
-            throw new RequestError(409, "原执行已停止，已取消自动排队续发", "ASSIGNMENT_STOPPING");
-          }
-          const task = store.writableTask(current.taskId);
-          const project = projects.requireActive(task.projectId);
-          const tool = requireTool(current.toolId);
-          const scopes = sessionScopes(project, tool);
-          const sessionId = current.session?.id ?? handle?.sessionId;
-          if (!sessionId) {
-            throw new RequestError(409, "当前轮次已结束，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
-          }
           const receipt = write(request, target, normalized, () => {
             if (current.stopRequested) {
               throw new RequestError(409, "原执行已停止，已取消自动排队续发", "ASSIGNMENT_STOPPING");
             }
+            // A promptRequired outcome is kept for idempotent retries even when
+            // this transaction fails. Every enqueue must recheck the original
+            // turn's workspace, rather than bind the replacement directory.
+            let steerWorkspace;
+            try {
+              if (!current.workspace) throw new ToolFailure("原执行目录上下文缺失，请重新发起任务");
+              steerWorkspace = current.workspace.captureSessionBinding();
+            } catch (error) {
+              if (!(error instanceof ToolFailure || error instanceof RequestError)) throw error;
+              throw new RequestError(409, error.message, "STEER_FAILED");
+            }
+            const task = store.writableTask(current.taskId);
+            const project = projects.requireActive(task.projectId);
+            const tool = requireTool(current.toolId);
+            const scopes = sessionScopes(project, tool);
+            const sessionId = current.session?.id ?? handle?.sessionId;
+            if (!sessionId) {
+              throw new RequestError(409, "当前轮次已结束，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
+            }
             const queued = store.enqueue(current.taskId, tool.id, instruction, null, {
-              sessionId, resumeFromAssignmentId: null, ...scopes,
+              sessionId, resumeFromAssignmentId: null, ...scopes, steerWorkspace,
             }, undefined, config.timeoutMs);
             return {
               status: 202,
@@ -2593,6 +2930,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         if (!closing) await memoryWriter?.start({ dream: Boolean(memory) });
       }
       if (!closing) {
+        pa.start();
         recovered = true;
         candidateSweep = setInterval(() => {
           void retryBusy(() => { if (!closing) store.pruneMaterialCandidates(); }).catch(error => {
@@ -2618,17 +2956,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
+    toolAuth.abortAll();
     dispatch.abort();
+    await pa.close();
     await readers.closeAll();
     void closeRemote();
     await memoryWriter?.close();
     await push.close();
     await history?.close();
-    localApproval?.close();
+    localGate?.close();
   });
   app.addHook("onClose", async () => {
     try {
       await closingRemote;
+      await toolAuth.close();
       await dispatch.waitForIdle();
       await executionRecovery.close();
       await Promise.allSettled(settingsProbes.values());

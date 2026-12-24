@@ -8,7 +8,7 @@ function PlainMessage({ text }) {
   return <div className="message-markdown-fallback">{text}</div>;
 }
 
-function MarkdownMessage({ partId, resultId, text, streaming }) {
+export function MarkdownMessage({ partId, resultId, text, streaming }) {
   const [Markdown, setMarkdown] = useState(getMarkdownComponent);
   const element = useRef(null);
   const [plainVersion, setPlainVersion] = useState(null);

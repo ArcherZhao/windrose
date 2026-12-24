@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test, projectId, toolId } from "./fixtures.ts";
-import { chooseSessionMode, openPendingNotice, input, createDeliveredTask, addRound } from "./helpers.ts";
+import { chooseSessionMode, openPendingNotice, input, createDeliveredTask, addRound, send } from "./helpers.ts";
 
 test("只读跟看读取空历史、自动追加正文，关闭后释放读取器且保留普通草稿", async ({ page, workstation }) => {
   const { origin } = workstation;
@@ -153,7 +153,7 @@ for (const width of [1280, 390]) test(`后台等待显示数量、展开后续�
     .toHaveAttribute("href", `#assignment-${first.assignmentId}`);
   await page.locator(`#assignment-${queuedId}`).getByRole("link", { name: "查看并停止后台工作" }).click();
   await expect(card).toContainText("父答复已交付 · 2 项后台工作运行中");
-  await expect(card.locator("details[open]", { hasText: "父会话后续工作" })).toContainText("测试全部通过");
+  await expect(card.locator(".followup-work", { hasText: "父会话后续工作" }).locator(".message-markdown")).toContainText("测试全部通过");
   const stop = card.getByRole("button", { name: "停止后台工作", exact: true });
   page.once("dialog", dialog => dialog.dismiss());
   await stop.click();
@@ -164,7 +164,7 @@ for (const width of [1280, 390]) test(`后台等待显示数量、展开后续�
   settled = true;
   await page.reload();
   await expect(card).toContainText("后台工作等待超过 5 分钟，已停止");
-  await expect(card.locator("details[open]", { hasText: "父会话后续工作" })).toContainText("测试全部通过");
+  await expect(card.locator(".followup-work", { hasText: "父会话后续工作" }).locator(".message-markdown")).toContainText("测试全部通过");
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -261,7 +261,7 @@ async function prepareTransfer({ page, request, workstation }: {
   page: import("@playwright/test").Page;
   request: import("@playwright/test").APIRequestContext;
   workstation: { origin: string };
-}) {
+}, destinationProject = projectId) {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "跨机来源目标");
   const source = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
@@ -313,7 +313,7 @@ async function prepareTransfer({ page, request, workstation }: {
   const dialog = page.getByRole("dialog", { name: "交给其他工作机" });
   await expect(dialog).toContainText(source.assignments[0].result.text);
   await dialog.getByRole("combobox", { name: "工作机", exact: true }).selectOption({ label: "工作机 B" });
-  await dialog.getByRole("combobox", { name: "目标项目" }).selectOption(projectId);
+  await dialog.getByRole("combobox", { name: "目标项目" }).selectOption(destinationProject);
   await dialog.getByRole("combobox", { name: "目标工具" }).selectOption(toolId);
   return { origin, source, taskId, workstationUuid, targetUuid, targetWrites, card, dialog, resumeCheck,
     changeTarget(uuid: string, pause = false) { currentTargetUuid = uuid; pauseTarget = pause; } };
@@ -432,4 +432,20 @@ test("被明确拒绝的历史分叉可取回原指令后重新选择位置", as
   await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
   await expect(input(page)).toHaveText("失败分叉指令");
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeEnabled();
+});
+
+const assistantTransfer = test.extend({ assistantEnabled: true });
+assistantTransfer("从普通项目跨机交接到个人助理携带目标类型", async ({ page, request, workstation }) => {
+  const { dialog, targetUuid, targetWrites, source } = await prepareTransfer({ page, request, workstation }, "@windrose-assistant");
+  await dialog.getByRole("button", { name: "带到 工作机 B 的项目" }).click();
+  await expect(page).toHaveURL(/\/w\/beta\/\?new/);
+  await expect(page.locator("#dispatch")).toContainText("跨机交接");
+  await input(page).fill("交给另一工作机的个人助理");
+  await send(page).click();
+  await expect.poll(() => targetWrites.length).toBe(1);
+  expect(targetWrites[0].uuid).toBe(targetUuid);
+  expect(targetWrites[0].input).toMatchObject({ projectId: "@windrose-assistant", kind: "assistant",
+    material: { kind: "external", quote: { text: source.assignments[0].result.text } } });
+  await page.goto("about:blank");
+  await page.unrouteAll({ behavior: "wait" });
 });
