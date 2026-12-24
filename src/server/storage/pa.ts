@@ -56,6 +56,10 @@ export function initializePa(db: DatabaseSync) {
       grantId TEXT NOT NULL REFERENCES pa_grants(id), requestId TEXT NOT NULL,
       PRIMARY KEY(scope,source,grantId,requestId)
     );
+    CREATE TABLE IF NOT EXISTS pa_attention (
+      id TEXT PRIMARY KEY, grantId TEXT NOT NULL UNIQUE REFERENCES pa_grants(id),
+      reason TEXT NOT NULL, sourceId TEXT NOT NULL, createdAt TEXT NOT NULL, dismissedAt TEXT
+    );
     CREATE INDEX IF NOT EXISTS pa_source_tasks ON pa_sources(taskId);
     CREATE INDEX IF NOT EXISTS pa_source_grants ON pa_sources(grantId,scope);
     -- Revoke the entire generation and its dependants, including scope-only

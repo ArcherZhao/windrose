@@ -1,3 +1,4 @@
+import { syncAttention, dismissAttention } from "./pa-attention.ts";
 import { actionHasStatusContext, eventSourceRefs, eventEvidenceChanged } from "./pa-evidence.ts";
 import { randomUUID } from "node:crypto";
 import type { PaConfig } from "../pa/config.ts";
@@ -22,7 +23,7 @@ export class PersonalAgent extends PaDispatch {
   info() {
     const { enabled, baseUrl, model, apiKeyEnv } = this.config;
     const ready = !!(enabled && baseUrl && model && process.env[apiKeyEnv]?.trim());
-    return { enabled, baseUrl, model, ready, configured: ready, recipient: this.recipient };
+    return { enabled, baseUrl, model, ready, configured: ready, recipient: this.recipient, ...(enabled && this.config.followUp ? { followUp: true } : {}) };
   }
   start() {
     if (!this.config.enabled) return;
@@ -61,16 +62,24 @@ export class PersonalAgent extends PaDispatch {
     check(after <= cursor, "事件游标已失效，请重新获取完整快照");
     const events = this.all(
       `SELECT e.id,e.seq,e.mandateId,e.type,e.text,e.status,e.createdAt,e.grantId,g.version AS grantVersion,
-        e.scope,e.data
+        e.scope,e.data,m.goalRevision
       FROM pa_events e LEFT JOIN pa_grants g ON g.id=e.grantId
+      LEFT JOIN pa_mandates m ON m.id=e.mandateId
       WHERE e.seq>? ORDER BY e.rowid`,
       after,
     ).map((row) => {
-      const { scope, data, ...event } = row;
+      const { scope, data, goalRevision, ...event } = row;
+      const detail = JSON.parse(data ?? "{}");
+      const previousGoal = info.followUp && event.type === "answer" && event.status === "done" &&
+        detail.goalRevision != null && detail.goalRevision !== goalRevision;
       const sourceRefs = eventSourceRefs(this, row);
-      const statusQuery = event.status !== "revoked" && (JSON.parse(data ?? "{}").statusQuery === true ||
+      const statusQuery = event.status !== "revoked" && (detail.statusQuery === true ||
         sourceRefs.some((ref) => ref.kind === "status"));
-      return { ...event, sourceRefs, evidenceChanged: eventEvidenceChanged(this, row), ...(statusQuery ? { statusQuery } : {}) };
+      return {
+        ...event, sourceRefs, evidenceChanged: eventEvidenceChanged(this, row),
+        ...(previousGoal ? { previousGoal: true } : {}),
+        ...(statusQuery ? { statusQuery } : {}),
+      };
     });
     const actions = this.all("SELECT id,mandateId,revision,inputId,payload,snapshot,digest,status,taskId,assignmentId,evidence FROM pa_actions WHERE status<>'revoked' ORDER BY rowid").map(({ evidence, ...a }) => {
       const snapshot = JSON.parse(a.snapshot);
@@ -83,7 +92,8 @@ export class PersonalAgent extends PaDispatch {
         ...(conflicts ? { available: !conflicts.length, conflicts } : {}),
       };
     });
-    return { ...info, deletedPaChecks, cursor, targets: this.targets(), tools: this.tools(), mandates, events, actions };
+    const attention = info.followUp ? writeTransaction(this.db, () => syncAttention(this, info.ready)) : undefined;
+    return { ...info, ...(attention ? { attention } : {}), deletedPaChecks, cursor, targets: this.targets(), tools: this.tools(), mandates, events, actions };
   }
   private reference(raw: Row, ids: string[]) {
     const ref = this.get(
@@ -129,9 +139,25 @@ export class PersonalAgent extends PaDispatch {
     };
   }
   input(raw: Row) {
+    let retestTarget: { taskId: string; assignmentId: string } | undefined;
+    if (raw.retestAttentionId !== undefined) {
+      check(this.config.followUp, "主动跟进未启用", 403);
+      check(
+        raw.mode === "bound" && !raw.retryOf && !raw.replaceEarlier && !raw.taskId && !raw.assignmentId &&
+        !raw.allowTasks && (raw.projectIds === undefined || (Array.isArray(raw.projectIds) && !raw.projectIds.length)) &&
+        typeof raw.referenceInputId === "string",
+        "准备补测只能引用本次总结", 400,
+      );
+      const current = syncAttention(this, this.info().ready).find(item => item.id === raw.retestAttentionId);
+      check(current?.canRetest && current.mandateId === raw.mandateId && current.eventId === raw.referenceInputId,
+        "跟进结果已变化，请刷新后重新核对");
+      retestTarget = { taskId: current.taskId, assignmentId: current.assignmentId };
+    }
     if (raw.retryOf) {
       const e = this.get("SELECT * FROM pa_events WHERE id=? AND status='failed'", text(raw.retryOf, "retryOf", 128));
       check(e && this.valid(e.scope), "输入无法重试");
+      if (e.type === "notice" && (this.config.followUp || raw.retrySeq !== undefined))
+        check(raw.retrySeq === e.seq, "总结失败记录已更新，请刷新后核对");
       if (e.mandateId) {
         const m = this.mandate(e.mandateId);
         check(m.status === "active" && m.scope === e.scope);
@@ -146,7 +172,8 @@ export class PersonalAgent extends PaDispatch {
           "已有新要求，请直接回复委托",
         );
       }
-      this.run("UPDATE pa_events SET status='pending',deadline=NULL,requests=0,calls=0 WHERE id=?", e.id);
+      this.run(`UPDATE pa_events SET status='pending',deadline=NULL,requests=0,calls=0,
+        data=CASE WHEN type='notice' THEN json_remove(data,'$.failureEventId') ELSE data END WHERE id=?`, e.id);
       return { inputId: e.id };
     }
     const mode = raw.mode ?? "auto";
@@ -181,7 +208,7 @@ export class PersonalAgent extends PaDispatch {
       m?.id ?? null,
       "input",
       content,
-      { mode, projectIds: ids, allowTasks, reference, referenceInputId, replaceEarlier: raw.replaceEarlier },
+      { mode, projectIds: ids, allowTasks, reference, referenceInputId, retestTarget, replaceEarlier: raw.replaceEarlier },
       grant,
       "pending",
     );
@@ -308,6 +335,12 @@ export class PersonalAgent extends PaDispatch {
   }
   mutate(operation: string, id: string, raw: Row) {
     check(this.config.enabled, "个人 Agent 未启用", 403);
+    if (operation === "dismiss") {
+      check(this.config.followUp, "主动跟进未启用", 403);
+      check(Array.isArray(raw.ids) && raw.ids.length && raw.ids.every((id: unknown) => typeof id === "string" && id.trim()),
+        "请选择待处理项", 400);
+      return { dismissedIds: dismissAttention(this, raw.ids, this.info().ready) };
+    }
     if (operation === "revoke") {
       // Capture affected IDs before the revocation trigger rotates scopes.
       const affected = this.all(
@@ -394,6 +427,7 @@ export class PersonalAgent extends PaDispatch {
       writeTransaction(this.db, () => {
         this.run("UPDATE pa_events SET status='pending',lease=NULL WHERE status='running' AND expires<=?", Date.now());
         scanSettled(this);
+        if (this.config.followUp) syncAttention(this, this.info().ready, { checkRetest: false });
       });
       while (this.info().ready && this.active.size < 2) {
         const background = ![...this.active.values()].some((x) => x.background);
@@ -431,7 +465,11 @@ export class PersonalAgent extends PaDispatch {
                 error instanceof RequestError || (error instanceof Error && /^PA [\u4e00-\u9fff]/.test(error.message))
                   ? error.message
                   : "模型或工具请求未完成，请检查配置或重试";
-              this.event(event.scope, event.mandateId, "notice", reason);
+              const failureId = this.event(event.scope, event.mandateId, "notice", reason);
+              if (event.type === "notice" && this.config.followUp) {
+                // Keep the retryable notice undecided. A later failure replaces only its error reference.
+                this.run("UPDATE pa_events SET data=json_set(data,'$.failureEventId',?) WHERE id=?", failureId, event.id);
+              }
             });
           })
           .catch(() => this.host.log?.warn("PA 状态写入失败，等待重新领取"))

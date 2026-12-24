@@ -43,6 +43,8 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     WHERE scope=? AND status='superseded' AND decision=? ORDER BY rowid`, e.scope, e.id)
     .map(row => ({ ...row, data: JSON.parse(row.data) })) : [];
   const inputMaterials = notice ? [] : [...supplements, { id: e.id, grantId, data }];
+  // A pending retest can be carried into a bound supplement before the model runs.
+  const retestTarget = inputMaterials.findLast(item => item.data.retestTarget)?.data.retestTarget;
   const allowed = new Set<string>(inputMaterials.flatMap(item => Array.isArray(item.data.projectIds) ? item.data.projectIds : []));
   const allowedTasks = new Set<string>(inputMaterials.flatMap(item =>
     item.data.allowTasks === true && Array.isArray(item.data.projectIds) ? item.data.projectIds : []));
@@ -376,6 +378,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
         check(mandate && (!args.mandateId || args.mandateId === mandate.id), "PA 委托不可用");
         return;
       case "proposeDispatch": {
+        check(!retestTarget, "PA 补测只能续聊本次核对的派发");
         check(mode === "auto" || mode === "bound" || mode === "new", "PA 当前输入不能创建派发");
         check(targets().some(t => t.projectId === args.projectId && t.kind === args.kind), "PA 派发目标不可用");
         check(pa.tools().some(t => t.id === args.tool), "PA 派发工具不可用");
@@ -539,6 +542,14 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
 
   const complete = (type: string, text: string, detail: Row, usage: unknown = null) => {
     if (type === "answer") {
+      if (notice && config.followUp) {
+        const marker = /^\[需核对\][ \t]*(?:\r?\n|$)/.exec(text);
+        if (marker) {
+          text = text.slice(marker[0].length);
+          check(text.trim(), "PA 总结缺少核对说明");
+        }
+        detail = { ...detail, goalRevision, followUpNeeded: Boolean(marker) || detail.acceptance === "needs_review" };
+      }
       const references = [...evidenceRefs].sort();
       const originalSources = [...new Set(references.flatMap(reference => recall(reference).originalSources))].sort();
       const statusSources = [...statusEvidenceRefs].sort();
@@ -556,6 +567,11 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     guard();
     validate(name, args);
     if (name === "proposeContinuation") {
+      if (retestTarget && (args.taskId !== retestTarget.taskId || args.assignmentId !== retestTarget.assignmentId)) {
+        proposalDecision = complete("answer", "补测目标与本次核对的派发不一致，未生成草稿。请查看原任务，或回复本委托说明要补测的派发。",
+          { clarification: "retest", ...retestTarget });
+        return { clarification: true };
+      }
       // The host derives the session from the associated, settled dispatch.
       // If its identity or local history cannot be verified, keep the advice.
       let action;
@@ -707,6 +723,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     const tools = notice || mode === "question" ? [] : pa.tools();
     if (tools.length) remember("tools", digest(tools), () => digest(pa.tools()));
     const result: Row = { mode, targets: targetList, tools };
+    if (retestTarget) result.retestTarget = retestTarget;
     const retainedHistory: Array<() => void> = [];
     const retainedCandidates: Array<() => void> = [];
     // Stage optional provenance until the same input budget used by Pi keeps it.
@@ -794,6 +811,9 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       result.followUp = "仅依据本次派发的授权证据及当前已确认目标逐项核对，区分已交付、后台结算、已验证要求和缺少证据。" +
         "若目标要求与报告内容不匹配、正文受限或证据不完整，明确列出未验证条件及需用户核对的事项，不宣称验收成功。" +
         "手动关联仅提供原委托已确认目标，不能假定本次手工指令等同该目标。";
+      if (config.followUp) {
+        result.followUp += "用约百字说明结论、缺项和建议。确有具体缺项需用户核对时，首行单独写[需核对]，从第二行开始说明原因和下一步。其他情况直接给出总结。";
+      }
       // buildPaInput can normally shed optional evidence to fit its initial
       // request budget. For acceptance evidence is mandatory: never silently
       // drop it and then ask the model to judge the confirmed goal.

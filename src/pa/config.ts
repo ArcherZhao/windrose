@@ -1,5 +1,6 @@
 export type PaConfig = {
   enabled: boolean;
+  followUp: boolean;
   provider: "openai-compatible";
   baseUrl: string;
   model: string;
@@ -54,6 +55,7 @@ export function readPaConfig(
   }
   return {
     enabled: input.enabled === true,
+    followUp: input.followUp === true,
     provider: "openai-compatible",
     baseUrl,
     model,

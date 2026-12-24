@@ -70,6 +70,10 @@
 .pa-event[data-type=input] { border-left: 2px solid var(--accent); padding-left: 12px; }
 .pa-page summary { cursor: pointer; color: var(--accent); }
 .pa-page details[open] > summary { margin-bottom: 10px; }
+.pa-attention summary { font-weight: 600; }
+.pa-attention .pa-linked + .pa-linked { margin-top: 10px; }
+.pa-attention .pa-actions { margin-top: 4px; }
+.pa-attention > button { justify-self: start; margin-top: 10px; }
 .pa-model { overflow-wrap: anywhere; }
 @media (max-width: 480px) {
   .pa-page { padding: 8px 0 22px; gap: 12px; }

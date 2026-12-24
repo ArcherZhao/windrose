@@ -139,10 +139,10 @@ async function fixture(
   };
   let app: ReturnType<typeof createApp> | undefined;
   let host = "";
-  const restart = async (enabled: boolean, model = "test") => {
+  const restart = async (enabled: boolean, model = "test", followUp = false) => {
     if (app) await app.close();
     app = undefined;
-    config.personalAgent = { ...config.personalAgent, enabled, model };
+    config.personalAgent = { ...config.personalAgent, enabled, model, followUp };
     app = createApp(config, { assistantCwd: join(root, "assistant") });
     host = await app.listen({ host: "127.0.0.1", port: 0 });
   };
@@ -499,3 +499,46 @@ for (const change of ["pause", "delete"])
     assert.equal(f.requests.length, 2);
     assert.equal(f.wire().filter((x) => x.method === "session/prompt").length, change === "pause" ? 0 : 1);
   });
+
+test("主动跟进沿用总结、跨重启保留处理记录，过期补测及额外授权不进入队列", async (t) => {
+  const f = await fixture(t, false, async index =>
+    index === 1 ? { draft: instruction } : { answer: "[需核对]\n重启恢复尚缺少证据" });
+  await f.restart(true, "test", true);
+  const read = () => f.request("/api/pa/events");
+  const { recipient } = await read();
+  const post = (body: object, status = 200) =>
+    f.request("/api/pa/inputs", { recipient, requestId: randomUUID(), ...body }, status);
+  await post({ mode: "auto", text: instruction, projectIds: ["one"] });
+  const draft = await f.wait(async () => (await read()).actions[0], "未生成草稿");
+  const result = await f.request(`/api/pa/actions/${draft.id}/decision`, {
+    recipient, requestId: randomUUID(), decision: "confirm", revision: draft.revision, digest: draft.digest,
+  });
+  const item = await f.wait(async () => (await read()).attention.find((a: any) => a.reason === "gap"), "未收到核对项");
+  assert.equal(item.assignmentId, result.assignmentId);
+  assert.equal(item.canRetest, true);
+  const snapshot = await read();
+  assert.equal(snapshot.events.find((e: any) => e.id === item.eventId).text, "重启恢复尚缺少证据");
+  const dismiss = "/api/pa/attention/dismiss";
+  const body = { recipient, requestId: randomUUID(), ids: [item.id, item.id, "gone"] };
+  await f.request(dismiss, body, 403, { Origin: "http://untrusted.invalid" });
+  await f.restart(true);
+  assert.equal((await read()).attention, undefined);
+  await f.request(dismiss, body, 403);
+  await f.restart(true, "test", true);
+  assert.deepEqual((await read()).attention, [item]);
+  const reply = {
+    mode: "bound", text: "准备补测", referenceInputId: item.eventId, retestAttentionId: item.id,
+    mandateId: item.mandateId, revision: snapshot.mandates[0].revision,
+  };
+  await post({ ...reply, allowTasks: true, projectIds: ["one"] }, 400);
+  await post({ ...reply, referenceInputId: "other" }, 409);
+  assert.deepEqual(await f.request(dismiss, body), { dismissedIds: [item.id] });
+  assert.deepEqual(await f.request(dismiss, body), { dismissedIds: [item.id] });
+  await post(reply, 409);
+  await f.restart(true, "test", true);
+  const final = await read();
+  assert.deepEqual(final.attention, []);
+  assert.deepEqual(final.events, snapshot.events);
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.counts(), { tasks: 1, assignments: 1 });
+});
