@@ -430,8 +430,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
   const resumableSessionIndex = canResumeInProject
     ? task.assignments.findLastIndex(canResumeAutomatically) : -1;
-  const latestResumableSession = resumableSessionIndex >= 0 ? task.assignments[resumableSessionIndex] : undefined;
-  const pendingAfterRecent = resumableSessionIndex >= 0 && Boolean(hasPendingAfter(resumableSessionIndex, latestResumableSession));
   const latestSessionIndex = automatic ? resumableSessionIndex : -1;
   const latestSession = latestSessionIndex >= 0 ? task.assignments[latestSessionIndex] : undefined;
   const autoSession = latestSession && pinnedSource
@@ -679,13 +677,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   // Choosing a session from the tabs or the graph also makes it the send target,
-  // unless the composer holds something a switch would drop or the user picked a
-  // session mode explicitly. The latest session returns to following the latest.
+  // unless the composer is hidden, holds something a switch would drop, or was set
+  // to a new or outside session. The latest session returns to following the latest.
   function pickSessionFor(id) {
     const session = projection.groupFor(id)?.session;
-    if (!session?.resumable || session === targetSession || disableForms) return;
-    if (taskRecovery || composerResultId || dispatchForkId || draftReviewId || chosenSessionMode !== "recent") return;
-    if (session.key === recentSessionKey && !pendingAfterRecent) setTransientSource(undefined);
+    if (!session?.resumable || session === targetSession || disableForms || !showComposer) return;
+    if (taskRecovery || composerResultId || dispatchForkId || draftReviewId) return;
+    const following = chosenSessionMode === "recent";
+    // After choosing "new" or "existing", tabs switch again once the composer continues a task session.
+    if (!following && !targetSession) return;
+    if (following && session.key === recentSessionKey &&
+      !hasPendingAfter(resumableSessionIndex, task.assignments[resumableSessionIndex])) setTransientSource(undefined);
     else chooseSource({ assignmentId: session.resumable.item.assignmentId }, taskId, { focus: false });
   }
 
@@ -1397,9 +1399,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && !taskArchived && bootstrap && (!taskId || task) &&
     (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
       mayRestoreFailedDraft && savedFailedDraft === taskId));
-  const existingTargetKey = showComposer && chosenSessionMode === "existing" &&
-    !dispatchAssignmentId && !composerResultId && !dispatchForkId && taskRecovery?.handoff !== true &&
-    verifiedExistingTarget?.taskId === taskId ? verifiedExistingTarget.key : null;
+  // The composer reports a verified existing session only while it is picking one.
+  const existingTargetKey = verifiedExistingTarget?.taskId === taskId ? verifiedExistingTarget.key : null;
   const targetSession = taskSessionTarget(sessionsByTask, dispatchAssignmentId, existingTargetKey);
   useLayoutEffect(() => {
     if (!showComposer || !focusTaskComposer.current || !composerInput.current) return;
@@ -1761,7 +1762,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
             {task && (showTabs || graphVisible || reading.back || selectedAnchor) && <div className="task-reading-actions">
               {showTabs && <SessionTabs projection={projection} feedbackStore={feedbackStore} taskId={taskId}
-                selectedId={selectedId} targetSession={targetSession}
+                selectedId={selectedId} targetSession={showComposer ? targetSession : undefined}
                 onSelect={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId, pickSession: true })}
                 onContinue={disableForms ? undefined : session =>
                   chooseSource({ assignmentId: session.resumable.item.assignmentId })} />}

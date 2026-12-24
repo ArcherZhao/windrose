@@ -73,7 +73,7 @@ test("输入框挂着交接时只切阅读，由「继续会话」显式切换�
   await expect(input(page)).toBeFocused();
 });
 
-test("点最近会话恢复自动跟随；最近会话之后另有派发在等待时显式固定", async ({ page, request, workstation }) => {
+test("最近会话之后另有派发在等待时，点最近会话显式固定", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const waiting = { assignmentId: randomUUID() };
   const { taskId } = await sessionsTask(page, request, origin, base => [{
@@ -186,16 +186,53 @@ test("通过已有会话选择本任务会话时，标签栏同步显示发送�
   await expect(target(page, "会话 2")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "继续会话 2" })).toHaveCount(0);
 
+  // The composer already continues a task session, so tabs switch the target again.
   await tab(page, "会话 1").click();
   await expect(page.locator(`#assignment-${a1.assignmentId}`)).toBeVisible();
-  await expect(target(page, "会话 2")).toHaveCount(1);
-  await expect(page.getByRole("button", { name: "继续会话 1" })).toBeVisible();
+  await expect(target(page, "会话 1")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "继续会话 1" })).toHaveCount(0);
 
   await chooseSessionMode(page, "existing");
   await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption("outside-99");
   await page.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(page.locator(".session-tab-target")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "继续会话 1" })).toBeVisible();
+});
+
+test("选了新会话时点标签只切阅读；续上任务会话后点标签恢复同步切换", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, a1, b1 } = await sessionsTask(page, request, origin);
+  await page.goto(`${origin}/?task=${taskId}#assignment-${a1.assignmentId}`);
+  await chooseSessionMode(page, "new");
+  await expect(page.locator(".session-tab-target")).toHaveCount(0);
+  await tab(page, "会话 2").click();
+  await expect(page.locator(`#assignment-${b1.assignmentId}`)).toBeVisible();
+  await expect(page.locator(".session-tab-target")).toHaveCount(0);
+  await page.getByRole("button", { name: "继续会话 2" }).click();
+  await expect(target(page, "会话 2")).toHaveCount(1);
+  await tab(page, "会话 1").click();
+  await expect(target(page, "会话 1")).toHaveCount(1);
+});
+
+test("最新一轮失败、输入框隐藏时，点标签只切阅读，不唤出输入框", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, a1 } = await sessionsTask(page, request, origin, base => [{
+    ...base, assignmentId: randomUUID(), turn: 5, sessionId: "two", conversationKey: JSON.stringify([base.toolId, "two"]),
+    result: null, state: "failed", error: "执行失败", instruction: "失败的一轮",
+  }]);
+  await page.goto(`${origin}/?task=${taskId}`);
+  await expect(tab(page, "会话 2")).toHaveAttribute("aria-selected", "true");
+  await expect(input(page)).toHaveCount(0);
+  // With no composer there is no send target to mark.
+  await expect(page.locator(".session-tab-target")).toHaveCount(0);
+  await tab(page, "会话 1").click();
+  await expect(page.locator(`#assignment-${a1.assignmentId}`)).toBeVisible();
+  await expect(input(page)).toHaveCount(0);
+  await expect(page.locator(".session-tab-target")).toHaveCount(0);
+  // Continuing is still an explicit choice.
+  await page.getByRole("button", { name: "继续会话 1" }).click();
+  await expect(input(page)).toBeVisible();
+  await expect(target(page, "会话 1")).toHaveCount(1);
 });
 
 test("方向键只移动焦点，回车才切换；正文读取中的方向键不放弃定位", async ({ page, request, workstation }) => {

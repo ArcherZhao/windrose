@@ -15,7 +15,7 @@ function useFeedback(projection, store, taskId) {
   return useSyncExternalStore(source.subscribe, source.getSnapshot);
 }
 
-export function sessionTabId(group) {
+function sessionTabId(group) {
   return tabId(group.session ? `s${group.session.index}` : "pending");
 }
 
@@ -96,8 +96,10 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
   useLayoutEffect(() => {
     const element = scroller.current;
     if (!element || typeof ResizeObserver === "undefined") return;
+    // The list widens when a tab gains a symbol, without the scroller resizing.
     const observer = new ResizeObserver(() => updateEdges());
     observer.observe(element);
+    if (element.firstElementChild) observer.observe(element.firstElementChild);
     return () => observer.disconnect();
   }, []);
 

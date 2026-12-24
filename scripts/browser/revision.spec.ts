@@ -488,8 +488,8 @@ reviewTest("历史分叉中取回审稿修订时确认切换，保留独立分�
   const review = page.locator(`#assignment-${reviewId}`);
   await review.getByRole("link", { name: /审查 #/ }).click();
   const forkFromHere = page.getByRole("button", { name: /从此分叉/ });
-  // The reviewed turn stays mounted beside the inline review, so its fork history may still be open.
-  if (!await forkFromHere.isVisible()) await source.getByText("历史分叉", { exact: true }).click();
+  // The reviewed turn stays mounted beside the inline review, so its fork history is still open.
+  await expect(forkFromHere).toBeVisible();
   await forkFromHere.click();
   await expect(input(page)).toHaveText("独立分叉草稿");
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeEnabled();
