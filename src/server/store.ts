@@ -185,11 +185,15 @@ type ReviewDraft = {
   evidenceKind: "git" | "tool_reported" | "text_only";
   diffTruncated: boolean; changedFiles: string[]; workspace?: ReviewWorkspace;
 };
+/** A destination for a new cursor fork: an active task in the same project, or a new one. */
+export type ForkTarget = { taskId: string } | { new: { title?: string } };
+export type MoveTarget = { taskId: string; expectedTaskVersion: string } | { new: { title?: string } };
 type EnqueueOptions = {
   collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
   review?: true; fileReferenceInput?: FileReferenceInput;
   clientSubmittedAt?: string; externalHandoff?: ExternalHandoff;
   revision?: { revisionOfReviewId: string; revisionQuoteRange?: SourceRange };
+  target?: ForkTarget;
 };
 
 export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectIdentity | undefined) {
@@ -209,6 +213,11 @@ const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileRefe
 const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
   LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
 const ordinaryAssignment = "NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id = a.id)";
+// The native session a turn belongs to, as shown by its session tab. Requires dispatchSessionJoins.
+const conversationSessionColumn = `CASE WHEN s.fork_from_assignment_id IS NOT NULL THEN coalesce(s.session_id,
+    CASE WHEN a.execution_session_id = f.branch_session_id OR a.state IN (${activeAssignmentStates})
+      THEN f.branch_session_id END)
+  ELSE coalesce(s.session_id, a.execution_session_id, s.requested_session_id) END`;
 export const taskBodiesLimit = 24;
 const taskBodyBudget = 256 * 1024;
 const materialCandidateLifetimeMs = 7 * 24 * 60 * 60_000;
@@ -480,13 +489,22 @@ export class Store {
       } | undefined;
   }
 
-  memoryAssignment(taskId: string, assignmentId: string) {
-    return this.db.prepare(`SELECT a.instruction, a.state, a.error, r.text AS resultText,
+  /** Resolves evidence by assignment ID alone. A reference's task ID can predate a session move. */
+  memoryAssignment(assignmentId: string) {
+    return this.db.prepare(`SELECT a.task_id AS taskId, a.instruction, a.state, a.error, r.text AS resultText,
         coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_assignment_rowid >= a.rowid
           ORDER BY last_assignment_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
       FROM assignments a JOIN tasks t ON t.id = a.task_id LEFT JOIN results r ON r.assignment_id = a.id
-      WHERE a.task_id = ? AND a.id = ? AND t.lifecycle <> 'deleted'`).get(taskId, assignmentId) as
-      { instruction: string; state: string; error: string | null; resultText: string | null; workstationUuid: string } | undefined;
+      WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(assignmentId) as
+      { taskId: string; instruction: string; state: string; error: string | null; resultText: string | null;
+        workstationUuid: string } | undefined;
+  }
+
+  /** The task an assignment currently belongs to, after any session moves. */
+  assignmentTaskId(assignmentId: string) {
+    const row = this.db.prepare(`SELECT a.task_id AS taskId FROM assignments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(assignmentId);
+    return row ? String(row.taskId) : undefined;
   }
 
   projectRegistrations() {
@@ -785,6 +803,102 @@ export class Store {
     return { taskId, lifecycle: next, taskRevision: this.advanceTaskRevision(taskId) };
   }
 
+  /**
+   * Moves session segments to another task of the same project. A segment is every turn of one native session
+   * in this task, or one finished turn without a session (`assignment:<id>`). Reviews and verdicts follow
+   * the turns they review. `"all"` moves every segment and archives the emptied task.
+   */
+  moveSessions(sourceTaskId: string, sessionKeys: readonly string[] | "all", target: MoveTarget, expectedTaskVersion: string): {
+    taskId: string; targetTaskId: string; assignmentIds: string[]; sourceEmpty: boolean; archived?: true;
+  } {
+    if (!this.db.isTransaction) {
+      return writeTransaction(this.db, () => this.moveSessions(sourceTaskId, sessionKeys, target, expectedTaskVersion));
+    }
+    const source = this.writableTask(sourceTaskId);
+    if (this.resumeVersion(sourceTaskId) !== expectedTaskVersion) {
+      throw new RequestError(409, "任务已更新，请刷新后再移动", "TASK_VERSION_CHANGED");
+    }
+    if ("taskId" in target) {
+      if (target.taskId === sourceTaskId) throw new RequestError(400, "目标任务不能是当前任务");
+      if (this.writableTask(target.taskId).projectId !== source.projectId) {
+        throw new RequestError(400, "只能移到同一项目的任务");
+      }
+      if (this.resumeVersion(target.taskId) !== target.expectedTaskVersion) {
+        throw new RequestError(409, "目标任务已更新，请刷新后再移动", "TASK_VERSION_CHANGED");
+      }
+    }
+    // A frozen trajectory batch reads these tasks' turns until it settles.
+    if (this.db.prepare(`SELECT 1 FROM memory_dream_trajectories WHERE task_id IN (?, ?) AND batch IS NOT NULL LIMIT 1`)
+      .get(sourceTaskId, "taskId" in target ? target.taskId : sourceTaskId)) {
+      throw new RequestError(409, "记忆正在整理相关任务，请稍后再移动", "TASK_MEMORY_BUSY");
+    }
+    const rows = this.db.prepare(`SELECT a.id, a.tool_id AS toolId, a.state IN (${activeAssignmentStates}) AS active, a.instruction,
+        ar.source_assignment_id AS reviewSourceId, s.fork_from_assignment_id AS forkRootId,
+        ${conversationSessionColumn} AS sessionId, (${this.paLinkPredicate()}) AS paLinked
+      FROM assignments a ${dispatchSessionJoins} LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
+      WHERE a.task_id = ? ORDER BY a.rowid`).all(sourceTaskId) as {
+        id: string; toolId: string; active: number; instruction: string; reviewSourceId: string | null;
+        forkRootId: string | null; sessionId: string | null; paLinked: number;
+      }[];
+    const segmentOf = new Map<string, string>();
+    for (const row of rows) {
+      if (!row.reviewSourceId) segmentOf.set(row.id, row.sessionId === null ? `assignment:${row.id}` : JSON.stringify([row.toolId, row.sessionId]));
+    }
+    for (const row of rows) {
+      if (row.reviewSourceId) segmentOf.set(row.id, segmentOf.get(row.reviewSourceId) ?? `assignment:${row.id}`);
+    }
+    const selected = new Set(sessionKeys === "all" ? segmentOf.values() : sessionKeys);
+    const known = new Set(segmentOf.values());
+    if ([...selected].some(key => !known.has(key))) {
+      throw new RequestError(409, "要移动的会话已不在此任务中，请刷新后重试", "SESSION_MOVE_STALE");
+    }
+    const moved = rows.filter(row => selected.has(segmentOf.get(row.id)!));
+    const movedIds = new Set(moved.map(row => row.id));
+    const reasons = new Set<string>();
+    for (const row of moved) {
+      if (row.active) reasons.add("会话进行中，结束后再移动");
+      if (row.paLinked) reasons.add("这是个人助理委托的会话，暂不支持移动");
+    }
+    // session_forks is keyed by the fork root. Keep retries of a failed fork in the root's task.
+    const roots = new Set(rows.map(row => row.id));
+    if (rows.some(row => row.forkRootId && row.forkRootId !== row.id && roots.has(row.forkRootId) &&
+        movedIds.has(row.id) !== movedIds.has(row.forkRootId))) {
+      reasons.add("分叉重试与原失败派发需要一起移动");
+    }
+    if (reasons.size) throw new RequestError(409, [...reasons].join("；"), "SESSION_MOVE_REJECTED");
+    if (sessionKeys !== "all" && !moved.length) throw new RequestError(400, "请选择要移动的会话");
+    const targetTaskId = "taskId" in target ? target.taskId
+      : this.insertTask(source.projectId, moved[0]?.instruction ?? source.objective, target.new.title);
+    const assignmentIds = moved.map(row => row.id);
+    // Triggers advance only the new owner's revision.
+    this.db.prepare("UPDATE assignments SET task_id = ? WHERE id IN (SELECT value FROM json_each(?))")
+      .run(targetTaskId, JSON.stringify(assignmentIds));
+    this.advanceTaskRevision(sourceTaskId);
+    this.refreshLatestDelivery(sourceTaskId);
+    this.refreshLatestDelivery(targetTaskId);
+    const merge = sessionKeys === "all";
+    if (merge) this.changeTaskLifecycle(sourceTaskId, "archive");
+    return { taskId: sourceTaskId, targetTaskId, assignmentIds, sourceEmpty: moved.length === rows.length,
+      ...(merge ? { archived: true as const } : {}) };
+  }
+
+  private paLinkPredicate() {
+    const links = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'pa_task_links'").get();
+    return links ? `${this.paOriginPredicate("a")} OR EXISTS (SELECT 1 FROM pa_task_links link WHERE link.assignmentId = a.id)`
+      : this.paOriginPredicate("a");
+  }
+
+  /** Mirrors the overview_record_delivery_by_completion trigger for a task whose turns changed owner. */
+  private refreshLatestDelivery(taskId: string) {
+    this.db.prepare("DELETE FROM overview_latest_deliveries WHERE task_id = ?").run(taskId);
+    this.db.prepare(`INSERT INTO overview_latest_deliveries (task_id, assignment_id, delivered_at, assignment_order)
+      SELECT t.id, a.id, coalesce(m.finished_at, a.started_at, t.created_at), a.rowid
+      FROM tasks t JOIN assignments a ON a.task_id = t.id JOIN results r ON r.assignment_id = a.id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE t.id = ? AND a.state = 'succeeded'
+      ORDER BY coalesce(m.finished_at, a.started_at, t.created_at) DESC, a.rowid DESC LIMIT 1`).run(taskId);
+  }
+
   private advanceTaskRevision(taskId: string) {
     const { revision } = this.db.prepare(`INSERT INTO task_revisions (task_id, revision) VALUES (?, 1)
       ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1
@@ -899,10 +1013,15 @@ export class Store {
           a.revision_quote_start AS revisionQuoteStart, a.revision_quote_end AS revisionQuoteEnd,
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
           CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
-          CASE WHEN s.fork_from_assignment_id IS NOT NULL THEN coalesce(s.session_id,
-            CASE WHEN a.execution_session_id = f.branch_session_id OR a.state IN (${activeAssignmentStates})
-              THEN f.branch_session_id END)
-            ELSE coalesce(s.session_id, a.execution_session_id, s.requested_session_id) END AS conversationSessionId,
+          ${conversationSessionColumn} AS conversationSessionId,
+          (SELECT json_object('taskId', origin.id, 'title', coalesce(origin.title, substr(origin.objective, 1, 160)))
+            FROM assignments reference JOIN tasks origin ON origin.id = reference.task_id
+            WHERE reference.id = coalesce(
+              CASE WHEN s.fork_cursor_id IS NOT NULL THEN s.fork_delivered_from_assignment_id END,
+              s.fork_from_assignment_id,
+              (SELECT assignment_id FROM results WHERE id = a.source_result_id),
+              a.revision_of_review_id)
+              AND reference.task_id <> a.task_id AND origin.lifecycle <> 'deleted') AS sourceTaskJson,
           s.fork_from_assignment_id AS forkFromAssignmentId,
           s.fork_delivered_from_assignment_id AS forkDeliveredFromAssignmentId,
           s.fork_points AS forkPointsJson,
@@ -950,7 +1069,7 @@ export class Store {
         WHERE a.task_id = ? ORDER BY a.rowid
       `).all(taskId) as (Omit<Assignment, "instruction" | "error"> &
         Partial<Omit<BodyRow, "assignmentId" | "resultId">> & {
-        resultId: string | null; sessionId: string | null; sessionScope: string | null;
+        resultId: string | null; sessionId: string | null; sessionScope: string | null; sourceTaskJson: string | null;
         revisionOfReviewId: string | null; revisionQuoteKind: "full" | "source" | null;
         revisionQuoteStart: number | null; revisionQuoteEnd: number | null;
         targetSessionId: string | null; conversationSessionId: string | null;
@@ -997,7 +1116,7 @@ export class Store {
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson,
           revisionOfReviewId, revisionQuoteKind, revisionQuoteStart, revisionQuoteEnd,
           acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason,
-          paOriginated, settlementKind, ...item }, index) => {
+          paOriginated, settlementKind, sourceTaskJson, ...item }, index) => {
           const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
             ? forkAccess?.(item.toolId) : undefined;
           const recovery = toolFork
@@ -1013,8 +1132,10 @@ export class Store {
             : undefined;
           const body = bodies?.get(item.assignmentId);
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
+          const sourceTask = sourceTaskJson ? JSON.parse(sourceTaskJson) as { taskId: string; title: string } : undefined;
           return {
             ...item, paOriginated: Boolean(paOriginated), settlementKind,
+            ...(sourceTask ? { sourceTaskId: sourceTask.taskId, sourceTaskTitle: sourceTask.title } : {}),
             ...(hasContext ? { hasContext: true } : {}), ...blockers.get(item.assignmentId),
             ...(revisionOfReviewId ? { revisionOfReviewId, revisionQuoteKind,
               ...(revisionQuoteStart !== null && revisionQuoteEnd !== null
@@ -1430,11 +1551,16 @@ export class Store {
       return writeTransaction(this.db, () => this.createTask(projectId, toolId, instruction, resume, settings,
         defaultTimeoutMs, imageId, collectDiffs, freezeContext, fileReferenceInput, clientSubmittedAt, externalHandoff));
     }
-    const taskId = randomUUID();
-    this.db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)")
-      .run(taskId, projectId, instruction, new Date().toISOString());
+    const taskId = this.insertTask(projectId, instruction);
     return this.enqueue(taskId, toolId, instruction, null, resume, settings, defaultTimeoutMs, imageId, undefined,
       { collectDiffs, freezeContext, newTask: true, fileReferenceInput, clientSubmittedAt, externalHandoff });
+  }
+
+  private insertTask(projectId: string, objective: string, title?: string) {
+    const taskId = randomUUID();
+    this.db.prepare("INSERT INTO tasks (id, project_id, objective, created_at, title) VALUES (?, ?, ?, ?, ?)")
+      .run(taskId, projectId, objective, new Date().toISOString(), title ?? null);
+    return taskId;
   }
 
   previewDispatch(task: string | { projectId: string }, toolId: string, instruction: string, sourceResultId: string | null,
@@ -1599,8 +1725,14 @@ export class Store {
     sourceRange?: SourceRange, options?: EnqueueOptions) {
     const task = this.writableTask(taskId);
     const { projectId } = task;
+    if (options?.target && !(resume?.forkFromAssignmentId && resume.forkCursorId)) {
+      throw new RequestError(400, "只有定点分叉可以选择目标任务");
+    }
     const { material, externalHandoff, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, memoryCutoff, compiled, revisionQuoteKind } =
       this.prepareDispatch(task, toolId, instruction, sourceResultId, resume, settings, sourceRange, options);
+    // A cursor fork roots at its own assignment, so the new branch can start in another task.
+    // Sources were verified in the route's task above.
+    const destinationId = options?.target ? this.forkDestination(task, options.target, instruction) : taskId;
     const assignmentId = randomUUID();
     const resolvedForkRootId = forkRootId ?? (forkCursorId ? assignmentId : null);
     this.db.prepare(`
@@ -1608,7 +1740,7 @@ export class Store {
         material_text, material_source_result_id, external_handoff, state, client_submitted_at,
         revision_of_review_id, revision_quote_kind, revision_quote_start, revision_quote_end)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
-    `).run(assignmentId, taskId, toolId, instruction, options?.fileReferenceInput ? JSON.stringify(options.fileReferenceInput) : null,
+    `).run(assignmentId, destinationId, toolId, instruction, options?.fileReferenceInput ? JSON.stringify(options.fileReferenceInput) : null,
       sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null,
       material?.text ?? null, material?.sourceResultId ?? null, externalHandoff ? JSON.stringify(externalHandoff) : null,
       options?.clientSubmittedAt ?? null, options?.revision?.revisionOfReviewId ?? null, revisionQuoteKind ?? null,
@@ -1641,7 +1773,15 @@ export class Store {
         composerSettings ? 1 : 0,
       );
     }
-    return { taskId, assignmentId };
+    return { taskId: destinationId, assignmentId };
+  }
+
+  private forkDestination(source: Task, target: ForkTarget, objective: string) {
+    if ("new" in target) return this.insertTask(source.projectId, objective, target.new.title);
+    if (target.taskId === source.taskId) return source.taskId;
+    const destination = this.writableTask(target.taskId);
+    if (destination.projectId !== source.projectId) throw new RequestError(400, "只能分叉到同一项目的任务");
+    return destination.taskId;
   }
 
   private memorySessionHistory(
@@ -1994,7 +2134,9 @@ export class Store {
         JOIN assignment_sessions prior ON prior.assignment_id = delivered.id
         WHERE delivered.id = CASE WHEN s.fork_from_assignment_id IS NULL THEN s.resume_from_assignment_id
           ELSE s.fork_delivered_from_assignment_id END AND delivered.state = 'succeeded'
-          AND delivered.task_id = a.task_id AND delivered.tool_id = a.tool_id
+          AND (delivered.task_id = a.task_id OR (s.fork_cursor_id IS NOT NULL AND (
+            SELECT project_id FROM tasks WHERE id = delivered.task_id) = (SELECT project_id FROM tasks WHERE id = a.task_id)))
+          AND delivered.tool_id = a.tool_id
           AND prior.scope IN (SELECT value FROM json_each(?)) AND prior.session_id = s.requested_session_id
       ) AS deliveredFromId, (
         SELECT prior.cursor_position FROM assignment_sessions prior

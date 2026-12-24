@@ -16,6 +16,8 @@ export type TasteDraft = DraftProposal & { directId: string; reviewIds: string[]
 export type TasteSource = {
   candidates: (cutoff: string, allowedIds: string[]) => { taskId: string; revision: number; projectId: string }[];
   read: (taskId: string) => TasteTask | undefined;
+  /** The task holding an assignment now. Evidence references keep the task ID from extraction time. */
+  locate?: (assignmentId: string) => string | undefined;
 };
 export type TasteHooks = TasteSource & {
   beginBatch?: () => (() => void) | void;
