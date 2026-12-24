@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type APIRequestContext } from "@playwright/test";
 import { failedLongReplyPrompt, test } from "./fixtures.ts";
-import { createDeliveredTask, input, isBoundRequest, openPendingNotice, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, taskAssignments } from "./helpers.ts";
 
 const reviewTest = test.extend({ workstationMode: "review" });
 
@@ -18,6 +18,13 @@ async function createReviewedTask(origin: string, request: APIRequestContext) {
   const { assignmentId: reviewId } = await result.json();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId))[1]?.state).toBe("succeeded");
   return { taskId, original, reviewId, workstationUuid };
+}
+
+// Reviews read inside the reviewed session. Another session's tab unmounts them.
+async function addOtherSession(origin: string, request: APIRequestContext, taskId: string) {
+  await addRound(origin, request, taskId, { toolId: "alternate", instruction: "验证默认续聊 other-session" });
+  return (page: import("@playwright/test").Page) => page.getByRole("tablist", { name: "任务会话" })
+    .getByRole("tab", { name: /^会话 2 ·/ }).click();
 }
 
 reviewTest("取消临时交接后普通续聊不会恢复已失效的修订归因", async ({ page, request, workstation }) => {
@@ -52,12 +59,13 @@ reviewTest("取消临时交接后普通续聊不会恢复已失效的修订归�
 reviewTest("切换阅读分支保留裁决理由草稿，且按裁决对象隔离", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, original, reviewId } = await createReviewedTask(origin, request);
+  const openOther = await addOtherSession(origin, request, taskId);
   await page.goto(`${origin}/?task=${taskId}#assignment-${reviewId}`);
   const review = page.locator(`#assignment-${reviewId}`);
   const reason = review.getByRole("textbox", { name: "裁决理由（可选）" });
   await review.getByRole("button", { name: "采纳原实现" }).click();
   await reason.fill("原派发未保存的理由");
-  await review.getByRole("link", { name: /审查 #/ }).click();
+  await openOther(page);
   await expect(review).toHaveCount(0);
   await page.locator(`#collaboration-node-${reviewId}`).click();
   await expect(reason).toHaveValue("原派发未保存的理由");
@@ -117,6 +125,7 @@ for (const verdict of ["revised", "accepted"]) {
 reviewTest("保存裁决理由期间切换阅读分支，成功后只清除已保存的编辑", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, original, reviewId } = await createReviewedTask(origin, request);
+  const openOther = await addOtherSession(origin, request, taskId);
   await page.goto(`${origin}/?task=${taskId}#assignment-${reviewId}`);
   const review = page.locator(`#assignment-${reviewId}`);
   const reason = review.getByRole("textbox", { name: "裁决理由（可选）" });
@@ -137,7 +146,7 @@ reviewTest("保存裁决理由期间切换阅读分支，成功后只清除已�
   try {
     await review.getByRole("button", { name: "保存理由" }).click();
     await responseHeld.promise;
-    await review.getByRole("link", { name: /审查 #/ }).click();
+    await openOther(page);
     await expect(review).toHaveCount(0);
   } finally {
     release.resolve();
@@ -478,8 +487,10 @@ reviewTest("历史分叉中取回审稿修订时确认切换，保留独立分�
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toHaveCount(0);
   const review = page.locator(`#assignment-${reviewId}`);
   await review.getByRole("link", { name: /审查 #/ }).click();
-  await source.getByText("历史分叉", { exact: true }).click();
-  await page.getByRole("button", { name: /从此分叉/ }).click();
+  const forkFromHere = page.getByRole("button", { name: /从此分叉/ });
+  // The reviewed turn stays mounted beside the inline review, so its fork history may still be open.
+  if (!await forkFromHere.isVisible()) await source.getByText("历史分叉", { exact: true }).click();
+  await forkFromHere.click();
   await expect(input(page)).toHaveText("独立分叉草稿");
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeEnabled();
   await page.getByRole("button", { name: "返回原草稿" }).click();
@@ -608,6 +619,7 @@ for (const action of ["保存理由", "带意见回原会话修订"]) {
 reviewTest("改判回执迟到只收起旧裁决编辑，不替换当前分支的派发草稿", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, original, reviewId } = await createReviewedTask(origin, request);
+  const openOther = await addOtherSession(origin, request, taskId);
   await page.goto(`${origin}/?task=${taskId}#assignment-${reviewId}`);
   const review = page.locator(`#assignment-${reviewId}`);
   const reason = review.getByRole("textbox", { name: "裁决理由（可选）" });
@@ -632,13 +644,13 @@ reviewTest("改判回执迟到只收起旧裁决编辑，不替换当前分支�
   try {
     await review.getByRole("button", { name: "带意见回原会话修订" }).click();
     await responseHeld.promise;
-    await review.getByRole("link", { name: /审查 #/ }).click();
+    await openOther(page);
     await expect(review).toHaveCount(0);
   } finally {
     release.resolve();
   }
   expect((await settled).status()).toBe(200);
-  await expect(page.locator(`#assignment-${original.assignmentId}`)).toBeVisible();
+  await expect(page.getByRole("tab", { name: /^会话 2 ·/ })).toHaveAttribute("aria-selected", "true");
   await expect(input(page)).toHaveText("要保留的派发草稿");
   await page.locator(`#collaboration-node-${reviewId}`).click();
   await expect(review.getByRole("button", { name: "带意见回原会话修订" })).toHaveAttribute("aria-pressed", "true");
@@ -823,7 +835,7 @@ reviewTest("同一会话内后续修订成功不覆盖前一次失败", async ({
     await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe(state);
   }
   await page.goto(origin + "/?task=" + taskId + "#assignment-" + reviewId);
-  const links = page.locator(".collaboration-branch");
+  const links = page.locator("#assignment-" + reviewId + " .collaboration-branch");
   await expect(links).toHaveCount(2);
   await expect(links.first()).toHaveAttribute("data-state", "error");
   await expect(links.first()).toContainText("执行失败");

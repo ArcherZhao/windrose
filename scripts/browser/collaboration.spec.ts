@@ -461,7 +461,8 @@ test("修订来源区分审稿归因、完整引用及确认回流", async ({ pa
   await expect(returnArrow(rewritten.assignmentId)).toHaveCount(0);
   await expect(returnArrow(quoted.assignmentId)).toBeVisible();
   await page.locator("#collaboration-node-" + review.assignmentId).click();
-  const branches = page.locator(".collaboration-branch");
+  // The review reads inline in the reviewed session; its revisions are listed on its own card.
+  const branches = page.locator("#assignment-" + review.assignmentId + " .collaboration-branch");
   await expect(branches).toHaveCount(3);
   await expect(branches.locator(".collaboration-branch-status")).toHaveText(["已交付", "已交付", "1 项待核对"]);
 });

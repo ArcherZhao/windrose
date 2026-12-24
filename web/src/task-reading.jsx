@@ -80,6 +80,14 @@ function restoreFocus(viewport, rail, saved, fallback) {
   if (!focus(owner)) focus(fallback);
 }
 
+// Moving focus along the session tabs or pressing one (a long press opens its
+// details; a click starts its own navigation) is not taking over the reading position.
+const tabKeys = new Set(["ArrowLeft", "ArrowRight", "Home", "End"]);
+function movesAlongTabs(event) {
+  if (!event?.target.closest?.("[role=tablist]")) return false;
+  return event.type === "keydown" ? tabKeys.has(event.key) : event.type === "pointerdown" || event.type === "touchstart";
+}
+
 function focusedFeedbackTarget(viewport) {
   const focused = document.activeElement;
   const target = focused?.closest(".dispatch-approvals, [id^='elicitation-'], .subagent-branch, .dispatch-steer, [id^='assignment-check-']");
@@ -200,6 +208,8 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
   const main = useRef(null);
   const rail = useRef(null);
   const current = useRef(null);
+  // Records inline review heights as already accounted for by an anchor correction.
+  const rebaselineReviews = useRef(null);
   const route = useRef(location.href);
   const { saved, layer, missing, remembered, selectedId } =
     readingTarget(visit, scope, selectedAnchor, results, task, assignmentsById, fallback);
@@ -277,7 +287,10 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     const reading = readingAnchor.current;
     readingAnchor.current = null;
     if (!fresh) {
-      if (reading?.taskId === taskId && reading.visit === visit) compensate(viewport, reading);
+      if (reading?.taskId === taskId && reading.visit === visit) {
+        compensate(viewport, reading);
+        rebaselineReviews.current?.();
+      }
       return;
     }
     current.current = null;
@@ -312,7 +325,9 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
         current.current = position;
         // History traversal can issue a native fragment jump after React commits.
         requestAnimationFrame(() => {
-          if (current.current === position) compensate(viewport, position);
+          if (current.current !== position) return;
+          compensate(viewport, position);
+          rebaselineReviews.current?.();
         });
         if (rail.current) rail.current.scrollTop = position.railTop ?? 0;
       } else if (selectedAnchor && card && !missing) {
@@ -321,10 +336,12 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
         destination.scrollIntoView({ block: "start" });
         focus(destination);
       } else viewport.scrollTo({ top: viewport.scrollHeight });
+      rebaselineReviews.current?.();
       if (selectedId) remember({ selectedId });
       setFollowingVisit(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 8 ? visit : null);
     }
-    function stopWaiting() {
+    function stopWaiting(event) {
+      if (movesAlongTabs(event)) return;
       if (serial !== navigationSerial.current || applied.current?.visit === visit) return;
       observer.disconnect();
       applied.current = { visit, selectedId };
@@ -363,7 +380,8 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     const viewport = workspaceScroll.current;
     if (!viewport || !visible || !taskId) return;
     const clearAnchor = () => { current.current = null; readingAnchor.current = null; };
-    const cancel = () => {
+    const cancel = event => {
+      if (movesAlongTabs(event)) return;
       clearAnchor();
       // Approval details can arrive after the card itself was located.
       takeOver();
@@ -377,14 +395,56 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
       readingAnchor.current = { ...(feedback ?? snapshot(viewport)), taskId, visit };
     }
     viewport.addEventListener("windrose:before-markdown", beforeMarkdown);
+    // An inline review can stream above the reading position of the session it
+    // belongs to. Shift by its growth only while it lies wholly above the viewport.
+    // Created before the anchor observer, so that one then measures no offset; a
+    // correction of the anchor (here or on navigation) re-baselines the heights it already accounted for.
+    const reviewHeights = new Map();
+    const reviews = new ResizeObserver(entries => {
+      const top = viewport.getBoundingClientRect().top;
+      let shift = 0;
+      for (const { target } of entries) {
+        const rect = target.getBoundingClientRect();
+        const before = reviewHeights.get(target);
+        reviewHeights.set(target, rect.height);
+        if (before === undefined) continue;
+        if (rect.bottom - (rect.height - before) <= top) shift += rect.height - before;
+      }
+      if (shift && applied.current?.visit === visit) viewport.scrollTop += shift;
+    });
+    const watch = element => {
+      if (reviewHeights.has(element)) return;
+      reviewHeights.set(element, undefined);
+      reviews.observe(element);
+    };
+    const reviewsIn = node => node.nodeType !== Node.ELEMENT_NODE ? [] :
+      node.matches("article[data-inline-review]") ? [node] : node.querySelectorAll("article[data-inline-review]");
+    // Streamed text adds text nodes and inline elements; only scan what was added.
+    const watchReviews = mutations => {
+      let removed = false;
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) for (const element of reviewsIn(node)) watch(element);
+        if (!removed) for (const node of mutation.removedNodes) if (node.nodeType === Node.ELEMENT_NODE) { removed = true; break; }
+      }
+      if (removed) for (const element of reviewHeights.keys()) if (!element.isConnected) {
+        reviews.unobserve(element);
+        reviewHeights.delete(element);
+      }
+    };
+    for (const element of viewport.querySelectorAll("article[data-inline-review]")) watch(element);
+    rebaselineReviews.current = () => {
+      for (const element of reviewHeights.keys()) reviewHeights.set(element, element.getBoundingClientRect().height);
+    };
     // Local body subscriptions can commit without re-rendering the page.
     const bodyChanges = new MutationObserver(mutations => {
+      watchReviews(mutations);
       if (applied.current?.visit === visit) restoreAddedFollowups(viewport, pendingFollowups.current, mutations);
       const anchor = readingAnchor.current;
       if (!anchor || anchor.taskId !== taskId || anchor.visit !== visit) return;
       readingAnchor.current = null;
       if (applied.current?.visit === visit) {
         compensate(viewport, anchor);
+        rebaselineReviews.current();
         // Continue to compensate the new anchor for late code/image layout
         // only when the user has not moved the reading position.
         if (anchor.part || anchor.feedbackTarget) current.current = anchor;
@@ -402,6 +462,8 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     viewport.addEventListener("wheel", cancel, { passive: true });
     return () => {
       observer.disconnect();
+      reviews.disconnect();
+      rebaselineReviews.current = null;
       bodyChanges.disconnect();
       viewport.removeEventListener("windrose:before-markdown", beforeMarkdown);
       events.forEach(name => workspace.removeEventListener(name, cancel, true));

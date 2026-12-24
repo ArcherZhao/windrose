@@ -103,6 +103,7 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
       childrenById.get(edge.sourceId).push(node);
     }
   }
+  const { groups, groupById } = readingGroups(entries, sessions, incoming);
   const supportsChildren = entries.some(({item}) => item.processFeedback?.subagents?.some(child => !isFollowup(child)));
   function bodyFor(id) {
     const item = byId.get(id)?.item;
@@ -115,9 +116,91 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
   return {
     byId, byResult, nodes, turns, incoming, outgoing, missing, childrenById, sessions, reader, bodyFor,
     scopeFor: id => scopeById.get(id),
-    entriesFor: id => scopeById.get(id)?.entries ?? [],
+    groups,
+    groupFor: id => groupById.get(id),
+    // Reading follows the session a dispatch belongs to; a review is read inside the reviewed session.
+    entriesFor: id => groupById.get(id)?.entries ?? [],
     visible: nodes.length > 1 || outgoing.size > 0 || supportsChildren || entries.some(({item}) => item.state === "needs_check"),
   };
+}
+
+// The reading view groups a task by session. A review joins the group of the turn it
+// reviews and follows that turn; dispatches without a confirmed session, and reviews
+// whose source cannot be located, share one trailing "pending" group. Session groups
+// keep the alias order so a late-confirmed session is appended, never inserted.
+function readingGroups(entries, sessions, incoming) {
+  const hostById = new Map();
+  function hostOf(entry) {
+    const id = entry.item.assignmentId;
+    if (hostById.has(id)) return hostById.get(id);
+    hostById.set(id, null);
+    const source = entry.item.review ? incoming.get(id)?.find(edge => edge.kind === "review")?.source : entry;
+    const host = source === entry ? entry : source ? hostOf(source) : null;
+    hostById.set(id, host);
+    return host;
+  }
+  const reviewsByHost = new Map();
+  const bySession = new Map();
+  const pending = { key: "pending", session: null, main: [] };
+  for (const entry of entries) {
+    const host = hostOf(entry);
+    if (host && host !== entry) {
+      if (!reviewsByHost.has(host)) reviewsByHost.set(host, []);
+      reviewsByHost.get(host).push(entry);
+      continue;
+    }
+    const session = sessions.byAssignment.get(entry.item.assignmentId);
+    let group = pending;
+    if (session) {
+      group = bySession.get(session.key);
+      if (!group) bySession.set(session.key, group = { key: JSON.stringify(["session", session.key]), session, main: [] });
+    }
+    group.main.push(entry);
+  }
+  const ordered = [...bySession.values()].sort((a, b) => a.session.index - b.session.index);
+  if (pending.main.length) ordered.push(pending);
+  const groupById = new Map();
+  const groups = ordered.map(({ key, session, main }) => {
+    const group = { key, session, entries: main.flatMap(entry => [entry, ...reviewsByHost.get(entry) ?? []]) };
+    for (const entry of group.entries) groupById.set(entry.item.assignmentId, group);
+    return group;
+  });
+  return { groups, groupById };
+}
+
+// Status shown on a session tab: execution, pending actions and failure across the
+// group, including inline reviews. Failure only reflects the group's latest turn.
+// A group's latest ordinary turn (a review only when the group has nothing else):
+// what its tab opens and what its status describes.
+export function groupLatest(group) {
+  return (group.entries.findLast(entry => !entry.item.review) ?? group.entries.at(-1))?.item;
+}
+
+export function groupStatus(group, countsById) {
+  const summary = { approval: 0, elicitation: 0, needs_check: 0, childWaiting: false };
+  let active = false;
+  for (const { item } of group.entries) {
+    const counts = countsById?.get(item.assignmentId);
+    if (counts) {
+      summary.approval += counts.approval;
+      summary.elicitation += counts.elicitation;
+      summary.needs_check += counts.needs_check;
+      summary.childWaiting ||= counts.childWaiting;
+    }
+    if (liveStates.has(item.state)) active = true;
+  }
+  const last = groupLatest(group);
+  const error = Boolean(last && (last.cancelledAt || last.state === "failed" || last.state === "interrupted"));
+  return { active, error, count: summary.approval + summary.elicitation + summary.needs_check, summary, last };
+}
+
+// A finished review starts folded once it has been acted on: dismissed, revised,
+// passed, or followed by a verdict on the original saved after this review finished.
+export function reviewHandled(item, original, projection) {
+  if (!item.review || item.state !== "succeeded" || item.cancelledAt) return false;
+  if (item.verdict || item.review.parsedVerdict === "PASS") return true;
+  if (projection?.outgoing.get(item.assignmentId)?.some(edge => edge.kind === "revision")) return true;
+  return Date.parse(original?.verdict?.updatedAt) >= Date.parse(item.finishedAt);
 }
 
 function interval(item) {

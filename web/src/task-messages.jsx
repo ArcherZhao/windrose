@@ -54,7 +54,7 @@ export function TaskMessage({ index, entry, render, load, Item }) {
       <LoadedMessage index={index} item={loaded} label={label} render={render} bodyRead={bodyRead}/>
     </Item>;
   return <article className="assignment" id={`assignment-${item.assignmentId}`}
-    data-assignment={item.assignmentId} data-body-missing="" data-body-pending={!error || undefined}>
+    data-assignment={item.assignmentId} data-inline-review={item.review ? "" : undefined} data-body-missing="" data-body-pending={!error || undefined}>
     {bodyRead}
   </article>;
 }
@@ -64,7 +64,7 @@ export function TaskMessage({ index, entry, render, load, Item }) {
 function adjacent(projection, id, allow) {
   if (!allow || !id) return [];
   const entries = projection.entriesFor(id);
-  const at = projection.turns.get(id) - 1;
+  const at = entries.findIndex(entry => entry.item.assignmentId === id);
   return [entries[at - 1], entries[at + 1]].flatMap(entry =>
     entry?.item.bodiesLoaded === false ? [entry.item.assignmentId] : []);
 }
@@ -79,7 +79,7 @@ export function useMessageReads({ index, task, projection, reading, workspaceScr
   const active = Boolean(visible && task?.view === "compact");
   const anchorId = position?.id?.slice("assignment-".length);
   const focusOwner = position?.owner?.slice("assignment-".length);
-  const target = anchorId && projection.scopeFor(anchorId) === projection.scopeFor(selectedId) ? anchorId : selectedId;
+  const target = anchorId && projection.groupFor(anchorId) === projection.groupFor(selectedId) ? anchorId : selectedId;
   const combine = useMemo(() => {
     const connection = navigator.connection;
     return !connection?.saveData && (!connection?.effectiveType || connection.effectiveType === "4g") &&

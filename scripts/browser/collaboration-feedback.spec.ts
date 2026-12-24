@@ -28,7 +28,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
     await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
   });
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
-    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], state: "running", result: undefined }, detail.assignments[1]] } }));
+    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }] } }));
   await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...await response.json(), version: detail.version,
@@ -144,7 +144,7 @@ test("纠偏仅在明确拒绝后允许重新发送，损坏成功回执保留�
     await route.fulfill({ response, json: { ...await response.json(), taskEvents: false } });
   });
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
-    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], state: "running", result: undefined }, detail.assignments[1]] } }));
+    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }] } }));
   await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...await response.json(), version: detail.version,

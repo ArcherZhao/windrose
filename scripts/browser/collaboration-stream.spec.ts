@@ -160,10 +160,11 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
           instruction: other.instruction, result: other.result }] } });
       }
       return route.fulfill({ json: { ...detail, view: "compact", version: snapshot.version, assignments: [
-        terminal ? { ...parent, bodiesLoaded: true, result: { ...parent.result, text: finalText },
+        // Distinct sessions: dispatches without one are read together in the pending group.
+        terminal ? { ...parent, conversationKey: "parent", bodiesLoaded: true, result: { ...parent.result, text: finalText },
           processFeedback: { ...parent.processFeedback, parts: [], subagents: endedChildren } } :
-          { ...parent, bodiesLoaded: true, state: "running", result: null, startedAt, finishedAt: undefined },
-        { ...other, bodiesLoaded: false, instruction: undefined, result: { ...other.result, text: undefined } },
+          { ...parent, conversationKey: "parent", bodiesLoaded: true, state: "running", result: null, startedAt, finishedAt: undefined },
+        { ...other, conversationKey: "other", bodiesLoaded: false, instruction: undefined, result: { ...other.result, text: undefined } },
       ] } });
     });
     await page.route(url => url.pathname === path + "/status", async route => {
