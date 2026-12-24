@@ -1167,6 +1167,17 @@ export class Store {
     `).get(taskId, resultId) as { assignmentId: string; deliveryEvidence: string | null } | undefined;
   }
 
+  /** Delivered text for artifact lookup. No state filter: background work keeps a delivered dispatch running. */
+  artifactResult(taskId: string, resultId: string) {
+    return this.db.prepare(`SELECT t.project_id AS projectId, r.text, m.finished_at AS finishedAt,
+        m.process_feedback AS processFeedback
+      FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
+      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.task_id = ? AND r.id = ? AND t.lifecycle <> 'deleted'
+    `).get(taskId, resultId) as { projectId: string; text: string; finishedAt: string | null;
+      processFeedback: string | null } | undefined;
+  }
+
   reviewSource(taskId: string, sourceAssignmentId: string) {
     this.writableTask(taskId);
     const row = this.db.prepare(`SELECT a.id AS sourceAssignmentId, a.tool_id AS toolId, a.state,

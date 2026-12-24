@@ -41,6 +41,18 @@ function readDefaultMode(value: unknown, toolId: string) {
 
 export const defaultBackgroundWorkTimeoutMs = 3_600_000;
 
+function readArtifactRoots(value: unknown) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some(entry => typeof entry !== "string" || !isAbsolute(entry))) {
+    throw new Error("artifactRoots 必须是绝对路径数组");
+  }
+  return value.map(entry => {
+    const path = resolve(entry);
+    if (dirname(path) === path) throw new Error("artifactRoots 不能使用文件系统根目录");
+    return path;
+  });
+}
+
 export type ServiceConfig = {
   port: number;
   databasePath: string;
@@ -65,6 +77,8 @@ export type ServiceConfig = {
   /** Let the local page manage tool authentication (defaults to localToolApprovals when omitted). */
   localToolAuth?: boolean;
   remoteSessionRead?: boolean;
+  /** Extra absolute directories whose files can be previewed as dispatch artifacts. */
+  artifactRoots?: string[];
   allowPersistentToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
   codexGracefulStop?: boolean;
@@ -241,6 +255,7 @@ export function loadConfig(filename: string): ServiceConfig {
     webRoot: raw.webRoot ? resolve(root, raw.webRoot) : undefined,
     remoteWorkstations: readRemoteWorkstationConfig(raw.remoteWorkstations, root),
     remoteStateDirectory: resolve(root, "var/remote"),
+    artifactRoots: readArtifactRoots(raw.artifactRoots),
     memory: readMemoryConfig(raw.memory, root),
     review: readReviewConfig(raw.review, tools),
   };

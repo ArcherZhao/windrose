@@ -6,6 +6,7 @@ import { request as httpsRequest } from "node:https";
 import { resolve } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
+import { artifactContentLimit, artifactContentPath, artifactContentPolicy, artifactContentTypes, artifactListPath } from "./artifact-routes.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { RequestError } from "./request-error.ts";
 import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath, taskLifecyclePath, taskTitlePath } from "./request-input.ts";
@@ -42,7 +43,8 @@ const workspaceRoutes = {
     "/api/composer-defaults", "/api/tool-options", "/api/push",
     "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",
     "/api/tasks/:id/assignments/:assignmentId/material",
-    "/api/tasks/:id/results/:resultId/material-candidates", assignmentContextPath, ...memoryReadPaths],
+    "/api/tasks/:id/results/:resultId/material-candidates", artifactListPath, artifactContentPath,
+    assignmentContextPath, ...memoryReadPaths],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
     taskLifecyclePath, boundWorkstationPath(taskLifecyclePath), taskTitlePath, boundWorkstationPath(taskTitlePath),
     "/api/assignments/:id/cancel", "/api/assignments/:id/stop",
@@ -138,7 +140,7 @@ function invalidResponse() {
 }
 
 async function requestGateway(url: URL, headers: OutgoingHttpHeaders, reply: FastifyReply, payload?: Buffer,
-  streamingShutdown?: AbortSignal) {
+  streamingShutdown?: AbortSignal, binary = false) {
   const timeout = new AbortController();
   const timeoutTimer = setTimeout(() => timeout.abort(), 15_000);
   timeoutTimer.unref();
@@ -160,6 +162,10 @@ async function requestGateway(url: URL, headers: OutgoingHttpHeaders, reply: Fas
         if (streamingShutdown && response.statusCode === 200 && eventStreamType.test(response.headers["content-type"] ?? "")) {
           clearTimeout(timeoutTimer);
           response.setTimeout(45_000, () => response.destroy());
+        } else if (binary && response.statusCode === 200) {
+          // The deadline covers headers; a large file only has to keep arriving.
+          clearTimeout(timeoutTimer);
+          response.setTimeout(30_000, () => response.destroy());
         }
         accept(response);
       });
@@ -257,8 +263,21 @@ async function forward(connection: Connection, route: string, request: Workspace
     payload = Buffer.isBuffer(request.body) ? request.body : Buffer.from(JSON.stringify(request.body));
     headers["Content-Length"] = payload.length;
   }
-  const response = await requestGateway(url, headers, reply, payload, streamingShutdown);
+  const binary = route === artifactContentPath;
+  const response = await requestGateway(url, headers, reply, payload, streamingShutdown, binary);
   const status = gatewayStatus(response, reply);
+  if (binary && status === 200) {
+    const type = response.headers["content-type"] ?? "";
+    const length = Number(response.headers["content-length"]);
+    if (!artifactContentTypes.has(type) || (response.headers["content-encoding"] ?? "identity") !== "identity" ||
+        !Number.isSafeInteger(length) || length < 0 || length > artifactContentLimit) {
+      response.destroy();
+      throw invalidResponse();
+    }
+    return reply.header("X-Windrose-Response-Source", "workstation").header("Content-Length", length)
+      .header("X-Content-Type-Options", "nosniff").header("Content-Security-Policy", artifactContentPolicy)
+      .type(type).send(response);
+  }
   if (streamingShutdown && status === 200 && eventStreamType.test(response.headers["content-type"] ?? "")) {
     if (response.headers["content-encoding"] && response.headers["content-encoding"] !== "identity") {
       response.destroy();

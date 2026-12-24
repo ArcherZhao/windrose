@@ -70,7 +70,7 @@
 本次补充：
 
 - **数据库所在目录**（`dirname(databasePath)`，默认是 `var/`）整体私有。这样可以覆盖配置备份和数据库副本，例如 `var/windrose.local.json.bak-*`、`var/before-notification-cleanup-*/windrose.sqlite`。如果该目录本身就是某个可读目录，则只把以数据库文件名开头的文件视为私有。
-- **配置所在目录**中所有 `windrose.local.json*` 和 `tessera.local.json*`。主配置可能含 `tool.env` 密钥，而 Windrose 仓库本身就是登记项目。`createApp` 目前不知道配置路径，改为像 `additionalRemoteFiles` 一样由 `startup.ts` 传入。
+- **配置所在目录**中所有 `windrose.local.json*` 和 `tessera.local.json*`。主配置可能含 `tool.env` 密钥，而 Windrose 仓库本身就是登记项目。配置路径与启动时相同，由 `serviceConfigPath()` 取得；主配置无论如何命名，其同名备份也一并私有。
 
 ### 列表路由
 
@@ -99,7 +99,7 @@
   2. 用 `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` 打开。
   3. 对 fd 执行 `fstat`，确认是普通文件，并检查大小上限。
   4. 用 fd 的 stat 调用 `isPrivateWorkstationFile`。
-  5. 从同一个 fd 最多读取 `fstat.size` 字节，`Content-Length` 取自 `fstat`。读到的字节不足时销毁连接。
+  5. 从同一个 fd 最多读取 `fstat.size` 字节，`Content-Length` 取自 `fstat`。内容整体读入内存后再发送；读到的字节不足时返回 409，提示文件正在变化。
 - 大小上限：位图 20 MiB；SVG、Markdown、文本、HTML 各 1 MiB。
 - 响应类型：
   - 位图按扩展名返回 `image/png`、`image/jpeg`、`image/gif`、`image/webp`。
