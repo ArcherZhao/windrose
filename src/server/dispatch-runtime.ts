@@ -1113,12 +1113,11 @@ export function createDispatchRuntime({
           unresolvedFork = false;
           notify();
         } : undefined,
-        // Session moves can change the owning task after launch. Resolve it when the adapter reports.
         onForkCursorRevoked: !reviewing ? (id, cursorId) => {
-          store.revokeSessionCursor(store.assignmentTaskId(assignmentId) ?? task.taskId, tool.id, id, scopes, cursorId);
+          store.revokeSessionCursor(task.taskId, tool.id, id, scopes, cursorId);
         } : undefined,
         onHistoricalForkPoints: !reviewing ? (id, points, replace) => {
-          store.reconcileForkHistory(store.assignmentTaskId(assignmentId) ?? task.taskId, tool.id, id, scopes, points, replace);
+          store.reconcileForkHistory(task.taskId, tool.id, id, scopes, points, replace);
         } : undefined,
         collectForkPoints: !reviewing,
         onStage: stage => {
