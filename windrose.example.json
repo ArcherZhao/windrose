@@ -10,6 +10,7 @@
   "claudeGracefulStop": false,
   "remoteToolApprovals": false,
   "localToolApprovals": false,
+  "localToolAuth": false,
   "remoteSessionRead": false,
   "approvalPushNotifications": false,
   "review": {

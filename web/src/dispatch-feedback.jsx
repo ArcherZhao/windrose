@@ -145,7 +145,11 @@ const localUnlockPath = "/api/local-approval/challenge";
 
 // Grants this page the right to answer tool approvals. The code is shown only in a system dialog
 // (or the service terminal), never returned to the page that started the request.
-function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
+export function LocalApprovalUnlock({
+  api, workstation, onUnlocked,
+  buttonLabel = "允许此页面处理审批",
+  unlockedLabel = "已授权，正在加载审批…",
+}) {
   // A challenge started before a reload, or before the reminder last unmounted, is resumed rather than lost.
   const [state, setState] = useState(() => {
     const saved = workstation.loadLocalApprovalChallenge();
@@ -201,7 +205,7 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
   }
 
   if (state.phase === "starting") return <span role="status">正在发起授权…</span>;
-  if (state.phase === "allowed") return <span role="status">已授权，正在加载审批…</span>;
+  if (state.phase === "allowed") return <span role="status">{unlockedLabel}</span>;
   if (state.phase === "code" || state.phase === "checking") return <form className="actions" onSubmit={submitCode}>
     <label>
       <span>填写系统确认框中的确认码。没有弹出确认框时，确认码显示在启动 Windrose 的终端里</span>
@@ -215,7 +219,7 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
   </form>;
   return <>
     {state.error && <span role="status">{state.error}</span>}
-    <button type="button" className="quiet" onClick={() => void start()}>允许此页面处理审批</button>
+    <button type="button" className="quiet" onClick={() => void start()}>{buttonLabel}</button>
   </>;
 }
 

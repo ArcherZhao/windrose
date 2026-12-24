@@ -25,7 +25,8 @@ import { FileReferenceBindingChanged, identifyFileReferenceDirectory, ProjectFil
   type FileReferenceInput } from "../project-file-references.ts";
 import { isRemoteOrigin, loadRemoteCertificate, loadRemotePrivateKey, remoteHealthProof,
   validRemotePort } from "../remote-config.ts";
-import { listToolSessions, readToolHandshake, readToolSettings, runTool, type AvailableCommandSummary } from "../tools/adapter.ts";
+import { listToolSessions, readToolHandshake, readToolSettings, runTool, runToolAgentAuth, type AvailableCommandSummary } from "../tools/adapter.ts";
+import { runToolTerminalAuth, type AcpAuthMethod, type ToolAuthCapability } from "../tools/acp-auth.ts";
 import {
   authStatusSection, quotaStatusSection, summarizeAcpAccount,
   type AcpAccountSummary, type AcpAuthStatus, type AcpQuotaStatus,
@@ -69,8 +70,9 @@ import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
 import {
   announceLocalApprovalCode, createLocalApprovalGate, localApprovalHeader, systemLocalApprovalDialog,
-  type LocalApprovalDialog,
+  type LocalApprovalDialog, type LocalApprovalScope,
 } from "./local-approval.ts";
+import { createToolAuthRuntime } from "./tool-auth.ts";
 import { startWorkstation, warnRemoteDisabled } from "./startup.ts";
 
 export { loadConfig, type ServiceConfig } from "./service-config.ts";
@@ -81,13 +83,14 @@ const taskSidebarLimit = 50;
 const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type ToolStatusSnapshot = {
   checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number;
-  accountSummary?: AcpAccountSummary;
+  accountSummary?: AcpAccountSummary; auth?: ToolAuthCapability;
 };
 type HandshakeSnapshot = {
   section: StatusSection; imagePrompt?: boolean; sessionList?: boolean; sessionFork?: boolean; sessionResume?: boolean;
   additionalDirectories?: boolean; sessionOptions?: boolean; authStatus?: boolean; quotaStatus?: boolean; steering?: boolean;
   accountStatusChecked?: boolean; accountSeq?: number; auth?: AcpAuthStatus; quota?: AcpQuotaStatus;
   accountSections?: StatusSection[]; accountSummary?: AcpAccountSummary;
+  authMethodList?: AcpAuthMethod[]; canLogout?: boolean; authCapability?: ToolAuthCapability;
 };
 type ObservedAccountSnapshot = {
   auth?: AcpAuthStatus;
@@ -354,6 +357,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
   execute?: typeof runTool;
   projectDirectoryPlatform?: NodeJS.Platform;
   readHandshake?: typeof readToolHandshake;
+  readSettings?: typeof readToolSettings;
+  runAgentAuth?: typeof runToolAgentAuth;
+  runTerminalAuth?: typeof runToolTerminalAuth;
+  toolAuthTimeouts?: { loginMs?: number; logoutMs?: number };
   openReader?: typeof import("../tools/adapter.ts").openSessionReader;
   sendPush?: PushTransport;
   onFatal?: () => void;
@@ -561,12 +568,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   const store = openedStore;
   const remoteApprovalEnabled = () => Boolean(activeRemote?.listener.listening && config.remoteToolApprovals === true);
-  const localApproval = config.localToolApprovals === true ? createLocalApprovalGate({
-    dialog: options.localApproval?.dialog === null ? undefined : options.localApproval?.dialog ?? systemLocalApprovalDialog(),
-    announce: options.localApproval?.announce ?? announceLocalApprovalCode,
+  const localToolApprovalsEnabled = config.localToolApprovals === true;
+  const localToolAuthEnabled = config.localToolAuth ?? localToolApprovalsEnabled;
+  const localGateScope: LocalApprovalScope = localToolApprovalsEnabled && localToolAuthEnabled
+    ? "both" : localToolAuthEnabled ? "auth" : "approval";
+  const localGate = (localToolApprovalsEnabled || localToolAuthEnabled) ? createLocalApprovalGate({
+    dialog: options.localApproval?.dialog === null
+      ? undefined : options.localApproval?.dialog ?? systemLocalApprovalDialog(process.platform, process.env, localGateScope),
+    announce: options.localApproval?.announce ?? ((code, expiresAt) => announceLocalApprovalCode(code, expiresAt, localGateScope)),
   }) : undefined;
-  // Tools wait for a decision when either entry can answer; otherwise requests are cancelled at once.
-  const approvalEnabled = () => remoteApprovalEnabled() || localApproval !== undefined;
+  // Tools wait for a decision when either approval entry can answer; localToolAuth alone never enables approvals.
+  const approvalEnabled = () => remoteApprovalEnabled() || localToolApprovalsEnabled;
+  const authEpochs = new Map<string, number>();
+  const toolAuthEpoch = (toolId: string) => authEpochs.get(toolId) ?? 0;
   const push = createPushService(store.push, initialVapidSubject, pushTransport,
     false);
   const execute = options.execute ?? runTool;
@@ -601,7 +615,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
   let accountObservationSeq = 0;
 
-  function recordObservedAccount(toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus },
+  function recordObservedAccount(toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus; preserveQuota?: boolean },
     source: "probe" | "update", fixedSeq?: number) {
     const previous = observedAccountCache.get(toolId) ?? {};
     const now = new Date().toISOString();
@@ -613,7 +627,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       next.authCheckedAt = now;
       next.authSeq = seq;
       changed = true;
-      if (update.auth.state === "unauthenticated" && (source === "update" || (previous.quotaSeq ?? 0) <= seq)) {
+      if (!update.preserveQuota && update.auth.state === "unauthenticated" && (source === "update" || (previous.quotaSeq ?? 0) <= seq)) {
         next.quota = { pools: [] };
         next.quotaCheckedAt = now;
         next.quotaSeq = seq;
@@ -627,6 +641,20 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     if (changed) cacheToolSnapshot(observedAccountCache, toolId, next);
     return seq;
+  }
+
+  function invalidateToolAccountCaches(toolId: string) {
+    authEpochs.set(toolId, toolAuthEpoch(toolId) + 1);
+    for (const key of [...handshakeSnapshots.keys()]) {
+      try {
+        if (JSON.parse(key)[0] === toolId) handshakeSnapshots.delete(key);
+      } catch { /* Ignore non-JSON keys. */ }
+    }
+    for (const key of [...settingsSnapshots.keys()]) {
+      try {
+        if (JSON.parse(key)[1] === toolId) settingsSnapshots.delete(key);
+      } catch { /* Ignore non-JSON keys. */ }
+    }
   }
 
   function mergedToolAccount(toolId: string, local?: HandshakeSnapshot): {
@@ -703,18 +731,23 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return alerts;
   }
 
+  let toolAuth!: ReturnType<typeof createToolAuthRuntime>;
   const dispatch = createDispatchRuntime({
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing,
     // With local approvals, a closed remote entry no longer leaves requests unanswerable.
-    isRemoteClosing: () => !localApproval && !activeRemote?.listener.listening,
+    isRemoteClosing: () => !localToolApprovalsEnabled && !activeRemote?.listener.listening,
     notifyTaskEvent, stopAfterStorageFailure,
+    blockedToolIds: () => toolAuth.activeToolIds(),
     onToolCommands: (projectId, toolId, commands) => {
       cacheToolSnapshot(toolCommandsCache, JSON.stringify([projectId, toolId]), commands);
     },
     onToolAccountStatus: (toolId, update) => {
       recordObservedAccount(toolId, update, "update");
+    },
+    onToolAuthFailed: toolId => {
+      invalidateToolAccountCaches(toolId);
     },
     onSettled: (taskId, unconfirmed) => {
       memory?.scheduleTask(taskId);
@@ -723,6 +756,34 @@ export function createApp(inputConfig: ServiceConfig, options: {
     },
   });
   const { assignments: live, schedule } = dispatch;
+  toolAuth = createToolAuthRuntime({
+    isClosing: () => closing,
+    hasBusyDispatch: toolId => [...live.values()].some(item => item.toolId === toolId) || store.hasPendingAssignmentsForTool(toolId),
+    resolveCapabilities: async (tool, cwd, projectId) => {
+      const snap = await toolHandshake(tool, cwd, projectId, false, false);
+      return {
+        methods: snap.authMethodList ?? [],
+        canLogout: snap.canLogout === true,
+        hasAuthStatus: snap.authStatus === true,
+      };
+    },
+    onAccountChanged: (toolId, update) => {
+      invalidateToolAccountCaches(toolId);
+      // Drop any previous account's observed auth/quota before recording the new account state.
+      observedAccountCache.delete(toolId);
+      if (update.auth || update.quota) {
+        recordObservedAccount(toolId, { auth: update.auth, quota: update.quota }, "update");
+      } else if (update.loggedOut && update.hasAuthStatus) {
+        recordObservedAccount(toolId, { auth: { state: "unauthenticated", accounts: [] } }, "update");
+      }
+    },
+    onFinished: () => { schedule(); },
+    readHandshake: options.readHandshake,
+    runAgentAuth: options.runAgentAuth,
+    runTerminalAuth: options.runTerminalAuth,
+    loginTimeoutMs: options.toolAuthTimeouts?.loginMs,
+    logoutTimeoutMs: options.toolAuthTimeouts?.logoutMs,
+  });
   const executionRecovery = createExecutionRecovery(store, taskId => {
     notifyTaskEvent(taskId);
     memory?.scheduleTask(taskId);
@@ -736,8 +797,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
   function toolHandshake(tool: Tool, cwd: string, projectId?: string, refresh = false,
     includeAccountStatus = false): Promise<HandshakeSnapshot> {
     const key = handshakeKey(tool.id, cwd, projectId);
-    const probeKey = includeAccountStatus ? `${key}:account` : key;
-    const ongoing = handshakeProbes.get(probeKey) ?? (!includeAccountStatus ? handshakeProbes.get(`${key}:account`) : undefined);
+    const startedEpoch = toolAuthEpoch(tool.id);
+    const probeKey = `${startedEpoch}:${includeAccountStatus ? `${key}:account` : key}`;
+    const accountProbeKey = `${startedEpoch}:${key}:account`;
+    const ongoing = handshakeProbes.get(probeKey) ?? (!includeAccountStatus ? handshakeProbes.get(accountProbeKey) : undefined);
     if (ongoing) return ongoing;
     const cached = handshakeSnapshots.get(key);
     if (!refresh && cached && cached.expiresAt > Date.now() && (!includeAccountStatus || cached.snapshot.accountStatusChecked)) {
@@ -753,7 +816,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       toolId: tool.id, cwd, timeoutMs: Math.min(config.timeoutMs, 8000), ...(includeAccountStatus ? { includeAccountStatus: true } : {}),
     }).then(result => {
       const now = Date.now();
-      const accountSeq = includeAccountStatus && (result.auth || result.quota)
+      const staleEpoch = startedEpoch !== toolAuthEpoch(tool.id);
+      const accountSeq = !staleEpoch && includeAccountStatus && (result.auth || result.quota)
         ? recordObservedAccount(tool.id, { auth: result.auth, quota: result.quota }, "probe", probeStartedSeq)
         : probeStartedSeq;
       const snapshot: HandshakeSnapshot = {
@@ -761,6 +825,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
         sessionList: result.sessionList, additionalDirectories: result.additionalDirectories,
         sessionOptions: result.sessionOptions, authStatus: result.authStatus, quotaStatus: result.quotaStatus,
         steering: result.steering,
+        ...(result.authMethodList ? { authMethodList: result.authMethodList } : {}),
+        ...(result.canLogout !== undefined ? { canLogout: result.canLogout } : {}),
+        ...(result.authCapability ? { authCapability: result.authCapability } : {}),
         ...(includeAccountStatus ? { accountStatusChecked: true } : {}),
         ...(accountSeq !== undefined ? { accountSeq } : {}),
         ...(result.auth ? { auth: result.auth } : {}),
@@ -783,13 +850,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
           { label: "图像输入", value: result.imagePrompt ? "支持" : "未声明" },
         ] },
       };
-      cacheToolSnapshot(handshakeSnapshots, key, { expiresAt: now + toolStatusTtlMs, snapshot });
+      if (!staleEpoch) {
+        cacheToolSnapshot(handshakeSnapshots, key, { expiresAt: now + toolStatusTtlMs, snapshot });
+      }
       cacheToolSnapshot(resumeCapabilities, key, {
         supported: result.sessionResume, expiresAt: now + toolStatusTtlMs, retryAt: now + toolStatusTtlMs,
       });
       return snapshot;
     }, () => {
-      handshakeSnapshots.delete(key);
+      if (startedEpoch === toolAuthEpoch(tool.id)) handshakeSnapshots.delete(key);
       return failed();
     }).finally(() => handshakeProbes.delete(probeKey));
     handshakeProbes.set(probeKey, probe);
@@ -818,7 +887,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
     for (const socket of generation.sockets) socket.destroy();
     // Local pages can still answer pending requests after the remote entry closes.
-    if (!localApproval) dispatch.cancelApprovals();
+    if (!localToolApprovalsEnabled) dispatch.cancelApprovals();
     void readers.closeFor(generation);
     push.setOptions(fallbackVapidSubject, false);
     return closingRemote;
@@ -1056,10 +1125,37 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   function canApprove(request: FastifyRequest) {
     if (remoteRequests.has(request.raw)) return canApproveRemotely(request);
-    return Boolean(localApproval?.valid(localApprovalToken(request)));
+    return localToolApprovalsEnabled && Boolean(localGate?.valid(localApprovalToken(request)));
   }
   function isLocalRequest(request: FastifyRequest) {
     return !remoteRequests.has(request.raw);
+  }
+  function toolAuthCapabilityFor(request: FastifyRequest): {
+    enabled: boolean;
+    reason?: "local_only" | "local_disabled" | "local_unlock_required";
+  } {
+    if (!isLocalRequest(request)) return { enabled: false, reason: "local_only" };
+    if (!localToolAuthEnabled) return { enabled: false, reason: "local_disabled" };
+    if (!localGate?.valid(localApprovalToken(request))) return { enabled: false, reason: "local_unlock_required" };
+    return { enabled: true };
+  }
+  function requireLocalToolAuth(request: FastifyRequest, requireExpectedWorkstation = false) {
+    requireTrustedRead(request);
+    if (!isLocalRequest(request)) {
+      throw new RequestError(403, "工具认证仅支持在工作机本机操作", "TOOL_AUTH_LOCAL_ONLY");
+    }
+    if (!localToolAuthEnabled) {
+      throw new RequestError(403, "工作机未开启本机工具认证，请在配置中设置 localToolAuth: true（或 localToolApprovals: true）", "LOCAL_TOOL_AUTH_DISABLED");
+    }
+    if (!localGate?.valid(localApprovalToken(request))) {
+      throw new RequestError(403, "请先通过本机确认码授权此页面后再操作工具认证", "LOCAL_APPROVAL_REQUIRED");
+    }
+    if (requireExpectedWorkstation) {
+      const expected = request.headers[expectedWorkstationHeader];
+      if (typeof expected !== "string" || !isUuid4(expected)) {
+        throw new RequestError(400, "缺少有效的预期工作机 UUID");
+      }
+    }
   }
   function canWriteMemoryRemotely(request: FastifyRequest) {
     return isLocalRequest(request) || memoryConfig.remoteWrites;
@@ -1209,7 +1305,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return config.tools.flatMap(tool => {
       const key = handshakeKey(tool.id, project.cwd, project.id);
       const known = resumeCapabilities.get(key);
-      const ongoing = handshakeProbes.get(key);
+      const epoch = toolAuthEpoch(tool.id);
+      const ongoing = handshakeProbes.get(`${epoch}:${key}`) ?? handshakeProbes.get(`${epoch}:${key}:account`);
       if (known?.supported !== false || (!ongoing && known.expiresAt > now) ||
         !available(tool) || !store.hasDeliveredSession(taskId, tool.id)) return [];
       return [{ tool, known, ongoing }];
@@ -1263,7 +1360,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       workstationUuid: store.memoryIdentity().workstationUuid,
       capabilities: { independentReview: true, reviewRevision: true, projectFileReferences: true, composerSettings: true, taskLifecycle: true, taskTitleEditing: true,
         sessionRead: readers.allowed(request), externalHandoff: true,
-        assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request), ...(memory ? {
+        assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request),
+        toolAuth: toolAuthCapabilityFor(request), ...(memory ? {
         contextCompiler: true, memoryWrites: Boolean(memoryWriter?.writable && canWriteMemoryRemotely(request)),
       } : {}) },
       ...(memory ? { memory: {
@@ -1279,7 +1377,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       assignmentStopping: true,
       taskDetailCompact: true,
       ...(canApprove(request) ? { toolApprovals: true }
-        : localApproval && isLocalRequest(request) ? { localApprovalUnlock: true } : {}),
+        : localToolApprovalsEnabled && isLocalRequest(request) ? { localApprovalUnlock: true } : {}),
       ...(taskEvents ? { taskEvents: true } : {}),
       projects: [...entries.map(project => {
         const { id, name, previousId, archived } = project;
@@ -1444,7 +1542,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
           const checkedAt = new Date().toISOString();
           return Promise.resolve({ checkedAt, sections: [{ ...handshake, checkedAt }] });
         }
-        const key = JSON.stringify([tool.id, project?.id, cwd]);
+        const startedEpoch = toolAuthEpoch(tool.id);
+        const key = JSON.stringify([startedEpoch, tool.id, project?.id, cwd]);
         const ongoing = statusProbes.get(key);
         if (ongoing) return ongoing;
         if (statusProbes.size >= 4) throw new RequestError(409, "正在读取工具状态，请稍后重试");
@@ -1458,6 +1557,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
           return {
             checkedAt: new Date().toISOString(), sections: [local.section, ...account.sections, ...native],
             ...(account.summary ? { accountSummary: account.summary } : {}),
+            ...(local.authCapability ? { auth: local.authCapability } : {}),
             ...(typeof local.imagePrompt === "boolean" && local.section.checkedAt ? {
               imagePrompt: local.imagePrompt, imagePromptExpiresAt: Date.parse(local.section.checkedAt) + toolStatusTtlMs,
             } : {}),
@@ -1475,6 +1575,66 @@ export function createApp(inputConfig: ServiceConfig, options: {
       };
     },
   );
+
+  app.get<{ Params: { id: string } }>("/api/tools/:id/auth", async request => {
+    requireLocalToolAuth(request);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    const operation = toolAuth.get(tool.id);
+    const { summary } = mergedToolAccount(tool.id);
+    return {
+      ...(operation ? { operation } : {}),
+      ...(summary ? { accountSummary: summary } : {}),
+    };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/login", async (request, reply) => {
+    requireLocalToolAuth(request, true);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    if (!available(tool)) throw new RequestError(409, "当前工具入口不可用，无法发起认证", "TOOL_UNAVAILABLE");
+    const input = body(request);
+    for (const key of Object.keys(input)) {
+      if (key !== "methodId" && key !== "projectId" && key !== "switchAccount") {
+        throw new RequestError(400, "无效的认证请求参数");
+      }
+    }
+    const methodId = text(input.methodId, "methodId", 128);
+    const projectId = input.projectId === undefined ? undefined : text(input.projectId, "projectId", 128);
+    if (input.switchAccount !== undefined && typeof input.switchAccount !== "boolean") {
+      throw new RequestError(400, "switchAccount 必须是布尔值");
+    }
+    const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
+    const cwd = project?.cwd ?? discoveryCwd;
+    const operation = await toolAuth.startLogin(tool, {
+      cwd, projectId: project?.id, methodId, switchAccount: input.switchAccount === true,
+    });
+    return reply.code(202).send({ operation });
+  });
+
+  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/logout", async (request, reply) => {
+    requireLocalToolAuth(request, true);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    if (!available(tool)) throw new RequestError(409, "当前工具入口不可用，无法退出登录", "TOOL_UNAVAILABLE");
+    const input = body(request);
+    for (const key of Object.keys(input)) {
+      if (key !== "projectId") throw new RequestError(400, "无效的退出登录参数");
+    }
+    const projectId = input.projectId === undefined ? undefined : text(input.projectId, "projectId", 128);
+    const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
+    const cwd = project?.cwd ?? discoveryCwd;
+    const operation = await toolAuth.startLogout(tool, { cwd, projectId: project?.id });
+    return reply.code(202).send({ operation });
+  });
+
+  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/cancel", async (request, reply) => {
+    requireLocalToolAuth(request, true);
+    const tool = findTool(text(request.params.id, "toolId", 128));
+    const input = body(request);
+    if (Object.keys(input).length !== 1 || typeof input.operationId !== "string" || !uuidPattern.test(input.operationId)) {
+      throw new RequestError(400, "无效的认证操作 ID");
+    }
+    const operation = await toolAuth.cancel(tool.id, input.operationId);
+    return reply.send({ operation });
+  });
 
   app.post<{ Params: { id: string } }>("/api/tools/:id/preferences", async (request, reply) => {
     const toolId = text(request.params.id, "toolId", 128);
@@ -1802,29 +1962,31 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const directorySettings = projectDirectorySettings(project);
     const allowPlanMode = approvalEnabled();
     const key = JSON.stringify([project.id, tool.id, model, explicitSessionId, directorySettings, allowPlanMode]);
+    const startedEpoch = toolAuthEpoch(tool.id);
+    const probeKey = JSON.stringify([startedEpoch, key]);
     const forceRefresh = refresh === "1";
     const cached = forceRefresh ? undefined : settingsSnapshots.get(key);
     const now = Date.now();
     if (cached && now - cached.checkedAt < toolSettingsTtlMs) return response(cached);
     const stale = cached && now - cached.checkedAt < toolSettingsMaxAgeMs ? cached : undefined;
-    let probe = settingsProbes.get(key);
+    let probe = settingsProbes.get(probeKey);
     // Start speculative work only when nothing else is probing. The remaining slots serve interactive requests.
     const speculative = !forceRefresh && (prefetch === "1" || Boolean(stale));
     if (!probe && !closing && settingsProbes.size < (speculative ? 1 : maxConcurrentSettingsProbes)) {
-      probe = readToolSettings(tool, {
+      probe = (options.readSettings ?? readToolSettings)(tool, {
         toolId: tool.id, cwd: project.cwd, modelId: model, sessionId: explicitSessionId,
         allowPlanMode,
         timeoutMs: Math.min(config.timeoutMs, 8000),
         additionalDirectories: () => projects.additionalDirectoriesForSession(project.id, directorySettings),
       }).then(snapshot => {
         const observed = { checkedAt: Date.now(), snapshot };
-        cacheToolSnapshot(settingsSnapshots, key, observed);
+        if (startedEpoch === toolAuthEpoch(tool.id)) cacheToolSnapshot(settingsSnapshots, key, observed);
         return observed;
       }, error => {
-        settingsSnapshots.delete(key);
+        if (startedEpoch === toolAuthEpoch(tool.id)) settingsSnapshots.delete(key);
         throw error;
-      }).finally(() => settingsProbes.delete(key));
-      settingsProbes.set(key, probe);
+      }).finally(() => settingsProbes.delete(probeKey));
+      settingsProbes.set(probeKey, probe);
       if (stale) void probe.catch(() => {});
     }
     if (stale) return response(stale);
@@ -2257,9 +2419,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
   });
 
   function requireLocalApproval(request: FastifyRequest) {
-    if (!localApproval || !isLocalRequest(request)) throw new RequestError(404, "未找到入口");
+    if (!localGate || !isLocalRequest(request)) throw new RequestError(404, "未找到入口");
     requireTrustedRead(request);
-    return localApproval;
+    return localGate;
   }
 
   app.post("/api/local-approval/challenge", async (request, reply) => {
@@ -2590,17 +2752,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
     taskEvents?.close();
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
+    toolAuth.abortAll();
     dispatch.abort();
     await readers.closeAll();
     void closeRemote();
     await memoryWriter?.close();
     await push.close();
     await history?.close();
-    localApproval?.close();
+    localGate?.close();
   });
   app.addHook("onClose", async () => {
     try {
       await closingRemote;
+      await toolAuth.close();
       await dispatch.waitForIdle();
       await executionRecovery.close();
       await Promise.allSettled(settingsProbes.values());

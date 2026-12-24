@@ -2029,14 +2029,23 @@ export class Store {
       sessionId, scopes, taskId, toolId));
   }
 
-  claim(trackLaunch = false) {
+  hasPendingAssignmentsForTool(toolId: string) {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM assignments
+      WHERE tool_id = ? AND state IN ('queued', 'starting', 'running', 'needs_check')
+      LIMIT 1
+    `).get(toolId));
+  }
+
+  claim(trackLaunch = false, blockedToolIds: readonly string[] = []) {
     // Pick the oldest eligible row and reserve its session in the same write transaction.
     return writeTransaction(this.db, () => {
-      const assignment = this.db.prepare(`
+      const hasBlocked = blockedToolIds.length > 0;
+      const sql = `
       WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
         SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
         FROM assignments a ${dispatchSessionJoins}
-        WHERE a.state = 'queued' AND NOT EXISTS (
+        WHERE a.state = 'queued'${hasBlocked ? " AND a.tool_id NOT IN (SELECT value FROM json_each(?))" : ""} AND NOT EXISTS (
           SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchSessionId}
         )
         ORDER BY a.rowid LIMIT 1
@@ -2048,10 +2057,14 @@ export class Store {
         source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
         cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
         material_text AS materialText, material_source_result_id AS materialSourceResultId, external_handoff AS externalHandoff
-      `).get(new Date().toISOString()) as Assignment | undefined;
+      `;
+      const now = new Date().toISOString();
+      const assignment = (hasBlocked
+        ? this.db.prepare(sql).get(JSON.stringify(blockedToolIds), now)
+        : this.db.prepare(sql).get(now)) as Assignment | undefined;
       if (assignment && trackLaunch) {
         this.db.prepare(`INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, launch_pending)
-          VALUES (?, ?, 1)`).run(assignment.assignmentId, new Date().toISOString());
+          VALUES (?, ?, 1)`).run(assignment.assignmentId, now);
       }
       return assignment;
     });

@@ -8,6 +8,8 @@ test("实例链接和请求留在各自路径下，写请求携带对应实例",
   assert.equal(mac.homePath, "/w/mac-1/");
   assert.equal(mac.taskLink("task/id", "r#1"), "/w/mac-1/?task=task%2Fid#r%231");
   assert.equal(mac.toolsLink, "/w/mac-1/?tools");
+  assert.equal(mac.toolsLinkFor("claude", "proj-1", "tool-auth"), "/w/mac-1/?tools&tool=claude&project=proj-1#tool-auth");
+  assert.equal(mac.toolsLinkFor("claude"), "/w/mac-1/?tools&tool=claude");
   assert.equal(mac.newTaskLink, "/w/mac-1/?new");
   assert.equal(mac.apiRequest("/api/commands/key", {}).path, "/w/mac-1/api/commands/key");
 

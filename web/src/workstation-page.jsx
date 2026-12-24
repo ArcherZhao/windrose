@@ -75,6 +75,14 @@ function toolsFromLocation() {
   return new URLSearchParams(location.search).has("tools");
 }
 
+function toolsTargetFromLocation() {
+  const query = new URLSearchParams(location.search);
+  return {
+    toolId: query.get("tool") || "",
+    projectId: query.get("project") || "",
+  };
+}
+
 function memoryFromLocation() {
   return new URLSearchParams(location.search).has("memory");
 }
@@ -252,7 +260,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     pendingCommands, removePending, affectsStorageEvent, receiptCheckKey,
     drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds,
     getWriting, subscribeWriting, subscribe, getUploadingImage, subscribeUpload } = client;
-  const { homePath, taskLink, toolsLink, memoryLink, newTaskLink } = workstation;
+  const { homePath, taskLink, toolsLink, toolsLinkFor, memoryLink, newTaskLink } = workstation;
   const workstationKey = workstation.storageKey("");
   const mounted = useRef(false);
   useLayoutEffect(() => {
@@ -266,6 +274,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   const [taskId, setTaskId] = useState(taskFromLocation);
   const [toolsPage, setToolsPage] = useState(toolsFromLocation);
+  const [toolsTarget, setToolsTarget] = useState(toolsTargetFromLocation);
   const [memoryPage, setMemoryPage] = useState(memoryFromLocation);
   const currentTaskId = useRef(taskId);
   const [bootstrapSnapshot, setBootstrap] = useState(null);
@@ -633,9 +642,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     target.focus({ preventScroll: true });
   }
 
-  function navigate(id, showTools = false, anchor = "") {
+  function navigate(id, showTools = false, anchor = "", toolTarget = null) {
     if (!isCurrent()) return;
-    const url = showTools ? toolsLink : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : "");
+    const url = showTools
+      ? (toolTarget ? toolsLinkFor(toolTarget.toolId, toolTarget.projectId, anchor) : toolsLink + (anchor ? `#${encodeURIComponent(anchor)}` : ""))
+      : id ? taskLink(id, anchor) : newTaskLink + (anchor ? `#${anchor}` : "");
     if (id && currentTaskId.current === id && anchor) {
       prime(anchor);
       reading.enter(url, anchor);
@@ -645,6 +656,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       pushUrl(url);
       reading.reset();
     }
+    if (showTools) setToolsTarget(toolTarget ? { toolId: toolTarget.toolId || "", projectId: toolTarget.projectId || "" } : { toolId: "", projectId: "" });
     selectTask(id, showTools);
     setSelectedAnchor(anchor);
     selectApproval(null);
@@ -791,6 +803,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       if (!isCurrent() || !reading.sync(event)) return;
       const id = taskFromLocation();
       const showTools = toolsFromLocation();
+      if (showTools) setToolsTarget(toolsTargetFromLocation());
       const showMemory = memoryFromLocation();
       const searchHistory = historyFromLocation();
       setHistoryOpen(searchHistory);
@@ -1431,7 +1444,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <p>请检查本机 ECS 连接配置。</p>
         </WorkspaceNotice>
       : <WorkspaceNotice tone="error" title="登录会话已失效" action={
-          <a className="quiet" href={selectedApproval ? approvalLoginHref(location.href) : memoryPage ? memoryLink : toolsPage ? toolsLink : taskLink(taskId)}>重新登录</a>} />
+          <a className="quiet" href={selectedApproval ? approvalLoginHref(location.href) : memoryPage ? memoryLink : toolsPage ? toolsLinkFor(toolsTarget.toolId, toolsTarget.projectId, selectedAnchor) : taskLink(taskId)}>重新登录</a>} />
       : connectionError && <WorkspaceNotice tone="error" title={connectionError.status === 429 ? "工作机请求繁忙" : "连接中断"}
           action={<button type="button" className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>}>
           <p>{connectionError.message}</p>
@@ -1522,11 +1535,24 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   function renderAssignment({ item, label, source, reviewSource, bodyRead }) {
     const anchored = selectedAnchor === `assignment-${item.assignmentId}` ||
       Boolean(item.result && selectedAnchor === `result-${item.result.resultId}`);
+    const isLocalToolAuthView = !workstation.targetBinding && bootstrap?.capabilities?.toolAuth?.reason !== "local_only";
+    const toolAuthHref = toolsLinkFor(item.toolId, task.projectId, "tool-auth");
+    const toolAuthAction = {
+      href: toolAuthHref,
+      label: isLocalToolAuthView ? "前往工具认证" : "查看认证状态与本机命令",
+      onOpen: event => {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        focusNewTask.current = false;
+        if (isCurrent()) navigate(null, true, "tool-auth", { toolId: item.toolId, projectId: task.projectId });
+        else if (mounted.current && isActiveClient(client)) onNavigateWorkstation(toolAuthHref);
+      },
+    };
     return <Assignment key={item.assignmentId} item={item} bodyRead={bodyRead}
     collaboration={projection} onNavigate={navigateAssignment} onLoadSource={loadSource} observeSource={observeSource}
     expandedBranches={reading.expandedBranches}
     {...{ selectableWorkstations, draftReviewId, pendingReviewIds }}
-    accountAlert={task.accountAlerts?.[item.toolId]}
+    accountAlert={task.accountAlerts?.[item.toolId]} toolAuthAction={toolAuthAction}
     reviewEnabled={bootstrap?.capabilities?.independentReview === true}
     reviewDefaults={bootstrap?.reviewDefaults} reviewTools={tools} reviewSource={reviewSource}
     reviewPreference={taskReviewPreference} reviewReasonDrafts={reviewReasonDrafts}
@@ -1761,7 +1787,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
-              : toolsPage ? bootstrap && <ToolCenter key={bootstrap.workstationUuid} workstationUuid={bootstrap.workstationUuid}
+              : toolsPage ? bootstrap && <ToolCenter key={bootstrap.workstationUuid} workstation={workstation} workstationUuid={bootstrap.workstationUuid}
+                toolAuthCapability={bootstrap.capabilities?.toolAuth}
+                onUnlocked={() => setReload(value => value + 1)}
+                onAuthSettled={() => { client.modelCatalogs.clear(); }}
+                onCopyText={copyText}
+                initialToolId={toolsTarget.toolId} initialProjectId={toolsTarget.projectId} selectedAnchor={selectedAnchor}
                 projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
               unlimitedExecution={assignmentStopping}
               submit={submit} saveFailure={preferencesFailure} busy={disableForms}

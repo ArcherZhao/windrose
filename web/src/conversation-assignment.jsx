@@ -57,7 +57,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
-  accountAlert, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
+  accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -171,6 +171,11 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             </p>}
           </>;
         })()}
+        {item.state === "failed" && toolAuthAction && (accountAlert?.authState === "unauthenticated" || /需要身份认证/.test(item.error ?? "")) && (
+          <MessageFooter className="actions px-0">
+            <a className="quiet" href={toolAuthAction.href} onClick={toolAuthAction.onOpen}>{toolAuthAction.label}</a>
+          </MessageFooter>
+        )}
         {item.forkStatus === "rejected" && <p className="muted">分叉位置已失效。请取回草稿并重新选择历史位置。</p>}
         {item.forkStatus === "unknown" && <p className="muted">
           分叉结果待核对。找到已建立的分支后可从已有会话继续。

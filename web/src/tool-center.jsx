@@ -1,14 +1,23 @@
 import React, { useEffect, useRef, useState } from "react";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
+import { LocalApprovalUnlock } from "./dispatch-feedback.jsx";
 import { expectedWorkstationHeader } from "./memory-client.js";
 import { taskDisplayTitle } from "./workspace-navigation.jsx";
 
 const counts = new Intl.NumberFormat("zh-CN");
 const toolManagement = {
+  claude: [
+    ["Claude 账户与登录说明", "https://docs.anthropic.com/en/docs/claude-code/iam"],
+    ["Claude Code 命令行参考", "https://docs.anthropic.com/en/docs/claude-code/cli-reference"],
+    ["打开 Anthropic Console", "https://console.anthropic.com/"],
+  ],
   codex: [
     ["工具配置与默认模型说明", "https://learn.chatgpt.com/docs/config-file/config-reference"],
     ["审批与权限说明", "https://learn.chatgpt.com/docs/permissions"],
     ["打开 ChatGPT 账号用量", "https://chatgpt.com/settings/usage"],
+  ],
+  antigravity: [
+    ["Antigravity ACP 文档", "https://antigravity.google/docs/ide/extensions/acp/"],
   ],
   hermes: [
     ["配置档、权限、工具与集成说明", "https://hermes-agent.nousresearch.com/docs/user-guide/configuration"],
@@ -191,17 +200,303 @@ async function readToolStatus({ projectId, toolId, manualRefresh, setSnapshot, s
   return 60_000;
 }
 
-function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution }) {
+const authStateLabels = {
+  authenticated: "已认证",
+  unauthenticated: "未登录",
+  not_required: "无需登录",
+  unknown: "状态未知",
+};
+
+async function readToolAuthState({ toolId, request, signal }) {
+  return request(`/api/tools/${encodeURIComponent(toolId)}/auth`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+  });
+}
+
+async function submitToolAuthAction({ toolId, path, payload, workstationUuid, request }) {
+  return request(`/api/tools/${encodeURIComponent(toolId)}/auth/${path}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(workstationUuid ? { [expectedWorkstationHeader]: workstationUuid } : {}),
+    },
+    body: JSON.stringify(payload),
+  }, undefined, { shareCooldown: false });
+}
+
+function CommandHintList({ methods, onCopyText }) {
+  const hints = methods.filter(method => method.commandHint);
+  if (!hints.length) return null;
+  return <div className="tool-auth-methods">
+    {hints.map(method => <div className="tool-auth-method" key={method.id}>
+      <div className="tool-auth-method-meta">
+        <span>{method.name}</span>
+        <code className="tool-auth-command">{method.commandHint}</code>
+      </div>
+      {onCopyText && <button type="button" className="quiet tool-control"
+        onClick={() => onCopyText(method.commandHint, "已复制本机认证命令")}>复制命令</button>}
+    </div>)}
+  </div>;
+}
+
+function currentAccountLabels(snapshot) {
+  const section = snapshot?.sections?.find(item => item.title === "ACP 认证状态");
+  if (!section?.metrics?.length) return [];
+  return section.metrics
+    .filter(item => item.label === "当前账户" || item.label.startsWith("账户 "))
+    .map(item => String(item.value));
+}
+
+function ToolAuthCard({
+  tool, projectId, workstation, workstationUuid, snapshot, toolAuthCapability,
+  request, onUnlocked, onAuthChanged, onCopyText, selectedAnchor,
+}) {
+  const cardRef = useRef(null);
+  const [operation, setOperation] = useState(null);
+  const [authSummary, setAuthSummary] = useState(null);
+  const [actionError, setActionError] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [confirmLogout, setConfirmLogout] = useState(false);
+  const [switchPicking, setSwitchPicking] = useState(false);
+  const [confirmSwitchMethod, setConfirmSwitchMethod] = useState(null);
+  const [pollTick, setPollTick] = useState(0);
+  const handledTerminalId = useRef(null);
+  const observedRunning = useRef(false);
+  const onAuthChangedRef = useRef(onAuthChanged);
+
+  useEffect(() => {
+    onAuthChangedRef.current = onAuthChanged;
+  }, [onAuthChanged]);
+
+  const isRelay = Boolean(workstation?.targetBinding);
+  const effectiveReason = isRelay ? "local_only" : toolAuthCapability?.reason;
+  const canOperate = !isRelay && toolAuthCapability?.enabled === true;
+  const authInfo = snapshot?.auth;
+  const methods = authInfo?.methods ?? [];
+  const oneClickMethods = methods.filter(method =>
+    method.executionMode === "local_agent" || method.executionMode === "local_terminal_browser");
+  const visibleOp = canOperate ? operation : null;
+  const effectiveSummary = canOperate && authSummary && (!snapshot?.checkedAt || authSummary.at > snapshot.checkedAt)
+    ? authSummary.summary : snapshot?.accountSummary;
+  const effectiveAuthState = effectiveSummary?.authState;
+  const accounts = currentAccountLabels(snapshot);
+  const running = visibleOp?.state === "running";
+  const runningMethod = visibleOp?.methodId ? methods.find(method => method.id === visibleOp.methodId) : null;
+
+  useEffect(() => {
+    if (selectedAnchor === "tool-auth" && cardRef.current) {
+      cardRef.current.scrollIntoView({ block: "start" });
+      cardRef.current.focus({ preventScroll: true });
+    }
+  }, [selectedAnchor, tool.id]);
+
+  useEffect(() => {
+    if (!canOperate) return;
+    let active = true;
+    let timer;
+    const controller = new AbortController();
+
+    function readAuth() {
+      readToolAuthState({ toolId: tool.id, request, signal: controller.signal }).then(data => {
+        if (!active) return;
+        const nextOp = data.operation ?? null;
+        setOperation(nextOp);
+        if (data.accountSummary) {
+          setAuthSummary({ summary: data.accountSummary, at: new Date().toISOString() });
+        }
+        setActionError("");
+        if (nextOp?.state === "running") {
+          observedRunning.current = true;
+          timer = setTimeout(readAuth, 1500);
+          return;
+        }
+        if (nextOp && handledTerminalId.current !== nextOp.operationId) {
+          handledTerminalId.current = nextOp.operationId;
+          // Only trigger refresh/cache invalidation when this view observed the operation running (or initiated it),
+          // not when re-mounting while a prior terminal operation is still within its 60s retention window.
+          if ((observedRunning.current || pollTick > 0) && (nextOp.state === "succeeded" || nextOp.loggedOutPrevious)) {
+            observedRunning.current = false;
+            onAuthChangedRef.current();
+          }
+        }
+      }, failure => {
+        if (active && !controller.signal.aborted) setActionError(failure.message);
+      });
+    }
+
+    readAuth();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [canOperate, tool.id, pollTick, request]);
+
+  function postAuth(path, payload) {
+    setSubmitting(true);
+    setActionError("");
+    setConfirmLogout(false);
+    setSwitchPicking(false);
+    setConfirmSwitchMethod(null);
+    submitToolAuthAction({ toolId: tool.id, path, payload, workstationUuid, request }).then(data => {
+      setSubmitting(false);
+      const nextOp = data?.operation ?? null;
+      setOperation(nextOp);
+      if (nextOp?.state === "running") {
+        observedRunning.current = true;
+        handledTerminalId.current = null;
+        setPollTick(value => value + 1);
+      } else if (nextOp && handledTerminalId.current !== nextOp.operationId &&
+        (nextOp.state === "succeeded" || nextOp.loggedOutPrevious)) {
+        handledTerminalId.current = nextOp.operationId;
+        observedRunning.current = false;
+        onAuthChangedRef.current();
+      }
+    }, failure => {
+      setActionError(failure.message);
+      setSubmitting(false);
+    });
+  }
+
+  const envRetainedAfterLogout = visibleOp?.action === "logout" && visibleOp.state === "succeeded" &&
+    effectiveAuthState === "authenticated";
+
+  return <section className="tool-card" id="tool-auth" ref={cardRef} tabIndex={-1}>
+    <div className="tool-card-heading">
+      <h2>账户认证</h2>
+      {effectiveAuthState && <span className={`tool-section-status ${effectiveAuthState === "authenticated" ? "available"
+        : effectiveAuthState === "unauthenticated" ? "failed" : "unavailable"}`}>
+        {authStateLabels[effectiveAuthState] ?? effectiveAuthState}
+      </span>}
+    </div>
+    {accounts.length > 0 && <p className="muted">当前账户：{accounts.join(" · ")}</p>}
+    {actionError && <InlineNotice>{actionError}</InlineNotice>}
+    {visibleOp?.state === "failed" && <InlineNotice>{visibleOp.error || "认证操作失败"}</InlineNotice>}
+    {visibleOp?.state === "cancelled" && <InlineNotice tone="status">{visibleOp.error || "认证操作已取消"}</InlineNotice>}
+    {visibleOp?.state === "succeeded" && !envRetainedAfterLogout && <InlineNotice tone="status">
+      {visibleOp.action === "logout" ? "已退出当前工具账号。" : "认证已完成，已刷新工具状态。"}
+    </InlineNotice>}
+    {envRetainedAfterLogout && <InlineNotice>
+      退出已完成，但当前仍由工作机环境变量或密钥助手提供认证。
+    </InlineNotice>}
+
+    {effectiveReason === "local_only" ? <>
+      <p className="muted">工具认证仅支持在工作机本机操作。远程页面仅展示只读状态与本机命令提示。</p>
+      <CommandHintList methods={methods} onCopyText={onCopyText} />
+    </> : effectiveReason === "local_disabled" ? <>
+      <p className="muted">工作机未开启本机工具认证。请在工作机配置中设置 <code>localToolAuth: true</code>（或 <code>localToolApprovals: true</code>），或在工作机终端运行认证命令。</p>
+      <CommandHintList methods={methods} onCopyText={onCopyText} />
+    </> : effectiveReason === "local_unlock_required" ? <>
+      <p className="muted">请先通过本机确认码授权此页面后再操作工具登录、退出登录或切换账号。</p>
+      <div className="tool-inline">
+        <LocalApprovalUnlock api={request} workstation={workstation} onUnlocked={onUnlocked}
+          buttonLabel="允许此页面管理本机工具认证" unlockedLabel="已授权，正在更新认证状态…" />
+      </div>
+    </> : !snapshot ? <p className="muted">等待读取工具认证能力…</p>
+      : !authInfo?.supported ? <p className="muted">当前工具通过原生配置或独立面板管理账号，请参考下方「工具原生管理」。</p>
+      : running ? <>
+        <p className="muted" role="status">
+          {visibleOp.action === "logout"
+            ? "正在退出登录…"
+            : runningMethod?.envConfigured !== undefined
+              ? `正在使用工作机环境变量执行「${visibleOp.methodName ?? runningMethod.name}」认证…`
+              : `正在执行${visibleOp.methodName ? `「${visibleOp.methodName}」` : "本机认证"}，请在工作机打开的浏览器中完成登录…`}
+          {visibleOp.expiresAt && `（截止 ${date(visibleOp.expiresAt)}）`}
+        </p>
+        <div className="tool-inline">
+          <button type="button" className="quiet tool-control" disabled={submitting}
+            onClick={() => postAuth("cancel", { operationId: visibleOp.operationId })}>取消</button>
+        </div>
+      </> : <>
+        {effectiveAuthState === "authenticated" && (authInfo.canLogout ? <div className="tool-inline">
+          <button type="button" className="quiet tool-control" disabled={submitting || !tool.available}
+            onClick={() => { setConfirmLogout(value => !value); setSwitchPicking(false); setConfirmSwitchMethod(null); }}>退出登录</button>
+          {oneClickMethods.length > 0 && <button type="button" className="quiet tool-control" disabled={submitting || !tool.available}
+            onClick={() => { setSwitchPicking(value => !value); setConfirmLogout(false); setConfirmSwitchMethod(null); }}>切换账号</button>}
+        </div> : <p className="muted">当前工具已完成认证，未声明退出登录入口。</p>)}
+
+        {confirmLogout && <div className="tool-auth-confirm" role="region" aria-label="确认退出登录">
+          <p className="muted">确认退出当前工具账号？退出后在重新登录前无法继续派发。</p>
+          <div className="tool-inline">
+            <button type="button" className="tool-control tool-primary" disabled={submitting}
+              onClick={() => postAuth("logout", { projectId })}>确认退出</button>
+            <button type="button" className="quiet tool-control" disabled={submitting}
+              onClick={() => setConfirmLogout(false)}>取消</button>
+          </div>
+        </div>}
+
+        {switchPicking && <div className="tool-auth-confirm" role="region" aria-label="选择切换账号方式">
+          <p className="muted">请选择切换后的登录方式：</p>
+          <div className="tool-auth-methods">
+            {oneClickMethods.map(method => {
+              const missingEnv = method.envConfigured === false;
+              return <div className="tool-auth-method" key={method.id}>
+                <div className="tool-auth-method-meta">
+                  <span>{method.name}{method.envConfigured !== undefined ? "（使用工作机环境变量）" : ""}</span>
+                  {missingEnv && <span className="muted">工作机未配置对应环境变量</span>}
+                </div>
+                <button type="button" className="quiet tool-control" disabled={submitting || !tool.available || missingEnv}
+                  onClick={() => setConfirmSwitchMethod(method)}>选择此方式</button>
+              </div>;
+            })}
+          </div>
+          {confirmSwitchMethod && <>
+            <p className="muted">将先退出当前账号，再通过「{confirmSwitchMethod.name}」发起新登录。中途取消无法恢复原登录；未保存的默认设置修改将被丢弃。</p>
+            <div className="tool-inline">
+              <button type="button" className="tool-control tool-primary" disabled={submitting}
+                onClick={() => postAuth("login", { projectId, methodId: confirmSwitchMethod.id, switchAccount: true })}>确认切换账号</button>
+              <button type="button" className="quiet tool-control" disabled={submitting}
+                onClick={() => { setConfirmSwitchMethod(null); setSwitchPicking(false); }}>取消</button>
+            </div>
+          </>}
+        </div>}
+
+        {effectiveAuthState !== "authenticated" && methods.length > 0 && <div className="tool-auth-methods">
+          {methods.map(method => {
+            const missingEnv = method.envConfigured === false;
+            const clickable = method.executionMode === "local_agent" || method.executionMode === "local_terminal_browser";
+            return <div className="tool-auth-method" key={method.id}>
+              <div className="tool-auth-method-meta">
+                <span>{method.name}{method.envConfigured !== undefined ? "（使用工作机环境变量）" : ""}</span>
+                {method.description && <span className="muted">{method.description}</span>}
+                {missingEnv && <span className="muted">工作机未配置对应环境变量</span>}
+                {method.executionMode === "manual_terminal" && method.commandHint &&
+                  <code className="tool-auth-command">{method.commandHint}</code>}
+              </div>
+              {clickable ? <button type="button" className="tool-control tool-primary"
+                disabled={submitting || !tool.available || missingEnv}
+                onClick={() => postAuth("login", { projectId, methodId: method.id })}>发起登录</button>
+                : method.commandHint && onCopyText && <button type="button" className="quiet tool-control"
+                  onClick={() => onCopyText(method.commandHint, "已复制本机认证命令")}>复制终端命令</button>}
+            </div>;
+          })}
+        </div>}
+      </>}
+  </section>;
+}
+
+function ToolSnapshot({
+  tool, projectId, workstation, workstationUuid, toolAuthCapability, onUnlocked, onAuthSettled, onCopyText, selectedAnchor,
+  request, poll, submit, saveError, onDismissSaveError, busy, reload, taskHref, followTaskLink, unlimitedExecution,
+}) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState("");
   const [refreshing, setRefreshing] = useState(true);
   const [attempt, setAttempt] = useState(0);
+  const [authRevision, setAuthRevision] = useState(0);
   const manualRefresh = useRef(false);
 
   useEffect(() => {
     setRefreshing(true);
     return poll((read, signal) => readToolStatus({ projectId, toolId: tool.id, manualRefresh, setSnapshot, setError, setRefreshing }, read, signal));
   }, [projectId, tool.id, attempt, reload, poll]);
+
+  function handleAuthChanged() {
+    setAuthRevision(value => value + 1);
+    onAuthSettled?.();
+    manualRefresh.current = true;
+    setAttempt(value => value + 1);
+  }
 
   return <>
     <div className="tool-snapshot-heading">
@@ -222,7 +517,7 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
     </div>
     {error && <div className="notice" role="alert">{error}</div>}
     {snapshot?.accountSummary?.authState === "unauthenticated" && <InlineNotice>
-      当前工具未登录，请在本机完成认证后再派发或刷新状态。
+      当前工具未登录，请在下方「账户认证」完成本机认证后再派发或刷新状态。
     </InlineNotice>}
     {snapshot?.accountSummary?.quotaExhausted && <InlineNotice>
       当前工具账户额度已用尽{snapshot.accountSummary.quotaResetsAt ? `，预计重置时间 ${date(snapshot.accountSummary.quotaResetsAt)}` : ""}。
@@ -232,6 +527,10 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
     </InlineNotice>}
     {!snapshot && saveError && <InlineNotice>{saveError}</InlineNotice>}
     {refreshing && !snapshot && <p className="muted" role="status">正在读取工具状态…</p>}
+    <ToolAuthCard tool={tool} projectId={projectId} workstation={workstation}
+      workstationUuid={workstationUuid} snapshot={snapshot} toolAuthCapability={toolAuthCapability}
+      request={request} onUnlocked={onUnlocked} onAuthChanged={handleAuthChanged}
+      onCopyText={onCopyText} selectedAnchor={selectedAnchor} />
     <div className="tool-grid">
       <section className="tool-card">
         <h2>工作机入口</h2>
@@ -258,7 +557,7 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
       </section>)}
     </div>
     {snapshot && <>
-      <ToolPreferences key={JSON.stringify(snapshot.preferences ?? {})} tool={snapshot.tool} projectId={projectId} workstationUuid={workstationUuid}
+      <ToolPreferences key={JSON.stringify([snapshot.preferences ?? {}, authRevision])} tool={snapshot.tool} projectId={projectId} workstationUuid={workstationUuid}
         saved={snapshot.preferences ?? {}} request={request} submit={submit} saveError={saveError} onDismissSaveError={onDismissSaveError}
         busy={busy} unlimitedExecution={unlimitedExecution} />
       <section className="tool-card">
@@ -289,9 +588,18 @@ function ToolSnapshot({ tool, projectId, workstationUuid, request, poll, submit,
   </>;
 }
 
-export function ToolCenter({ projects, tools, saveFailure, onDismissSaveFailure, ...props }) {
-  const [selectedToolId, setToolId] = useState("");
-  const [selectedProjectId, setProjectId] = useState("");
+export function ToolCenter({ projects, tools, saveFailure, onDismissSaveFailure, initialToolId = "", initialProjectId = "", ...props }) {
+  const [selectedToolId, setToolId] = useState(initialToolId);
+  const [selectedProjectId, setProjectId] = useState(initialProjectId);
+
+  useEffect(() => {
+    if (initialToolId) setToolId(initialToolId);
+  }, [initialToolId]);
+
+  useEffect(() => {
+    if (initialProjectId) setProjectId(initialProjectId);
+  }, [initialProjectId]);
+
   const tool = tools.find(item => item.id === selectedToolId) ?? tools[0];
   const project = projects.find(item => item.id === selectedProjectId) ?? projects[0];
   const saveError = saveFailure && tool?.id === saveFailure.toolId && project?.id === saveFailure.projectId
