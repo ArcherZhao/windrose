@@ -169,7 +169,8 @@ const diffLimit = 1024 * 1024;
 const snapshotFileLimit = memoryReadByteLimit;
 const snapshotTotalLimit = 8 * diffLimit;
 const diffPathLimit = 128;
-const diffTimeLimitMs = 250;
+/** Wall-clock budget for building one Git diff. Mutable only so tests on a loaded machine are not cut short. */
+export const gitDiffBudget = { timeMs: 250 };
 const memoryGitPaths = ["--", "system/", "projects/", "skills/", "intentions/", "l0/", "inbox/"];
 const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
@@ -301,7 +302,7 @@ function worktreeLineEndingRules(root: string, paths: string[], warnings: Set<st
 function filteredGitDiff(paths: string[], previous: GitSnapshot, current: GitSnapshot,
   canRead: CanReadGitVersion, warnings: Set<string>, maxOutput: number, lineEndingRules?: Map<string, GitLineEndingRule>) {
   if (!paths.length) return "";
-  const deadline = Date.now() + diffTimeLimitMs;
+  const deadline = Date.now() + gitDiffBudget.timeMs;
   const patches: string[] = [];
   let failure: string | undefined;
   let remaining = maxOutput;

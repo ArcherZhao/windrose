@@ -1,7 +1,7 @@
 export type PaConfig = {
   enabled: boolean;
   followUp: boolean;
-  provider: "openai-compatible";
+  provider: "openai" | "openai-compatible";
   baseUrl: string;
   model: string;
   apiKeyEnv: string;
@@ -36,27 +36,45 @@ export function readPaConfig(
   }
   const bound = (value: unknown, fallback: number) =>
     typeof value === "number" && Number.isInteger(value) && value > 0 && value <= fallback ? value : fallback;
+  // Provider rules mirror memory.dreaming: "openai" defaults to the official
+  // endpoint, needs an explicit model, and needs an explicit apiKeyEnv when
+  // pointed elsewhere so an OpenAI key is never sent to a third party by default.
+  const provider = input.provider === undefined ? "openai-compatible" : input.provider;
+  if (provider !== "openai" && provider !== "openai-compatible") {
+    throw new Error("personalAgent.provider 必须是 openai 或 openai-compatible");
+  }
+  if (provider === "openai" && (typeof input.model !== "string" || !input.model.trim())) {
+    throw new Error("personalAgent.provider 为 openai 时须显式填写 model");
+  }
   const model = typeof input.model === "string" ? input.model.trim() : "";
+  const rawBaseUrl = input.baseUrl || (provider === "openai" ? "https://api.openai.com/v1" : "");
   let baseUrl = "";
-  if (input.baseUrl) {
-    const url = new URL(input.baseUrl);
+  if (rawBaseUrl) {
+    let url: URL;
+    try {
+      url = new URL(rawBaseUrl);
+    } catch {
+      throw new Error("请检查 personalAgent 的模型地址和协议");
+    }
     if (
       (url.protocol !== "https:" &&
         !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) ||
       url.username ||
       url.password ||
       url.search ||
-      url.hash ||
-      (input.provider && input.provider !== "openai-compatible")
+      url.hash
     ) {
       throw new Error("请检查 personalAgent 的模型地址和协议");
+    }
+    if (provider === "openai" && url.origin !== "https://api.openai.com" && input.apiKeyEnv == null) {
+      throw new Error("personalAgent.provider 为 openai 且使用自定义服务地址时须显式填写 apiKeyEnv");
     }
     baseUrl = url.href.replace(/\/+$/, "");
   }
   return {
     enabled: input.enabled === true,
     followUp: input.followUp === true,
-    provider: "openai-compatible",
+    provider,
     baseUrl,
     model,
     apiKeyEnv,

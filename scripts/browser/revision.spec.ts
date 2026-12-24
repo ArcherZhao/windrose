@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type APIRequestContext } from "@playwright/test";
 import { failedLongReplyPrompt, test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, isBoundRequest, openPendingNotice, pickFork, taskAssignments } from "./helpers.ts";
 
 const reviewTest = test.extend({ workstationMode: "review" });
 
@@ -467,8 +467,7 @@ reviewTest("历史分叉中取回审稿修订时确认切换，保留独立分�
   await page.goto(`${origin}/?task=${taskId}#assignment-${original.assignmentId}`);
   await input(page).fill("任务已有草稿");
   const source = page.locator(`#assignment-${original.assignmentId}`);
-  await source.getByText("历史分叉", { exact: true }).click();
-  await page.getByRole("button", { name: /从此分叉/ }).click();
+  await pickFork(page, source, /从此分叉/);
   await input(page).fill("独立分叉草稿");
   await page.locator(`#collaboration-node-${reviewId}`).click();
   const revise = page.getByRole("button", { name: "带意见回原会话修订" });
@@ -487,10 +486,8 @@ reviewTest("历史分叉中取回审稿修订时确认切换，保留独立分�
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toHaveCount(0);
   const review = page.locator(`#assignment-${reviewId}`);
   await review.getByRole("link", { name: /审查 #/ }).click();
-  const forkFromHere = page.getByRole("button", { name: /从此分叉/ });
-  // The reviewed turn stays mounted beside the inline review, so its fork history is still open.
-  await expect(forkFromHere).toBeVisible();
-  await forkFromHere.click();
+  // The reviewed turn stays mounted beside the inline review, so its fork menu is still reachable.
+  await pickFork(page, source, /从此分叉/);
   await expect(input(page)).toHaveText("独立分叉草稿");
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeEnabled();
   await page.getByRole("button", { name: "返回原草稿" }).click();

@@ -433,7 +433,7 @@ timelineTest("并行会话通过 SSE 各自连续阅读，轮询回退后保留�
   expect(await original.getByRole("group", { name: "回复操作" }).evaluate(element => {
     const bar = element.getBoundingClientRect();
     const buttons = Array.from(element.querySelectorAll("button"), button => button.getBoundingClientRect());
-    return buttons.length === 7 && buttons.every(button =>
+    return buttons.length === 8 && buttons.every(button =>
       button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
   })).toBe(true);
   await expect(page.locator(".parallel-conversations")).toHaveCount(0);

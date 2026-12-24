@@ -3,9 +3,12 @@ import React, { useContext, useRef, useState } from "react";
 import ArrowRight from "lucide-react/icons/arrow-right";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
+import GitBranch from "lucide-react/icons/git-branch";
 import { Bubble, Message, MessageContent } from "./ai-elements.jsx";
 import { imageSize } from "./composer-input.jsx";
 import { extraOptionLabels } from "./composer-model-settings.js";
+import { Button } from "./components/ui/button";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "./components/ui/dropdown-menu";
 import { InlineNotice } from "./components/ui/inline-notice.jsx";
 import { MessageFooter } from "./components/ui/message.tsx";
 import {
@@ -68,6 +71,52 @@ function executionDuration(ms) {
   return [hours && `${hours} 小时`, minutes && `${minutes} 分`, `${seconds % 60} 秒`].filter(Boolean).join(" ");
 }
 
+function ForkMenu({ points, busy, unavailable, onForkPoint, onRefresh }) {
+  // Kept outside the popup so a lookup that finishes after the menu closes still shows its result on reopen.
+  const [refresh, setRefresh] = useState(null);
+  const refreshing = refresh?.state === "loading";
+  // Picking a point focuses the composer; the closing menu must not pull focus back to its trigger.
+  const forking = useRef(false);
+  function fork(point, edit) {
+    forking.current = true;
+    onForkPoint?.(point, edit);
+  }
+  function lookUp() {
+    const knownIds = new Set(points.map(point => point.cursorId));
+    setRefresh({ state: "loading" });
+    Promise.resolve(onRefresh()).then(found => {
+      const added = (found ?? []).filter(point => point.canFork && !knownIds.has(point.cursorId)).length;
+      setRefresh({ state: "done", message: added > 0 ? `已补到 ${added} 个分叉位置。` : "未找到新的可分叉位置。" });
+    }, error => setRefresh({ state: "error", message: error?.message || "补查失败，请稍后重试。" }));
+  }
+  return <DropdownMenu modal={false} onOpenChange={open => { if (open) forking.current = false; }}>
+    <DropdownMenuTrigger aria-label="历史分叉" title="历史分叉"
+      render={<Button type="button" variant="ghost" size="xs" className="reply-action reply-action-text" />}>
+      <GitBranch size={15} aria-hidden="true" />
+      <span className="reply-action-label">分叉</span>
+    </DropdownMenuTrigger>
+    <DropdownMenuContent align="start" side="top" className="min-w-40 w-max max-w-80" finalFocus={() => !forking.current}>
+      {points.map((point, index) => <React.Fragment key={point.cursorId}>
+        <DropdownMenuItem disabled={busy || unavailable} onClick={() => fork(point, false)}>
+          {`${forkPointLabel(point, index)} · 从此分叉`}
+        </DropdownMenuItem>
+        {point.boundary === "before" && <DropdownMenuItem disabled={busy || unavailable}
+          onClick={() => fork(point, true)}>{`位置 ${index + 1} · 编辑并分叉`}</DropdownMenuItem>}
+      </React.Fragment>)}
+      {onRefresh && <>
+        {points.length > 0 && <DropdownMenuSeparator />}
+        <DropdownMenuItem disabled={busy || refreshing} closeOnClick={false} onClick={lookUp}>
+          {refreshing ? "正在补查…" : "补查历史分叉点"}
+        </DropdownMenuItem>
+        {refresh && refresh.state !== "loading" && <p role="status"
+          className={`px-1.5 py-1 text-xs ${refresh.state === "error" ? "text-destructive" : "text-muted-foreground"}`}>
+          {refresh.message}
+        </p>}
+      </>}
+    </DropdownMenuContent>
+  </DropdownMenu>;
+}
+
 export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed, bodyRead,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
@@ -92,10 +141,11 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   const forkPoints = (item.forkPoints ?? []).filter(point => point.canFork);
   const dispatchBlocked = busy || dispatchUnavailable;
 
+  const resultId = item.result?.resultId;
+
   function replyMenu() {
     const more = moreActions.current;
     const review = reviewActions.current;
-    const resultId = item.result.resultId;
     return [
       [
         succeeded && result && { key: "copy", label: "复制回答", onSelect: () => onCopyText(result.text, "已复制结果。") },
@@ -130,9 +180,9 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
 
   // With text selected in this result, the menu offers only what applies to the selection.
   function selectedMenu() {
-    const groups = item.result && selectionMenu?.(item.result.resultId);
+    const groups = resultId && selectionMenu?.(resultId);
     if (!groups) return null;
-    const range = selectionFor(item.result.resultId);
+    const range = selectionFor(resultId);
     const more = moreActions.current;
     return [...groups, range && more && [
       { key: "copy-material", label: "复制选段交接材料", disabled: more.busy, onSelect: () => more.act("copy", range) },
@@ -166,7 +216,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
       <ReplyAction icon={ArrowRight} label="继续此会话" text="继续" disabled={busy || dispatchUnavailable}
         onClick={() => onResume(item.assignmentId)} />}
     <ReplyAction icon={Forward} label="用此结果交接" text="交接" disabled={busy || dispatchUnavailable}
-      onClick={() => onSelect(item.result.resultId)} />
+      onClick={() => onSelect(resultId)} />
     {succeeded && typeof item.result.text === "string" && <ReplyAction icon={Copy} label="复制结果" text="复制"
       onClick={() => onCopyText(item.result.text, "已复制结果。")} />}
     {reviewEnabled && succeeded && !item.review &&
@@ -174,6 +224,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         projectId={reviewProjectId} isAssistant={reviewIsAssistant} workstationUuid={workstationUuid}
         defaults={reviewDefaults} tools={reviewTools} preference={reviewPreference} item={item}
         disabled={busy || dispatchUnavailable} send={reviewSubmit} actionsRef={reviewActions} />}
+    {forkPoints.length > 0 || onRefreshForkPoints ? <ForkMenu points={forkPoints} busy={busy}
+      unavailable={dispatchUnavailable} onForkPoint={onForkPoint} onRefresh={onRefreshForkPoints} /> : null}
     {usage}
     {menu}
   </MessageFooter>;
@@ -306,18 +358,10 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             disabled={cancelDisabled} submitting={cancellingPath === stopPath(item.assignmentId)}
             onStop={() => onStop(item.assignmentId, taskId)} />
         </MessageFooter>}
-        {item.result && (onRefreshForkPoints || item.forkPoints?.some(point => point.canFork)) && <details className="handoff-history">
-          <summary>历史分叉</summary>
-          {onRefreshForkPoints && <button type="button" className="quiet" disabled={busy} onClick={onRefreshForkPoints}>补查历史分叉点</button>}
-          {(item.forkPoints ?? []).filter(point => point.canFork).map((point, index) => <div className="actions" key={point.cursorId}>
-            <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, false)}>{`${forkPointLabel(point, index)} · 从此分叉`}</button>
-            {point.boundary === "before" && <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, true)}>编辑并分叉</button>}
-          </div>)}
-        </details>}
         {result && <div className="reply-actions">
           {succeeded && onExternalHandoff && <button className="quiet" type="button" onClick={() => onExternalHandoff()}>交给其他工作机</button>}
           <AssignmentMoreMenu result={succeeded ? item.result : undefined}
-            sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
+            sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${resultId}`, location.origin) : undefined}
             selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen} actionsRef={moreActions}>
             {replyActions}
           </AssignmentMoreMenu>

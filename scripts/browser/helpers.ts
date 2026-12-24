@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, type APIRequestContext, type Page } from "@playwright/test";
+import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { projectId, toolId } from "./fixtures.ts";
 
 export const input = (page: Page) => page.getByRole("textbox", { name: "指令", exact: true });
@@ -89,4 +89,10 @@ export async function addRound(origin: string, request: APIRequestContext, taskI
   const { assignmentId } = await response.json();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe(state);
   return assignmentId;
+}
+
+/** Opens the fork menu in a reply toolbar and picks one fork point (the menu renders outside the card). */
+export async function pickFork(page: Page, card: Locator, name: string | RegExp) {
+  await card.getByRole("button", { name: "历史分叉", exact: true }).click();
+  await page.getByRole("menuitem", { name }).click();
 }

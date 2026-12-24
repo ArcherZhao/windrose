@@ -12,7 +12,10 @@ import { buildReviewPrompt } from "./review-prompt.ts";
 import { parseReviewVerdict } from "./review-verdict-parser.ts";
 import { loadConfig } from "./service-config.ts";
 import { initializeSchema } from "./storage/sqlite.ts";
-import { captureReviewEvidence, captureWorktreeFingerprint, changedFingerprintPaths, worktreeFingerprintChanged } from "./worktree-snapshot.ts";
+import { captureReviewEvidence, captureWorktreeFingerprint, changedFingerprintPaths, gitReadBudget, worktreeFingerprintChanged } from "./worktree-snapshot.ts";
+
+// These tests check what is collected, not the time budget; parallel test files must not cut Git reads short.
+gitReadBudget.timeMs = 30_000;
 
 function setup(t: TestContext, useGit = true) {
   const cwd = mkdtempSync(join(tmpdir(), "windrose-review-"));
