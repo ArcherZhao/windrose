@@ -6,6 +6,7 @@ import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { basename, dirname, resolve } from "node:path";
+import { serviceConfigPath } from "../config-path.ts";
 import { setImmediate as yieldToRequests, setTimeout as sleep } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
@@ -353,7 +354,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
   pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
   /** Main config file. Its directory's windrose/tessera config files and backups stay unreadable as artifacts. */
-  serviceConfigPath?: string;
   execute?: typeof runTool;
   projectDirectoryPlatform?: NodeJS.Platform;
   readHandshake?: typeof readToolHandshake;
@@ -414,9 +414,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
       // A database directory that is or contains a readable root keeps only the database family private.
       if (!roots.some(root => inside(real, root)) || (dirname(realPath) === real && basename(realPath).startsWith(prefix))) return true;
     }
-    if (options.serviceConfigPath) {
-      const real = await realpath(dirname(resolve(options.serviceConfigPath))).catch(() => undefined);
-      if (real && dirname(realPath) === real && /^(?:windrose|tessera)\.local\.json/iu.test(basename(realPath))) return true;
+    // Every launcher reads the same config file; its backups share its name.
+    const configFile = serviceConfigPath();
+    const configDirectory = await realpath(dirname(configFile)).catch(() => undefined);
+    if (configDirectory && dirname(realPath) === configDirectory) {
+      const name = basename(realPath);
+      if (name.startsWith(basename(configFile)) || /^(?:windrose|tessera)\.local\.json/iu.test(name)) return true;
     }
     return false;
   };

@@ -36,14 +36,19 @@ function fileUrlPath(value: string) {
   try { return decodeURIComponent(url.pathname); } catch { return; }
 }
 
-function artifactPath(value: string) {
+function artifactPath(value: string, inline: boolean) {
   if (!value || value.length > 4096 || control.test(value)) return;
   if (/^file:/iu.test(value)) {
     const path = fileUrlPath(value.replace(location, ""));
     return path && !control.test(path) && !path.endsWith("/") ? path : undefined;
   }
   if (scheme.test(value) || value.startsWith("//") || value.includes("\\")) return;
-  const path = value.replace(location, "");
+  let path = value.replace(location, "");
+  // Link destinations may percent-encode spaces and non-ASCII names.
+  if (!inline && path.includes("%")) {
+    if (/%2f/iu.test(path)) return;
+    try { path = decodeURIComponent(path); } catch { return; }
+  }
   if (!path || path.endsWith("/") || control.test(path)) return;
   if (path.startsWith("/") || path.startsWith("~/") || path.startsWith("./") || path.startsWith("../")) return path;
   if (path.includes("/") && artifactKind(path) !== "other") return path;
@@ -52,7 +57,7 @@ function artifactPath(value: string) {
 function candidate(source: string, inline: boolean): ArtifactSource | undefined {
   // Inline code is mostly commands and code locations; keep only previewable files without spaces.
   if (inline && /\s/u.test(source)) return;
-  const path = artifactPath(source);
+  const path = artifactPath(source, inline);
   if (!path) return;
   const kind = artifactKind(path);
   if (inline && !previewKinds.has(kind)) return;

@@ -90,7 +90,6 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
     resumePairing,
     pairingRecoveryOnly: configuredRemote,
     additionalRemoteFiles: remotePath !== undefined ? [remotePath] : undefined,
-    serviceConfigPath: configPath,
     onFatal: () => { process.exitCode = 1; },
     onAvailable: remoteListening => {
       console.log(`Windrose http://127.0.0.1:${config.port}`);

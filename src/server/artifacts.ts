@@ -1,7 +1,7 @@
 import { constants, type Stats } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, extname, isAbsolute, parse, relative, resolve, sep } from "node:path";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { artifactListLimit, artifactSources, type ArtifactKind, type ArtifactSource } from "../artifact-sources.ts";
 import { projectAvailability, type ProjectCatalog } from "./project-management.ts";
@@ -37,7 +37,9 @@ export function inside(root: string, path: string) {
 
 async function readableRoots(directories: string[]): Promise<Root[]> {
   return Promise.all([...new Set(directories.map(directory => resolve(directory)))].map(async written =>
-    ({ written, real: await realpath(written).catch(() => undefined) })));
+    ({ written, real: await realpath(written).catch(() => undefined) })))
+    // A root that resolves to the filesystem root would expose the whole machine.
+    .then(roots => roots.map(root => root.real && parse(root.real).root === root.real ? { ...root, real: undefined } : root));
 }
 
 function followupTexts(json: string | null) {

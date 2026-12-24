@@ -24,7 +24,7 @@ test("ignores URLs, fenced code, bare text and non-path forms", () => {
     "[web](https://example.com/a.png) [anchor](#x) [proto](//host/a.png) [mail](mailto:a@b.c)",
     "plain /tmp/bare.png and name.png [file](a.png) [dir](/tmp/dir/) [win](C:\\a.png) [nul](/tmp/a%00.png)",
     "```\n/tmp/fenced.png\n```",
-  ].join("\n\n")), ["/tmp/a%00.png"]);
+  ].join("\n\n")), []);
 });
 
 test("file URLs decode only for local hosts", () => {
@@ -32,6 +32,11 @@ test("file URLs decode only for local hosts", () => {
     ["/tmp/a b.svg", "/tmp/b.png"]);
   assert.deepEqual(paths("[a](file:///tmp/a.md#L12) [b](file:///tmp/b.md:3:4) [c](file:///tmp/c.md#top)"),
     ["/tmp/a.md", "/tmp/b.md"]);
+});
+
+test("link destinations decode percent escapes; inline code stays literal", () => {
+  assert.deepEqual(paths("[a](./a%20b.png) [b](./%E4%B8%AD.md) [c](./a%2Fb.png) [d](./%E4.md) `./x%20y.png`"),
+    ["./a b.png", "./中.md", "./x%20y.png"]);
 });
 
 test("deduplicates by source and keeps document order", () => {

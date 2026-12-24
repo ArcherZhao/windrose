@@ -29,18 +29,28 @@ async function fixture(t: TestContext, answer: (paths: { tmp: string; project: s
   await writeFile(join(project, "windrose.local.json.bak-1"), "{\"secret\":1}");
   await writeFile(join(project, "var", "copy", "old.sqlite"), "copy");
   await writeFile(join(project, "var", "notes.md"), "private");
+  await writeFile(join(project, "my-config.json"), "{\"secret\":1}");
+  await writeFile(join(project, "a b.md"), "space");
+  // A custom config name is private too, like its backups.
+  const previousConfig = process.env.WINDROSE_CONFIG;
+  process.env.WINDROSE_CONFIG = join(project, "my-config.json");
+  t.after(() => {
+    if (previousConfig === undefined) delete process.env.WINDROSE_CONFIG;
+    else process.env.WINDROSE_CONFIG = previousConfig;
+  });
   await writeFile(join(outside, "secret.txt"), "secret");
   // The system temp directory is itself readable, so point the link at a file outside every root.
   await symlink("/etc/hosts", join(project, "link.txt"));
+  // A configured root that resolves to the filesystem root grants nothing.
+  await symlink("/", join(directory, "all"));
   execFileSync("mkfifo", [join(project, "pipe.txt")]);
   const config: ServiceConfig = {
     port: 0, timeoutMs: 2000, databasePath: join(project, "var", "service.sqlite"),
-    projects: [{ id: "test", name: "Test", cwd: project }], memory: { enabled: false },
+    projects: [{ id: "test", name: "Test", cwd: project }], artifactRoots: [join(directory, "all")], memory: { enabled: false },
     tools: [{ id: "one", name: "one", command: process.execPath, args: [], acpVersion: 1 }],
   };
   const text = answer({ tmp, project, outside });
-  const app = createApp(config, { execute: async () => ({ text, sessionId: "artifact-session" }),
-    serviceConfigPath: join(project, "windrose.local.json") });
+  const app = createApp(config, { execute: async () => ({ text, sessionId: "artifact-session" }) });
   const host = await app.listen({ host: "127.0.0.1", port: 0 });
   t.after(() => app.close());
   const created = await fetch(host + "/api/tasks", {
@@ -65,6 +75,7 @@ test("lists answer artifacts with statuses and serves previewable content", asyn
     `![截图](${tmp}/shot.png) [图标](file://${tmp}/icon.svg) 说明见 \`docs/x.md\`，改动在 \`src/x.ts:12\`。`,
     "[大文件](./big.txt) [二进制](./data.bin) [链接](./link.txt) [管道](./pipe.txt) [没了](./gone.md)",
     "[密钥](~/.ssh/windrose-artifact-test-key) [备份](./windrose.local.json.bak-1) [库](./var/copy/old.sqlite) [笔记](var/notes.md)",
+    "[配置](./my-config.json) [空格](./a%20b.md) [根](../all/etc/hosts)",
     "```\n/tmp/fenced.png\n```",
   ].join("\n\n"));
   const { artifacts, truncated } = await service.list();
@@ -75,6 +86,7 @@ test("lists answer artifacts with statuses and serves previewable content", asyn
     "./big.txt": "unsupported", "./data.bin": "ok", "./link.txt": "outside", "./pipe.txt": "unsupported",
     "./gone.md": "missing", "~/.ssh/windrose-artifact-test-key": "outside", "./windrose.local.json.bak-1": "outside",
     "./var/copy/old.sqlite": "outside", "var/notes.md": "outside",
+    "./my-config.json": "outside", "./a%20b.md": "ok", "../all/etc/hosts": "outside",
   });
   for (const item of artifacts.filter((entry: { status: string }) => entry.status === "outside")) {
     assert.equal(item.size, undefined);
