@@ -2,6 +2,8 @@ import { expectedWorkstationHeader } from "./memory-client.js";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ProjectManager } from "./project-manager.jsx";
 import { taskDisplayTitle } from "./workspace-navigation.jsx";
+import { openContextMenu, useLongPressMenu } from "./context-menu.jsx";
+import { deleteTaskPrompt } from "./context-menu-model.js";
 
 async function loadArchivedPage({ historyQueue, workstationUuid, titleId, request, cursor, isCurrent, setCursors, list, setView }) {
   try {
@@ -24,6 +26,31 @@ async function loadArchivedPage({ historyQueue, workstationUuid, titleId, reques
   }
 }
 
+function ArchivedTaskRow({ item, projectName, href, onNavigate, onChange, confirmDelete, busy }) {
+  const link = useRef(null);
+  const groups = () => [
+    [{ key: "open", label: "打开", onSelect: () => link.current?.click() }],
+    [{ key: "unarchive", label: "恢复", disabled: busy, onSelect: () => onChange(item, "unarchive") },
+      { key: "delete", label: "删除…", danger: true, disabled: busy, onSelect: () => confirmDelete(item) }],
+  ];
+  const label = "归档任务操作";
+  const longPress = useLongPressMenu(groups, { label });
+  return <li className="task-history-item archived-task"
+    onContextMenu={event => openContextMenu(event, groups, { label })}
+    onPointerDown={longPress.onPointerDown} onPointerMove={longPress.onPointerMove}
+    onPointerUp={longPress.onPointerUp} onPointerCancel={longPress.onPointerCancel}
+    onTouchEnd={longPress.onTouchEnd} onClickCapture={longPress.consumeClick}>
+    <div className="archived-task-title">
+      <a ref={link} href={href} onClick={event => onNavigate(event, item.taskId)}>{taskDisplayTitle(item) || "未命名任务"}</a>
+      <p className="muted">{projectName}</p>
+    </div>
+    <div className="archived-task-actions">
+      <button type="button" className="quiet" disabled={busy} onClick={() => onChange(item, "unarchive")}>恢复</button>
+      <button type="button" className="quiet archived-task-delete" disabled={busy} onClick={() => confirmDelete(item)}>删除</button>
+    </div>
+  </li>;
+}
+
 export function ArchivedTasks({ open, onClose, request, revision, projectNames, taskHref, onNavigate, onChange, busy, feedback, workstationPicker, workstationUuid, historyQueue, projectMutations, onProjectSaved }) {
   const dialog = useRef(null);
   const closeButton = useRef(null);
@@ -41,6 +68,10 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
   const projectRequest = useCallback((path, options) => request(path, {
     ...options, headers: { ...options?.headers, [expectedWorkstationHeader]: workstationUuid },
   }), [request, workstationUuid]);
+
+  function confirmDelete(item) {
+    if (window.confirm(deleteTaskPrompt(taskDisplayTitle(item), true))) onChange(item, "delete");
+  }
 
   function close() {
     if (projectBusy) return;
@@ -97,18 +128,9 @@ export function ArchivedTasks({ open, onClose, request, revision, projectNames, 
         <button type="button" className="quiet" onClick={() => setRetry(value => value + 1)}>重试</button>
       </div>}
       {page && (page.items.length ? <ul aria-label="已归档任务列表">
-        {page.items.map(item => <li key={item.taskId} className="task-history-item archived-task">
-          <div className="archived-task-title">
-            <a href={taskHref(item.taskId)} onClick={event => onNavigate(event, item.taskId)}>{taskDisplayTitle(item) || "未命名任务"}</a>
-            <p className="muted">{projectNames.get(item.projectId) ?? item.projectId}</p>
-          </div>
-          <div className="archived-task-actions">
-            <button type="button" className="quiet" disabled={busy} onClick={() => onChange(item, "unarchive")}>恢复</button>
-            <button type="button" className="quiet archived-task-delete" disabled={busy} onClick={() => {
-              if (window.confirm(`删除「${taskDisplayTitle(item) || "未命名任务"}」？删除后无法在 Windrose 恢复。`)) onChange(item, "delete");
-            }}>删除</button>
-          </div>
-        </li>)}
+        {page.items.map(item => <ArchivedTaskRow key={item.taskId} item={item}
+          projectName={projectNames.get(item.projectId) ?? item.projectId} href={taskHref(item.taskId)}
+          onNavigate={onNavigate} onChange={onChange} confirmDelete={confirmDelete} busy={busy} />)}
       </ul> : <p role="status">暂无已归档任务。</p>)}
       </div>
     </div>

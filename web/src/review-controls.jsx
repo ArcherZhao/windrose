@@ -1,4 +1,4 @@
-import React, { useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import React, { useContext, useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import ScanSearch from "lucide-react/icons/scan-search";
 import Settings2 from "lucide-react/icons/settings-2";
 import { optionAllows, unavailableDispatchSettings } from "./composer-model-settings.js";
@@ -179,7 +179,7 @@ async function requestManualReview({ api, modelCatalogs, projectId, isAssistant,
   }, "独立审稿");
 }
 
-export function ManualReview({ projectId, isAssistant, workstationUuid, defaults, tools, preference, item, disabled, send }) {
+export function ManualReview({ projectId, isAssistant, workstationUuid, defaults, tools, preference, item, disabled, send, actionsRef }) {
   const [open, setOpen] = useState(false);
   const [override, setOverride] = useState(null);
   const [instruction, setInstruction] = useState("");
@@ -216,18 +216,26 @@ export function ManualReview({ projectId, isAssistant, workstationUuid, defaults
       requesting.current = false;
     });
   }
+  function toggleSettings() {
+    if (!open) {
+      setOverride(null);
+      setInstruction("");
+    }
+    setOpen(!open);
+  }
+  // The reply's context menu offers the same two actions.
+  useImperativeHandle(actionsRef, () => ({
+    canReview: !disabled && canReview,
+    canConfigure: !disabled,
+    review: () => request(preferred),
+    configure: () => { if (!open) toggleSettings(); },
+  }));
   return <>
     <ReplyAction icon={ScanSearch} label="审稿" text="审稿" disabled={disabled || !canReview}
       aria-description={canReview ? reviewSummary(defaults, tools, preferred) : unavailable}
       onClick={() => request(preferred)} />
     <ReplyAction ref={trigger} icon={Settings2} label="审稿设置" disabled={disabled} aria-expanded={open}
-      aria-controls={id} onClick={() => {
-        if (!open) {
-          setOverride(null);
-          setInstruction("");
-        }
-        setOpen(!open);
-      }} />
+      aria-controls={id} onClick={toggleSettings} />
     {open && <ComposerPopover anchor={trigger} id={id} label="独立审稿设置" kind="model" className="review-settings-panel"
       onClose={restoreFocus => {
         setOpen(false);

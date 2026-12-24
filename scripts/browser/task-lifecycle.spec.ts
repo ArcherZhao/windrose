@@ -541,6 +541,8 @@ test("键盘从任务操作菜单置顶和取消置顶后焦点留在同一任�
     await expect(menu).toBeFocused();
     for (const action of ["置顶", "取消置顶"]) {
       await page.keyboard.press("Enter");
+      await expect(page.getByRole("menuitem", { name: "打开", exact: true })).toBeFocused();
+      for (let index = 0; index < 3; index++) await page.keyboard.press("ArrowDown");
       await expect(page.getByRole("menuitem", { name: action, exact: true })).toBeFocused();
       await page.keyboard.press("Enter");
       await expect(pinned).toHaveCount(action === "置顶" ? 1 : 0);

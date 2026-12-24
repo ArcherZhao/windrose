@@ -422,7 +422,7 @@ export async function sendPendingCommand({
       onTaskLifecycleChange(command.workstationUuid, receipt);
       if (automatic) refreshAfterAutomaticReceipts.current = true;
       else setReload(value => value + 1);
-      return;
+      return receipt;
     }
     if (cancellation) {
       removePending(command.key);

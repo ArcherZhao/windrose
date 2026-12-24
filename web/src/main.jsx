@@ -8,9 +8,11 @@ import Plus from "lucide-react/icons/plus";
 import { BrandMark, SidebarCollapseButton, SidebarManageNav, ThemeToggle, toggleSidebar } from "./sidebar-chrome.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
-import { changeOverviewTaskLifecycle, confirmTaskArchive } from "./task-lifecycle.js";
+import { changeOverviewTaskLifecycle, confirmTaskArchive, renameOverviewTask } from "./task-lifecycle.js";
+import { deleteTaskPrompt } from "./context-menu-model.js";
 import { OverviewTaskNavigation, sidebarRecentTasks } from "./overview-sidebar.jsx";
 import { CommandMenu, CommandMenuButton } from "./command-menu.jsx";
+import { ContextMenuHost, resetContextMenu } from "./context-menu.jsx";
 import { instructionLimit } from "./composer-draft.js";
 import { matchesShortcut, shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
 import { SidebarResize } from "./sidebar-resize.jsx";
@@ -283,6 +285,7 @@ export function Workspace() {
     const url = documentUrl();
     const nextView = workspaceView(initial.gateway);
     if (routeVisit.current.url !== url) {
+      resetContextMenu();
       if (nextView === "overview" && routeVisit.current.view === "workstation" && active.current) {
         const { client, name } = active.current;
         const exactKey = client.workstation.storageKey("");
@@ -574,9 +577,10 @@ export function Workspace() {
     setArchiveWrite(true);
     setArchiveFailure(null);
     const destination = clientFor(workstation.workstation);
-    await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand).then(receipt => {
+    return await changeOverviewTaskLifecycle(destination, workstationUuid, item.taskId, action, retryCommand).then(receipt => {
       destination.taskLifecycleChanged(receipt);
       taskLifecycleChanged(workstation.key, workstationUuid, receipt);
+      return receipt;
     }).catch(error => {
       const failure = { workstation, item, action, workstationUuid, message: error.message, retryCommand: error.command };
       setArchiveFailure(failure);
@@ -613,6 +617,30 @@ export function Workspace() {
   });
 
   const onToggleOverviewPin = useCommittedCallback(taskPins.togglePin);
+
+  // Context-menu actions on overview rows and cards. A workstation deletes only
+  // archived tasks, so an active one is archived first.
+  const onOverviewDelete = useCommittedCallback(async (workstation, item, uuid) => {
+    if (!window.confirm(deleteTaskPrompt(taskDisplayTitle(item), false))) return;
+    setOpenArchiveRow(null);
+    const archived = await changeLifecycle(workstation, item, "archive", uuid);
+    if (archived?.lifecycle !== "archived") return;
+    const deleted = await changeLifecycle(workstation, item, "delete", uuid);
+    if (deleted?.lifecycle !== "deleted") notifyError("任务已归档，删除未完成。可在「已归档任务」中删除或恢复。");
+  });
+
+  const onOverviewRename = useCommittedCallback(async (workstation, item, uuid, title, expectedTitle) => {
+    const snapshot = lifecycleSnapshot(workstation.key);
+    if (!snapshot || snapshot.workstationUuid !== uuid) throw new Error("无法确认原工作机身份，请重新打开任务列表后再操作。");
+    const receipt = await renameOverviewTask(clientFor(workstation.workstation), uuid, item.taskId, title, expectedTitle);
+    refreshOverview(workstation.key);
+    return receipt;
+  });
+
+  const overviewTaskMenu = useMemo(() => ({
+    remove: onOverviewDelete, rename: onOverviewRename,
+    canRename: key => lifecycleSnapshot(key)?.capabilities?.taskTitleEditing === true,
+  }), [onOverviewDelete, onOverviewRename, lifecycleSnapshot]);
 
   function openOverview() {
     if (localEntry) switchTo(localEntry, overviewLink);
@@ -786,7 +814,7 @@ export function Workspace() {
     ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} displaySnapshots={displaySnapshots}
         pinnedSummaries={pinnedSummaries} taskHref={taskHref}
         onNewTask={(key, projectId, kind) => openNewTask(workstations.find(item => item.key === key), { projectId, kind })}
-        onOpenTask={openOverviewTask} archiveState={archiveState} onArchive={onOverviewArchive}
+        onOpenTask={openOverviewTask} archiveState={archiveState} onArchive={onOverviewArchive} taskMenu={overviewTaskMenu}
         onArchiveOpenChange={onArchiveOpenChange} taskPins={taskPins} onTogglePin={onToggleOverviewPin} getLifecycleFacts={getLifecycleFacts} />
     : null;
   const currentEntry = client && { workstation: client.workstation, name: entry?.name ?? target.name };
@@ -913,7 +941,7 @@ export function Workspace() {
         selection={overviewSelection} onSelectionChange={setOverviewSelection}
         onNewTask={onNewOverviewTask}
         taskHref={taskHref} searchFocus={searchFocus} directoryMessage={directory?.message}
-        archiveState={archiveState} onArchive={onOverviewArchive} onArchiveOpenChange={onArchiveOpenChange}
+        archiveState={archiveState} onArchive={onOverviewArchive} onArchiveOpenChange={onArchiveOpenChange} taskMenu={overviewTaskMenu}
         lifecycleRevisions={lifecycleRevisions} overviewRefreshes={overviewRefreshes}
         historyQueue={historyQueue} onReachabilityChange={onReachabilityChange} onSnapshotsChange={onSnapshotsChange} />
     </main>
@@ -971,5 +999,6 @@ export function Workspace() {
       </label>}
       feedback={archiveFeedback(archiveMachine)} />}
     <CommandMenu mode={commandMenuMode} onModeChange={setCommandMenuMode} commands={commands} onNewTask={newTaskFromMenu} />
+    <ContextMenuHost />
   </div></SidebarFilterProvider>;
 }

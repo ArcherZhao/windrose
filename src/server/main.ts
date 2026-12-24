@@ -1589,7 +1589,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       });
     }) : undefined;
     return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools,
-      workstationUuid: store.memoryIdentity().workstationUuid, capabilities: { taskLifecycle: true },
+      workstationUuid: store.memoryIdentity().workstationUuid, capabilities: { taskLifecycle: true, taskTitleEditing: true },
       projectManagement: canManageProjects(request),
       ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });

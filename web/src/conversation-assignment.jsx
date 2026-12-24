@@ -1,5 +1,5 @@
 import { formatExternalHandoffPrompt } from "../../src/handoff.ts";
-import React, { useContext, useState } from "react";
+import React, { useContext, useRef, useState } from "react";
 import ArrowRight from "lucide-react/icons/arrow-right";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
@@ -26,6 +26,8 @@ import { SessionTag } from "./session-menu.jsx";
 import { CollaborationBranches, CollaborationSources } from "./collaboration.jsx";
 import { reviewHandled } from "./collaboration.js";
 import { ResultArtifacts } from "./result-artifacts.jsx";
+import { copyToClipboard, keepSelectionForMenu, nativeMenuTargets, openContextMenu } from "./context-menu.jsx";
+import { absoluteLink } from "./context-menu-model.js";
 
 function matchIndex(text, query) {
   if (!query || typeof text !== "string") return -1;
@@ -46,6 +48,12 @@ function followupVersion(feedback) {
     .map(item => item.text?.length ?? 0).join(",");
 }
 
+function forkPointLabel(point, index) {
+  const where = point.boundary === "before" ? "本轮问题之前" : point.boundary === "after" ? "本轮答复之后"
+    : point.anchor?.type === "tool_call" ? "轮内工具调用" : "轮内消息";
+  return `位置 ${index + 1} · ${where}`;
+}
+
 const messageTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium", hour12: false });
 
 function Timestamp({ label, value }) {
@@ -64,7 +72,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, reviewIsAssistant, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
-  accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
+  accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations,
+  selectionMenu, onReuseInstruction }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -77,8 +86,83 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   const elapsed = Date.parse(item.finishedAt) - Date.parse(item.startedAt);
   const showUsage = !item.cancelledAt && (item.telemetry || ["succeeded", "failed", "interrupted"].includes(item.state));
   const usage = showUsage && <MessageUsage><UsageSummary telemetry={item.telemetry} /></MessageUsage>;
+  const reviewActions = useRef(null);
+  const moreActions = useRef(null);
+  const canResume = succeeded && !item.review && item.sessionId && item.canResume !== false;
+  const forkPoints = (item.forkPoints ?? []).filter(point => point.canFork);
+  const dispatchBlocked = busy || dispatchUnavailable;
+
+  function replyMenu() {
+    const more = moreActions.current;
+    const review = reviewActions.current;
+    const resultId = item.result.resultId;
+    return [
+      [
+        succeeded && result && { key: "copy", label: "复制回答", onSelect: () => onCopyText(result.text, "已复制结果。") },
+        { key: "copy-link", label: "复制本轮链接", onSelect: () => void copyToClipboard(
+          absoluteLink(workstation.taskLink(taskId, `result-${resultId}`)), "已复制本轮链接。") },
+      ],
+      [
+        canResume && { key: "resume", label: "继续此会话", disabled: dispatchBlocked, onSelect: () => onResume(item.assignmentId) },
+        { key: "handoff", label: "交接此结果", disabled: dispatchBlocked, onSelect: () => onSelect(resultId) },
+        (forkPoints.length > 0 || onRefreshForkPoints) && { key: "fork", label: "从此分叉", items: [
+          forkPoints.flatMap((point, index) => [
+            { key: `fork-${point.cursorId}`, label: forkPointLabel(point, index), disabled: dispatchBlocked,
+              onSelect: () => onForkPoint?.(point, false) },
+            point.boundary === "before" && { key: `edit-${point.cursorId}`, label: `${forkPointLabel(point, index)} · 编辑并分叉`,
+              disabled: dispatchBlocked, onSelect: () => onForkPoint?.(point, true) },
+          ]),
+          [onRefreshForkPoints && { key: "refresh", label: "补查历史分叉点", disabled: busy, onSelect: onRefreshForkPoints }],
+        ] },
+        review && { key: "review", label: "审稿", items: [[
+          { key: "review-now", label: "立即审稿", disabled: !review.canReview, onSelect: review.review },
+          { key: "review-settings", label: "审稿设置…", disabled: !review.canConfigure, onSelect: review.configure },
+        ]] },
+      ],
+      [
+        succeeded && onExternalHandoff && { key: "external", label: "交给其他工作机", onSelect: () => onExternalHandoff() },
+        succeeded && more && { key: "download", label: "下载整段交接材料", disabled: more.busy, onSelect: () => more.act("download") },
+        succeeded && more?.canShare && { key: "share", label: "分享整段交接材料", disabled: more.busy, onSelect: () => more.act("share") },
+        more && { key: "evidence", label: "交付核对", onSelect: more.openEvidence },
+      ],
+    ];
+  }
+
+  // With text selected in this result, the menu offers only what applies to the selection.
+  function selectedMenu() {
+    const groups = item.result && selectionMenu?.(item.result.resultId);
+    if (!groups) return null;
+    const range = selectionFor(item.result.resultId);
+    const more = moreActions.current;
+    return [...groups, range && more && [
+      { key: "copy-material", label: "复制选段交接材料", disabled: more.busy, onSelect: () => more.act("copy", range) },
+      { key: "download-material", label: "下载选段", disabled: more.busy, onSelect: () => more.act("download", range) },
+    ]];
+  }
+
+  function instructionMenu() {
+    const before = forkPoints.find(point => point.boundary === "before");
+    return [[
+      { key: "copy", label: "复制指令", onSelect: () => onCopyText(item.instruction) },
+      onReuseInstruction && { key: "reuse", label: "复用这条指令", onSelect: () => onReuseInstruction(item.instruction) },
+      before && { key: "edit-fork", label: "编辑并分叉", disabled: dispatchBlocked, onSelect: () => onForkPoint?.(before, true) },
+    ]];
+  }
+
+  function contextMenu(event) {
+    // A nested card (an inline review) handles its own menu.
+    if (event.target.closest("article.assignment") !== event.currentTarget || event.target.closest(nativeMenuTargets)) return;
+    if (event.target.closest(".message-user")) {
+      if (item.instruction) openContextMenu(event, instructionMenu, { touch: false, label: "指令操作" });
+      return;
+    }
+    if (!item.result || !event.target.closest(".agent-turn")) return;
+    const selected = selectedMenu();
+    openContextMenu(event, selected ?? replyMenu, { touch: false, label: selected ? "选段操作" : "回复操作" });
+  }
+
   const replyActions = menu => <MessageFooter className="reply-toolbar" role="group" aria-label="回复操作">
-    {succeeded && !item.review && item.sessionId && item.canResume !== false &&
+    {canResume &&
       <ReplyAction icon={ArrowRight} label="继续此会话" text="继续" disabled={busy || dispatchUnavailable}
         onClick={() => onResume(item.assignmentId)} />}
     <ReplyAction icon={Forward} label="用此结果交接" text="交接" disabled={busy || dispatchUnavailable}
@@ -89,7 +173,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
       <ManualReview key={JSON.stringify([workstationUuid, reviewProjectId, reviewIsAssistant])}
         projectId={reviewProjectId} isAssistant={reviewIsAssistant} workstationUuid={workstationUuid}
         defaults={reviewDefaults} tools={reviewTools} preference={reviewPreference} item={item}
-        disabled={busy || dispatchUnavailable} send={reviewSubmit} />}
+        disabled={busy || dispatchUnavailable} send={reviewSubmit} actionsRef={reviewActions} />}
     {usage}
     {menu}
   </MessageFooter>;
@@ -106,7 +190,11 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   return (
     <article className="assignment" id={`assignment-${item.assignmentId}`} data-assignment={item.assignmentId}
       data-inline-review={item.review ? "" : undefined}
-      data-result-id={item.result?.resultId}>
+      data-result-id={item.result?.resultId} onContextMenu={contextMenu}
+      onMouseDown={event => {
+        if (event.target.closest("article.assignment") !== event.currentTarget) return;
+        if (event.target.closest(".message-user") || (item.result && event.target.closest(".agent-turn"))) keepSelectionForMenu(event);
+      }}>
       <p className="sr-only">{session ? `${label} · ${session.name}` : label}</p>
       <div className="assignment-body" id={`turn-${item.assignmentId}`}>
       {collaboration && !item.review && <div className="collaboration-turn-heading">
@@ -222,7 +310,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           <summary>历史分叉</summary>
           {onRefreshForkPoints && <button type="button" className="quiet" disabled={busy} onClick={onRefreshForkPoints}>补查历史分叉点</button>}
           {(item.forkPoints ?? []).filter(point => point.canFork).map((point, index) => <div className="actions" key={point.cursorId}>
-            <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, false)}>{`位置 ${index + 1} · ${point.boundary === "before" ? "本轮问题之前" : point.boundary === "after" ? "本轮答复之后" : point.anchor?.type === "tool_call" ? "轮内工具调用" : "轮内消息"} · 从此分叉`}</button>
+            <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, false)}>{`${forkPointLabel(point, index)} · 从此分叉`}</button>
             {point.boundary === "before" && <button type="button" className="quiet" disabled={busy || dispatchUnavailable} onClick={() => onForkPoint?.(point, true)}>编辑并分叉</button>}
           </div>)}
         </details>}
@@ -230,7 +318,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           {succeeded && onExternalHandoff && <button className="quiet" type="button" onClick={() => onExternalHandoff()}>交给其他工作机</button>}
           <AssignmentMoreMenu result={succeeded ? item.result : undefined}
             sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${item.result.resultId}`, location.origin) : undefined}
-            selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen}>
+            selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen} actionsRef={moreActions}>
             {replyActions}
           </AssignmentMoreMenu>
         </div>}

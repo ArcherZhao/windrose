@@ -73,7 +73,7 @@ async function submitProject({ operation, setSaving, setFeedback, setProjectErro
   }
 }
 
-export function ProjectManager({ request, mutations, tools = [], workstationName, onClose, onSaved, archivedOnly = false, onBusyChange }) {
+export function ProjectManager({ request, mutations, tools = [], workstationName, onClose, onSaved, archivedOnly = false, onBusyChange, focusProjectId }) {
   const dialog = useRef(null);
   const directory = useRef(null);
   const archiveError = useRef(null);
@@ -139,6 +139,16 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
   useEffect(() => {
     if (adding) directory.current?.focus();
   }, [adding]);
+
+  // Opened for one project (the sidebar's context menu): bring its row into view once.
+  const focusedProject = useRef(false);
+  useLayoutEffect(() => {
+    if (!focusProjectId || focusedProject.current || !view) return;
+    focusedProject.current = true;
+    const row = dialog.current?.querySelector(`[data-project-id="${CSS.escape(focusProjectId)}"]`);
+    row?.scrollIntoView({ block: "center" });
+    row?.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
+  }, [focusProjectId, view]);
 
   useLayoutEffect(() => {
     if (!projectError || !archiveError.current) return;
@@ -271,7 +281,8 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
       {readError ? <p className="notice" role="alert">{readError}</p>
         : refreshing ? <p className="muted" role="status">正在读取项目…</p>
           : visibleProjects.length === 0 ? <p className="muted">{archivedOnly ? "暂无已归档项目。" : "尚未登记项目。"}</p> : <ul className="project-list" aria-label={archivedOnly ? "已归档项目列表" : undefined}>
-            {visibleProjects.map(project => <li key={project.id}>
+            {visibleProjects.map(project => <li key={project.id} data-project-id={project.id}
+              data-focused={project.id === focusProjectId || undefined}>
               <div className="project-list-item">
                 <div>
                   <p><strong>{project.name}</strong>{!archivedOnly && project.archived && <span className="muted"> · 已归档</span>}</p>

@@ -399,6 +399,24 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
 }
+.task-list-row-plain { display: contents; }
+.task-list-row-rename { display: grid; gap: 2px; min-height: 30px; margin-bottom: 1px; padding: 2px 4px; }
+.task-list-row-rename input {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 6px;
+  font-size: var(--font-md);
+}
+.task-list-row-rename-error { padding-inline: 4px; color: var(--danger); font-size: var(--font-xs); }
+@media (pointer: coarse) {
+  /* A long-press opens the task menu instead of the system link preview or text selection. */
+  .task-list-row :is(.task-link, .overview-task-link), .task-list-row-plain :is(.task-link, .overview-task-link),
+  .archived-task .archived-task-title a {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+}
 .task-list-row-menu.quiet {
   display: grid;
   place-items: center;
@@ -406,16 +424,27 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
   min-height: 30px;
   padding: 0;
 }
+.task-list-row[data-renaming] .task-list-row-menu { display: none; }
 .task-list-row-actions, .task-list-row-archive { display: none; }
 @media (min-width: 761px) and (hover: hover) and (pointer: fine) {
   .task-list-row[data-sidebar-actions] { position: relative; }
-  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible)) .task-link {
-    padding-inline-end: 58px;
+  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible, .task-list-row-menu[data-popup-open])) .task-link {
+    padding-inline-end: 88px;
   }
-  .task-list-row[data-sidebar-actions] .task-list-row-menu { display: none; }
-  .task-list-row-actions {
+  .task-list-row[data-sidebar-actions] .task-list-row-menu {
     position: absolute;
     inset: 0 0 0 auto;
+    opacity: 0;
+    pointer-events: none;
+  }
+  .task-list-row[data-sidebar-actions]:is(:hover, :has(:focus-visible)) .task-list-row-menu,
+  .task-list-row[data-sidebar-actions] .task-list-row-menu[data-popup-open] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .task-list-row-actions {
+    position: absolute;
+    inset: 0 30px 0 auto;
     display: flex;
     align-items: center;
     gap: 2px;
@@ -1658,6 +1687,7 @@ select:where(:not([multiple], [size])):dir(rtl) {
 .project-additional-directories { margin: 4px 0 0; padding-inline-start: 20px; color: var(--muted); }
 .project-directory-editor { display: grid; gap: 8px; margin-top: 8px; }
 .project-list, .project-directories { display: grid; gap: 8px; padding: 0; margin: 0; list-style: none; }
+.project-list > li[data-focused] { border-color: var(--accent); }
 .project-list-item, .project-directories li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .project-list-item > div:first-child, .project-directories li > div { min-width: 0; overflow-wrap: anywhere; }
 .project-directories { max-height: 220px; overflow: auto; }

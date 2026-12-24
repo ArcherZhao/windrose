@@ -39,6 +39,7 @@ import { documentUrl, followLink, historyFromLocation, historyLabel, overviewLin
 import { WorkstationSidebar } from "./workstation-sidebar.jsx";
 import { toggleSidebar, useSidebarVisible } from "./sidebar-chrome.jsx";
 import { confirmTaskArchive, taskLifecycleActions, taskLifecyclePath } from "./task-lifecycle.js";
+import { deleteTaskPrompt } from "./context-menu-model.js";
 import { createReviewReasonDrafts } from "./review-reason-drafts.js";
 import { useDraftValue } from "./use-draft.js";
 import { useResultSelection } from "./result-selection.js";
@@ -1208,6 +1209,25 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     return submit(`/api/tasks/${encodeURIComponent(entry.taskId)}/lifecycle`, { action }, taskLifecycleActions[action].label);
   }
 
+  // The workstation deletes only archived tasks, so an active one is archived first.
+  async function deleteTask(entry) {
+    const archived = entry.lifecycle === "archived";
+    if (!window.confirm(deleteTaskPrompt(taskDisplayTitle(entry), archived))) return;
+    const path = `/api/tasks/${encodeURIComponent(entry.taskId)}/lifecycle`;
+    if (!archived) {
+      const receipt = await submit(path, { action: "archive" }, taskLifecycleActions.archive.label);
+      if (receipt?.lifecycle !== "archived") return;
+    }
+    const receipt = await submit(path, { action: "delete" }, taskLifecycleActions.delete.label);
+    if (!archived && receipt?.lifecycle !== "deleted") notifyError("任务已归档，删除未完成。可在「已归档任务」中删除或恢复。");
+  }
+
+  async function renameTask(targetId, title, expectedTitle) {
+    const result = await submit(`/api/tasks/${encodeURIComponent(targetId)}/title`, { title, expectedTitle }, "保存任务标题");
+    if (result?.title === title) return result;
+    throw new Error(result?.message ?? "标题保存未确认，请核对请求后重试。");
+  }
+
   const canCompileContext = contextCapability(bootstrap);
   const canOpenPersonalAgent = !workstation.instanceId && (bootstrap?.personalAgent?.enabled === true || bootstrap?.personalAgent?.recoveryOnly === true);
   const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
@@ -1254,7 +1274,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const projects = dispatchTargets(bootstrap);
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
-    ? () => setProjectManagerOpen(true) : undefined;
+    ? projectId => setProjectManagerOpen(typeof projectId === "string" ? { projectId } : true) : undefined;
   const taskLifecycleAvailable = bootstrap?.capabilities?.taskLifecycle === true && Boolean(bootstrap.workstationUuid);
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
   const cancelDisabled = disableForms || Boolean(connectionError);
@@ -1373,6 +1393,36 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       return;
     }
     clearSelection();
+    focusComposer();
+  }
+
+  const canShowSelection = resultId => assignmentsById.get(results.get(resultId)?.assignmentId)?.item.state === "succeeded";
+  const hasOtherWorkstations = (selectableWorkstations ?? []).some(entry => entry.key !== workstation.storageKey(""));
+
+  // Menu for a right-click on text selected in one result; mirrors the selection toolbar.
+  function selectionMenu(resultId) {
+    const selected = selectionStore.liveSelection();
+    if (!selected || selected.resultId !== resultId || !canShowSelection(resultId)) return null;
+    const disabled = disableForms || taskArchived || projectDispatchUnavailable;
+    return [[
+      { key: "copy", label: "复制", onSelect: () => { void copyText(selected.text, "已复制选段。"); clearSelection(); } },
+      { key: "quote", label: "引用选段", disabled: disabled || (!selected.range && !showComposer),
+        onSelect: () => quoteResultSelection(selected) },
+      selected.range && hasOtherWorkstations && { key: "external", label: "交给其他工作机", onSelect: () => {
+        setExternalSource({ resultId: selected.resultId, range: selected.range });
+        clearSelection();
+      } },
+    ]];
+  }
+
+  function reuseInstruction(text) {
+    const input = composerInput.current;
+    if (!input) return;
+    const end = input.read().instruction.length;
+    if (!input.replace(end, end, `${end ? "\n\n" : ""}${text}`)) {
+      setMessage("填入后会超过指令长度上限。");
+      return;
+    }
     focusComposer();
   }
 
@@ -1645,7 +1695,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     onExternalHandoff={selectableWorkstations.some(entry => entry.key !== workstation.storageKey("")) ? range => setExternalSource({ resultId: item.result.resultId, range }) : undefined}
     onSelect={id => chooseSource({ resultId: id })}
     onResume={id => chooseSource({ assignmentId: id })}
-    selectionFor={selectionFor}
+    selectionFor={selectionFor} selectionMenu={selectionMenu}
+    onReuseInstruction={showComposer && !disableForms && !taskArchived ? reuseInstruction : undefined}
     busy={disableForms || taskArchived} onCopyText={copyText} onRestoreFailed={restoreFailedDispatch}
     feedbackStore={feedbackStore} taskId={taskId}
     approvalConnection={!connectionBlocked && (approvalScope.status === "none" ||
@@ -1715,6 +1766,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onOpenArchive={!overviewActive && taskLifecycleAvailable ? () => setArchiveOpen(true) : undefined}
         onOpenOverviewArchive={onOpenOverviewArchive}
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
+        onDeleteTask={taskLifecycleAvailable ? entry => void deleteTask(entry) : undefined}
+        onRenameTask={bootstrap?.capabilities?.taskTitleEditing === true
+          ? (entry, title, expectedTitle) => renameTask(entry.taskId, title, expectedTitle) : undefined}
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview}
@@ -1750,11 +1804,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             {taskId ? <div className="workspace-heading">
               <TaskTitleEditor key={taskId} headingRef={taskHeading} title={taskTitle ?? "任务详情"} savedTitle={task?.title ?? null}
                 editable={Boolean(task && !taskArchived && !disableForms && bootstrap?.capabilities?.taskTitleEditing === true)}
-                onSave={async (title, expectedTitle) => {
-                  const result = await submit(`/api/tasks/${encodeURIComponent(taskId)}/title`, { title, expectedTitle }, "保存任务标题");
-                  if (result?.title === title) return result;
-                  throw new Error(result?.message ?? "标题保存未确认，请核对请求后重试。");
-                }} />
+                onSave={(title, expectedTitle) => renameTask(taskId, title, expectedTitle)} />
               <div className="workspace-task-context">
                 {projectLabel && <>
                   <span className="workspace-project" title={projectLabel}>{projectLabel}</span>
@@ -1787,6 +1837,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {showTabs && <SessionTabs projection={projection} feedbackStore={feedbackStore} taskId={taskId}
                 selectedId={selectedId} targetSession={showComposer ? targetSession : undefined}
                 onSelect={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId, pickSession: true })}
+                onView={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId })}
                 onContinue={disableForms ? undefined : session =>
                   chooseSource({ assignmentId: session.resumable.item.assignmentId })} />}
               {(reading.back || selectedAnchor) && <button className="quiet" type="button"
@@ -1869,12 +1920,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         entries={selectableWorkstations.filter(entry => entry.key !== workstation.storageKey(""))}
         onClose={() => setExternalSource(null)} onTransfer={onExternalHandoff} />}
       {visible && taskId && <ResultSelectionToolbar store={selectionStore}
-        canShow={resultId => assignmentsById.get(results.get(resultId)?.assignmentId)?.item.state === "succeeded"}
+        canShow={canShowSelection}
         disabled={disableForms || taskArchived || projectDispatchUnavailable} canQuoteText={showComposer}
-        onQuote={quoteResultSelection} onExternal={selectableWorkstations.some(entry => entry.key !== workstation.storageKey("")) ? selected => { if (selected.range) setExternalSource({ resultId: selected.resultId, range: selected.range }); } : undefined} onCopy={text => void copyText(text, "已复制选段。")} />}
+        onQuote={quoteResultSelection} onExternal={hasOtherWorkstations ? selected => { if (selected.range) setExternalSource({ resultId: selected.resultId, range: selected.range }); } : undefined} onCopy={text => void copyText(text, "已复制选段。")} />}
       {detail && (reading.wide && !drawerOpen ? detail :
         <TaskDrawer label={evidence ? "交付核对" : "协作图"} onClose={() => history.back()}>{detail}</TaskDrawer>)}
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
+        focusProjectId={projectManagerOpen.projectId}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
         onSaved={() => { setQueueReload(value => value + 1); onWorkstationUpdate(); }} />}
       <ArchivedTasks key={bootstrap?.workstationUuid} workstationUuid={bootstrap?.workstationUuid}
