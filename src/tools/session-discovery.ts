@@ -368,7 +368,12 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
   // rather than relying on the global fallback's short budget.
   if (listed !== "found" && resume.previouslyDelivered) {
     for (const worktree of worktreeCounterparts(cwd)) {
-      if ((listed = await findListedSession(directed, 4, worktree)) === "found") break;
+      // A worktree probe is best effort: a failing list falls through to the global lookup.
+      listed = await findListedSession(directed, 4, worktree).catch(error => {
+        if (error instanceof RequestError) return "exhausted" as const;
+        throw error;
+      });
+      if (listed === "found") break;
     }
   }
   if (listed !== "found") {

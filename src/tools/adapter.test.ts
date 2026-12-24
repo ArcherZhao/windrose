@@ -706,15 +706,16 @@ test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", a
     mkdirSync(join(worktree, "sub"));
     const script = String.raw`
       import { createInterface } from "node:readline";
-      const [, canonical, worktree, other, outside] = process.argv;
+      const [, canonical, worktree, other, outside, failWorktreeList] = process.argv;
       let sessionId;
       for await (const line of createInterface({input:process.stdin})) {
         const {id,method,params} = JSON.parse(line);
         const send = data => console.log(JSON.stringify({jsonrpc:"2.0",...data}));
         const reply = result => send({id,result});
         if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
-        if (method === "session/list") reply({sessions:[
-          {sessionId:"moved",cwd:worktree,global:false}, {sessionId:"nested",cwd:worktree + "/sub"},
+        if (method === "session/list" && failWorktreeList && params.cwd === worktree) send({id,error:{code:-32603,message:"boom"}});
+        else if (method === "session/list") reply({sessions:[
+          {sessionId:"moved",cwd:worktree,global:!!failWorktreeList}, {sessionId:"nested",cwd:worktree + "/sub"},
           {sessionId:"foreign",cwd:other}, {sessionId:"outside",cwd:outside},
         ].filter(entry => params.cwd === undefined ? entry.global !== false : entry.cwd === params.cwd)});
         if (method === "session/resume") {
@@ -739,6 +740,8 @@ test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", a
     await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("nested") }), /会话不在当前项目/);
     await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("foreign") }), /会话不在当前项目/);
     await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("outside") }), /会话不在当前项目/);
+    const failingList = { ...tool, args: [...tool.args, "fail"] };
+    assert.equal((await runTool(failingList, { ...projectOptions, resume: delivered("moved") })).sessionId, "moved");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
