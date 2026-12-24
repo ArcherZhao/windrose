@@ -1456,6 +1456,8 @@ export type ToolAgentAuthOptions = ProcessOptions & (
     action: "login";
     methodId: string;
     switchAccount?: boolean;
+    /** Limit for the logout step of a switch; the login itself keeps timeoutMs. */
+    logoutTimeoutMs?: number;
     onLoggedOutPrevious?: () => void;
   }
 );
@@ -1570,7 +1572,9 @@ export async function runToolAgentAuth(
         }
       };
 
-      const performLogout = async (): Promise<boolean> => {
+      // A logout before a switch has its own limit: codex-acp can stall here.
+      let logoutTimedOut = false;
+      const performLogout = async (timeoutMs?: number): Promise<boolean> => {
         if (!execution.canLogout) {
           throw new ToolFailure("当前工具不支持退出登录", false, "starting");
         }
@@ -1582,12 +1586,16 @@ export async function runToolAgentAuth(
         execution.phase = "退出登录";
         latestAuthUpdate = undefined;
         latestQuotaUpdate = undefined;
+        const limit = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+        limit?.addEventListener("abort", () => { logoutTimedOut = true; }, { once: true });
         try {
-          await agent.request(methods.agent.logout, {}, { cancellationSignal: rpcAbort.signal });
+          await agent.request(methods.agent.logout, {}, {
+            cancellationSignal: limit ? AbortSignal.any([rpcAbort.signal, limit]) : rpcAbort.signal,
+          });
           return true;
         } catch (error) {
           if (userCancelled) throw new ToolAbortError("认证已取消", false, "running");
-          if (softTimedOut) throw new ToolFailure("退出登录超时", false, "running");
+          if (softTimedOut || logoutTimedOut) throw new ToolFailure("退出登录超时", false, "running");
           if (error instanceof RequestError && error.code === -32601) {
             throw new ToolFailure("当前工具不支持退出登录", false, "running");
           }
@@ -1612,7 +1620,7 @@ export async function runToolAgentAuth(
           throw new ToolFailure("工作机未配置该认证方式所需的环境变量", false, "starting");
         }
         if (options.switchAccount) {
-          const didLogout = await performLogout();
+          const didLogout = await performLogout(options.logoutTimeoutMs);
           if (didLogout) {
             loggedOutPrevious = true;
             options.onLoggedOutPrevious?.();

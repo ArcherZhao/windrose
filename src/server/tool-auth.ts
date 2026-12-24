@@ -191,6 +191,7 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
               action: "login",
               methodId: method.id,
               switchAccount: params.switchAccount,
+              logoutTimeoutMs,
               onLoggedOutPrevious: markLoggedOutPrevious,
             });
             options.onAccountChanged(tool.id, {

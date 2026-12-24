@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -338,4 +338,28 @@ test("runToolTerminalAuth succeeds on exit 0, cleans up on abort, and rejects in
     ),
     (error: unknown) => error instanceof ToolAbortError,
   );
+
+  // The leader exits on SIGTERM; a grandchild that ignores it must still be killed with the group.
+  const pidFile = join(dir, "grandchild.pid");
+  const grandchildScript = join(dir, "grandchild.cjs");
+  const leaderScript = join(dir, "leader.cjs");
+  writeFileSync(grandchildScript, `process.on("SIGTERM", () => {}); require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
+  writeFileSync(leaderScript, `require("child_process").spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: "ignore" }); setInterval(() => {}, 1000);`);
+  const stubborn = new AbortController();
+  const waitForPid = async () => {
+    for (let i = 0; i < 100 && !existsSync(pidFile); i++) await new Promise(resolve => setTimeout(resolve, 20));
+    stubborn.abort();
+  };
+  void waitForPid();
+  await assert.rejects(
+    runToolTerminalAuth({ command: process.execPath, args: [] }, [leaderScript],
+      { cwd: dir, timeoutMs: 5000, signal: stubborn.signal }),
+    (error: unknown) => error instanceof ToolAbortError,
+  );
+  const grandchildPid = Number(readFileSync(pidFile, "utf8"));
+  let alive = true;
+  for (let i = 0; i < 50 && alive; i++) {
+    try { process.kill(grandchildPid, 0); await new Promise(resolve => setTimeout(resolve, 20)); } catch { alive = false; }
+  }
+  assert.equal(alive, false);
 });

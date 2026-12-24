@@ -761,6 +761,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
     hasBusyDispatch: toolId => [...live.values()].some(item => item.toolId === toolId) || store.hasPendingAssignmentsForTool(toolId),
     resolveCapabilities: async (tool, cwd, projectId) => {
       const snap = await toolHandshake(tool, cwd, projectId, false, false);
+      // A busy or failed probe says nothing about the tool's auth methods.
+      if (snap.section.state !== "available") {
+        throw new RequestError(503, "暂时无法读取工具的认证能力，请稍后重试", "TOOL_AUTH_CAPABILITIES_UNAVAILABLE");
+      }
       return {
         methods: snap.authMethodList ?? [],
         canLogout: snap.canLogout === true,

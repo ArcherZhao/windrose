@@ -289,6 +289,16 @@ function killGroup(pid: number | undefined, signal: NodeJS.Signals) {
   }
 }
 
+function groupAlive(pid: number | undefined) {
+  if (!pid) return false;
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
 export async function runToolTerminalAuth(
   tool: ToolCommandRef,
   methodArgs: readonly string[],
@@ -335,13 +345,14 @@ export async function runToolTerminalAuth(
     child.once("exit", (code, signal) => resolve({ code, signal }));
   });
 
+  // Escalate by the whole group, not the leader: a child that ignores SIGTERM can
+  // outlive a leader that exits promptly.
   const stopChildGroup = async () => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (!groupAlive(child.pid)) return;
     killGroup(child.pid, "SIGTERM");
     await Promise.race([exited, delay(200, undefined, { ref: false })]);
-    if (child.exitCode === null && child.signalCode === null) {
-      killGroup(child.pid, "SIGKILL");
-    }
+    await delay(50, undefined, { ref: false });
+    if (groupAlive(child.pid)) killGroup(child.pid, "SIGKILL");
   };
 
   const onAbort = () => {

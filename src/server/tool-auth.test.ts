@@ -346,6 +346,27 @@ test("localToolAuth disabled returns LOCAL_TOOL_AUTH_DISABLED; switchAccount che
   assert.equal(settledLogout.operation?.action, "logout");
 });
 
+test("a failed capability probe asks to retry instead of reporting the method unsupported", async t => {
+  let fail = true;
+  const env = await launch(t, await baseConfig(t, { localToolAuth: true }), {
+    readHandshake: async () => {
+      if (fail) throw new ToolFailure("握手超时");
+      return makeHandshake(makeCodexMethods(false));
+    },
+    runAgentAuth: async () => ({ protocolVersion: 2, auth: { state: "authenticated", accounts: [] } }),
+  });
+  const token = await env.unlockLocal();
+  const headers = { [localApprovalHeader]: token, [expectedWorkstationHeader]: env.workstationUuid };
+  const unavailable = await env.req("/api/tools/codex/auth/login", { method: "POST", body: { methodId: "chat-gpt" }, headers });
+  assert.equal(unavailable.status, 503);
+  assert.equal((await unavailable.json() as { errorCode: string }).errorCode, "TOOL_AUTH_CAPABILITIES_UNAVAILABLE");
+  const logout = await env.req("/api/tools/codex/auth/logout", { method: "POST", body: {}, headers });
+  assert.equal(logout.status, 503);
+  fail = false;
+  const accepted = await env.req("/api/tools/codex/auth/login", { method: "POST", body: { methodId: "chat-gpt" }, headers });
+  assert.equal(accepted.status, 202);
+});
+
 test("auth blocks concurrent dispatches via store.claim without blocking other tools, and resumes scheduling after auth settles", async t => {
   const methods = makeCodexMethods(false);
   const authGate = Promise.withResolvers<void>();
