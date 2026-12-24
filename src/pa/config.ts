@@ -1,0 +1,65 @@
+export type PaConfig = {
+  enabled: boolean;
+  provider: "openai-compatible";
+  baseUrl: string;
+  model: string;
+  apiKeyEnv: string;
+  requestTimeoutMs: number;
+  maxSteps: number;
+  maxOutputTokens: number;
+};
+
+export function readPaConfig(
+  value: unknown,
+  tools: readonly { env?: Record<string, string | undefined> }[] = [],
+  platform: NodeJS.Platform = process.platform,
+): PaConfig {
+  const input = (value ?? {}) as Partial<PaConfig>;
+  const apiKeyEnv = input.apiKeyEnv ?? "WINDROSE_PA_API_KEY";
+  if (
+    typeof apiKeyEnv !== "string" ||
+    !/^[a-z_][a-z0-9_]*$/i.test(apiKeyEnv) ||
+    /^(path|home|userprofile|systemroot|comspec|shell|tmp|temp|node_options|windrose_proxy_secret|tessera_proxy_secret)$/i.test(
+      apiKeyEnv,
+    )
+  ) {
+    throw new Error("personalAgent.apiKeyEnv 请使用独立的密钥环境变量");
+  }
+  // The child environment always filters both names, even while PA is disabled.
+  const normalize = (name: string) => (platform === "win32" ? name.toUpperCase() : name);
+  const reserved = new Set(["WINDROSE_PA_API_KEY", apiKeyEnv].map(normalize));
+  for (const tool of tools) {
+    for (const key of Object.keys(tool.env ?? {})) {
+      if (reserved.has(normalize(key))) throw new Error(`tool.env 与 PA 密钥环境变量重名，请使用独立名称：${key}`);
+    }
+  }
+  const bound = (value: unknown, fallback: number) =>
+    typeof value === "number" && Number.isInteger(value) && value > 0 && value <= fallback ? value : fallback;
+  const model = typeof input.model === "string" ? input.model.trim() : "";
+  let baseUrl = "";
+  if (input.baseUrl) {
+    const url = new URL(input.baseUrl);
+    if (
+      (url.protocol !== "https:" &&
+        !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash ||
+      (input.provider && input.provider !== "openai-compatible")
+    ) {
+      throw new Error("请检查 personalAgent 的模型地址和协议");
+    }
+    baseUrl = url.href.replace(/\/+$/, "");
+  }
+  return {
+    enabled: input.enabled === true,
+    provider: "openai-compatible",
+    baseUrl,
+    model,
+    apiKeyEnv,
+    requestTimeoutMs: bound(input.requestTimeoutMs, 30_000),
+    maxSteps: bound(input.maxSteps, 4),
+    maxOutputTokens: bound(input.maxOutputTokens, 2048),
+  };
+}

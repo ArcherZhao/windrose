@@ -1,3 +1,4 @@
+import { filterPrivateEnvironment } from "../tools/tool-environment.ts";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import {
@@ -155,7 +156,7 @@ function memoryDirectoryEntries(root: string, path: string) {
 }
 
 function gitInvocation(root: string, args: string[], maxBuffer: number) {
-  const environment = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const environment = Object.fromEntries(Object.entries(filterPrivateEnvironment()).filter(([key]) => !key.startsWith("GIT_")));
   const command = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
     "-c", "core.untrackedCache=false", "-c", "core.preloadIndex=false", "-C", root, ...args];
   return { command, options: {

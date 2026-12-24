@@ -1,4 +1,5 @@
 import { readForkPoints } from "./session-read.jsx";
+import { dispatchTargets, projectDraftKey, sameTargetKind } from "./dispatch-targets.js";
 import { ExternalHandoffDialog } from "./external-handoff.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ArrowDown from "lucide-react/icons/arrow-down";
@@ -68,7 +69,7 @@ function anchorFromLocation() {
 
 function taskFromLocation() {
   const query = new URLSearchParams(location.search);
-  return query.has("tools") || query.has("memory") ? null : query.get("task") || null;
+  return query.has("tools") || query.has("memory") || query.has("pa") ? null : query.get("task") || null;
 }
 
 function toolsFromLocation() {
@@ -81,6 +82,10 @@ function toolsTargetFromLocation() {
     toolId: query.get("tool") || "",
     projectId: query.get("project") || "",
   };
+}
+
+function personalAgentFromLocation() {
+  return new URLSearchParams(location.search).has("pa");
 }
 
 function memoryFromLocation() {
@@ -255,12 +260,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations, onExternalHandoff, onNavigateExternal,
   newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewReachability, overviewSnapshot, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle, getSidebarFacts }) {
-  const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller } = workstationContent || {};
+  const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller, PersonalAgent } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding,
     pendingCommands, removePending, affectsStorageEvent, receiptCheckKey,
     drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds,
     getWriting, subscribeWriting, subscribe, getUploadingImage, subscribeUpload } = client;
-  const { homePath, taskLink, toolsLink, toolsLinkFor, memoryLink, newTaskLink } = workstation;
+  const { homePath, taskLink, toolsLink, toolsLinkFor, memoryLink, personalAgentLink, newTaskLink } = workstation;
   const workstationKey = workstation.storageKey("");
   const mounted = useRef(false);
   useLayoutEffect(() => {
@@ -276,6 +281,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [toolsPage, setToolsPage] = useState(toolsFromLocation);
   const [toolsTarget, setToolsTarget] = useState(toolsTargetFromLocation);
   const [memoryPage, setMemoryPage] = useState(memoryFromLocation);
+  const [personalAgentPage, setPersonalAgentPage] = useState(personalAgentFromLocation);
   const currentTaskId = useRef(taskId);
   const [bootstrapSnapshot, setBootstrap] = useState(null);
   const [loadedTask, setTask] = useState(null);
@@ -344,18 +350,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     window.addEventListener("storage", syncPreferences);
     return () => window.removeEventListener("storage", syncPreferences);
   }, [reviewPreferencePrefix]);
-  function reviewPreferenceKey(projectId) {
+  function reviewPreferenceKey(projectId, isAssistant) {
     if (!bootstrap?.workstationUuid || !projectId) return;
-    return reviewPreferencePrefix + JSON.stringify([bootstrap.workstationUuid, projectId]);
+    return reviewPreferencePrefix + JSON.stringify([bootstrap.workstationUuid, projectId, ...(isAssistant ? ["assistant"] : [])]);
   }
-  function getReviewPreference(projectId) {
-    const key = reviewPreferenceKey(projectId);
+  function getReviewPreference(projectId, isAssistant) {
+    const key = reviewPreferenceKey(projectId, isAssistant);
     if (!key) return;
     if (reviewPreferences.has(key)) return reviewPreferences.get(key);
     return readReviewPreference(key);
   }
-  function onReviewPreference(projectId, value) {
-    const key = reviewPreferenceKey(projectId);
+  function onReviewPreference(projectId, isAssistant, value) {
+    const key = reviewPreferenceKey(projectId, isAssistant);
     if (!key) return;
     setReviewPreferences(current => new Map(current).set(key, value));
     try {
@@ -387,7 +393,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const taskHeading = useRef(null);
   const composerInput = useRef(null);
   const focusTaskComposer = useRef(false);
-  const focusNewTask = useRef(visible && !taskId && !toolsPage && !memoryPage && !historyOpen);
+  const focusNewTask = useRef(visible && !taskId && !toolsPage && !memoryPage && !personalAgentPage && !historyOpen);
   const [focusRevision, refreshNewTaskFocus] = useState(0);
   const focusPendingNotice = useCallback(details => {
     if (!focusNewTask.current || details.closest("dialog")) return;
@@ -401,7 +407,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const { selectionFor, clearSelection } = selectionStore;
   const taskMissing = taskError?.taskId === taskId && taskError.missing === true;
   const task = !taskMissing && !accessLost && loadedTask?.data.taskId === taskId ? loadedTask.data : null;
-  const taskReviewPreference = getReviewPreference(task?.projectId);
   const taskArchived = task?.lifecycle === "archived";
   const taskDraftKey = taskId ? JSON.stringify(["task", taskId]) : null;
   const storedTaskRecovery = dispatchRecoveries.get(taskDraftKey);
@@ -411,7 +416,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const chosenSessionMode = taskRecovery?.sessionMode ?? sessionMode ?? "recent";
   const automatic = chosenSessionMode === "recent" && (taskRecovery
     ? !taskRecovery.source?.resultId && !taskRecovery.source?.forkFromAssignmentId : !transientSource?.explicit);
-  const project = task && bootstrap?.projects.find(item => item.id === task.projectId);
+  const project = task && dispatchTargets(bootstrap).find(item => item.id === task.projectId);
+  const taskReviewPreference = getReviewPreference(task?.projectId, project?.kind === "assistant");
   const availableResumeTools = bootstrap?.taskToolIndex.availableToolIds ?? emptyAvailableToolIds;
   const canResumeInProject = !taskArchived && Boolean(project && !project.archived && !project.directoryUnavailable);
   const resumeAvailability = task && bootstrap ? JSON.stringify([Boolean(project), Boolean(project?.archived),
@@ -598,7 +604,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (id && id === taskId && anchor && !history.state?.taskReading?.saved) prime(anchor);
   });
 
-  function selectTask(id, showTools = false, showMemory = false) {
+  function selectTask(id, showTools = false, showMemory = false, showPersonalAgent = false) {
+    setPersonalAgentPage(showPersonalAgent);
     setToolsPage(showTools);
     setMemoryPage(showMemory);
     if (currentTaskId.current !== id) {
@@ -775,10 +782,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   useLayoutEffect(() => {
-    if (visible && !taskId && !toolsPage && !memoryPage && focusNewTask.current && focusNewTaskControl()) {
+    if (visible && !taskId && !toolsPage && !memoryPage && !personalAgentPage && focusNewTask.current && focusNewTaskControl()) {
       focusNewTask.current = false;
     }
-  }, [taskId, bootstrap, toolsPage, memoryPage, visible, selectedAnchor, focusRevision, pending, workstationContent]);
+  }, [taskId, bootstrap, toolsPage, memoryPage, personalAgentPage, visible, selectedAnchor, focusRevision, pending, workstationContent]);
 
   useEffect(() => {
     const sync = () => setPending(pendingCommands());
@@ -807,12 +814,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       const showTools = toolsFromLocation();
       if (showTools) setToolsTarget(toolsTargetFromLocation());
       const showMemory = memoryFromLocation();
+      const showPersonalAgent = personalAgentFromLocation();
       const searchHistory = historyFromLocation();
       setHistoryOpen(searchHistory);
       setArchiveOpen(false);
       setProjectManagerOpen(false);
-      selectTask(id, showTools, showMemory);
-      if ((event.type === "windrose-launch" || event.type === "windrose-route") && !id && !showTools && !showMemory && !searchHistory &&
+      selectTask(id, showTools, showMemory, showPersonalAgent);
+      if ((event.type === "windrose-launch" || event.type === "windrose-route") && !id && !showTools && !showMemory && !showPersonalAgent && !searchHistory &&
         workspaceView() === "workstation") {
         focusNewTaskAfterRoute();
       }
@@ -944,7 +952,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   async function recoverDispatch(command, id, projectId, source, {
     fromFailed = false, fromUnconfirmed = false, reselectMaterial = false, handoff = false, unconfirmedFork = false, origin,
   } = {}) {
-    const key = JSON.stringify(id ? ["task", id] : ["project", projectId]);
+    const key = id ? JSON.stringify(["task", id]) : projectDraftKey(projectId, bootstrap?.workstationUuid,
+      command.input.kind === "assistant");
     const recoveryDraftKey = id && source?.cursorId ? forkPointDraftKey(id, source) : key;
     if (!await restoreDraft(command, recoveryDraftKey, { source }) || (origin && !originStillOpen(origin))) return;
     const switchingTask = currentTaskId.current !== id;
@@ -974,7 +983,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         ["preview-stale", "identity-changed"].includes(command.contextRecovery),
       sessionMode, sessionId: "",
     }));
-    if (!id) setRecoveryProject({ id: projectId });
+    if (!id) setRecoveryProject({ id: projectId, kind: command.input.kind });
     if (switchingTask) focusTaskComposer.current = true;
     else focusComposer();
     setMessage(unconfirmedFork ? "已取回分叉草稿。原派发的受理状态仍未确认。"
@@ -1041,8 +1050,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     setDispatchNotice(text ? { text, pendingKey, tone, preferences } : null);
   }
 
-  function reportPreferenceFailure(text, toolId, projectId, origin) {
-    if (toolsPage && originStillOpen(origin)) setMessage(text, { preferences: { toolId: decodeURIComponent(toolId), projectId } });
+  function reportPreferenceFailure(text, toolId, projectId, origin, kind) {
+    if (toolsPage && originStillOpen(origin)) setMessage(text, { preferences: { toolId: decodeURIComponent(toolId), projectId, kind } });
     else if (originStillOpen(origin)) setMessage(text);
     else notifyError(`保存工具默认设置失败。${text}`);
   }
@@ -1200,6 +1209,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   const canCompileContext = contextCapability(bootstrap);
+  const canOpenPersonalAgent = !workstation.instanceId && (bootstrap?.personalAgent?.enabled === true || bootstrap?.personalAgent?.recoveryOnly === true);
   const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
   const inboxCount = bootstrap?.memory?.inboxCount;
   const memoryAccess = {
@@ -1216,6 +1226,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       return matches[0];
     },
   };
+  function openPersonalAgent() {
+    if (!isCurrent()) {
+      if (mounted.current && isActiveClient(client)) onNavigateWorkstation(personalAgentLink);
+      return;
+    }
+    focusNewTask.current = false;
+    if (documentUrl() !== personalAgentLink) pushUrl(personalAgentLink);
+    selectTask(null, false, false, true);
+    setSelectedAnchor("");
+    selectApproval(null);
+  }
+
   function openMemory() {
     if (!isCurrent()) {
       if (mounted.current && isActiveClient(client)) onNavigateWorkstation(memoryLink);
@@ -1229,7 +1251,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   const assignmentStopping = bootstrap?.assignmentStopping === true;
-  const projects = bootstrap?.projects ?? [];
+  const projects = dispatchTargets(bootstrap);
   const activeProjects = projects.filter(project => !project.archived && !project.directoryUnavailable);
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? () => setProjectManagerOpen(true) : undefined;
@@ -1396,7 +1418,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }).catch(() => {});
     return () => { active = false; };
   }, [mayRestoreFailedDraft, taskId, taskDraftKey, dispatchDraftJournal, connectionBlocked]);
-  const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && !taskArchived && bootstrap && (!taskId || task) &&
+  const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && !personalAgentPage && !taskArchived && bootstrap && (!taskId || task) &&
     (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
       mayRestoreFailedDraft && savedFailedDraft === taskId));
   // The composer reports a verified existing session only while it is picking one.
@@ -1413,7 +1435,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const dispatchMessage = message && message.replace(requestTransportError,
     message.includes("请求已暂存") ? "未收到派发回执" : "派发请求失败");
   const cancelNotice = cancelMessage.replace(requestTransportError, "操作请求失败");
-  const showImportNotice = importFiles?.length > 0 && (!bootstrap || toolsPage || memoryPage || (taskId && !task));
+  const showImportNotice = importFiles?.length > 0 && (!bootstrap || toolsPage || memoryPage || personalAgentPage || (taskId && !task));
   const contentFailed = workstationContent === false;
   const hasWorkspaceNotices = Boolean(contentFailed || updateAction || launchNotice || pwaLaunchFeedback || showImportNotice ||
     bindingError || needsLogin || connectionError || currentTaskError || dispatchMessage ||
@@ -1445,7 +1467,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <p>请检查本机 ECS 连接配置。</p>
         </WorkspaceNotice>
       : <WorkspaceNotice tone="error" title="登录会话已失效" action={
-          <a className="quiet" href={selectedApproval ? approvalLoginHref(location.href) : memoryPage ? memoryLink : toolsPage ? toolsLinkFor(toolsTarget.toolId, toolsTarget.projectId, selectedAnchor) : taskLink(taskId)}>重新登录</a>} />
+          <a className="quiet" href={selectedApproval ? approvalLoginHref(location.href) : personalAgentPage ? personalAgentLink : memoryPage ? memoryLink : toolsPage ? toolsLinkFor(toolsTarget.toolId, toolsTarget.projectId, selectedAnchor) : taskLink(taskId)}>重新登录</a>} />
       : connectionError && <WorkspaceNotice tone="error" title={connectionError.status === 429 ? "工作机请求繁忙" : "连接中断"}
           action={<button type="button" className="quiet" onClick={() => setReload(value => value + 1)}>重新连接</button>}>
           <p>{connectionError.message}</p>
@@ -1474,7 +1496,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     <section className="composer" id="dispatch"
       aria-label={dispatchForkId ? "分叉续聊" : selectedResult ? "交接结果"
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
-      <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools}
+      <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools} assistantConflict={bootstrap?.assistantConflict === true}
         feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
         composerSettings={bootstrap?.capabilities?.composerSettings === true}
         reviewRevision={bootstrap?.capabilities?.reviewRevision === true} onRemoveRevision={removeRevision}
@@ -1557,7 +1579,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     reviewEnabled={bootstrap?.capabilities?.independentReview === true}
     reviewDefaults={bootstrap?.reviewDefaults} reviewTools={tools} reviewSource={reviewSource}
     reviewPreference={taskReviewPreference} reviewReasonDrafts={reviewReasonDrafts}
-    reviewProjectId={task.projectId} workstationUuid={bootstrap?.workstationUuid}
+    reviewProjectId={task.projectId} reviewIsAssistant={project?.kind === "assistant"} workstationUuid={bootstrap?.workstationUuid}
     reviewSubmit={(id, operation, input, label, onPending) =>
       submit(`/api/tasks/${encodeURIComponent(taskId)}/assignments/${encodeURIComponent(id)}/${operation}`,
         input, label, undefined, undefined, onPending)}
@@ -1683,7 +1705,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   return (
     <>
       <PwaTitlebar target={targetLabel} connection={connection.label} />
-      <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} taskId={taskId}
+      <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} personalAgentPage={personalAgentPage} taskId={taskId}
+        onOpenPersonalAgent={canOpenPersonalAgent ? openPersonalAgent : undefined}
         onOpenMemory={canOpenMemory ? openMemory : undefined} inboxCount={inboxCount}
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection} pinnedSummaries={visible ? pinnedSummaries : undefined}
@@ -1695,7 +1718,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         archiveBusy={disableForms}
         directory={directory} loadDirectory={loadDirectory} onSwitch={onSwitch} localEntry={localEntry}
         onManageProjects={manageProjects} onOpenOverview={onOpenOverview}
-        onNewTask={() => onNewTask(projectId)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
+        onNewTask={(id, kind) => onNewTask(id ?? (bootstrap?.assistant ? undefined : projectId), kind)} newTaskHref={newTaskHref} overviewActive={overviewActive} targetLabel={targetLabel}
         commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
         historyTitle={historyTitle}
         pending={pending} overviewTasks={overviewTasks} taskPins={taskPins}
@@ -1712,7 +1735,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       <main ref={mainRef} onClick={event => {
         const link = event.target.closest('a[href^="#assignment-"],a[href^="#result-"]');
         if (link && !event.defaultPrevented) followTaskLink(event, taskId, false, link.hash.slice(1));
-      }} className={`workspace${toolsPage || memoryPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
+      }} className={`workspace${toolsPage || memoryPage || personalAgentPage ? "" : taskId ? " task-workspace" : " new-task-workspace"}`} hidden={!visible}>
         <header className="workspace-topbar">
           <div className="workspace-topbar-content">
             <div className="workspace-navigation">
@@ -1742,8 +1765,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 </span>
               </div>
             </div> : <div className="workspace-heading">
-              <p className="workspace-project">{projectLabel ?? (toolsPage || memoryPage ? "设置与状态" : "任务工作台")}</p>
-              <h1 className="workspace-title">{memoryPage ? "记忆中心" : toolsPage ? "工具中心" : "新任务"}</h1>
+              <p className="workspace-project">{projectLabel ?? (toolsPage || memoryPage || personalAgentPage ? "设置与状态" : "任务工作台")}</p>
+              <h1 className="workspace-title">{personalAgentPage ? "个人助理 · PA" : memoryPage ? "记忆中心" : toolsPage ? "工具中心" : "新任务"}</h1>
               <span className="workspace-target-tag" title={targetLabel}>{targetLabel}</span>
             </div>}
             <div className="workspace-meta">
@@ -1783,8 +1806,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         {MessageScroller ? <MessageScroller.Provider autoScroll={Boolean(taskId && reading.follow)} defaultScrollPosition="start">
         <MessageScroller.Root className="workspace-message-root">
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
-          <div className={`conversation${toolsPage || memoryPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
-            {memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={activeProjects}
+          <div className={`conversation${toolsPage || memoryPage || personalAgentPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
+            {personalAgentPage ? visible && (canOpenPersonalAgent && PersonalAgent ? <PersonalAgent
+              key={bootstrap.workstationUuid} client={client} workstationUuid={bootstrap.workstationUuid}
+              targetLabel={targetLabel} tools={tools} onFollowTask={followTaskLink} taskHref={taskLink} disabled={accessLost || Boolean(connectionError)} />
+              : bootstrap && <p className="muted">当前工作机未启用 PA。</p>)
+              : memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))}
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
               onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
@@ -1797,8 +1824,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 projects={activeProjects} tools={tools} request={api} poll={pollWhileVisible}
               unlimitedExecution={assignmentStopping}
               submit={submit} saveFailure={preferencesFailure} busy={disableForms}
-              onDismissSaveFailure={({ toolId, projectId }) => setDispatchNotice(current =>
-                current?.preferences?.toolId === toolId && current.preferences.projectId === projectId ? null : current)}
+              onDismissSaveFailure={({ toolId, projectId, kind }) => setDispatchNotice(current =>
+                current?.preferences?.toolId === toolId && current.preferences.projectId === projectId &&
+                  sameTargetKind(current.preferences, kind) ? null : current)}
               reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />
               : task ? <section className="assignments" aria-label="派发记录">
               <h2 className={showTabs ? "sr-only" : undefined}>派发记录</h2>
@@ -1813,11 +1841,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               <p className="muted task-loading" role="status">正在读取任务…</p>
               : !bootstrap && !connectionBlocked && !connectionError &&
                 <p className="muted task-loading" role="status">正在读取项目和工具…</p>}
-            {!taskId && !toolsPage && !memoryPage && composer && <div className="new-task-stage">
+            {!taskId && !toolsPage && !memoryPage && !personalAgentPage && composer && <div className="new-task-stage">
               <header className="new-task-hero">
                 <h2>要派发什么任务？</h2>
                 <p className="muted">写下指令，确认工作机、项目和工具后发送。</p>
               </header>
+              {canOpenPersonalAgent && <a className="quiet" href={personalAgentLink}
+                onClick={event => followLink(event, openPersonalAgent)}>交给 PA · 对话与跟进</a>}
               {composer}
               <RecentDeliveries poll={pollWhileVisible} tasks={bootstrap?.tasks} occupants={bootstrap?.queue?.occupants} projectNames={projectNames} taskLink={workstation.taskLink}
                 onNavigate={followTaskLink} />

@@ -10,6 +10,7 @@ import {
 } from "./acp-auth.ts";
 import { readToolHandshake, runToolAgentAuth, ToolAbortError } from "./adapter.ts";
 import { ToolFailure } from "./tool-failure.ts";
+import { standaloneWorkspace } from "./tool-workspace.ts";
 
 test("normalizeAuthMethods normalizes v1/v2 methods, ignores _meta command/env, and classifies desktop vs headless", () => {
   const desktopEnv = { PATH: "/usr/bin", DISPLAY: ":0" };
@@ -225,7 +226,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
   });
 
   // 1. Handshake preserves authMethods: number and adds authCapability
-  const hsV1 = await readToolHandshake(makeTool("v1", 1), { cwd: dir, timeoutMs: 5000 });
+  const hsV1 = await readToolHandshake(makeTool("v1", 1), { cwd: dir, workspace: standaloneWorkspace(dir), timeoutMs: 5000 });
   assert.equal(hsV1.authMethods, 2);
   assert.equal(hsV1.canLogout, true);
   assert.equal(hsV1.authCapability?.methods.length, 2);
@@ -234,7 +235,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
   // 2. v2 switchAccount runs auth/logout then auth/login on the same connection
   let loggedOutNotified = 0;
   const switched = await runToolAgentAuth(makeTool("v2", 2), {
-    cwd: dir,
+    cwd: dir, workspace: standaloneWorkspace(dir),
     timeoutMs: 5000,
     action: "login",
     methodId: "chat-gpt",
@@ -250,7 +251,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
   const logBeforeEnvFail = readFileSync(logFile, "utf8").split("\n").filter(Boolean).length;
   await assert.rejects(
     runToolAgentAuth(makeTool("v2", 2), {
-      cwd: dir,
+      cwd: dir, workspace: standaloneWorkspace(dir),
       timeoutMs: 5000,
       action: "login",
       methodId: "api-key",
@@ -263,7 +264,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
 
   // 4. v2 -32601 on logout maps to unsupported error
   await assert.rejects(
-    runToolAgentAuth(makeTool("v2-no-logout", 2), { cwd: dir, timeoutMs: 5000, action: "logout" }),
+    runToolAgentAuth(makeTool("v2-no-logout", 2), { cwd: dir, workspace: standaloneWorkspace(dir), timeoutMs: 5000, action: "logout" }),
     (error: unknown) => error instanceof ToolFailure && /不支持退出登录/.test(error.message),
   );
 
@@ -273,7 +274,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
   setTimeout(() => controller.abort(), 150);
   await assert.rejects(
     runToolAgentAuth(makeTool("hang-cancel", 1), {
-      cwd: dir,
+      cwd: dir, workspace: standaloneWorkspace(dir),
       timeoutMs: 5000,
       signal: controller.signal,
       action: "login",
@@ -307,7 +308,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
   await assert.rejects(
     runToolAgentAuth(
       { acpVersion: 1, command: process.execPath, args: ["--input-type=module", "-e", hangIgnoreScript] },
-      { cwd: dir, timeoutMs: 250, action: "login", methodId: "chat-gpt" },
+      { cwd: dir, workspace: standaloneWorkspace(dir), timeoutMs: 250, action: "login", methodId: "chat-gpt" },
     ),
     (error: unknown) => error instanceof ToolFailure && !(error instanceof ToolAbortError) && /超时/.test(error.message),
   );
@@ -320,11 +321,11 @@ test("runToolTerminalAuth succeeds on exit 0, cleans up on abort, and rejects in
   await runToolTerminalAuth(
     { command: process.execPath, args: [] },
     ["-e", "process.exit(0)"],
-    { cwd: dir, timeoutMs: 5000 },
+    { workspace: standaloneWorkspace(dir), timeoutMs: 5000 },
   );
 
   await assert.rejects(
-    runToolTerminalAuth({ command: process.execPath, args: [] }, ["--bad\narg"], { cwd: dir, timeoutMs: 5000 }),
+    runToolTerminalAuth({ command: process.execPath, args: [] }, ["--bad\narg"], { workspace: standaloneWorkspace(dir), timeoutMs: 5000 }),
     /无效的终端认证参数/,
   );
 
@@ -334,7 +335,7 @@ test("runToolTerminalAuth succeeds on exit 0, cleans up on abort, and rejects in
     runToolTerminalAuth(
       { command: process.execPath, args: [] },
       ["-e", "setInterval(() => {}, 1000)"],
-      { cwd: dir, timeoutMs: 5000, signal: controller.signal },
+      { workspace: standaloneWorkspace(dir), timeoutMs: 5000, signal: controller.signal },
     ),
     (error: unknown) => error instanceof ToolAbortError,
   );
@@ -353,7 +354,7 @@ test("runToolTerminalAuth succeeds on exit 0, cleans up on abort, and rejects in
   void waitForPid();
   await assert.rejects(
     runToolTerminalAuth({ command: process.execPath, args: [] }, [leaderScript],
-      { cwd: dir, timeoutMs: 5000, signal: stubborn.signal }),
+      { workspace: standaloneWorkspace(dir), timeoutMs: 5000, signal: stubborn.signal }),
     (error: unknown) => error instanceof ToolAbortError,
   );
   const grandchildPid = Number(readFileSync(pidFile, "utf8"));

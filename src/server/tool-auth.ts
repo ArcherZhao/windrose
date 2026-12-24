@@ -3,6 +3,7 @@ import { runToolTerminalAuth, type AcpAuthMethod } from "../tools/acp-auth.ts";
 import type { AcpAccountSummary, AcpAuthStatus, AcpQuotaStatus } from "../tools/acp-status.ts";
 import { readToolHandshake, runToolAgentAuth, ToolAbortError, type ToolHandshakeResult } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
+import type { ToolWorkspace } from "../tools/tool-workspace.ts";
 import { RequestError } from "./request-error.ts";
 import type { Tool } from "./service-config.ts";
 
@@ -37,7 +38,7 @@ const retainedTerminalMs = 60_000;
 export type ToolAuthRuntimeOptions = {
   isClosing: () => boolean;
   hasBusyDispatch: (toolId: string) => boolean;
-  resolveCapabilities: (tool: Tool, cwd: string, projectId?: string) => Promise<{
+  resolveCapabilities: (tool: Tool, workspace: ToolWorkspace) => Promise<{
     methods: AcpAuthMethod[];
     canLogout: boolean;
     hasAuthStatus: boolean;
@@ -113,11 +114,11 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
     entry.finishedAt = now();
   }
 
-  async function prepareCapabilities(tool: Tool, cwd: string, projectId?: string) {
+  async function prepareCapabilities(tool: Tool, workspace: ToolWorkspace) {
     assertStartable(tool.id);
     startingTools.add(tool.id);
     try {
-      const capabilities = await options.resolveCapabilities(tool, cwd, projectId);
+      const capabilities = await options.resolveCapabilities(tool, workspace);
       startingTools.delete(tool.id);
       assertStartable(tool.id);
       return capabilities;
@@ -129,12 +130,11 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
   }
 
   async function startLogin(tool: Tool, params: {
-    cwd: string;
-    projectId?: string;
+    workspace: ToolWorkspace;
     methodId: string;
     switchAccount?: boolean;
   }): Promise<ToolAuthOperationView> {
-    const capabilities = await prepareCapabilities(tool, params.cwd, params.projectId);
+    const capabilities = await prepareCapabilities(tool, params.workspace);
     let started = false;
     try {
       const method = capabilities.methods.find(item => item.id === params.methodId);
@@ -185,7 +185,7 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
           if (method.executionMode === "local_agent") {
             const result = await runAgent(tool, {
               toolId: tool.id,
-              cwd: params.cwd,
+              cwd: params.workspace.path, workspace: params.workspace,
               timeoutMs: loginTimeoutMs,
               signal: controller.signal,
               action: "login",
@@ -212,7 +212,7 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
           if (params.switchAccount) {
             await runAgent(tool, {
               toolId: tool.id,
-              cwd: params.cwd,
+              cwd: params.workspace.path, workspace: params.workspace,
               timeoutMs: logoutTimeoutMs,
               signal: controller.signal,
               action: "logout",
@@ -220,7 +220,7 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
             markLoggedOutPrevious();
           }
           await runTerminal(tool, method.args!, {
-            cwd: params.cwd,
+            workspace: params.workspace,
             timeoutMs: loginTimeoutMs,
             signal: controller.signal,
           });
@@ -228,7 +228,7 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
           if (!controller.signal.aborted && !options.isClosing()) {
             refreshed = await probeHandshake(tool, {
               toolId: tool.id,
-              cwd: params.cwd,
+              cwd: params.workspace.path, workspace: params.workspace,
               timeoutMs: 8000,
               signal: controller.signal,
               includeAccountStatus: true,
@@ -268,10 +268,9 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
   }
 
   async function startLogout(tool: Tool, params: {
-    cwd: string;
-    projectId?: string;
+    workspace: ToolWorkspace;
   }): Promise<ToolAuthOperationView> {
-    const capabilities = await prepareCapabilities(tool, params.cwd, params.projectId);
+    const capabilities = await prepareCapabilities(tool, params.workspace);
     let started = false;
     try {
       if (!capabilities.canLogout) {
@@ -300,7 +299,7 @@ export function createToolAuthRuntime(options: ToolAuthRuntimeOptions) {
         try {
           const result = await runAgent(tool, {
             toolId: tool.id,
-            cwd: params.cwd,
+            cwd: params.workspace.path, workspace: params.workspace,
             timeoutMs: logoutTimeoutMs,
             signal: controller.signal,
             action: "logout",

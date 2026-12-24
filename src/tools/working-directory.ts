@@ -55,6 +55,18 @@ export function identifyProjectDirectory(value: unknown, { allowFilesystemRoot =
   }
 }
 
+export type DirectoryReader = (path: string) => ReturnType<typeof identifyProjectDirectory>;
+
+// Share observations only within one synchronous workspace check. Different
+// aliases still require separate observations, including their canonical paths.
+export function directoryReader(): DirectoryReader {
+  const observed = new Map<string, ReturnType<typeof identifyProjectDirectory>>();
+  return path => {
+    if (!observed.has(path)) observed.set(path, identifyProjectDirectory(path, { allowFilesystemRoot: true }));
+    return observed.get(path);
+  };
+}
+
 export async function identifyProjectDirectoryAsync(value: unknown, { allowFilesystemRoot = false } = {}) {
   if (!validProjectPath(value)) return;
   try {

@@ -1,7 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { standaloneWorkspace } from "../src/tools/tool-workspace.ts";
 import { runTool } from "../src/tools/adapter.ts";
+import { readPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
 const tools = {
   deepseek: {
@@ -23,13 +25,14 @@ if (process.argv.length !== 3 || (name !== "deepseek" && name !== "antigravity")
 }
 
 const tool = tools[name];
+readPaPrivateEnvironment();
 const command = tool.command.includes("/") ? resolve(tool.command) : tool.command;
 const cwd = await mkdtemp(join(tmpdir(), "windrose-tool-smoke-"));
 let retainDirectory = false;
 
 try {
   const result = await runTool({ command, args: tool.args }, {
-    cwd,
+    cwd, workspace: standaloneWorkspace(cwd),
     timeoutMs: 90_000,
     prompt: `Respond with exactly ${tool.marker}. No tools or file operations are needed.`,
   });

@@ -470,6 +470,42 @@ test("交接材料复制失败后仍可手动复制", async ({ page, request, wo
   await expect(material).toHaveCount(0);
 });
 
+test.extend({ assistantEnabled: true, noProjects: true })(
+  "同 ID 切换为助理后清除旧项目偏好编辑状态，保存时明确目标类型", async ({ page, workstation }) => {
+    const id = "@windrose-assistant";
+    await page.route("**/api/bootstrap", async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      data.projects = [{ id, name: "旧普通项目" }];
+      delete data.assistant;
+      await route.fulfill({ response, json: data });
+    });
+    await page.route(`**/api/tools/${toolId}/status?**`, route => route.fulfill({ json: {
+      tool: { id: toolId, name: "测试工具", available: true }, sections: [], preferences: {},
+    } }));
+    await page.route("**/api/tool-options?**", route => route.fulfill({ json: { model: null, reasoning: null, extras: [] } }));
+    await page.goto(workstation.origin + "/?tools");
+    const preferences = page.locator("#tool-dispatch-preferences");
+    const edit = preferences.getByRole("button", { name: "编辑默认设置" });
+    const timeout = preferences.getByRole("spinbutton");
+    await edit.click();
+    await timeout.fill("123");
+    await page.unroute("**/api/bootstrap");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await expect(page.getByRole("combobox", { name: "项目", exact: true }).locator("option:checked")).toHaveText("个人助理");
+    await expect(edit).toBeVisible();
+    await edit.click();
+    await expect(timeout).toHaveValue("");
+    await timeout.fill("2500");
+    const saved = page.waitForResponse(response => new URL(response.url()).pathname === `/api/tools/${toolId}/preferences`);
+    await preferences.getByRole("button", { name: "保存默认设置" }).click();
+    const response = await saved;
+    expect(response.request().postDataJSON()).toMatchObject({ kind: "assistant", projectId: id, timeoutMs: 2500 });
+    expect(response.status()).toBe(200);
+    expect(await response.json()).toMatchObject({ preferences: { timeoutMs: 2500 } });
+  },
+);
+
 test("保存工具默认设置失败在设置区域提示并保留输入", async ({ page, workstation }) => {
   const { origin } = workstation;
   let statusFails = false;

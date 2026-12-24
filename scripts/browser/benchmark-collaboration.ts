@@ -63,7 +63,7 @@ const app = createApp({
   projects: [{id:"bench", name:"Benchmark",cwd:dir}],
   tools: ["codex","hermes","claude","fixture"].map(id=>({id,name:id,command:process.execPath,args:[]})),
   webRoot: before, pushNotifications:false, memory:{enabled:false,root:join(dir,"memory")},
-}, {execute:async()=>({text:"seed", sessionId:"seed-session"})});
+}, {assistantCwd:false,execute:async()=>({text:"seed", sessionId:"seed-session"})});
 const browser = await chromium.launch();
 const origin = await app.listen({host:"127.0.0.1",port:0});
 const uuid = (index:number, result=false) => `${result?"22222222":"11111111"}-1111-4111-8111-${String(index+1).padStart(12,"0")}`;

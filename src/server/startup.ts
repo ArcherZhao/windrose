@@ -1,3 +1,4 @@
+import { processProbeEnvironment } from "../tools/tool-environment.ts";
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -23,7 +24,7 @@ function stopManagedTunnel(directory: string) {
     return;
   }
   execFile("/usr/bin/ssh", ["-F", "/dev/null", "-S", "control", "-O", "exit", "--", "windrose-relay"], {
-    cwd: directory, timeout: 1500,
+    cwd: directory, timeout: 1500, env: processProbeEnvironment(),
   }, (error, _stdout, stderr) => {
     if (error && !stderr.includes("Control socket connect")) {
       console.warn("未能停止已建立的 Windrose 隧道，请检查连接状态");

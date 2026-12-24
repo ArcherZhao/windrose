@@ -4,6 +4,7 @@ import Brain from "lucide-react/icons/brain";
 import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
+import MessageCircle from "lucide-react/icons/message-circle";
 import Plus from "lucide-react/icons/plus";
 import Wrench from "lucide-react/icons/wrench";
 import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
@@ -124,14 +125,14 @@ function RemoteWorkstations({ directory, load, onSwitch, active }) {
   </details>;
 }
 
-export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
+export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentPage, onOpenPersonalAgent, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
   onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const taskSearch = useSidebarTaskSearch();
-  const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
+  const { newTaskLink, taskLink, toolsLink, memoryLink, personalAgentLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
   const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
   const panelVisible = useSidebarVisible(open) && workstationOpen;
@@ -141,6 +142,8 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
   }, [open]);
   const groups = new Map();
   const pinnedRows = new Map();
+  const assistant = bootstrap?.assistant;
+  if (assistant && !overviewTasks) groups.set(assistant.id, []);
   const workstationKey = workstation.storageKey("");
   const summariesMatch = pinnedSummaries?.uuid === bootstrap?.workstationUuid;
   const summaries = summariesMatch ? pinnedSummaries : undefined;
@@ -187,10 +190,14 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
       </div>
       <div className="sidebar-actions">
         <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
-          onClick={event => followLink(event, onNewTask)}
-          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage ? "page" : undefined}>
+          onClick={event => followLink(event, () => onNewTask())}
+          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage && !personalAgentPage ? "page" : undefined}>
           <Plus size={16} aria-hidden="true" />新任务<kbd aria-hidden="true">{shortcutLabel(shortcuts.newTask)}</kbd>
         </a>
+        {onOpenPersonalAgent && <a href={personalAgentLink} className="tools-nav"
+          aria-current={personalAgentPage ? "page" : undefined} onClick={event => followLink(event, onOpenPersonalAgent)}>
+          <MessageCircle size={16} aria-hidden="true" />交给 PA
+        </a>}
         {commandMenuTrigger}
         <a href={overviewLink} className="tools-nav" aria-current={overviewActive ? "page" : undefined}
           onClick={event => followLink(event, onOpenOverview)}>
@@ -228,12 +235,15 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
         {overviewActive && <PendingShortcutLinks commands={pending} newTaskLink={newTaskLink} className="tools-nav"
           onFollow={(event, anchor) => onNavigate(event, null, false, anchor)} />}
         {overviewTasks ?? <nav aria-label="最近任务">
-          {bootstrap && !groups.size && !pinnedRows.size && <p className="muted sidebar-empty">
+          {bootstrap && ![...groups.values()].some(rows => rows.length) && !pinnedRows.size && (!assistant || taskSearch) && <p className="muted sidebar-empty">
             {taskSearch ? "没有匹配的任务" : "暂无任务"}
           </p>}
           <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
           {[...groups].map(([id, rows]) => <section className="task-group" key={id}>
-            <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small></h2>
+            <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small>
+              {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${projectNames.get(id) ?? id}新建任务`}
+                onClick={() => onNewTask(id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
+            </h2>
             {rows}
           </section>)}
         </nav>}

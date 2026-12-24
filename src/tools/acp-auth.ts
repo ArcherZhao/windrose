@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import { basename } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { ToolAbortError, ToolFailure } from "./tool-failure.ts";
 import { toolEnvironment } from "./tool-environment.ts";
+import { spawnTool, type ToolWorkspace } from "./tool-workspace.ts";
 
 export type AcpAuthExecutionMode = "local_agent" | "local_terminal_browser" | "manual_terminal";
 
@@ -302,7 +302,7 @@ function groupAlive(pid: number | undefined) {
 export async function runToolTerminalAuth(
   tool: ToolCommandRef,
   methodArgs: readonly string[],
-  options: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+  options: { workspace: ToolWorkspace; timeoutMs: number; signal?: AbortSignal },
 ): Promise<void> {
   const checkedArgs = validateAuthArgs(methodArgs);
   if (!checkedArgs || !checkedArgs.length) {
@@ -313,8 +313,8 @@ export async function runToolTerminalAuth(
   }
 
   const env = toolEnvironment(tool);
-  const child = spawn(tool.command, [...tool.args, ...checkedArgs], {
-    cwd: options.cwd,
+  // Started through the checked workspace entry, like every other tool process.
+  const child = spawnTool(options.workspace, tool.command, [...tool.args, ...checkedArgs], {
     env,
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,

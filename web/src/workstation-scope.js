@@ -64,6 +64,7 @@ export function workstationScope(pathname, { targetBinding = null, shareOrigin =
       return `${homePath}?${params.join("&")}${hash}`;
     },
     memoryLink: homePath + "?memory",
+    personalAgentLink: homePath + "?pa",
     taskLink,
     shareTaskLink(id, anchor, currentOrigin, approvalId, workstationUuid) {
       return new URL(taskLink(id, anchor, approvalId, workstationUuid), shareOrigin ?? currentOrigin).href;

@@ -1,0 +1,198 @@
+import { expect } from "@playwright/test";
+import { createServer } from "node:http";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createApp } from "../../src/server/main.ts";
+import { test } from "./fixtures.ts";
+import { input, isBoundRequest, send, taskAssignments } from "./helpers.ts";
+
+test("零项目双页确认幂等、状态直达及模型缺失时原助理新建续聊分叉", async ({ page, context, browserBuild, request }) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-zero-projects-")));
+  const key = "WINDROSE_PA_BROWSER_TEST_KEY";
+  const old = process.env[key];
+  process.env[key] = "pa-browser-fixture";
+  const requests: string[] = [];
+  const model = createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    requests.push(data);
+    const args = {
+      kind: "assistant",
+      projectId: "@windrose-assistant",
+      tool: "codex",
+      instruction: "生成行程表",
+      resultGrant: "status",
+    };
+    const tool = {
+      index: 0,
+      id: "draft",
+      type: "function",
+      function: { name: "proposeDispatch", arguments: JSON.stringify(args) },
+    };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const [delta, finish_reason] of [
+      [{ role: "assistant", tool_calls: [tool] }, null],
+      [{}, "tool_calls"],
+    ]) {
+      res.write(
+        "data: " +
+          JSON.stringify({
+            id: "test",
+            object: "chat.completion.chunk",
+            model: "local",
+            created: 1,
+            choices: [{ index: 0, delta, finish_reason }],
+          }) +
+          "\n\n",
+      );
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
+  const { port } = model.address() as { port: number };
+  const prompts: string[] = [];
+  const app = createApp(
+    {
+      port: 0,
+      databasePath: join(root, "main.sqlite"),
+      webRoot: browserBuild,
+      timeoutMs: 5000,
+      pushNotifications: false,
+      projects: [],
+      tools: [{ id: "codex", name: "Codex", command: process.execPath, args: [], defaultMode: "workspace-write" }],
+      memory: { enabled: false, root: join(root, "memory") },
+      personalAgent: { enabled: true, apiKeyEnv: key, model: "local", baseUrl: "http://127.0.0.1:" + port + "/v1" },
+    },
+    {
+      assistantCwd: join(root, "assistant"),
+      execute: async (_tool, options) => {
+        if (options.fork) {
+          options.fork.onRequest();
+          options.fork.onCreated("manual-branch");
+        }
+        const sessionId = options.fork ? "manual-branch" : options.resume?.sessionId ?? "local-session-" + prompts.length;
+        options.workspace.bindSession(options.cwd, []);
+        options.onSession?.(sessionId);
+        options.onReady?.();
+        options.onConfirmedSessionMode?.("workspace-write");
+        options.beforePromptWrite?.();
+        options.onPromptAttempt?.(options.cwd, sessionId);
+        prompts.push(options.prompt);
+        return {
+          text: "PRIVATE_ANSWER", sessionId,
+          ...(options.prompt === "原助理手动工作" ? {
+            forkPoints: [{ cursorId: "manual-after", anchor: { type: "agent_message", position: "after", messageId: "manual-answer" },
+              boundary: "after", position: "after", canFork: true }],
+          } : {}),
+        };
+      },
+    },
+  );
+  try {
+    const url = await app.listen({ host: "127.0.0.1", port: 0 });
+    await page.goto(url + "/?new");
+    await page.getByRole("link", { name: "交给 PA", exact: true }).click();
+    const pa = page.getByRole("region", { name: "个人助理对话" });
+    await pa.getByRole("checkbox", { name: /（个人助理）/ }).check();
+    await pa.getByRole("textbox", { name: "消息" }).fill("整理我的行程");
+    await pa.getByRole("button", { name: "发送给 PA" }).click();
+    const confirm = pa.getByRole("button", { name: "确认派发", exact: true });
+    await expect(confirm).toBeVisible({ timeout: 12000 });
+    expect(prompts).toHaveLength(0);
+    const secondPage = await context.newPage();
+    let oldSnapshot: unknown;
+    await secondPage.route("**/api/pa/events", async route => {
+      if (!oldSnapshot) oldSnapshot = await (await route.fetch()).json();
+      await route.fulfill({ json: oldSnapshot });
+    });
+    await secondPage.goto(url + "/?pa");
+    const secondConfirm = secondPage.getByRole("button", { name: "确认派发", exact: true });
+    await expect(secondConfirm).toBeVisible();
+    const decisionBodies: any[] = [];
+    const receipts: any[] = [];
+    await page.route("**/api/pa/actions/*/decision", async route => {
+      decisionBodies.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      receipts.push(await response.json());
+      if (decisionBodies.length === 1) await route.abort();
+      else await route.fulfill({ response });
+    });
+    await secondPage.route("**/api/pa/actions/*/decision", async route => {
+      decisionBodies.push(route.request().postDataJSON());
+      const response = await route.fetch();
+      receipts.push(await response.json());
+      await route.fulfill({ response });
+    });
+    await confirm.click();
+    const retry = pa.getByRole("button", { name: "重试原请求" });
+    await expect(retry).toBeVisible();
+    await secondConfirm.click();
+    await expect.poll(() => receipts.length).toBe(2);
+    await expect(retry).toBeEnabled();
+    await retry.click();
+    // The retry control hides as soon as the request starts, before route.fetch resolves.
+    await expect.poll(() => receipts.length).toBe(3);
+    await expect(retry).toHaveCount(0);
+    expect(decisionBodies[0].requestId).not.toBe(decisionBodies[1].requestId);
+    expect(decisionBodies[2]).toEqual(decisionBodies[0]);
+    expect(receipts[0].assignmentId).toBeTruthy();
+    expect(receipts.map(receipt => receipt.assignmentId)).toEqual(Array(3).fill(receipts[0].assignmentId));
+    await secondPage.close();
+    await expect(pa.getByText(/答复已交付，未授权读取正文/)).toBeVisible({ timeout: 12000 });
+    await page.reload();
+    await expect(pa.getByText(/答复已交付，未授权读取正文/)).toBeVisible();
+    await pa.getByLabel("输入方式").selectOption("status");
+    const target = pa.getByLabel("目标委托");
+    const mandateId = await target.locator("option").nth(1).getAttribute("value");
+    await target.selectOption(mandateId!);
+    await pa.getByRole("button", { name: "查询状态" }).click();
+    const receipt = pa.getByRole("region", { name: "任务状态查询结果" });
+    await expect(receipt.getByText(/已收到答复/)).toBeVisible();
+    await expect(receipt.getByText("后台已结算")).toBeVisible();
+    await expect(receipt.getByText(/会话已释放.*无 PA 目录占用/)).toBeVisible();
+    await expect(receipt.getByRole("link", { name: "查看原结果" })).toBeVisible();
+    expect(prompts).toEqual(["生成行程表"]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).not.toContain("PRIVATE_ANSWER");
+
+    // The original assistant is still usable with PA enabled and the model's credential removed.
+    delete process.env[key];
+    expect((await (await request.get(url + "/api/bootstrap")).json()).personalAgent.ready).toBe(false);
+    await page.goto(url + "/?new");
+    await expect(page.getByRole("combobox", { name: "项目", exact: true })).toHaveValue("@windrose-assistant");
+    await input(page).fill("原助理手动工作");
+    const create = page.waitForResponse(response => response.status() === 201 && isBoundRequest(response.url(), "/api/tasks"));
+    await send(page).click();
+    const { taskId, assignmentId } = await (await create).json();
+    await expect.poll(async () => (await taskAssignments(url, request, taskId))[0].state).toBe("succeeded");
+    const original = (await taskAssignments(url, request, taskId))[0];
+    await input(page).fill("手动继续原助理");
+    const next = page.waitForResponse(response => response.status() === 201 && isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/recent`));
+    await page.getByRole("button", { name: "发送消息" }).click();
+    expect((await next).request().postDataJSON()).toMatchObject({ resumeFromAssignmentId: assignmentId });
+    await expect.poll(async () => (await taskAssignments(url, request, taskId))[1]?.state).toBe("succeeded");
+    expect((await taskAssignments(url, request, taskId))[1].sessionId).toBe(original.sessionId);
+    await page.goto(url + `/?task=${taskId}#assignment-${assignmentId}`);
+    const originalCard = page.locator(`#assignment-${assignmentId}`);
+    await originalCard.getByText("历史分叉", { exact: true }).click();
+    await originalCard.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+    await input(page).fill("手动分叉助理");
+    const fork = page.waitForResponse(response => response.status() === 201 && isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/fork`));
+    await page.getByRole("button", { name: "确认分叉并发送" }).click();
+    expect((await fork).request().postDataJSON()).toMatchObject({ forkFromAssignmentId: assignmentId, cursorId: "manual-after" });
+    await expect.poll(async () => (await taskAssignments(url, request, taskId))[2]?.state).toBe("succeeded");
+    expect((await taskAssignments(url, request, taskId))[2].sessionId).toBe("manual-branch");
+    expect(prompts).toEqual(["生成行程表", "原助理手动工作", "手动继续原助理", "手动分叉助理"]);
+    expect(requests).toHaveLength(1);
+  } finally {
+    await Promise.all(context.pages().map(current => current.close()));
+    app.server.closeIdleConnections();
+    await app.close();
+    model.closeAllConnections();
+    model.close();
+    if (old === undefined) delete process.env[key];
+    else process.env[key] = old;
+    await rm(root, { recursive: true, force: true });
+  }
+});

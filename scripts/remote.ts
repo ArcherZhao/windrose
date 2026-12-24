@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { owner, readPaths, requireManagedProfile, run, status, validPort } from "./remote-runtime.ts";
+import { readPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
 const setupEntry = new URL("./remote-setup.ts", import.meta.url);
 const usage = `pnpm run remote status
@@ -25,6 +26,8 @@ async function main() {
   }
 
   const paths = readPaths();
+  // The standalone pairing CLI does not pass through createApp.
+  readPaPrivateEnvironment(paths.config);
   if (owner === undefined) throw new Error("请在 macOS、Linux 或 WSL 2 终端运行");
   if (action !== "status") requireManagedProfile(paths);
   if (action === "setup") {

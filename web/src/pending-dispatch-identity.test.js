@@ -136,3 +136,20 @@ test("移除或修改审稿归因和引用范围不能绕开未决原派发", ()
     assert.equal(matchesPendingDispatch(command, changed, assignments), true);
   }
 });
+
+
+test("旧普通项目记录与相同 ID 的助理请求不互相匹配", () => {
+  const input = { instruction: "检查文件", toolId: "codex", projectId: "@windrose-assistant" };
+  const draftKey = JSON.stringify(["project", input.projectId, "mac"]);
+  const candidate = { path: "/api/tasks", workstationUuid: "mac", draftKey, input: { ...input, kind: "assistant" } };
+  const command = { path: "/api/tasks", workstationUuid: "mac", receiptMissing: true, input, draft: { key: draftKey } };
+  assert.equal(matchesPendingDispatch(command, candidate, []), false);
+  assert.equal(matchesPendingDispatch({ ...command, draft: undefined, input: candidate.input }, candidate, []), true);
+});
+
+test("交接请求摘要区分同 ID 的普通项目和助理", async () => {
+  const input = { instruction: "检查文件", toolId: "codex", projectId: "@windrose-assistant",
+    material: { kind: "external", source: { resultId: "origin" }, quote: { text: "文件结果" } } };
+  assert.notEqual(await externalRequestDigest("/api/tasks", "mac", input),
+    await externalRequestDigest("/api/tasks", "mac", { ...input, kind: "assistant" }));
+});

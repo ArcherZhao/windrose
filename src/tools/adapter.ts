@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import { realpathSync } from "node:fs";
@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock,
   type InitializeResponse, type NewSessionRequest } from "@agentclientprotocol/sdk";
-import { handshakeObserver, type Agent } from "./acp-protocol.ts";
+import { guardAgent, handshakeObserver, type GuardedAgent as Agent } from "./acp-protocol.ts";
 import { connectV2 } from "./acp-v2.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
 import { connectV1 } from "./acp-v1.ts";
@@ -49,7 +49,8 @@ import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, vali
   type SessionLookupProgress } from "./session-discovery.ts";
 import { decodeSessionCursor } from "./session-list-cursor.ts";
 import { ToolAbortError, ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
-import { toolEnvironment } from "./tool-environment.ts";
+import { requireWorkspace, spawnTool, type CheckSessionDirectories, type SessionWorkspaceBinding, type ToolWorkspace } from "./tool-workspace.ts";
+import { processProbeEnvironment, toolEnvironment } from "./tool-environment.ts";
 import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, rootAndGroupAbsent, sameManagedProcess,
   stopCleanupBudgetMs, stopGraceMs, supportsManagedProcessIdentity, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 import { createStopAttempt } from "./stop-attempt.ts";
@@ -80,6 +81,7 @@ export function toolLaunchIdentity(tool: ToolCommand & { id: string }, environme
 interface ProcessOptions {
   toolId?: string;
   cwd: string;
+  workspace: ToolWorkspace;
   timeoutMs: number;
   executionToken?: string;
   onSpawn?(pid: number, identity?: ManagedProcess): void;
@@ -93,8 +95,11 @@ export { activePreviousCwd } from "./session-discovery.ts";
 export type { ToolActivity } from "./tool-activity.ts";
 
 type SessionOptions = ProcessOptions & { previousCwd?: string };
-type AdditionalDirectories = { directories: readonly string[]; assertCurrent: () => void };
-type SessionWorkspaceOptions = { additionalDirectories?: readonly string[] | (() => Promise<AdditionalDirectories>) };
+type AdditionalDirectories = { directories: readonly string[]; bindings?: SessionWorkspaceBinding["additional"]; assertCurrent: CheckSessionDirectories };
+type SessionWorkspaceOptions = {
+  additionalDirectories?: readonly string[] | (() => Promise<AdditionalDirectories>);
+  onSessionWorkspace?: (additionalDirectories: readonly string[], cwd: string) => void;
+};
 
 export type AvailableCommandSummary = {
   name: string;
@@ -150,7 +155,6 @@ export type ActiveTurnHandle = {
 
 export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   prompt: string;
-  onSessionWorkspace?: (additionalDirectories: readonly string[]) => void;
   unlimitedExecution?: boolean;
   signal?: AbortSignal;
   gracefulStopSignal?: AbortSignal;
@@ -162,9 +166,12 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   collectDiffs?: boolean;
   approvalPolicy?: ApprovalPolicy;
   onSession?(sessionId: string): void;
+  onSessionRewound?(): void;
   onReady?(): void;
   assignmentId?: string;
   onProtocol?(version: 1 | 2): void;
+  onConfirmedSessionMode?(mode: string | undefined): void;
+  beforePromptWrite?(): void;
   onPromptAttempt?(cwd?: string, sessionId?: string): void;
   onPromptAccepted?(messageId: string): void;
   onPromptRejected?(code: number, message: string): void;
@@ -207,6 +214,8 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
 
 type Execution = {
   protocolVersion: 1 | 2;
+  cwd: string;
+  workspace: ToolWorkspace;
   transportClosed?: Promise<unknown>;
   cancelChild?(sessionId: string): void;
   canSteer?: boolean;
@@ -305,6 +314,7 @@ async function detachedDescendants(pid: number): Promise<number[]> {
   const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid=,ppid=,pgid="], {
     timeout: 1_000,
     maxBuffer: 1024 * 1024,
+    env: processProbeEnvironment(),
   });
   const descendants = new Map<number, { pid: number; group: number }[]>();
   const knownRelated = new Set([pid]);
@@ -441,7 +451,7 @@ type AgentClientCapabilities = Record<string, unknown>;
 
 type AgentOptions = ProcessOptions & Pick<ToolOptions,
   "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
-  "assignmentId" | "onProtocol" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
+  "assignmentId" | "onProtocol" | "beforePromptWrite" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
   "onPromptTerminal" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
   clientCapabilities?: AgentClientCapabilities;
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
@@ -455,23 +465,41 @@ type AgentOptions = ProcessOptions & Pick<ToolOptions,
 type Operation<T> = (agent: Agent, capabilities: AgentCapabilities, execution: Execution) => Promise<T>;
 class RetryWithV1 extends Error {}
 
-async function withAgent<T>(tool: ToolCommand, options: AgentOptions, operation: Operation<T>): Promise<T> {
+function processWorkspace(options: ProcessOptions, scope: "project" | "system" | "any" = "project") {
+  const workspace = requireWorkspace(options.workspace, scope);
+  if (options.cwd !== workspace.path && options.cwd !== workspace.cwd) {
+    throw new ToolFailure("工具工作目录上下文与请求不一致");
+  }
+  return workspace;
+}
+
+async function withAgent<T>(tool: ToolCommand, options: AgentOptions, operation: Operation<T>,
+  scope: "project" | "system" | "any" = "project"): Promise<T> {
   const mode = tool.acpVersion ?? "auto";
   const deadline = performance.now() + options.timeoutMs;
+  const workspace = processWorkspace(options, scope);
   try {
-    return await attemptAgent(tool, options, operation, mode === 1 ? 1 : 2, deadline,
+    return await attemptAgent(tool, options, operation, mode === 1 ? 1 : 2, deadline, workspace,
       mode === "auto" ? handshakeObserver() : undefined);
   } catch (error) {
     // Only the matched initialize response can request a second process.
     // Cleanup in attemptAgent supersedes this sentinel on unconfirmed exit.
     if (!(error instanceof RetryWithV1)) throw error;
     if (performance.now() >= deadline) throw new ToolFailure("工具初始化超时");
-    return attemptAgent(tool, options, operation, 1, deadline);
+    return attemptAgent(tool, options, operation, 1, deadline, workspace);
   }
 }
 
+async function checkedProbe<T>(tool: ToolCommand, options: AgentOptions, operation: Operation<T>,
+  scope: "project" | "system" | "any" = "project") {
+  const result = await withAgent(tool, options, operation, scope);
+  options.workspace.check();
+  return result;
+}
+
 async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operation: Operation<T>,
-  protocolVersion: 1 | 2, prepareBy: number, handshake?: ReturnType<typeof handshakeObserver>): Promise<T> {
+  protocolVersion: 1 | 2, prepareBy: number, workspace: ToolWorkspace,
+  handshake?: ReturnType<typeof handshakeObserver>): Promise<T> {
   const { signal, gracefulStopSignal, unlimitedExecution } = options;
   if (signal?.aborted || gracefulStopSignal?.aborted) throw new ToolAbortError("工具执行已中止");
   const environment = toolEnvironment(tool);
@@ -485,8 +513,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   const executionToken = options.executionToken;
   if (executionToken) environment[executionTokenVariable] = executionToken;
   else delete environment[executionTokenVariable];
-  const processHandle = spawn(tool.command, tool.args, {
-    cwd: options.cwd,
+  const processHandle = spawnTool(workspace, tool.command, tool.args, {
     env: environment,
     stdio: ["pipe", "pipe", "ignore"],
     detached: true,
@@ -511,11 +538,12 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   const approvalLifetime = new AbortController();
   const { promise: deadline, reject: rejectDeadline } = Promise.withResolvers<never>();
   const execution: Execution = {
-    protocolVersion, phase: "初始化", finishing: false, needsInteraction: false, promptAttempted: false, turnEnded: false,
+    protocolVersion, cwd: workspace.cwd, workspace, phase: "初始化", finishing: false, needsInteraction: false, promptAttempted: false, turnEnded: false,
     beginPrompt(sessionId, cwd) {
       if (signal?.aborted || gracefulStopSignal?.aborted || this.finishing || this.timedOut) {
         throw new ToolAbortError("工具执行已中止");
       }
+      workspace.check();
       options.onPromptAttempt?.(cwd, sessionId);
       this.promptAttempted = true;
       promptSessionId = sessionId;
@@ -590,6 +618,14 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
   }
 
   const cancelledApproval = { outcome: { outcome: "cancelled" } } as const;
+  function checkedApprovalOutcome(approval: ToolApproval, decision: ApprovalResolution) {
+    const resolved = resolveApprovalOutcome(approval, decision);
+    if (resolved.outcome === "selected" &&
+        !approval.options?.find(option => option.optionId === resolved.optionId)?.kind.startsWith("reject_")) {
+      try { workspace.check(); } catch { return cancelledApproval.outcome; }
+    }
+    return resolved;
+  }
   const childInteraction = (params: unknown, requestSignal: AbortSignal) => {
     const id = asRecord(params) ? params.sessionId : undefined;
     if (!subagents || (!subagents.isChild(id) && !subagents.hasFollowup(id)) || typeof id !== "string") return;
@@ -611,7 +647,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
           options.toolId, options.approvalPolicy, execution.protocolVersion);
         if (!approval) return cancelledApproval;
         const decision = await options.onApproval(approval, interaction.signal, interaction.key);
-        return !interaction.current() || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted ? cancelledApproval : { outcome: resolveApprovalOutcome(approval, decision) };
+        return !interaction.current() || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted ? cancelledApproval : { outcome: checkedApprovalOutcome(approval, decision) };
       } finally { interaction.finish(); }
     }
     if (asRecord(context.params) && promptSessionId !== undefined && context.params.sessionId !== promptSessionId && subagents) return cancelledApproval;
@@ -634,7 +670,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       const decision = await options.onApproval(approval, pending);
       if (pending.aborted || signal?.aborted || gracefulStopSignal?.aborted) return cancelledApproval;
       execution.approvalTimedOut = decision === "expired";
-      const resolved = resolveApprovalOutcome(approval, decision);
+      const resolved = checkedApprovalOutcome(approval, decision);
       if (resolved.outcome === "selected") return { outcome: resolved };
       if (unlimitedExecution) armDeadline();
       return cancelledApproval;
@@ -642,7 +678,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       waitingApproval = false;
     }
   };
-  const form = async (context: { params: unknown; signal: AbortSignal }) => {
+  const resolveForm = async (context: { params: unknown; signal: AbortSignal }) => {
     if (asRecord(context.params) && subagents && (subagents.isChild(context.params.sessionId) || subagents.hasFollowup(context.params.sessionId))) {
       const interaction = childInteraction(context.params, context.signal)!;
       try {
@@ -685,6 +721,16 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     } finally {
       waitingElicitation = false;
     }
+  };
+
+  // These are replies to tool-initiated requests, so they do not go through
+  // guardAgent.request. Recheck after the asynchronous user decision.
+  const form = async (context: { params: unknown; signal: AbortSignal }) => {
+    const response = await resolveForm(context);
+    if (response.action === "accept") {
+      try { workspace.check(); } catch { return { action: "cancel" }; }
+    }
+    return response;
   };
 
   execution.preparationDeadlineAt = armDeadline(Math.max(1, Math.ceil(prepareBy - performance.now())));
@@ -732,12 +778,26 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
         },
       }))
       : stream.readable;
-    const writable = onPromptSent || handshake ? new WritableStream<AnyMessage>({
+    const writable = onPromptSent || options.beforePromptWrite || handshake ? new WritableStream<AnyMessage>({
       async write(message) {
         handshake?.outgoing(message);
         const isTurnPrompt = promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
         const writer = stream.writable.getWriter();
         try {
+          // The SDK queues transport writes. Revalidate after that wait, at
+          // the actual transport boundary, before a PA instruction is emitted.
+          if (isTurnPrompt && options.beforePromptWrite) {
+            try {
+              if (signal?.aborted || gracefulStopSignal?.aborted || execution.finishing) {
+                throw new ToolAbortError("工具执行已中止");
+              }
+              workspace.check();
+              options.beforePromptWrite();
+            } catch (error) {
+              execution.promptAttempted = false;
+              throw error;
+            }
+          }
           await writer.write(message);
           if (isTurnPrompt && !execution.finishing) onPromptSent?.();
         } finally {
@@ -748,7 +808,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       abort: reason => stream.writable.abort(reason),
     }) : stream.writable;
     const transport = { readable, writable };
-    connection = protocolVersion === 1 ? connectV1(transport, options, permission, form) as unknown as NonNullable<typeof connection> :
+    const rawConnection = protocolVersion === 1 ? connectV1(transport, options, permission, form) :
       connectV2(transport, {
         timeoutMs: options.timeoutMs, assignmentId: options.assignmentId,
         // The v2 wait timer rejects its turn. Use the same stop and recovery path as the process deadline.
@@ -779,6 +839,8 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
         onQuotaStatusUpdate: options.onQuotaStatusUpdate,
         onSessionMetadataUpdate: options.onSessionMetadataUpdate,
       });
+    connection = { agent: guardAgent(rawConnection.agent, workspace), closed: rawConnection.closed,
+      close: () => rawConnection.close() };
     const { agent } = connection;
     execution.transportClosed = connection.closed;
     const initialized = await agent.request(methods.agent.initialize, {
@@ -794,6 +856,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     if (initialized.protocolVersion !== protocolVersion) {
       throw new ToolFailure(`不支持工具返回的 ACP 版本 ${initialized.protocolVersion}`);
     }
+    workspace.check();
     options.onProtocol?.(execution.protocolVersion);
     execution.agentName = initialized.agentInfo?.name;
     execution.agentVersion = initialized.agentInfo?.version;
@@ -959,18 +1022,20 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
 
 export function discoverToolDirectories(tool: ToolCommand, options: ProcessOptions) {
   const pagingDeadline = performance.now() + options.timeoutMs - 250;
-  return withAgent(tool, options, (agent, capabilities, execution) => {
+  return checkedProbe(tool, options, (agent, capabilities, execution) => {
     execution.phase = "发现项目目录";
     return discoverSessionDirectories(agent, capabilities, execution, pagingDeadline);
-  });
+  }, "system");
 }
 
 export function listToolSessions(tool: ToolCommand, options: SessionOptions & { cursor?: string }) {
   const cursor = options.cursor ? decodeSessionCursor(options.cursor) : undefined;
   if (options.cursor && !cursor) return Promise.reject(new ToolFailure("无效的会话分页，请重新打开会话列表"));
-  return withAgent(tool, options, (agent, capabilities, execution) => {
+  return checkedProbe(tool, options, async (agent, capabilities, execution) => {
     execution.phase = "读取会话列表";
-    return readSessionListPage(agent, capabilities, execution, options, cursor);
+    const result = await readSessionListPage(agent, capabilities, execution, options, cursor);
+    execution.workspace.check();
+    return result;
   });
 }
 
@@ -978,21 +1043,23 @@ async function sessionWorkspace(cwd: string, capabilities: AgentCapabilities, op
   const params: NewSessionRequest = { cwd, mcpServers: [] };
   const configured = capabilities.sessionCapabilities?.additionalDirectories ? options.additionalDirectories : undefined;
   if (typeof configured === "function") {
-    const { directories, assertCurrent } = await configured();
+    const { directories, bindings, assertCurrent } = await configured();
     if (directories.length) params.additionalDirectories = [...directories];
-    return { params, assertCurrent };
+    return { params, bindings, assertCurrent };
   }
   if (configured?.length) params.additionalDirectories = [...configured];
   return { params };
 }
 
-function beforeSessionRequest(workspace: Awaited<ReturnType<typeof sessionWorkspace>>, execution: Execution, options?: ToolOptions) {
+function beforeSessionRequest(workspace: Awaited<ReturnType<typeof sessionWorkspace>>, execution: Execution,
+  options?: Pick<ToolOptions, "signal" | "gracefulStopSignal" | "onSessionWorkspace">) {
   if (execution.finishing || options?.signal?.aborted || options?.gracefulStopSignal?.aborted) {
     throw new ToolAbortError("工具执行已中止");
   }
   if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
-  options?.onSessionWorkspace?.(workspace.params.additionalDirectories ?? []);
-  workspace.assertCurrent?.();
+  const directories = workspace.params.additionalDirectories ?? [];
+  options?.onSessionWorkspace?.(directories, workspace.params.cwd);
+  execution.workspace.bindSession(workspace.params.cwd, directories, workspace.assertCurrent, workspace.bindings);
 }
 
 type ActiveSessionSetup = SessionSetup & { sessionId: string };
@@ -1245,13 +1312,13 @@ async function setSessionReasoning(agent: Agent, setup: ActiveSessionSetup, exec
   throw new ToolFailure("所选推理强度在当前会话模型中不可用");
 }
 
-export function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & {
+export async function readToolSettings(tool: ToolCommand, options: ProcessOptions & SessionWorkspaceOptions & {
   modelId?: string; sessionId?: string; allowPlanMode?: boolean;
 }) {
-  return withProbeStorage(tool, options.cwd, entry => withAgent(entry, options, async (agent, capabilities, execution) => {
+  const workspaceContext = processWorkspace(options);
+  const result = await withProbeStorage(tool, workspaceContext.cwd, entry => checkedProbe(entry, options, async (agent, capabilities, execution) => {
     execution.phase = "读取模型选项";
-    const workspace = await sessionWorkspace(options.cwd, capabilities, options);
-    beforeSessionRequest(workspace, execution);
+    const workspace = await sessionWorkspace(execution.cwd, capabilities, options);
     const canRestore = Boolean(capabilities.loadSession || capabilities.sessionCapabilities?.resume || capabilities.sessionCapabilities?.fork);
     if (supportsSessionOptions(capabilities) && !supportsHermesControls(execution)) {
       if (options.sessionId && canRestore) {
@@ -1260,6 +1327,7 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
           ...(workspace.params.additionalDirectories ? { additionalDirectories: workspace.params.additionalDirectories } : {}),
           sessionId: options.sessionId,
         };
+        beforeSessionRequest(workspace, execution, options);
         const setup = await agent.request("session/options", requestParams) as SessionSetup;
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
         if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
@@ -1270,15 +1338,18 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
           cwd: workspace.params.cwd,
           ...(workspace.params.additionalDirectories ? { additionalDirectories: workspace.params.additionalDirectories } : {}),
         };
+        beforeSessionRequest(workspace, execution, options);
         const setup = await agent.request("session/options", requestParams) as SessionSetup;
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
         if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
         return settingsCatalog(setup, execution.agentName, options.toolId, options.allowPlanMode);
       }
     }
+    beforeSessionRequest(workspace, execution, options);
     const initial = await agent.request(methods.agent.session.new, workspace.params) as ActiveSessionSetup;
     try {
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
+      execution.workspace.check();
       const setup = options.modelId ? await setSessionModel(agent, initial, execution, options.modelId) : initial;
       if (execution.finishing) throw new ToolFailure("工具启动已结束");
       const catalog = settingsCatalog(setup, execution.agentName, options.toolId, options.allowPlanMode);
@@ -1298,6 +1369,8 @@ export function readToolSettings(tool: ToolCommand, options: ProcessOptions & Se
       }
     }
   }));
+  workspaceContext.check();
+  return result;
 }
 
 export type ToolHandshakeResult = {
@@ -1327,7 +1400,7 @@ export type ToolHandshakeResult = {
 export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & { includeAccountStatus?: boolean }): Promise<ToolHandshakeResult> {
   let latestAuthUpdate: AcpAuthStatus | undefined;
   let resolveAuthUpdate: ((status: AcpAuthStatus) => void) | undefined;
-  return withAgent(tool, {
+  return checkedProbe(tool, {
     ...options,
     clientCapabilities: authClientCapabilities,
     ...(options.includeAccountStatus ? {
@@ -1447,7 +1520,7 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
       ...(accountSections.length ? { accountSections } : {}),
       ...(accountSummary ? { accountSummary } : {}),
     };
-  });
+  }, "any");
 }
 
 export type ToolAgentAuthOptions = ProcessOptions & (
@@ -1660,7 +1733,7 @@ export async function runToolAgentAuth(
         ...(accountSummary ? { accountSummary } : {}),
         ...(loggedOutPrevious ? { loggedOutPrevious: true } : {}),
       };
-    });
+    }, "any");
   } catch (error) {
     if (userCancelled) {
       if (error instanceof ToolAbortError) throw error;
@@ -1750,7 +1823,9 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       return;
     }
     if (update.sessionUpdate === "replay_complete") { replayCompleted.add(sessionId); return; }
+    const historicalUpdate = historical || (replaying && !replayCompleted.has(sessionId));
     if (sessionId === activeSessionId && update.sessionUpdate === "session_rewound") {
+      if (!historicalUpdate) options.onSessionRewound?.();
       if (typeof update.cursorId === "string") {
         const revoked = forkPoints?.rewind(update.cursorId) ?? [update.cursorId];
         for (const id of revoked) options.onForkCursorRevoked?.(sessionId, id);
@@ -1771,7 +1846,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         }
       }
     }
-    subagents?.observe(sessionId, update, historical || (replaying && !replayCompleted.has(sessionId)));
+    subagents?.observe(sessionId, update, historicalUpdate);
   };
   const bufferedMetadata: { sessionId: string; update: Record<string, unknown> }[] = [];
   const deliverSessionMetadata = (update: Record<string, unknown>) => {
@@ -1830,7 +1905,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       };
     }
     options.onStage?.(options.resume ? "resuming_session" : "creating_session");
-    const cwd = realpathSync(options.cwd);
+    const cwd = execution.cwd;
     // File reference bindings use the native canonical spelling, including on case-insensitive volumes.
     const { fileReferences } = options;
     const referenceSessionRoot = fileReferences ? realpathSync.native(cwd) : cwd;
@@ -1858,6 +1933,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     }
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
+    execution.workspace.check();
     execution.resumeProgress = undefined;
     if (sessionIdIsValid(setup.sessionId)) {
       // Do not replace durable cursors or trust child state from a partial replay.
@@ -1953,6 +2029,11 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         const isHermes = execution.agentName === "hermes-agent" || (!execution.agentName && options.toolId === "hermes");
         expectedMode = isHermes && sessionModeSelector(setup)?.id === "edit_approval_policy"
           ? (hermesModeToPolicyValue(rawValue) ?? rawValue) : rawValue;
+        if (options.onConfirmedSessionMode && !sessionModeSelector(setup) && actual.mode !== expectedMode) {
+          // Legacy session/set_mode acknowledgements do not return the actual
+          // mode. PA cannot rely on a synthesized successful mode switch.
+          throw new ToolFailure("工具无法核实切换后的权限模式，请在工具侧确认后重新预览。", false, "configuring_session");
+        }
         setup = await setSessionMode(agent, setup, execution, expectedMode, beforeSettingsChange);
         actual = observeSettings(setup);
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
@@ -1993,6 +2074,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         }
       }
     }
+    options.onConfirmedSessionMode?.(actual.mode === expectedMode ? requested?.sessionOptions?.mode ?? actual.mode : actual.mode);
     const blocks: ContentBlock[] = fileReferences
       ? fileReferencePromptBlocks(options.cwd, referenceSessionRoot, options.prompt, fileReferences)
       : [{ type: "text", text: options.prompt }];
@@ -2032,6 +2114,11 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         if (!execution.steeringSupported) return Promise.resolve({ outcome: "promptRequired", reason: "unsupported" });
         if ((v2 && !execution.canSteer) || finishingRun || execution.finishing || execution.turnEnded || execution.cancelSent || options.signal?.aborted) {
           return Promise.resolve({ outcome: "failed", message: "当前轮次已结束或正在停止" });
+        }
+        try {
+          execution.workspace.check();
+        } catch (error) {
+          return Promise.resolve({ outcome: "failed", message: error instanceof Error ? error.message : "项目目录已变化，请重试" });
         }
         const signals: AbortSignal[] = [AbortSignal.timeout(15_000)];
         if (steerSignal) signals.push(steerSignal);
@@ -2241,7 +2328,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       ...(sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession) ? { sessionId: session.sessionId } : {}),
       ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult,
       ...(points ? { forkPoints: points } : {}) };
-    if (subagents && (subagents.hasWork() || options.signal?.aborted) && options.onParentDelivered) {
+    if (subagents && (subagents.hasWork() || subagents.hadBackgroundWork() || options.signal?.aborted) && options.onParentDelivered) {
       execution.readerReady();
       const parentTelemetry = Object.keys(telemetry).length ? structuredClone(telemetry) : undefined;
       const persisted = Promise.resolve(options.onParentDelivered(delivered, parentTelemetry));
@@ -2300,13 +2387,15 @@ export async function openSessionReader(tool: ToolCommand, options: SessionOptio
   }, async (agent, capabilities, execution) => {
     if (!execution.sessionReadSupported) throw new ToolFailure("工具不支持只读会话");
     if (!capabilities.sessionCapabilities?.list) throw new ToolFailure("工具不支持验证所选会话");
-    await validateListedSession(agent, execution, options.cwd, options.previousCwd, { sessionId: options.sessionId });
+    await validateListedSession(agent, execution, execution.cwd, options.previousCwd, { sessionId: options.sessionId });
+    execution.workspace.check();
     execution.readerReady();
     ready.resolve({
       protocolVersion: execution.protocolVersion,
       async read(cursor?: string) {
         if (closed || signal.aborted || execution.finishing) throw new ToolFailure("只读会话已关闭");
         if (pending) throw new ToolFailure("已有读取请求正在处理");
+        execution.workspace.check();
         pending = true;
         events = [];
         batchSessions = cursor ? new Set(allowedSessions) : new Set([options.sessionId]);
@@ -2314,9 +2403,10 @@ export async function openSessionReader(tool: ToolCommand, options: SessionOptio
         overflow = false;
         const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs)]);
         try {
-          const response: unknown = await agent.request("_session/read", { sessionId: options.sessionId, cwd: options.cwd,
+          const response: unknown = await agent.request("_session/read", { sessionId: options.sessionId, cwd: execution.cwd,
             replayFrom: cursor ? { type: "cursor", cursorId: cursor } : { type: "start" } }, { cancellationSignal: requestSignal, stopWaitingOnCancel: true });
           if (requestSignal.aborted) throw new ToolFailure("只读会话读取超时");
+          execution.workspace.check();
           if (overflow) throw new ToolFailure("只读会话历史超出读取上限");
           if (!asRecord(response)) throw new ToolFailure("只读会话回复无效");
           allowedSessions = batchSessions;

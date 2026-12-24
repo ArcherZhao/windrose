@@ -4,6 +4,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { readMemoryConfig, type MemoryConfig } from "../memory/config.ts";
 import { validateMemoryKey } from "../memory/project-key.ts";
 import { text } from "./request-input.ts";
+import { assistantProjectId } from "../assistant-id.ts";
 import { readAdditionalDirectoryPaths, type Project } from "./project-management.ts";
 import { readRemoteWorkstationConfig, type RemoteWorkstationConfig } from "./remote-workstations.ts";
 import type { ToolCommand } from "../tools/adapter.ts";
@@ -69,6 +70,7 @@ export type ServiceConfig = {
   codexGracefulStop?: boolean;
   claudeGracefulStop?: boolean;
   memory?: Partial<Omit<MemoryConfig, "dreaming">> & { dreaming?: Partial<MemoryConfig["dreaming"]> };
+  personalAgent?: Partial<import("../pa/config.ts").PaConfig>;
   review?: ReviewConfig;
 };
 
@@ -224,6 +226,7 @@ export function loadConfig(filename: string): ServiceConfig {
   });
   const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);
   if (projectIds.includes("*")) throw new Error("项目 ID 不能使用审核名单的保留值 *");
+  if (projectIds.includes(assistantProjectId)) throw new Error("项目 ID 不能使用个人助理的保留值 " + assistantProjectId);
   const priorPaths = projects.flatMap(project => project.previousCwd ? [project.previousCwd] : []);
   if (new Set(priorPaths).size !== priorPaths.length ||
       priorPaths.some(path => projects.some(project => project.cwd === path))) {

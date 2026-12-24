@@ -1,3 +1,4 @@
+import { filterPrivateEnvironment } from "../src/tools/tool-environment.ts";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
@@ -49,7 +50,7 @@ type Result = { ok: boolean; exitCode?: number; stdout: string; stderr: string }
 export function command(file: string, args: string[], options: { cwd?: string; input?: string; timeout?: number; signal?: AbortSignal } = {}) {
   return new Promise<Result>(resolve => {
     const child = execFile(file, args, {
-      cwd: options.cwd, signal: options.signal, env: { ...process.env, LC_ALL: "C" },
+      cwd: options.cwd, signal: options.signal, env: { ...filterPrivateEnvironment(), LC_ALL: "C" },
       timeout: options.timeout ?? shortTimeout, killSignal: "SIGKILL", maxBuffer: 32_768,
     }, (error, stdout, stderr) => resolve({
       ok: !error, exitCode: typeof error?.code === "number" ? error.code : undefined, stdout, stderr,
@@ -319,7 +320,7 @@ export async function run(paths: Paths, pairingId?: string) {
   else if (await readPairingRevocation(paths, pairingFingerprint(profile))) {
     throw new Error("工作机绑定已撤销");
   }
-  process.execve(ssh, [ssh, ...tunnelArgs({ ...binding, remotePort: profile.remotePort })], process.env);
+  process.execve(ssh, [ssh, ...tunnelArgs({ ...binding, remotePort: profile.remotePort })], filterPrivateEnvironment());
 }
 
 async function findSsh() {

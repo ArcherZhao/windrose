@@ -141,12 +141,11 @@ function FastModeButton({ enabled, disabled, detail, onClick }) {
   </button>;
 }
 
-function useNewSessionDefaults({ api, workstationUuid, projectId, toolId, enabled, retry }) {
+function useNewSessionDefaults({ api, workstationUuid, query, enabled, retry }) {
   const [defaults, setDefaults] = useState(null);
   useEffect(() => {
     if (!enabled) return;
     let request;
-    const query = new URLSearchParams({ projectId, toolId });
     const refresh = () => {
       if (document.hidden || request) return;
       const controller = new AbortController();
@@ -167,7 +166,7 @@ function useNewSessionDefaults({ api, workstationUuid, projectId, toolId, enable
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [api, workstationUuid, projectId, toolId, enabled, retry]);
+  }, [api, workstationUuid, query, enabled, retry]);
   return enabled ? defaults : null;
 }
 
@@ -204,7 +203,7 @@ function useSelectionLabels(modelChoices, draftKey, scope, models, modelId, cata
   return selectionLabels;
 }
 
-export function ModelPicker({ workstationUuid, projectId, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
+export function ModelPicker({ workstationUuid, projectId, isAssistant, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
   feedbackStore, task, sessionId, preflightSessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
@@ -219,11 +218,14 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
     (choice?.skipDefaults ?? (initialSettings?.skipDefaults === true || initialSettings?.composerSettings === true)));
   const { settings, usage, checkingSession, sessionBusy, guardedModelId, refreshSession } = useComposerTelemetry({ feedbackStore, task, toolId, sessionId,
     pendingAssignmentId, projectId, canReadSessionTelemetry, pollWhileVisible, subscribe });
-  const defaults = useNewSessionDefaults({ api, workstationUuid, projectId, toolId,
+  const target = { projectId, toolId, ...(isAssistant ? { kind: "assistant" } : {}) };
+  const query = new URLSearchParams(target);
+  const discoveryQuery = query.toString();
+  const defaults = useNewSessionDefaults({ api, workstationUuid, query: discoveryQuery,
     enabled: composerSettings && !resuming && !skipDefaults, retry });
   const optionsSessionId = preflightSessionId ?? sessionId;
   const sessionPreflightQuery = resuming && optionsSessionId
-    ? new URLSearchParams({ projectId, toolId, sessionId: optionsSessionId }).toString()
+    ? new URLSearchParams({ ...target, sessionId: optionsSessionId }).toString()
     : "";
   const sessionEntry = useSyncExternalStore(modelCatalogs.subscribe, () =>
     sessionPreflightQuery ? modelCatalogs.get(workstationUuid, sessionPreflightQuery) : undefined);
@@ -234,8 +236,6 @@ export function ModelPicker({ workstationUuid, projectId, toolId, resuming, comp
     ? (baseline?.modelId ?? preflightModelId)
     : resuming ? settings?.modelId : undefined;
   const catalogModelId = modelId || baselineModelId;
-  const query = new URLSearchParams({ projectId, toolId });
-  const discoveryQuery = query.toString();
   if (!resuming && !composerSettings) query.set("useProjectDefaults", "1");
   const baseCatalogQuery = query.toString();
   const reusePreflightQuery = Boolean(resuming && optionsSessionId && (!modelId || modelId === baselineModelId));

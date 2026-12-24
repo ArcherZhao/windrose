@@ -1,3 +1,4 @@
+import { dispatchTargets, sameTargetKind } from "./dispatch-targets.js";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import Archive from "lucide-react/icons/archive";
 import ChevronLeft from "lucide-react/icons/chevron-left";
@@ -81,7 +82,7 @@ function launchUrl(value) {
   if (task !== null && !uuidPattern.test(task)) return null;
   if (url.hash && !/^#(?:result|assignment)-[a-zA-Z0-9-]+$/.test(url.hash)) return null;
   if (approval?.invalid) return null;
-  if ([...url.searchParams.keys()].some(key => !["task", "tools", "history", "new", "import", "approval", "assignment", "workstation"].includes(key))) return null;
+  if ([...url.searchParams.keys()].some(key => !["task", "tools", "pa", "history", "new", "import", "approval", "assignment", "workstation"].includes(key))) return null;
   if (approval) {
     url.searchParams.set("assignment", approval.assignmentId);
     url.hash = `assignment-${approval.assignmentId}`;
@@ -667,7 +668,7 @@ export function Workspace() {
     return true;
   }
 
-  function openNewTask(entry, { projectId, content, fromChooser = false } = {}) {
+  function openNewTask(entry, { projectId, kind, content, fromChooser = false } = {}) {
     if (!entry || !canOpenNewTask(entry)) {
       if (documentUrl() !== chooseWorkstationLink) pushUrl(chooseWorkstationLink);
       setSidebarOpen(false);
@@ -677,7 +678,7 @@ export function Workspace() {
     // ordinary request must not inherit a previous transfer's fixed material.
     if (!replaceTransfer(clientFor(entry.workstation),
       "目标机有未提交的跨机交接。放弃这份交接草稿并新建普通任务？取消会保留两份输入。")) return;
-    setNewTaskSeed({ key: entry.workstation.storageKey(""), projectId, content, fromChooser });
+    setNewTaskSeed({ key: entry.workstation.storageKey(""), projectId, kind, content, fromChooser });
     switchTo(entry, entry.workstation.newTaskLink);
   }
 
@@ -784,6 +785,7 @@ export function Workspace() {
   const overviewTasks = showOverview
     ? <OverviewTaskNavigation workstations={workstations} snapshots={snapshots} displaySnapshots={displaySnapshots}
         pinnedSummaries={pinnedSummaries} taskHref={taskHref}
+        onNewTask={(key, projectId, kind) => openNewTask(workstations.find(item => item.key === key), { projectId, kind })}
         onOpenTask={openOverviewTask} archiveState={archiveState} onArchive={onOverviewArchive}
         onArchiveOpenChange={onArchiveOpenChange} taskPins={taskPins} onTogglePin={onToggleOverviewPin} getLifecycleFacts={getLifecycleFacts} />
     : null;
@@ -830,7 +832,7 @@ export function Workspace() {
       commandMenuTrigger={commandMenuTrigger} newTaskLinkRef={newTaskLinkRef} historyButtonRef={historyButtonRef}
       setBlockedHistoryClient={setBlockedHistoryClient}
       onOpenOverview={openOverview} newTaskHref={newTaskHref}
-      onNewTask={projectId => openNewTask(newTaskEntry, { projectId: showOverview ? undefined : projectId })}
+      onNewTask={(projectId, kind) => openNewTask(newTaskEntry, { projectId: showOverview ? undefined : projectId, kind })}
       onNavigateWorkstation={url => switchTo(currentEntry, url)}
       onRouteChange={onRouteChange} onTaskLifecycleChange={(workstationUuid, receipt) => taskLifecycleChanged(client.workstation.storageKey(""), workstationUuid, receipt)}
       onWorkstationUpdate={() => refreshOverview(client.workstation.storageKey(""))}
@@ -849,7 +851,7 @@ export function Workspace() {
         const latest = handoffTargets.current.find(item => item.key === key);
         if (!latest || workstationUnavailable(latest.status) || current.workstationUuid !== transfer.workstationUuid ||
           current.capabilities?.externalHandoff !== true ||
-          !current.projects?.some(project => project.id === transfer.projectId && !project.archived && !project.directoryUnavailable) ||
+          !dispatchTargets(current).some(project => project.id === transfer.projectId && sameTargetKind(project, transfer.kind) && !project.archived && !project.directoryUnavailable) ||
           !current.tools?.some(tool => tool.id === transfer.toolId && tool.available)) {
           throw new Error("目标工作机身份或项目工具已变化，交接材料已保留。");
         }
@@ -952,7 +954,7 @@ export function Workspace() {
       onProjectSaved={() => refreshOverview(archiveTarget.key)}
       revision={`${lifecycleRevisions.get(archiveMachine.workstationUuid) ?? 0}:${archiveRevisions.get(archiveTarget.key) ?? 0}`}
       historyQueue={historyQueue}
-      projectNames={new Map(lifecycleSnapshot(archiveTarget.key).projects?.map(project => [project.id, project.name]))}
+      projectNames={new Map(dispatchTargets(lifecycleSnapshot(archiveTarget.key)).map(project => [project.id, project.name]))}
       taskHref={id => taskHref(archiveTarget.key, id)}
       onNavigate={(event, id) => followLink(event, () => {
         setArchiveMachine(null);

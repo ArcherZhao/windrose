@@ -12,13 +12,17 @@ import {
   type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary,
   type SessionNoticeSummary, type SubagentSnapshot, type SteerResult, type ToolActivity, type ToolFailureStage, type ToolStage,
 } from "../tools/adapter.ts";
+import type { SessionWorkspaceBinding, ToolWorkspace } from "../tools/tool-workspace.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
 import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
+import { assertPaExecutionSnapshot, assertPaSessionWorkspace, assertPaSessionMode, paContinuationUnverified, paContinuationRewound, paExecutionChanged } from "./pa-execution.ts";
+import { recordPaSessionRewind } from "./pa-continuation.ts";
 import { createDispatchApproval, createDispatchElicitation } from "./dispatch-approvals.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { projectDirectoryBinding, type Project, type ProjectCatalog } from "./project-management.ts";
+import { RequestError } from "./request-error.ts";
 import type { createPushService } from "./push-service.ts";
 import { parseReviewVerdict } from "./review-verdict-parser.ts";
 import { defaultBackgroundWorkTimeoutMs, type ServiceConfig } from "./service-config.ts";
@@ -86,6 +90,7 @@ export type LiveDispatch = {
   lastMessageIndex?: Partial<Record<"text" | "thought", number>>;
   messageEditsOmitted?: boolean;
   stopRequested?: true;
+  workspace?: ToolWorkspace;
   turnHandle?: ActiveTurnHandle;
   steerInFlight?: Promise<unknown>;
   steerOutcomes?: Map<string, { digest: string; result: SteerResult; liveAppended?: true }>;
@@ -535,7 +540,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
-  onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds,
+  onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds, validatePaAssignment,
 }: {
   config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "allowPersistentToolApprovals" | "memory">;
   store: Store;
@@ -551,7 +556,8 @@ export function createDispatchRuntime({
   onSettled?: (taskId: string, unconfirmed?: boolean) => void;
   memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
   isPrivateReviewPath?: PrivatePathCheck;
-  onToolCommands?: (projectId: string, toolId: string, commands: AvailableCommandSummary[]) => void;
+  validatePaAssignment?: (assignmentId: string, actionId: string) => void;
+  onToolCommands?: (projectId: string, workspace: ToolWorkspace, toolId: string, commands: AvailableCommandSummary[]) => void;
   onToolAccountStatus?: (toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus; preserveQuota?: boolean }) => void;
   onToolAuthFailed?: (toolId: string) => void;
   blockedToolIds?: () => readonly string[];
@@ -724,28 +730,73 @@ export function createDispatchRuntime({
       reviewDirectories = reviewWorkspace?.additional.map(({ cwd }) => cwd);
       const task = store.task(assignment.taskId);
       const project = projects.requireActive(task.projectId);
-      const checkReviewPrimary = () => {
-        if (reviewWorkspace && JSON.stringify(projectDirectoryBinding(project.cwd)) !== JSON.stringify(reviewWorkspace.primary)) {
+      const session = store.assignmentSession(assignmentId);
+      const pa = store.paAssignment(assignmentId);
+      const tool = config.tools.find(tool => tool.id === assignment.toolId);
+      if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
+      const { timeoutMs, collectDiffs: requestedDiffs, ...storedSettings } = store.assignmentSettings(assignmentId) ?? {};
+      let paPromptAttempted = false;
+      let paSessionChanged = false;
+      const verifyPa = (active?: typeof project) => {
+        if (!pa || paPromptAttempted) return;
+        active ??= projects.requireActive(task.projectId);
+        if (!validatePaAssignment) throw new ToolFailure(paExecutionChanged);
+        try {
+          validatePaAssignment(assignmentId, pa.actionId);
+        } catch (error) {
+          // Preserve a user-actionable host rejection through ACP's generic
+          // transport failure handling. Other faults remain an opaque denial.
+          throw new ToolFailure(error instanceof RequestError ? error.message : paExecutionChanged);
+        }
+        const continuation = pa.snapshot.continuation;
+        if (paSessionChanged) throw new ToolFailure(paContinuationRewound);
+        if (continuation ?
+          (!session || session.requestedSessionId !== continuation.sessionId ||
+            session.resumeFromAssignmentId !== continuation.assignmentId || session.forkFromAssignmentId ||
+            task.taskId !== continuation.taskId) :
+          (session?.requestedSessionId || session?.forkFromAssignmentId || session?.resumeFromAssignmentId)) {
+          throw new ToolFailure(paContinuationUnverified);
+        }
+        assertPaExecutionSnapshot(pa.snapshot, {
+          workstationUuid: store.memoryIdentity().workstationUuid, project: active, tool,
+          settings: storedSettings, strictReadOnly: pa.snapshot.strictReadOnly,
+          approvalEnabled: typeof approvalEnabled === "function" ? approvalEnabled() : approvalEnabled,
+          allowPersistentToolApprovals: config.allowPersistentToolApprovals,
+          continuation,
+        });
+      };
+      verifyPa(project);
+      const steerWorkspace = session?.steerWorkspace ? JSON.parse(session.steerWorkspace) as SessionWorkspaceBinding : undefined;
+      const steerWorkspaceChanged = "自动续排的项目目录已变更，请重新发起任务";
+      const checkWorkspace = (active: typeof project, readBinding = projectDirectoryBinding) => {
+        verifyPa(active);
+        if (reviewWorkspace && JSON.stringify(readBinding(active.cwd)) !== JSON.stringify(reviewWorkspace.primary)) {
           throw new ToolFailure(reviewWorkspaceChanged);
         }
+        if (steerWorkspace && (
+          JSON.stringify(readBinding(active.cwd)) !== JSON.stringify(steerWorkspace.primary) ||
+          (steerWorkspace.additional.length &&
+            JSON.stringify((active.additionalDirectories ?? []).map(path => readBinding(path))) !== JSON.stringify(steerWorkspace.additional))
+        )) throw new ToolFailure(steerWorkspaceChanged);
       };
+      const workspace = current.workspace = projects.toolWorkspace(project.id, undefined, checkWorkspace);
+      if (steerWorkspace) workspace.check();
       const readAdditionalDirectories = async () => {
         const current = await projects.additionalDirectoriesForSession(project.id);
         if (reviewWorkspace && JSON.stringify(current.bindings) !== JSON.stringify(reviewWorkspace.additional)) {
           throw new ToolFailure(reviewWorkspaceChanged);
         }
+        if (steerWorkspace && JSON.stringify(current.bindings) !== JSON.stringify(steerWorkspace.additional)) {
+          throw new ToolFailure(steerWorkspaceChanged);
+        }
         return current;
       };
-      const tool = config.tools.find(tool => tool.id === assignment.toolId);
-      if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
       if (execute === runTool && (tool.id === "codex" && config.codexGracefulStop === true ||
           tool.id === "claude" && config.claudeGracefulStop === true && tool.acpVersion !== 1)) {
         current.gracefulStopController = new AbortController();
       }
       const scopes = sessionScopes(project, tool);
       scope = scopes.scope;
-      const session = store.assignmentSession(assignmentId);
-      const { timeoutMs, collectDiffs: requestedDiffs, ...storedSettings } = store.assignmentSettings(assignmentId) ?? {};
       collectDiffs = requestedDiffs === true && tool.id === "codex";
       const forkRoot = session?.forkFromAssignmentId;
       const validScopes = [scopes.scope, ...scopes.previousScopes].map(item => forkRoot ? forkSessionScope(item) : item);
@@ -797,7 +848,7 @@ export function createDispatchRuntime({
       if (reviewing) {
         verifyReviewWorkspace = async () => {
           if (reviewDirectories?.length) (await readAdditionalDirectories()).assertCurrent();
-          checkReviewPrimary();
+          checkWorkspace(project);
         };
         await verifyReviewWorkspace();
         fingerprintCwd = project.cwd;
@@ -807,28 +858,53 @@ export function createDispatchRuntime({
         if (current.stopRequested) throw new DOMException("已手动停止执行", "AbortError");
       }
       // Reviews run without approvals, so a configured default must not widen what they may do.
-      const settings = reviewing ? storedSettings : withDefaultMode(storedSettings, tool.defaultMode);
+      const settings = reviewing ? storedSettings : withDefaultMode(storedSettings, pa?.snapshot.mode ?? tool.defaultMode);
       const wrappedInstruction = Boolean(context?.includedCount && (context.mode === "new" || context.mode === "handoff"));
       const executionToken = execute === runTool ? randomUUID() : undefined;
       if (executionToken) await retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { executionToken }));
+      verifyPa();
       result = await execute(tool, {
         toolId: tool.id,
         assignmentId,
         onProtocol: version => {
           if (!accepting) return;
+          if (pa && pa.snapshot.protocol !== "auto" && version !== pa.snapshot.protocol) throw new ToolFailure(paExecutionChanged);
+          verifyPa();
           store.recordAcpVersion(assignmentId, version);
           current.acpVersion = version;
           reportChange();
         },
         cwd: project.cwd, previousCwd: project.previousCwd,
+        workspace,
         executionToken,
         additionalDirectories: readAdditionalDirectories,
-        ...(reviewing && { onSessionWorkspace: (directories: readonly string[]) => {
-          checkReviewPrimary();
-          if (JSON.stringify(directories) !== JSON.stringify(reviewDirectories ?? [])) {
+        ...(pa ? {
+          onConfirmedSessionMode: (mode: string | undefined) => {
+            verifyPa();
+            assertPaSessionMode(pa.snapshot, mode);
+          },
+          beforePromptWrite: () => {
+            verifyPa();
+            paPromptAttempted = true;
+          },
+          onSessionRewound: () => {
+            paSessionChanged = true;
+            recordPaSessionRewind(store, assignmentId, pa.actionId);
+          },
+        } : {}),
+        onSessionWorkspace: (directories, cwd) => {
+          if (pa) {
+            verifyPa();
+            assertPaSessionWorkspace(pa.snapshot, directories, cwd);
+          }
+          // ACP tools without additional-directory support skip readAdditionalDirectories.
+          if (reviewing && JSON.stringify(directories) !== JSON.stringify(reviewDirectories ?? [])) {
             throw new ToolFailure(reviewWorkspaceChanged);
           }
-        } }),
+          if (steerWorkspace && JSON.stringify(directories) !== JSON.stringify(steerWorkspace.additional.map(({ cwd }) => cwd))) {
+            throw new ToolFailure(steerWorkspaceChanged);
+          }
+        },
         prompt: context?.compiledPrompt ?? (resume ? assignment.instruction : store.prompt(assignment, task.objective)),
         resume,
         ...(fork ? { fork } : {}),
@@ -854,12 +930,19 @@ export function createDispatchRuntime({
           return retryBusy(() => store.recordTimeoutStop(assignmentId));
         },
         onSession: sessionId => {
+          if (pa?.snapshot.continuation && sessionId !== pa.snapshot.continuation.sessionId) {
+            throw new ToolFailure(paContinuationUnverified);
+          }
           store.setExecutionSession(assignmentId, sessionId, scope);
           markLiveSession(sessionId);
           notify();
         },
         onReady: () => { store.setRunning(assignmentId); notify(); },
         onPromptAttempt: (cwd, sessionId) => {
+          verifyPa();
+          if (pa?.snapshot.continuation && sessionId !== pa.snapshot.continuation.sessionId) {
+            throw new ToolFailure(paContinuationUnverified);
+          }
           const candidate = observedMemoryProject && (!cwd || observedMemoryProject.cwd === cwd) ? observedMemoryProject : undefined;
           const proof = verifyMemoryProject(candidate);
           sentMemoryProject = proof ? candidate : undefined;
@@ -1009,6 +1092,7 @@ export function createDispatchRuntime({
         },
         onSessionInfo: ({ title }) => {
           if (!accepting || !title) return;
+          try { workspace.check(); } catch { return; }
           try {
             if (store.setAutoTaskTitle(assignment.taskId, title)) notifyTaskEvent(assignment.taskId);
           } catch (error) {
@@ -1017,7 +1101,8 @@ export function createDispatchRuntime({
         },
         onAvailableCommands: commands => {
           if (!accepting) return;
-          onToolCommands?.(project.id, tool.id, commands);
+          try { workspace.check(); } catch { return; }
+          onToolCommands?.(project.id, workspace, tool.id, commands);
         },
         onNotice: notice => {
           if (!accepting) return;
@@ -1148,7 +1233,8 @@ export function createDispatchRuntime({
 
   async function drain() {
     while (!isClosing() && executions.size < maxConcurrentExecutions) {
-      const assignment = await retryBusy(() => isClosing() ? undefined : store.claim(execute === runTool, blockedToolIds?.()));
+      const assignment = await retryBusy(() => isClosing() ? undefined :
+        store.claim(execute === runTool, validatePaAssignment, blockedToolIds?.()));
       if (!assignment || isClosing()) return;
       const execution = executeAssignment(assignment).catch(stopAfterStorageFailure).finally(() => {
         executions.delete(execution);
@@ -1240,7 +1326,8 @@ export function createDispatchRuntime({
   }
 
   function abort() {
-    for (const current of live.values()) {
+    for (const [assignmentId, current] of live) {
+      if (!current.stopRequested && !current.backgroundTimedOut) store.markShutdownInterrupted(assignmentId);
       current.turnHandle = undefined;
       settleInteractions(current);
       current.stopController?.abort();

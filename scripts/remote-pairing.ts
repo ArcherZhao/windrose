@@ -1,3 +1,4 @@
+import { filterPrivateEnvironment } from "../src/tools/tool-environment.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
@@ -300,7 +301,7 @@ export function createRemotePairing(options: RemotePairingOptions) {
   async function runFallback(pairingId: string, signal: AbortSignal) {
     while (!signal.aborted) {
       foreground = spawn(process.execPath, [remoteEntrypoint, "run", "--pairing-id", pairingId], {
-        env: { ...process.env, WINDROSE_CONFIG: paths.config }, stdio: "ignore",
+        env: { ...filterPrivateEnvironment(), WINDROSE_CONFIG: paths.config }, stdio: "ignore",
       });
       const child = foreground;
       foregroundExit = new Promise<void>(resolve => {

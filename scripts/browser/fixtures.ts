@@ -80,11 +80,15 @@ type Workstation = {
 
 export const test = base.extend<{
   workstationMode: WorkstationMode;
+  assistantEnabled: boolean;
+  noProjects: boolean;
   autoDismissDuplicates: boolean;
   workstation: Workstation;
 }, { browserBuild: string }>({
   serviceWorkers: "block",
   workstationMode: ["default", { option: true }],
+  assistantEnabled: [false, { option: true }],
+  noProjects: [false, { option: true }],
   autoDismissDuplicates: [false, { option: true }],
   browserBuild: [async ({}, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-build-"));
@@ -95,7 +99,7 @@ export const test = base.extend<{
       await rm(directory, { recursive: true, force: true });
     }
   }, { scope: "worker" }],
-  workstation: async ({ browserBuild, workstationMode, autoDismissDuplicates }, use) => {
+  workstation: async ({ browserBuild, workstationMode, autoDismissDuplicates, assistantEnabled, noProjects }, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-db-"));
     const databasePath = join(directory, "tasks.sqlite");
     const memoryRoot = join(directory, "memory");
@@ -136,7 +140,7 @@ export const test = base.extend<{
         port: 0,
         databasePath,
         timeoutMs: 5000,
-        projects: [{ id: projectId, name: "浏览器测试项目", cwd: directory }],
+        projects: noProjects ? [] : [{ id: projectId, name: "浏览器测试项目", cwd: directory }],
         tools: [{ id: forkFixture || workstationMode === "diff-candidates" ? "codex" : toolId,
           name: "测试工具", command: process.execPath, args: forkFixture ? ["--input-type=module", "-e", forkFixtureSource] : [] },
           ...(timelineFixture || defaultToolFixture || switchToolFixture || reviewFixture || workstationMode === "handoff" ? [{ id: defaultToolFixture ? "hermes" : "alternate",
@@ -149,7 +153,7 @@ export const test = base.extend<{
         pushNotifications: false,
         memory,
         ...(timelineFixture ? { taskEvents: true } : {}),
-      }, forkFixture ? undefined : { execute: async (_tool, options) => {
+      }, { assistantCwd: assistantEnabled ? join(directory, "assistant") : false, ...(forkFixture ? {} : { execute: async (_tool, options) => {
         executions++;
         receivedPrompts.push(options.prompt);
         if (reviewFixture && options.prompt.includes("你是独立审稿官。严格只读。")) {
@@ -310,7 +314,7 @@ export const test = base.extend<{
             { id: "sample-2", path: "demo.txt", text: "第二处差异" },
           ], truncated: true } } : {}),
         };
-      } });
+      } }) });
       app.server.on("connection", socket => {
         if (closing) {
           socket.destroy();

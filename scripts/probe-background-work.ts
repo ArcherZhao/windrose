@@ -17,6 +17,9 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
+import { serviceConfigPath } from "../src/config-path.ts";
+import { filterPrivateEnvironment } from "../src/tools/tool-environment.ts";
+import { registerPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
 const { values } = parseArgs({ options: {
   tool: { type: "string", default: "claude" },
@@ -24,7 +27,7 @@ const { values } = parseArgs({ options: {
   protocol: { type: "string", default: "2" },
   seconds: { type: "string", default: "611" },
   "async-tasks": { type: "boolean", default: false },
-  config: { type: "string", default: "windrose.local.json" },
+  config: { type: "string", default: serviceConfigPath() },
 } });
 const seconds = Number(values.seconds);
 if (!Number.isSafeInteger(seconds) || seconds < 1) throw new Error("--seconds must be a positive integer");
@@ -32,7 +35,11 @@ if (values.mode !== "close" && values.mode !== "open") throw new Error("--mode m
 const protocol = Number(values.protocol);
 if (protocol !== 1 && protocol !== 2) throw new Error("--protocol must be 1 or 2");
 if (protocol === 2 && values["async-tasks"]) throw new Error("--async-tasks applies to ACP v1 only");
-const config = JSON.parse(readFileSync(values.config, "utf8")) as { tools: { id: string; command: string; args?: string[] }[] };
+const config = JSON.parse(readFileSync(values.config, "utf8")) as {
+  personalAgent?: { apiKeyEnv?: unknown };
+  tools: { id: string; command: string; args?: string[] }[];
+};
+registerPaPrivateEnvironment(config);
 const tool = config.tools.find(item => item.id === values.tool);
 if (!tool) throw new Error(`tool ${values.tool} not found in ${values.config}`);
 
@@ -41,10 +48,14 @@ const command = `sleep ${seconds}`;
 const t0 = performance.now();
 const log = (...parts: unknown[]) => console.log(`[${((performance.now() - t0) / 1000).toFixed(1)}s]`, ...parts);
 // Exact command match, so shells that merely mention the command do not count.
-const sleepers = () => execFileSync("ps", ["-axo", "pid=,command="]).toString().split("\n")
+const sleepers = () => execFileSync("ps", ["-axo", "pid=,command="], {
+  env: filterPrivateEnvironment(),
+}).toString().split("\n")
   .map(line => line.trim().match(/^(\d+)\s+(.*)$/)).filter(match => match?.[2] === command).map(match => Number(match![1]));
 
-const child = spawn(resolve(tool.command), tool.args ?? [], { cwd, stdio: ["pipe", "pipe", "ignore"], detached: true });
+const child = spawn(resolve(tool.command), tool.args ?? [], {
+  cwd, env: filterPrivateEnvironment(), stdio: ["pipe", "pipe", "ignore"], detached: true,
+});
 let nextId = 0;
 let rootSessionId: string | undefined;
 let turnEnded: ((stopReason: string) => void) | undefined;

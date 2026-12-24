@@ -8,6 +8,7 @@ import { abandonPendingMemoryWrite, checkMemoryWrite, expectedWorkstationHeader,
   useMemoryResource, writeMemory } from "./memory-client.js";
 import "./memory.css";
 import { taskDisplayTitle } from "./workspace-navigation.jsx";
+import { sameTargetKind } from "./dispatch-targets.js";
 
 const intentionsPath = "intentions/active.yaml";
 
@@ -130,15 +131,22 @@ function WriteNotice({ notice }) {
 }
 
 function MemoryFiles({ access, writable, projects, revision, changed, fileRequest, onFileRequest }) {
-  const [projectId, setProjectId] = useState("");
+  const [{ projectId, kind }, setScope] = useState({ projectId: "" });
   const [query, setQuery] = useState("");
   const [search, setSearch] = useState("");
   const [edit, setEdit] = useState(null);
   const [selectedFile, setSelectedFile] = useState(null);
   const { write, pending, notice } = useMemoryWrite(access, changed);
-  const fullFile = useMemoryResource(access.api, selectedFile
+  const project = projects.find(item => item.id === projectId && sameTargetKind(item, kind));
+  const scopeUnavailable = Boolean(projectId && !project);
+  const unavailable = file => Boolean(file?.projectId &&
+    !projects.some(item => item.id === file.projectId && sameTargetKind(item, file.kind)));
+  const editUnavailable = unavailable(edit);
+  const fileUnavailable = unavailable(selectedFile);
+  const fullFile = useMemoryResource(access.api, selectedFile && !fileUnavailable
     ? `/api/memory/file?${new URLSearchParams({ path: selectedFile.path,
       ...(selectedFile.projectId ? { projectId: selectedFile.projectId } : {}),
+      ...(selectedFile.kind === "assistant" ? { kind: "assistant" } : {}),
       ...(selectedFile.intentionId ? { intentionId: selectedFile.intentionId } : {}) })}` : null, selectedFile?.requestId);
 
   useEffect(() => {
@@ -165,7 +173,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
   useEffect(() => { if (fileRequest) openRequestedFile(fileRequest); }, [fileRequest]);
 
   async function saveFile(endorseAutoAdmission = false) {
-    if (!edit) return;
+    if (!edit || editUnavailable) return;
     const body = { path: edit.path.trim(), content: edit.content, expectedEtag: edit.etag };
     if (edit.intentionId) Object.assign(body, { intentionId: edit.intentionId, scope: edit.scope });
     if (edit.projectKey && body.path !== intentionsPath) body.projectKey = edit.projectKey;
@@ -180,10 +188,11 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
   }, [query]);
   const params = new URLSearchParams();
   if (projectId) params.set("projectId", projectId);
+  if (kind === "assistant") params.set("kind", "assistant");
   if (search) params.set("q", search);
   const queryString = params.toString();
   const endpoint = "/api/memory/items" + (queryString ? `?${queryString}` : "");
-  const result = useMemoryResource(access.api, endpoint, revision);
+  const result = useMemoryResource(access.api, scopeUnavailable ? null : endpoint, revision);
   const data = result?.data;
   const groups = new Map();
   const paths = new Set();
@@ -200,19 +209,21 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
 
   function openIntention(item) {
     openFile({ path: item.path, evidenceRefs: item.evidenceRefs,
-      ...(item.scope === "global" ? {} : { projectId }), intentionId: item.id, scope: item.scope,
+      ...(item.scope === "global" ? {} : { projectId, kind }), intentionId: item.id, scope: item.scope,
       status: item.status, validFrom: item.validFrom });
   }
 
   return <section aria-label="白盒记忆文件">
     <div className="memory-row memory-toolbar">
-      <label>记忆范围 <select value={projectId} disabled={pending} onChange={event => {
+      <label>记忆范围 <select value={scopeUnavailable ? "*" : projectId} disabled={pending} onChange={event => {
         if (!canLeave()) return;
-        setProjectId(event.currentTarget.value);
+        const nextId = event.currentTarget.value;
+        setScope({ projectId: nextId, kind: projects.find(item => item.id === nextId)?.kind });
         setEdit(null);
         setSelectedFile(null);
       }}>
         <option value="">全局</option>
+        {scopeUnavailable && <option value="*" disabled>原项目不可用</option>}
         {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
       </select></label>
       <label>查找文件 <input value={query} onChange={event => setQuery(event.currentTarget.value)} type="search" maxLength={256} /></label>
@@ -220,10 +231,10 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
         if (!canLeave()) return;
         setSelectedFile(null);
         setEdit({ path: projectId ? `projects/${data.projectKey}/facts/` : "system/",
-          content: "", original: "", etag: null, projectKey: data.projectKey });
+          content: "", original: "", etag: null, projectKey: data.projectKey, projectId, kind });
       }}>新建文件</button>}
     </div>
-    <LoadState result={result} onRetry={changed} />
+    {scopeUnavailable ? <p role="alert">原记忆范围不可用，请重新选择。</p> : <LoadState result={result} onRetry={changed} />}
     {data?.warnings?.map(warning => <p key={warning} role="status" className="notice">{warning}</p>)}
     {data && groups.size === 0 && <p className="muted">此范围暂无匹配记忆文件。</p>}
     {[...groups].map(([directory, entries]) => <details className="memory-group" key={directory} open>
@@ -233,7 +244,7 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
           onClick={() => {
             const scoped = item.path !== intentionsPath && item.scope?.startsWith("project:");
             openFile({ path: item.path, evidenceRefs: item.evidenceRefs, admittedBy: item.admittedBy,
-              ...(scoped ? { projectId, projectKey: data.projectKey } : {}) });
+              ...(scoped ? { projectId, kind, projectKey: data.projectKey } : {}) });
           }}>
           {item.path.slice(directory.length + (directory ? 1 : 0))}
         </button>
@@ -242,11 +253,13 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
             onClick={() => openIntention(entry)}>查看意图：{entry.title}</button></li>)}</ul>}
       </li>)}</ul>
     </details>)}
-    {selectedFile && <LoadState result={fullFile} onRetry={() => setSelectedFile({ ...selectedFile, requestId: crypto.randomUUID() })} />}
+    {selectedFile && (fileUnavailable ? <p role="alert">原记忆范围不可用，请重新选择。</p> :
+      <LoadState result={fullFile} onRetry={() => setSelectedFile({ ...selectedFile, requestId: crypto.randomUUID() })} />)}
     {edit && <form className="memory-editor" onSubmit={event => {
       event.preventDefault();
-      if (writable) void saveFile();
+      if (writable && !editUnavailable) void saveFile();
     }}>
+      {editUnavailable && <p role="alert">原记忆范围不可用，草稿已保留。</p>}
       <label htmlFor={pathId}>文件路径
         <input id={pathId} value={edit.path} required readOnly={edit.etag !== null || !writable} disabled={pending}
           onChange={event => setEdit({ ...edit, path: event.currentTarget.value })} />
@@ -257,13 +270,13 @@ function MemoryFiles({ access, writable, projects, revision, changed, fileReques
       </label>
       {edit.evidenceRefs?.map(ref => <MemoryEvidence key={ref} reference={ref} access={access} />)}
       <div className="actions">
-        {writable && <button disabled={pending || (edit.etag !== null && edit.original === edit.content)}>保存记忆文件</button>}
+        {writable && <button disabled={pending || editUnavailable || (edit.etag !== null && edit.original === edit.content)}>保存记忆文件</button>}
         {writable && edit.admittedBy === "auto_review" &&
-          <button type="button" className="quiet" disabled={pending || edit.original !== edit.content} onClick={() => {
+          <button type="button" className="quiet" disabled={pending || editUnavailable || edit.original !== edit.content} onClick={() => {
             if (window.confirm("已核实这条记忆的全部内容，确认为人工背书？")) void saveFile(true);
           }}>确认为人工背书</button>}
         {writable && edit.intentionId && edit.status === "active" && (!edit.validFrom || edit.validFrom <= new Date().toISOString()) &&
-          <button type="button" className="quiet" disabled={pending || edit.original !== edit.content} onClick={async () => {
+          <button type="button" className="quiet" disabled={pending || editUnavailable || edit.original !== edit.content} onClick={async () => {
             if (!window.confirm("将此意图标为过时？")) return;
             const path = `/api/memory/items/${encodeURIComponent(edit.intentionId)}/supersede`;
             const result = await write(path, { path: edit.path, scope: edit.scope, expectedEtag: edit.etag }, "已将意图标为过时。");
