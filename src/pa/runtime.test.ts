@@ -71,9 +71,35 @@ test("Pi 实际端点请求及用量，声明工具但无派发", async () => {
     assert.equal(requests.length, 1);
     assert.equal(requests[0].store ?? false, false);
     assert.equal(requests[0].prompt_cache_key, undefined);
+    assert.equal(requests[0].reasoning_effort, undefined);
     assert.equal(requests[0].max_completion_tokens ?? requests[0].max_tokens, 2048);
     assert(!requests[0].tools.some((tool: any) => tool.function.name === "dispatch"));
   }, [() => events()]);
+});
+
+test("OpenAI Terra 声明工具时显式关闭推理", async t => {
+  const transport = t.mock.method(globalThis, "fetch", async (input, init) => {
+    assert.equal(String(input), "https://api.openai.com/v1/chat/completions");
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.reasoning_effort, "none");
+    assert(body.tools.length > 0);
+    const stream = events().map(event => "data: " + JSON.stringify(event) + "\n\n").join("");
+    return new Response(stream + "data: [DONE]\n\n", {
+      headers: { "content-type": "text/event-stream" },
+    });
+  });
+  const result = await runPaTurn({
+    config: { provider: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt-6.1-terra" },
+    apiKey: "test-private-key",
+    text: "查询进度",
+    context: {},
+    beforeRequest: () => {},
+    beforeTool: () => {},
+    query: () => assert.fail("不应执行查询"),
+    propose: () => assert.fail("不应生成提案"),
+  });
+  assert.equal(result.text, "已完成查询");
+  assert.equal(transport.mock.callCount(), 1);
 });
 
 test("整批原始调用预检，非法、未知、参数截断、多提案、重复 ID 全部零执行和零续轮", async t => {

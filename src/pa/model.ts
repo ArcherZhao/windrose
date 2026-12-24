@@ -31,13 +31,16 @@ export function makePaModel(config: PaModelConfig): Model<"openai-completions"> 
     throw new Error("PA 模型地址必须为不含凭据的 HTTP(S) 基础地址");
   }
   if (!config.model?.trim()) throw new Error("PA 模型名称缺失");
+  // Terra requires an explicit "none" when Chat Completions declares function tools.
+  const terra = url.origin === "https://api.openai.com" && config.model === "gpt-6.1-terra";
   return {
     id: config.model,
     name: config.model,
     api: "openai-completions",
     provider: "openai-compatible",
     baseUrl: url.href.replace(/\/+$/, ""),
-    reasoning: false,
+    reasoning: terra,
+    ...(terra ? { thinkingLevelMap: { off: "none" } } : {}),
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow: 32768,
