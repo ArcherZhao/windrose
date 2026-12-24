@@ -16,11 +16,12 @@ import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
 import type { SessionWorkspaceBinding } from "../tools/tool-workspace.ts";
 import type { ProcessFeedback } from "./dispatch-runtime.ts";
+import type { PaExecutionSnapshot } from "./pa-execution.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
 import { RequestError } from "./request-error.ts";
 import { dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
-import { assistantProjectIdOccupied, initializeSchema, writeTransaction } from "./storage/sqlite.ts";
+import { assistantProjectIdOccupied, initializeSchema, paOriginPredicate, writeTransaction } from "./storage/sqlite.ts";
 import { taskIsBusy, WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
 import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
 
@@ -728,6 +729,17 @@ export class Store {
     };
   }
 
+  resolveAssignmentSettings(projectId: string, toolId: string, settings?: DispatchSettings,
+    { resume = false, review = false, defaultTimeoutMs }: { resume?: boolean; review?: boolean; defaultTimeoutMs?: number } = {}) {
+    const defaults = review ? undefined : this.toolPreferences(projectId, toolId);
+    const composerSettings = settings?.composerSettings === true;
+    const modelId = settings?.modelId ?? (resume || composerSettings ? undefined : defaults?.modelId);
+    const reasoningEffort = settings?.reasoningEffort ??
+      (!resume && !composerSettings && modelId === defaults?.modelId ? defaults?.reasoningEffort : undefined);
+    const timeoutMs = defaults?.timeoutMs ?? defaultTimeoutMs;
+    return { ...settings, modelId, reasoningEffort, timeoutMs };
+  }
+
   saveToolPreferences(projectId: string, toolId: string, preferences: ToolPreferences) {
     this.db.prepare(`
       INSERT INTO tool_preferences (project_id, tool_id, model_id, reasoning_effort, timeout_ms)
@@ -878,6 +890,7 @@ export class Store {
     this.db.exec("BEGIN");
     try {
       const task = this.task(taskId);
+      const paOrigin = this.paOriginPredicate("a");
       const assignments = this.db.prepare(`
         SELECT ${ASSIGNMENT_STATE}, a.task_id AS taskId, a.tool_id AS toolId,
           ${compact ? "" : `${assignmentBodyColumns},`}
@@ -902,6 +915,8 @@ export class Store {
           o.model_id AS modelId, o.reasoning_effort AS reasoningEffort, o.session_options AS sessionOptions,
           o.composer_settings AS composerSettings,
           o.timeout_ms AS timeoutMs, a.client_submitted_at AS clientSubmittedAt, a.prompt_sent_at AS promptSentAt,
+          (${paOrigin}) AS paOriginated,
+          a.settlement_kind AS settlementKind,
           a.acp_version AS acpVersion, a.prompt_session_id AS promptSessionId,
           a.prompt_message_id AS promptMessageId, a.prompt_accepted_at AS promptAcceptedAt,
           a.prompt_rejected_code AS promptRejectedCode, a.prompt_rejected_reason AS promptRejectedReason,
@@ -945,6 +960,7 @@ export class Store {
         resumed: 0 | 1; sessionTargetUnconfirmed: 0 | 1;
         modelId: string | null; reasoningEffort: string | null; sessionOptions: string | null; composerSettings: 0 | 1 | null;
         timeoutMs: number | null; clientSubmittedAt: string | null; promptSentAt: string | null;
+        paOriginated: 0 | 1; settlementKind: string | null;
         acpVersion: 1 | 2 | null; promptSessionId: string | null; promptMessageId: string | null;
         promptAcceptedAt: string | null; promptRejectedCode: number | null; promptRejectedReason: string | null;
         finishedAt: string | null; telemetry: string | null; deliveryEvidence: string | null;
@@ -980,7 +996,8 @@ export class Store {
           sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson,
           revisionOfReviewId, revisionQuoteKind, revisionQuoteStart, revisionQuoteEnd,
-          acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason, ...item }, index) => {
+          acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason,
+          paOriginated, settlementKind, ...item }, index) => {
           const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
             ? forkAccess?.(item.toolId) : undefined;
           const recovery = toolFork
@@ -997,7 +1014,8 @@ export class Store {
           const body = bodies?.get(item.assignmentId);
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           return {
-            ...item, ...(hasContext ? { hasContext: true } : {}), ...blockers.get(item.assignmentId),
+            ...item, paOriginated: Boolean(paOriginated), settlementKind,
+            ...(hasContext ? { hasContext: true } : {}), ...blockers.get(item.assignmentId),
             ...(revisionOfReviewId ? { revisionOfReviewId, revisionQuoteKind,
               ...(revisionQuoteStart !== null && revisionQuoteEnd !== null
                 ? { revisionQuoteRange: { start: revisionQuoteStart, end: revisionQuoteEnd } } : {}) } : {}),
@@ -1599,12 +1617,8 @@ export class Store {
         forkDeliveredFromId, forkCursorId, memoryCutoff ? JSON.stringify(memoryCutoff) : null,
         resume.steerWorkspace ? JSON.stringify(resume.steerWorkspace) : null);
     }
-    const defaults = options?.review ? undefined : this.toolPreferences(projectId, toolId);
-    const composerSettings = settings?.composerSettings === true;
-    const modelId = settings?.modelId ?? (resume || composerSettings ? undefined : defaults?.modelId);
-    const reasoningEffort = settings?.reasoningEffort ??
-      (!resume && !composerSettings && modelId === defaults?.modelId ? defaults?.reasoningEffort : undefined);
-    const timeoutMs = defaults?.timeoutMs ?? defaultTimeoutMs;
+    const { modelId, reasoningEffort, timeoutMs, composerSettings } = this.resolveAssignmentSettings(projectId, toolId, settings,
+      { resume: Boolean(resume), review: Boolean(options?.review), defaultTimeoutMs });
     if (modelId || reasoningEffort || timeoutMs || settings?.sessionOptions || composerSettings || options?.collectDiffs || options?.review) {
       this.db.prepare(`
         INSERT INTO assignment_options (assignment_id, model_id, reasoning_effort, timeout_ms, session_options, collect_diffs, composer_settings)
@@ -2082,31 +2096,85 @@ export class Store {
       sessionId, scopes, taskId, toolId));
   }
 
-  claim(trackLaunch = false) {
+  markPaAssignment(assignmentId: string, actionId: string, snapshot: PaExecutionSnapshot) {
+    if (!this.db.isTransaction) throw new Error("PA 派发标记必须在确认事务中保存");
+    const result = this.db.prepare(`UPDATE assignments SET pa_action_id = ?, pa_execution_snapshot = ?
+      WHERE id = ? AND state = 'queued' AND pa_action_id IS NULL AND pa_execution_snapshot IS NULL`)
+      .run(actionId, JSON.stringify(snapshot), assignmentId);
+    if (result.changes !== 1) throw new Error("无法登记 PA 派发");
+  }
+
+  paAssignment(assignmentId: string) {
+    const row = this.db.prepare(`SELECT pa_action_id AS actionId, pa_execution_snapshot AS snapshot
+      FROM assignments WHERE id = ?`).get(assignmentId);
+    if (!row || row.actionId === null && row.snapshot === null && !this.isPaOriginated(assignmentId)) return;
+    if (typeof row.actionId !== "string" || !row.actionId || typeof row.snapshot !== "string") {
+      throw new Error("PA 派发快照或关联缺失，请核对");
+    }
+    return { actionId: row.actionId, snapshot: JSON.parse(row.snapshot) as PaExecutionSnapshot };
+  }
+
+  private paOriginPredicate(alias: "a") {
+    return paOriginPredicate(this.db, alias);
+  }
+
+  isPaOriginated(assignmentId: string) {
+    // The origin is immutable. Do not depend on the active grant or parse
+    // the execution snapshot to decide whether background retention is allowed.
+    return Boolean(this.db.prepare(`SELECT 1 FROM assignments a WHERE a.id=? AND (${this.paOriginPredicate("a")})`).get(assignmentId));
+  }
+
+  claim(trackLaunch = false, validatePaAssignment?: (assignmentId: string, actionId: string) => void) {
     // Pick the oldest eligible row and reserve its session in the same write transaction.
     return writeTransaction(this.db, () => {
-      const assignment = this.db.prepare(`
-      WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
-        SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
-        FROM assignments a ${dispatchSessionJoins}
-        WHERE a.state = 'queued' AND NOT EXISTS (
-          SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchSessionId}
+      for (;;) {
+        const assignment = this.db.prepare(`
+        WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
+          SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
+          FROM assignments a ${dispatchSessionJoins}
+          WHERE a.state = 'queued' AND NOT EXISTS (
+            SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchSessionId}
+          )
+          ORDER BY a.rowid LIMIT 1
         )
-        ORDER BY a.rowid LIMIT 1
-      )
-      UPDATE assignments SET state = 'starting', started_at = ?,
-        execution_session_id = (SELECT session_id FROM candidate)
-      WHERE rowid = (SELECT ordinal FROM candidate)
-      RETURNING id AS assignmentId, task_id AS taskId, tool_id AS toolId, instruction,
-        source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
-        cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
-        material_text AS materialText, material_source_result_id AS materialSourceResultId, external_handoff AS externalHandoff
-      `).get(new Date().toISOString()) as Assignment | undefined;
-      if (assignment && trackLaunch) {
-        this.db.prepare(`INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, launch_pending)
-          VALUES (?, ?, 1)`).run(assignment.assignmentId, new Date().toISOString());
+        UPDATE assignments SET state = 'starting', started_at = ?,
+          execution_session_id = (SELECT session_id FROM candidate)
+        WHERE rowid = (SELECT ordinal FROM candidate)
+        RETURNING id AS assignmentId, task_id AS taskId, tool_id AS toolId, instruction,
+          source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
+          cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
+          material_text AS materialText, material_source_result_id AS materialSourceResultId, external_handoff AS externalHandoff
+        `).get(new Date().toISOString()) as Assignment | undefined;
+        if (assignment) {
+          let pa: ReturnType<Store["paAssignment"]>;
+          try {
+            pa = this.paAssignment(assignment.assignmentId);
+          } catch {
+            this.db.prepare("UPDATE assignments SET state = 'needs_check', error = ? WHERE id = ?")
+              .run("PA 派发未启动，快照或关联无法核验", assignment.assignmentId);
+            continue;
+          }
+          if (pa) {
+            try {
+              if (!validatePaAssignment) throw new Error("PA 执行校验不可用");
+              validatePaAssignment(assignment.assignmentId, pa.actionId);
+            } catch {
+              // The launcher has not received this assignment. A denied launch
+              // can settle safely without a second write or a process cleanup.
+              this.finishMetrics(assignment.assignmentId, new Date().toISOString(), undefined, undefined, "starting");
+              this.db.prepare("UPDATE assignments SET state = 'failed', error = ? WHERE id = ?")
+                .run("PA 派发未启动，执行授权无法核验，请重新预览", assignment.assignmentId);
+              this.releaseImage(assignment.assignmentId);
+              continue;
+            }
+          }
+        }
+        if (assignment && trackLaunch) {
+          this.db.prepare(`INSERT INTO assignment_execution_checkpoints (assignment_id, updated_at, launch_pending)
+            VALUES (?, ?, 1)`).run(assignment.assignmentId, new Date().toISOString());
+        }
+        return assignment;
       }
-      return assignment;
     });
   }
 
@@ -2339,6 +2407,12 @@ export class Store {
       .run(id, JSON.stringify(processFeedback));
   }
 
+  /** Preserve why the service interrupted background work before signalling its tool. */
+  markShutdownInterrupted(id: string) {
+    this.db.prepare(`UPDATE assignments SET settlement_kind='shutdown_interrupted'
+      WHERE id=? AND state IN ('starting','running','needs_check') AND settlement_kind IS NULL`).run(id);
+  }
+
   finishDeliveredExecution(id: string, processFeedback?: ProcessFeedback, lingeringProcesses?: readonly ManagedProcess[],
     unconfirmed = false, note?: string) {
     if (!this.db.isTransaction) {
@@ -2406,6 +2480,11 @@ export class Store {
         this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id = ?").run(id);
         this.releaseImage(id);
       }
+      this.db.prepare(`UPDATE assignments SET settlement_kind='shutdown_interrupted'
+        WHERE state IN ('starting','running') AND settlement_kind IS NULL
+          AND EXISTS (SELECT 1 FROM results WHERE assignment_id=assignments.id)
+          AND NOT EXISTS (SELECT 1 FROM assignment_execution_checkpoints
+            WHERE assignment_id=assignments.id AND stop_requested<>0)`).run();
       this.db.prepare(`
         UPDATE assignments SET state = 'needs_check', error = CASE WHEN EXISTS (
           SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND execution_token IS NOT NULL
@@ -2446,13 +2525,27 @@ export class Store {
       COALESCE(c.stop_requested, 0) AS stopRequested
       FROM assignments a JOIN tasks t ON t.id = a.task_id
       LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id
-      WHERE a.state = 'needs_check' AND t.lifecycle <> 'deleted' AND ${id === undefined ? "c.execution_token IS NOT NULL" : "a.id = ?"}`)
+      WHERE a.state = 'needs_check' AND (t.lifecycle <> 'deleted' OR (${this.paOriginPredicate("a")}))
+        AND ${id === undefined ? "c.execution_token IS NOT NULL" : "a.id = ?"}`)
       .all(...(id === undefined ? [] : [id])) as (Omit<CheckedExecution, "rootIdentity" | "observedProcesses"> & {
         rootIdentity: string | null; observedProcesses: string | null;
       })[];
     return rows.map(row => ({ ...row,
       rootIdentity: row.rootIdentity ? JSON.parse(row.rootIdentity) : null,
       observedProcesses: row.observedProcesses ? JSON.parse(row.observedProcesses) : [] }));
+  }
+
+  /** Local operator recovery of PA occupancy in an already deleted task.
+   * Deliberately do not project instructions, result text, or other task metadata.
+   */
+  deletedPaChecks() {
+    const rows = this.db.prepare(`SELECT a.task_id AS taskId,a.id AS assignmentId,a.settlement_kind AS settlementKind,
+      c.execution_token IS NOT NULL AS canRequestStop
+      FROM assignments a JOIN tasks t ON t.id=a.task_id
+      LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id=a.id
+      WHERE t.lifecycle='deleted' AND a.state='needs_check' AND (${this.paOriginPredicate("a")})
+      ORDER BY a.rowid`).all() as { taskId: string; assignmentId: string; settlementKind: string | null; canRequestStop: number }[];
+    return rows.map(row => ({ ...row, canRequestStop: Boolean(row.canRequestStop) }));
   }
 
   replaceExecutionProcesses(assignmentId: string, executionToken: string | null, phase: "active" | "needs_check", observed: readonly ManagedProcess[]) {
@@ -2469,14 +2562,21 @@ export class Store {
     if (!updated.changes) throw new Error("派发的进程核对阶段或执行标识已变化");
   }
 
-  finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string) {
-    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.finishCheckedExecution({ assignmentId, executionToken }, confirmedNote));
+  finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string, keepRunning = false) {
+    if (!this.db.isTransaction) return writeTransaction(this.db, () => this.finishCheckedExecution({ assignmentId, executionToken }, confirmedNote, keepRunning));
+    if (keepRunning && this.isPaOriginated(assignmentId)) throw new RequestError(409, "PA 派发须确认后台实际停止后才能释放会话");
+    if (keepRunning && !this.hasDeliveredResult(assignmentId)) throw new RequestError(409, "只有已交付的派发可以保留后台进程");
+    const stopRequested = this.db.prepare("SELECT stop_requested FROM assignment_execution_checkpoints WHERE assignment_id=?").get(assignmentId)?.stop_requested;
+    const interrupted = this.db.prepare("SELECT settlement_kind FROM assignments WHERE id=?").get(assignmentId)?.settlement_kind === "shutdown_interrupted";
+    const settlementKind = keepRunning ? "background_retained" : interrupted ? "shutdown_interrupted" :
+      confirmedNote !== undefined ? "manual_stop" :
+      stopRequested === 2 ? "automatic_timeout" : stopRequested ? "automatic_stop" : "automatic_check";
     // A turn that delivered before its background processes were confirmed stopped keeps its result.
     const row = this.db.prepare(`UPDATE assignments SET state = CASE
           WHEN EXISTS (SELECT 1 FROM results WHERE assignment_id = assignments.id) THEN 'succeeded'
           WHEN EXISTS (
             SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
-          ) THEN 'interrupted' ELSE 'failed' END, resolution = ?,
+          ) THEN 'interrupted' ELSE 'failed' END, resolution = ?, settlement_kind = ?,
         error = CASE WHEN EXISTS (SELECT 1 FROM results WHERE assignment_id = assignments.id) THEN NULL
           WHEN acp_version = 2 AND EXISTS (
             SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
@@ -2496,7 +2596,7 @@ export class Store {
           ELSE '旧执行已停止，本轮结果未知' END
         WHERE id = ? AND state = 'needs_check' AND (? IS NOT NULL OR ? IS NOT NULL) AND
           (SELECT execution_token FROM assignment_execution_checkpoints WHERE assignment_id = ?) IS ?
-        RETURNING task_id AS taskId`).get(confirmedNote ?? "", assignmentId, executionToken, confirmedNote ?? null,
+        RETURNING task_id AS taskId`).get(confirmedNote ?? "", settlementKind, assignmentId, executionToken, confirmedNote ?? null,
         assignmentId, executionToken);
     if (!row) return;
     this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, finished_at) VALUES (?, ?)

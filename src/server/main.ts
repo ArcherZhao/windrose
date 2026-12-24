@@ -1,3 +1,7 @@
+import { readPaConfig } from "../pa/config.ts";
+import { configurePrivateEnvironmentKeys } from "../tools/tool-environment.ts";
+import { PersonalAgent } from "./pa-service.ts";
+import { registerPaRoutes } from "./routes/pa.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
@@ -379,10 +383,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const dev = options.dev;
   const databasePath = resolveDatabasePath(dev?.databasePath ?? inputConfig.databasePath);
   const memoryConfig = readMemoryConfig(inputConfig.memory, process.cwd());
+  const paConfig = readPaConfig(inputConfig.personalAgent, inputConfig.tools);
+  configurePrivateEnvironmentKeys([memoryConfig.dreaming.apiKeyEnv,paConfig.apiKeyEnv]);
   const config = {
     ...inputConfig,
     tools: inputConfig.tools.map(tool => ({
-      ...tool, privateEnvKeys: [...(tool.privateEnvKeys ?? []), memoryConfig.dreaming.apiKeyEnv],
+      ...tool, privateEnvKeys: [...(tool.privateEnvKeys ?? []), memoryConfig.dreaming.apiKeyEnv, paConfig.apiKeyEnv],
     })),
   };
   const effectiveMemory = effectiveMemoryConfig(memoryConfig, databasePath, Boolean(dev));
@@ -731,7 +737,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return alerts;
   }
 
+  const pa = new PersonalAgent({config,store,projects,requireTool,approvalEnabled,log:app.log,
+    schedule: () => schedule()},paConfig);
   const dispatch = createDispatchRuntime({
+    validatePaAssignment: (assignment,action) => pa.validateAssignment(assignment,action),
     config, store, projects, push, execute, log: app.log, approvalEnabled, memoryProjectIdentity,
     isPrivateReviewPath: isPrivateWorkstationFile,
     isClosing: () => closing,
@@ -746,6 +755,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       recordObservedAccount(toolId, update, "update");
     },
     onSettled: (taskId, unconfirmed) => {
+      pa.wake();
       memory?.scheduleTask(taskId);
       memoryWriter?.noteDispatchActivity();
       if (unconfirmed) executionRecovery.wake(true);
@@ -1300,6 +1310,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
     openReader: options.openReader, timeoutMs: Math.min(14_000, config.timeoutMs),
   });
 
+  registerPaRoutes(app,pa,request => {
+    if (remoteRequests.has(request.raw)) throw new RequestError(404,"未找到入口");
+    requireTrustedRead(request);
+    if (request.headers.origin && request.headers.origin !== "http://" + request.headers.host) {
+      throw new RequestError(403,"请求来源不受信任");
+    }
+  });
+
   app.get("/api/bootstrap", async request => {
     const now = Date.now();
     const queue = store.queueSummary();
@@ -1326,6 +1344,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
       return [{ id: project.id, tools: new Map(cachedEntries) }];
     });
     return {
+      ...(!remoteRequests.has(request.raw) && isLocalRequest(request)
+        ? paConfig.enabled ? { personalAgent: pa.info() }
+          : store.deletedPaChecks().length ? { personalAgent: { enabled: false, recoveryOnly: true } } : {}
+        : {}),
       ...(assistant ? { assistant: { id: assistant.id, kind: assistant.kind, name: assistant.name,
         ...projectAvailability(assistant, projects.platform) } } : {}),
       ...(projects.assistantConflict ? { assistantConflict: true } : {}),
@@ -2324,13 +2346,14 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const input = keepRunning ? { keepRunning: true, note } : { confirmedStopped: true, note };
       const target = executionConfirmationPath.replace(":id", encodeURIComponent(id));
       const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+      if (keepRunning && store.isPaOriginated(id)) throw new RequestError(409, "PA 派发须确认后台实际停止后才能释放会话");
       const prior = store.commandReplay(actor, requestId, target, input);
       if (prior) return reply.code(prior.status).send(prior.body);
       const execution = store.checkedExecutions(id)[0];
       if (!execution) throw new RequestError(409, "派发当前不在待核对状态");
       if (keepRunning && !store.hasDeliveredResult(id)) throw new RequestError(409, "只有已交付的派发可以保留后台进程");
       const receipt = await executionRecovery.confirmStopped(execution, () => write(request, target, input, () => {
-        const result = store.finishCheckedExecution(execution, note);
+        const result = store.finishCheckedExecution(execution, note, keepRunning);
         if (!result) throw new RequestError(409, "待核对派发状态已变化，请刷新");
         return { status: 200, body: result };
       }), keepRunning).catch(error => {
@@ -2705,6 +2728,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         if (!closing) await memoryWriter?.start({ dream: Boolean(memory) });
       }
       if (!closing) {
+        pa.start();
         recovered = true;
         candidateSweep = setInterval(() => {
           void retryBusy(() => { if (!closing) store.pruneMaterialCandidates(); }).catch(error => {
@@ -2731,6 +2755,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
     dispatch.abort();
+    await pa.close();
     await readers.closeAll();
     void closeRemote();
     await memoryWriter?.close();

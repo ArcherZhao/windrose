@@ -45,7 +45,7 @@ export function workspaceView(gateway = false) {
   if (query.get("new") === "choose" || (gateway && location.pathname === "/" &&
     ["new", "tools", "memory", "import"].some(key => query.has(key)))) return "choose";
   if (gateway && location.pathname === "/") return "overview";
-  return ["task", "tools", "memory", "history", "new", "import"].some(key => query.has(key)) ? "workstation" : "overview";
+  return ["task", "tools", "memory", "pa", "history", "new", "import"].some(key => query.has(key)) ? "workstation" : "overview";
 }
 
 export function followLink(event, action) {

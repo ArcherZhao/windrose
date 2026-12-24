@@ -11,7 +11,7 @@ import { createApp } from "./main.ts";
 const projectId = "@windrose-assistant";
 const readPath = "/api/sessions/read";
 
-async function fixture(t: TestContext, readGate?: Promise<void>) {
+async function fixture(t: TestContext, readGate?: Promise<void>, missingModel = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "windrose-assistant-fork-")));
   const databasePath = join(root, "main.sqlite");
   const ordinaryCwd = join(root, "ordinary");
@@ -21,7 +21,8 @@ async function fixture(t: TestContext, readGate?: Promise<void>) {
   let closed = 0;
   const app = createApp({
     port: 0, timeoutMs: 5000, databasePath, pushNotifications: false,
-    projects: [{ id: "ordinary", name: "普通项目", cwd: ordinaryCwd }],
+    ...(missingModel ? { personalAgent: {enabled:true, model:""} } : {}),
+    projects: missingModel ? [] : [{ id: "ordinary", name: "普通项目", cwd: ordinaryCwd }],
     tools: ["one", "two"].map(id => ({ id, name: id, command: process.execPath, args: [] })),
     memory: { enabled: false },
   }, {
@@ -98,8 +99,9 @@ async function fixture(t: TestContext, readGate?: Promise<void>) {
   return { request, detail, deliver, wait, ready, databasePath, counts: () => ({ opened, closed }) };
 }
 
-test("助理只允许本任务已交付会话补查分叉点，返回游标后关闭读取器", async t => {
-  const service = await fixture(t);
+for (const missingModel of [false,true]) test(
+  (missingModel ? "A1 零项目且 PA 缺少模型，" : "") + "助理只允许本任务已交付会话补查分叉点，返回游标后关闭读取器", async t => {
+  const service = await fixture(t, undefined, missingModel);
   const source = await service.deliver();
   const response = await service.request(readPath, source);
   assert.equal(response.status, 200, await response.clone().text());

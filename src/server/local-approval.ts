@@ -1,3 +1,4 @@
+import { filterPrivateEnvironment } from "../tools/tool-environment.ts";
 import { execFile } from "node:child_process";
 import { randomBytes, randomInt, randomUUID } from "node:crypto";
 
@@ -163,7 +164,7 @@ const dialogTitle = "Windrose 本机审批";
 // both (ps, /proc). It is written to the dialog process's stdin instead.
 function run(command: string, args: string[], signal: AbortSignal, input: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>(resolve => {
-    const child = execFile(command, args, { signal }, (error, stdout, stderr) => {
+    const child = execFile(command, args, { signal, env: filterPrivateEnvironment() }, (error, stdout, stderr) => {
       const failure = error as (NodeJS.ErrnoException & { code?: string | number }) | null;
       resolve({
         code: failure ? (typeof failure.code === "number" ? failure.code : null) : 0,

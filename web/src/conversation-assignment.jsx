@@ -183,6 +183,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           </MessageFooter>
         </>}
         {item.resolution && <p className="muted">核对备注 {item.resolution}</p>}
+        {["background_retained", "legacy_unverified"].includes(item.settlementKind) &&
+          <p className="muted">会话已释放，后台进程是否结束仍未核实。</p>}
         {item.cancelledAt && <p className="muted assignment-options">未执行</p>}
         {item.state === "queued" && <MessageFooter className="actions px-0">
           <span className="muted assignment-options">{queueBlocker?.reason ?? "等待调度"}。</span>
@@ -238,7 +240,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
                 label="停止旧执行" onStop={() => onStop(item.assignmentId, taskId, "停止旧执行")} />}
               {onConfirmStopped && <button type="button" className="quiet" disabled={busy || cancelDisabled}
                 onClick={() => onConfirmStopped(item.assignmentId, taskId)}>在本机确认已停止</button>}
-              {item.result && onReleaseLingering && <button type="button" className="quiet" disabled={busy || cancelDisabled}
+              {item.result && item.paOriginated && <p className="muted">PA 派发须确认后台进程已停止后释放会话。</p>}
+              {item.result && !item.paOriginated && onReleaseLingering && <button type="button" className="quiet" disabled={busy || cancelDisabled}
                 onClick={() => onReleaseLingering(item.assignmentId, taskId)}>保留后台进程并释放会话</button>}
               {!item.review && !item.result && <button type="button" className="quiet" disabled={busy}
                 onClick={() => onRestoreFailed(item)}>取回派发草稿</button>}

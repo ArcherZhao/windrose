@@ -1,3 +1,4 @@
+import { processProbeEnvironment } from "./tool-environment.ts";
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { isDeepStrictEqual, promisify } from "node:util";
@@ -427,7 +428,7 @@ async function runManagedProcesses(tokens: readonly string[], executions: readon
   const reader = await processReader();
   checkDeadline();
   const { stdout } = await listProcesses("/bin/ps", ["-axo", listingColumns], {
-    timeout: Math.max(1, Math.ceil(Math.min(1500, deadline - performance.now()))), signal, maxBuffer: 1024 * 1024,
+    timeout: Math.max(1, Math.ceil(Math.min(1500, deadline - performance.now()))), signal, maxBuffer: 1024 * 1024, env: processProbeEnvironment(),
   });
   // A completed census is positive evidence even when the identity phase times out.
   // Never discard its old parent/group relationships after a native read.

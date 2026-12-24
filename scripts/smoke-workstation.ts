@@ -8,6 +8,7 @@ import { parseArgs } from "node:util";
 import { crc32, deflateSync } from "node:zlib";
 import { createApp, loadConfig } from "../src/server/main.ts";
 import { runTool, toolLaunchIdentity, UnconfirmedExitError } from "../src/tools/adapter.ts";
+import { readPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
 type Receipt = { taskId: string; assignmentId: string };
 type Assignment = {
@@ -36,6 +37,7 @@ if (positionals.length > 1 || (singleTool && !availableTools.includes(singleTool
 
 // Reuse local tool registration when supplied, but always isolate the workspace and database.
 const configured = loadConfig(process.env.WINDROSE_CONFIG ?? "windrose.example.json");
+if (process.env.WINDROSE_CONFIG === undefined) readPaPrivateEnvironment();
 const toolIds = singleTool ? [singleTool] : ["codex", "hermes"];
 const tools = toolIds.map(id => {
   const entry = configured.tools.find(tool => tool.id === id);
@@ -52,6 +54,7 @@ const config = {
   port: 0,
   databasePath: join(directory, "smoke.sqlite"),
   memory: { enabled: false },
+  personalAgent: { enabled: false, apiKeyEnv: configured.personalAgent?.apiKeyEnv },
   projects: [{ id: "smoke", name: "临时验收项目", cwd: directory }],
   timeoutMs: 90_000,
   tools,

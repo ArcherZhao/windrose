@@ -1,3 +1,4 @@
+import { filterPrivateEnvironment } from "../tools/tool-environment.ts";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
@@ -35,7 +36,7 @@ export type WorktreeFingerprint = RootFingerprint & { roots?: ReadonlyMap<string
 function git(cwd: string, args: string[], limit: number, config: string[] = [], deadline = Infinity): Promise<GitOutput> {
   const timeout = Math.min(gitTimeoutMs, deadline - Date.now());
   if (timeout <= 0) return Promise.resolve({ bytes: Buffer.alloc(0), truncated: false, succeeded: false });
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+  const env = Object.fromEntries(Object.entries(filterPrivateEnvironment()).filter(([key]) => !key.startsWith("GIT_")));
   return new Promise(resolveOutput => {
     const child = spawn("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
       "-c", "core.untrackedCache=false", "-c", "core.preloadIndex=false", ...config, "-C", cwd, ...args], {

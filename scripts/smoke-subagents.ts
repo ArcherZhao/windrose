@@ -164,6 +164,7 @@ async function smoke(entry: ServiceConfig["tools"][number], mode: "auto" | 1) {
   }
   const { start, close, http, markUncertainExit, cleanup } = createSmokeWorkstation(directory, traced, mode, {
     projectName: "子 Agent 临时验收", httpTimeoutMs: 30_000, bindWorkstation: true,
+    paApiKeyEnv: configured.personalAgent?.apiKeyEnv,
   });
   const seen = new Map<string, Child>();
   const transitions = new Map<string, string[]>();

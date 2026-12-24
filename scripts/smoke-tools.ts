@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { standaloneWorkspace } from "../src/tools/tool-workspace.ts";
 import { runTool } from "../src/tools/adapter.ts";
+import { readPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
+readPaPrivateEnvironment();
 const cwd = await mkdtemp(join(tmpdir(), "windrose-smoke-"));
 const toolOptions = () => ({ cwd, workspace: standaloneWorkspace(cwd), timeoutMs: 90_000 });
 let retainDirectory = false;

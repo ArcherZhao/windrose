@@ -49,7 +49,7 @@ for (const toolId of tools) {
     ? `Use the Bash tool exactly once with run_in_background set to true to run: ${command}. Do not wait for it. Reply with the single word OK and end your turn. If you are later notified that it finished, reply with the single word FINISHED.`
     : `Start the shell command \`${command}\` so that it keeps running in the background after your turn ends (start it with a short yield so the command session stays alive; do not use nohup, setsid, & or disown). Do not wait for it. Reply with the single word OK and end your turn.`;
   const workstation = createSmokeWorkstation(directory, { ...entry, defaultMode: modes[toolId] }, "auto",
-    { projectName: "后台工作临时验收", httpTimeoutMs: 30_000 });
+    { projectName: "后台工作临时验收", httpTimeoutMs: 30_000, paApiKeyEnv: configured.personalAgent?.apiKeyEnv });
   const observation: Record<string, unknown> = { tool: toolId, foreground: values.foreground };
   const started = performance.now();
   try {

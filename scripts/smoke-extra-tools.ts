@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { standaloneWorkspace } from "../src/tools/tool-workspace.ts";
 import { runTool } from "../src/tools/adapter.ts";
+import { readPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
 const tools = {
   deepseek: {
@@ -24,6 +25,7 @@ if (process.argv.length !== 3 || (name !== "deepseek" && name !== "antigravity")
 }
 
 const tool = tools[name];
+readPaPrivateEnvironment();
 const command = tool.command.includes("/") ? resolve(tool.command) : tool.command;
 const cwd = await mkdtemp(join(tmpdir(), "windrose-tool-smoke-"));
 let retainDirectory = false;

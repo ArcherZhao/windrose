@@ -46,7 +46,7 @@ import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, vali
 import { decodeSessionCursor } from "./session-list-cursor.ts";
 import { ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
 import { requireWorkspace, spawnTool, type CheckSessionDirectories, type SessionWorkspaceBinding, type ToolWorkspace } from "./tool-workspace.ts";
-import { toolEnvironment } from "./tool-environment.ts";
+import { processProbeEnvironment, toolEnvironment } from "./tool-environment.ts";
 import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, rootAndGroupAbsent, sameManagedProcess,
   stopCleanupBudgetMs, stopGraceMs, supportsManagedProcessIdentity, type ManagedProcess, type ManagedSnapshot } from "./managed-execution.ts";
 import { createStopAttempt } from "./stop-attempt.ts";
@@ -162,9 +162,12 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   collectDiffs?: boolean;
   approvalPolicy?: ApprovalPolicy;
   onSession?(sessionId: string): void;
+  onSessionRewound?(): void;
   onReady?(): void;
   assignmentId?: string;
   onProtocol?(version: 1 | 2): void;
+  onConfirmedSessionMode?(mode: string | undefined): void;
+  beforePromptWrite?(): void;
   onPromptAttempt?(cwd?: string, sessionId?: string): void;
   onPromptAccepted?(messageId: string): void;
   onPromptRejected?(code: number, message: string): void;
@@ -305,6 +308,7 @@ async function detachedDescendants(pid: number): Promise<number[]> {
   const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid=,ppid=,pgid="], {
     timeout: 1_000,
     maxBuffer: 1024 * 1024,
+    env: processProbeEnvironment(),
   });
   const descendants = new Map<number, { pid: number; group: number }[]>();
   const knownRelated = new Set([pid]);
@@ -441,7 +445,7 @@ type AgentClientCapabilities = Record<string, unknown>;
 
 type AgentOptions = ProcessOptions & Pick<ToolOptions,
   "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
-  "assignmentId" | "onProtocol" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
+  "assignmentId" | "onProtocol" | "beforePromptWrite" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
   "onPromptTerminal" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
   clientCapabilities?: AgentClientCapabilities;
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
@@ -768,12 +772,26 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
         },
       }))
       : stream.readable;
-    const writable = onPromptSent || handshake ? new WritableStream<AnyMessage>({
+    const writable = onPromptSent || options.beforePromptWrite || handshake ? new WritableStream<AnyMessage>({
       async write(message) {
         handshake?.outgoing(message);
         const isTurnPrompt = promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
         const writer = stream.writable.getWriter();
         try {
+          // The SDK queues transport writes. Revalidate after that wait, at
+          // the actual transport boundary, before a PA instruction is emitted.
+          if (isTurnPrompt && options.beforePromptWrite) {
+            try {
+              if (signal?.aborted || gracefulStopSignal?.aborted || execution.finishing) {
+                throw new ToolAbortError("工具执行已中止");
+              }
+              workspace.check();
+              options.beforePromptWrite();
+            } catch (error) {
+              execution.promptAttempted = false;
+              throw error;
+            }
+          }
           await writer.write(message);
           if (isTurnPrompt && !execution.finishing) onPromptSent?.();
         } finally {
@@ -1552,7 +1570,9 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       return;
     }
     if (update.sessionUpdate === "replay_complete") { replayCompleted.add(sessionId); return; }
+    const historicalUpdate = historical || (replaying && !replayCompleted.has(sessionId));
     if (sessionId === activeSessionId && update.sessionUpdate === "session_rewound") {
+      if (!historicalUpdate) options.onSessionRewound?.();
       if (typeof update.cursorId === "string") {
         const revoked = forkPoints?.rewind(update.cursorId) ?? [update.cursorId];
         for (const id of revoked) options.onForkCursorRevoked?.(sessionId, id);
@@ -1573,7 +1593,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         }
       }
     }
-    subagents?.observe(sessionId, update, historical || (replaying && !replayCompleted.has(sessionId)));
+    subagents?.observe(sessionId, update, historicalUpdate);
   };
   const bufferedMetadata: { sessionId: string; update: Record<string, unknown> }[] = [];
   const deliverSessionMetadata = (update: Record<string, unknown>) => {
@@ -1756,6 +1776,11 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         const isHermes = execution.agentName === "hermes-agent" || (!execution.agentName && options.toolId === "hermes");
         expectedMode = isHermes && sessionModeSelector(setup)?.id === "edit_approval_policy"
           ? (hermesModeToPolicyValue(rawValue) ?? rawValue) : rawValue;
+        if (options.onConfirmedSessionMode && !sessionModeSelector(setup) && actual.mode !== expectedMode) {
+          // Legacy session/set_mode acknowledgements do not return the actual
+          // mode. PA cannot rely on a synthesized successful mode switch.
+          throw new ToolFailure("工具无法核实切换后的权限模式，请在工具侧确认后重新预览。", false, "configuring_session");
+        }
         setup = await setSessionMode(agent, setup, execution, expectedMode, beforeSettingsChange);
         actual = observeSettings(setup);
         if (execution.finishing) throw new ToolFailure("工具启动已结束");
@@ -1796,6 +1821,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         }
       }
     }
+    options.onConfirmedSessionMode?.(actual.mode === expectedMode ? requested?.sessionOptions?.mode ?? actual.mode : actual.mode);
     const blocks: ContentBlock[] = fileReferences
       ? fileReferencePromptBlocks(options.cwd, referenceSessionRoot, options.prompt, fileReferences)
       : [{ type: "text", text: options.prompt }];
@@ -2049,7 +2075,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       ...(sessionIdIsValid(session.sessionId) && (capabilities.sessionCapabilities?.resume || capabilities.loadSession) ? { sessionId: session.sessionId } : {}),
       ...resultEvidence, ...resultCandidates, ...messageBoundaries, ...cursorResult,
       ...(points ? { forkPoints: points } : {}) };
-    if (subagents && (subagents.hasWork() || options.signal?.aborted) && options.onParentDelivered) {
+    if (subagents && (subagents.hasWork() || subagents.hadBackgroundWork() || options.signal?.aborted) && options.onParentDelivered) {
       execution.readerReady();
       const parentTelemetry = Object.keys(telemetry).length ? structuredClone(telemetry) : undefined;
       const persisted = Promise.resolve(options.onParentDelivered(delivered, parentTelemetry));

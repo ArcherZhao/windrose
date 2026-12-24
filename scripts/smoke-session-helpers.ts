@@ -19,16 +19,18 @@ export function createSmokeWorkstation(
   directory: string,
   entry: ServiceConfig["tools"][number],
   mode: "auto" | 1,
-  { projectName, httpTimeoutMs, bindWorkstation = false }: {
+  { projectName, httpTimeoutMs, bindWorkstation = false, paApiKeyEnv }: {
     projectName: string;
     httpTimeoutMs: number;
     bindWorkstation?: boolean;
+    paApiKeyEnv?: string;
   },
 ) {
   const config: ServiceConfig = {
     port: 0,
     databasePath: join(directory, "smoke.sqlite"),
     memory: { enabled: false },
+    personalAgent: { enabled: false, apiKeyEnv: paApiKeyEnv },
     timeoutMs: 90_000,
     projects: [{ id: "smoke", name: projectName, cwd: directory }],
     tools: [{ ...entry, acpVersion: mode }],

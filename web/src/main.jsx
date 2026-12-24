@@ -82,7 +82,7 @@ function launchUrl(value) {
   if (task !== null && !uuidPattern.test(task)) return null;
   if (url.hash && !/^#(?:result|assignment)-[a-zA-Z0-9-]+$/.test(url.hash)) return null;
   if (approval?.invalid) return null;
-  if ([...url.searchParams.keys()].some(key => !["task", "tools", "history", "new", "import", "approval", "assignment", "workstation"].includes(key))) return null;
+  if ([...url.searchParams.keys()].some(key => !["task", "tools", "pa", "history", "new", "import", "approval", "assignment", "workstation"].includes(key))) return null;
   if (approval) {
     url.searchParams.set("assignment", approval.assignmentId);
     url.hash = `assignment-${approval.assignmentId}`;

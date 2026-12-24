@@ -647,12 +647,17 @@ for await(const line of createInterface({input:process.stdin})) {
  if(method==="initialize") send({id,result:{protocolVersion:2,info:{name:"fake",version:"1"},capabilities:{session:{}}}});
  else if(method==="session/new") {state("idle"); send({id,result:{sessionId:"parent"}});}
  else if(method==="session/prompt") {
-  send({id,result:{messageId:"u"}});state("running");update({sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
+  if(mode!=="clear-before-response") send({id,result:{messageId:"u"}});
+  state("running");update({sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
   chunk("answer","parent reply");
-  state("idle","end_turn",[{type:"terminal",terminalId:"t1"}]);
-  if(mode!=="finish") continue;
-  await later(300);
+  state("idle","end_turn",mode==="none" ? [] : [{type:"terminal",terminalId:"t1"}]);
+  if(mode!=="finish" && mode!=="clear-before-response") continue;
+  if(mode==="finish") await later(300);
   state("idle",undefined,[]);
+  if(mode==="clear-before-response") {
+    await later(15);
+    send({id,result:{messageId:"u"}});
+  }
   await later(100);
   state("running");
   chunk("followup","FINISHED");
@@ -677,6 +682,32 @@ test("ACP v2 交付后保留后台终端，结束后收取后续轮再收尾", a
   assert.equal(snapshots[0].text, "FINISHED");
   assert.equal(snapshots[0].state, "idle");
 });
+
+for (const mode of ["clear-before-response", "none"]) {
+  test(`ACP v2 ${mode === "none" ? "无后台活动时直接交付" : "后台在插入响应前清空仍收取后续报告"}`, async () => {
+    const counts: number[] = [];
+    let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
+    let earlyDelivery = false;
+    const result = await runTool({
+      acpVersion: 2, command: process.execPath, args: ["--input-type=module", "-e", backgroundScript, mode],
+    }, {
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs: 3000,
+      prompt: "q", unlimitedExecution: true, backgroundGraceMs: 350,
+      onSubagents: value => { snapshots = value; },
+      onBackgroundWork: count => counts.push(count),
+      onParentDelivered(value) { earlyDelivery = true; assert.equal(value.text, "parent reply"); },
+    });
+    assert.equal(result.text, "parent reply");
+    if (mode === "none") {
+      assert.deepEqual(counts, []);
+      assert.equal(earlyDelivery, false);
+    } else {
+      assert.deepEqual(counts, [1, 0]);
+      assert.equal(earlyDelivery, true);
+      assert.equal(snapshots.find(item => item.sessionId === "parent")?.text, "FINISHED");
+    }
+  });
+}
 
 test("ACP v2 后台等待中收到停止信号立即收尾", async () => {
   const stop = new AbortController();

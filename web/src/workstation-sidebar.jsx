@@ -4,6 +4,7 @@ import Brain from "lucide-react/icons/brain";
 import FolderOpen from "lucide-react/icons/folder-open";
 import History from "lucide-react/icons/history";
 import LayoutDashboard from "lucide-react/icons/layout-dashboard";
+import MessageCircle from "lucide-react/icons/message-circle";
 import Plus from "lucide-react/icons/plus";
 import Wrench from "lucide-react/icons/wrench";
 import { shortcutLabel, shortcuts } from "./keyboard-shortcuts.js";
@@ -124,14 +125,14 @@ function RemoteWorkstations({ directory, load, onSwitch, active }) {
   </details>;
 }
 
-export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
+export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentPage, onOpenPersonalAgent, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
   onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const taskSearch = useSidebarTaskSearch();
-  const { newTaskLink, taskLink, toolsLink, memoryLink } = workstation;
+  const { newTaskLink, taskLink, toolsLink, memoryLink, personalAgentLink } = workstation;
   const [openArchiveTask, setOpenArchiveTask] = useState(null);
   const [workstationOpen, setWorkstationOpen] = useState(Boolean(queueOpen));
   const panelVisible = useSidebarVisible(open) && workstationOpen;
@@ -190,9 +191,13 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, onOpenMemory, 
       <div className="sidebar-actions">
         <a ref={newTaskLinkRef} href={newTaskHref} className="new-task-button" aria-keyshortcuts={newTaskKeyshortcuts}
           onClick={event => followLink(event, () => onNewTask())}
-          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage ? "page" : undefined}>
+          aria-current={!overviewActive && !taskId && !toolsPage && !memoryPage && !personalAgentPage ? "page" : undefined}>
           <Plus size={16} aria-hidden="true" />新任务<kbd aria-hidden="true">{shortcutLabel(shortcuts.newTask)}</kbd>
         </a>
+        {onOpenPersonalAgent && <a href={personalAgentLink} className="tools-nav"
+          aria-current={personalAgentPage ? "page" : undefined} onClick={event => followLink(event, onOpenPersonalAgent)}>
+          <MessageCircle size={16} aria-hidden="true" />交给 PA
+        </a>}
         {commandMenuTrigger}
         <a href={overviewLink} className="tools-nav" aria-current={overviewActive ? "page" : undefined}
           onClick={event => followLink(event, onOpenOverview)}>
