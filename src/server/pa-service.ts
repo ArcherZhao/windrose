@@ -16,7 +16,10 @@ export class PersonalAgent extends PaDispatch {
   timer?: NodeJS.Timeout;
   closed = false;
   constructor(host: PaHost, config: PaConfig) {
-    super(host, digest([host.store.memoryIdentity().workstationUuid, config.provider, config.baseUrl, config.model]));
+    // Both providers send the same Chat Completions request, so the provider label
+    // does not change who receives material. Keep the original literal so existing
+    // recipients (and their grants) survive switching between the two spellings.
+    super(host, digest([host.store.memoryIdentity().workstationUuid, "openai-compatible", config.baseUrl, config.model]));
     this.config = config;
   }
   info() {

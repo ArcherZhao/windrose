@@ -502,3 +502,20 @@ test("V2.5 A29 直达答复只定位归属，派发进度由委托卡实时展�
   assert.equal(after.events.at(-1)!.text, before.events.at(-1)!.text);
   assert.equal(pa.claim(true), undefined);
 });
+
+test("provider 在 openai 与 openai-compatible 间切换时模型接收方不变，已有授权保留", (t) => {
+  const store = new Store(":memory:", false);
+  t.after(() => store.close());
+  const config = { port: 0, databasePath: ":memory:", timeoutMs: 1000, projects: [], tools: [tool] };
+  const make = (personalAgent: Parameters<typeof readPaConfig>[0]) =>
+    new PersonalAgent(
+      { store, config, projects: new ProjectCatalog([], store), schedule: () => {}, requireTool: () => tool, approvalEnabled: () => false },
+      readPaConfig(personalAgent),
+    );
+  const shared = { enabled: true, baseUrl: "https://api.openai.com/v1", model: "gpt-x", apiKeyEnv: "TEST_PA_NO_KEY" };
+  const compatible = make({ ...shared, provider: "openai-compatible" });
+  const openai = make({ ...shared, provider: "openai" });
+  assert.equal(openai.recipient, compatible.recipient);
+  assert.equal(make({ provider: "openai", model: "gpt-x", apiKeyEnv: "TEST_PA_NO_KEY" }).recipient, compatible.recipient);
+  assert.notEqual(make({ ...shared, model: "gpt-y" }).recipient, compatible.recipient);
+});
