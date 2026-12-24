@@ -66,6 +66,12 @@ function createResultSelectionStore(viewport) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
+    // The selection as it is now, for a context menu opened before the next frame publishes it.
+    liveSelection() {
+      const live = readResultSelection(viewport.current);
+      if (live) publish(live);
+      return live;
+    },
     selectionFor(id) {
       const live = readResultSelection(viewport.current);
       if (live) publish(live);

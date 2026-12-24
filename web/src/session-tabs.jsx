@@ -2,6 +2,7 @@ import React, { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Popover } from "@base-ui/react/popover";
 import Send from "lucide-react/icons/send";
 import { ToolIcon } from "./tool-icon.jsx";
+import { copyToClipboard, openContextMenu } from "./context-menu.jsx";
 import { collaborationActionLabel, collaborationFeedback, groupStatus, stateText } from "./collaboration.js";
 
 const relationLabels = { handoff: "交接自", fork: "分叉自", revision: "修订自", review: "审稿自" };
@@ -47,7 +48,7 @@ function Details({ projection, group, status }) {
 
 // A row of the task's sessions above the conversation. Tool and status are icons;
 // the rest is in a hover (pointer) or long-press (touch) detail.
-export function SessionTabs({ projection, feedbackStore, taskId, selectedId, targetSession, onSelect, onContinue }) {
+export function SessionTabs({ projection, feedbackStore, taskId, selectedId, targetSession, onSelect, onView, onContinue }) {
   const feedback = useFeedback(projection, feedbackStore, taskId);
   const { groups } = projection;
   const current = projection.groupFor(selectedId) ?? groups.at(-1);
@@ -126,6 +127,23 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
     document.getElementById(sessionTabId(groups[next]))?.focus();
   }
 
+  function tabMenu(group, tab) {
+    const { session } = group;
+    return [
+      [
+        { key: "select", label: session ? "切换到此会话" : "查看待确认派发", onSelect: () => onSelect(group, tab.id) },
+        session && onView && { key: "view", label: "仅查看，不切换发送目标", onSelect: () => onView(group, tab.id) },
+        session?.resumable && onContinue && session !== targetSession &&
+          { key: "continue", label: `继续${session.name}`, onSelect: () => onContinue(session) },
+      ],
+      [
+        session?.sessionId && { key: "copy-id", label: "复制会话 ID",
+          onSelect: () => void copyToClipboard(session.sessionId, "已复制会话 ID。") },
+        { key: "details", label: "查看会话详情", onSelect: () => setDetail({ key: group.key, anchor: tab }) },
+      ],
+    ];
+  }
+
   const detailGroup = detail && groups.find(group => group.key === detail.key);
   const readingSession = current.session;
   const canContinue = onContinue && readingSession?.resumable && readingSession !== targetSession;
@@ -166,7 +184,13 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
             }}
             onPointerUp={event => event.pointerType === "touch" && clearTimeout(timer.current)}
             onPointerCancel={() => clearTimeout(timer.current)}
-            onContextMenu={event => event.preventDefault()}
+            onContextMenu={event => {
+              if (event.shiftKey) return;
+              const tab = event.currentTarget;
+              // Touch keeps the long-press detail and the system menu stays suppressed.
+              if (openContextMenu(event, () => tabMenu(group, tab), { touch: false, label: "会话操作" })) close();
+              else event.preventDefault();
+            }}
             onClick={event => {
               const afterLongPress = pressed.current;
               pressed.current = false;

@@ -3,6 +3,7 @@ import Plus from "lucide-react/icons/plus";
 import React from "react";
 import { TaskListRow } from "./task-list-row.jsx";
 import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
+import { ProjectGroupHeading } from "./project-group-heading.jsx";
 import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { followLink, matchesSidebarTask, taskDisplayTitle, TaskStatusIndicator, useSidebarTaskSearch } from "./workspace-navigation.jsx";
 
@@ -10,13 +11,14 @@ export const sidebarRecentTasks = snapshot => ["attention", "active", "delivered
 
 function OverviewSidebarRow({
   workstation, item, statusPending, title, taskTitle, anchor, href, pinId, pinned, archiveUuid, archiveBusy, archiveOpen,
-  onOpenTask, onArchive, onArchiveOpenChange, onTogglePin,
+  onOpenTask, onArchive, onArchiveOpenChange, onTogglePin, taskMenu, newTask,
 }) {
   return <TaskListRow title={title} pinId={pinId} pinned={pinned}
     canArchive={statusPending ? undefined : item.canArchive} busy={archiveBusy} open={archiveOpen}
     onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
     onOpenChange={expanded => onArchiveOpenChange("sidebar", workstation.key, archiveUuid, item.taskId, expanded)}
     onTogglePin={event => onTogglePin(workstation.key, item.taskId, event)}
+    menu={overviewRowMenu({ workstation, item, statusPending, taskTitle, archiveUuid, archiveBusy, taskMenu, newTask })}
     href={href}
     onNavigate={event => followLink(event, () => onOpenTask(workstation.key, item.taskId, anchor, null, statusPending ? undefined : item))}>
     <span className="task-link-title">{taskTitle}</span>
@@ -25,8 +27,22 @@ function OverviewSidebarRow({
   </TaskListRow>;
 }
 
+// Rename and delete for an overview row or card; both need the workstation's identity.
+export function overviewRowMenu({ workstation, item, statusPending, taskTitle, archiveUuid, archiveBusy, taskMenu, newTask }) {
+  if (!taskMenu) return newTask ? { newTask } : undefined;
+  const blocked = !statusPending && item.canArchive === false;
+  return {
+    newTask,
+    rename: archiveUuid && !item.pinnedSummaryStale && taskMenu.canRename(workstation.key) ? {
+      title: taskTitle, savedTitle: item.title ?? null, disabled: archiveBusy,
+      save: (title, expectedTitle) => taskMenu.rename(workstation, item, archiveUuid, title, expectedTitle),
+    } : undefined,
+    remove: archiveUuid ? { blocked, disabled: archiveBusy || blocked, run: () => taskMenu.remove(workstation, item, archiveUuid) } : undefined,
+  };
+}
+
 export function OverviewTaskNavigation({ workstations, snapshots, displaySnapshots, pinnedSummaries, getLifecycleFacts, taskHref, onOpenTask, onNewTask,
-  archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin }) {
+  archiveState, onArchive, onArchiveOpenChange, taskPins, onTogglePin, taskMenu }) {
   const taskSearch = useSidebarTaskSearch();
   const pinnedRows = new Map();
   const groups = workstations.map(workstation => {
@@ -64,7 +80,9 @@ export function OverviewTaskNavigation({ workstations, snapshots, displaySnapsho
       const label = pin.pinned ? `${taskTitle} · ${project} · ${workstation.name}` : taskTitle;
       const title = stale ? `${label} · 状态待刷新` : label;
       const row = <OverviewSidebarRow key={pin.pinId} pinId={pin.pinId} pinned={pin.pinned}
-        {...{ workstation, item, statusPending, title, taskTitle, anchor, onOpenTask, onArchive, onArchiveOpenChange, onTogglePin }}
+        {...{ workstation, item, statusPending, title, taskTitle, anchor, onOpenTask, onArchive, onArchiveOpenChange, onTogglePin, taskMenu }}
+        newTask={onNewTask && { label: `在「${project}」新建任务`,
+          run: () => onNewTask(workstation.key, item.projectId, item.projectId === assistant?.id ? "assistant" : undefined) }}
         {...archiveState("sidebar", workstation, item, snapshot.workstationUuid)}
         href={taskHref(workstation.key, item.taskId, anchor)} />;
       if (pin.pinned) pinnedRows.set(pin.pinId, row);
@@ -77,10 +95,11 @@ export function OverviewTaskNavigation({ workstations, snapshots, displaySnapsho
     return { hasTasks: [...projects.values()].some(project => project.rows.length > 0), content: <section key={workstation.key} className="sidebar-machine-group">
       <h2 className="sidebar-machine-heading">{workstation.name}</h2>
       {[...projects].map(([id, project]) => <section key={id} className="task-group">
-        <h3 className="group-heading">{project.name}
+        <ProjectGroupHeading as="h3"
+          newTask={onNewTask && (() => onNewTask(workstation.key, id, id === assistant?.id ? "assistant" : undefined))}>{project.name}
           {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${workstation.name}的${project.name}新建任务`}
             onClick={() => onNewTask?.(workstation.key, id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
-        </h3>
+        </ProjectGroupHeading>
         {project.rows}
       </section>)}
     </section> };

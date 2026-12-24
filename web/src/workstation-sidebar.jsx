@@ -13,6 +13,7 @@ import { RemotePairing } from "./remote-pairing.jsx";
 import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
 import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
+import { ProjectGroupHeading } from "./project-group-heading.jsx";
 import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
@@ -129,7 +130,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
-  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
+  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, onRenameTask, onDeleteTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const taskSearch = useSidebarTaskSearch();
   const { newTaskLink, taskLink, toolsLink, memoryLink, personalAgentLink } = workstation;
@@ -165,6 +166,14 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
       canArchive={statusPending ? undefined : entry.canArchive} busy={archiveBusy || stale}
       open={openArchiveTask === entry.taskId}
       onOpenChange={expanded => setOpenArchiveTask(expanded ? entry.taskId : null)}
+      menu={{
+        rename: onRenameTask && !stale ? { title: taskTitle, savedTitle: entry.title ?? null, disabled: archiveBusy,
+          save: (nextTitle, expectedTitle) => onRenameTask(entry, nextTitle, expectedTitle) } : undefined,
+        newTask: { label: `在「${project}」新建任务`,
+          run: () => onNewTask(entry.projectId, entry.projectId === assistant?.id ? "assistant" : undefined) },
+        remove: onDeleteTask && { blocked: !statusPending && entry.canArchive === false,
+          disabled: archiveBusy || stale || (!statusPending && entry.canArchive === false), run: () => onDeleteTask(entry) },
+      }}
       current={entry.taskId === taskId}>
       <span className="task-link-title">{taskTitle}</span>
       {tool && <small className="task-link-tool">{tool}</small>}
@@ -240,10 +249,12 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
           </p>}
           <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
           {[...groups].map(([id, rows]) => <section className="task-group" key={id}>
-            <h2 className="group-heading">{projectNames.get(id) ?? id} <small>· {targetLabel}</small>
+            <ProjectGroupHeading newTask={() => onNewTask(id, id === assistant?.id ? "assistant" : undefined)}
+              manage={onManageProjects && id !== assistant?.id ? () => onManageProjects(id) : undefined}>
+              {projectNames.get(id) ?? id} <small>· {targetLabel}</small>
               {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${projectNames.get(id) ?? id}新建任务`}
                 onClick={() => onNewTask(id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
-            </h2>
+            </ProjectGroupHeading>
             {rows}
           </section>)}
         </nav>}

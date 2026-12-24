@@ -8,6 +8,7 @@ import {
   overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage, reuseOverviewDisplaySnapshot,
 } from "./workspace-overview.js";
 import { TaskListRow } from "./task-list-row.jsx";
+import { overviewRowMenu } from "./overview-sidebar.jsx";
 import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import { taskDisplayTitle } from "./workspace-navigation.jsx";
 import "./workspace-overview.css";
@@ -323,7 +324,7 @@ function TaskLink({ workstation, item, anchor, query, approval, taskHref, open, 
 }
 
 function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, currentDay,
-  archiveUuid, archiveBusy, archiveOpen, onArchive, onArchiveOpenChange }) {
+  archiveUuid, archiveBusy, archiveOpen, onArchive, onArchiveOpenChange, taskMenu }) {
   const label = overviewStatusNames[item.state] ?? item.state;
   const anchor = item.resultId ? `#result-${item.resultId}` : `#assignment-${item.assignmentId}`;
   const blocker = staleAt ? null : queuedSessionBlocker(item);
@@ -346,7 +347,9 @@ function TaskCard({ workstation, item, queuedCount, staleAt, open, taskHref, cur
     <TaskListRow title={taskDisplayTitle(item)} taskLink={taskLink}
       canArchive={item.canArchive} busy={archiveBusy} open={archiveOpen}
       onArchive={archiveUuid ? () => onArchive(workstation, item, archiveUuid) : undefined}
-      onOpenChange={expanded => onArchiveOpenChange("card", workstation.key, archiveUuid, item.taskId, expanded)} />
+      onOpenChange={expanded => onArchiveOpenChange("card", workstation.key, archiveUuid, item.taskId, expanded)}
+      menu={{ href: taskHref?.(workstation.key, item.taskId, anchor),
+        ...overviewRowMenu({ workstation, item, taskTitle: taskDisplayTitle(item), archiveUuid, archiveBusy: archiveBusy || Boolean(staleAt), taskMenu }) }} />
     {blocker &&
       <div className="overview-blocker" data-state={blocker.state}>
         <TaskLink workstation={workstation} item={blocker} anchor={`#${blocker.anchor}`} {...{ open, taskHref }}>
@@ -532,6 +535,7 @@ function overviewScope(workstations, status, selected, active) {
 export function WorkspaceOverview({
   workstations, active, chooserActive, onOpenTask, onNewTask, searchFocus, directoryMessage, overviewRefreshes, historyQueue,
   selection, onSelectionChange, onReachabilityChange, onSnapshotsChange, taskHref, archiveState, onArchive, onArchiveOpenChange, lifecycleRevisions,
+  taskMenu,
 }) {
   const [readQueue] = useState(() => createOverviewReadQueue());
   const [offline, setOffline] = useState(null);
@@ -814,7 +818,7 @@ export function WorkspaceOverview({
               const staleAt = record?.state === "busy" ? record.snapshot.snapshotAt : undefined;
               return <TaskCard key={rowKey} {...row}
                 {...archiveState("card", row.workstation, row.item, record.snapshot.workstationUuid)}
-                {...{ open, taskHref, staleAt, currentDay, onArchive, onArchiveOpenChange }} />;
+                {...{ open, taskHref, staleAt, currentDay, onArchive, onArchiveOpenChange, taskMenu }} />;
             })}
           </ul>
           {(pageErrors[key] ?? []).filter(failed => scoped.some(machine => machine.key === failed.key))

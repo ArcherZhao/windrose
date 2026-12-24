@@ -1,4 +1,4 @@
-import React, { useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useId, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import Ellipsis from "lucide-react/icons/ellipsis";
 import { handoffSections, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { Button } from "./components/ui/button";
@@ -21,7 +21,7 @@ async function downloadHandoffMaterial(excerpt, sourceUrl) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, children }) {
+export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, actionsRef, children }) {
   const [exportRange, setExportRange] = useState(null);
   const trigger = useRef(null);
   const movingToEvidence = useRef(false);
@@ -62,6 +62,15 @@ export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvid
   }
 
   const canShare = typeof navigator.share === "function";
+  // The reply's context menu reuses these exports and the evidence panel.
+  useImperativeHandle(actionsRef, () => ({
+    canShare, busy: copying,
+    act: (action, range) => void act(action, range),
+    openEvidence: () => {
+      movingToEvidence.current = !evidenceOpen;
+      onOpenEvidence(trigger.current);
+    },
+  }));
   const menu = <DropdownMenu modal={false} onOpenChange={(open, { event }) => {
     if (open) {
       movingToEvidence.current = false;

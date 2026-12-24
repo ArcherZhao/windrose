@@ -1,5 +1,5 @@
 import { expectedWorkstationHeader } from "./memory-client.js";
-import { blocksDispatch, canRestoreCommand } from "./pending-commands.js";
+import { blocksDispatch, canRestoreCommand, taskTitlePath } from "./pending-commands.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 
 export const taskLifecyclePath = /^\/api\/tasks\/([^/]+)\/lifecycle$/;
@@ -24,18 +24,41 @@ export function validateTaskLifecycleReceipt(command, receipt) {
   }
 }
 
-export async function changeOverviewTaskLifecycle(client, workstationUuid, taskId, action, retryCommand) {
+export function validateTaskTitleReceipt(command, receipt) {
+  const taskId = taskTitlePath.exec(command.path)?.[1];
+  if (!taskId || receipt.taskId !== decodeURIComponent(taskId) || receipt.title !== command.input?.title) {
+    throw new Error("无法确认任务标题回执");
+  }
+}
+
+export function changeOverviewTaskLifecycle(client, workstationUuid, taskId, action, retryCommand) {
+  return writeOverviewTaskCommand(client, workstationUuid, {
+    path: `/api/tasks/${encodeURIComponent(taskId)}/lifecycle`, input: { action },
+    label: taskLifecycleActions[action].label, validate: validateTaskLifecycleReceipt,
+  }, retryCommand);
+}
+
+export function renameOverviewTask(client, workstationUuid, taskId, title, expectedTitle) {
+  return writeOverviewTaskCommand(client, workstationUuid, {
+    path: `/api/tasks/${encodeURIComponent(taskId)}/title`, input: { title, expectedTitle },
+    label: "保存任务标题", validate: validateTaskTitleReceipt,
+  });
+}
+
+const sameInput = (left, right) => JSON.stringify(left ?? null) === JSON.stringify(right ?? null);
+
+// A task write from the overview, kept as a pending command until its receipt is checked.
+async function writeOverviewTaskCommand(client, workstationUuid, { path, input, label, validate }, retryCommand) {
   const { api, workstation, pendingCommands, savePending, removePending, beginWrite, getBindingError } = client;
   const finish = beginWrite();
   if (!finish) throw new Error("工作机有操作正在提交，请稍后重试。");
   try {
     const bindingError = getBindingError();
     if (bindingError) throw bindingError;
-    const path = `/api/tasks/${encodeURIComponent(taskId)}/lifecycle`;
     const commands = pendingCommands();
     let command = retryCommand ?? commands.find(entry => entry.path === path && !canRestoreCommand(entry));
     if (command && (command.path !== path || !workstation.matchesTarget(command) ||
-        command.workstationUuid !== workstationUuid || command.input?.action !== action)) {
+        command.workstationUuid !== workstationUuid || !sameInput(command.input, input))) {
       throw new Error("同一任务有操作待核对，请先到目标工作机核对。");
     }
     if (!retryCommand && commands.some(entry => entry.key !== command?.key && blocksDispatch(entry))) {
@@ -44,7 +67,7 @@ export async function changeOverviewTaskLifecycle(client, workstationUuid, taskI
     const replay = Boolean(command);
     if (!command) {
       command = {
-        key: crypto.randomUUID(), path, input: { action }, label: taskLifecycleActions[action].label, workstationUuid,
+        key: crypto.randomUUID(), path, input, label, workstationUuid,
         ...(workstation.instanceId && { instanceId: workstation.instanceId }),
         ...(workstation.targetBinding && { targetBinding: workstation.targetBinding }),
       };
@@ -87,7 +110,7 @@ export async function changeOverviewTaskLifecycle(client, workstationUuid, taskI
           throw error;
         }
       }
-      validateTaskLifecycleReceipt(command, receipt);
+      validate(command, receipt);
       removePending(command.key);
       return receipt;
     } catch (error) {
