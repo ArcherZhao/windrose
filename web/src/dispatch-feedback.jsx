@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useEffectEvent, useRef, useState, useSyn
 import { backgroundOutcomeText, dispatchStageLabel, hasPendingTaskFeedback, isFollowup, pendingTaskActions, samePendingTaskFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
 import { createApprovalLookups } from "./approval-target.js";
 import { createFeedbackOperations, feedbackOperation, feedbackRequests, operationDeadline, parentNotificationFingerprint } from "./dispatch-feedback-operations.js";
+import { MarkdownMessage } from "./dispatch-messages.jsx";
 import "./dispatch-feedback.css";
 
 export function createDispatchFeedback() {
@@ -145,7 +146,11 @@ const localUnlockPath = "/api/local-approval/challenge";
 
 // Grants this page the right to answer tool approvals. The code is shown only in a system dialog
 // (or the service terminal), never returned to the page that started the request.
-function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
+export function LocalApprovalUnlock({
+  api, workstation, onUnlocked,
+  buttonLabel = "允许此页面处理审批",
+  unlockedLabel = "已授权，正在加载审批…",
+}) {
   // A challenge started before a reload, or before the reminder last unmounted, is resumed rather than lost.
   const [state, setState] = useState(() => {
     const saved = workstation.loadLocalApprovalChallenge();
@@ -201,7 +206,7 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
   }
 
   if (state.phase === "starting") return <span role="status">正在发起授权…</span>;
-  if (state.phase === "allowed") return <span role="status">已授权，正在加载审批…</span>;
+  if (state.phase === "allowed") return <span role="status">{unlockedLabel}</span>;
   if (state.phase === "code" || state.phase === "checking") return <form className="actions" onSubmit={submitCode}>
     <label>
       <span>填写系统确认框中的确认码。没有弹出确认框时，确认码显示在启动 Windrose 的终端里</span>
@@ -215,7 +220,7 @@ function LocalApprovalUnlock({ api, workstation, onUnlocked }) {
   </form>;
   return <>
     {state.error && <span role="status">{state.error}</span>}
-    <button type="button" className="quiet" onClick={() => void start()}>允许此页面处理审批</button>
+    <button type="button" className="quiet" onClick={() => void start()}>{buttonLabel}</button>
   </>;
 }
 
@@ -663,7 +668,8 @@ export function SubagentTree({ store, taskId, assignmentId, running, history, ap
 }
 
 // The root session's own turns after delivery, then how its background work ended.
-// The report after background work, such as test results, is what the operator waits for, so it starts open.
+// The report after background work, such as test results, is what the operator waits for:
+// it reads like the answer body, unfolded and typeset.
 export function FollowupWork({ store, taskId, assignmentId, running, history, background, api, workstationUuid, onUpdate }) {
   const { feedback, all } = useChildren(store, taskId, assignmentId, running, history);
   // A tool may flip the root state without writing anything. Hide such a finished, empty turn.
@@ -672,10 +678,8 @@ export function FollowupWork({ store, taskId, assignmentId, running, history, ba
   const outcome = backgroundOutcomeText(background);
   if (!followups.length && !outcome) return null;
   return <>
-    {followups.map(child => <details className="handoff-history" id={`followup-work-${assignmentId}-${child.childKey}`} open key={child.childKey}>
-      <summary>{child.title || "父会话后续工作"}</summary>
-      <SubagentBranch {...{ store, taskId, child, children: all, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />
-    </details>)}
+    {followups.map(child => <SubagentBranch key={child.childKey} followup
+      {...{ store, taskId, child, children: all, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />)}
     {outcome && <p className="muted" role="status">{outcome}</p>}
   </>;
 }
@@ -684,7 +688,7 @@ function controlRejected(error) {
   return error.fromApi && error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status);
 }
 
-function SubagentBranch({ store, taskId, child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate }) {
+function SubagentBranch({ store, taskId, child, children, running, assignmentId, feedback, api, workstationUuid, onUpdate, followup = false }) {
   const operation = useOperation(store, { taskId, assignmentId, kind: "cancel", childKey: child.childKey, generation: child.generation });
   const { attempt: pending, message } = operation.value;
   const labels = { running: "运行中", requires_action: "等待操作", idle: "已结束", unknown: "状态未知", disconnected: "已断开", cancelled: "已取消", completed: "已完成", failed: "失败" };
@@ -704,10 +708,13 @@ function SubagentBranch({ store, taskId, child, children, running, assignmentId,
             phase: rejected ? "rejected" : "unknown", attempt: rejected ? undefined : attempt }, attempt);
         }).finally(() => onUpdate?.());
   }
-  return <section className="subagent-branch" id={`subagent-${assignmentId}-${child.childKey}`} tabIndex={-1}>
-    <strong>{child.title || "子 Agent"}</strong> <span className="muted">{labels[child.state] ?? child.state}{child.stopReason ? ` · ${child.stopReason}` : ""}</span>
+  return <section className={followup ? "subagent-branch followup-work" : "subagent-branch"}
+    id={`subagent-${assignmentId}-${child.childKey}`} tabIndex={-1}>
+    <strong>{child.title || (followup ? "父会话后续工作" : "子 Agent")}</strong> <span className="muted">{labels[child.state] ?? child.state}{child.stopReason ? ` · ${child.stopReason}` : ""}</span>
     {child.description && <p>{child.description}</p>}
-    {child.text && <pre className="handoff-text">{child.text}</pre>}
+    {child.text && (followup
+      ? <MarkdownMessage partId={`followup-${child.childKey}`} text={child.text} streaming={active && running} />
+      : <pre className="handoff-text">{child.text}</pre>)}
     {child.truncated && <p className="muted" role="status">部分正文或工具活动已省略。</p>}
     {child.activities?.map((activity, i) => <p className="muted" key={i}>{activity.title ?? activity.kind} {activity.status}</p>)}
     {active && running && child.cancelSupported && <button type="button" className="quiet" disabled={!operation.allowed() || child.cancelling || child.cancelUnconfirmed || Boolean(pending)} onClick={cancel}>停止此子 Agent 的当前工作</button>}

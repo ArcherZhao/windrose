@@ -1,5 +1,5 @@
 import { formatExternalHandoffPrompt } from "../../src/handoff.ts";
-import React, { useContext } from "react";
+import React, { useContext, useState } from "react";
 import ArrowRight from "lucide-react/icons/arrow-right";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
@@ -24,6 +24,7 @@ import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 import { SessionTag } from "./session-menu.jsx";
 import { CollaborationBranches, CollaborationSources } from "./collaboration.jsx";
+import { reviewHandled } from "./collaboration.js";
 
 function matchIndex(text, query) {
   if (!query || typeof text !== "string") return -1;
@@ -56,7 +57,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, reviewIsAssistant, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
-  accountAlert, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
+  accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -85,12 +86,19 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
     {usage}
     {menu}
   </MessageFooter>;
+  // Decided once on mount: saving a verdict must not fold the text being read.
+  const [reviewOpen] = useState(() => !reviewHandled(item, reviewSource?.item, collaboration));
+  const messages = <DispatchMessages store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+    live={showLive} processFeedback={item.processFeedback} result={result}
+    sourceMatch={matchIndex(result?.text, query) >= 0 ? query : ""}
+    renderSourceText={text => highlightMatch(text, query)} />;
   const forkAction = item.canFork && item.forkStatus !== "unknown" && <button type="button"
     className="quiet failure-recovery-action" disabled={busy || dispatchUnavailable} onClick={() => onRestoreFailed(item, "fork")}>
     {item.forkStatus === "created" ? "继续已建立的分支" : "复制历史并继续"}
   </button>;
   return (
     <article className="assignment" id={`assignment-${item.assignmentId}`} data-assignment={item.assignmentId}
+      data-inline-review={item.review ? "" : undefined}
       data-result-id={item.result?.resultId}>
       <p className="sr-only">{session ? `${label} · ${session.name}` : label}</p>
       <div className="assignment-body" id={`turn-${item.assignmentId}`}>
@@ -133,10 +141,9 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         {item.hasMaterial && !item.externalHandoff && <FrozenMaterialHistory api={api} taskId={taskId} assignmentId={item.assignmentId}
           sourceLabel={materialSourceLabel} />}
         {bodyRead}
-        <DispatchMessages store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          live={showLive} processFeedback={item.processFeedback} result={result}
-          sourceMatch={matchIndex(result?.text, query) >= 0 ? query : ""}
-          renderSourceText={text => highlightMatch(text, query)} />
+        {item.review ? <details className="review-original" id={`review-body-${item.assignmentId}`} open={reviewOpen}>
+          <summary>审稿原文</summary>{messages}
+        </details> : messages}
         <FollowupWork store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} background={item.processFeedback?.background} api={api}
           workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
@@ -165,6 +172,11 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             </p>}
           </>;
         })()}
+        {item.state === "failed" && toolAuthAction && (accountAlert?.authState === "unauthenticated" || /需要身份认证/.test(item.error ?? "")) && (
+          <MessageFooter className="actions px-0">
+            <a className="quiet" href={toolAuthAction.href} onClick={toolAuthAction.onOpen}>{toolAuthAction.label}</a>
+          </MessageFooter>
+        )}
         {item.forkStatus === "rejected" && <p className="muted">分叉位置已失效。请取回草稿并重新选择历史位置。</p>}
         {item.forkStatus === "unknown" && <p className="muted">
           分叉结果待核对。找到已建立的分支后可从已有会话继续。

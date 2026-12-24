@@ -23,9 +23,9 @@ test("工作机轮询更新真实工具名称与会话可继续性", async ({ pa
   });
   await page.clock.install();
   await page.goto(`${origin}/?task=${taskId}#assignment-${former.assignmentId}`);
-  const heading = page.locator("#collaboration-heading");
-  const continuation = heading.getByRole("button", { name: "继续此会话" });
-  await expect(heading.getByRole("heading")).toHaveText("会话 1 · 原工具");
+  const tab = page.getByRole("tablist", { name: "任务会话" }).getByRole("tab", { name: /^会话 1 ·/ });
+  const continuation = page.getByRole("button", { name: "继续会话 1" });
+  await expect(tab).toHaveAccessibleName("会话 1 · 原工具");
   await expect(continuation).toBeVisible();
   const nextBootstrap = async () => {
     const response = page.waitForResponse(result => result.url() === bootstrapUrl);
@@ -34,7 +34,7 @@ test("工作机轮询更新真实工具名称与会话可继续性", async ({ pa
   };
   name = "已改名工具";
   await nextBootstrap();
-  await expect(heading.getByRole("heading")).toHaveText("会话 1 · 已改名工具");
+  await expect(tab).toHaveAccessibleName("会话 1 · 已改名工具");
   await expect(continuation).toBeVisible();
   available = false;
   await nextBootstrap();

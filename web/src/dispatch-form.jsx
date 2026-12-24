@@ -32,6 +32,7 @@ import { liveStates, statusNames } from "./task-status.js";
 import { WorkspaceContext } from "./workspace-context.js";
 import { ComposerReviewControl } from "./review-controls.jsx";
 import { SessionMenu, SessionMenuTrigger } from "./session-menu.jsx";
+import { taskSessionTarget } from "./session-labels.js";
 import { ModelPicker } from "./dispatch-model-picker.jsx";
 
 function useDispatchDigest(source, digest) {
@@ -315,7 +316,7 @@ function useContextRequest(selectionFields, requestOptions, instruction, instruc
 export function DispatchForm({
   projects, tools, assistantConflict, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
   continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
-  taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment,
+  taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment, onExistingSessionTarget,
   forkSourceRefreshing, refreshForkSource,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
@@ -615,6 +616,13 @@ export function DispatchForm({
   const selectedSessionIsListed = Boolean(pickingSession && sessionId &&
     sessionCatalog.sessions.some(session => session.sessionId === sessionId));
   const verifiedSessionId = selectedSessionIsListed ? sessionId : undefined;
+  const verifiedExistingKey = pickingSession && verifiedSessionId && toolId
+    ? JSON.stringify([toolId, verifiedSessionId]) : null;
+  const targetTaskSession = taskSessionTarget(taskSessions, entry?.assignmentId, verifiedExistingKey);
+  useLayoutEffect(() => {
+    onExistingSessionTarget?.(choiceKey, verifiedExistingKey);
+    return () => onExistingSessionTarget?.(choiceKey, null);
+  }, [onExistingSessionTarget, choiceKey, verifiedExistingKey]);
   const sessionSelectionBlocked = pickingSession && !verifiedSessionId && projectAvailable && toolAvailable;
   const sessionMenuOpen = showSessionMenu && activeOverlay === "session-menu";
   const sessionTarget = describeSessionTarget();
@@ -628,7 +636,7 @@ export function DispatchForm({
       title: [target.session?.name ?? target.primary, target.detail, toolName, target.sessionId].filter(Boolean).join(" · "),
     });
     if (entry) {
-      const session = taskSessions.byAssignment.get(entry.assignmentId);
+      const session = targetTaskSession;
       const turn = resumeFrom?.turn ? `第 ${resumeFrom.turn} 次派发` : "";
       return finish({
         kind: "resume", session: multiple ? session : undefined, emphasis: multiple, sessionId: entry.sessionId,
@@ -646,7 +654,7 @@ export function DispatchForm({
     }
     if (pickingSession) {
       if (!verifiedSessionId) return finish({ kind: "existing", primary: "选择会话" });
-      const session = taskSessions.byKey.get(JSON.stringify([toolId, verifiedSessionId]));
+      const session = targetTaskSession;
       const listed = sessionCatalog.sessions.find(item => item.sessionId === verifiedSessionId);
       return finish({
         kind: "existing", session: multiple ? session : undefined, emphasis: Boolean(multiple && session),
@@ -1357,8 +1365,7 @@ export function DispatchForm({
         onSelect={value => chooseSession({ sessionMode: "existing", sessionId: value })}
         popup={{ anchor: sessionsTrigger, id: sessionsId, onClose: closeSessions }} />}
       {sessionMenuOpen && <SessionMenu anchor={sessionsTrigger} id={sessionMenuId} sessions={taskSessions.sessions}
-        currentKey={entry ? taskSessions.byAssignment.get(entry.assignmentId)?.key
-          : verifiedSessionId ? JSON.stringify([toolId, verifiedSessionId]) : undefined}
+        currentKey={targetTaskSession?.key ?? verifiedExistingKey ?? undefined}
         existingToolName={(entry ? tools.find(item => item.id === entry.toolId) : tool)?.name}
         recentKey={recentSessionKey} newSelected={sessionTarget.kind === "new"} existingSelected={pickingSession}
         busy={busy}

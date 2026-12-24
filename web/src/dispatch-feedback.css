@@ -8,3 +8,6 @@
 .task-feedback-menu li div { overflow-wrap: anywhere; min-width: 0; }
 .task-feedback-single { display: flex; flex-wrap: wrap; align-items: baseline; gap: .35rem .75rem; min-width: 0; }
 .task-feedback-target { overflow-wrap: anywhere; min-width: 0; }
+
+/* Work the root session did after delivery reads like the answer body. */
+.followup-work { margin-block: 12px; }

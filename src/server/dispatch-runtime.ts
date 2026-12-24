@@ -540,7 +540,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
-  onToolCommands, onToolAccountStatus, validatePaAssignment,
+  onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds, validatePaAssignment,
 }: {
   config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "allowPersistentToolApprovals" | "memory">;
   store: Store;
@@ -558,7 +558,9 @@ export function createDispatchRuntime({
   isPrivateReviewPath?: PrivatePathCheck;
   validatePaAssignment?: (assignmentId: string, actionId: string) => void;
   onToolCommands?: (projectId: string, workspace: ToolWorkspace, toolId: string, commands: AvailableCommandSummary[]) => void;
-  onToolAccountStatus?: (toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus }) => void;
+  onToolAccountStatus?: (toolId: string, update: { auth?: AcpAuthStatus; quota?: AcpQuotaStatus; preserveQuota?: boolean }) => void;
+  onToolAuthFailed?: (toolId: string) => void;
+  blockedToolIds?: () => readonly string[];
 }) {
   const live = new Map<string, LiveDispatch>();
   const executions = new Set<Promise<void>>();
@@ -604,6 +606,8 @@ export function createDispatchRuntime({
     let unresolvedFork = false;
     let rejectedCursor = false;
     let resumeConflict = false;
+    let observedAuthUnauthenticated = false;
+    let observedQuotaInRun = false;
     let timedOut = false;
     let promptRejection: { code: number; reason: string } | undefined;
     let pendingPromptWrite: Promise<void> | undefined;
@@ -1113,9 +1117,11 @@ export function createDispatchRuntime({
           if (current.revision !== revision) notify();
         },
         onAuthStatusUpdate: status => {
+          if (status.state === "unauthenticated") observedAuthUnauthenticated = true;
           onToolAccountStatus?.(tool.id, { auth: status });
         },
         onQuotaStatusUpdate: status => {
+          observedQuotaInRun = true;
           onToolAccountStatus?.(tool.id, { quota: status });
         },
         onActivity: activity => { if (accepting) { appendLiveActivity(current, activity); notify(); } },
@@ -1172,6 +1178,15 @@ export function createDispatchRuntime({
         if (resultUnknown) message += current.promptStatus === "inserted"
           ? "。旧执行已停止，指令已加入会话，运行结果未知"
           : current.acpVersion === 2 ? "。旧执行已停止，指令是否加入会话未知" : "。旧执行已停止，本轮结果未知";
+        if (!stopped && error instanceof ToolFailure && /需要身份认证/.test(error.message)) {
+          onToolAuthFailed?.(assignment.toolId);
+          if (!observedAuthUnauthenticated) {
+            onToolAccountStatus?.(assignment.toolId, {
+              auth: { state: "unauthenticated", accounts: [] },
+              preserveQuota: observedQuotaInRun,
+            });
+          }
+        }
         const outcome = await reviewOutcome();
         await retryBusy(() => {
           store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
@@ -1218,7 +1233,8 @@ export function createDispatchRuntime({
 
   async function drain() {
     while (!isClosing() && executions.size < maxConcurrentExecutions) {
-      const assignment = await retryBusy(() => isClosing() ? undefined : store.claim(execute === runTool, validatePaAssignment));
+      const assignment = await retryBusy(() => isClosing() ? undefined :
+        store.claim(execute === runTool, validatePaAssignment, blockedToolIds?.()));
       if (!assignment || isClosing()) return;
       const execution = executeAssignment(assignment).catch(stopAfterStorageFailure).finally(() => {
         executions.delete(execution);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { taskSessions } from "./session-labels.js";
 import { createFeedbackOperations, feedbackOperation } from "./dispatch-feedback-operations.js";
-import { anyOverlap, buildCollaboration, revisionStatus, sourceExcerpt, createCollaborationFeedback, collaborationActionLabel } from "./collaboration.js";
+import { anyOverlap, buildCollaboration, revisionStatus, sourceExcerpt, createCollaborationFeedback, collaborationActionLabel, groupStatus, reviewHandled } from "./collaboration.js";
 
 const e = (id, toolId, sessionId, extra = {}) => ({
   item: { assignmentId: id, toolId, sessionId, state: "succeeded", result: { resultId: "res-" + id }, ...extra },
@@ -18,13 +18,14 @@ test("交接分支仅按实际执行区间标注并行，不推断未知时间�
   assert.equal(anyOverlap([{ ...next, startedAt: at(150) }, first]), true);
 });
 
-test("按会话连续阅读，每条独立和空键派发可独立到达", () => {
+test("按会话连续阅读，空键派发合并为待确认分组且在图中各自独立", () => {
   const entries = [e("a1","a","1"), e("b1","a","2"), e("a2","a","1"),
     e("q1","a",null,{state:"queued"}),e("q2","a",null,{state:"failed"}),e("b2","a","2")];
   const p = projection(entries);
   assert.deepEqual(p.entriesFor("a2").map(x => x.item.assignmentId), ["a1","a2"]);
   assert.deepEqual(p.entriesFor("b1").map(x => x.item.assignmentId), ["b1","b2"]);
-  assert.deepEqual(p.entriesFor("q1").map(x => x.item.assignmentId), ["q1"]);
+  assert.deepEqual(p.entriesFor("q1").map(x => x.item.assignmentId), ["q1","q2"]);
+  assert.deepEqual(p.groups.map(group => group.session?.name ?? group.key), ["会话 1","会话 2","pending"]);
   assert.equal(p.nodes.length,4);
   assert.equal(p.visible,true);
   assert.equal(p.outgoing.size,0);
@@ -47,9 +48,71 @@ test("交接、审稿和每次修订使用真实轮次关系，审稿不重复�
   const p=projection([a,b,r,a2,a3]);
   assert.deepEqual(p.outgoing.get("a").map(x=>[x.kind,x.targetId]),[["handoff","b"],["review","r"]]);
   assert.deepEqual(p.outgoing.get("r").map(x=>x.targetId),["a2","a3"]);
-  assert.deepEqual(p.entriesFor("r"),[r]);
+  assert.deepEqual(p.entriesFor("r"),[a,r,a2,a3]);
+  assert.equal(p.scopeFor("r").entries.length,1);
   const bad=e("bad","r","3",{sourceResultId:"res-a",review:{sourceAssignmentId:"a",sourceResultId:"wrong"}});
   assert.equal(projection([a,bad]).outgoing.size,0);
+});
+
+test("审稿插在被审轮次之后，审稿的审稿递归归入同一会话，来源缺失的审稿进入待确认", () => {
+  const a1=e("a1","a","1"), a2=e("a2","a","1"), b1=e("b1","b","2");
+  const r1=e("r1","r","x",{review:{sourceAssignmentId:"a1",sourceResultId:"res-a1"}});
+  const r2=e("r2","r","y",{review:{sourceAssignmentId:"r1",sourceResultId:"res-r1"}});
+  const r3=e("r3","r","z",{review:{sourceAssignmentId:"a1",sourceResultId:"res-a1"}});
+  const lost=e("lost","r","w",{review:{sourceAssignmentId:"gone",sourceResultId:"res-gone"}});
+  const q=e("q","a",null,{state:"queued"});
+  const rq=e("rq","r","v",{review:{sourceAssignmentId:"q",sourceResultId:"res-q"}});
+  const p=projection([a1,b1,r1,a2,r2,r3,lost,q,rq]);
+  const ids=id=>p.entriesFor(id).map(x=>x.item.assignmentId);
+  assert.deepEqual(ids("a2"),["a1","r1","r2","r3","a2"]);
+  assert.equal(p.groupFor("r2"),p.groupFor("a1"));
+  assert.deepEqual(ids("lost"),["lost","q","rq"]);
+  assert.equal(p.groups.at(-1).session,null);
+  assert.equal(p.entriesFor("a1"),p.entriesFor("r3"));
+});
+
+test("后确认的会话追加在标签末尾，已显示的会话不移位", () => {
+  const aliases=new Map();
+  const a=e("a","a","1"), b=e("b","b",null), c=e("c","a","2");
+  const first=buildCollaboration([a,b,c],taskSessions([a,b,c],()=>false,aliases));
+  assert.deepEqual(first.groups.map(g=>g.session?.name ?? "pending"),["会话 1","会话 2","pending"]);
+  const late=[a,e("b","b","3"),c];
+  const next=buildCollaboration(late,taskSessions(late,()=>false,aliases));
+  assert.deepEqual(next.groups.map(g=>g.session.name),["会话 1","会话 2","会话 3"]);
+  assert.deepEqual(next.entriesFor("b").map(x=>x.item.assignmentId),["b"]);
+});
+
+test("标签状态汇总组内执行、待办与最新普通轮次的失败", () => {
+  const a1=e("a1","a","1"), a2=e("a2","a","1",{state:"failed"});
+  const r=e("r","r","x",{state:"running",review:{sourceAssignmentId:"a1",sourceResultId:"res-a1"}});
+  const p=projection([a1,r,a2]);
+  const group=p.groupFor("a1");
+  const counts=new Map([["a1",{approval:1,elicitation:0,needs_check:0,childWaiting:false}],
+    ["r",{approval:0,elicitation:2,needs_check:0,childWaiting:true}]]);
+  const status=groupStatus(group,counts);
+  assert.equal(status.active,true);
+  assert.equal(status.error,true);
+  assert.equal(status.count,3);
+  assert.equal(status.summary.childWaiting,true);
+  assert.equal(collaborationActionLabel(status.summary),"1 项待审批 · 2 项待回答");
+  assert.deepEqual(groupStatus(projection([a1]).groupFor("a1"),new Map()),
+    {active:false,error:false,count:0,summary:{approval:0,elicitation:0,needs_check:0,childWaiting:false},last:a1.item});
+});
+
+test("审稿在驳回、通过、已修订或其后保存原派发裁决时视为已处理", () => {
+  const a=e("a","a","1");
+  const review={sourceAssignmentId:"a",sourceResultId:"res-a",parsedVerdict:"CONCERNS"};
+  const r=e("r","r","x",{review,finishedAt:"2026-01-02T00:00:00Z"});
+  const p=projection([a,r]);
+  assert.equal(reviewHandled(r.item,a.item,p),false);
+  assert.equal(reviewHandled({...r.item,state:"running"},a.item,p),false);
+  assert.equal(reviewHandled({...r.item,verdict:{verdict:"review_dismissed"}},a.item,p),true);
+  assert.equal(reviewHandled({...r.item,review:{...review,parsedVerdict:"PASS"}},a.item,p),true);
+  assert.equal(reviewHandled(r.item,{...a.item,verdict:{updatedAt:"2026-01-01T00:00:00Z"}},p),false);
+  assert.equal(reviewHandled(r.item,{...a.item,verdict:{updatedAt:"2026-01-03T00:00:00Z"}},p),true);
+  const a2=e("a2","a","1",{revisionOfReviewId:"r",resumeFromAssignmentId:"a"});
+  assert.equal(reviewHandled(r.item,a.item,projection([a,r,a2])),true);
+  assert.equal(reviewHandled(a.item,a.item,p),false);
 });
 
 test("确认加入、发送未知以及终态分别展示", () => {

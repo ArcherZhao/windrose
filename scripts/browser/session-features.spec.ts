@@ -153,7 +153,7 @@ for (const width of [1280, 390]) test(`后台等待显示数量、展开后续�
     .toHaveAttribute("href", `#assignment-${first.assignmentId}`);
   await page.locator(`#assignment-${queuedId}`).getByRole("link", { name: "查看并停止后台工作" }).click();
   await expect(card).toContainText("父答复已交付 · 2 项后台工作运行中");
-  await expect(card.locator("details[open]", { hasText: "父会话后续工作" })).toContainText("测试全部通过");
+  await expect(card.locator(".followup-work", { hasText: "父会话后续工作" }).locator(".message-markdown")).toContainText("测试全部通过");
   const stop = card.getByRole("button", { name: "停止后台工作", exact: true });
   page.once("dialog", dialog => dialog.dismiss());
   await stop.click();
@@ -164,7 +164,7 @@ for (const width of [1280, 390]) test(`后台等待显示数量、展开后续�
   settled = true;
   await page.reload();
   await expect(card).toContainText("后台工作等待超过 5 分钟，已停止");
-  await expect(card.locator("details[open]", { hasText: "父会话后续工作" })).toContainText("测试全部通过");
+  await expect(card.locator(".followup-work", { hasText: "父会话后续工作" }).locator(".message-markdown")).toContainText("测试全部通过");
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 

@@ -62,6 +62,8 @@ export type ServiceConfig = {
   remoteToolApprovals?: boolean;
   /** Let the local page answer tool approvals after a person confirms the grant outside the browser. */
   localToolApprovals?: boolean;
+  /** Let the local page manage tool authentication (defaults to localToolApprovals when omitted). */
+  localToolAuth?: boolean;
   remoteSessionRead?: boolean;
   allowPersistentToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
@@ -181,7 +183,7 @@ export function loadConfig(filename: string): ServiceConfig {
   if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
     throw new Error("taskEvents 必须是布尔值");
   }
-  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
+  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "localToolAuth", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
   }
   const database = text(raw.databasePath, "databasePath");

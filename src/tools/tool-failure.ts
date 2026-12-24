@@ -13,3 +13,5 @@ export class ToolFailure extends Error {
     this.processCleanupConfirmed = processCleanupConfirmed;
   }
 }
+
+export class ToolAbortError extends ToolFailure {}

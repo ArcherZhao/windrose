@@ -30,6 +30,10 @@ import {
   type AcpAccountSummary, type AcpAuthStatus, type AcpQuotaStatus,
 } from "./acp-status.ts";
 import {
+  authClientCapabilities, isCodexAgentName, normalizeAuthMethods, supportsLogout, toPublicAuthCapability,
+  type AcpAuthMethod, type ToolAuthCapability,
+} from "./acp-auth.ts";
+import {
   buildInitialConfigOptions, hermesModeToPolicyValue, isAllowedCollaborationModeValue, isAllowedModeValue, normalizeSpeedOptionValue,
   optionFromSelector, sessionModeSelector, sessionOptionLabels, settingsCatalog, sessionSelector,
   type DispatchSettings, type InitialConfigOption, type Selector, type SessionSetup, type SettingsOption,
@@ -44,7 +48,7 @@ import { withProbeStorage } from "./tool-settings-probe.ts";
 import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, validateListedSession,
   type SessionLookupProgress } from "./session-discovery.ts";
 import { decodeSessionCursor } from "./session-list-cursor.ts";
-import { ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
+import { ToolAbortError, ToolFailure, type ToolFailureStage, type ToolStage } from "./tool-failure.ts";
 import { requireWorkspace, spawnTool, type CheckSessionDirectories, type SessionWorkspaceBinding, type ToolWorkspace } from "./tool-workspace.ts";
 import { processProbeEnvironment, toolEnvironment } from "./tool-environment.ts";
 import { assessExecution, executionTokenVariable, managedProcesses, readManagedProcess, rootAndGroupAbsent, sameManagedProcess,
@@ -238,6 +242,8 @@ type Execution = {
   agentName?: string;
   agentVersion?: string;
   authMethods?: number;
+  authMethodList?: AcpAuthMethod[];
+  canLogout?: boolean;
   steeringSupported?: boolean;
   hermesDatabase?: string;
   codexDatabase?: string;
@@ -272,7 +278,7 @@ export class UnconfirmedExitError extends Error {
   }
 }
 
-export class ToolAbortError extends ToolFailure {}
+export { ToolAbortError };
 
 function resumeFailureKind(error: unknown, authentication: boolean, quotaExceeded: boolean, needsInteraction: boolean,
   exitCode: number | null, signal: NodeJS.Signals | null): ResumeFailureDiagnostic["kind"] {
@@ -855,6 +861,16 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     execution.agentName = initialized.agentInfo?.name;
     execution.agentVersion = initialized.agentInfo?.version;
     execution.authMethods = initialized.authMethods?.length ?? 0;
+    execution.authMethodList = normalizeAuthMethods(initialized.authMethods, {
+      agentName: execution.agentName, tool, env: environment,
+    });
+    execution.canLogout = supportsLogout({
+      protocolVersion: execution.protocolVersion,
+      agentCapabilities: initialized.agentCapabilities,
+      agentName: execution.agentName,
+      command: tool.command,
+      methods: execution.authMethodList,
+    });
     const initMeta = initialized._meta as { steering?: { supported?: unknown } } | null | undefined;
     execution.sessionReadSupported = asRecord(initialized._meta) && asRecord(initialized._meta.sessionRead) && initialized._meta.sessionRead.supported === true;
     execution.steeringSupported = initMeta?.steering?.supported === true &&
@@ -1362,6 +1378,9 @@ export type ToolHandshakeResult = {
   version?: string;
   protocolVersion: number;
   authMethods: number;
+  authMethodList?: AcpAuthMethod[];
+  canLogout?: boolean;
+  authCapability?: ToolAuthCapability;
   sessionList: boolean;
   additionalDirectories?: true;
   sessionResume: boolean;
@@ -1383,6 +1402,7 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
   let resolveAuthUpdate: ((status: AcpAuthStatus) => void) | undefined;
   return checkedProbe(tool, {
     ...options,
+    clientCapabilities: authClientCapabilities,
     ...(options.includeAccountStatus ? {
       onAuthStatusUpdate: (status: AcpAuthStatus) => {
         latestAuthUpdate = status;
@@ -1474,11 +1494,17 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
     }
 
     const accountSummary = auth || quota ? summarizeAcpAccount(auth, quota) : undefined;
+    const authMethodList = execution.authMethodList ?? [];
+    const canLogout = execution.canLogout === true;
+    const authCapability = toPublicAuthCapability(authMethodList, canLogout);
     return {
       agent: execution.agentName?.slice(0, 100),
       version: execution.agentVersion?.slice(0, 60),
       protocolVersion: execution.protocolVersion,
       authMethods: execution.authMethods ?? 0,
+      authMethodList,
+      canLogout,
+      authCapability,
       sessionList: Boolean(capabilities.sessionCapabilities?.list),
       ...(capabilities.sessionCapabilities?.additionalDirectories ? { additionalDirectories: true as const } : {}),
       sessionResume: Boolean(capabilities.sessionCapabilities?.resume || capabilities.loadSession),
@@ -1495,6 +1521,233 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
       ...(accountSummary ? { accountSummary } : {}),
     };
   }, "any");
+}
+
+export type ToolAgentAuthOptions = ProcessOptions & (
+  | { action: "logout" }
+  | {
+    action: "login";
+    methodId: string;
+    switchAccount?: boolean;
+    /** Limit for the logout step of a switch; the login itself keeps timeoutMs. */
+    logoutTimeoutMs?: number;
+    onLoggedOutPrevious?: () => void;
+  }
+);
+
+export type ToolAgentAuthResult = {
+  protocolVersion: 1 | 2;
+  agentName?: string;
+  auth?: AcpAuthStatus;
+  quota?: AcpQuotaStatus;
+  accountSummary?: AcpAccountSummary;
+  loggedOutPrevious?: boolean;
+};
+
+export async function runToolAgentAuth(
+  tool: ToolCommand,
+  options: ToolAgentAuthOptions,
+): Promise<ToolAgentAuthResult> {
+  if (options.signal?.aborted) {
+    throw new ToolAbortError("认证已取消", false, "starting");
+  }
+  const graceMs = 1000;
+  const hardAbort = new AbortController();
+  const rpcAbort = new AbortController();
+  let userCancelled = false;
+  let softTimedOut = false;
+  let graceTimer: NodeJS.Timeout | undefined;
+  let softTimer: NodeJS.Timeout | undefined;
+  let latestAuthUpdate: AcpAuthStatus | undefined;
+  let resolveAuthUpdate: ((status: AcpAuthStatus) => void) | undefined;
+  let latestQuotaUpdate: AcpQuotaStatus | undefined;
+
+  const scheduleHardAbort = () => {
+    if (graceTimer) return;
+    graceTimer = setTimeout(() => hardAbort.abort(), graceMs);
+    graceTimer.unref?.();
+  };
+  const onCallerAbort = () => {
+    userCancelled = true;
+    rpcAbort.abort();
+    scheduleHardAbort();
+  };
+  options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  softTimer = setTimeout(() => {
+    softTimedOut = true;
+    rpcAbort.abort();
+    scheduleHardAbort();
+  }, options.timeoutMs);
+  softTimer.unref?.();
+
+  try {
+    return await withAgent(tool, {
+      ...options,
+      timeoutMs: options.timeoutMs + graceMs + 500,
+      signal: hardAbort.signal,
+      clientCapabilities: authClientCapabilities,
+      onAuthStatusUpdate: status => {
+        latestAuthUpdate = status;
+        if (status.state !== "unknown" && resolveAuthUpdate) {
+          const resolve = resolveAuthUpdate;
+          resolveAuthUpdate = undefined;
+          resolve(status);
+        }
+      },
+      onQuotaStatusUpdate: status => { latestQuotaUpdate = status; },
+    }, async (agent, capabilities, execution) => {
+      const capRecord = capabilities as AgentCapabilities & { auth?: { status?: unknown }; quota?: unknown };
+      const hasAuthStatus = Boolean(capRecord.auth?.status);
+      const hasQuotaStatus = Boolean(capRecord.quota);
+
+      const probeAuthStatus = async (): Promise<AcpAuthStatus | undefined> => {
+        if (!hasAuthStatus || rpcAbort.signal.aborted || execution.finishing) return latestAuthUpdate;
+        try {
+          const raw = await agent.request(methods.agent.auth.status, {}, {
+            cancellationSignal: AbortSignal.any([rpcAbort.signal, AbortSignal.timeout(3000)]),
+            stopWaitingOnCancel: true,
+          });
+          let normalized = normalizeAuthStatus(raw);
+          if (normalized?.state === "unknown") {
+            if (latestAuthUpdate && latestAuthUpdate.state !== "unknown") {
+              normalized = latestAuthUpdate;
+            } else {
+              const waitAbort = new AbortController();
+              try {
+                const pushed = await Promise.race([
+                  new Promise<AcpAuthStatus>(resolve => { resolveAuthUpdate = resolve; }),
+                  delay(800, undefined, { signal: AbortSignal.any([waitAbort.signal, rpcAbort.signal]) })
+                    .then(() => undefined, () => undefined),
+                ]);
+                if (pushed) normalized = pushed;
+              } finally {
+                resolveAuthUpdate = undefined;
+                waitAbort.abort();
+              }
+            }
+          }
+          return normalized ?? latestAuthUpdate;
+        } catch {
+          return latestAuthUpdate;
+        }
+      };
+
+      const probeQuotaStatus = async (): Promise<AcpQuotaStatus | undefined> => {
+        if (!hasQuotaStatus || rpcAbort.signal.aborted || execution.finishing) return latestQuotaUpdate;
+        try {
+          const raw = await agent.request("quota/status", {}, {
+            cancellationSignal: AbortSignal.any([rpcAbort.signal, AbortSignal.timeout(3000)]),
+            stopWaitingOnCancel: true,
+          });
+          return normalizeQuotaStatus(raw) ?? latestQuotaUpdate;
+        } catch {
+          return latestQuotaUpdate;
+        }
+      };
+
+      // A logout before a switch has its own limit: codex-acp can stall here.
+      let logoutTimedOut = false;
+      const performLogout = async (timeoutMs?: number): Promise<boolean> => {
+        if (!execution.canLogout) {
+          throw new ToolFailure("当前工具不支持退出登录", false, "starting");
+        }
+        // codex-acp's logout() waits for an account/updated notification and can stall if already logged out.
+        if (isCodexAgentName(execution.agentName) && hasAuthStatus) {
+          const current = await probeAuthStatus();
+          if (current?.state === "unauthenticated") return false;
+        }
+        execution.phase = "退出登录";
+        latestAuthUpdate = undefined;
+        latestQuotaUpdate = undefined;
+        const limit = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+        limit?.addEventListener("abort", () => { logoutTimedOut = true; }, { once: true });
+        try {
+          await agent.request(methods.agent.logout, {}, {
+            cancellationSignal: limit ? AbortSignal.any([rpcAbort.signal, limit]) : rpcAbort.signal,
+          });
+          return true;
+        } catch (error) {
+          if (userCancelled) throw new ToolAbortError("认证已取消", false, "running");
+          if (softTimedOut || logoutTimedOut) throw new ToolFailure("退出登录超时", false, "running");
+          if (error instanceof RequestError && error.code === -32601) {
+            throw new ToolFailure("当前工具不支持退出登录", false, "running");
+          }
+          if (error instanceof RequestError) {
+            const detail = error.message.slice(0, 240).toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+            throw new ToolFailure(`退出登录失败${detail ? `：${detail}` : ""}`, false, "running");
+          }
+          throw error;
+        }
+      };
+
+      let loggedOutPrevious = false;
+
+      if (options.action === "logout") {
+        await performLogout();
+      } else {
+        const method = execution.authMethodList?.find(item => item.id === options.methodId);
+        if (!method || method.executionMode !== "local_agent") {
+          throw new ToolFailure("所选认证方式当前不可通过本机代理执行", false, "starting");
+        }
+        if (method.envConfigured === false) {
+          throw new ToolFailure("工作机未配置该认证方式所需的环境变量", false, "starting");
+        }
+        if (options.switchAccount) {
+          const didLogout = await performLogout(options.logoutTimeoutMs);
+          if (didLogout) {
+            loggedOutPrevious = true;
+            options.onLoggedOutPrevious?.();
+          }
+          if (userCancelled) throw new ToolAbortError("认证已取消", false, "running");
+          if (softTimedOut) throw new ToolFailure("认证超时", false, "running");
+        }
+        execution.phase = "认证";
+        latestAuthUpdate = undefined;
+        latestQuotaUpdate = undefined;
+        try {
+          await agent.request(methods.agent.authenticate, { methodId: options.methodId }, {
+            cancellationSignal: rpcAbort.signal,
+          });
+        } catch (error) {
+          if (userCancelled) throw new ToolAbortError("认证已取消", false, "running");
+          if (softTimedOut) throw new ToolFailure("认证超时", false, "running");
+          if (error instanceof RequestError && error.code === -32601) {
+            throw new ToolFailure("当前工具不支持此认证方式", false, "running");
+          }
+          if (error instanceof RequestError) {
+            const detail = error.message.slice(0, 240).toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+            throw new ToolFailure(`认证失败${detail ? `：${detail}` : ""}`, false, "running");
+          }
+          throw error;
+        }
+      }
+
+      const auth = await probeAuthStatus();
+      const quota = options.action === "logout" ? undefined : await probeQuotaStatus();
+      const accountSummary = auth || quota ? summarizeAcpAccount(auth, quota) : undefined;
+      return {
+        protocolVersion: execution.protocolVersion,
+        agentName: execution.agentName?.slice(0, 100),
+        ...(auth ? { auth } : {}),
+        ...(quota ? { quota } : {}),
+        ...(accountSummary ? { accountSummary } : {}),
+        ...(loggedOutPrevious ? { loggedOutPrevious: true } : {}),
+      };
+    }, "any");
+  } catch (error) {
+    if (userCancelled) {
+      if (error instanceof ToolAbortError) throw error;
+      throw new ToolAbortError("认证已取消", false, "running");
+    }
+    if (softTimedOut && (error instanceof ToolAbortError || !(error instanceof ToolFailure))) {
+      throw new ToolFailure(options.action === "logout" ? "退出登录超时" : "认证超时", false, "running");
+    }
+    throw error;
+  } finally {
+    clearTimeout(graceTimer);
+    clearTimeout(softTimer);
+    options.signal?.removeEventListener("abort", onCallerAbort);
+  }
 }
 
 export type MessageBoundary = { id: string; start: number; end: number };

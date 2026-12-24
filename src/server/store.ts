@@ -2096,6 +2096,14 @@ export class Store {
       sessionId, scopes, taskId, toolId));
   }
 
+  hasPendingAssignmentsForTool(toolId: string) {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM assignments
+      WHERE tool_id = ? AND state IN ('queued', 'starting', 'running', 'needs_check')
+      LIMIT 1
+    `).get(toolId));
+  }
+
   markPaAssignment(assignmentId: string, actionId: string, snapshot: PaExecutionSnapshot) {
     if (!this.db.isTransaction) throw new Error("PA 派发标记必须在确认事务中保存");
     const result = this.db.prepare(`UPDATE assignments SET pa_action_id = ?, pa_execution_snapshot = ?
@@ -2124,15 +2132,18 @@ export class Store {
     return Boolean(this.db.prepare(`SELECT 1 FROM assignments a WHERE a.id=? AND (${this.paOriginPredicate("a")})`).get(assignmentId));
   }
 
-  claim(trackLaunch = false, validatePaAssignment?: (assignmentId: string, actionId: string) => void) {
+  claim(trackLaunch = false, validatePaAssignment?: (assignmentId: string, actionId: string) => void,
+    blockedToolIds: readonly string[] = []) {
     // Pick the oldest eligible row and reserve its session in the same write transaction.
+    // Tools under an auth operation are skipped until it settles.
+    const blocked = blockedToolIds.length > 0;
     return writeTransaction(this.db, () => {
       for (;;) {
-        const assignment = this.db.prepare(`
+        const sql = `
         WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
           SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
           FROM assignments a ${dispatchSessionJoins}
-          WHERE a.state = 'queued' AND NOT EXISTS (
+          WHERE a.state = 'queued'${blocked ? " AND a.tool_id NOT IN (SELECT value FROM json_each(?))" : ""} AND NOT EXISTS (
             SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchSessionId}
           )
           ORDER BY a.rowid LIMIT 1
@@ -2144,7 +2155,10 @@ export class Store {
           source_result_id AS sourceResultId, state, error, pid, started_at AS startedAt, resolution,
           cancelled_at AS cancelledAt, source_start AS sourceStart, source_end AS sourceEnd,
           material_text AS materialText, material_source_result_id AS materialSourceResultId, external_handoff AS externalHandoff
-        `).get(new Date().toISOString()) as Assignment | undefined;
+        `;
+        const now = new Date().toISOString();
+        const assignment = (blocked ? this.db.prepare(sql).get(JSON.stringify(blockedToolIds), now)
+          : this.db.prepare(sql).get(now)) as Assignment | undefined;
         if (assignment) {
           let pa: ReturnType<Store["paAssignment"]>;
           try {
