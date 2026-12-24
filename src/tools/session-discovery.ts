@@ -1,5 +1,5 @@
-import { lstatSync, readFileSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { methods, RequestError, type AgentCapabilities } from "@agentclientprotocol/sdk";
 import { hasCodexSession } from "./codex-sessions.ts";
 import { hermesPageSize, readHermesSessions, readRecentHermesSessionDirectories } from "./hermes-sessions.ts";
@@ -82,15 +82,17 @@ function gitWorktree(directory: string) {
 }
 
 /**
- * Whether `directory` is the project's counterpart in another worktree of the project's repository.
- * Claude Code moves a session into a worktree it enters mid-turn, and its adapter then lists the
- * session under that worktree; the session still belongs to the project that delivered it.
+ * Whether `directory` is the project's counterpart in another worktree of the project's repository,
+ * inside the project directory (as Claude Code's `.claude/worktrees/<name>`). Claude Code moves a
+ * session into a worktree it enters mid-turn, and its adapter then lists the session under that
+ * worktree; the session still belongs to the project that delivered it.
  */
 function isWorktreeCounterpart(directory: unknown, cwd: string) {
   if (typeof directory !== "string" || !isAbsolute(directory)) return false;
   try {
     const projectPath = realpathSync.native(cwd);
     const sessionPath = realpathSync.native(directory);
+    if (!sessionPath.startsWith(projectPath + sep)) return false;
     const project = gitWorktree(projectPath);
     const session = gitWorktree(sessionPath);
     return !!project && !!session && project.root !== session.root &&
@@ -98,6 +100,28 @@ function isWorktreeCounterpart(directory: unknown, cwd: string) {
       relative(project.root, projectPath) === relative(session.root, sessionPath);
   } catch {
     return false;
+  }
+}
+
+/** The project's counterparts in the linked worktrees of its repository that `isWorktreeCounterpart` accepts. */
+function worktreeCounterparts(cwd: string) {
+  try {
+    const projectPath = realpathSync.native(cwd);
+    const project = gitWorktree(projectPath);
+    if (!project) return [];
+    const offset = relative(project.root, projectPath);
+    const worktrees = join(project.commonDir, "worktrees");
+    return readdirSync(worktrees).slice(0, 64).flatMap(name => {
+      try {
+        const gitFile = readFileSync(join(worktrees, name, "gitdir"), "utf8").trim();
+        const directory = join(dirname(resolve(worktrees, name, gitFile)), offset);
+        return isWorktreeCounterpart(directory, projectPath) ? [realpathSync.native(directory)] : [];
+      } catch {
+        return [];
+      }
+    }).slice(0, 8);
+  } catch {
+    return [];
   }
 }
 
@@ -340,6 +364,13 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
   let listed = await findListedSession(directed, 16, cwd);
   const prior = activePreviousCwd(cwd, previousCwd);
   if (listed !== "found" && prior) listed = await findListedSession(directed, 4, prior);
+  // Adapters list a session moved into a worktree under that worktree only, so look there directly
+  // rather than relying on the global fallback's short budget.
+  if (listed !== "found" && resume.previouslyDelivered) {
+    for (const worktree of worktreeCounterparts(cwd)) {
+      if ((listed = await findListedSession(directed, 4, worktree)) === "found") break;
+    }
+  }
   if (listed !== "found") {
     execution.workspace.check();
     const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, resume.previouslyDelivered);

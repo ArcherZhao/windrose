@@ -702,10 +702,11 @@ test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", a
       await git(dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "init");
     }
     await git(cwd, "worktree", "add", "-q", "-b", "feat", worktree);
+    await git(cwd, "worktree", "add", "-q", "-b", "outside", join(root, "outside"));
     mkdirSync(join(worktree, "sub"));
     const script = String.raw`
       import { createInterface } from "node:readline";
-      const [, canonical, worktree, other] = process.argv;
+      const [, canonical, worktree, other, outside] = process.argv;
       let sessionId;
       for await (const line of createInterface({input:process.stdin})) {
         const {id,method,params} = JSON.parse(line);
@@ -713,8 +714,9 @@ test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", a
         const reply = result => send({id,result});
         if (method === "initialize") reply({protocolVersion:1,agentCapabilities:{sessionCapabilities:{list:{},resume:{}}}});
         if (method === "session/list") reply({sessions:[
-          {sessionId:"moved",cwd:worktree}, {sessionId:"nested",cwd:worktree + "/sub"}, {sessionId:"foreign",cwd:other},
-        ].filter(entry => params.cwd === undefined || entry.cwd === params.cwd)});
+          {sessionId:"moved",cwd:worktree,global:false}, {sessionId:"nested",cwd:worktree + "/sub"},
+          {sessionId:"foreign",cwd:other}, {sessionId:"outside",cwd:outside},
+        ].filter(entry => params.cwd === undefined ? entry.global !== false : entry.cwd === params.cwd)});
         if (method === "session/resume") {
           if (params.cwd !== canonical) process.exit(3);
           sessionId = params.sessionId;
@@ -727,7 +729,7 @@ test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", a
       }
     `;
     const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script,
-      cwd, worktree, other] };
+      cwd, worktree, other, join(root, "outside")] };
     const projectOptions = { ...options, cwd };
     const delivered = (sessionId: string) => ({ sessionId, requireListed: false, previouslyDelivered: true });
     assert.equal((await runTool(tool, { ...projectOptions, resume: delivered("moved") })).sessionId, "moved");
@@ -736,6 +738,7 @@ test("已交付派发可恢复工具中途移入同仓库 worktree 的会话", a
       /会话不在当前项目/);
     await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("nested") }), /会话不在当前项目/);
     await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("foreign") }), /会话不在当前项目/);
+    await assert.rejects(runTool(tool, { ...projectOptions, resume: delivered("outside") }), /会话不在当前项目/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
