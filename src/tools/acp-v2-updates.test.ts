@@ -9,6 +9,59 @@ const text = (value: string) => ({ type: "text", text: value });
 const agentName = "@agentclientprotocol/codex-acp";
 const cwd = "/work/project";
 
+test("B04 v2 按原始正文变化识别进展，预览满后仍识别后缀和新消息", () => {
+  let progress = 0;
+  const { observe, finish } = createV2Updates({ cwd, telemetry: {}, callbacks: {
+    onExecutionProgress: () => { progress++; },
+  } });
+  const prefix = "x".repeat(24 * 1024);
+  const replace = (messageId: string, body: string) =>
+    observe({ sessionUpdate: "agent_message", messageId, content: [text(body)] });
+  replace("first", prefix + "A");
+  replace("first", prefix + "A");
+  assert.equal(progress, 1);
+  replace("first", prefix + "B");
+  replace("second", "独立消息");
+  replace("second", "独立消息");
+  observe({ sessionUpdate: "agent_message_chunk", messageId: "second", content: text("追加") });
+  observe({ sessionUpdate: "agent_message_chunk", messageId: "second", content: text("") });
+  observe({ sessionUpdate: "agent_thought_chunk", messageId: "thought", content: text("思考") });
+  observe({ sessionUpdate: "usage_update", used: 23, size: 1000 });
+  assert.equal(progress, 4);
+  assert.equal(finish().text, prefix + "B独立消息追加");
+});
+
+test("B04 v2 工具活动超出展示上限，启动和结束继续计入进展", () => {
+  const activities: ToolActivity[] = [];
+  let progress = 0;
+  let truncated = 0;
+  const telemetry: ToolTelemetry = {};
+  const { observe } = createV2Updates({ cwd, telemetry, callbacks: {
+    onExecutionProgress: () => { progress++; },
+    onActivity: activity => activities.push(activity),
+    onActivitiesTruncated: () => { truncated++; },
+  } });
+  const update = (toolCallId: string, status: string) =>
+    observe({ sessionUpdate: "tool_call_update", toolCallId, kind: "execute", status });
+  for (let i = 0; i < 86; i++) {
+    const id = String(i);
+    update(id, "in_progress");
+    update(id, "in_progress");
+    observe({ sessionUpdate: "tool_call_content_chunk", toolCallId: id, content: text("输出") });
+    assert.equal(progress, 2 * i + 1);
+    update(id, "completed");
+    update(id, "completed");
+    assert.equal(progress, 2 * i + 2);
+  }
+  update("64", "completed");
+  update("64", "in_progress");
+  assert.equal(progress, 172);
+  assert.equal(truncated, 1);
+  assert.equal(telemetry.toolCalls, 86);
+  assert.equal(new Set(activities.map(activity => activity.id)).size, 64);
+  assert.equal(activities.length, 128);
+});
+
 test("v2 消息按 ID 和类型独立追加、替换和清除，交付顺序以首次出现为准", () => {
   const edits: unknown[][] = [];
   const { observe, finish } = createV2Updates({ cwd, telemetry: {}, callbacks: {

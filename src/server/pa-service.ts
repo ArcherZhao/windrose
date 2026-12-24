@@ -1,4 +1,4 @@
-import { syncAttention, dismissAttention } from "./pa-attention.ts";
+import { syncAttention, dismissAttention, inspectionUnknown, resetInspection } from "./pa-attention.ts";
 import { actionHasStatusContext, eventSourceRefs, eventEvidenceChanged } from "./pa-evidence.ts";
 import { randomUUID } from "node:crypto";
 import type { PaConfig } from "../pa/config.ts";
@@ -38,6 +38,7 @@ export class PersonalAgent extends PaDispatch {
   async close() {
     this.closed = true;
     clearInterval(this.timer);
+    resetInspection(this);
     for (const turn of this.active.values()) turn.abort.abort();
     await Promise.allSettled([...this.active.values()].map((x) => x.work));
   }
@@ -45,6 +46,8 @@ export class PersonalAgent extends PaDispatch {
     const info = this.info();
     const deletedPaChecks = this.host.store.deletedPaChecks();
     if (!info.enabled) return { enabled: false, ready: false, mandates: [], deletedPaChecks };
+    const attention = info.followUp ? writeTransaction(this.db, () => syncAttention(this, info.ready)) : undefined;
+    const unknown = info.followUp ? inspectionUnknown(this) : undefined;
     const mandates = this.all("SELECT * FROM pa_mandates ORDER BY rowid").map((m) => ({
       id: m.id,
       title: m.title,
@@ -56,7 +59,10 @@ export class PersonalAgent extends PaDispatch {
           JOIN assignments a ON a.id=l.assignmentId LEFT JOIN results r ON r.assignment_id=a.id
           JOIN tasks t ON t.id=l.taskId WHERE l.mandateId=? AND t.lifecycle<>'deleted'`,
         m.id,
-      ).map((link) => ({ ...link, ...assignmentStatus(this, link.assignmentId) })),
+      ).map((link) => ({
+        ...link, ...assignmentStatus(this, link.assignmentId),
+        ...(link.active && m.status === "active" && unknown?.has(link.assignmentId) ? { progressUnknown: true } : {}),
+      })),
     }));
     const cursor = Number(this.get("SELECT coalesce(max(seq),0) AS cursor FROM pa_events")!.cursor);
     check(after <= cursor, "事件游标已失效，请重新获取完整快照");
@@ -92,7 +98,6 @@ export class PersonalAgent extends PaDispatch {
         ...(conflicts ? { available: !conflicts.length, conflicts } : {}),
       };
     });
-    const attention = info.followUp ? writeTransaction(this.db, () => syncAttention(this, info.ready)) : undefined;
     return { ...info, ...(attention ? { attention } : {}), deletedPaChecks, cursor, targets: this.targets(), tools: this.tools(), mandates, events, actions };
   }
   private reference(raw: Row, ids: string[]) {
@@ -384,7 +389,9 @@ export class PersonalAgent extends PaDispatch {
           (raw.action === "resume" && m.status === "paused"),
         "无效的委托操作",
       );
-      return { revision: this.revise(id, raw.revision, next).revision };
+      const updated = this.revise(id, raw.revision, next);
+      if (next !== "active") resetInspection(this, id);
+      return { revision: updated.revision };
     }
     check(operation === "links" && m.status === "active");
     if (raw.resultGrant === "first" || raw.resultGrant === "full") {
@@ -427,7 +434,7 @@ export class PersonalAgent extends PaDispatch {
       writeTransaction(this.db, () => {
         this.run("UPDATE pa_events SET status='pending',lease=NULL WHERE status='running' AND expires<=?", Date.now());
         scanSettled(this);
-        if (this.config.followUp) syncAttention(this, this.info().ready, { checkRetest: false });
+        if (this.config.followUp) syncAttention(this, this.info().ready, { checkRetest: false, inspect: true });
       });
       while (this.info().ready && this.active.size < 2) {
         const background = ![...this.active.values()].some((x) => x.background);

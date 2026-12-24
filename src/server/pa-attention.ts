@@ -3,7 +3,7 @@ import { currentAcceptanceAction, eventEvidenceChanged } from "./pa-evidence.ts"
 import { assignmentStatus } from "./pa-results.ts";
 import type { PersonalAgent } from "./pa-service.ts";
 
-type Reason = "needs_check" | "failed" | "interrupted" | "stopped" | "timeout" | "missing" |
+type Reason = "stalled" | "needs_check" | "failed" | "interrupted" | "stopped" | "timeout" | "missing" |
   "summary_failed" | "model_unavailable" | "needs_review" | "gap";
 
 export type AttentionItem = {
@@ -17,10 +17,75 @@ export type AttentionItem = {
   resultId?: string;
   eventId?: string;
   retryOf?: string;
+  lastProgressAt?: string;
+  waitedMs?: number;
   canRetest: boolean;
 };
 
 type Link = Record<string, any>;
+
+type Observation = {
+  mandateId: string;
+  executionId: string;
+  lastProgressAt: number;
+  since: number;
+  stalled: boolean;
+};
+
+type Inspection = {
+  nextScan: number;
+  observations: Map<string, Observation>;
+  unknown: Set<string>;
+};
+
+const inspections = new WeakMap<PersonalAgent, Inspection>();
+
+export function inspectionUnknown(pa: PersonalAgent): Set<string> {
+  return inspections.get(pa)?.unknown ?? new Set();
+}
+
+export function resetInspection(pa: PersonalAgent, mandateId?: string) {
+  if (!mandateId) {
+    inspections.delete(pa);
+    return;
+  }
+  const state = inspections.get(pa);
+  if (!state) return;
+  for (const [grantId, observation] of state.observations) {
+    if (observation.mandateId === mandateId) state.observations.delete(grantId);
+  }
+}
+
+const inspectionInterval = 60_000;
+const stalledAfter = 20 * 60_000;
+
+function observe(pa: PersonalAgent, state: Inspection, link: Link, now: number, due: boolean) {
+  const progress = pa.host.progress?.(link.assignmentId);
+  const previous = state.observations.get(link.grantId);
+  if (progress === undefined || (progress && (!Number.isFinite(progress.lastProgressAt) || progress.lastProgressAt > now))) {
+    state.unknown.add(link.assignmentId);
+    return;
+  }
+  if (!progress || progress.waiting) return;
+  // Restart and resumption start with a fresh observation. Subsequent genuine
+  // progress is timestamped by the dispatch, even between two inspections.
+  const sameExecution = previous?.executionId === progress.executionId;
+  const unchanged = sameExecution && previous.lastProgressAt === progress.lastProgressAt;
+  const since = !sameExecution ? now : unchanged ? previous.since : Math.max(previous.since, progress.lastProgressAt);
+  const continuing = unchanged && previous.stalled;
+  const stalled = continuing || (due && now - since >= stalledAfter);
+  if (stalled && !continuing) {
+    const current = pa.host.progress?.(link.assignmentId);
+    if (current === undefined) state.unknown.add(link.assignmentId);
+    if (!current || current.waiting || current.executionId !== progress.executionId ||
+        current.lastProgressAt !== progress.lastProgressAt) return;
+  }
+  const observation = {
+    mandateId: link.mandateId, executionId: progress.executionId, lastProgressAt: progress.lastProgressAt, since, stalled,
+  };
+  state.observations.set(link.grantId, observation);
+  return { ...observation, sourceId: JSON.stringify([progress.executionId, progress.lastProgressAt]) };
+}
 
 function reasonFor(link: Link, status: NonNullable<ReturnType<typeof assignmentStatus>>, ready: boolean): Reason | undefined {
   if (status.background === "unknown") return "needs_check";
@@ -58,9 +123,19 @@ function canRetest(pa: PersonalAgent, link: Link) {
 
 /** Run after scanSettled in the caller's write transaction. Store identity and
  * dismissal only. The original event remains the sole source of summary text. */
-export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest = true } = {}): AttentionItem[] {
+export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest = true, inspect = false } = {}): AttentionItem[] {
+  const now = pa.host.now?.() ?? Date.now();
+  let state = inspections.get(pa);
+  if (!state) {
+    state = { nextScan: now, observations: new Map(), unknown: new Set() };
+    inspections.set(pa, state);
+  }
+  const due = inspect && now >= state.nextScan;
+  const checkRunning = due || !inspect;
+  if (due) state.nextScan = now + inspectionInterval;
+  if (checkRunning) state.unknown.clear();
   const links = pa.all(`
-    SELECT l.mandateId,l.scope,l.grantId,l.taskId,l.assignmentId,l.resultGrant,l.actionId,
+    SELECT a.state,l.mandateId,l.scope,l.grantId,l.taskId,l.assignmentId,l.resultGrant,l.actionId,
       l.acceptance AS condition,l.acceptanceActionId,l.acceptanceRevision,m.goalRevision,m.status AS mandateStatus,
       n.id AS noticeId,n.status AS noticeStatus,f.id AS failureId,e.id AS eventId,e.data,
       json_extract(e.data,'$.acceptance') AS acceptance,
@@ -78,31 +153,47 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
     LEFT JOIN pa_events e ON e.id=n.decision AND e.grantId=l.grantId AND e.scope=l.scope
       AND e.type='answer' AND e.status='done'
     WHERE a.state IN ('needs_check','failed','interrupted','succeeded')
+      OR (a.state='running' ${checkRunning ? "" : "AND l.grantId IN (SELECT grantId FROM pa_attention WHERE reason='stalled')"})
     ORDER BY a.rowid
   `, pa.recipient);
   const previous = new Map(pa.all("SELECT * FROM pa_attention").map(row => [row.grantId, row]));
+  const observed = new Set<string>();
   const items: AttentionItem[] = [];
   for (const link of links) {
     const prior = previous.get(link.grantId);
-    if (link.mandateStatus === "paused") {
+    // Between scans only retain still-linked running reminders. Revocation,
+    // cancellation and deletion must remove them even between inspections.
+    if (link.mandateStatus === "paused" || (!checkRunning && link.state === "running")) {
       previous.delete(link.grantId);
       continue;
     }
     const status = assignmentStatus(pa, link.assignmentId);
     if (!status) continue;
-    const reason = reasonFor(link, status, ready);
-    if (!reason || !pa.valid(link.scope)) continue;
+    const running = status.state === "running" && status.background === "pending";
+    const terminalReason = running ? undefined : reasonFor(link, status, ready);
+    if ((!running && !terminalReason) || !pa.valid(link.scope)) continue;
+    const progress = running && !status.resultId && !status.stopped ? observe(pa, state, link, now, due) : undefined;
+    if (progress) observed.add(link.grantId);
+    if (running && !progress?.stalled) {
+      // A missing signal cannot establish recovery. Preserve a dismissal for
+      // the same source while a fresh observation period is under way.
+      if (prior?.reason === "stalled" && (state.unknown.has(link.assignmentId) || prior.sourceId === progress?.sourceId))
+        previous.delete(link.grantId);
+      continue;
+    }
+    const reason = progress?.stalled ? "stalled" : terminalReason;
+    if (!reason) continue;
     const summary = link.eventId && link.summaryGoal === link.goalRevision && !eventEvidenceChanged(pa, link);
     if ((reason === "gap" || reason === "needs_review") && !summary) continue;
 
     const eventId = reason === "summary_failed" ? link.failureId : summary ? link.eventId : undefined;
-    const sourceId = reason === "gap" || reason === "needs_review" ? link.eventId :
+    const sourceId = progress?.sourceId ?? (reason === "gap" || reason === "needs_review" ? link.eventId :
       reason === "summary_failed" ? link.failureId ?? link.noticeId :
-      reason === "model_unavailable" ? link.noticeId : status.resultId ?? link.assignmentId;
+      reason === "model_unavailable" ? link.noticeId : status.resultId ?? link.assignmentId);
     previous.delete(link.grantId);
     let current = prior;
     if (!current || current.reason !== reason || current.sourceId !== sourceId) {
-      current = { id: randomUUID(), createdAt: new Date().toISOString() };
+      current = { id: randomUUID(), createdAt: new Date(now).toISOString() };
       pa.run(`INSERT INTO pa_attention(id,grantId,reason,sourceId,createdAt) VALUES(?,?,?,?,?)
         ON CONFLICT(grantId) DO UPDATE SET id=excluded.id,reason=excluded.reason,sourceId=excluded.sourceId,
           createdAt=excluded.createdAt,dismissedAt=NULL`, current.id, link.grantId, reason, sourceId, current.createdAt);
@@ -111,12 +202,18 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
     items.push({
       id: current.id, createdAt: current.createdAt, reason,
       mandateId: link.mandateId, taskId: link.taskId, assignmentId: link.assignmentId,
-      transient: reason === "needs_check" || reason === "model_unavailable" || reason === "summary_failed",
+      transient: reason === "stalled" || reason === "needs_check" || reason === "model_unavailable" || reason === "summary_failed",
+      ...(progress ? { lastProgressAt: new Date(progress.lastProgressAt).toISOString(), waitedMs: now - progress.since } : {}),
       ...(status.resultId ? { resultId: status.resultId } : {}),
       ...(eventId ? { eventId } : {}),
       ...(reason === "summary_failed" ? { retryOf: link.noticeId } : {}),
       canRetest: Boolean(checkRetest && summary && link.acceptance === "evidence_summary" && canRetest(pa, link)),
     });
+  }
+  if (checkRunning) {
+    for (const id of state.observations.keys()) {
+      if (!observed.has(id)) state.observations.delete(id);
+    }
   }
   for (const row of previous.values()) pa.run("DELETE FROM pa_attention WHERE id=?", row.id);
   return items;
@@ -125,7 +222,7 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
 export function dismissAttention(pa: PersonalAgent, ids: string[], ready: boolean): string[] {
   const visible = new Set(syncAttention(pa, ready, { checkRetest: false }).map(item => item.id));
   const current = [...new Set(ids)].filter(id => visible.has(id));
-  const now = new Date().toISOString();
+  const now = new Date(pa.host.now?.() ?? Date.now()).toISOString();
   for (const id of current) pa.run("UPDATE pa_attention SET dismissedAt=? WHERE id=?", now, id);
   return current;
 }

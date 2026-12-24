@@ -10,7 +10,7 @@ type UpdateOptions = {
   agentName?: string;
   collectDiffs?: boolean;
   additionalDirectories?: readonly string[];
-  callbacks: Pick<ToolOptions, "onVisibleText" | "onThought" | "onActivity" | "onActivitiesTruncated" | "onLiveTelemetry"> & {
+  callbacks: Pick<ToolOptions, "onVisibleText" | "onThought" | "onActivity" | "onActivitiesTruncated" | "onLiveTelemetry" | "onExecutionProgress"> & {
     onMessageEdit?(kind: MessageKind, messageId: string, text: string, replace: boolean): void;
   };
 };
@@ -31,7 +31,8 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
   const messages = new Map<string, string>();
   const thoughts = new Set<string>();
   const activities = new Map<string, ToolActivity>();
-  const seenCalls = new Set<string>();
+  // Reuse the telemetry identities for lifecycle deduplication, including calls beyond the preview.
+  const seenCalls = new Map<string, ToolActivity["status"]>();
   const usage = trackV2Usage(telemetry);
   let truncated = false;
 
@@ -44,6 +45,7 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
     const first = kind === "text" ? !messages.has(id) : !thoughts.has(id);
     if (kind === "text") {
       const previous = messages.get(id) ?? "";
+      if (text && (!replacement || text !== previous)) callbacks.onExecutionProgress?.();
       messages.set(id, replacement ? text : previous + text);
       if (text && telemetry.firstOutputMs === undefined) telemetry.firstOutputMs = Math.round(performance.now() - startedAt);
     } else thoughts.add(id);
@@ -58,11 +60,15 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
   function observeActivity(update: Record<string, unknown>) {
     const id = update.toolCallId;
     if (typeof id !== "string" || !id || id.length > 128) return;
-    if (!seenCalls.has(id)) {
-      seenCalls.add(id);
-      telemetry.toolCalls = (telemetry.toolCalls ?? 0) + 1;
-    }
+    const lastStatus = seenCalls.get(id);
+    if (!lastStatus) telemetry.toolCalls = (telemetry.toolCalls ?? 0) + 1;
     const previous = activities.get(id);
+    const activity = v2ToolActivity(id, update.kind === undefined ? previous?.kind : update.kind,
+      update.status === undefined ? previous?.status ?? lastStatus : update.status);
+    if (lastStatus !== activity.status && lastStatus !== "completed" && lastStatus !== "failed" && lastStatus !== "cancelled") {
+      seenCalls.set(id, activity.status);
+      callbacks.onExecutionProgress?.();
+    }
     if (!previous && activities.size >= toolActivityLimit) {
       if (!truncated) {
         truncated = true;
@@ -70,8 +76,6 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
       }
       return;
     }
-    const activity = v2ToolActivity(id, update.kind === undefined ? previous?.kind : update.kind,
-      update.status === undefined ? previous?.status : update.status);
     if (!previous || activity.kind !== previous.kind || activity.status !== previous.status) {
       activities.set(id, activity);
       callbacks.onActivity?.(activity);

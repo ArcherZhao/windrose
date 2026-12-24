@@ -19,6 +19,9 @@ export type PaHost = {
   requireTool: (id: string) => Tool;
   approvalEnabled: () => boolean;
   schedule: () => void;
+  /** Only execution metadata crosses this boundary. null means excluded, undefined means unknown. */
+  progress?: (assignmentId: string) => { executionId: string; lastProgressAt: number; waiting: boolean } | null | undefined;
+  now?: () => number;
   log?: { warn: (message: string) => void };
 };
 

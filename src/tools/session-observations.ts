@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID, type Hash } from "node:crypto";
 import { v2ToolActivity, type ToolActivity } from "./tool-activity.ts";
 export type SessionUpdateEvent = { sessionId: string; update: Record<string, unknown> };
 export type CursorAnchor = { type: string; position: "before" | "after"; messageId?: string; toolCallId?: string; compactionId?: string };
@@ -146,6 +146,14 @@ function visibleText(content: unknown) {
     .filter(part => part.type === "text" && typeof part.text === "string").map(part => part.text).join("");
 }
 
+function backgroundChanged(before: Record<string, unknown>[], after: Record<string, unknown>[]) {
+  const identities = (items: Record<string, unknown>[]) => new Set(items.map(item =>
+    JSON.stringify([item.type, item.sessionId, item.terminalId, item.toolCallId])));
+  const previous = identities(before);
+  const current = identities(after);
+  return previous.size !== current.size || [...current].some(id => !previous.has(id));
+}
+
 export class Subagents {
   private root?: string;
   private children = new Map<string, TrackedChild>();
@@ -157,6 +165,28 @@ export class Subagents {
   private readonly views = new Map<string, MessageView>();
   private viewsTruncated = false;
   private replies?: Map<string, Map<string, MessageView>>;
+  // A truncated message can receive further chunks or a full replacement.
+  // Keep only a bounded rolling digest of the content beyond the preview.
+  private readonly truncatedMessages = new Map<string, Hash>();
+  private readonly recentToolStatuses = new Map<string, ToolActivity["status"]>();
+
+  private messageProgress(key: string, prior: string, text: string, append: boolean, truncated: boolean) {
+    if (!this.onExecutionProgress || (append && !text)) return;
+    const previous = this.truncatedMessages.get(key);
+    let changed = append || prior !== text;
+    if (truncated || previous) {
+      const hash = append && previous ? previous : createHash("sha256");
+      if (append && !previous) hash.update(prior, "utf16le");
+      hash.update(text, "utf16le");
+      if (!append && previous) changed = !previous.copy().digest().equals(hash.copy().digest());
+      if (truncated) {
+        if (!previous && this.truncatedMessages.size >= 512)
+          this.truncatedMessages.delete(this.truncatedMessages.keys().next().value!);
+        this.truncatedMessages.set(key, hash);
+      } else this.truncatedMessages.delete(key);
+    }
+    if (changed) this.onExecutionProgress();
+  }
 
   // A sender and a recipient may each stream a view. Content and links arrive
   // independently, so resolve ownership only when projecting a confirmed reply.
@@ -168,11 +198,15 @@ export class Subagents {
       if (Object.hasOwn(update, field)) view[field] = validId(update[field]) ? update[field] : undefined;
     }
     if (update.content !== undefined) {
-      const prefix = update.sessionUpdate === "session_message_chunk" ? view.text ?? "" : "";
-      const text = prefix + visibleText(update.content);
+      const append = update.sessionUpdate === "session_message_chunk";
+      const prior = view.text ?? "";
+      const content = visibleText(update.content);
+      const text = (append ? prior : "") + content;
       view.text = limitUtf8(text, 24 * 1024);
-      view.truncated = text.length > view.text.length ||
-        (update.sessionUpdate === "session_message_chunk" && view.truncated === true);
+      view.truncated = text.length > view.text.length || (append && view.truncated === true);
+      const sender = view.senderSessionId && this.children.get(view.senderSessionId);
+      if (sender && sender.parentId === view.recipientSessionId && (sessionId === sender.sessionId || sessionId === sender.parentId))
+        this.messageProgress(key, prior, content, append, view.truncated);
     }
     this.views.set(key, view);
     this.replies = undefined;
@@ -217,10 +251,13 @@ export class Subagents {
   private changed = Promise.withResolvers<void>();
   private readonly publish: (values: SubagentSnapshot[]) => void;
   private readonly onBackground?: (count: number) => void;
+  private readonly onExecutionProgress?: () => void;
   private readonly graceMs: number;
-  constructor(publish: (values: SubagentSnapshot[]) => void, onBackground?: (count: number) => void, graceMs = backgroundGraceMs) {
+  constructor(publish: (values: SubagentSnapshot[]) => void, onBackground?: (count: number) => void,
+    graceMs = backgroundGraceMs, onExecutionProgress?: () => void) {
     this.publish = publish;
     this.onBackground = onBackground;
+    this.onExecutionProgress = onExecutionProgress;
     this.graceMs = graceMs;
   }
   setRoot(id: string) { this.root = id; }
@@ -311,7 +348,11 @@ export class Subagents {
       child.generationReserved = false;
     }
     child.stopReason = typeof update.stopReason === "string" ? update.stopReason : undefined;
-    if (Array.isArray(update.background)) child.background = update.background.filter(asRecord);
+    if (Array.isArray(update.background)) {
+      const background = update.background.filter(asRecord);
+      if (this.onExecutionProgress && backgroundChanged(child.background ?? [], background)) this.onExecutionProgress();
+      child.background = background;
+    }
   }
   observe(sessionId: string, update: Record<string, unknown>, historical = false) {
     if (!this.root || (sessionId !== this.root && !this.children.has(sessionId))) return;
@@ -345,7 +386,9 @@ export class Subagents {
         const previous = this.rootState;
         this.rootState = String(update.state);
         if (Array.isArray(update.background)) {
-          this.rootBackground = update.background.filter(asRecord);
+          const background = update.background.filter(asRecord);
+          if (this.onExecutionProgress && backgroundChanged(this.rootBackground, background)) this.onExecutionProgress();
+          this.rootBackground = background;
         }
         if (this.rootEnded && (this.rootState === "running" || this.rootState === "requires_action" || this.followup)) {
           this.followup ??= this.newFollowup();
@@ -367,11 +410,20 @@ export class Subagents {
       child.visible = true;
       const text = visibleText(update.content);
       const id = typeof update.messageId === "string" ? update.messageId : "legacy";
-      if (!child.messages.has(id) && child.messages.size >= 128) { child.truncated = true; this.report(); return; }
+      const append = kind === "agent_message_chunk";
+      const key = JSON.stringify([sessionId, id, "agent"]);
+      if (!child.messages.has(id) && child.messages.size >= 128) {
+        this.messageProgress(key, "", text, append, true);
+        child.truncated = true;
+        this.report();
+        return;
+      }
       const prior = child.messages.get(id) ?? "";
-      const full = (kind === "agent_message" ? "" : prior) + text;
+      const full = (append ? prior : "") + text;
       const available = Math.max(0, 24 * 1024 - Buffer.byteLength(child.text) + Buffer.byteLength(prior));
       const bounded = limitUtf8(full, available);
+      const truncated = bounded.length < full.length || (append && this.truncatedMessages.has(key));
+      this.messageProgress(key, prior, text, append, truncated);
       if (bounded.length < full.length) child.truncated = true;
       child.messages.set(id, bounded);
       child.text = [...child.messages.values()].join("");
@@ -379,9 +431,26 @@ export class Subagents {
       child.visible = true;
       const activities = child.activities ??= [];
       const prior = activities.find(item => item.id === update.toolCallId);
-      if (!prior && activities.length >= 128) { child.truncated = true; this.report(); return; }
+      if (!prior && activities.length >= 128) {
+        if (this.onExecutionProgress) {
+          const key = JSON.stringify([sessionId, update.toolCallId]);
+          const previous = this.recentToolStatuses.get(key);
+          const { status } = v2ToolActivity(update.toolCallId, update.kind, update.status ?? previous);
+          if (status !== previous && previous !== "completed" && previous !== "failed" && previous !== "cancelled") {
+            if (!previous && this.recentToolStatuses.size >= 128)
+              this.recentToolStatuses.delete(this.recentToolStatuses.keys().next().value!);
+            this.recentToolStatuses.set(key, status);
+            this.onExecutionProgress();
+          }
+        }
+        child.truncated = true;
+        this.report();
+        return;
+      }
+      const previousStatus = prior?.status;
       const activity = prior ?? v2ToolActivity(update.toolCallId, update.kind, update.status);
       if (typeof update.status === "string" || typeof update.kind === "string") Object.assign(activity, v2ToolActivity(update.toolCallId, update.kind ?? activity.kind, update.status ?? activity.status));
+      if (previousStatus !== activity.status) this.onExecutionProgress?.();
       if (!prior) activities.push(activity);
     } else return;
     this.report();

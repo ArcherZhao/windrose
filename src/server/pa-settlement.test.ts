@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -7,6 +8,8 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { readMemoryConfig } from "../memory/config.ts";
 import { readPaConfig } from "../pa/config.ts";
+import { Subagents } from "../tools/session-observations.ts";
+import type { ToolOptions } from "../tools/adapter.ts";
 import { createApp, type ServiceConfig } from "./main.ts";
 import { PaDispatch } from "./pa-dispatch.ts";
 import { assignmentStatus, delivery, resultPage, scanSettled } from "./pa-results.ts";
@@ -408,5 +411,100 @@ test("V2.4.2 服务崩溃后，已落库的人工停止与超时意图优先", t
     const fact = delivery(pa, first.grantId, a.scope);
     assert.equal(fact.settlement, timedOut ? "automatic_timeout" : "automatic_stop");
     assert.equal(fact.background, timedOut ? "timeout" : "stopped");
+  }
+});
+
+test("B04 本机无页面、无模型时按真实执行信号巡检，恢复后再次停滞用新提醒", { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  f.config.personalAgent = { enabled: true, followUp: true, model: "", baseUrl: "" };
+  const { store, draft } = f.open(true);
+  const { assignmentId } = draft().confirm() as { assignmentId: string };
+  store.close();
+
+  const minute = 60_000;
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  const finish = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<ToolOptions>();
+  let prompts = 0;
+  const app = createApp(f.config, {
+    assistantCwd: join(f.root, "assistant"),
+    execute: async (_, options) => {
+      options.onProtocol?.(1);
+      options.workspace.bindSession(options.cwd, []);
+      options.onSession?.("root");
+      options.onReady?.();
+      options.beforePromptWrite?.();
+      options.onPromptAttempt?.(options.cwd, "root");
+      options.onPromptSent?.();
+      prompts++;
+      started.resolve(options);
+      await finish.promise;
+      return { sessionId: "root", text: "运行完成" };
+    },
+  });
+  try {
+    const address = await app.listen({ host: "127.0.0.1", port: 0 });
+    const options = await started.promise;
+    // Observe SQLite before making any PA request. No open browser drives these scans.
+    const db = new DatabaseSync(f.config.databasePath, { readOnly: true });
+    try {
+      const stalled = () => db.prepare("SELECT id FROM pa_attention WHERE reason='stalled' AND dismissedAt IS NULL").get();
+      t.mock.timers.tick(minute);
+      t.mock.timers.tick(19 * minute);
+      assert.equal(stalled(), undefined);
+      t.mock.timers.tick(minute);
+      const first = stalled();
+      assert.ok(first);
+      const state = await (await fetch(address + "/api/pa/events")).json();
+      assert.equal(state.ready, false, JSON.stringify(state));
+      assert.equal(state.attention.length, 1);
+      assert.equal(state.attention[0].id, first.id);
+      assert.equal(state.attention[0].assignmentId, assignmentId);
+      assert.equal(state.attention[0].waitedMs, 20 * minute);
+      assert.doesNotMatch(JSON.stringify(state.attention), /只用于执行的正文/);
+      const dismissed = await fetch(address + "/api/pa/attention/dismiss", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ recipient: state.recipient, requestId: randomUUID(), ids: [first.id] }),
+      });
+      assert.deepEqual(await dismissed.json(), { dismissedIds: [first.id] });
+      t.mock.timers.tick(minute);
+      assert.equal(stalled(), undefined);
+      options.onVisibleText?.("只用于执行的正文");
+      t.mock.timers.tick(minute);
+      assert.equal(db.prepare("SELECT id FROM pa_attention WHERE reason='stalled'").get(), undefined);
+      t.mock.timers.tick(19 * minute);
+      const next = stalled();
+      assert.ok(next);
+      assert.notEqual(next.id, first.id);
+      // Mirrored child state can arrive without any local approval or form object.
+      const children = new Subagents(options.onSubagents!, options.onBackgroundWork, undefined, options.onExecutionProgress);
+      children.setRoot("root");
+      const child = (sessionId: string, state: string) => children.observe("root", {
+        sessionUpdate: "subagent_update", sessionId, state: { state },
+      });
+      child("a", "requires_action");
+      t.mock.timers.tick(minute);
+      assert.equal(stalled(), undefined);
+      t.mock.timers.tick(21 * minute);
+      assert.equal(stalled(), undefined);
+      child("a", "running");
+      t.mock.timers.tick(minute);
+      t.mock.timers.tick(19 * minute);
+      assert.equal(stalled(), undefined);
+      t.mock.timers.tick(minute);
+      assert.ok(stalled());
+      child("a", "requires_action");
+      child("b", "running");
+      t.mock.timers.tick(minute);
+      assert.equal(stalled(), undefined);
+      t.mock.timers.tick(20 * minute);
+      assert.ok(stalled(), "等待中的子任务不能掩盖并行执行的停滞");
+      assert.equal(prompts, 1);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM assignments WHERE state='running'").get()?.n, 1);
+      assert.equal(db.prepare("SELECT count(*) AS n FROM pa_events WHERE requests>0").get()?.n, 0);
+    } finally { db.close(); }
+  } finally {
+    finish.resolve();
+    await app.close();
   }
 });

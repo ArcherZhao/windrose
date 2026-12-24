@@ -68,6 +68,7 @@ type ParentNotification = {
 };
 
 export type LiveDispatch = {
+  progress?: { executionId: string; lastProgressAt: number };
   taskId: string;
   assignmentId: string;
   toolId: string;
@@ -118,6 +119,41 @@ export type LiveDispatch = {
   activitiesTruncated?: true;
   steersTruncated?: true;
 };
+
+// Only expose timing and identity to the PA. Keep the dispatch's original
+// preview, activity and child snapshots as the sole source of comparisons.
+export function dispatchProgress(current: LiveDispatch | undefined) {
+  if (!current) return undefined;
+  if (current.stopRequested || !current.stopController || current.stopController.signal.aborted ||
+      current.parentEnded || current.parentDelivered || current.stage === "finishing" ||
+      current.promptStatus === "rejected" || current.promptState === "idle") return null;
+  if (current.promptState === "unknown") return undefined;
+  if (!current.progress) return null;
+  // A mirrored request may have no local form. Keep monitoring running siblings.
+  const children = current.subagents;
+  const childBlocked = children?.some(child => child.state === "requires_action") &&
+    !children.some(child => child.state === "running");
+  const waiting = current.promptState === "requires_action" || childBlocked ||
+    Boolean(current.approvals?.size || current.elicitations?.size);
+  return { ...current.progress, waiting };
+}
+
+function markProgress(current: LiveDispatch) {
+  if (current.progress) current.progress.lastProgressAt = Date.now();
+}
+
+function childProgressChanged(previous: Map<string, SubagentSnapshot>, children: SubagentSnapshot[]) {
+  if (previous.size !== children.length) return true;
+  return children.some(child => {
+    const prior = previous.get(child.childKey);
+    if (!prior || prior.generation !== child.generation || prior.state !== child.state ||
+        prior.text !== child.text || prior.stopReason !== child.stopReason) return true;
+    const before = prior.activities ?? [];
+    const after = child.activities ?? [];
+    return before.length !== after.length || after.some((activity, index) =>
+      activity.id !== before[index].id || activity.status !== before[index].status);
+  });
+}
 
 function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: string | null) {
   if (!text || live.truncated) return;
@@ -288,9 +324,9 @@ function visibleLiveParts(parts: LivePart[]) {
 }
 
 function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
-  live.activity = activity;
   const partId = id ? `tool:acp:${id}` : `tool:local:${live.parts.length}`;
   const index = live.parts.findIndex(part => part.id === partId);
+  live.activity = activity;
   const part: LivePart = { type: "data-activity", id: partId, data: activity };
   if (index !== -1) {
     live.parts[index] = part;
@@ -542,7 +578,7 @@ export function createDispatchRuntime({
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
   onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds, validatePaAssignment,
 }: {
-  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "allowPersistentToolApprovals" | "memory">;
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "allowPersistentToolApprovals" | "memory" | "personalAgent">;
   store: Store;
   projects: ProjectCatalog;
   push: ReturnType<typeof createPushService>;
@@ -563,6 +599,7 @@ export function createDispatchRuntime({
   blockedToolIds?: () => readonly string[];
 }) {
   const live = new Map<string, LiveDispatch>();
+  const trackProgress = config.personalAgent?.enabled === true && config.personalAgent.followUp === true;
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;
@@ -596,6 +633,12 @@ export function createDispatchRuntime({
     const reportChildren = () => { childrenChanged(current); notify(); };
     notify();
     let accepting = true;
+    let ready = false;
+    let timedOut = false;
+    function startProgress() {
+      if (trackProgress && ready && accepting && !timedOut && !current.progress)
+        current.progress = { executionId: randomUUID(), lastProgressAt: Date.now() };
+    }
     let result: Awaited<ReturnType<typeof runTool>>;
     let lingering: readonly ManagedProcess[] | undefined;
     let scope!: string;
@@ -608,7 +651,6 @@ export function createDispatchRuntime({
     let resumeConflict = false;
     let observedAuthUnauthenticated = false;
     let observedQuotaInRun = false;
-    let timedOut = false;
     let promptRejection: { code: number; reason: string } | undefined;
     let pendingPromptWrite: Promise<void> | undefined;
     let pendingTerminalWrite: Promise<void> | undefined;
@@ -641,6 +683,7 @@ export function createDispatchRuntime({
     function saveChildren(children: SubagentSnapshot[]) {
       if (!accepting) return;
       const previous = new Map(current.subagents?.map(child => [child.childKey, child]));
+      if (current.progress && childProgressChanged(previous, children)) markProgress(current);
       current.subagents = children;
       reportChildren();
       if (children.some(child => {
@@ -927,6 +970,7 @@ export function createDispatchRuntime({
         },
         onTimeout: () => {
           timedOut = true;
+          current.progress = undefined;
           return retryBusy(() => store.recordTimeoutStop(assignmentId));
         },
         onSession: sessionId => {
@@ -937,7 +981,11 @@ export function createDispatchRuntime({
           markLiveSession(sessionId);
           notify();
         },
-        onReady: () => { store.setRunning(assignmentId); notify(); },
+        onReady: () => {
+          store.setRunning(assignmentId);
+          ready = true;
+          notify();
+        },
         onPromptAttempt: (cwd, sessionId) => {
           verifyPa();
           if (pa?.snapshot.continuation && sessionId !== pa.snapshot.continuation.sessionId) {
@@ -957,6 +1005,9 @@ export function createDispatchRuntime({
           }
         },
         onPromptSent: observed => {
+          // v1 has no foreground state callback. For v2 an insertion receipt
+          // alone doesn't establish that the tool has started its turn.
+          if (current.acpVersion !== 2) startProgress();
           try {
             store.recordPromptSent(assignmentId, observed);
             notify();
@@ -982,6 +1033,8 @@ export function createDispatchRuntime({
         onPromptState: state => {
           if (!accepting || current.promptState === state) return;
           current.promptState = state;
+          if (state === "running" || state === "requires_action") startProgress();
+          markProgress(current);
           reportChange();
         },
         onPromptTerminal: stopReason => {
@@ -1001,9 +1054,11 @@ export function createDispatchRuntime({
         approvalPolicy: { allowPersistentOptions: config.allowPersistentToolApprovals === true },
         isApprovalAvailable: typeof approvalEnabled === "function" ? approvalEnabled : undefined,
         onSubagents: !reviewing ? saveChildren : undefined,
+        onExecutionProgress: trackProgress ? () => { if (accepting) markProgress(current); } : undefined,
         onBackgroundWork: !reviewing ? count => {
           if (!accepting || current.backgroundCount === count) return;
           current.backgroundCount = count;
+          markProgress(current);
           reportChange();
         } : undefined,
         onSubagentHandle: !reviewing ? handle => {
@@ -1020,6 +1075,7 @@ export function createDispatchRuntime({
           const approval = createDispatchApproval(details, signal, () => {
             approvals.delete(approval.notice.requestId);
             push.cancelApproval(approval.notice.requestId);
+            markProgress(current);
             reportChange();
           });
           approvals.set(approval.notice.requestId, { ...approval, childKey, projectId: project.id, toolId: tool.id,
@@ -1034,6 +1090,7 @@ export function createDispatchRuntime({
               (!childKey && current.parentEnded) || elicitations.size >= 64) return Promise.resolve({ action: "cancel" });
           const elicitation = createDispatchElicitation(details, signal, () => {
             elicitations.delete(elicitation.notice.requestId);
+            markProgress(current);
             reportChange();
           });
           elicitations.set(elicitation.notice.requestId, { ...elicitation, childKey, projectId: project.id, toolId: tool.id,
@@ -1066,6 +1123,7 @@ export function createDispatchRuntime({
         onStage: stage => {
           if (accepting && current.stage !== stage) {
             current.stage = stage;
+            markProgress(current);
             if (stage === "creating_session" || stage === "resuming_session") {
               recordCheckpoint({ stage });
             }
@@ -1082,6 +1140,8 @@ export function createDispatchRuntime({
           if (!accepting) return;
           const revision = current.revision;
           appendLiveText(current, chunk, messageId);
+          // Chunks keep arriving after the bounded live preview is full.
+          if (chunk) markProgress(current);
           if (current.revision !== revision) notify();
         },
         onThought: chunk => {

@@ -612,6 +612,107 @@ test("根会话任何后台项都计入工作，null 沿用上次列表，[] 表
   assert.deepEqual(counts, [1, 2, 0]);
 });
 
+test("B04 子任务正文超过展示上限后，只有真实追加、替换和新消息刷新进展", () => {
+  let progress = 0;
+  const tracker = new Subagents(() => {}, undefined, undefined, () => progress++);
+  tracker.setRoot("root");
+  tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "child" });
+  const prefix = "x".repeat(24 * 1024);
+  const message = (text: string, messageId = "m", sessionUpdate = "agent_message") =>
+    tracker.observe("child", { sessionUpdate, messageId, content: { type: "text", text } });
+  message(prefix);
+  const start = progress;
+  message("a", "m", "agent_message_chunk");
+  message(prefix + "a");
+  message(prefix + "b");
+  message(prefix + "b");
+  message("new", "next");
+  message("new", "next");
+  assert.equal(progress - start, 3);
+  assert.equal(tracker.snapshot()[0].text, prefix);
+  assert.equal(tracker.snapshot()[0].truncated, true);
+});
+
+test("B04 子任务超限工具活动仍计入启动和结束，重复终态不刷新", () => {
+  let progress = 0;
+  const tracker = new Subagents(() => {}, undefined, undefined, () => progress++);
+  tracker.setRoot("root");
+  tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "child" });
+  const tool = (id: string, status: string, sessionUpdate = "tool_call") =>
+    tracker.observe("child", { sessionUpdate, toolCallId: id, kind: "execute", status });
+  for (let i = 0; i < 128; i++) tool(String(i), "completed");
+  const start = progress;
+  tool("extra", "in_progress");
+  tool("extra", "in_progress");
+  tool("extra", "completed", "tool_call_update");
+  tool("extra", "completed", "tool_call_update");
+  assert.equal(progress - start, 2);
+  assert.equal(tracker.snapshot()[0].activities?.length, 128);
+});
+
+test("B04 子任务工具活动总展示达到 1024 条后仍识别新任务进展", () => {
+  let progress = 0;
+  const tracker = new Subagents(() => {}, undefined, undefined, () => progress++);
+  tracker.setRoot("root");
+  const tool = (child: string, id: string, status: string) =>
+    tracker.observe(child, { sessionUpdate: "tool_call", toolCallId: id, kind: "execute", status });
+  for (let n = 0; n < 8; n++) {
+    const child = "child-" + n;
+    tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: child });
+    for (let i = 0; i < 128; i++) tool(child, String(i), "completed");
+  }
+  tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "extra" });
+  const start = progress;
+  tool("extra", "0", "in_progress");
+  tool("extra", "0", "in_progress");
+  tool("extra", "0", "completed");
+  tool("extra", "0", "completed");
+  assert.equal(progress - start, 2);
+  assert.equal(tracker.snapshot().at(-1)?.activities?.length, 0);
+  assert.equal(tracker.snapshot().at(-1)?.truncated, true);
+});
+
+test("B04 子任务跨会话答复截断后仅真实变化刷新进展", () => {
+  let progress = 0;
+  const tracker = new Subagents(() => {}, undefined, undefined, () => progress++);
+  tracker.setRoot("root");
+  tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "child" });
+  const prefix = "x".repeat(24 * 1024);
+  const reply = (text: string) => tracker.observe("root", {
+    sessionUpdate: "session_message", messageId: "m", senderSessionId: "child",
+    recipientSessionId: "root", content: [{ type: "text", text }],
+  });
+  reply(prefix + "a");
+  const start = progress;
+  reply(prefix + "b");
+  reply(prefix + "b");
+  assert.equal(progress - start, 1);
+  assert.equal(tracker.snapshot()[0].text, prefix);
+});
+
+test("B04 后台身份变化刷新进展，忽略顺序、元数据、历史和重复快照", () => {
+  let progress = 0;
+  const counts: number[] = [];
+  const tracker = new Subagents(() => {}, count => counts.push(count), undefined, () => progress++);
+  tracker.setRoot("root");
+  tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "child" });
+  const terminal = { type: "terminal", terminalId: "a" };
+  const tool = { type: "tool_call", toolCallId: "b" };
+  const state = (session: string, background: unknown[], historical = false) =>
+    tracker.observe(session, { sessionUpdate: "state_update", state: "running", background }, historical);
+  for (const session of ["root", "child"]) {
+    state(session, [terminal, tool]);
+    const start = progress;
+    state(session, [tool, { ...terminal, title: "更新标题" }]);
+    state(session, [tool, { ...terminal, terminalId: "history" }], true);
+    assert.equal(progress, start);
+    state(session, [tool, { ...terminal, terminalId: "c" }]);
+    state(session, [tool, { ...terminal, terminalId: "c" }]);
+    assert.equal(progress, start + 1);
+  }
+  assert.deepEqual(counts, [2]);
+});
+
 test("后台清空后宽限期内开启后续轮时继续等待", async () => {
   const tracker = new Subagents(() => {}, undefined, 200);
   tracker.setRoot("root");

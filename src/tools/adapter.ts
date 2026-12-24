@@ -190,6 +190,8 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onForkCursorRevoked?(sessionId: string, cursorId: string): void;
   onInvalidForkCursor?(): void;
   onSubagents?(children: SubagentSnapshot[]): void;
+  /** A real change observed before the live preview or activity list is clipped. */
+  onExecutionProgress?(): void;
   /** Called when the number of reported background work items changes. Requires onSubagents. */
   onBackgroundWork?(count: number): void;
   /** How long cleared background work must stay clear before the delivered turn finishes. Tests shorten it. */
@@ -1805,7 +1807,9 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
   let deliveredParent = false;
   const collectForkPoints = Boolean(options.collectForkPoints || options.onForkPoints);
   const forkPoints = collectForkPoints || options.onCursor ? new SessionCursors() : undefined;
-  const subagents = options.onSubagents ? new Subagents(options.onSubagents, options.onBackgroundWork, options.backgroundGraceMs) : undefined;
+  const subagents = options.onSubagents ? new Subagents(
+    options.onSubagents, options.onBackgroundWork, options.backgroundGraceMs, options.onExecutionProgress,
+  ) : undefined;
   const buffered: SessionUpdateEvent[] = [];
   let bufferedBytes = 0;
   let incompleteReplay = false;
@@ -2104,7 +2108,8 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       additionalDirectories, callbacks: options,
     }) : undefined;
     const v1Evidence = v2 ? undefined : createDeliveryEvidence(cwd, execution.agentName, options.collectDiffs, additionalDirectories);
-    const latestActivity = !v2 && options.onActivity ? trackToolActivity(options.onActivitiesTruncated) : undefined;
+    const latestActivity = !v2 && (options.onActivity || options.onExecutionProgress)
+      ? trackToolActivity(options.onActivitiesTruncated, options.onExecutionProgress) : undefined;
     const pendingSteers = new Set<Promise<SteerResult>>();
     const turnHandle: ActiveTurnHandle = {
       sessionId: session.sessionId,

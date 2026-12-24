@@ -303,6 +303,7 @@ function FollowExisting({ mandate, client, write, disabled }) {
 const attentionLabels = {
   needs_check: "执行结果待核对", failed: "执行失败", interrupted: "执行中断",
   stopped: "已停止，验收待核对", timeout: "执行超时", missing: "执行结束，未取得答复",
+  stalled: "未观察到进展",
   summary_failed: "总结失败", model_unavailable: "模型未就绪，暂无法总结",
   needs_review: "需要人工核对", gap: "验收缺项",
 };
@@ -329,7 +330,10 @@ function AttentionPanel({ data, taskHref, onFollowTask, write, onPrepare, prepar
           const event = events.get(item.eventId);
           const retry = events.get(item.retryOf);
           return <div key={item.id} className="pa-linked">
-            <time className="muted" dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time>
+            {item.reason === "stalled" ? <div className="pa-settlement">
+              <span>最后一次可见进展 <time dateTime={item.lastProgressAt}>{new Date(item.lastProgressAt).toLocaleString()}</time></span>
+              <strong>已等待 {Math.floor(item.waitedMs / 60_000)} 分钟</strong>
+            </div> : <time className="muted" dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time>}
             {event?.text && <p className="pa-pre">{event.text}</p>}
             <div className="pa-actions">
               <TaskLink {...item} {...{ taskHref, onFollowTask }}>原任务 · {item.assignmentId}</TaskLink>
@@ -359,6 +363,7 @@ function MandateCard({ mandate, selected, onSelect, client, taskHref, onFollowTa
       <TaskLink {...link} {...{ taskHref, onFollowTask }}>原任务 · {link.assignmentId}</TaskLink>
       {link.active !== 0 && link.active !== false && <ResultLink {...link} {...{ taskHref, onFollowTask }} />}
       <SettlementStatus item={link} />
+      {link.state === "running" && link.progressUnknown && <span className="muted">暂无法判断执行进展</span>}
       <span className="muted">{link.active === 0 || link.active === false ? "授权已撤回" : scopeLabel(link.resultGrant)}</span>
       {link.state === "needs_check" && <p role="status">旧执行结果未知，请进入原任务核对。</p>}
       {link.active !== 0 && link.active !== false && <GrantRevoke id={link.grantId} version={link.grantVersion} disabled={disabled} write={write} />}

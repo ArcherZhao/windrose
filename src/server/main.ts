@@ -63,7 +63,7 @@ import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { acquireSteering, appendLiveSteer, canNotifyParent, createDispatchRuntime, liveSnapshot, stoppedFeedback,
+import { acquireSteering, appendLiveSteer, canNotifyParent, createDispatchRuntime, dispatchProgress, liveSnapshot, stoppedFeedback,
   type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
@@ -788,6 +788,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
 
   const pa = new PersonalAgent({config,store,projects,requireTool,approvalEnabled,log:app.log,
+    progress: id => dispatchProgress(live.get(id)),
     schedule: () => schedule()},paConfig);
   let toolAuth!: ReturnType<typeof createToolAuthRuntime>;
   const dispatch = createDispatchRuntime({

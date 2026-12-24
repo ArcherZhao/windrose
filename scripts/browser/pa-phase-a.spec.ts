@@ -749,3 +749,110 @@ assistant("B05 合并卡折叠与整组处理，版本变化后保留补测文�
   expect(sent).toHaveLength(1);
   expect(sent[0].body.ids).toEqual(["item-a1", "item-a2"]);
 });
+
+assistant("B03 仅对无法判断进展的执行显示提示，保留后台与原任务入口", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  state.attention = [];
+  state.events = [];
+  const linked = (assignmentId: string, fields: { state?: string; progressUnknown?: boolean; delivery?: string; background?: string; resultId?: string }) => ({
+    assignmentId, taskId: "task", active: 1, resultGrant: "status", state: "running", ...fields,
+  });
+  const links = [
+    linked("queued", { state: "queued" }),
+    linked("starting", { state: "starting" }),
+    linked("waiting", {}),
+    linked("unknown", { progressUnknown: true }),
+    linked("background", { delivery: "delivered", background: "pending", resultId: "report" }),
+  ];
+  state.mandates[0].links = links;
+  const sent: string[] = [];
+  await interceptPa(page, state, path => { sent.push(path); return {}; });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = page.getByRole("region", { name: "个人助理对话" });
+  const mandate = pa.getByRole("article", { name: "委托 检查重启恢复" });
+  const unknown = mandate.locator(".pa-linked").filter({ hasText: "原任务 · unknown" });
+  await expect(unknown).toContainText("暂无法判断");
+  await expect(mandate.getByText(/暂无法判断/)).toHaveCount(1);
+  await expect(mandate.getByRole("link", { name: "原任务 · waiting" })).toHaveAttribute("href", "/?task=task#assignment-waiting");
+  await expect(mandate.getByText("后台工作未结束")).toBeVisible();
+  await expect(mandate.getByRole("link", { name: "查看原结果" })).toHaveAttribute("href", "/?task=task#result-report");
+  await expect(pa.getByRole("region", { name: "待处理" })).toHaveCount(0);
+  links[3].progressUnknown = false;
+  await pa.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(unknown).not.toContainText("暂无法判断");
+  expect(sent).toHaveLength(0);
+});
+
+assistant("B04 无进展提醒展示巡检时间和等待时长，恢复后消失，再次停滞可独立忽略", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  state.ready = false;
+  state.events = [];
+  const stalled = {
+    ...state.attention[0], reason: "stalled", transient: true, eventId: undefined, resultId: undefined,
+    canRetest: false, lastProgressAt: "2026-01-01T09:40:00Z", waitedMs: 20 * 60_000,
+  };
+  state.attention = [stalled];
+  state.mandates[0].links = [{ ...stalled, state: "running", active: 1, resultGrant: "status" }];
+  const sent: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    sent.push({ path, body });
+    state.attention = [];
+    return {};
+  });
+  await page.setViewportSize({ width: 320, height: 820 });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = page.getByRole("region", { name: "个人助理对话" });
+  const attention = pa.getByRole("region", { name: "待处理" });
+  const refresh = pa.getByRole("button", { name: "刷新", exact: true });
+  await expect(attention.locator("summary")).toHaveText("检查重启恢复 · 未观察到进展 · 1 项");
+  await expect(attention).toContainText("最后一次可见进展");
+  await expect(attention.locator("time").last()).toHaveAttribute("datetime", stalled.lastProgressAt);
+  await expect(attention).toContainText("已等待 20 分钟");
+  await expect(attention.getByRole("link", { name: "原任务 · a1" })).toHaveAttribute("href", "/?task=task#assignment-a1");
+  await expect(attention.getByRole("button")).toHaveCount(1);
+  await expect(attention.getByRole("button", { name: "忽略本次" })).toBeEnabled();
+  expect(await attention.evaluate(el => el.scrollWidth <= el.clientWidth + 2)).toBe(true);
+  state.attention = [{ ...stalled, waitedMs: 21 * 60_000 }];
+  await refresh.click();
+  await expect(attention).toContainText("已等待 21 分钟");
+  await expect(attention.getByRole("button")).toHaveCount(1);
+  state.attention = [];
+  await refresh.click();
+  await expect(attention).toHaveCount(0);
+  state.attention = [{ ...stalled, id: "again", lastProgressAt: "2026-01-01T10:02:00Z" }];
+  await refresh.click();
+  await attention.getByRole("button", { name: "忽略本次" }).click();
+  await expect(attention).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ path: "/api/pa/attention/dismiss", body: { ids: ["again"] } });
+});
+
+assistant("B05 同委托新停滞加入后，忽略旧项只发送该项 ID", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  state.events = [];
+  const items = state.attention.map((item, index) => ({
+    ...item, reason: "stalled", transient: true, canRetest: false, eventId: undefined, resultId: undefined,
+    lastProgressAt: "2026-01-01T09:40:00Z", waitedMs: (21 - index) * 60_000,
+  }));
+  state.attention = [items[0]];
+  state.mandates[0].links = items.map(item => ({ ...item, state: "running", active: 1, resultGrant: "status" }));
+  const sent: string[][] = [];
+  await interceptPa(page, state, (path, body) => {
+    expect(path).toBe("/api/pa/attention/dismiss");
+    sent.push(body.ids);
+    state.attention = state.attention.filter(item => !body.ids.includes(item.id));
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = page.getByRole("region", { name: "个人助理对话" });
+  const attention = pa.getByRole("region", { name: "待处理" });
+  await expect(attention.locator("summary")).toHaveText("检查重启恢复 · 未观察到进展 · 1 项");
+  state.attention = items;
+  await pa.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(attention.locator("summary")).toHaveText("检查重启恢复 · 未观察到进展 · 2 项");
+  await attention.locator(".pa-linked").filter({ hasText: "原任务 · a1" }).getByRole("button", { name: "忽略本次" }).click();
+  await expect(attention.getByRole("link", { name: "原任务 · a2" })).toBeVisible();
+  await expect(attention.getByRole("link", { name: "原任务 · a1" })).toHaveCount(0);
+  await expect(attention).toContainText("已等待 20 分钟");
+  expect(sent).toEqual([["item-a1"]]);
+});

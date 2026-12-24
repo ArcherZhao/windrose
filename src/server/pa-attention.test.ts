@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { readPaConfig } from "../pa/config.ts";
-import { dismissAttention, syncAttention } from "./pa-attention.ts";
+import { dismissAttention, inspectionUnknown, resetInspection, syncAttention } from "./pa-attention.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { PersonalAgent } from "./pa-service.ts";
 import { delivery, scanSettled } from "./pa-results.ts";
@@ -20,6 +20,9 @@ function setup(t: TestContext, resultGrant = "full") {
   const cwd = realpathSync(mkdtempSync(join(tmpdir(), "windrose-pa-")));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   const database = join(cwd, "main.sqlite");
+  let now = Date.UTC(2026, 0, 1);
+  const signals = new Map<string, { executionId: string; lastProgressAt: number; waiting: boolean } | null>();
+  let reads = 0;
   let store = new Store(database, false);
   t.after(() => store.close());
   const config = {
@@ -37,8 +40,10 @@ function setup(t: TestContext, resultGrant = "full") {
       schedule: () => {},
       requireTool: () => tool,
       approvalEnabled: () => false,
+      now: () => now,
+      progress: (id: string) => { reads++; return signals.get(id); },
     },
-    readPaConfig({ enabled: true, apiKeyEnv: "TEST_PA_NO_KEY" }),
+    readPaConfig({ enabled: true, followUp: true, apiKeyEnv: "TEST_PA_NO_KEY" }),
   );
   let pa = open();
   function draft(projectId = "one") {
@@ -54,6 +59,8 @@ function setup(t: TestContext, resultGrant = "full") {
   }
   const a = draft();
   const { assignmentId, taskId, grantId } = a.confirm().body as Record<string, string>;
+  // Confirmation wakes the PA while the dispatch is still queued.
+  now += 60_000;
   const settle = () => {
     const project = pa.host.projects.requireActive("one");
     store.succeed(assignmentId, "报告正文", { id: "session", scope: sessionScopes(project, tool).scope });
@@ -76,6 +83,15 @@ function setup(t: TestContext, resultGrant = "full") {
     get pa() { return pa; }, assignmentId, taskId, mandateId: a.id, grantId, settle, summarize,
     reopen() { store.close(); store = new Store(database, false); pa = open(); },
     sync: (ready = true) => writeTransaction(pa.db, () => syncAttention(pa, ready)),
+    inspect: () => writeTransaction(pa.db, () => syncAttention(pa, false, { inspect: true, checkRetest: false })),
+    advance(ms: number) { now += ms; },
+    get now() { return now; },
+    get reads() { return reads; },
+    signals,
+    running(id = assignmentId) {
+      pa.run("UPDATE assignments SET state='running' WHERE id=?", id);
+      signals.set(id, { executionId: randomUUID(), lastProgressAt: now, waiting: false });
+    },
     dismiss: (ids: string[]) => writeTransaction(pa.db, () => dismissAttention(pa, ids, true)),
   };
 }
@@ -229,5 +245,197 @@ for (const change of ["revoked", "deleted", "cancelled", "goal", "report", "rewo
     if (change === "rewound") f.pa.run("UPDATE pa_actions SET sessionRewound=1 WHERE assignmentId=?", f.assignmentId);
     if (change === "rewound") assert.deepEqual(f.sync(), [{ ...item, canRetest: false }]);
     else assert.deepEqual(f.sync(), []);
+  });
+}
+
+const minute = 60_000;
+test("B03 启动、未知、首答后和用户交互期间不累计停滞时间", t => {
+  const f = setup(t, "status");
+  f.inspect();
+  f.pa.run("UPDATE assignments SET state='starting' WHERE id=?", f.assignmentId);
+  f.advance(minute);
+  f.inspect();
+  assert.equal(f.reads, 0);
+  f.running();
+  f.signals.delete(f.assignmentId);
+  f.advance(minute);
+  assert.deepEqual(f.inspect(), []);
+  assert.deepEqual([...inspectionUnknown(f.pa)], [f.assignmentId]);
+  assert.equal(f.pa.view().mandates[0].links[0].progressUnknown, true);
+  f.signals.set(f.assignmentId, null);
+  f.advance(21 * minute);
+  assert.deepEqual(f.inspect(), []);
+  assert.equal(inspectionUnknown(f.pa).size, 0);
+  assert.equal(f.pa.view().mandates[0].links[0].progressUnknown, undefined);
+  f.running();
+  f.advance(minute);
+  f.inspect();
+  f.advance(19 * minute);
+  f.signals.get(f.assignmentId)!.waiting = true;
+  assert.deepEqual(f.inspect(), []);
+  f.advance(22 * minute);
+  assert.deepEqual(f.inspect(), []);
+  f.signals.get(f.assignmentId)!.waiting = false;
+  f.signals.get(f.assignmentId)!.lastProgressAt = f.now;
+  f.advance(minute);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(19 * minute);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(minute);
+  assert.equal(f.inspect()[0].reason, "stalled");
+  f.signals.set(f.assignmentId, null);
+  assert.deepEqual(f.sync(), []);
+});
+
+test("B08 关闭跟进时不采样，恢复后的首次观察和委托暂停均重新起算", t => {
+  const f = setup(t, "status");
+  f.running();
+  f.pa.config.followUp = false;
+  f.pa.wake();
+  f.advance(30 * minute);
+  f.pa.wake();
+  assert.equal(f.pa.view().attention, undefined);
+  assert.equal(f.reads, 0);
+  f.reopen();
+  f.pa.wake();
+  assert.deepEqual(f.pa.view().attention, []);
+  f.advance(19 * minute);
+  const control = (revision: number, action: string) => f.pa.command("control", f.mandateId, {
+    recipient: f.pa.recipient, requestId: randomUUID(), revision, action,
+  });
+  control(1, "pause");
+  control(2, "resume");
+  f.advance(minute);
+  f.pa.wake();
+  assert.deepEqual(f.pa.view().attention, []);
+  f.advance(20 * minute);
+  f.pa.wake();
+  assert.equal(f.pa.view().attention?.[0]?.reason, "stalled");
+});
+
+test("B04 限频巡检，忽略后恢复及复发使用新身份", t => {
+  const f = setup(t, "status");
+  f.running();
+  const start = f.now;
+  assert.deepEqual(f.inspect(), []);
+  const reads = f.reads;
+  f.advance(minute - 1);
+  f.inspect();
+  assert.equal(f.reads, reads);
+  f.advance(19 * minute - 1);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(2);
+  assert.deepEqual(f.sync(), []);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(minute);
+  const [first] = f.inspect();
+  assert.equal(first.reason, "stalled");
+  assert.equal(first.lastProgressAt, new Date(start).toISOString());
+  assert.equal(first.waitedMs, 21 * minute);
+  assert.equal(first.transient, true);
+  assert.equal(first.canRetest, false);
+  assert.equal(first.createdAt, new Date(f.now).toISOString());
+  for (let i = 0; i < 3; i++) {
+    f.advance(minute);
+    assert.equal(f.inspect()[0].id, first.id);
+  }
+  assert.deepEqual(f.dismiss([first.id]), [first.id]);
+  f.advance(minute);
+  assert.deepEqual(f.inspect(), []);
+  f.signals.get(f.assignmentId)!.lastProgressAt = f.now;
+  assert.deepEqual(f.sync(), []);
+  f.advance(20 * minute);
+  const [second] = f.inspect();
+  assert.notEqual(second.id, first.id);
+  assert.deepEqual(f.dismiss([first.id]), []);
+  assert.deepEqual(f.sync(), [second]);
+  assert.equal(f.pa.all("SELECT id FROM pa_events WHERE type='notice'").length, 0);
+  assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?", f.assignmentId)!.state, "running");
+});
+
+test("B05 同一委托下两次运行独立处理，恢复一项不影响另一项", t => {
+  const f = setup(t, "status");
+  f.running();
+  f.inspect();
+  f.advance(20 * minute);
+  const [first] = f.inspect();
+  const next = f.pa.host.store.enqueue(f.taskId, "codex", "补测", null);
+  f.pa.link(f.pa.mandate(f.mandateId), f.taskId, next.assignmentId, "status");
+  f.running(next.assignmentId);
+  f.advance(minute);
+  f.inspect();
+  f.advance(20 * minute);
+  const [same, second] = f.inspect();
+  assert.equal(same.id, first.id);
+  assert.equal(second.assignmentId, next.assignmentId);
+  assert.deepEqual(f.dismiss([first.id]), [first.id]);
+  f.signals.get(f.assignmentId)!.lastProgressAt = f.now;
+  f.advance(minute);
+  assert.equal(f.inspect()[0].id, second.id);
+  assert.deepEqual(f.dismiss([first.id]), []);
+  assert.equal(f.sync()[0].id, second.id);
+  f.pa.host.store.succeed(next.assignmentId, "已完成");
+  assert.deepEqual(f.sync(), []);
+});
+
+test("B04 到达阈值时复核执行，恰好恢复不产生提醒", t => {
+  const f = setup(t, "status");
+  f.running();
+  f.inspect();
+  f.advance(20 * minute);
+  const read = f.pa.host.progress!;
+  let checks = 0;
+  f.pa.host.progress = id => {
+    if (++checks === 2) f.signals.get(id)!.lastProgressAt = f.now;
+    return { ...read(id)! };
+  };
+  assert.deepEqual(f.inspect(), []);
+  assert.equal(f.pa.get("SELECT id FROM pa_attention WHERE grantId=?", f.grantId), undefined);
+  f.advance(minute);
+  assert.deepEqual(f.inspect(), []);
+});
+
+test("B03 重启、暂停恢复及新执行身份均重新计时，保留同来源处理记录", t => {
+  const f = setup(t, "status");
+  f.running();
+  f.inspect();
+  f.advance(20 * minute);
+  const [item] = f.inspect();
+  f.dismiss([item.id]);
+  f.reopen();
+  f.advance(25 * minute);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(20 * minute);
+  assert.deepEqual(f.inspect(), []);
+  f.pa.revise(f.mandateId, 1, "paused");
+  resetInspection(f.pa, f.mandateId);
+  f.pa.revise(f.mandateId, 2, "active");
+  f.advance(25 * minute);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(20 * minute);
+  assert.deepEqual(f.inspect(), []);
+  f.signals.get(f.assignmentId)!.executionId = randomUUID();
+  f.advance(minute);
+  assert.deepEqual(f.inspect(), []);
+  f.advance(20 * minute);
+  const [next] = f.inspect();
+  assert.notEqual(next.id, item.id);
+  assert.deepEqual(f.dismiss([item.id]), []);
+});
+
+for (const change of ["revoked", "deleted", "cancelled"]) {
+  test("B06 停滞提醒跟随授权和任务失效 " + change, t => {
+    const f = setup(t, "status");
+    f.running();
+    f.inspect();
+    f.advance(20 * minute);
+    const [item] = f.inspect();
+    if (change === "revoked") f.pa.run("UPDATE pa_grants SET active=0 WHERE id=?", f.grantId);
+    if (change === "deleted") f.pa.run("UPDATE tasks SET lifecycle='deleted' WHERE id=?", f.taskId);
+    if (change === "cancelled") f.pa.revise(f.mandateId, 1, "cancelled");
+    f.pa.wake();
+    assert.equal(f.pa.get("SELECT id FROM pa_attention WHERE grantId=?", f.grantId), undefined);
+    assert.deepEqual(f.dismiss([item.id]), []);
+    assert.deepEqual(f.sync(), []);
   });
 }
