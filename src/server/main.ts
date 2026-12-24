@@ -58,7 +58,8 @@ import { createArtifactReader, inside, registerArtifactRoutes, type ArtifactPriv
 import { registerSessionReaders } from "./routes/session-read.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { requireCurrentPairingBinding } from "../../scripts/remote-pairing.ts";
-import { sameMemoryProjectIdentity, Store, taskBodiesLimit, type FreezeContext, type HandoffMaterialSelection, type ToolPreferences } from "./store.ts";
+import { sameMemoryProjectIdentity, Store, taskBodiesLimit, type ForkTarget, type FreezeContext, type HandoffMaterialSelection, type MoveTarget,
+  type ToolPreferences } from "./store.ts";
 import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
@@ -69,7 +70,7 @@ import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
 import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
-  taskLifecyclePath, taskTitlePath, text } from "./request-input.ts";
+  assignmentLocatePath, sessionMovePath, taskLifecyclePath, taskMergePath, taskTitlePath, text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, resolveResultEvidence, resolveResultOrigin, type AssignmentRouteMode } from "./routes/memory.ts";
@@ -572,6 +573,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
             if (!current) throw new RequestError(503, "项目身份暂时无法核对，请稍后重试", "MEMORY_PROJECT_UNAVAILABLE");
             return checkTrajectoryProject(effectiveMemory.root, current) ? current : undefined;
           }),
+          locate: assignmentId => store.assignmentTaskId(assignmentId),
         },
         review: reviewIds.length ? {
           resolveProject: (refs, key, cache) => {
@@ -1859,6 +1861,76 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
+  function readTaskVersion(value: unknown, name = "expectedTaskVersion") {
+    const version = text(value, name, 64);
+    if (!/^[a-f0-9]{64}$/.test(version)) throw new RequestError(400, `无效的 ${name}`);
+    return version;
+  }
+
+  function readTaskTarget(value: unknown, versioned: true): MoveTarget;
+  function readTaskTarget(value: unknown, versioned: false): ForkTarget;
+  function readTaskTarget(value: unknown, versioned: boolean): MoveTarget | ForkTarget {
+    const target = value as Record<string, unknown> | null;
+    if (!target || typeof target !== "object" || Array.isArray(target)) throw new RequestError(400, "需要目标任务");
+    const keys = Object.keys(target);
+    if (keys.length === 1 && keys[0] === "new") {
+      const created = target.new as Record<string, unknown> | null;
+      if (!created || typeof created !== "object" || Array.isArray(created) || Object.keys(created).some(key => key !== "title")) {
+        throw new RequestError(400, "无效的新任务");
+      }
+      const title = typeof created.title === "string" ? created.title.trim() : created.title;
+      if (title === undefined || title === "") return { new: {} };
+      if (typeof title === "string" && /[\x00-\x1f\x7f\u0085\u2028\u2029]/u.test(title)) {
+        throw new RequestError(400, "任务标题必须为单行");
+      }
+      return { new: { title: text(title, "任务标题", 160) } };
+    }
+    const taskId = text(target.taskId, "目标任务 ID", 128);
+    if (keys.length !== (versioned ? 2 : 1)) throw new RequestError(400, "无效的目标任务");
+    return versioned ? { taskId, expectedTaskVersion: readTaskVersion(target.expectedTaskVersion, "目标任务版本") } : { taskId };
+  }
+
+  for (const [route, merge] of [[sessionMovePath, false], [taskMergePath, true]] as const) {
+    for (const path of [route, boundWorkstationPath(route)]) {
+      app.post<{ Params: { id: string } }>(path, (request, reply) => {
+        requireTrustedRead(request);
+        const id = text(request.params.id, "任务 ID", 128);
+        const input = body(request);
+        const fields = merge ? ["target", "expectedTaskVersion"] : ["sessionKeys", "target", "expectedTaskVersion"];
+        if (Object.keys(input).some(key => !fields.includes(key))) {
+          throw new RequestError(400, merge ? "合并任务只接受目标任务和任务版本" : "移动会话只接受会话、目标任务和任务版本");
+        }
+        let sessionKeys: string[] | undefined;
+        if (!merge) {
+          if (!Array.isArray(input.sessionKeys) || !input.sessionKeys.length || input.sessionKeys.length > 256) {
+            throw new RequestError(400, "请选择要移动的会话");
+          }
+          sessionKeys = [...new Set(input.sessionKeys.map(key => text(key, "会话", 2048)))].sort();
+        }
+        const target = readTaskTarget(input.target, true);
+        const expectedTaskVersion = readTaskVersion(input.expectedTaskVersion);
+        const normalized = { ...(sessionKeys ? { sessionKeys } : {}), target, expectedTaskVersion };
+        const receipt = write(request, route.replace(":id", encodeURIComponent(id)), normalized, () => ({
+          status: 200, body: store.moveSessions(id, sessionKeys ?? "all", target, expectedTaskVersion),
+        }));
+        // write() refreshes the source task. The destination changed in the same transaction.
+        const { targetTaskId } = receipt.body;
+        if (typeof targetTaskId === "string") {
+          notifyTaskEvent(targetTaskId);
+          memory?.scheduleTask(targetTaskId);
+        }
+        return reply.code(receipt.status).send(receipt.body);
+      });
+    }
+  }
+
+  app.get<{ Params: { id: string } }>(assignmentLocatePath, async request => {
+    requireTrustedRead(request);
+    const taskId = store.assignmentTaskId(text(request.params.id, "派发 ID", 128));
+    if (!taskId) throw new RequestError(404, "找不到派发");
+    return { taskId };
+  });
+
   function revisionHints(raw?: string): Record<string, unknown> {
     if (typeof raw === "string") {
       try {
@@ -2372,6 +2444,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     const forkFromAssignmentId = mode === "fork" ? text(value.forkFromAssignmentId, "forkFromAssignmentId", 128) : undefined;
     const forkCursorId = mode === "fork" && value.cursorId !== undefined ? text(value.cursorId, "cursorId", 1024) : undefined;
+    let forkTarget: ForkTarget | undefined;
+    if (Object.hasOwn(value, "target")) {
+      // Recovery forks root at a failed turn in this task. Only a cursor fork starts a branch of its own.
+      if (!forkCursorId) throw new RequestError(400, "只有定点分叉可以选择目标任务");
+      forkTarget = readTaskTarget(value.target, false);
+    }
     let sourceRange;
     if (mode === "excerpt" || (mode === "material" && Object.hasOwn(value, "sourceRange"))) {
       if (!sourceResultId || !isSourceRange(value.sourceRange)) {
@@ -2461,7 +2539,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         status: 201,
         body: store.enqueue(id, toolId, instruction, sourceResultId, resume, settings, config.timeoutMs, imageId, sourceRange, {
           collectDiffs, material, freezeContext, fileReferenceInput: fileReferences, revision,
-          clientSubmittedAt: readClientSubmittedAt(value.clientSubmittedAt),
+          clientSubmittedAt: readClientSubmittedAt(value.clientSubmittedAt), target: forkTarget,
         }),
       };
     };
@@ -2471,6 +2549,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       ...fileReferenceInput, ...revision,
       ...(imageId ? { imageId } : {}), ...(sourceRange ? { sourceRange } : {}),
       ...(material ? { material } : {}), ...(collectDiffs ? { collectDiffs: true } : {}), ...(context ? { context } : {}),
+      ...(forkTarget ? { target: forkTarget } : {}),
     }, action);
   }
 

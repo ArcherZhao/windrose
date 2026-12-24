@@ -64,10 +64,10 @@ export function resolveResultEvidence(store: Store, ref: string) {
 export function readEvidence(store: Store, ref: string) {
   const task = /^wr:\/\/([^/]+)\/task\/([^/]+)\/assignment\/([^/#]+)$/.exec(ref);
   if (task && isUuid4(task[1])) {
-    const evidence = store.memoryAssignment(task[2], task[3]);
+    const evidence = store.memoryAssignment(task[3]);
     if (evidence?.workstationUuid === task[1]) {
-      const { instruction, state, error, resultText } = evidence;
-      return { ref, taskId: task[2], assignmentId: task[3],
+      const { taskId, instruction, state, error, resultText } = evidence;
+      return { ref, taskId, assignmentId: task[3],
         text: [instruction, state, error, resultText?.slice(0, 32_000).toWellFormed()].filter(Boolean).join("\n\n") };
     }
   }

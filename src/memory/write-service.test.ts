@@ -147,6 +147,25 @@ test("轨迹偏好仅在本地去重，关闭提取后仍可审批并要求直�
     { decision: "reject", expectedProposalEtag: pending.etag }).status, 200);
 });
 
+test("纠偏会话移到其他任务后，轨迹偏好提案按派发当前所在任务核对证据", t => {
+  const f = fixture(t);
+  const { taste, draft } = tasteFixture(f);
+  const original = taste.read;
+  const moved = { ...taste, read: (taskId: string) => taskId === "moved-task" ? original("taste-task") : undefined,
+    locate: (assignmentId: string) => assignmentId === "correction" ? "moved-task" : undefined };
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root: f.root }, f.directory), f.database), f.store);
+  t.after(() => memory.close());
+  const writer = f.open({ taste: moved, review: {
+    resolveProject: () => f.project, evidence: () => undefined, candidates: () => [],
+    duplicateLookup: project => memory.duplicateLookup(project),
+  } });
+  const proposal = draft("d");
+  assert.equal(writer["publishTaste"](proposal, f.project), "done");
+  const [item] = writer.inbox(proposal.proposalId).items;
+  assert.equal(writer.execute(actor, "approve-moved", `/api/memory/inbox/${proposal.proposalId}/decide`,
+    { decision: "approve", expectedProposalEtag: item.etag, expectedTargetEtag: null }).status, 200);
+});
+
 test("轨迹发布批次内复用本地去重，新增提案参与后续检查且下批重新读取", t => {
   const f = fixture(t);
   const { taste, draft } = tasteFixture(f);
@@ -2201,7 +2220,7 @@ test("离线重签拒绝服务锁、活动派发和待核对意图，保留证�
     identity.dbUuid);
   assert.equal(db.prepare("SELECT source_db_uuid FROM archived_memory_write_intents WHERE request_id = 'uncertain'").get()?.source_db_uuid,
     identity.dbUuid);
-  assert.equal(store.memoryAssignment(assignment.taskId, assignment.assignmentId)?.workstationUuid, identity.workstationUuid);
+  assert.equal(store.memoryAssignment(assignment.assignmentId)?.workstationUuid, identity.workstationUuid);
 });
 
 test("Dreaming 路径限于引用的同项目证据，批准后可跨语言召回英文记忆", async t => {

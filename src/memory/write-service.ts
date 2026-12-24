@@ -978,7 +978,9 @@ export class MemoryWriteService {
 
   private checkTasteApprovalEvidence(root: string, proposal: InboxItem) {
     const direct = /^wr:\/\/([^/]+)\/task\/([^/]+)\/assignment\/([^/]+)$/u.exec(proposal.evidenceRefs[0]);
-    const task = direct?.[1] === this.options.identity.workstationUuid ? this.options.taste?.read(direct[2]) : undefined;
+    const taste = this.options.taste;
+    const task = direct?.[1] === this.options.identity.workstationUuid
+      ? taste?.read(taste.locate?.(direct[3]) ?? direct[2]) : undefined;
     if (!task || !direct || task.project.key !== proposal.projectKey ||
         !checkTrajectoryProject(root, task.project) ||
         !hasDirectTasteEvidence(task, direct[3])) {

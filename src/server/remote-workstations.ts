@@ -9,7 +9,8 @@ import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
 import { artifactContentLimit, artifactContentPath, artifactContentPolicy, artifactContentTypes, artifactListPath } from "./artifact-routes.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { RequestError } from "./request-error.ts";
-import { boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath, taskLifecyclePath, taskTitlePath } from "./request-input.ts";
+import { assignmentLocatePath, boundWorkstationPath, commandReceiptPath, expectedWorkstationHeader, imageUploadPath, sessionMovePath,
+  taskLifecyclePath, taskMergePath, taskTitlePath } from "./request-input.ts";
 import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewPath, memoryMutationPaths,
   memoryReadPaths, newContextPath } from "./routes/memory.ts";
 
@@ -44,9 +45,10 @@ const workspaceRoutes = {
     "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",
     "/api/tasks/:id/assignments/:assignmentId/material",
     "/api/tasks/:id/results/:resultId/material-candidates", artifactListPath, artifactContentPath,
-    assignmentContextPath, ...memoryReadPaths],
+    assignmentContextPath, assignmentLocatePath, ...memoryReadPaths],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
     taskLifecyclePath, boundWorkstationPath(taskLifecyclePath), taskTitlePath, boundWorkstationPath(taskTitlePath),
+    sessionMovePath, boundWorkstationPath(sessionMovePath), taskMergePath, boundWorkstationPath(taskMergePath),
     "/api/assignments/:id/cancel", "/api/assignments/:id/stop",
     "/api/sessions/read", "/api/sessions/read/close",
     "/api/assignments/:id/subagents/:childKey/cancel", boundWorkstationPath("/api/assignments/:id/subagents/:childKey/cancel"),
