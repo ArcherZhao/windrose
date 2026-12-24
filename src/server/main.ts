@@ -6,7 +6,6 @@ import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { basename, dirname, resolve } from "node:path";
-import { serviceConfigPath } from "../config-path.ts";
 import { setImmediate as yieldToRequests, setTimeout as sleep } from "node:timers/promises";
 import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
@@ -19,6 +18,7 @@ import { checkProjectIdentity, checkTrajectoryProject, getProjectIdentity, isUui
 import { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions, ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
 import { MemoryWriteService } from "../memory/write-service.ts";
+import { serviceConfigPath } from "../config-path.ts";
 import { acquireProcessLock } from "../process-lock.ts";
 import { composerSettingsMediaType, instructionPartsMediaType, projectFilePaths, sameFileReferenceBinding,
   type FileReferenceBinding } from "../instruction-parts.ts";
@@ -353,7 +353,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
   resumePairing?: boolean;
   pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
-  /** Main config file. Its directory's windrose/tessera config files and backups stay unreadable as artifacts. */
   execute?: typeof runTool;
   projectDirectoryPlatform?: NodeJS.Platform;
   readHandshake?: typeof readToolHandshake;

@@ -231,8 +231,9 @@ export function createWorkspaceClient(workstation, allDrafts) {
         throw error;
       }
       await new Promise((resolve, reject) => {
-        const timer = setTimeout(resolve, retryAfter);
-        signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+        const abort = () => { clearTimeout(timer); reject(signal.reason); };
+        const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, retryAfter);
+        signal?.addEventListener("abort", abort, { once: true });
       });
     }
   }

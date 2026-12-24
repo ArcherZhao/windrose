@@ -70,7 +70,7 @@
 本次补充：
 
 - **数据库所在目录**（`dirname(databasePath)`，默认是 `var/`）整体私有。这样可以覆盖配置备份和数据库副本，例如 `var/windrose.local.json.bak-*`、`var/before-notification-cleanup-*/windrose.sqlite`。如果该目录本身就是某个可读目录，则只把以数据库文件名开头的文件视为私有。
-- **配置所在目录**中所有 `windrose.local.json*` 和 `tessera.local.json*`。主配置可能含 `tool.env` 密钥，而 Windrose 仓库本身就是登记项目。`createApp` 目前不知道配置路径，改为像 `additionalRemoteFiles` 一样由 `startup.ts` 传入。
+- **配置所在目录**中所有 `windrose.local.json*` 和 `tessera.local.json*`。主配置可能含 `tool.env` 密钥，而 Windrose 仓库本身就是登记项目。配置路径与启动时相同，由 `serviceConfigPath()` 取得；主配置无论如何命名，其同名备份也一并私有。
 
 ### 列表路由
 

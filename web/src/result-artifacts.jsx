@@ -42,6 +42,12 @@ function useImages(readArtifact, taskId, resultId) {
     const key = `${artifact.source}\n${artifact.modifiedAt ?? ""}`;
     let entry = images.current.get(key);
     if (!entry) {
+      for (const [stale, image] of images.current) {
+        if (stale.startsWith(`${artifact.source}\n`)) {
+          images.current.delete(stale);
+          image.then(item => item.revoke(), () => {});
+        }
+      }
       entry = read();
       entry.catch(() => images.current.delete(key));
       images.current.set(key, entry);
