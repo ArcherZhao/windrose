@@ -94,6 +94,10 @@ function GrantRevoke({ id, version, disabled, write }) {
     onClick={() => void write(sectionPath("grants", id, "revoke"), { version })}>撤回授权</button>;
 }
 
+function retryInput(event) {
+  return event.type === "notice" ? { retryOf: event.id, retrySeq: event.seq } : { retryOf: event.id };
+}
+
 function EventCard({ event, mandate, write, onSelect, onAssociate, disabled, modelReady, onRetry, taskHref, onFollowTask }) {
   const canReply = mandate?.status === "active";
   return <article className="pa-event" id={`pa-event-${event.id}`} tabIndex={-1} data-type={event.type} aria-label={eventNames[event.type] ?? "事件"}>
@@ -105,12 +109,13 @@ function EventCard({ event, mandate, write, onSelect, onAssociate, disabled, mod
       </time>}
     </div>
     {event.statusQuery && !event.evidenceChanged && <p className="muted">以下为当时的状态快照，最新进度请重新查询。</p>}
+    {event.previousGoal && <InlineNotice>委托目标已更新，以下总结仅对应当时的要求。</InlineNotice>}
     {event.evidenceChanged && <InlineNotice>原始证据已变化，以下为历史答复，请重新核对。</InlineNotice>}
     {event.text && <p className="pa-pre">{event.text}</p>}
     {mandate && <span className="muted">委托 · {mandate.title}</span>}
     <SourceLinks sources={event.sourceRefs} {...{ taskHref, onFollowTask }} />
     <div className="pa-actions">
-      {canReply && <button type="button" className="quiet" disabled={disabled} onClick={() => onSelect(mandate.id)}>回复本委托</button>}
+      {canReply && <button type="button" className="quiet" disabled={disabled || !onSelect} onClick={() => onSelect(mandate.id)}>回复本委托</button>}
       {onAssociate && event.text && ["input", "answer"].includes(event.type) && ["done", "consumed"].includes(event.status) &&
         <button type="button" className="quiet" disabled={disabled} onClick={() => onAssociate(event)}>引用此条</button>}
       {["input", "notice"].includes(event.type) && event.status === "failed" && <button type="button" className="quiet"
@@ -295,6 +300,57 @@ function FollowExisting({ mandate, client, write, disabled }) {
   </details>;
 }
 
+const attentionLabels = {
+  needs_check: "执行结果待核对", failed: "执行失败", interrupted: "执行中断",
+  stopped: "已停止，验收待核对", timeout: "执行超时", missing: "执行结束，未取得答复",
+  summary_failed: "总结失败", model_unavailable: "模型未就绪，暂无法总结",
+  needs_review: "需要人工核对", gap: "验收缺项",
+};
+
+function AttentionPanel({ data, taskHref, onFollowTask, write, onPrepare, preparing, disabled }) {
+  const groups = new Map();
+  const events = new Map(data.events.map(event => [event.id, event]));
+  for (const item of data.attention) {
+    const mandate = data.mandates.find(m => m.id === item.mandateId && m.status === "active");
+    if (!mandate) continue;
+    const key = JSON.stringify([item.mandateId, item.reason]);
+    if (!groups.has(key)) groups.set(key, { mandate, items: [] });
+    groups.get(key).items.push(item);
+  }
+  if (!groups.size) return null;
+  const dismiss = items => write("/api/pa/attention/dismiss", { ids: items.map(item => item.id) });
+  return <section className="pa-section" aria-label="待处理">
+    <h2>待处理</h2>
+    {[...groups].map(([key, { mandate, items }]) => {
+      const label = items[0].transient ? "忽略本次" : "已处理";
+      return <details key={key} className="pa-card pa-attention" open>
+        <summary>{mandate.title} · {attentionLabels[items[0].reason]} · {items.length} 项</summary>
+        {items.map(item => {
+          const event = events.get(item.eventId);
+          const retry = events.get(item.retryOf);
+          return <div key={item.id} className="pa-linked">
+            <time className="muted" dateTime={item.createdAt}>{new Date(item.createdAt).toLocaleString()}</time>
+            {event?.text && <p className="pa-pre">{event.text}</p>}
+            <div className="pa-actions">
+              <TaskLink {...item} {...{ taskHref, onFollowTask }}>原任务 · {item.assignmentId}</TaskLink>
+              <ResultLink {...item} {...{ taskHref, onFollowTask }} />
+            </div>
+            <div className="pa-actions">
+              {retry?.status === "failed" && <button type="button" disabled={disabled || !data.ready}
+                onClick={() => void write("/api/pa/inputs", retryInput(retry))}>重试处理</button>}
+              {item.canRetest && event?.text && <button type="button" disabled={disabled || !data.ready || preparing}
+                onClick={() => onPrepare(item, mandate)}>准备补测</button>}
+              <button type="button" className="quiet" disabled={disabled} onClick={() => dismiss([item])}>{label}</button>
+            </div>
+          </div>;
+        })}
+        {items.length > 1 && <button type="button" className="quiet" disabled={disabled}
+          onClick={() => dismiss(items)}>整组{label}</button>}
+      </details>;
+    })}
+  </section>;
+}
+
 function MandateCard({ mandate, selected, onSelect, client, taskHref, onFollowTask, write, disabled }) {
   const control = action => write(sectionPath("mandates", mandate.id, "control"), { action, revision: mandate.revision });
   return <article className="pa-card" aria-label={`委托 ${mandate.title}`}>
@@ -309,7 +365,7 @@ function MandateCard({ mandate, selected, onSelect, client, taskHref, onFollowTa
     </div>)}
     <div className="pa-actions">
       {mandate.status === "active" && <>
-        <button type="button" className="quiet" disabled={disabled} aria-pressed={selected}
+        <button type="button" className="quiet" disabled={disabled || !onSelect} aria-pressed={selected}
           onClick={() => onSelect(mandate.id)}>回复委托</button>
         <button type="button" className="quiet" disabled={disabled} onClick={() => void control("pause")}>暂停跟进</button>
       </>}
@@ -356,6 +412,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const mandateId = mode === "status" ? localBinding?.id ?? "" : modelMandateId;
   const mandateRevision = mode === "status" ? localBinding?.revision : modelRevision;
   const [referenceInputId, setReferenceInputId] = useState("");
+  const [retest, setRetest] = useState(null);
   const localScope = useMaterialSelection();
   const modelScope = useMaterialSelection();
   const { projectIds, setProjectIds, allowTasks, setAllowTasks, referenceTask, setReferenceTask,
@@ -364,6 +421,9 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  useEffect(() => {
+    if (retest?.id) composer.current?.focus();
+  }, [retest?.id]);
   useEffect(() => {
     if (disabled) { setData(null); return; }
     return client.pollWhileVisible(async (read, signal) => {
@@ -388,6 +448,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
             setMandateRevision(null);
             setLocalBinding(null);
             setReferenceInputId("");
+            setRetest(null);
             for (const scope of [localScope, modelScope]) {
               scope.setProjectIds([]);
               scope.setAllowTasks(false);
@@ -469,6 +530,17 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const mandateQuery = statusQuery && Boolean(mandateId);
   const boundQuery = mode === "bound" || mandateQuery;
   const staleBinding = Boolean(boundQuery && selected && selected.revision !== mandateRevision);
+  const retestMandate = mandates.find(item => item.id === retest?.mandateId);
+  const retestValid = retest && data?.followUp && retestMandate?.status === "active" &&
+    retestMandate.revision === retest.revision && data.attention?.some(item => item.id === retest.id &&
+      item.canRetest && item.mandateId === retest.mandateId && item.eventId === retest.eventId) &&
+    data.events?.some(event => event.id === retest.eventId && event.status === "done" && event.text);
+  function prepareRetest(item, mandate) {
+    setRetest({
+      id: item.id, mandateId: mandate.id, revision: mandate.revision, eventId: item.eventId,
+      text: "请根据本次核对结果准备补测草稿",
+    });
+  }
   const sendDisabled = readOnly || !statusQuery && (!data?.ready || !text.trim()) ||
     !mandateQuery && referenceIncomplete ||
     !mandateQuery && referenceTask.trim() && (!allowedProjectIds.length || !allowTasks) ||
@@ -499,6 +571,15 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     item.type === "input" && ["pending", "running"].includes(item.status));
   function submitInput(event) {
     event.preventDefault();
+    if (retest) {
+      if (readOnly || !data?.ready || !retestValid || !retest.text.trim()) return;
+      void write("/api/pa/inputs", {
+        mode: "bound", mandateId: retest.mandateId, revision: retest.revision,
+        referenceInputId: retest.eventId, retestAttentionId: retest.id,
+        text: retest.text.trim(), projectIds: [], allowTasks: false,
+      }, () => setRetest(null));
+      return;
+    }
     if (sendDisabled || !statusQuery && referenceInputId && !referenceInput) return;
     const replaceEarlier = new FormData(event.currentTarget).get("replaceEarlier");
     const input = { ...(replaceEarlier ? { replaceEarlier } : {}), text: statusQuery ? "查询任务状态" : text.trim(), mode, projectIds: allowedProjectIds, allowTasks,
@@ -568,6 +649,9 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
           }}>结束提交核对</button>
         </div>}
       </div>}
+      {data.enabled && data.followUp && data.attention?.length > 0 &&
+        <AttentionPanel {...{ data, taskHref, onFollowTask, write }} onPrepare={prepareRetest}
+          preparing={Boolean(retest)} disabled={readOnly} />}
       {receipt?.acceptedAssignments?.length > 0 && <section className="pa-card" aria-label="已受理派发回执">
         <h3>{receipt.revoked ? "撤权前已有派发，停止请到原任务" : "修改受理前已有派发"}</h3>
         {receipt.acceptedAssignments.map(item => <TaskLink key={item.assignmentId} {...item} {...{ taskHref, onFollowTask }}>查看已受理派发、审批或停止 · {item.assignmentId}</TaskLink>)}
@@ -579,20 +663,41 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       </section>}
       {mandates.length > 0 && <section className="pa-section" aria-label="委托">
         <h2>委托</h2>
-        {mandates.map(mandate => <MandateCard key={mandate.id} mandate={mandate} selected={mode === "bound" && mandateId === mandate.id}
-          onSelect={selectMandate} {...{ client, taskHref, onFollowTask, write }} disabled={readOnly} />)}
+        {mandates.map(mandate => <MandateCard key={mandate.id} mandate={mandate} selected={retest
+          ? retest.mandateId === mandate.id : mode === "bound" && mandateId === mandate.id}
+          onSelect={retest ? undefined : selectMandate} {...{ client, taskHref, onFollowTask, write }} disabled={readOnly} />)}
       </section>}
       <section className="pa-section" aria-label="对话记录">
         <h2>对话记录</h2>
         {!data.events?.length && <p className="muted">暂无对话。</p>}
         {(data.events ?? []).map(event => <EventCard key={event.id} event={event} mandate={mandates.find(item => item.id === event.mandateId)}
-          onSelect={selectMandate} onAssociate={associateInput} {...{ taskHref, onFollowTask, write }} disabled={readOnly} modelReady={data.ready} onRetry={item => void write("/api/pa/inputs", { retryOf: item.id })} />)}
+          onSelect={retest ? undefined : selectMandate} onAssociate={retest ? undefined : associateInput}
+          {...{ taskHref, onFollowTask, write }} disabled={readOnly} modelReady={data.ready} onRetry={item => void write("/api/pa/inputs", retryInput(item))} />)}
         {(data.actions ?? []).filter(action => action.status !== "revoked" && action.payload?.instruction).map(action => <ActionCard
           key={`${action.id}:${action.digest}:${action.status}:${mandates.find(item => item.id === action.mandateId)?.revision}`} action={action} mandate={mandates.find(item => item.id === action.mandateId)}
           currentDraft={(data.actions ?? []).find(item => item.mandateId === action.mandateId && item.status === "pending")}
           {...{ targets, tools, targetLabel, taskHref, onFollowTask, write }} toolOptions={data.tools ?? []} model={data.model} baseUrl={data.baseUrl} disabled={readOnly} />)}
       </section>
-      {data.enabled && <form className="pa-composer" onSubmit={submitInput}>
+      {data.enabled && retest && <form className="pa-composer" onSubmit={submitInput}>
+        <label className="pa-field">输入方式
+          <select value="bound" disabled><option value="bound">回复指定委托</option></select>
+        </label>
+        <label className="pa-field">目标委托
+          <select value={retest.mandateId} disabled><option value={retest.mandateId}>{retestMandate?.title ?? "已失效"}</option></select>
+        </label>
+        {retestValid ? <p className="muted">仅引用本次核对结果。
+          <button type="button" className="quiet" onClick={() => document.getElementById(`pa-event-${retest.eventId}`)?.focus()}>查看引用的消息</button>
+        </p> : <InlineNotice>补测来源或委托版本已变化，无法发送。请核对后重新准备。</InlineNotice>}
+        <label className="pa-field">消息<textarea ref={composer} value={retest.text} maxLength={16000} rows={4}
+          disabled={readOnly} onChange={event => setRetest({ ...retest, text: event.target.value })} /></label>
+        <div className="pa-actions">
+          <button type="submit" className="tool-primary" disabled={readOnly || !data.ready || !retestValid || !retest.text.trim()}>
+            {busy ? "正在提交…" : "发送给 PA"}
+          </button>
+          <button type="button" className="quiet" disabled={readOnly} onClick={() => setRetest(null)}>取消补测</button>
+        </div>
+      </form>}
+      {data.enabled && !retest && <form className="pa-composer" onSubmit={submitInput}>
         <label className="pa-field">输入方式
           <select value={mode} onChange={event => { setMode(event.target.value); setBindingNotice(false); }} disabled={readOnly}>
             <option value="auto">交给 PA</option>

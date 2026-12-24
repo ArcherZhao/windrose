@@ -15,6 +15,7 @@ import { RequestError } from "./request-error.ts";
 import { digest, initializePa } from "./storage/pa.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { actionHasStatusContext, assertActionEvidence, parseTaskStatusReference } from "./pa-evidence.ts";
+import { readPaConfig } from "../pa/config.ts";
 
 type Call = { id: string; type: "function"; function: { name: string; arguments: string } };
 const call = (id: string, name: string, args: unknown): Call => ({
@@ -57,7 +58,7 @@ async function fixture(t: TestContext, reply: (pa: PersonalAgent, request: any, 
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   pa = new PersonalAgent({ store, projects, requireTool: () => tool, approvalEnabled: () => false, schedule() {},
     config: { tools: [tool], timeoutMs: 1000 } } as unknown as PaHost, {
-    enabled: true, provider: "openai-compatible", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
+    enabled: true, followUp: false, provider: "openai-compatible", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
     model: "local", apiKeyEnv: key, requestTimeoutMs: 1000, maxSteps: 4, maxOutputTokens: 2048,
   });
   t.after(async () => {
@@ -213,6 +214,205 @@ async function confirmedFixture(f: Awaited<ReturnType<typeof fixture>>) {
 
 const fullDraft = call("draft", "proposeDispatch", {
   kind: "project", projectId: "p", tool: "codex", instruction: "做检查", resultGrant: "full",
+});
+
+test("B01 后台报告失败后仅总结一次，绑定总结准备补测无需任务列表授权", async t => {
+  let linked: { taskId: string; assignmentId: string };
+  const f = await fixture(t, (_pa, _wire, count) => {
+    if (count === 1) return [fullDraft];
+    if (count === 2) return "[需核对]\r\n重启测试失败，建议补测首次写入。";
+    return [call("continue", "proposeContinuation", {
+      taskId: linked.taskId, assignmentId: linked.assignmentId, instruction: "补测首次写入",
+    })];
+  });
+  f.pa.config.followUp = true;
+  const confirmed = await confirmedFixture(f);
+  linked = confirmed.linked;
+  const scope = sessionScopes(f.pa.host.projects.requireActive("p"), f.pa.host.requireTool("codex")).scope;
+  f.pa.run("UPDATE assignments SET state='running' WHERE id=?", linked.assignmentId);
+  f.store.succeed(linked.assignmentId, "已启动测试", { id: "pa-session", scope }, undefined, undefined,
+    undefined, undefined, undefined, true, undefined, undefined, undefined, undefined, undefined, true);
+  writeTransaction(f.pa.db, () => scanSettled(f.pa));
+  assert.equal(f.claim(), undefined);
+  f.store.finishDeliveredExecution(linked.assignmentId, {
+    subagents: [{ sessionId: "pa-session", parentId: "pa-session", text: "重启测试失败" }],
+  } as any);
+  writeTransaction(f.pa.db, () => scanSettled(f.pa));
+  const notice = f.claim();
+  await f.run(notice);
+  writeTransaction(f.pa.db, () => scanSettled(f.pa));
+  assert.equal(f.claim(), undefined);
+  assert.equal(f.requests.length, 2);
+  const wire = f.requests[1].messages.at(-1).content[0].text;
+  assert.match(wire, /重启测试失败/);
+  assert.match(JSON.parse(wire).authorizedContext.followUp, /\[需核对\]/);
+  const answer = f.pa.get("SELECT * FROM pa_events WHERE type='answer'")!;
+  const detail = JSON.parse(answer.data);
+  assert.equal(answer.text, "重启测试失败，建议补测首次写入。");
+  assert.equal(detail.followUpNeeded, true);
+  assert.equal(detail.goalRevision, confirmed.m.goalRevision);
+  assert.equal(detail.acceptance, "evidence_summary");
+  const input = f.submit("bound", {
+    mandateId: confirmed.m.id, revision: confirmed.m.revision, referenceInputId: answer.id,
+    projectIds: [], allowTasks: false, text: "请根据本次核对结果准备补测草稿",
+  });
+  await f.run();
+  const context = JSON.parse(f.requests[2].messages.at(-1).content[0].text).authorizedContext;
+  assert.deepEqual(context.targets, []);
+  assert.equal(context.referencedInputs[0].id, answer.id);
+  assert.equal(context.referencedInputs[0].text, answer.text);
+  const action = f.pa.get("SELECT * FROM pa_actions WHERE inputId=?", input.inputId)!;
+  assert.equal(action.status, "pending");
+  assert.equal(JSON.parse(action.payload).assignmentId, linked.assignmentId);
+  assert.equal(f.pa.get("SELECT COUNT(*) AS n FROM assignments")?.n, 1);
+});
+
+test("B01a 同一委托下准备 B 的补测，模型只能为 B 保存续聊草稿", async t => {
+  for (const choice of ["A", "B", "补充要求后误选 A"]) await t.test(choice, async t => {
+    let selected: { taskId: string; assignmentId: string };
+    const f = await fixture(t, (_pa, _wire, count) => {
+      if (count <= 2) return [fullDraft];
+      if (count === 3) return "[需核对]\nB 的首次写入失败";
+      return [call("continue", "proposeContinuation", {
+        taskId: selected.taskId, assignmentId: selected.assignmentId, instruction: "补测首次写入",
+      })];
+    });
+    f.pa.config.followUp = true;
+    const { m, linked: a } = await confirmedFixture(f);
+    const scope = sessionScopes(f.pa.host.projects.requireActive("p"), f.pa.host.requireTool("codex")).scope;
+    f.store.succeed(a.assignmentId, "A 已完成", { id: "session-a", scope });
+    f.submit("bound", { mandateId: m.id, revision: m.revision, text: "另建任务 B" });
+    await f.run();
+    const draftB = f.pa.get("SELECT * FROM pa_actions WHERE status='pending'")!;
+    const b = writeTransaction(f.pa.db, () => f.pa.action(draftB.id, {
+      revision: draftB.revision, digest: draftB.digest, decision: "confirm",
+    }, false)) as { taskId: string; assignmentId: string };
+    f.store.succeed(b.assignmentId, "B 首次写入失败", { id: "session-b", scope });
+    writeTransaction(f.pa.db, () => scanSettled(f.pa));
+    await f.run();
+    await f.run();
+    assert.notEqual(a.taskId, b.taskId);
+    const state = f.pa.view();
+    const item = state.attention!.find(item => item.assignmentId === b.assignmentId)!;
+    assert.equal(item.canRetest, true);
+    selected = choice === "B" ? b : a;
+    const retest = f.submit("bound", {
+      mandateId: m.id, revision: state.mandates[0].revision, referenceInputId: item.eventId,
+      retestAttentionId: item.id, projectIds: [], allowTasks: false, text: "请根据本次核对结果准备补测草稿",
+    });
+    const { inputId } = choice === "补充要求后误选 A" ? f.submit("bound", {
+      mandateId: m.id, revision: f.pa.mandate(m.id).revision, text: "补充重启日志",
+      projectIds: [], allowTasks: false,
+    }) : retest;
+    await f.run();
+    const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
+    assert.deepEqual(context.retestTarget, { taskId: b.taskId, assignmentId: b.assignmentId });
+    const action = f.pa.get("SELECT * FROM pa_actions WHERE inputId=?", inputId);
+    if (choice !== "B") {
+      assert.equal(action, undefined);
+      const reply = f.pa.get("SELECT e.* FROM pa_events i JOIN pa_events e ON e.id=i.decision WHERE i.id=?", inputId)!;
+      assert.equal(reply.type, "answer");
+      assert.match(reply.text, /补测目标/);
+    } else {
+      assert.equal(action?.status, "pending");
+      const payload = JSON.parse(action!.payload);
+      assert.equal(payload.taskId, b.taskId);
+      assert.equal(payload.assignmentId, b.assignmentId);
+    }
+    assert.equal(f.pa.get("SELECT COUNT(*) AS n FROM assignments")?.n, 2);
+  });
+});
+
+test("B02 仅状态不请求正文，首答授权不发送后台报告", async t => {
+  for (const resultGrant of ["status", "first"]) await t.test(resultGrant, async t => {
+    const f = await fixture(t, (_pa, _wire, count) => count === 1 ? [call("draft", "proposeDispatch", {
+      kind: "project", projectId: "p", tool: "codex", instruction: "执行测试", resultGrant,
+    })] : "仅核对可见报告。\n[需核对] 来自原始报告的标记");
+    f.pa.config.followUp = true;
+    const { linked } = await confirmedFixture(f);
+    f.store.succeed(linked.assignmentId, "已启动测试", { id: "root", scope: "x" });
+    f.store.saveProcessFeedback(linked.assignmentId, {
+      subagents: [{ sessionId: "root", parentId: "root", text: "PRIVATE_FOLLOWUP" }],
+    } as any);
+    writeTransaction(f.pa.db, () => scanSettled(f.pa));
+    if (resultGrant === "status") {
+      assert.equal(f.claim(), undefined);
+      assert.equal(f.requests.length, 1);
+      assert.match(f.pa.get("SELECT text FROM pa_events WHERE type='notice'")!.text, /未授权读取正文/);
+      return;
+    }
+    await f.run();
+    const wire = f.requests[1].messages.at(-1).content[0].text;
+    assert.match(wire, /已启动测试/);
+    assert.doesNotMatch(wire, /PRIVATE_FOLLOWUP/);
+    const answer = f.pa.get("SELECT * FROM pa_events WHERE type='answer'")!;
+    assert.equal(JSON.parse(answer.data).followUpNeeded, false);
+    assert.match(answer.text, /\n\[需核对\]/);
+  });
+});
+
+test("B02 原报告没有正文时保留需核对原因，模型不可用时保留通知", async t => {
+  const f = await fixture(t, () => [fullDraft]);
+  f.pa.config.followUp = true;
+  const { linked, m } = await confirmedFixture(f);
+  f.store.succeed(linked.assignmentId, "  ");
+  const model = f.pa.config.model;
+  f.pa.config.model = "";
+  f.pa.wake();
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE type='notice'")?.status, "pending");
+  assert.equal(f.requests.length, 1);
+  f.pa.config.model = model;
+  await f.run();
+  const answer = f.pa.get("SELECT * FROM pa_events WHERE type='answer'")!;
+  const detail = JSON.parse(answer.data);
+  assert.equal(detail.acceptance, "needs_review");
+  assert.equal(detail.followUpNeeded, true);
+  assert.equal(detail.goalRevision, m.goalRevision);
+  assert.match(answer.text, /缺少可核对的授权正文/);
+  assert.equal(f.requests.length, 1);
+});
+
+test("B08 主动跟进只接受显式开启，关闭时原样保留模型答复", async t => {
+  for (const followUp of [undefined, false, "true", 1]) {
+    assert.equal(readPaConfig({ enabled: true, followUp }).followUp, false);
+  }
+  assert.equal(readPaConfig({ enabled: true, followUp: true }).followUp, true);
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? [fullDraft] : "[需核对]\n原始答复");
+  const { linked } = await confirmedFixture(f);
+  f.store.succeed(linked.assignmentId, "检查报告");
+  writeTransaction(f.pa.db, () => scanSettled(f.pa));
+  await f.run();
+  const answer = f.pa.get("SELECT * FROM pa_events WHERE type='answer'")!;
+  assert.equal(answer.text, "[需核对]\n原始答复");
+  assert.equal(Object.hasOwn(JSON.parse(answer.data), "followUpNeeded"), false);
+  assert.doesNotMatch(f.requests[1].messages.at(-1).content[0].text, /\[需核对\]/);
+});
+
+test("B02 总结只有标记时可重试，普通问答标记不生成跟进信息", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => {
+    if (count === 1) return [fullDraft];
+    if (count === 2) return "[需核对]\n";
+    return "[需核对]\n仍缺少重启报告";
+  });
+  f.pa.config.followUp = true;
+  const { linked } = await confirmedFixture(f);
+  f.store.succeed(linked.assignmentId, "检查报告");
+  f.pa.wake();
+  await Promise.all([...f.pa.active.values()].map(turn => turn.work));
+  const failed = f.pa.get("SELECT * FROM pa_events WHERE type='notice' AND status='failed'")!;
+  assert.equal(failed.decision, null);
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.pa.get("SELECT text FROM pa_events WHERE type='notice' AND status='done'")?.text, "PA 总结缺少核对说明");
+  f.submit("bound", { retryOf: failed.id, retrySeq: failed.seq });
+  await f.run();
+  const answer = f.pa.get("SELECT * FROM pa_events WHERE type='answer'")!;
+  assert.equal(answer.text, "仍缺少重启报告");
+  assert.equal(JSON.parse(answer.data).followUpNeeded, true);
+  f.submit("question", { projectIds: [], allowTasks: false });
+  await f.run();
+  const plain = f.pa.get("SELECT * FROM pa_events WHERE type='answer' AND mandateId IS NULL")!;
+  assert.equal(plain.text, "[需核对]\n仍缺少重启报告");
+  assert.equal(Object.hasOwn(JSON.parse(plain.data), "followUpNeeded"), false);
 });
 
 test("同一委托两个派发先后结算，其他派发结算不影响当前派发总结", async t => {
@@ -1303,4 +1503,56 @@ test("V2.5 初始预算裁剪历史时只给行动绑定实际发送的报告", 
     if (trimHistory) assert(confirm().assignmentId);
     else assert.throws(confirm, /依据版本已变化/);
   });
+});
+
+test("B02b 同一委托两次总结失败分别关联错误，重试后旧处理不能隐藏新失败", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => {
+    if (count === 1) return [fullDraft];
+    return count < 5 ? "[需核对]\n" : "验证完成";
+  });
+  f.pa.config.followUp = true;
+  const { m, linked } = await confirmedFixture(f);
+  const b = writeTransaction(f.pa.db, () => f.store.enqueue(linked.taskId, "codex", "手动补测", null));
+  writeTransaction(f.pa.db, () => f.pa.link(m, linked.taskId, b.assignmentId, "full"));
+  const processNext = async () => {
+    f.pa.wake();
+    await Promise.all([...f.pa.active.values()].map(turn => turn.work));
+    return f.pa.view().attention!;
+  };
+  f.store.succeed(linked.assignmentId, "首次检查报告");
+  const [first] = await processNext();
+  f.store.succeed(b.assignmentId, "补测报告");
+  const [same, second] = await processNext();
+  assert.deepEqual(same, first);
+  assert.notEqual(first.eventId, second.eventId);
+  for (const item of [first, second]) {
+    assert.equal(item.reason, "summary_failed");
+    assert.equal(item.canRetest, false);
+    const notice = f.pa.get("SELECT * FROM pa_events WHERE id=?", item.retryOf)!;
+    assert.equal(JSON.parse(notice.data).assignmentId, item.assignmentId);
+    assert.equal(notice.status, "failed");
+    assert.equal(f.pa.get("SELECT text FROM pa_events WHERE id=?", item.eventId)?.text, "PA 总结缺少核对说明");
+  }
+  const retry = (item: typeof first) => ({
+    retryOf: item.retryOf, retrySeq: f.pa.get("SELECT seq FROM pa_events WHERE id=?", item.retryOf)!.seq,
+  });
+  const oldPage = retry(first);
+  f.submit("bound", oldPage);
+  const [again, unchanged] = await processNext();
+  assert.deepEqual(unchanged, second);
+  assert.equal(again.retryOf, first.retryOf);
+  assert.notEqual(again.id, first.id);
+  assert.notEqual(again.eventId, first.eventId);
+  assert.deepEqual(f.pa.mutate("dismiss", "", { ids: [first.id] }), { dismissedIds: [] });
+  assert.deepEqual(f.pa.view().attention, [again, second]);
+  const calls = f.requests.length;
+  assert.throws(() => f.pa.command("inputs", "", {
+    ...oldPage, recipient: f.pa.recipient, requestId: "second-tab-retry",
+  }), /总结失败记录已更新/);
+  assert.throws(() => f.submit("bound", { retryOf: again.retryOf }), /总结失败记录已更新/);
+  assert.deepEqual(await processNext(), [again, second]);
+  assert.equal(f.requests.length, calls);
+  f.submit("bound", retry(again));
+  assert.deepEqual(await processNext(), [second]);
+  assert.equal(f.pa.all("SELECT id FROM pa_events WHERE text='PA 总结缺少核对说明'").length, 3);
 });

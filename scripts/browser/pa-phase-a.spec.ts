@@ -191,7 +191,7 @@ assistant("总结失败可重试，撤权派发可以重新选择结果授权", 
   const [assignment] = await taskAssignments(workstation.origin, request, taskId);
   const link = { taskId, assignmentId: assignment.assignmentId, state: "succeeded", resultGrant: "status", grantId: "g1", grantVersion: 2, active: 0 };
   state.mandates.push({ id: "m1", title: "核对总结", revision: 2, status: "active", links: [link] });
-  state.events.push({ id: "notice1", type: "notice", status: "failed", mandateId: "m1", text: "未生成跟进总结" });
+  state.events.push({ id: "notice1", seq: 37, type: "notice", status: "failed", mandateId: "m1", text: "未生成跟进总结" });
   const writes: any[] = [];
   await interceptPa(page, state, (path, body) => {
     writes.push({ path, body });
@@ -210,7 +210,7 @@ assistant("总结失败可重试，撤权派发可以重新选择结果授权", 
   await expect(notice.getByText("未生成跟进总结")).toBeVisible();
   await notice.getByRole("button", { name: "重试处理" }).click();
   await expect(notice.getByRole("button", { name: "重试处理" })).toHaveCount(0);
-  expect(writes[0]).toMatchObject({ path: "/api/pa/inputs", body: { retryOf: "notice1" } });
+  expect(writes[0]).toMatchObject({ path: "/api/pa/inputs", body: { retryOf: "notice1", retrySeq: 37 } });
   const mandate = page.getByRole("article", { name: "委托 核对总结" });
   await expect(mandate.getByText("授权已撤回", { exact: false })).toBeVisible();
   await mandate.getByText("纳入已手动发出的派发或重新授权", { exact: true }).click();
@@ -573,4 +573,179 @@ assistant("只有跟进中的委托提供手动纳入，暂停和取消仍可查
     await expect(card.getByRole("link").first()).toBeVisible();
     await expect(card.getByText("纳入已手动发出的派发或重新授权")).toHaveCount(status === "active" ? 1 : 0);
   }
+});
+
+function followUpFixture() {
+  const state = {
+    ...fixtureState(), followUp: true,
+    attention: ["a1", "a2"].map((assignmentId, index) => ({
+      id: "item-" + assignmentId, assignmentId, taskId: "task", mandateId: "m", reason: "gap",
+      createdAt: "2026-01-01T10:00:00Z", transient: false, resultId: "report-" + assignmentId,
+      eventId: "answer-" + assignmentId, canRetest: index === 0, retryOf: undefined as string | undefined,
+    })),
+  };
+  state.mandates.push({ id: "m", title: "检查重启恢复", revision: 3, status: "active",
+    links: state.attention.map(item => ({ ...item, resultGrant: "full", active: 1, state: "succeeded" })) });
+  for (const item of state.attention) state.events.push({
+    id: item.eventId, type: "answer", status: "done", mandateId: "m", text: "缺少重启后首次写入验证 " + item.assignmentId,
+  });
+  return state;
+}
+
+assistant("B01 补测沿用获准总结，保留未发送草稿并隔离旧材料选择", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  const sent: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    sent.push({ path, body });
+    return { json: { revision: 4 } };
+  });
+  await page.setViewportSize({ width: 320, height: 820 });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = page.getByRole("region", { name: "个人助理对话" });
+  const attention = pa.getByRole("region", { name: "待处理" });
+  const message = pa.getByRole("textbox", { name: "消息" });
+  await message.fill("还没发的普通草稿");
+  await pa.getByRole("checkbox", { name: "浏览器测试项目（项目）" }).check();
+  await pa.getByRole("checkbox", { name: "任务列表与执行状态" }).check();
+  await pa.getByText("指定已有任务或派发引用", { exact: true }).click();
+  await pa.getByLabel("任务 ID", { exact: true }).fill("old-task");
+  await pa.getByLabel("派发 ID", { exact: true }).fill("old-assignment");
+  await expect(attention.getByRole("button", { name: "准备补测" })).toHaveCount(1);
+  await expect(attention.getByRole("link", { name: "查看原结果" }).first()).toHaveAttribute("href", "/?task=task#result-report-a1");
+  expect(await attention.evaluate(el => el.scrollWidth <= el.clientWidth + 2)).toBe(true);
+  await attention.getByRole("button", { name: "准备补测" }).click();
+  await expect(message).toHaveValue("请根据本次核对结果准备补测草稿");
+  await expect(pa.getByLabel("目标委托")).toHaveValue("m");
+  await expect(pa.getByLabel("输入方式")).toHaveValue("bound");
+  await expect(pa.getByRole("checkbox", { name: "任务列表与执行状态" })).toHaveCount(0);
+  expect(sent).toHaveLength(0);
+  await message.fill("仅补测首次写入");
+  await pa.getByRole("button", { name: "发送给 PA" }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].path).toBe("/api/pa/inputs");
+  expect(sent[0].body).toMatchObject({
+    mode: "bound", mandateId: "m", revision: 3, referenceInputId: "answer-a1", retestAttentionId: "item-a1",
+    text: "仅补测首次写入", projectIds: [], allowTasks: false,
+  });
+  for (const key of ["taskId", "assignmentId", "replaceEarlier"]) expect(sent[0].body).not.toHaveProperty(key);
+  await expect(message).toHaveValue("还没发的普通草稿");
+  await expect(pa.getByLabel("任务 ID", { exact: true })).toHaveValue("old-task");
+});
+
+assistant("B05 合并处理仅提交当前提醒，失效补测保留编辑且禁止发送", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  const sent: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    sent.push({ path, body });
+    state.attention = state.attention.filter(item => !body.ids.includes(item.id));
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = page.getByRole("region", { name: "个人助理对话" });
+  const attention = pa.getByRole("region", { name: "待处理" });
+  const message = pa.getByRole("textbox", { name: "消息" });
+  await attention.getByRole("button", { name: "准备补测" }).click();
+  await message.fill("需要保留的补测要求");
+  await attention.getByRole("button", { name: "已处理", exact: true }).first().click();
+  await expect(attention.getByRole("button", { name: "准备补测" })).toHaveCount(0);
+  expect(sent[0]).toMatchObject({ path: "/api/pa/attention/dismiss", body: { ids: ["item-a1"] } });
+  await expect(message).toHaveValue("需要保留的补测要求");
+  await expect(pa.getByRole("button", { name: "发送给 PA" })).toBeDisabled();
+  await expect(attention.getByText("缺少重启后首次写入验证 a2")).toBeVisible();
+  await attention.getByRole("button", { name: "已处理", exact: true }).click();
+  await expect(attention).toHaveCount(0);
+  expect(sent[1].body.ids).toEqual(["item-a2"]);
+});
+
+assistant("B02 暂不可用和总结失败允许独立处理，关闭主动跟进隐藏待处理区", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  state.ready = false;
+  Object.assign(state.attention[0], { reason: "model_unavailable", transient: true, eventId: undefined, canRetest: false });
+  Object.assign(state.attention[1], { reason: "summary_failed", transient: true, eventId: undefined, retryOf: "notice" });
+  state.events.push({ id: "notice", type: "notice", status: "failed", mandateId: "m", text: "未能生成总结" });
+  const sent: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    sent.push({ path, body });
+    state.attention = state.attention.filter(item => !body.ids?.includes(item.id));
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa`);
+  const attention = page.getByRole("region", { name: "待处理" });
+  await expect(attention.getByRole("button", { name: "重试处理" })).toBeDisabled();
+  await expect(attention.getByRole("button", { name: "准备补测" })).toHaveCount(0);
+  await attention.getByRole("button", { name: "忽略本次", exact: true }).first().click();
+  expect(sent[0].body.ids).toEqual(["item-a1"]);
+  state.ready = true;
+  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await attention.getByRole("button", { name: "重试处理" }).click();
+  expect(sent[1]).toMatchObject({ path: "/api/pa/inputs", body: { retryOf: "notice" } });
+  state.followUp = false;
+  await page.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(attention).toHaveCount(0);
+});
+
+assistant("B02b 同委托两次总结失败，按派发显示原因且重试只更新对应卡片", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  for (const item of state.attention) {
+    const id = item.assignmentId;
+    Object.assign(item, { reason: "summary_failed", transient: true, canRetest: false,
+      eventId: "error-" + id, retryOf: "notice-" + id });
+    state.events.push(
+      { id: item.retryOf, seq: id === "a1" ? 41 : 45, type: "notice", status: "failed", mandateId: "m", text: "等待核对" },
+      { id: item.eventId, type: "notice", status: "done", mandateId: "m",
+        text: id === "a1" ? "PA 总结缺少核对说明" : "模型请求未完成" },
+    );
+  }
+  await interceptPa(page, state, (path, body) => {
+    expect(path).toBe("/api/pa/inputs");
+    expect(body).toMatchObject({ retryOf: "notice-a1", retrySeq: 41 });
+    state.events.push({ id: "new-error", type: "notice", status: "done", mandateId: "m", text: "PA 核对证据已变化" });
+    state.attention[0].eventId = "new-error";
+    state.attention[0].id = "new-failure";
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa`);
+  const attention = page.getByRole("region", { name: "待处理" });
+  const card = (id: string) => attention.locator(".pa-linked").filter({ hasText: "原任务 · " + id });
+  await expect(card("a1")).toContainText("PA 总结缺少核对说明");
+  await expect(card("a2")).toContainText("模型请求未完成");
+  await card("a1").getByRole("button", { name: "重试处理" }).click();
+  await expect(card("a1")).toContainText("PA 核对证据已变化");
+  await expect(attention).not.toContainText("PA 总结缺少核对说明");
+  await expect(card("a2")).toContainText("模型请求未完成");
+  await expect(attention.getByRole("button", { name: "准备补测" })).toHaveCount(0);
+});
+
+assistant("B05 合并卡折叠与整组处理，版本变化后保留补测文本并可返回原草稿", async ({ page, workstation }) => {
+  const state = followUpFixture();
+  const sent: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    sent.push({ path, body });
+    state.attention = [];
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = page.getByRole("region", { name: "个人助理对话" });
+  const section = pa.getByRole("region", { name: "待处理" });
+  const message = pa.getByRole("textbox", { name: "消息" });
+  await message.fill("原稿");
+  const group = section.locator("summary");
+  await expect(group).toHaveText("检查重启恢复 · 验收缺项 · 2 项");
+  await group.click();
+  await expect(section.getByRole("button", { name: "准备补测" })).toHaveCount(0);
+  await group.click();
+  await section.getByRole("button", { name: "准备补测" }).click();
+  await message.fill("正在编辑的补测内容");
+  await expect(pa.getByRole("button", { name: "回复委托", exact: true })).toBeDisabled();
+  state.mandates[0].revision++;
+  await pa.getByRole("button", { name: "刷新", exact: true }).click();
+  await expect(pa.getByText(/补测来源或委托版本已变化/)).toBeVisible();
+  await expect(message).toHaveValue("正在编辑的补测内容");
+  await expect(pa.getByRole("button", { name: "发送给 PA" })).toBeDisabled();
+  await pa.getByRole("button", { name: "取消补测" }).click();
+  await expect(message).toHaveValue("原稿");
+  await section.getByRole("button", { name: "整组已处理" }).click();
+  await expect(section).toHaveCount(0);
+  expect(sent).toHaveLength(1);
+  expect(sent[0].body.ids).toEqual(["item-a1", "item-a2"]);
 });
