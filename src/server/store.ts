@@ -834,11 +834,14 @@ export class Store {
     }
     const rows = this.db.prepare(`SELECT a.id, a.tool_id AS toolId, a.state IN (${activeAssignmentStates}) AS active, a.instruction,
         ar.source_assignment_id AS reviewSourceId, s.fork_from_assignment_id AS forkRootId,
-        ${conversationSessionColumn} AS sessionId, (${this.paLinkPredicate()}) AS paLinked
+        ${conversationSessionColumn} AS sessionId, (${paOriginPredicate(this.db, "a", { anyLink: true })}) AS paLinked,
+        r.id AS resultId, a.source_result_id AS sourceResultId, a.material_source_result_id AS materialSourceResultId
       FROM assignments a ${dispatchSessionJoins} LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
+      LEFT JOIN results r ON r.assignment_id = a.id
       WHERE a.task_id = ? ORDER BY a.rowid`).all(sourceTaskId) as {
         id: string; toolId: string; active: number; instruction: string; reviewSourceId: string | null;
         forkRootId: string | null; sessionId: string | null; paLinked: number;
+        resultId: string | null; sourceResultId: string | null; materialSourceResultId: string | null;
       }[];
     const segmentOf = new Map<string, string>();
     for (const row of rows) {
@@ -859,6 +862,12 @@ export class Store {
       if (row.active) reasons.add("会话进行中，结束后再移动");
       if (row.paLinked) reasons.add("这是个人助理委托的会话，暂不支持移动");
     }
+    // A pending handoff verifies its source result in its own task when the prompt is built at launch.
+    const movedResults = new Set(moved.flatMap(row => row.resultId ? [row.resultId] : []));
+    if (rows.some(row => row.active && !movedIds.has(row.id) &&
+        [row.sourceResultId, row.materialSourceResultId].some(id => id && movedResults.has(id)))) {
+      reasons.add("有未结束的交接引用这些会话的答复，结束后再移动");
+    }
     // session_forks is keyed by the fork root. Keep retries of a failed fork in the root's task.
     const roots = new Set(rows.map(row => row.id));
     if (rows.some(row => row.forkRootId && row.forkRootId !== row.id && roots.has(row.forkRootId) &&
@@ -866,7 +875,6 @@ export class Store {
       reasons.add("分叉重试与原失败派发需要一起移动");
     }
     if (reasons.size) throw new RequestError(409, [...reasons].join("；"), "SESSION_MOVE_REJECTED");
-    if (sessionKeys !== "all" && !moved.length) throw new RequestError(400, "请选择要移动的会话");
     const targetTaskId = "taskId" in target ? target.taskId
       : this.insertTask(source.projectId, moved[0]?.instruction ?? source.objective, target.new.title);
     const assignmentIds = moved.map(row => row.id);
@@ -880,12 +888,6 @@ export class Store {
     if (merge) this.changeTaskLifecycle(sourceTaskId, "archive");
     return { taskId: sourceTaskId, targetTaskId, assignmentIds, sourceEmpty: moved.length === rows.length,
       ...(merge ? { archived: true as const } : {}) };
-  }
-
-  private paLinkPredicate() {
-    const links = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'pa_task_links'").get();
-    return links ? `${this.paOriginPredicate("a")} OR EXISTS (SELECT 1 FROM pa_task_links link WHERE link.assignmentId = a.id)`
-      : this.paOriginPredicate("a");
   }
 
   /** Mirrors the overview_record_delivery_by_completion trigger for a task whose turns changed owner. */
@@ -2134,8 +2136,8 @@ export class Store {
         JOIN assignment_sessions prior ON prior.assignment_id = delivered.id
         WHERE delivered.id = CASE WHEN s.fork_from_assignment_id IS NULL THEN s.resume_from_assignment_id
           ELSE s.fork_delivered_from_assignment_id END AND delivered.state = 'succeeded'
-          AND (delivered.task_id = a.task_id OR (s.fork_cursor_id IS NOT NULL AND (
-            SELECT project_id FROM tasks WHERE id = delivered.task_id) = (SELECT project_id FROM tasks WHERE id = a.task_id)))
+          AND (delivered.task_id = a.task_id OR (s.fork_cursor_id IS NOT NULL AND EXISTS (
+            SELECT 1 FROM tasks WHERE id = delivered.task_id AND lifecycle <> 'deleted')))
           AND delivered.tool_id = a.tool_id
           AND prior.scope IN (SELECT value FROM json_each(?)) AND prior.session_id = s.requested_session_id
       ) AS deliveredFromId, (

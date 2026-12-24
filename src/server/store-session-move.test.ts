@@ -123,6 +123,23 @@ test("进行中、个人助理关联、冻结批次、版本变化、跨项目�
   assert.throws(() => store.moveSessions(s.taskId, [s.keyB], toTarget(), version()),
     { status: 409, errorCode: "SESSION_MOVE_REJECTED", message: "会话进行中，结束后再移动" });
   store.cancelQueued(queued.assignmentId);
+  const checking = store.enqueue(s.taskId, "codex", "待核对续聊", null, resume(s.b1));
+  assert.equal(store.claim()?.assignmentId, checking.assignmentId);
+  store.fail(checking.assignmentId, "服务中断", true);
+  assert.equal(store.taskDetail(s.taskId).assignments.at(-1)?.state, "needs_check");
+  assert.throws(() => store.moveSessions(s.taskId, [s.keyB], toTarget(), version()), { message: "会话进行中，结束后再移动" });
+  assert.ok(store.finishCheckedExecution(store.checkedExecutions(checking.assignmentId)[0], "已确认停止"));
+
+  const pendingReview = store.enqueueReview(store.reviewSource(s.taskId, s.a2), review);
+  assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), version()), { message: "会话进行中，结束后再移动" });
+  store.cancelQueued(pendingReview.assignmentId);
+
+  // The handoff stays here and checks its source result in this task when it launches.
+  const resultId = store.taskDetail(s.taskId).assignments.find(item => item.assignmentId === s.a2)!.result!.resultId;
+  const handoff = store.enqueue(s.taskId, "codex", "交接 A 的答复", resultId);
+  assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), version()),
+    { message: "有未结束的交接引用这些会话的答复，结束后再移动" });
+  store.cancelQueued(handoff.assignmentId);
 
   db.prepare("UPDATE assignments SET pa_action_id = 'action' WHERE id = ?").run(s.a2);
   assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), version()),
@@ -156,7 +173,7 @@ test("进行中、个人助理关联、冻结批次、版本变化、跨项目�
     { errorCode: "SESSION_MOVE_STALE" });
   store.changeTaskLifecycle(target.taskId, "archive");
   assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), version()), { errorCode: "TASK_ARCHIVED" });
-  assert.equal(store.taskDetail(s.taskId).assignments.length, 5);
+  assert.equal(store.taskDetail(s.taskId).assignments.length, 8);
 });
 
 test("合并任务移走无会话的失败派发，清空并归档来源任务，不撤销个人助理授权", t => {

@@ -80,16 +80,30 @@ test("移动会话与合并任务接口：回执幂等、两边实时刷新、�
   const [first, second] = source.assignments;
   assert.notEqual(first.conversationKey, second.conversationKey);
 
+  const other = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "已有任务" }, "other")).json();
+  const existing = await settled(service, other.taskId, 1);
   const sourceEvents = await versions(service, created.taskId, t);
   const initialSource = await sourceEvents();
+  const existingEvents = await versions(service, other.taskId, t);
+  const initialExisting = await existingEvents();
   const path = `/api/tasks/${created.taskId}/sessions/move`;
+  const intoExisting = await service.request(path, { sessionKeys: [second.conversationKey],
+    target: { taskId: other.taskId, expectedTaskVersion: existing.resumeVersion }, expectedTaskVersion: source.resumeVersion },
+  "move-existing");
+  assert.equal(intoExisting.status, 200);
+  assert.notEqual(await sourceEvents(initialSource), initialSource);
+  assert.notEqual(await existingEvents(initialExisting), initialExisting);
+  const back = await service.request(`/api/tasks/${other.taskId}/sessions/move`, { sessionKeys: [second.conversationKey],
+    target: { taskId: created.taskId, expectedTaskVersion: (await detail(service, created.taskId)).resumeVersion },
+    expectedTaskVersion: (await detail(service, other.taskId)).resumeVersion }, "move-back");
+  assert.equal(back.status, 200);
+
   const input = { sessionKeys: [second.conversationKey], target: { new: { title: " 拆出的任务 " } },
-    expectedTaskVersion: source.resumeVersion };
+    expectedTaskVersion: (await detail(service, created.taskId)).resumeVersion };
   const response = await service.request(path, input, "move");
   assert.equal(response.status, 200);
   const moved = await response.json();
   assert.deepEqual(moved.assignmentIds, [second.assignmentId]);
-  assert.notEqual(await sourceEvents(initialSource), initialSource);
   const target = await detail(service, moved.targetTaskId);
   assert.equal(target.title, "拆出的任务");
   assert.deepEqual(target.assignments.map((item: { assignmentId: string }) => item.assignmentId), [second.assignmentId]);

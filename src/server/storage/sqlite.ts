@@ -27,13 +27,14 @@ export function assistantProjectIdOccupied(db: DatabaseSync, projectId: string) 
 }
 
 /** PA tables can be absent until the PA host initializes its records. */
-export function paOriginPredicate(db: DatabaseSync, alias: "a") {
+/** `anyLink` also counts task links without an action, which still pin the assignment's task for PA evidence. */
+export function paOriginPredicate(db: DatabaseSync, alias: "a", { anyLink = false } = {}) {
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE name IN ('pa_actions','pa_task_links')").all()
     .map(row => row.name));
   const terms = [`${alias}.pa_action_id IS NOT NULL`, `${alias}.pa_execution_snapshot IS NOT NULL`];
   if (tables.has("pa_actions")) terms.push(`EXISTS (SELECT 1 FROM pa_actions p WHERE p.assignmentId=${alias}.id)`);
   if (tables.has("pa_task_links")) {
-    terms.push(`EXISTS (SELECT 1 FROM pa_task_links l WHERE l.assignmentId=${alias}.id AND l.actionId IS NOT NULL)`);
+    terms.push(`EXISTS (SELECT 1 FROM pa_task_links l WHERE l.assignmentId=${alias}.id${anyLink ? "" : " AND l.actionId IS NOT NULL"})`);
   }
   return terms.join(" OR ");
 }
