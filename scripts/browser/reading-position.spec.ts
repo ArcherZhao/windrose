@@ -334,33 +334,20 @@ test("跨会话定位后移除显式锚点，沿用本任务新选中轮并可�
   await expect(point(1)).toBeFocused();
 });
 
-test("返回原会话恢复已折叠的父会话后续工作，保留其他后续工作的展开状态", async ({ page, request, workstation }) => {
+test("父会话后续工作不折叠，按回答正文排版", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const taskId = await createDeliveredTask(origin, request, "后续工作阅读恢复");
+  const taskId = await createDeliveredTask(origin, request, "后续工作正文");
   const url = origin + "/api/tasks/" + taskId;
   const data = await (await request.get(url)).json();
-  const base = data.assignments[0];
-  const assignments = ["B", "A"].map((sessionId, index) => ({ ...base, assignmentId: randomUUID(),
-    turn: index + 1, instruction: "指令 " + sessionId, conversationKey: sessionId, sessionId,
-    result: { ...base.result, resultId: randomUUID(), text: "正文 " + sessionId } }));
-  const [b, a] = assignments;
-  a.processFeedback = { parts: [], subagents: ["一", "二"].map((label, i) => ({
-    childKey: "followup-" + i, sessionId: "root", parentId: "root",
-    title: "父会话后续工作" + label, text: "日志内容\n".repeat(60),
-    state: "idle", generation: 1, cancelSupported: false,
-  })) };
-  await page.route(url + "?**", route => route.fulfill({ json: { ...data, assignments } }));
-  await page.setViewportSize({ width: 1440, height: 820 });
+  const [base] = data.assignments;
+  const assignment = { ...base, processFeedback: { parts: [], subagents: [{
+    childKey: "followup-0", sessionId: "root", parentId: "root", title: "父会话后续工作",
+    text: "## 测试结果\n\n- 全部通过", state: "idle", generation: 1, cancelSupported: false,
+  }] } };
+  await page.route(url + "?**", route => route.fulfill({ json: { ...data, assignments: [assignment] } }));
   await page.goto(origin + "/?task=" + taskId);
-  const closed = page.locator("details.handoff-history", { hasText: "父会话后续工作一" });
-  const opened = page.locator("details.handoff-history", { hasText: "父会话后续工作二" });
-  await expect(closed).toHaveJSProperty("open", true);
-  await expect(opened).toHaveJSProperty("open", true);
-  await closed.locator("summary").click();
-  await expect(closed).toHaveJSProperty("open", false);
-  await page.locator("#collaboration-node-" + b.assignmentId).click();
-  await expect(page.locator("#assignment-" + b.assignmentId)).toBeVisible();
-  await page.getByRole("button", { name: "返回原位置" }).click();
-  await expect(closed).toHaveJSProperty("open", false);
-  await expect(opened).toHaveJSProperty("open", true);
+  const followup = page.locator(".followup-work", { hasText: "父会话后续工作" });
+  await expect(followup.getByRole("heading", { name: "测试结果" })).toBeVisible();
+  await expect(followup.getByRole("listitem")).toHaveText("全部通过");
+  await expect(page.locator("details", { hasText: "父会话后续工作" })).toHaveCount(0);
 });
