@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -502,6 +502,90 @@ test("B04 本机无页面、无模型时按真实执行信号巡检，恢复后�
       assert.equal(prompts, 1);
       assert.equal(db.prepare("SELECT count(*) AS n FROM assignments WHERE state='running'").get()?.n, 1);
       assert.equal(db.prepare("SELECT count(*) AS n FROM pa_events WHERE requests>0").get()?.n, 0);
+    } finally { db.close(); }
+  } finally {
+    finish.resolve();
+    await app.close();
+  }
+});
+
+test("B05/B07 无页面巡检提交后仅向选定设备投递，失败不重试，恢复后再停滞可重新提醒", { timeout: 15000 }, async t => {
+  const f = fixture(t);
+  f.config.personalAgent = { enabled: true, followUp: true };
+  f.config.pushNotifications = true;
+  f.config.pushVapidSubject = "mailto:fixture@example.invalid";
+  const { store, draft } = f.open(true);
+  const { assignmentId, taskId } = draft().confirm() as { assignmentId: string; taskId: string };
+  store.close();
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  const started = Promise.withResolvers<ToolOptions>();
+  const finish = Promise.withResolvers<void>();
+  const sent: { id: string; payload: object }[] = [];
+  const app = createApp(f.config, {
+    assistantCwd: join(f.root, "assistant"),
+    sendPush: async (device, payload) => {
+      sent.push({ id: device.subscriptionId, payload });
+      return 503;
+    },
+    execute: async (_, options) => {
+      options.onProtocol?.(1);
+      options.workspace.bindSession(options.cwd, []);
+      options.onSession?.("root");
+      options.onReady?.();
+      options.beforePromptWrite?.();
+      options.onPromptAttempt?.(options.cwd, "root");
+      options.onPromptSent?.();
+      started.resolve(options);
+      await finish.promise;
+      return { sessionId: "root", text: "已完成" };
+    },
+  });
+  try {
+    const origin = await app.listen({ host: "127.0.0.1", port: 0 });
+    const options = await started.promise;
+    const post = async (path: string, body: object) => {
+      const result = await fetch(origin + path, { method: "POST", headers: { origin, "content-type": "application/json" },
+        body: JSON.stringify(body) });
+      assert.equal(result.status, 200);
+      return result.json();
+    };
+    let selected = "";
+    for (const label of ["普通设备", "已选择设备"]) {
+      const key = createECDH("prime256v1");
+      const subscription = { label, endpoint: "https://fcm.googleapis.com/fcm/send/" + randomUUID(),
+        keys: { p256dh: key.generateKeys().toString("base64url"), auth: randomBytes(16).toString("base64url") } };
+      const { id } = await post("/api/push/subscriptions", subscription);
+      if (label === "已选择设备") {
+        selected = id;
+        await post("/api/pa/attention/device", { id, subscription, enabled: true });
+      }
+    }
+    const advance = async (minutes: number) => {
+      t.mock.timers.tick(minutes * 60_000);
+      await delay(10);
+    };
+    const db = new DatabaseSync(f.config.databasePath, { readOnly: true });
+    try {
+      const batch = () => db.prepare("SELECT batchId FROM pa_attention WHERE reason='stalled'").get()?.batchId;
+      await advance(1);
+      await advance(20);
+      const first = batch();
+      assert.match(String(first), /^[a-f0-9]{32}$/);
+      assert.deepEqual(sent, [{ id: selected, payload: { eventId: first, type: "pa_attention", taskId, assignmentId } }]);
+      await advance(3);
+      assert.equal(sent.length, 1);
+      const state = await (await fetch(origin + "/api/pa/events")).json();
+      assert.equal(state.attention[0].reason, "stalled");
+      await post("/api/pa/attention/dismiss", { recipient: state.recipient, requestId: randomUUID(), ids: [state.attention[0].id] });
+      await advance(1);
+      assert.equal(sent.length, 1);
+      options.onVisibleText?.("私有执行进展");
+      await advance(1);
+      assert.equal(batch(), undefined);
+      await advance(19);
+      assert.notEqual(batch(), first);
+      assert.equal(sent.length, 2);
+      assert.deepEqual(sent[1], { id: selected, payload: { eventId: batch(), type: "pa_attention", taskId, assignmentId } });
     } finally { db.close(); }
   } finally {
     finish.resolve();

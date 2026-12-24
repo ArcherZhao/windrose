@@ -1,6 +1,6 @@
 # Windrose Personal Agent · Phase B V1 主动跟进
 
-**状态**　V1 第一批「结果跟进」和第二批「独立巡检」已实现，共用默认关闭的 `personalAgent.followUp` 开关。第三批设备提醒尚未实施。承接 [Phase A V2.5](personal-agent-runtime-plan.md#phase-b-主动跟进) 和 [验收记录](personal-agent-phase-a-acceptance.md)。保持 Pi AI + Pi Agent Core、工作机进程和 SQLite。Phase A 的真实模型与 ACP 试用可同步进行。未验证的 Windows、严格只读并行继续单列，不扩大权限承诺。
+**状态**　V1 三批已实现。结果跟进和独立巡检由 `personalAgent.followUp` 控制，设备提醒另需在本机按设备开启，均默认关闭。承接 [Phase A V2.5](personal-agent-runtime-plan.md#phase-b-主动跟进) 和 [验收记录](personal-agent-phase-a-acceptance.md)。保持 Pi AI + Pi Agent Core、工作机进程和 SQLite。Phase A 的真实模型与 ACP 试用可同步进行。未验证的 Windows、严格只读并行继续单列，不扩大权限承诺。
 
 ## 1. 用户能少做什么
 
@@ -146,5 +146,12 @@
 - B04：[工作机集成测试](../src/server/pa-settlement.test.ts) 使用虚拟时钟、临时 SQLite 和模拟执行器。工作机未配置模型、无页面请求时，先从 SQLite 验证连续观察满 20 分钟才生成提醒，再经本机 HTTP 忽略。收到新正文后，下一次停滞获得新 ID。始终只有一次派发，未请求模型。
 - B03、B05、B06：[巡检状态测试](../src/server/pa-attention.test.ts) 覆盖限频、暂停恢复、重启、执行身份变化、同委托多派发、迟到处理、撤权及删除。[浏览器测试](../scripts/browser/pa-phase-a.spec.ts) 用模拟快照验证等待时长、无法判断提示、原任务入口、分组及忽略。
 - 启用后，从首次可靠观察开始计时。首次采样和越过阈值后的发现时间取决于巡检周期。耗时编译或工具未报告可见进展时仍可能误报。以上测试未测量真实长任务的误报率。B05 的设备批次、B06 的投递与 B07 留到第三批。
+
+### 第三批验收记录
+
+- B05、B06：[巡检批次](../src/server/pa-attention.test.ts) 和 [工作机集成](../src/server/pa-settlement.test.ts) 验证持续停滞合并、忽略、恢复后再提醒、旧库升级和投递前复核。批次与提醒同事务保存，提交后才向已选设备排队，内存待发最长保留 60 秒。已有的旧提醒不补推。
+- B07、B08：[本机与远程入口](../src/server/main.test.ts) 验证普通订阅不会自动获得 PA 提醒、远程不能开启及换钥重置。[发送服务](../src/server/push-service.test.ts) 使用受控传输验证超时不重复发送、固定载荷和取消待发。
+- [通知面板](../scripts/browser/pa-notifications.spec.ts) 与 [Service Worker](../web/pwa-runtime.test.mjs) 验证当前设备选择、旧版能力检查、固定文案及点击定位。按 [README](../README.md) 在本机工作台的「工作机通知」中单独开启或关闭。远程手机页面不能自行开启。
+- 自动化使用临时数据库、本机 HTTP、测试 HTTPS 入口和模拟推送。未向真实设备外发，真实浏览器后台送达率及操作系统通知行为需另行实测。
 
 **试用与退出。** 先用一个日常开发任务和一个明确需要补测的任务验证 Phase A。记录工具与模型版本、首个可用响应耗时、调用次数和需要人工纠正的地方。若已有总结不能准确识别缺项，先改进总结，再放开提醒。B 试用时另记有用提醒、误报、漏报及重复次数，拿真实例子调整默认等待时间。不开启生产外发做自动化验证。若误报影响使用，先关闭设备提醒，再按需停用主动跟进，原任务与历史结果保留。

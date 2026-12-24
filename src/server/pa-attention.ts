@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, randomBytes } from "node:crypto";
 import { currentAcceptanceAction, eventEvidenceChanged } from "./pa-evidence.ts";
 import { assignmentStatus } from "./pa-results.ts";
 import type { PersonalAgent } from "./pa-service.ts";
@@ -123,7 +123,9 @@ function canRetest(pa: PersonalAgent, link: Link) {
 
 /** Run after scanSettled in the caller's write transaction. Store identity and
  * dismissal only. The original event remains the sole source of summary text. */
-export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest = true, inspect = false } = {}): AttentionItem[] {
+export function syncAttention(pa: PersonalAgent, ready: boolean, {
+  checkRetest = true, inspect = false, batches,
+}: { checkRetest?: boolean; inspect?: boolean; batches?: string[] } = {}): AttentionItem[] {
   const now = pa.host.now?.() ?? Date.now();
   let state = inspections.get(pa);
   if (!state) {
@@ -158,6 +160,14 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
   `, pa.recipient);
   const previous = new Map(pa.all("SELECT * FROM pa_attention").map(row => [row.grantId, row]));
   const observed = new Set<string>();
+  const groups = new Map<string, { batchId?: string; continuing: boolean; unassigned: string[] }>();
+  // A handoff in one scan never passes through an empty committed group.
+  if (due) for (const link of links) {
+    const prior = previous.get(link.grantId);
+    if (prior?.reason === "stalled") {
+      groups.set(link.scope, { batchId: prior.batchId, continuing: true, unassigned: [] });
+    }
+  }
   const items: AttentionItem[] = [];
   for (const link of links) {
     const prior = previous.get(link.grantId);
@@ -177,8 +187,9 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
     if (running && !progress?.stalled) {
       // A missing signal cannot establish recovery. Preserve a dismissal for
       // the same source while a fresh observation period is under way.
-      if (prior?.reason === "stalled" && (state.unknown.has(link.assignmentId) || prior.sourceId === progress?.sourceId))
+      if (prior?.reason === "stalled" && (state.unknown.has(link.assignmentId) || prior.sourceId === progress?.sourceId)) {
         previous.delete(link.grantId);
+      }
       continue;
     }
     const reason = progress?.stalled ? "stalled" : terminalReason;
@@ -196,7 +207,12 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
       current = { id: randomUUID(), createdAt: new Date(now).toISOString() };
       pa.run(`INSERT INTO pa_attention(id,grantId,reason,sourceId,createdAt) VALUES(?,?,?,?,?)
         ON CONFLICT(grantId) DO UPDATE SET id=excluded.id,reason=excluded.reason,sourceId=excluded.sourceId,
-          createdAt=excluded.createdAt,dismissedAt=NULL`, current.id, link.grantId, reason, sourceId, current.createdAt);
+          createdAt=excluded.createdAt,dismissedAt=NULL,batchId=NULL`, current.id, link.grantId, reason, sourceId, current.createdAt);
+    }
+    if (due && reason === "stalled" && !current.batchId) {
+      const group = groups.get(link.scope) ?? { continuing: false, unassigned: [] };
+      group.unassigned.push(link.grantId);
+      groups.set(link.scope, group);
     }
     if (current.dismissedAt) continue;
     items.push({
@@ -216,6 +232,16 @@ export function syncAttention(pa: PersonalAgent, ready: boolean, { checkRetest =
     }
   }
   for (const row of previous.values()) pa.run("DELETE FROM pa_attention WHERE id=?", row.id);
+  // Resolve groups after all members have been checked, including hidden ones.
+  for (const group of groups.values()) {
+    if (!group.unassigned.length) continue;
+    const batchId = group.batchId ?? randomBytes(16).toString("hex");
+    for (const grantId of group.unassigned) {
+      pa.run("UPDATE pa_attention SET batchId=? WHERE grantId=?", batchId, grantId);
+    }
+    // Existing rows from before the migration have no batch. Adopt them silently.
+    if (!group.continuing) batches?.push(batchId);
+  }
   return items;
 }
 
@@ -225,4 +251,32 @@ export function dismissAttention(pa: PersonalAgent, ids: string[], ready: boolea
   const now = new Date(pa.host.now?.() ?? Date.now()).toISOString();
   for (const id of current) pa.run("UPDATE pa_attention SET dismissedAt=? WHERE id=?", now, id);
   return current;
+}
+
+/** Recheck a queued batch without changing the inspection clock or alert state. */
+export function attentionTarget(pa: PersonalAgent, batchId: string) {
+  if (pa.closed || !pa.config.enabled || !pa.config.followUp) return;
+  const state = inspections.get(pa);
+  if (!state) return;
+  const now = pa.host.now?.() ?? Date.now();
+  const rows = pa.all(`
+    SELECT l.taskId,l.assignmentId,l.scope,l.grantId,a.sourceId
+    FROM pa_attention a JOIN pa_task_links l ON l.grantId=a.grantId
+    JOIN pa_mandates m ON m.id=l.mandateId AND m.scope=l.scope AND m.status='active'
+    JOIN pa_grants g ON g.id=l.grantId AND g.scope=l.scope AND g.active=1 AND g.recipient=?
+    JOIN tasks t ON t.id=l.taskId AND t.lifecycle<>'deleted'
+    WHERE a.batchId=? AND a.reason='stalled' AND a.dismissedAt IS NULL
+    ORDER BY a.createdAt,a.id
+  `, pa.recipient, batchId);
+  for (const row of rows) {
+    const observed = state.observations.get(row.grantId);
+    if (!observed?.stalled || now - observed.since < stalledAfter || !pa.valid(row.scope)) continue;
+    const status = assignmentStatus(pa, row.assignmentId);
+    if (status?.state !== "running" || status.background !== "pending" || status.resultId || status.stopped) continue;
+    const progress = pa.host.progress?.(row.assignmentId);
+    if (!progress || progress.waiting || progress.executionId !== observed.executionId ||
+        progress.lastProgressAt !== observed.lastProgressAt ||
+        row.sourceId !== JSON.stringify([progress.executionId, progress.lastProgressAt])) continue;
+    return { taskId: row.taskId as string, assignmentId: row.assignmentId as string };
+  }
 }

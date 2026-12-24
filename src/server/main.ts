@@ -789,6 +789,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   const pa = new PersonalAgent({config,store,projects,requireTool,approvalEnabled,log:app.log,
     progress: id => dispatchProgress(live.get(id)),
+    queueAttention: (id, resolve) => push.queueAttention(id, resolve),
     schedule: () => schedule()},paConfig);
   let toolAuth!: ReturnType<typeof createToolAuthRuntime>;
   const dispatch = createDispatchRuntime({
@@ -1415,6 +1416,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
   app.get("/api/push", { exposeHeadRoute: false }, async request => {
     const { approvalNotifications, ...status } = push.status();
+    if (isLocalRequest(request) && status.publicKey && paConfig.enabled && paConfig.followUp) {
+      const selected = new Set(store.push.paSubscriptionIds());
+      return { ...status, paNotifications: true, subscriptions: status.subscriptions.map(device =>
+        selected.has(String(device.id)) ? { ...device, paNotifications: true } : device) };
+    }
     return { ...status, ...(approvalNotifications && canApproveRemotely(request) ? { approvalNotifications } : {}) };
   });
   app.post("/api/push/subscriptions", async request => {
@@ -1440,12 +1446,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
     openReader: options.openReader, timeoutMs: Math.min(14_000, config.timeoutMs),
   });
 
-  registerPaRoutes(app,pa,request => {
+  function requireLocalPa(request: FastifyRequest) {
     if (remoteRequests.has(request.raw)) throw new RequestError(404,"未找到入口");
     requireTrustedRead(request);
     if (request.headers.origin && request.headers.origin !== "http://" + request.headers.host) {
       throw new RequestError(403,"请求来源不受信任");
     }
+  }
+  registerPaRoutes(app, pa, requireLocalPa);
+  app.post("/api/pa/attention/device", async request => {
+    requireLocalPa(request);
+    const { id, enabled, subscription } = body(request);
+    if (typeof enabled !== "boolean" || !subscription || typeof subscription !== "object" || Array.isArray(subscription))
+      throw new RequestError(400, "请提供当前浏览器的推送订阅和提醒选择");
+    if (enabled && (!paConfig.enabled || !paConfig.followUp || !push.status().publicKey))
+      throw new RequestError(409, "请先启用 PA 主动跟进和工作机推送");
+    const proof = readPushSubscription(subscription as Record<string, unknown>);
+    if (!store.push.setPaSubscription(text(id, "设备订阅 ID", 36), proof, enabled))
+      throw new RequestError(409, "当前设备的订阅已变化，请刷新并重新确认");
+    return { enabled };
   });
 
   app.get("/api/bootstrap", async request => {

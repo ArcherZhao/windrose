@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { readPaConfig } from "../pa/config.ts";
-import { dismissAttention, inspectionUnknown, resetInspection, syncAttention } from "./pa-attention.ts";
+import { attentionTarget, dismissAttention, inspectionUnknown, resetInspection, syncAttention } from "./pa-attention.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { PersonalAgent } from "./pa-service.ts";
 import { delivery, scanSettled } from "./pa-results.ts";
@@ -83,7 +83,7 @@ function setup(t: TestContext, resultGrant = "full") {
     get pa() { return pa; }, assignmentId, taskId, mandateId: a.id, grantId, settle, summarize,
     reopen() { store.close(); store = new Store(database, false); pa = open(); },
     sync: (ready = true) => writeTransaction(pa.db, () => syncAttention(pa, ready)),
-    inspect: () => writeTransaction(pa.db, () => syncAttention(pa, false, { inspect: true, checkRetest: false })),
+    inspect: (batches?: string[]) => writeTransaction(pa.db, () => syncAttention(pa, false, { inspect: true, checkRetest: false, batches })),
     advance(ms: number) { now += ms; },
     get now() { return now; },
     get reads() { return reads; },
@@ -355,27 +355,43 @@ test("B04 限频巡检，忽略后恢复及复发使用新身份", t => {
 
 test("B05 同一委托下两次运行独立处理，恢复一项不影响另一项", t => {
   const f = setup(t, "status");
+  const batches: string[] = [];
   f.running();
   f.inspect();
   f.advance(20 * minute);
-  const [first] = f.inspect();
+  const [first] = f.inspect(batches);
+  assert.equal(batches.length, 1);
+  assert.match(batches[0], /^[0-9a-f]{32}$/);
+  assert.deepEqual(attentionTarget(f.pa, batches[0]), { taskId: f.taskId, assignmentId: f.assignmentId });
+  assert.deepEqual(f.dismiss([first.id]), [first.id]);
+  assert.equal(attentionTarget(f.pa, batches[0]), undefined);
   const next = f.pa.host.store.enqueue(f.taskId, "codex", "补测", null);
   f.pa.link(f.pa.mandate(f.mandateId), f.taskId, next.assignmentId, "status");
   f.running(next.assignmentId);
   f.advance(minute);
   f.inspect();
   f.advance(20 * minute);
-  const [same, second] = f.inspect();
-  assert.equal(same.id, first.id);
+  const [second] = f.inspect(batches);
+  assert.equal(batches.length, 1);
   assert.equal(second.assignmentId, next.assignmentId);
-  assert.deepEqual(f.dismiss([first.id]), [first.id]);
+  assert.deepEqual(attentionTarget(f.pa, batches[0]), { taskId: f.taskId, assignmentId: next.assignmentId });
   f.signals.get(f.assignmentId)!.lastProgressAt = f.now;
   f.advance(minute);
   assert.equal(f.inspect()[0].id, second.id);
   assert.deepEqual(f.dismiss([first.id]), []);
   assert.equal(f.sync()[0].id, second.id);
+  f.pa.host.store.succeed(f.assignmentId, "已恢复");
+  f.reopen();
+  f.advance(minute);
+  f.inspect(batches);
+  assert.equal(attentionTarget(f.pa, batches[0]), undefined);
+  f.advance(20 * minute);
+  assert.equal(f.inspect(batches)[0].id, second.id);
+  assert.equal(batches.length, 1);
+  assert.deepEqual(attentionTarget(f.pa, batches[0]), { taskId: f.taskId, assignmentId: next.assignmentId });
   f.pa.host.store.succeed(next.assignmentId, "已完成");
   assert.deepEqual(f.sync(), []);
+  assert.equal(attentionTarget(f.pa, batches[0]), undefined);
 });
 
 test("B04 到达阈值时复核执行，恰好恢复不产生提醒", t => {
@@ -433,9 +449,108 @@ for (const change of ["revoked", "deleted", "cancelled"]) {
     if (change === "revoked") f.pa.run("UPDATE pa_grants SET active=0 WHERE id=?", f.grantId);
     if (change === "deleted") f.pa.run("UPDATE tasks SET lifecycle='deleted' WHERE id=?", f.taskId);
     if (change === "cancelled") f.pa.revise(f.mandateId, 1, "cancelled");
+    const { batchId } = f.pa.get("SELECT batchId FROM pa_attention WHERE grantId=?", f.grantId)!;
+    assert.equal(attentionTarget(f.pa, batchId), undefined);
     f.pa.wake();
     assert.equal(f.pa.get("SELECT id FROM pa_attention WHERE grantId=?", f.grantId), undefined);
     assert.deepEqual(f.dismiss([item.id]), []);
     assert.deepEqual(f.sync(), []);
   });
 }
+
+test("B05 同轮旧项恢复与新项加入沿用原批次，清空后再停滞才创建新批次", t => {
+  const f = setup(t, "status");
+  const batches: string[] = [];
+  f.running();
+  f.inspect(batches);
+  f.advance(20 * minute);
+  f.inspect(batches);
+  const next = f.pa.host.store.enqueue(f.taskId, "codex", "补测", null);
+  f.pa.link(f.pa.mandate(f.mandateId), f.taskId, next.assignmentId, "status");
+  f.running(next.assignmentId);
+  f.advance(minute);
+  f.inspect(batches);
+  f.advance(20 * minute);
+  f.signals.get(f.assignmentId)!.lastProgressAt = f.now;
+  assert.equal(attentionTarget(f.pa, batches[0]), undefined);
+  assert.equal(f.inspect(batches)[0].assignmentId, next.assignmentId);
+  assert.equal(batches.length, 1);
+  assert.equal(attentionTarget(f.pa, batches[0])?.assignmentId, next.assignmentId);
+  f.signals.get(next.assignmentId)!.lastProgressAt = f.now;
+  f.advance(minute);
+  assert.deepEqual(f.inspect(batches), []);
+  f.advance(20 * minute);
+  assert.equal(f.inspect(batches).length, 2);
+  assert.equal(batches.length, 2);
+  assert.notEqual(batches[0], batches[1]);
+  assert.equal(attentionTarget(f.pa, batches[0]), undefined);
+});
+
+function assertAttentionBatchIndex(pa: PersonalAgent) {
+  const index = pa.db.prepare("PRAGMA index_list(pa_attention)").all().find(row => row.name === "pa_attention_batch");
+  assert.equal(index?.partial, 1);
+  const columns = pa.db.prepare("PRAGMA index_info(pa_attention_batch)").all();
+  assert.deepEqual(columns.map(row => row.name), ["batchId", "createdAt", "id"]);
+}
+
+test("B05 新库为待发送的停滞批次建立部分索引", t => {
+  const f = setup(t);
+  assertAttentionBatchIndex(f.pa);
+  f.reopen();
+  assertAttentionBatchIndex(f.pa);
+});
+
+test("B05 升级旧库保留已忽略记录，同来源恢复观察不补发", t => {
+  const f = setup(t, "status");
+  const batches: string[] = [];
+  f.running();
+  f.inspect();
+  f.advance(20 * minute);
+  const [item] = f.inspect();
+  f.dismiss([item.id]);
+  f.pa.db.exec("DROP INDEX IF EXISTS pa_attention_batch; ALTER TABLE pa_attention DROP COLUMN batchId");
+  f.reopen();
+  assertAttentionBatchIndex(f.pa);
+  f.advance(minute);
+  f.inspect(batches);
+  f.advance(20 * minute);
+  assert.deepEqual(f.inspect(batches), []);
+  assert.deepEqual(batches, []);
+  const row = f.pa.get("SELECT * FROM pa_attention WHERE grantId=?", f.grantId)!;
+  assert.equal(row.id, item.id);
+  assert.ok(row.dismissedAt);
+  assert.match(row.batchId, /^[0-9a-f]{32}$/);
+  assert.equal(attentionTarget(f.pa, row.batchId), undefined);
+});
+
+test("B06 发送前重新核对等待、执行身份、暂停和开关", t => {
+  const f = setup(t, "status");
+  const batches: string[] = [];
+  f.running();
+  f.inspect();
+  f.advance(20 * minute);
+  f.inspect(batches);
+  const resolve = () => attentionTarget(f.pa, batches[0]);
+  assert.ok(resolve());
+  const progress = f.signals.get(f.assignmentId)!;
+  progress.waiting = true;
+  assert.equal(resolve(), undefined);
+  progress.waiting = false;
+  f.pa.config.followUp = false;
+  assert.equal(resolve(), undefined);
+  f.pa.config.followUp = true;
+  assert.ok(resolve());
+  f.pa.revise(f.mandateId, 1, "paused");
+  assert.equal(resolve(), undefined);
+  resetInspection(f.pa, f.mandateId);
+  f.pa.revise(f.mandateId, 2);
+  assert.equal(resolve(), undefined);
+  f.advance(minute);
+  f.inspect(batches);
+  f.advance(20 * minute);
+  f.inspect(batches);
+  assert.equal(batches.length, 1);
+  assert.ok(resolve());
+  progress.executionId = randomUUID();
+  assert.equal(resolve(), undefined);
+});

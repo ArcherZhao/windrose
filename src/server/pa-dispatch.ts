@@ -22,6 +22,7 @@ export type PaHost = {
   /** Only execution metadata crosses this boundary. null means excluded, undefined means unknown. */
   progress?: (assignmentId: string) => { executionId: string; lastProgressAt: number; waiting: boolean } | null | undefined;
   now?: () => number;
+  queueAttention?: (batchId: string, resolve: () => { taskId: string; assignmentId: string } | undefined) => void;
   log?: { warn: (message: string) => void };
 };
 

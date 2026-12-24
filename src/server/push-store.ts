@@ -9,7 +9,7 @@ type PushTarget = { taskId: string; assignmentId: string };
 type TerminalPushEvent = PushTarget & { eventId: string; type: "succeeded" | "failed" | "needs_check" };
 export type ApprovalPushRequest = PushTarget & { requestId: string; expiresAt: number };
 export type ApprovalPushEvent = ApprovalPushRequest & { eventId: string; type: "approval" };
-export type PushEvent = TerminalPushEvent | ApprovalPushEvent;
+export type PushEvent = TerminalPushEvent | ApprovalPushEvent | (PushTarget & { eventId: string; type: "pa_attention" });
 type DeliveryDevice = {
   subscriptionId: string;
   endpoint: string;
@@ -38,6 +38,10 @@ export class PushStore {
       );
       CREATE TABLE IF NOT EXISTS push_approval_subscriptions (
         subscription_id TEXT PRIMARY KEY REFERENCES push_subscriptions(id) ON DELETE CASCADE
+      );
+      CREATE TABLE IF NOT EXISTS push_pa_subscriptions (
+        subscription_id TEXT PRIMARY KEY REFERENCES push_subscriptions(id) ON DELETE CASCADE,
+        grant_id TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS push_events (
         id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL REFERENCES assignments(id), type TEXT NOT NULL,
@@ -97,6 +101,32 @@ export class PushStore {
       FROM push_subscriptions s LEFT JOIN push_approval_subscriptions a ON a.subscription_id = s.id
       ORDER BY s.created_at, s.id
     `).all().map(({ approval, ...subscription }) => ({ ...subscription, ...(approval ? { approvalNotifications: true } : {}) }));
+  }
+
+  paSubscriptionIds() {
+    return this.db.prepare("SELECT subscription_id AS id FROM push_pa_subscriptions ORDER BY subscription_id")
+      .all().map(({ id }) => String(id));
+  }
+
+  setPaSubscription(id: string, subscription: PushSubscription, enabled: boolean) {
+    const { endpoint, keys } = subscription;
+    const match = this.db.prepare("SELECT 1 FROM push_subscriptions WHERE id=? AND endpoint=? AND p256dh=? AND auth=?")
+      .get(id, endpoint, keys.p256dh, keys.auth);
+    if (!match) return false;
+    if (enabled) this.db.prepare("INSERT OR IGNORE INTO push_pa_subscriptions VALUES (?,?)").run(id, randomUUID());
+    else this.db.prepare("DELETE FROM push_pa_subscriptions WHERE subscription_id=?").run(id);
+    return true;
+  }
+
+  paGrants() {
+    return this.db.prepare("SELECT grant_id AS id FROM push_pa_subscriptions ORDER BY subscription_id")
+      .all().map(({ id }) => String(id));
+  }
+
+  paDevice(grant: string): DeliveryDevice | undefined {
+    return this.db.prepare(`SELECT s.id AS subscriptionId, s.endpoint, s.p256dh, s.auth
+      FROM push_pa_subscriptions p JOIN push_subscriptions s ON s.id=p.subscription_id
+      WHERE p.grant_id=?`).get(grant) as DeliveryDevice | undefined;
   }
 
   approvalSubscriptionIds() {

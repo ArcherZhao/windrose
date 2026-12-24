@@ -99,7 +99,7 @@ async function sendBrowserPush(delivery: PushDelivery, event: PushEvent, identit
   if (!endpoint) return 410;
   const deadline = event.type === "approval" ? approvalCutoff(delivery.expiresAt) : delivery.expiresAt;
   const ttl = Math.max(0, Math.floor((deadline - Date.now()) / 1000));
-  if (event.type === "approval" && !ttl) return 204;
+  if ((event.type === "approval" || event.type === "pa_attention") && !ttl) return 204;
   const wns = endpoint.hostname.endsWith(".notify.windows.com");
   const { headers, body } = generateRequestDetails({ endpoint: endpoint.href, keys: {
     p256dh: delivery.p256dh, auth: delivery.auth,
@@ -144,6 +144,11 @@ export function createPushService(store: PushStore, subject: string | undefined,
   const shutdown = new AbortController();
   let deliverySettings = new AbortController();
   const approvals = new Map<string, ApprovalNotice>();
+  const attention = new Map<string, {
+    grants: string[];
+    expiresAt: number;
+    resolve: () => { taskId: string; assignmentId: string } | undefined;
+  }>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<void> | undefined;
   let wakeRequested = false;
@@ -202,13 +207,34 @@ export function createPushService(store: PushStore, subject: string | undefined,
     catch { return 503; }
   }
 
+  function nextAttention(now: number): PushDelivery | undefined {
+    for (const [eventId, notice] of attention) {
+      if (notice.expiresAt > now) {
+        while (notice.grants.length) {
+          const device = store.paDevice(notice.grants.shift()!);
+          if (!device) continue;
+          const target = notice.resolve();
+          if (!target) break;
+          return { ...device, eventId, type: "pa_attention", taskId: target.taskId,
+            assignmentId: target.assignmentId, attempts: 0, expiresAt: notice.expiresAt };
+        }
+      }
+      attention.delete(eventId);
+    }
+  }
+
   async function drain(subject: string, settings: AbortSignal) {
     const deliverySignal = AbortSignal.any([shutdown.signal, settings]);
-    const hasTerminal = store.hasEvents();
-    if (hasTerminal) store.prune(Date.now());
+    let hasTerminal = false;
     for (let count = 0; count < 32 && !deliverySignal.aborted; count++) {
       // Give time-sensitive events a turn while continuing to drain terminal notifications.
       const now = Date.now();
+      // A terminal event may have arrived while the previous request was in flight.
+      if (count === 0 || (!hasTerminal && wakeRequested)) {
+        wakeRequested = false;
+        hasTerminal = store.hasEvents();
+        if (hasTerminal) store.prune(now);
+      }
       const terminal = hasTerminal ? store.nextDelivery(now) : undefined;
       const approval = count % 2 === 0 || !terminal ? nextApprovalDelivery(now) : undefined;
       if (approval) {
@@ -223,18 +249,20 @@ export function createPushService(store: PushStore, subject: string | undefined,
         } else notice.devices.delete(delivery.subscriptionId);
         continue;
       }
-      const delivery = terminal;
+      const delivery = !terminal || count % 2 === 0 ? nextAttention(now) ?? terminal : terminal;
       if (!delivery) break;
       const { eventId, type, taskId, assignmentId, subscriptionId } = delivery;
       const status = await send(delivery, { eventId, type, taskId, assignmentId }, subject, deliverySignal);
       if (deliverySignal.aborted) return null;
       const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
       if (status === 404 || status === 410) revokeDevice(subscriptionId);
+      else if (type === "pa_attention") continue;
       else if (retryAfter) store.retry(eventId, subscriptionId, Date.now() + retryAfter);
       else store.finish(eventId, subscriptionId);
     }
     if (hasTerminal) store.prune(Date.now());
-    const next = Math.min(hasTerminal ? store.nextWakeTime() ?? Infinity : Infinity, nextApprovalWake(Date.now()));
+    const next = Math.min(hasTerminal ? store.nextWakeTime() ?? Infinity : Infinity, nextApprovalWake(Date.now()),
+      attention.size ? Date.now() : Infinity);
     return Number.isFinite(next) ? next : null;
   }
 
@@ -262,9 +290,12 @@ export function createPushService(store: PushStore, subject: string | undefined,
     wake,
     setOptions(nextSubject: string | undefined, nextApprovalNotifications: boolean) {
       if (subject === nextSubject && approvalNotifications === nextApprovalNotifications) return;
-      store.setEnabled(nextSubject !== undefined);
-      deliverySettings.abort();
-      deliverySettings = new AbortController();
+      if (subject !== nextSubject) {
+        store.setEnabled(nextSubject !== undefined);
+        deliverySettings.abort();
+        if (!nextSubject) attention.clear();
+        deliverySettings = new AbortController();
+      }
       if (!nextApprovalNotifications) {
         for (const requestId of approvals.keys()) removeApproval(requestId);
       }
@@ -289,6 +320,13 @@ export function createPushService(store: PushStore, subject: string | undefined,
       revokeDevice(id);
       wake();
       return { revoked: true };
+    },
+    queueAttention(eventId: string, resolve: () => { taskId: string; assignmentId: string } | undefined) {
+      if (!subject || shutdown.signal.aborted || attention.has(eventId)) return;
+      const grants = store.paGrants();
+      if (!grants.length) return;
+      attention.set(eventId, { grants, expiresAt: Date.now() + 60_000, resolve });
+      wake();
     },
     queueApproval(request: ApprovalPushRequest, isLive: () => boolean) {
       if (!subject || !approvalNotifications || shutdown.signal.aborted) return;
@@ -315,6 +353,7 @@ export function createPushService(store: PushStore, subject: string | undefined,
       shutdown.abort();
       clearTimeout(timer);
       approvals.clear();
+      attention.clear();
       await running;
     },
   };

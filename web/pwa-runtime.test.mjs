@@ -18,6 +18,46 @@ test("system launches retain only same-origin workbench destinations and valid t
   assert.equal(launchUrl(`/w/mac/?task=bad`, origin), null);
 });
 
+test("B07 PA 通知只显示固定文字，点击定位本机派发", async () => {
+  const workerSource = (await readFile(new URL("./public/pwa/sw.mjs", import.meta.url), "utf8"))
+    .replace(/^import\s*\{[^}]*\}\s*from\s*[^;]+;\s*/u, "");
+  const handlers = new Map();
+  const notifications = [];
+  const opened = [];
+  const local = "http://127.0.0.1:3000";
+  const assignmentId = "12345678-abcd-4abc-babc-123456789014";
+  runInNewContext(workerSource, {
+    URL, uuidPattern, notificationPrefix, imageByteLimit: 10, instructionLimit: 10, isWorkbenchPath: path => path === "/",
+    notificationData: async () => ({ homePath: "/" }),
+    self: {
+      registration: { scope: local + notificationPrefix + "local/",
+        async showNotification(title, options) { notifications.push({ title, options }); } },
+      clients: { async matchAll() { return []; }, async openWindow(url) { opened.push(url); } },
+      addEventListener(type, listener) { handlers.set(type, [...handlers.get(type) ?? [], listener]); },
+    },
+  });
+  let capabilities;
+  for (const listener of handlers.get("message")) listener({
+    source: { url: local + "/" }, data: { type: "windrose-notification-capabilities" },
+    ports: [{ postMessage(data) { capabilities = data; } }],
+  });
+  assert.equal(capabilities.paNotifications, true);
+  let done;
+  const waitUntil = promise => { done = promise; };
+  const data = { type: "pa_attention", taskId: task, assignmentId, eventId: "a".repeat(32) };
+  for (const value of [{ ...data, eventId: "bad" }, { ...data, type: "other" }, data]) {
+    handlers.get("push")[0]({ waitUntil, data: { json: () => value } });
+    await done;
+  }
+  assert.equal(notifications.length, 1);
+  assert.equal(notifications[0].title, "有任务长时间未见进展，请核对");
+  assert.equal(notifications[0].options.body, undefined);
+  assert.deepEqual({ ...notifications[0].options.data }, { taskId: task, assignmentId });
+  handlers.get("notificationclick")[0]({ waitUntil, notification: { data: notifications[0].options.data, close() {} } });
+  await done;
+  assert.deepEqual(opened, [local + "/?task=" + task + "#assignment-" + assignmentId]);
+});
+
 test("approval notification retains the original request throughout launch", async () => {
   const request = "12345678-abcd-4abc-babc-123456789013";
   const assignment = "12345678-abcd-4abc-babc-123456789014";

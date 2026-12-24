@@ -58,7 +58,7 @@ export function initializePa(db: DatabaseSync) {
     );
     CREATE TABLE IF NOT EXISTS pa_attention (
       id TEXT PRIMARY KEY, grantId TEXT NOT NULL UNIQUE REFERENCES pa_grants(id),
-      reason TEXT NOT NULL, sourceId TEXT NOT NULL, createdAt TEXT NOT NULL, dismissedAt TEXT
+      reason TEXT NOT NULL, sourceId TEXT NOT NULL, createdAt TEXT NOT NULL, dismissedAt TEXT, batchId TEXT
     );
     CREATE INDEX IF NOT EXISTS pa_source_tasks ON pa_sources(taskId);
     CREATE INDEX IF NOT EXISTS pa_source_grants ON pa_sources(grantId,scope);
@@ -86,6 +86,12 @@ export function initializePa(db: DatabaseSync) {
         UNION SELECT grantId FROM pa_task_links WHERE taskId=NEW.id);
     END;
   `);
+  const attentionColumns = db.prepare("PRAGMA table_info(pa_attention)").all();
+  if (!attentionColumns.some(column => column.name === "batchId")) {
+    db.exec("ALTER TABLE pa_attention ADD COLUMN batchId TEXT");
+  }
+  db.exec(`CREATE INDEX IF NOT EXISTS pa_attention_batch ON pa_attention(batchId,createdAt,id)
+    WHERE reason='stalled' AND dismissedAt IS NULL`);
   const actionColumns = db.prepare("PRAGMA table_info(pa_actions)").all();
   if (!actionColumns.some(column => column.name === "evidence")) {
     db.exec("ALTER TABLE pa_actions ADD COLUMN evidence TEXT NOT NULL DEFAULT '[]'");

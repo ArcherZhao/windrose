@@ -170,7 +170,7 @@ export async function notificationRegistration(targetKey) {
   return awaitActivation(await navigator.serviceWorker.register(workerPath, { ...workerOptions, scope }));
 }
 
-export function notificationApprovalSupport(registration) {
+function notificationSupport(registration, capability) {
   const worker = registration.active;
   if (worker?.state !== "activated") return Promise.resolve(false);
   return new Promise(resolve => {
@@ -181,10 +181,18 @@ export function notificationApprovalSupport(registration) {
       channel.port1.close();
       resolve(supported && registration.active === worker && worker.state === "activated");
     }
-    channel.port1.onmessage = ({ data }) => finish(data?.approvalNotifications === true);
+    channel.port1.onmessage = ({ data }) => finish(data?.[capability] === true);
     try { worker.postMessage({ type: "windrose-notification-capabilities" }, [channel.port2]); }
     catch { channel.port2.close(); finish(false); }
   });
+}
+
+export function notificationApprovalSupport(registration) {
+  return notificationSupport(registration, "approvalNotifications");
+}
+
+export function notificationPaSupport(registration) {
+  return notificationSupport(registration, "paNotifications");
 }
 
 export async function rememberNotification(registration, value) {

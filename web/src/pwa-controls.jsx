@@ -112,6 +112,36 @@ async function disableNotification({ busy, setBusy, setStatus, readDevice, disab
   }
 }
 
+async function updatePaNotifications({ currentDevice, setBusy, setStatus, existingRegistration, api, refresh }, enabled) {
+  setBusy(true);
+  setStatus("");
+  try {
+    const runtime = await pwaRuntime();
+    const registration = runtime && await existingRegistration(runtime);
+    const subscription = await registration?.pushManager.getSubscription();
+    if (!subscription) throw new Error("当前浏览器订阅已失效，请重新开启系统通知。");
+    if (enabled && !await runtime.notificationPaSupport?.(registration)) {
+      await registration.update();
+      throw new Error("请更新并重开工作台，再开启 PA 提醒。");
+    }
+    const result = await api("/api/pa/attention/device", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: currentDevice.id, enabled,
+        subscription: { ...subscription.toJSON(), label: currentDevice.label },
+      }),
+    });
+    if (result.enabled !== enabled) throw new Error("请刷新设备列表后重新核对 PA 提醒设置。");
+    await refresh();
+    setStatus(enabled ? "已开启此设备的 PA 提醒。" : "已关闭此设备的 PA 提醒。");
+  } catch (error) {
+    setStatus(error.message);
+  } finally {
+    setBusy(false);
+  }
+}
+
 export function PwaNotifications({ workstation, api, compact }) {
   const [open, setOpen] = useState(false);
   const [info, setInfo] = useState(null);
@@ -209,6 +239,14 @@ export function PwaNotifications({ workstation, api, compact }) {
 
   const currentDevice = info?.subscriptions.find(subscription => subscription.id === deviceId);
   const approvalEnabled = currentDevice?.approvalNotifications === true;
+  const paEnabled = currentDevice?.paNotifications === true;
+  const canSetPa = !workstation.instanceId && !workstation.targetBinding && info?.paNotifications === true;
+
+  function setPaNotifications(enabled) {
+    if (busy || !canSetPa || !currentDevice || !subscribed) return;
+    return updatePaNotifications({ currentDevice, setBusy, setStatus, existingRegistration, api, refresh }, enabled);
+  }
+
   const directRemote = Boolean(workstation.instanceId) && !workstation.targetBinding;
   const canSubscribeApprovals = directRemote && info?.approvalNotifications === true;
   return <details className={`pwa-control pwa-notifications${compact ? " pwa-notifications-compact" : ""}`} open={open}
@@ -220,6 +258,12 @@ export function PwaNotifications({ workstation, api, compact }) {
     {capable ? <>
       <label>设备名称 <input value={label} maxLength={80} onChange={event => setLabel(event.target.value)} /></label>
       <button type="button" onClick={() => void enable()} disabled={busy || !info?.publicKey}>在此设备开启</button>
+      {canSetPa && subscribed && currentDevice && <>
+        <p>仅在任务长时间未见进展时提醒。</p>
+        <button type="button" onClick={() => void setPaNotifications(!paEnabled)} disabled={busy}>
+          {paEnabled ? "关闭此设备的 PA 提醒" : "开启此设备的 PA 提醒"}
+        </button>
+      </>}
       {info?.publicKey && !directRemote && <p>请在已认证的远程工作台单独设置审批通知。</p>}
       {info?.publicKey && directRemote && !canSubscribeApprovals && <p>工作机未启用审批推送，请在任务页查看待审批请求。</p>}
       {canSubscribeApprovals && <>

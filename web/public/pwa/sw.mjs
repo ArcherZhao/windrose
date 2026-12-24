@@ -5,7 +5,8 @@ import {
 
 const scope = new URL(self.registration.scope);
 const isRoot = scope.pathname === "/";
-const noticeLabels = { succeeded: "派发已完成", failed: "派发失败", needs_check: "派发待核对", approval: "派发等待审批" };
+const noticeLabels = { succeeded: "派发已完成", failed: "派发失败", needs_check: "派发待核对",
+  approval: "派发等待审批", pa_attention: "有任务长时间未见进展，请核对" };
 const imagePixelLimit = 12_000_000;
 const shareBodyLimit = imageByteLimit + instructionLimit * 4 + 16 * 1024;
 
@@ -42,7 +43,7 @@ if (scope.pathname.startsWith(notificationPrefix)) {
   self.addEventListener("message", event => {
     if (event.data?.type === "windrose-notification-capabilities" && event.source?.url &&
         new URL(event.source.url).origin === scope.origin) {
-      event.ports[0]?.postMessage({ approvalNotifications: true });
+      event.ports[0]?.postMessage({ approvalNotifications: true, paNotifications: true });
     }
   });
   self.addEventListener("push", event => event.waitUntil(showDispatch(event)));
@@ -139,6 +140,7 @@ async function showDispatch(event) {
   if (!data || !Object.hasOwn(noticeLabels, data.type) || typeof data.eventId !== "string" ||
       !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId)) return;
   const approval = data.type === "approval";
+  if (data.type === "pa_attention" && !/^[a-f0-9]{32}$/.test(data.eventId)) return;
   if (approval && (!uuidPattern.test(data.requestId) || !Number.isSafeInteger(data.expiresAt))) return;
   const target = await notificationData(scope.href);
   if (!target || !isWorkbenchPath(target.homePath)) return;

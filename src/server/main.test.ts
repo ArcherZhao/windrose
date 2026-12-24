@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { utimesSync, writeFileSync } from "node:fs";
 import { chmod, link, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
@@ -9993,4 +9993,47 @@ test("后台子 Agent 超过上限同样停止；超时已落库后重启，恢�
   const recovered = await readState(reopened, receipt.taskId, 0, "succeeded", 200);
   assert.equal(recovered.result.text, "parent answer");
   assert.deepEqual(recovered.processFeedback.background, { outcome: "timeout", limitMs: 150 });
+});
+
+test("B07 PA 设备提醒只允许本机当前订阅显式开启，远程不可见，换密钥后重置", async t => {
+  const config = await fixture(t);
+  const tls = await tlsFixture(config.projects[0].cwd);
+  const remote = await reservePort();
+  const proxySecret = "pa-push-fixture";
+  config.publicOrigin = "https://windrose.example.test";
+  config.remotePort = remote.port;
+  config.personalAgent = { enabled: true, followUp: true };
+  await remote.close();
+  const service = await launch(config, { remoteTls: tls, proxySecret, sendPush: async () => assert.fail("未发生停滞") });
+  t.after(() => service.close());
+  const path = "/api/pa/attention/device";
+  const remoteCall = remoteRequests(remote.port, tls.cert);
+  const headers = { "x-windrose-proxy-secret": proxySecret, origin: config.publicOrigin };
+  const post = (url: string, data: object) => service.request(url, data, randomUUID(), { origin: service.host });
+  const read = async () => (await service.request("/api/push")).json();
+  const key = createECDH("prime256v1");
+  const subscription = { label: "本机", endpoint: "https://fcm.googleapis.com/fcm/send/test-pa",
+    keys: { p256dh: key.generateKeys().toString("base64url"), auth: randomBytes(16).toString("base64url") } };
+  const { id } = await (await post("/api/push/subscriptions", { ...subscription, paNotifications: true })).json();
+  assert.ok(id);
+  const choice = { id, subscription, enabled: true };
+  assert.equal((await read()).paNotifications, true);
+  assert.equal((await read()).subscriptions[0].paNotifications, undefined);
+  assert.equal((await remoteCall(path, choice, "remote", headers)).status, 404);
+  assert.equal((await service.request(path, choice, "cross", { origin: "https://elsewhere.invalid" })).status, 403);
+  const rotated = { ...subscription, keys: { ...subscription.keys, auth: randomBytes(16).toString("base64url") } };
+  assert.equal((await post(path, { ...choice, subscription: rotated })).status, 409);
+  assert.equal((await read()).subscriptions[0].paNotifications, undefined);
+  assert.deepEqual(await (await post(path, choice)).json(), { enabled: true });
+  assert.equal((await read()).subscriptions[0].paNotifications, true);
+  const remoteState = await (await remoteCall("/api/push", undefined, undefined, headers)).json();
+  assert.equal(remoteState.paNotifications, undefined);
+  assert.equal(remoteState.subscriptions[0].paNotifications, undefined);
+  assert.deepEqual(await (await post(path, { ...choice, enabled: false })).json(), { enabled: false });
+  assert.equal((await read()).subscriptions[0].paNotifications, undefined);
+  assert.equal((await post(path, choice)).status, 200);
+  const next = await (await post("/api/push/subscriptions", rotated)).json();
+  assert.ok(next.id && next.id !== id);
+  assert.equal((await read()).subscriptions[0].paNotifications, undefined);
+  assert.equal((await post(path, choice)).status, 409);
 });

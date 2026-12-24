@@ -1,4 +1,4 @@
-import { syncAttention, dismissAttention, inspectionUnknown, resetInspection } from "./pa-attention.ts";
+import { syncAttention, dismissAttention, inspectionUnknown, resetInspection, attentionTarget } from "./pa-attention.ts";
 import { actionHasStatusContext, eventSourceRefs, eventEvidenceChanged } from "./pa-evidence.ts";
 import { randomUUID } from "node:crypto";
 import type { PaConfig } from "../pa/config.ts";
@@ -434,11 +434,20 @@ export class PersonalAgent extends PaDispatch {
         if (!this.get("SELECT 1 FROM pa_events WHERE lease=? AND status='running' AND expires>?", key, Date.now()))
           turn.abort.abort();
       }
+      const batches: string[] = [];
       writeTransaction(this.db, () => {
         this.run("UPDATE pa_events SET status='pending',lease=NULL WHERE status='running' AND expires<=?", Date.now());
         scanSettled(this);
-        if (this.config.followUp) syncAttention(this, this.info().ready, { checkRetest: false, inspect: true });
+        if (this.config.followUp) syncAttention(this, this.info().ready, { checkRetest: false, inspect: true, batches });
       });
+      // Only newly committed batches can initiate delivery. A failed push never reopens the batch.
+      for (const id of batches) {
+        try {
+          this.host.queueAttention?.(id, () => attentionTarget(this, id));
+        } catch {
+          this.host.log?.warn("PA 设备提醒未能排队，本机待处理项仍可查看");
+        }
+      }
       while (this.info().ready && this.active.size < 2) {
         const background = ![...this.active.values()].some((x) => x.background);
         const event = writeTransaction(this.db, () => this.claim(background));

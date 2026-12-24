@@ -423,3 +423,127 @@ test("审批通知重试时复核订阅、活跃状态和剩余时间", async t 
     store.close();
   }
 });
+
+test("B07 PA 提醒单独授权，普通订阅和审批授权默认关闭，换钥后失效", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const browser = { ...device("本机"), approvalNotifications: true };
+  const { id } = store.push.subscribe(browser)!;
+  assert.deepEqual(store.push.paSubscriptionIds(), []);
+  assert.equal(store.push.setPaSubscription(id, device("其他"), true), false);
+  const replacement = { ...device("换钥"), endpoint: browser.endpoint };
+  assert.equal(store.push.setPaSubscription(id, replacement, true), false);
+  assert.equal(store.push.setPaSubscription(id, browser, true), true);
+  assert.deepEqual(store.push.paSubscriptionIds(), [id]);
+  store.push.subscribe({ ...browser, approvalNotifications: false });
+  assert.deepEqual(store.push.approvalSubscriptionIds(), []);
+  assert.deepEqual(store.push.paSubscriptionIds(), [id]);
+  assert.notEqual(store.push.subscribe(replacement)!.id, id);
+  assert.deepEqual(store.push.paSubscriptionIds(), []);
+  assert.equal(store.push.setPaSubscription(id, browser, true), false);
+});
+
+test("B05/B06/B07 PA 批次仅发送一次，逐台核对当前授权和可见派发", async t => {
+  const store = new Store(":memory:");
+  const sent: PushEvent[] = [];
+  const push = createPushService(store.push, "https://example.test", async (_delivery, event) => {
+    sent.push(event);
+    if (sent.length === 1) {
+      store.push.setPaSubscription(second.id, second.browser, false);
+      target = { taskId: randomUUID(), assignmentId: randomUUID() };
+      throw new Error("超时");
+    }
+    return 503;
+  });
+  t.after(async () => { await push.close(); store.close(); });
+  function optIn() {
+    const browser = device("私有标签");
+    const { id } = push.subscribe(browser);
+    store.push.setPaSubscription(id, browser, true);
+    return { id, browser };
+  }
+  const devices = [optIn(), optIn(), optIn()];
+  const second = devices.find(item => item.id === store.push.paSubscriptionIds()[1])!;
+  push.subscribe(device("仅普通通知"));
+  const eventId = randomBytes(16).toString("hex");
+  let target: { taskId: string; assignmentId: string } | undefined = { taskId: randomUUID(), assignmentId: randomUUID() };
+  const first = target;
+  push.queueAttention(eventId, () => target);
+  await until(() => sent.length === 2);
+  push.wake();
+  await nextTurn();
+  assert.deepEqual(sent, [
+    { type: "pa_attention", eventId, ...first },
+    { type: "pa_attention", eventId, ...target },
+  ]);
+  assert.equal(store.push.hasEvents(), false);
+  push.queueAttention(randomBytes(16).toString("hex"), () => target);
+  target = undefined;
+  await nextTurn();
+  assert.equal(sent.length, 2);
+  push.setOptions(undefined, false);
+  push.queueAttention(randomBytes(16).toString("hex"), () => first);
+  await nextTurn();
+  assert.equal(sent.length, 2);
+});
+
+test("切换审批推送保留在途 PA 提醒，关闭审批仍取消在途审批通知", async t => {
+  const store = new Store(":memory:");
+  const subject = "https://example.test";
+  const sent: { type: PushEvent["type"]; signal: AbortSignal }[] = [];
+  const release = Promise.withResolvers<void>();
+  const push = createPushService(store.push, subject, async (_delivery, event, _identity, _subject, signal) => {
+    sent.push({ type: event.type, signal });
+    if (event.type === "pa_attention") await release.promise;
+    else await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return 201;
+  }, true);
+  t.after(async () => { release.resolve(); await push.close(); store.close(); });
+  const browser = { ...device("本机"), approvalNotifications: true };
+  const { id } = push.subscribe(browser);
+  store.push.setPaSubscription(id, browser, true);
+  const target = { taskId: randomUUID(), assignmentId: randomUUID() };
+  push.queueAttention(randomBytes(16).toString("hex"), () => target);
+  await nextTurn();
+  assert.equal(sent[0].type, "pa_attention");
+  push.setOptions(subject, false);
+  assert.equal(sent[0].signal.aborted, false);
+  push.setOptions(subject, true);
+  assert.equal(sent[0].signal.aborted, false);
+  release.resolve();
+  push.queueApproval({ ...target, requestId: randomUUID(), expiresAt: Date.now() + 60_000 }, () => true);
+  await nextTurn();
+  assert.equal(sent[1].type, "approval");
+  push.setOptions(subject, false);
+  assert.equal(sent[1].signal.aborted, true);
+  await nextTurn();
+  assert.equal(sent.length, 2);
+});
+
+test("PA 发送期间新增的终态通知在下一次轮换时投递", async t => {
+  const store = new Store(":memory:");
+  const sent: PushEvent["type"][] = [];
+  const first = Promise.withResolvers<void>();
+  const push = createPushService(store.push, "https://example.test", async (_delivery, event) => {
+    sent.push(event.type);
+    if (sent.length === 1) await first.promise;
+    return 201;
+  });
+  t.after(async () => { first.resolve(); await push.close(); store.close(); });
+  for (const label of ["设备一", "设备二"]) {
+    const browser = device(label);
+    const { id } = push.subscribe(browser);
+    store.push.setPaSubscription(id, browser, true);
+  }
+  const target = { taskId: randomUUID(), assignmentId: randomUUID() };
+  push.queueAttention(randomBytes(16).toString("hex"), () => target);
+  await nextTurn();
+  assert.deepEqual(sent, ["pa_attention"]);
+  const task = store.createTask("p", "t", "发送期间完成");
+  store.claim();
+  store.succeed(task.assignmentId, "完成");
+  push.wake();
+  first.resolve();
+  await nextTurn();
+  assert.deepEqual(sent, ["pa_attention", "succeeded", "pa_attention", "succeeded"]);
+});
