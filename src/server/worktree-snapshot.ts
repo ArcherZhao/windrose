@@ -12,7 +12,8 @@ const pathLimit = 256;
 const metadataLimit = 1024 * 1024;
 const filePrefixLimit = 8192;
 const fingerprintByteLimit = 128 * 1024 * 1024;
-const gitTimeoutMs = 3000;
+/** Per-command and multi-repo wall-clock budget for Git reads. Mutable only so tests on a loaded machine are not cut short. */
+export const gitReadBudget = { timeMs: 3000 };
 const lockfiles = new Set(["pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
   "bun.lock", "bun.lockb", "Cargo.lock", "uv.lock", "poetry.lock", "composer.lock", "Gemfile.lock"]);
 
@@ -34,7 +35,7 @@ type RootFingerprint = { hash: string; paths: Record<string, string> };
 export type WorktreeFingerprint = RootFingerprint & { roots?: ReadonlyMap<string, RootFingerprint> };
 
 function git(cwd: string, args: string[], limit: number, config: string[] = [], deadline = Infinity): Promise<GitOutput> {
-  const timeout = Math.min(gitTimeoutMs, deadline - Date.now());
+  const timeout = Math.min(gitReadBudget.timeMs, deadline - Date.now());
   if (timeout <= 0) return Promise.resolve({ bytes: Buffer.alloc(0), truncated: false, succeeded: false });
   const env = Object.fromEntries(Object.entries(filterPrivateEnvironment()).filter(([key]) => !key.startsWith("GIT_")));
   return new Promise(resolveOutput => {
@@ -368,7 +369,7 @@ export async function captureReviewEvidence(projectCwd: string, sourceResult: st
   deliveryEvidence: DeliveryEvidence | null | undefined, diffByteLimit = defaultReviewDiffByteLimit,
   isPrivatePath?: PrivatePathCheck, additionalDirectories: readonly string[] = []): Promise<ReviewEvidence> {
   const workspace = await reviewWorkspace(projectCwd, additionalDirectories, isPrivatePath);
-  const deadline = workspace.multiRoot ? Date.now() + gitTimeoutMs : undefined;
+  const deadline = workspace.multiRoot ? Date.now() + gitReadBudget.timeMs : undefined;
   const files: string[] = [];
   for (const path of deliveryEvidence?.files ?? []) {
     const location = await workspace.verifyReportedPath(path);
@@ -491,7 +492,7 @@ async function captureRootFingerprint(root: string, workspace: ReviewWorkspace, 
     const stagedPaths = new Map<string, string>();
     for (let i = 0; i + 1 < records.length; i += 2) stagedPaths.set(records[i + 1], records[i]);
     const paths: Record<string, string> = Object.create(null);
-    const deadline = budget.deadline ?? Date.now() + gitTimeoutMs;
+    const deadline = budget.deadline ?? Date.now() + gitReadBudget.timeMs;
     for (const change of status.changes) {
       if (Date.now() >= deadline) return null;
       if (!workspace.owns(root, change.path) || !(await workspace.allows(root, change.path))) continue;
@@ -513,7 +514,7 @@ async function captureRootFingerprint(root: string, workspace: ReviewWorkspace, 
 export async function captureWorktreeFingerprint(projectCwd: string, isPrivatePath?: PrivatePathCheck,
   additionalDirectories: readonly string[] = []): Promise<WorktreeFingerprint | null> {
   const workspace = await reviewWorkspace(projectCwd, additionalDirectories, isPrivatePath);
-  const budget = { consumed: 0, deadline: workspace.multiRoot ? Date.now() + gitTimeoutMs : undefined };
+  const budget = { consumed: 0, deadline: workspace.multiRoot ? Date.now() + gitReadBudget.timeMs : undefined };
   if (!workspace.multiRoot) return captureRootFingerprint(workspace.primary, workspace, budget);
   const roots = new Map<string, RootFingerprint>();
   const paths: Record<string, string> = Object.create(null);

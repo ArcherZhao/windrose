@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test, projectId, toolId } from "./fixtures.ts";
-import { chooseSessionMode, openPendingNotice, input, createDeliveredTask, addRound, send } from "./helpers.ts";
+import { chooseSessionMode, openPendingNotice, input, createDeliveredTask, addRound, send, pickFork } from "./helpers.ts";
 
 test("只读跟看读取空历史、自动追加正文，关闭后释放读取器且保留普通草稿", async ({ page, workstation }) => {
   const { origin } = workstation;
@@ -198,35 +198,84 @@ test("编辑历史问题后分叉带正确游标，原任务草稿独立保留",
   await input(page).fill("未提交的普通草稿");
   await page.locator(`#collaboration-node-${assignment.assignmentId}`).click();
   const card = page.locator(`#assignment-${assignment.assignmentId}`);
-  await card.getByText("历史分叉", { exact: true }).click();
-  await expect(card.getByRole("button", { name: /位置 .*从此分叉/ })).toHaveCount(2);
-  await card.getByRole("button", { name: "编辑并分叉" }).click();
+  await card.getByRole("button", { name: "历史分叉", exact: true }).click();
+  await expect(page.getByRole("menuitem", { name: /位置 .*从此分叉/ })).toHaveCount(2);
+  await page.getByRole("menuitem", { name: /编辑并分叉/ }).click();
   await expect(input(page)).toHaveText("原始历史问题");
+  await expect(input(page)).toBeFocused();
   await page.locator("#dispatch .source-actions").getByRole("button", { name: "返回原草稿" }).click();
   await expect(input(page)).toHaveText("未提交的普通草稿");
   await card.getByRole("button", { name: "用此结果交接" }).click();
   await page.getByText("添加交接材料", { exact: true }).click();
   await page.getByLabel("材料文字或 diff").fill("未提交的手工材料");
-  await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+  await pickFork(page, card, /答复之后.*从此分叉/);
   await page.locator("#dispatch .source-actions").getByRole("button", { name: "返回原草稿" }).click();
   await expect(input(page)).toHaveText("未提交的普通草稿");
   await expect(page.getByLabel("材料文字或 diff")).toHaveValue("未提交的手工材料");
-  await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+  await pickFork(page, card, /答复之后.*从此分叉/);
+  await expect(input(page)).toBeFocused();
   await input(page).fill("分叉新指令");
   await selectModel("m2");
   const other = page.locator(`#assignment-${detail.assignments[1].assignmentId}`);
   await page.locator(`#collaboration-node-${detail.assignments[1].assignmentId}`).click();
-  await other.getByText("历史分叉", { exact: true }).click();
-  await other.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+  await pickFork(page, other, /答复之后.*从此分叉/);
   await expect(input(page)).toBeEmpty();
   await input(page).fill("另一会话分叉草稿");
   await selectModel("m1");
   await page.goBack();
-  await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+  await pickFork(page, card, /答复之后.*从此分叉/);
   await expect(input(page)).toHaveText("分叉新指令");
   await expect(page.locator('input[name="modelId"]')).toHaveValue("m2");
   await page.getByRole("button", { name: "确认分叉并发送" }).click();
   await expect.poll(() => submitted).toMatchObject({ toolId, instruction: "分叉新指令", modelId: "m2", forkFromAssignmentId: assignment.assignmentId, cursorId: "after-answer" });
+});
+
+test("补查历史分叉点时菜单保持打开，显示进度、补到的位置、无新位置与失败", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  await page.route("**/api/bootstrap", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, capabilities: { ...data.capabilities, sessionRead: true } } });
+  });
+  const taskId = await createDeliveredTask(origin, request, "旧会话问题");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const assignment = detail.assignments[0];
+  // Stands in for the server storing what the lookup found, so a later poll keeps the points.
+  let stored: unknown[] = [];
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
+    route.fulfill({ json: { ...detail, assignments: detail.assignments.map(item => ({ ...item, sessionId: "old-session", canResume: true, forkPoints: stored })) } }));
+  let found = [{ cursorId: "after-answer", boundary: "after", canFork: true, anchor: { type: "agent_message", position: "after", messageId: "a" } }];
+  const gate = Promise.withResolvers<void>();
+  await page.route("**/api/sessions/read/close", route => route.fulfill({ json: { closed: true } }));
+  let mode: "slow" | "ok" | "fail" = "slow";
+  await page.route("**/api/sessions/read", async route => {
+    if (mode === "fail") return route.fulfill({ status: 500, json: { error: "会话历史读取失败" } });
+    if (mode === "slow") await gate.promise;
+    stored = found;
+    return route.fulfill({ json: { readerId: "reader", forkPoints: found } });
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const card = page.locator(`#assignment-${assignment.assignmentId}`);
+  await card.getByRole("button", { name: "历史分叉", exact: true }).click();
+  await expect(page.getByRole("menuitem", { name: /从此分叉/ })).toHaveCount(0);
+  await page.getByRole("menuitem", { name: "补查历史分叉点" }).click();
+  await expect(page.getByRole("menuitem", { name: "正在补查…" })).toBeDisabled();
+  gate.resolve();
+  await expect(page.getByRole("menuitem", { name: /位置 1 · 本轮答复之后 · 从此分叉/ })).toBeVisible();
+  await expect(page.getByRole("status").filter({ hasText: "已补到 1 个分叉位置。" })).toBeVisible();
+
+  mode = "ok";
+  await page.getByRole("menuitem", { name: "补查历史分叉点" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "未找到新的可分叉位置。" })).toBeVisible();
+
+  found = [{ ...found[0], cursorId: "replacement" }];
+  await page.getByRole("menuitem", { name: "补查历史分叉点" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "已补到 1 个分叉位置。" })).toBeVisible();
+
+  mode = "fail";
+  await page.getByRole("menuitem", { name: "补查历史分叉点" }).click();
+  await expect(page.getByRole("status").filter({ hasText: "会话历史读取失败" })).toBeVisible();
+  await expect(page.getByRole("menuitem", { name: /位置 1 · 本轮答复之后 · 从此分叉/ })).toBeVisible();
 });
 
 test("恢复派发草稿后可从历史分叉切回指定会话", async ({ page, request, workstation }) => {
@@ -246,14 +295,12 @@ test("恢复派发草稿后可从历史分叉切回指定会话", async ({ page,
   await expect(input(page)).toHaveText("固定材料复审失败");
   await page.locator(`#collaboration-node-${assignment.assignmentId}`).click();
   const card = page.locator(`#assignment-${assignment.assignmentId}`);
-  await card.getByText("历史分叉", { exact: true }).click();
-  const editFork = card.getByRole("button", { name: "编辑并分叉" });
-  await editFork.click();
+  await pickFork(page, card, /编辑并分叉/);
   await input(page).fill("未发送的分叉草稿");
   await card.getByRole("button", { name: "继续此会话", exact: true }).click();
   await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
   await expect(input(page)).toHaveText("固定材料复审失败");
-  await editFork.click();
+  await pickFork(page, card, /编辑并分叉/);
   await expect(input(page)).toHaveText("未发送的分叉草稿");
 });
 
@@ -428,8 +475,7 @@ test("被明确拒绝的历史分叉可取回原指令后重新选择位置", as
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeDisabled();
   await page.locator(`#collaboration-node-${original.assignmentId}`).click();
   const card = page.locator(`#assignment-${original.assignmentId}`);
-  await card.getByText("历史分叉", { exact: true }).click();
-  await card.getByRole("button", { name: /答复之后.*从此分叉/ }).click();
+  await pickFork(page, card, /答复之后.*从此分叉/);
   await expect(input(page)).toHaveText("失败分叉指令");
   await expect(page.getByRole("button", { name: "确认分叉并发送" })).toBeEnabled();
 });
