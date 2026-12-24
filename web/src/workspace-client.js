@@ -150,6 +150,93 @@ export function createWorkspaceClient(workstation, allDrafts) {
     return data;
   }
 
+  // Artifact lists and files share one small queue. The ECS gateway forwards at most
+  // 16 ordinary requests per workstation, and task polling needs some of them.
+  const artifactSlots = { active: 0, waiting: [] };
+  async function artifactSlot(run, signal) {
+    if (artifactSlots.active >= 3) {
+      // A request cancelled while waiting leaves the queue without taking a slot.
+      await new Promise((resolve, reject) => {
+        const waiter = () => { signal?.removeEventListener("abort", cancel); resolve(); };
+        const cancel = () => {
+          artifactSlots.waiting.splice(artifactSlots.waiting.indexOf(waiter), 1);
+          reject(signal.reason);
+        };
+        artifactSlots.waiting.push(waiter);
+        signal?.addEventListener("abort", cancel, { once: true });
+      });
+    }
+    signal?.throwIfAborted();
+    artifactSlots.active++;
+    try { return await run(); } finally {
+      artifactSlots.active--;
+      artifactSlots.waiting.shift()?.();
+    }
+  }
+
+  async function readArtifactOnce(path, as, signal) {
+    signal?.throwIfAborted();
+    const controller = new AbortController();
+    const abort = () => controller.abort(signal.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+    const expire = () => controller.abort(new DOMException("读取产物超时", "TimeoutError"));
+    // The deadline covers response headers. A large file then only needs to keep arriving.
+    let timer = setTimeout(expire, 15000);
+    try {
+      const request = workstation.apiRequest(path, { cache: "no-store", signal: controller.signal });
+      const response = await fetch(request.path, request.options);
+      clearTimeout(timer);
+      if (response.status === 503) {
+        const seconds = Number(response.headers.get("Retry-After"));
+        await response.body?.cancel();
+        return { retryAfter: Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 30) * 1000 : 2000 };
+      }
+      if (!response.ok) {
+        const data = await response.json().catch(() => null);
+        const error = new Error(data?.error || `工作机请求失败（HTTP ${response.status}）`);
+        error.status = response.status;
+        throw error;
+      }
+      if (as === "json") return { value: await response.json() };
+      const reader = response.body.getReader();
+      const chunks = [];
+      let length = 0;
+      for (;;) {
+        timer = setTimeout(expire, 30000);
+        const { done, value } = await reader.read();
+        clearTimeout(timer);
+        if (done) break;
+        chunks.push(value);
+        length += value.byteLength;
+      }
+      const bytes = new Uint8Array(length);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      return { value: as === "text" ? new TextDecoder().decode(bytes) : bytes.buffer };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  async function readArtifact(path, { as = "json", signal } = {}) {
+    if (targetBindingError) throw targetBindingError;
+    for (let attempt = 0; ; attempt++) {
+      signal?.throwIfAborted();
+      const { value, retryAfter } = await artifactSlot(() => readArtifactOnce(path, as, signal), signal);
+      if (retryAfter === undefined) return value;
+      if (attempt >= 3) {
+        const error = new Error("工作机暂时繁忙，请稍后重试");
+        error.status = 503;
+        throw error;
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, retryAfter);
+        signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason); }, { once: true });
+      });
+    }
+  }
+
   function pollWhileVisible(refresh, wakeRef) {
     const controller = new AbortController();
     let timer;
@@ -199,7 +286,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
   }
 
   return {
-    workstation, api, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
+    workstation, api, readArtifact, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
     readSidebarTasks: (path, options) => api(path, options, workstation.instanceId, { shareCooldown: false }),
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
     updatePendingRecovery, markContextRecovery, clearContextRecovery, markReceiptMissing, getBindingError, isLoginError,

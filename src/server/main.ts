@@ -1,7 +1,7 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
-import { readFile, stat as fileStat } from "node:fs/promises";
+import { readFile, realpath, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
@@ -45,6 +45,7 @@ import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
   registerRemoteWorkstations } from "./remote-workstations.ts";
 import { isRemotePrivateFile } from "./remote-private-files.ts";
+import { createArtifactReader, inside, registerArtifactRoutes, type ArtifactPrivacy } from "./artifacts.ts";
 import { registerSessionReaders } from "./routes/session-read.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { requireCurrentPairingBinding } from "../../scripts/remote-pairing.ts";
@@ -351,6 +352,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   resumePairing?: boolean;
   pairingRecoveryOnly?: boolean;
   additionalRemoteFiles?: string[];
+  /** Main config file. Its directory's windrose/tessera config files and backups stay unreadable as artifacts. */
+  serviceConfigPath?: string;
   execute?: typeof runTool;
   projectDirectoryPlatform?: NodeJS.Platform;
   readHandshake?: typeof readToolHandshake;
@@ -399,6 +402,24 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     return false;
   }
+
+  // Artifacts also exclude database copies and config backups next to the live files.
+  const privateDatabaseDirectories = [...new Set([databasePath, config.databasePath].filter(path => path !== ":memory:"))]
+    .map(path => ({ directory: dirname(resolve(path)), prefix: basename(path) }));
+  const isPrivateArtifact: ArtifactPrivacy = async (realPath, info, roots, hardLinks) => {
+    if (await isPrivateWorkstationFile(realPath, info, hardLinks)) return true;
+    for (const { directory, prefix } of privateDatabaseDirectories) {
+      const real = await realpath(directory).catch(() => undefined);
+      if (!real || !inside(real, realPath)) continue;
+      // A database directory that is or contains a readable root keeps only the database family private.
+      if (!roots.some(root => inside(real, root)) || (dirname(realPath) === real && basename(realPath).startsWith(prefix))) return true;
+    }
+    if (options.serviceConfigPath) {
+      const real = await realpath(dirname(resolve(options.serviceConfigPath))).catch(() => undefined);
+      if (real && dirname(realPath) === real && /^(?:windrose|tessera)\.local\.json/iu.test(basename(realPath))) return true;
+    }
+    return false;
+  };
 
   const configuredRemote = remoteEndpoint(config, options.proxySecret);
   const app = Fastify({
@@ -1245,6 +1266,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   app.post("/api/push/subscriptions/revoke", async request => {
     const id = text(body(request).id, "设备订阅 ID", 36);
     return push.revoke(id);
+  });
+
+  registerArtifactRoutes(app, {
+    reader: createArtifactReader({ store, projects, artifactRoots: config.artifactRoots, isPrivate: isPrivateArtifact }),
+    requireTrustedRead,
   });
 
   const readers = registerSessionReaders(app, {

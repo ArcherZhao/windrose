@@ -5909,6 +5909,49 @@ test("本机中继对默认续聊、分叉、材料与会话预览路由校验�
   ]);
 });
 
+test("本机中继只按白名单透传产物内容", async t => {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+  const responses: Record<string, (response: ServerResponse) => void> = {
+    image: response => {
+      response.writeHead(200, { "Content-Type": "image/png", "Content-Length": png.length, "X-Custom": "dropped" });
+      response.write(png.subarray(0, 2));
+      setTimeout(() => response.end(png.subarray(2)), 50).unref();
+    },
+    html: response => { response.writeHead(200, { "Content-Type": "text/html", "Content-Length": 1 }); response.end("x"); },
+    gzip: response => {
+      response.writeHead(200, { "Content-Type": "image/png", "Content-Length": 1, "Content-Encoding": "gzip" });
+      response.end("x");
+    },
+    chunked: response => { response.writeHead(200, { "Content-Type": "image/png" }); response.end("x"); },
+    missing: response => gatewayJson(response, 404, { error: "文件已不存在" }),
+  };
+  const gateway = await gatewayFixture(t, (request, response) => {
+    if (request.url!.endsWith("/artifacts")) return gatewayJson(response, 200, { artifacts: [], truncated: false });
+    responses[new URL(request.url!, "http://gateway").searchParams.get("source")!](response);
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const local = await launch(config);
+  t.after(() => local.close());
+  const { headers } = await readWorkspaceBinding(local.host);
+  const base = "/w/pc/api/tasks/task/results/result/artifacts";
+  assert.equal((await local.request(base, undefined, undefined, headers)).status, 200);
+  assert.equal((await local.request(base + "/content?source=image", undefined, undefined,
+    { "X-Windrose-Target-Binding": "old" })).status, 409);
+  const image = await local.request(base + "/content?source=image", undefined, undefined, headers);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/png");
+  assert.equal(image.headers.get("content-security-policy"), "default-src 'none'; sandbox; frame-ancestors 'none'");
+  assert.equal(image.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(image.headers.get("x-custom"), null);
+  assert.deepEqual(Buffer.from(await image.arrayBuffer()), png);
+  for (const source of ["html", "gzip", "chunked"]) {
+    assert.equal((await local.request(`${base}/content?source=${source}`, undefined, undefined, headers)).status, 502);
+  }
+  const missing = await local.request(base + "/content?source=missing", undefined, undefined, headers);
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).error, "文件已不存在");
+});
+
 test("本机中继保留结构化指令和输入框派发的媒体类型及旧工作机拒绝", async t => {
   const received: { type: string | undefined; body: unknown }[] = [];
   const gateway = await gatewayFixture(t, async (request, response) => {

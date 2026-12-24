@@ -24,6 +24,7 @@ import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 import { SessionTag } from "./session-menu.jsx";
 import { CollaborationBranches, CollaborationSources } from "./collaboration.jsx";
+import { ResultArtifacts } from "./result-artifacts.jsx";
 
 function matchIndex(text, query) {
   if (!query || typeof text !== "string") return -1;
@@ -36,6 +37,12 @@ function highlightMatch(text, query) {
   if (index < 0) return text;
   const end = index + query.length;
   return <>{text.slice(0, index)}<mark>{text.slice(index, end)}</mark>{text.slice(end)}</>;
+}
+
+// Saved parent follow-up text can name more files; reload the artifact list when it changes.
+function followupVersion(feedback) {
+  return (feedback?.subagents ?? []).filter(item => item.sessionId === item.parentId)
+    .map(item => item.text?.length ?? 0).join(",");
 }
 
 const messageTime = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "medium", hour12: false });
@@ -139,6 +146,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         <FollowupWork store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} background={item.processFeedback?.background} api={api}
           workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
+        {result && <ResultArtifacts taskId={taskId} resultId={item.result.resultId} version={followupVersion(item.processFeedback)} />}
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
         {accountAlert && (item.state === "failed" || item.state === "interrupted" || item.state === "needs_check") && (() => {

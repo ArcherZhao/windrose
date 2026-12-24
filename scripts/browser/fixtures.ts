@@ -14,6 +14,8 @@ import { Store } from "../../src/server/store.ts";
 
 export const projectId = "browser";
 export const toolId = "fixture";
+/** Instructions with this prefix come back verbatim as the answer. */
+export const echoAnswerPrefix = "回显产物：";
 
 export const activityOnlyPrompt = "只看到工具活动后交付";
 export const activityAfterTextPrompt = "补齐回复时保留工具活动顺序";
@@ -301,7 +303,8 @@ export const test = base.extend<{
         const sessionId = options.resume?.sessionId ?? /验证默认续聊 ([a-z-]+)$/.exec(options.prompt)?.[1] ??
           (options.prompt.includes("会话预览测试") ? "known-session" : undefined);
         return {
-          text: options.prompt === "浮层布局测试"
+          text: options.prompt.startsWith(echoAnswerPrefix) ? options.prompt.slice(echoAnswerPrefix.length)
+            : options.prompt === "浮层布局测试"
             ? Array.from({ length: 100 }, (_, index) => `用于核对阅读位置的第 ${index + 1} 行`).join("\n")
             : `测试结果 ${executions}`,
           ...(sessionId ? { sessionId } : {}),
