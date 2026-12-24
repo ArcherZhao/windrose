@@ -1,5 +1,5 @@
-import { lstatSync, realpathSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { methods, RequestError, type AgentCapabilities } from "@agentclientprotocol/sdk";
 import { hasCodexSession } from "./codex-sessions.ts";
 import { hermesPageSize, readHermesSessions, readRecentHermesSessionDirectories } from "./hermes-sessions.ts";
@@ -59,10 +59,52 @@ function sessionDirectoryMatcher(cwd: string, previousCwd?: string, previouslyDe
   };
 }
 
+/** The git worktree containing `directory` (a real path) and its repository's common git dir. */
+function gitWorktree(directory: string) {
+  for (let current = directory; ; current = dirname(current)) {
+    const marker = join(current, ".git");
+    const stats = lstatSync(marker, { throwIfNoEntry: false });
+    if (stats?.isDirectory()) return { root: current, commonDir: realpathSync.native(marker) };
+    if (stats?.isFile()) {
+      const gitDir = /^gitdir:\s*(.+)$/m.exec(readFileSync(marker, "utf8"))?.[1]?.trim();
+      if (!gitDir) return;
+      const linked = resolve(current, gitDir);
+      let commonDir = linked;
+      try {
+        commonDir = resolve(linked, readFileSync(join(linked, "commondir"), "utf8").trim());
+      } catch {
+        // Without `commondir` the git dir is the common dir.
+      }
+      return { root: current, commonDir: realpathSync.native(commonDir) };
+    }
+    if (dirname(current) === current) return;
+  }
+}
+
+/**
+ * Whether `directory` is the project's counterpart in another worktree of the project's repository.
+ * Claude Code moves a session into a worktree it enters mid-turn, and its adapter then lists the
+ * session under that worktree; the session still belongs to the project that delivered it.
+ */
+function isWorktreeCounterpart(directory: unknown, cwd: string) {
+  if (typeof directory !== "string" || !isAbsolute(directory)) return false;
+  try {
+    const projectPath = realpathSync.native(cwd);
+    const sessionPath = realpathSync.native(directory);
+    const project = gitWorktree(projectPath);
+    const session = gitWorktree(sessionPath);
+    return !!project && !!session && project.root !== session.root &&
+      project.commonDir === session.commonDir &&
+      relative(project.root, projectPath) === relative(session.root, sessionPath);
+  } catch {
+    return false;
+  }
+}
+
 function scopedSessions(sessions: {
   sessionId: string; cwd: string; title?: string | null; updatedAt?: string | null;
-}[], matchesDirectory: ReturnType<typeof sessionDirectoryMatcher>) {
-  return sessions.filter(session => sessionIdIsValid(session.sessionId) && matchesDirectory(session.cwd))
+}[], matchesDirectory: (directory: unknown, sessionId: string) => boolean) {
+  return sessions.filter(session => sessionIdIsValid(session.sessionId) && matchesDirectory(session.cwd, session.sessionId))
     .map(({ sessionId, title, updatedAt }) => ({
       sessionId,
       title: typeof title === "string" ? title.slice(0, 512) : undefined,
@@ -72,14 +114,15 @@ function scopedSessions(sessions: {
 
 async function sessionPage(agent: Agent, execution: SessionQueryState, cwd: string, previousCwd: string | undefined, cursor?: string,
   mode: "all" | "native-cwd" | "aliases" = "all", previouslyDelivered = false,
-  request?: { signal: AbortSignal; listCwd?: string }) {
+  request?: { signal: AbortSignal; listCwd?: string; worktreeSessionId?: string }) {
   const { sessions, nextCursor } = await agent.request(methods.agent.session.list, {
     ...(cursor !== undefined ? { cursor } : {}), ...(mode === "native-cwd" ? { cwd: request?.listCwd ?? cwd } : {}),
   }, request ? { cancellationSignal: request.signal, stopWaitingOnCancel: true } : undefined);
   execution.workspace.check();
   const matchesDirectory = sessionDirectoryMatcher(cwd, previousCwd, previouslyDelivered);
   return {
-    sessions: scopedSessions(sessions, directory => (mode !== "aliases" || directory !== cwd) && matchesDirectory(directory)),
+    sessions: scopedSessions(sessions, (directory, sessionId) => (mode !== "aliases" || directory !== cwd) &&
+      (matchesDirectory(directory) || (sessionId === request?.worktreeSessionId && isWorktreeCounterpart(directory, cwd)))),
     nextCursor: execution.protocolVersion === 2 ? (nextCursor ?? undefined) : nextCursor || undefined,
   };
 }
@@ -265,7 +308,8 @@ export async function validateListedSession(agent: Agent, execution: SessionQuer
       }
       let rejectedRemovedDir = false;
       const page = await sessionPage(agent, execution, cwd, previousCwd, cursor, listCwd ? "native-cwd" : "all",
-        resume.previouslyDelivered, { signal, listCwd })
+        resume.previouslyDelivered,
+        { signal, listCwd, worktreeSessionId: resume.previouslyDelivered ? resume.sessionId : undefined })
         .catch(error => {
           if (signal.aborted) {
             observeLookupTimeout();
