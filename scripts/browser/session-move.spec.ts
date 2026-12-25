@@ -259,3 +259,54 @@ test("任务选择器快速输入时防抖，只发最后一次检索且不触�
   expect(searches).toEqual(["", "检索乙"]);
   expect(statuses.every(status => status === 200)).toBe(true);
 });
+
+test("对话框只属于打开它的任务，浏览器后退即关闭", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, targetId } = await twoSessionTask(origin, request);
+  await page.goto(`${origin}/?task=${taskId}`);
+  await expect(tabs(page).getByRole("tab")).toHaveCount(2);
+  await page.getByRole("complementary", { name: "任务侧栏" }).locator(".task-list-row").filter({ hasText: "目标任务 B" }).locator("a").click();
+  await expect(page).toHaveURL(new RegExp(`task=${targetId}`));
+  const [only] = await taskAssignments(origin, request, targetId);
+  await page.locator(`#assignment-${only.assignmentId}`).getByRole("button", { name: "更多" }).click();
+  await page.getByRole("menuitem", { name: "将本会话移到任务…" }).click();
+  await expect(moveDialog(page)).toBeVisible();
+  await page.goBack();
+  await expect(page).toHaveURL(new RegExp(`task=${taskId}`));
+  await expect(tabs(page).getByRole("tab")).toHaveCount(2);
+  await expect(moveDialog(page)).toHaveCount(0);
+  await page.goForward();
+  await expect(page).toHaveURL(new RegExp(`task=${targetId}`));
+  await expect(page.locator(`#assignment-${only.assignmentId}`)).toBeVisible();
+  await expect(moveDialog(page)).toHaveCount(0);
+});
+
+test("移走分叉所在的会话后回到分叉前的发送目标，分叉草稿并入任务草稿", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, targetId, first, second } = await twoSessionTask(origin, request);
+  const points = [{ cursorId: "after-answer", boundary: "after", canFork: true, anchor: { type: "agent_message", position: "after", messageId: "a" } }];
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", async route => {
+    const response = await route.fetch();
+    const detail = await response.json();
+    await route.fulfill({ response, json: { ...detail, assignments: detail.assignments?.map((item: object) => ({ ...item, forkPoints: points })) } });
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await input(page).fill("原来的任务草稿");
+  await tab(page, "会话 1").click();
+  await page.locator(`#assignment-${first.assignmentId}`).getByRole("button", { name: "用此结果交接" }).click();
+  await expect(page.locator("#dispatch .source", { hasText: "交接结果" })).toBeVisible();
+  await tab(page, "会话 2").click();
+  await pickFork(page, page.locator(`#assignment-${second}`), /答复之后.*从此分叉/);
+  await expect(page.locator("#dispatch .fork-target")).toBeVisible();
+  await input(page).fill("分叉里写的草稿");
+
+  await tab(page, "会话 2").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "移到任务…" }).click();
+  await chooseTarget(page, "目标任务 B");
+  await moveDialog(page).getByRole("button", { name: "移动", exact: true }).click();
+  await expect(notice(page, "已移到任务「目标任务 B」")).toBeVisible();
+  await expect(page.locator("#dispatch .fork-target")).toHaveCount(0);
+  await expect(page.locator("#dispatch .source", { hasText: "交接结果" })).toBeVisible();
+  await expect(input(page)).toHaveText(/^原来的任务草稿\s*分叉里写的草稿$/);
+  expect((await taskAssignments(origin, request, targetId)).map((item: { assignmentId: string }) => item.assignmentId)).toContain(second);
+});

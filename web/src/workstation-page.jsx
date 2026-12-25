@@ -8,7 +8,7 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
-import { forkPointDraftKey, forkTargetKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
+import { appendDraftInstruction, forkPointDraftKey, forkTargetKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
 import { approvalLoginHref, parseApprovalLink } from "./approval-link.js";
@@ -858,6 +858,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   // An #assignment link can outlive a move. Follow the turn to the task that holds it now.
   const locating = useRef(null);
+  // Each turn is followed at most once, so two tasks that both disown it cannot bounce the reader.
+  const followed = useRef(new Set());
   const anchorAssignment = task?.taskId === taskId ? /^assignment-(.+)$/.exec(selectedAnchor)?.[1] : undefined;
   const missingAssignment = reading.missing && anchorAssignment;
   // Only a link that never matched here is followed; a turn just moved away keeps the reader in place.
@@ -865,13 +867,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (anchorAssignment && !reading.missing) locating.current = `${taskId}:${anchorAssignment}`;
   }, [anchorAssignment, reading.missing, taskId]);
   useEffect(() => {
-    if (!missingAssignment || !visible || locating.current === `${taskId}:${missingAssignment}`) return;
+    if (!missingAssignment || !visible || locating.current === `${taskId}:${missingAssignment}` ||
+      followed.current.has(missingAssignment)) return;
     locating.current = `${taskId}:${missingAssignment}`;
     const anchor = selectedAnchor;
     let current = true, settled = false;
     api(`/api/assignments/${encodeURIComponent(missingAssignment)}/locate`).then(({ taskId: located }) => {
       settled = true;
       if (!current || !isCurrent() || currentTaskId.current !== taskId || typeof located !== "string" || located === taskId) return;
+      followed.current.add(missingAssignment);
       const url = taskLink(located, anchor);
       history.replaceState({ ...history.state, taskReading: undefined }, "", url);
       client.setLastUrl(url);
@@ -886,6 +890,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       if (!settled) locating.current = null;
     };
   }, [missingAssignment, visible, taskId]);
+
+  // The move dialog belongs to the task it was opened on; going back or forward closes it.
+  useEffect(() => setMoveDialog(current => current && current.openedOn !== taskId ? null : current), [taskId]);
 
   useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
     const input = composerInput.current;
@@ -1272,11 +1279,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   function openMove(assignmentId) {
     if (!task) return;
     const key = taskSegments(task.assignments).segmentOf.get(assignmentId);
-    setMoveDialog({ mode: "move", taskId: task.taskId, projectId: task.projectId, keys: key ? [key] : [] });
+    setMoveDialog({ mode: "move", taskId: task.taskId, projectId: task.projectId, keys: key ? [key] : [], openedOn: taskId });
   }
 
   function openMerge(entry) {
-    setMoveDialog({ mode: "merge", taskId: entry.taskId, projectId: entry.projectId, title: taskDisplayTitle(entry) });
+    setMoveDialog({ mode: "merge", taskId: entry.taskId, projectId: entry.projectId, title: taskDisplayTitle(entry), openedOn: taskId });
   }
 
   // The dialog lists every segment of the task; it starts with the chosen one checked.
@@ -1308,9 +1315,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       if (detail.lifecycle !== "active" || detail.projectId !== dialog.projectId) return { message: "目标任务已归档或不在同一项目，请重新选择。" };
       apiTarget = { taskId: target.taskId, expectedTaskVersion: detail.resumeVersion };
     }
-    // A move applies to the turns on screen; a merge takes whatever the task holds now.
-    const expectedTaskVersion = !merge && task?.taskId === dialog.taskId ? task.resumeVersion
-      : (await readTaskVersion(dialog.taskId)).resumeVersion;
+    // Read just before writing: other sessions of the task keep bumping its version while they run.
+    const expectedTaskVersion = (await readTaskVersion(dialog.taskId)).resumeVersion;
     const path = `/api/tasks/${encodeURIComponent(dialog.taskId)}/${merge ? "merge" : "sessions/move"}`;
     const receipt = await submit(path, { ...(merge ? {} : { sessionKeys }), target: apiTarget, expectedTaskVersion },
       merge ? "并入任务" : "移动会话");
@@ -1319,7 +1325,22 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (receipt.taskId === currentTaskId.current) {
       const moved = new Set(receipt.assignmentIds);
       const owners = new Map([...results].map(([id, result]) => [id, result.assignmentId]));
-      if (sourceMoved(transientSource?.source, moved, owners)) setTransientSource(undefined);
+      if (sourceMoved(transientSource?.source, moved, owners)) {
+        const fork = transientSource.source.cursorId ? transientSource.source : undefined;
+        const before = fork ? transientSource.beforeFork : undefined;
+        // A fork draft rejoins the task draft so its text is not left behind under the moved turn.
+        if (fork) {
+          const from = forkPointDraftKey(receipt.taskId, fork);
+          const to = JSON.stringify(["task", receipt.taskId]);
+          const editor = composerInput.current;
+          const draft = editor?.element?.dataset.draftKey === from ? editor.read() : drafts.current.get(from);
+          if (draft?.instruction) {
+            setDraft(drafts.current, to, appendDraftInstruction(drafts.current.get(to), draft));
+            setDraft(drafts.current, from, { instruction: "", instructionParts: undefined, fileReferenceBinding: undefined });
+          }
+        }
+        setTransientSource(before && !sourceMoved(before.source, moved, owners) ? before : undefined);
+      }
       if (taskRecovery && sourceMoved(taskRecovery.source, moved, owners)) {
         updateRecovery(taskDraftKey, { source: null, sessionMode: "recent", sessionId: "" });
       }
@@ -1715,7 +1736,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         forkSourceRefreshing={forkSourceRefreshing}
         refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchForkId })}
         onForkTarget={sessionMoveAvailable && transientSource?.source?.cursorId ? chooseForkTarget : undefined}
-        onPickForkTarget={() => task && setMoveDialog({ mode: "pick", taskId: task.taskId, projectId: task.projectId })}
+        onPickForkTarget={() => task && setMoveDialog({ mode: "pick", taskId: task.taskId, projectId: task.projectId, openedOn: taskId })}
         busy={disableForms} sourceBodyPending={selectedSourceLoading && !chosenResult.bodyError}
         onSubmit={submit} inputRef={composerInput} pendingDraftCommands={pending} pendingContextReview={pendingContextReview}
         isPendingInstruction={pending.some(command => command.receiptMissing === true && isDispatchCommand(command)) ? (key, path, input, image, identity) => {
@@ -2102,7 +2123,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         historyQueue={historyQueue} workstationKey={workstation.storageKey("")} workstationUuid={bootstrap?.workstationUuid} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projects={projects} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
-      {moveDialog && visible && bootstrap && !accessLost && <SessionMoveDialog mode={moveDialog.mode}
+      {moveDialog?.openedOn === taskId && visible && bootstrap && !accessLost && <SessionMoveDialog mode={moveDialog.mode}
         heading={moveDialog.mode === "merge" ? `将「${shortTitle(moveDialog.title) || "此任务"}」并入任务`
           : moveDialog.mode === "pick" ? "分叉到已有任务" : "移到任务"}
         request={api} historyQueue={historyQueue} queueKey={bootstrap.workstationUuid ?? workstationKey}
