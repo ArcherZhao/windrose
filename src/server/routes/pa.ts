@@ -78,8 +78,10 @@ export function registerPaOrganizeRoutes(app: FastifyInstance, organizer: PaOrga
   });
   app.post<{ Params: { id: string } }>("/api/pa/organize/proposals/:id/decide", (request) => {
     local(request);
-    const { decision } = body(request);
+    const input = body(request);
+    const { decision } = input;
     if (decision !== "confirm" && decision !== "reject") throw new RequestError(400, "无效的决定");
-    return organizer.decide(text(request.params.id, "建议 ID", 128), decision);
+    const expectedVersion = decision === "confirm" ? text(input.expectedVersion, "建议版本", 128) : undefined;
+    return organizer.decide(text(request.params.id, "建议 ID", 128), decision, expectedVersion);
   });
 }

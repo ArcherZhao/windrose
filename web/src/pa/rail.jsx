@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { decideOrganize, organizeSummary } from "../pa-organize.jsx";
+import { decideOrganize, organizeExpiredHint, organizeSummary } from "../pa-organize.jsx";
 import { statusNames } from "../task-status.js";
 import { attentionLabels, mandatePhaseLabel, phaseLabels, resultScopes, scopeLabel, timeLabel } from "./labels.js";
 
@@ -80,7 +80,7 @@ function OrganizeProposal({ proposal, data, client, projectNames, taskHref, onFo
     setBusy(true);
     setError("");
     try {
-      const result = await decideOrganize(client.api, proposal.id, decision);
+      const result = await decideOrganize(client.api, proposal.id, decision, proposal.version);
       onDecided(proposal, result);
     } catch (failure) {
       if (mounted.current) {
@@ -98,7 +98,7 @@ function OrganizeProposal({ proposal, data, client, projectNames, taskHref, onFo
     <div className="pa-rail-organize">
       <p className="pa-rail-organize-summary">{organizeSummary(proposal)}</p>
       <p className="muted">{proposal.reason}</p>
-      {expired && <p className="muted">相关任务已有变化，不能再确认，可拒绝后等待 PA 重新整理。</p>}
+      {expired && <p className="muted">{organizeExpiredHint}</p>}
       {error && <p className="notice" role="alert">{error}</p>}
       <div className="pa-actions">
         <button type="button" className="tool-primary" disabled={disabled || busy || expired} onClick={() => void decide("confirm")}>确认</button>

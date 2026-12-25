@@ -130,6 +130,7 @@ test("PA 右侧栏「需要你处理」：展示整理建议、确认后刷新�
   await expect(needsYou.locator("h3")).toContainText("1");
   await expect(needsYou.getByRole("listitem")).toHaveCount(1);
   await expect(moveItem).toContainText("已过期");
+  await expect(moveItem).toContainText("若点「拒绝」，之后将不再推荐相同操作");
   await expect(moveItem.getByRole("button", { name: "确认" })).toBeDisabled();
 
   // Narrow viewport: badge shows the pending organize suggestion count and drawer allows rejecting it.
@@ -144,4 +145,65 @@ test("PA 右侧栏「需要你处理」：展示整理建议、确认后刷新�
   await expect(mobileNeedsYou).toHaveCount(0);
   await expect(railButton).not.toContainText("1");
   expect(await pending(origin, request)).toEqual([]);
+});
+
+test("PA 右侧栏：同 ID 建议重扫更新版本后，确认旧视图被 409 拦截并刷新为新版本", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { targetId, mergeId } = await seed(origin, request);
+  const firstRun = await (await request.post(`${origin}/api/pa/organize/run`, { data: { projectId } })).json();
+  const oldMerge = firstRun.proposals.find((item: { kind: string }) => item.kind === "merge");
+  expect(oldMerge?.version).toBeTruthy();
+
+  let freezeEvents = false;
+  let initialSnapshot: Record<string, unknown> | null = null;
+  await page.route("**/api/pa/events*", async route => {
+    if (freezeEvents && initialSnapshot) {
+      await route.fulfill({ json: initialSnapshot });
+      return;
+    }
+    const response = await route.fetch();
+    const json = await response.json();
+    if (!initialSnapshot) initialSnapshot = json;
+    await route.fulfill({ response, json });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/?pa`);
+  const rail = page.getByRole("complementary", { name: "跟进" });
+  const needsYou = rail.getByRole("region", { name: "需要你处理" });
+  const mergeItem = needsYou.getByRole("listitem").filter({ hasText: "并入任务" });
+  await expect(mergeItem).toBeVisible();
+
+  // Freeze stale UI snapshot, add a new session to mergeId, and rescan so the same proposal ID updates its version.
+  freezeEvents = true;
+  await addRound(origin, request, mergeId, { instruction: "重扫前新增的会话" });
+  const secondRun = await (await request.post(`${origin}/api/pa/organize/run`, { data: { projectId } })).json();
+  const updatedMerge = secondRun.proposals.find((item: { kind: string }) => item.kind === "merge");
+  expect(updatedMerge.id).toBe(oldMerge.id);
+  expect(updatedMerge.version).not.toBe(oldMerge.version);
+
+  // Unfreeze right when the stale confirm is sent so the error-triggered refresh fetches the updated version.
+  const staleResponse = page.waitForResponse(res => res.url().includes(`/api/pa/organize/proposals/${oldMerge.id}/decide`));
+  const refreshedEvents = page.waitForResponse(async res => {
+    if (!res.url().includes("/api/pa/events") || freezeEvents) return false;
+    const data = await res.json().catch(() => null);
+    return data?.organizeProposals?.some((item: { id: string; version: string }) =>
+      item.id === updatedMerge.id && item.version === updatedMerge.version);
+  });
+  await page.route("**/api/pa/organize/proposals/*/decide", async route => {
+    freezeEvents = false;
+    await route.continue();
+  });
+
+  await mergeItem.getByRole("button", { name: "确认" }).click();
+  expect((await staleResponse).status()).toBe(409);
+  await expect(mergeItem.getByRole("alert")).toContainText("建议已更新");
+  expect((await (await request.get(`${origin}/api/tasks/${mergeId}`)).json()).lifecycle).toBe("active");
+  await refreshedEvents;
+
+  // Confirming again uses the refreshed version and succeeds (now moving both rounds of mergeId into targetId).
+  await mergeItem.getByRole("button", { name: "确认" }).click();
+  await expect(notice(page, /已按 PA 建议将任务/)).toBeVisible();
+  await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${mergeId}`)).json()).lifecycle).toBe("archived");
+  expect(await taskAssignments(origin, request, targetId)).toHaveLength(3);
 });
