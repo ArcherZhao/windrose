@@ -224,6 +224,7 @@ test("本机 PA 从输入到确认、模拟 ACP 交付、授权总结和重启�
   await f.standing(["one"]);
   await f.request("/api/pa/inputs", input, 403, { Origin: "http://untrusted.invalid" });
   await f.request("/api/pa/events", undefined, 403, { "Sec-Fetch-Site": "cross-site" });
+  await f.request("/api/pa/chat/clear", { recipient: initial.recipient, requestId: randomUUID() }, 403, { Origin: "http://untrusted.invalid" });
   assert.equal(f.requests.length, 0);
   const admitted = await f.request("/api/pa/inputs", input);
   const drafted = await f.wait(async () => {

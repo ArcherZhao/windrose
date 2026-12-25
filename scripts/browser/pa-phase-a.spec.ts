@@ -432,6 +432,27 @@ assistant("@ 引用未纳入的任务时随消息发送引用，服务端定位�
   expect(sent[1]).toMatchObject({ mode: "bound", mandateId: "m1", revision: 1 });
 });
 
+assistant("@ 选择已属于某个委托的任务时，输入框改为回复该委托", async ({ page, workstation, request }) => {
+  const state = fixtureState();
+  const taskId = await createDeliveredTask(workstation.origin, request, "早先的派发");
+  const [first] = await taskAssignments(workstation.origin, request, taskId);
+  // The mandate follows an earlier dispatch, not the task's latest one.
+  state.mandates.push({ id: "m1", title: "已有事项", revision: 2, status: "active", phase: "running", links: [
+    { taskId, assignmentId: "older-" + first.assignmentId, active: 1, state: "running", phase: "running", resultGrant: "status", toolId }] });
+  const sent: any[] = [];
+  await interceptPa(page, state, (_path, body) => { sent.push(body); return {}; });
+  await page.goto(`${workstation.origin}/?pa`);
+  const pa = region(page);
+  await pickTask(page, "早先的派发");
+  await expect(pa.getByRole("button", { name: "移除：回复：已有事项" })).toBeVisible();
+  await expect(pa.getByText(/这个任务属于委托「已有事项」/)).toBeVisible();
+  await box(page).fill("继续跟进");
+  await box(page).press("Enter");
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ mode: "bound", mandateId: "m1", revision: 2, text: "继续跟进" });
+  for (const key of ["taskId", "assignmentId"]) expect(sent[0]).not.toHaveProperty(key);
+});
+
 assistant("@ 引用已纳入委托的任务时直接回复该委托，回复其他委托时提示", async ({ page, workstation, request }) => {
   const state = fixtureState();
   const taskId = await createDeliveredTask(workstation.origin, request, "已经受理的派发");
@@ -635,7 +656,7 @@ assistant("续接卡展示原会话，确认只回传摘要，闲聊记录可在
   const sent: any[] = [];
   await interceptPa(page, state, (path, body) => {
     sent.push({ path, body });
-    if (path.endsWith("/revoke")) state.events = [];
+    if (path === "/api/pa/chat/clear") state.events = [];
     else state.actions = [];
     return {};
   });
@@ -655,7 +676,10 @@ assistant("续接卡展示原会话，确认只回传摘要，闲聊记录可在
   await settings.getByText("清除闲聊记录", { exact: true }).click();
   await settings.getByRole("button", { name: "确认清除" }).click();
   await expect(pa.getByText("已完成的独立问题")).toHaveCount(0);
-  expect(sent[1]).toMatchObject({ path: "/api/pa/grants/g/revoke", body: { version: 1 } });
+  expect(sent[1]).toMatchObject({ path: "/api/pa/chat/clear" });
+  expect(sent).toHaveLength(2);
+  // The mandate created earlier is untouched.
+  await expect(mandateRow(page, "重启补测")).toBeVisible();
 });
 
 function followUpFixture() {

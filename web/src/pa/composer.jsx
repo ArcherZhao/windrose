@@ -18,7 +18,7 @@ function Chip({ label, onClear }) {
 
 /** Single input. Routing comes from chips, never from a mode selector. */
 export function Composer({ inputRef, text, setText, reply, onClearReply, quote, onClearQuote, taskRef, setTaskRef,
-  tasks, projectNames, retest, onCancelRetest, pendingReplace, busy, disabled, sendBlocked, onSend, onStatus }) {
+  tasks, projectNames, retest, onCancelRetest, pendingReplace, busy, disabled, sendBlocked, onSend, onStatus, onPickTask }) {
   const [mention, setMention] = useState(null);
   const [active, setActive] = useState(0);
   const composing = useRef(false);
@@ -42,7 +42,7 @@ export function Composer({ inputRef, text, setText, reply, onClearReply, quote, 
     if (start == null) return;
     const caret = inputRef.current?.selectionStart ?? text.length;
     setText(text.slice(0, start) + text.slice(caret));
-    setTaskRef({ taskId: task.taskId, assignmentId: task.latestAssignmentId, title: task.title || task.objective || "任务" });
+    onPickTask({ taskId: task.taskId, assignmentId: task.latestAssignmentId, title: task.title || task.objective || "任务" });
     setMention(null);
     requestAnimationFrame(() => inputRef.current?.focus());
   }

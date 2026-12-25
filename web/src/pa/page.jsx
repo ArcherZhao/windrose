@@ -165,6 +165,22 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     endRef.current?.scrollIntoView({ block: "end" });
   }, [items.length, focusId]);
 
+  // The active mandate following any dispatch of this task, if one does.
+  function ownerOf(taskId) {
+    return mandates.find(m => m.status === "active" && m.links?.some(link =>
+      link.taskId === taskId && !link.taskDeleted && link.active !== 0 && link.active !== false));
+  }
+  function pickTask(ref) {
+    const owner = ownerOf(ref.taskId);
+    // A task already followed by a mandate is a reply to that mandate.
+    if (owner && (!replyMandate || replyMandate === owner)) {
+      setReplyId(owner.id);
+      setTaskRef(null);
+      setHint(`这个任务属于委托「${owner.title}」，已改为回复该委托。`);
+      return;
+    }
+    setTaskRef(ref);
+  }
   function focusMandate(id) {
     setFocusId(id);
     const mandate = mandates.find(m => m.id === id);
@@ -226,8 +242,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       return;
     }
     // Referencing a task that already belongs to a mandate continues that mandate.
-    const owner = taskRef && mandates.find(m => m.status === "active" && m.links?.some(link =>
-      link.assignmentId === taskRef.assignmentId && link.active !== 0 && link.active !== false));
+    const owner = taskRef && ownerOf(taskRef.taskId);
     const target = replyMandate ?? owner;
     if (replyMandate && owner && owner !== replyMandate) {
       setHint("引用的任务属于另一个委托。请移除引用，或改为回复那个委托。");
@@ -250,16 +265,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     });
   }
   async function clearChat() {
-    // Revoke newest first: later messages depend on earlier ones, so the
-    // reverse order keeps each grant version current when it is revoked.
-    const grants = [...new Map(events.filter(event => !event.mandateId && event.type === "input" && event.grantId &&
-      event.grantVersion != null && event.status !== "revoked").map(event => [event.grantId, event])).values()].reverse();
-    for (const event of grants) {
-      const ok = await post({ path: `/api/pa/grants/${encodeURIComponent(event.grantId)}/revoke`,
-        body: { version: event.grantVersion, recipient: data.recipient, requestId: crypto.randomUUID() } });
-      if (!ok) break;
-    }
-    setSettingsOpen(false);
+    if (await write("/api/pa/chat/clear", {})) setSettingsOpen(false);
   }
 
   if (!data) return <section className="pa-shell" aria-label="个人助理对话">
@@ -330,7 +336,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
         {taskStatus && taskStatus.ref === taskRef && <p className="pa-hint" role="status">
           {taskStatus.ref.title} · {taskStatus.items.map(item => statusNames[item.state] ?? item.state).join("、") || "暂无状态"}（仅本机读取）
         </p>}
-        <Composer {...{ inputRef, text, setText, taskRef, setTaskRef, tasks, projectNames, busy, pendingReplace }}
+        <Composer {...{ inputRef, text, setText, taskRef, setTaskRef, tasks, projectNames, busy, pendingReplace }} onPickTask={pickTask}
           reply={replyMandate ? { title: replyMandate.title } : null} onClearReply={() => { setReplyId(null); setFocusId(null); }}
           quote={quote} onClearQuote={() => setQuoteId(null)} retest={retest}
           onCancelRetest={endRetest} sendBlocked={retestStale}

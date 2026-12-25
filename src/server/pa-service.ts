@@ -33,6 +33,9 @@ function mandatePhase(m: Row, facts: { pendingAction: boolean; attention: boolea
   const phases = (m.links as Row[]).map((link) => link.phase);
   if (facts.pendingAction || facts.attention || phases.includes("attention")) return "attention";
   if (facts.busy || phases.includes("running")) return "running";
+  // Only dispatches whose task was deleted: nothing finished, nothing to follow.
+  const links = m.links as Row[];
+  if (links.length && links.every((link) => link.taskDeleted)) return "stopped";
   // Nothing outstanding: every dispatch ended, or PA only answered.
   return "done";
 }
@@ -471,6 +474,15 @@ export class PersonalAgent extends PaDispatch {
       };
     }
     if (operation === "standing") return this.setStanding(raw);
+    if (operation === "clear-chat") {
+      // Clears only the text of messages outside any mandate. No grant is
+      // revoked, so mandates created from the chat keep running; anything that
+      // quoted a cleared message just finds it unavailable (plan §5.0).
+      // Messages PA is still handling are left alone.
+      const cleared = this.run(`UPDATE pa_events SET text='',data='{}',status='revoked',lease=NULL,sourceKey=NULL
+        WHERE mandateId IS NULL AND status NOT IN ('pending','running','revoked')`).changes;
+      return { cleared: Number(cleared) };
+    }
     if (operation === "inputs") {
       check(this.info().ready, "模型未配置", 400);
       return this.input(raw);

@@ -1629,6 +1629,39 @@ test("停止读取某次派发的结果只收窄该链接，委托和对话保�
   assert.deepEqual(texts(), before);
 });
 
+test("清除闲聊只清空未归属委托的消息正文，由闲聊创建的委托照常保留", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "CHAT_ANSWER" : [draft]);
+  f.submit("question", { text: "CHAT_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  f.submit();
+  await f.run();
+  const mandate = f.pa.view().mandates[0];
+  const before = f.pa.all("SELECT text,status FROM pa_events WHERE mandateId=? ORDER BY rowid", mandate.id);
+  const pending = writeTransaction(f.pa.db, () => f.pa.input({ mode: "question", text: "STILL_PENDING" }));
+  const result = writeTransaction(f.pa.db, () => f.pa.mutate("clear-chat", "", {}));
+  assert.ok(result.cleared >= 2);
+  assert.equal(f.pa.all("SELECT 1 FROM pa_events WHERE text IN ('CHAT_TOPIC','CHAT_ANSWER')").length, 0);
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", pending.inputId)!.status, "pending");
+  assert.deepEqual(f.pa.all("SELECT text,status FROM pa_events WHERE mandateId=? ORDER BY rowid", mandate.id), before);
+  const view = f.pa.view();
+  assert.equal(view.mandates[0].title, mandate.title);
+  assert.equal(view.actions!.filter(a => a.status === "pending").length, 1);
+});
+
+test("委托的派发全部指向已删除任务时显示已停止", async t => {
+  const f = await fixture(t, () => [draft]);
+  f.submit();
+  await f.run();
+  let view = f.pa.view();
+  const action = view.actions![0];
+  const accepted = writeTransaction(f.pa.db, () => f.pa.action(action.id, {
+    digest: action.digest, revision: view.mandates[0].revision, decision: "confirm" }, false)) as any;
+  f.pa.run("UPDATE tasks SET lifecycle='deleted' WHERE id=?", accepted.taskId);
+  view = f.pa.view();
+  assert.equal(view.mandates[0].links[0].taskDeleted, true);
+  assert.equal(view.mandates[0].phase, "stopped");
+});
+
 test("缩小长期范围不改动已有对话，之后（含已受理的消息）读不到被移除的项目", async t => {
   const f = await fixture(t, (_pa, _wire, count) => count % 2 === 1 ? [call("list", "listTasks", {})] : "已列出", true);
   f.store.createTask("p", "codex", "P 任务");

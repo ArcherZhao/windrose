@@ -36,7 +36,7 @@ export function Settings({ data, write, onClose, onClearChat, disabled }) {
     </div>
     <details className="pa-danger">
       <summary>清除闲聊记录</summary>
-      <p>撤回未归属委托的对话授权并清除正文。委托和原任务保留。已发送给模型的内容无法收回。</p>
+      <p>清除未归属委托的对话正文。委托、派发和原任务保留并照常运行；引用过这些消息的地方会显示“已不可读取”。正在处理中的消息不会被清除。已发送给模型的内容无法收回。</p>
       <button type="button" disabled={disabled} onClick={onClearChat}>确认清除</button>
     </details>
   </section>;
