@@ -184,6 +184,27 @@ test("拒绝的新任务建议换了标题也不再出现；拒绝合并 X→Y �
   assert.deepEqual(racing.instance.list({ projectId: "project" }), []);
 });
 
+test("合并 X→Y 尚待处理时，重新扫描得到的 Y→X 不另存一条", async t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const s = seed(store);
+  const db = store.memoryWriteDatabase();
+  let reverse = false;
+  const { instance } = organizer(store, material => {
+    const a = taskRef(material, "A 会话一");
+    const b = taskRef(material, "B 会话");
+    return { suggestions: [{ kind: "merge", fromTaskId: reverse ? b : a, toTaskId: reverse ? a : b, reason: "同一件事" }] };
+  });
+  assert.deepEqual(await instance.runNow("project"), { status: "done", created: 1 });
+  reverse = true;
+  db.prepare("DELETE FROM pa_organize_scans").run();
+  assert.deepEqual(await instance.runNow("project"), { status: "done", created: 0 });
+  const proposals = instance.list({ projectId: "project" });
+  assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].kind, "merge");
+  assert.deepEqual(proposals[0].kind === "merge" && [proposals[0].source.taskId, proposals[0].target.taskId], [s.a, s.b]);
+});
+
 test("自动扫描：只在空闲且到间隔时运行；传输失败按指数退避且不超过间隔；输出无效等到变化或间隔", async t => {
   const store = new Store(":memory:");
   t.after(() => store.close());

@@ -183,8 +183,8 @@ export class PaOrganizer {
       : { kind: action.kind, sourceTaskId: action.sourceTaskId, sessionKeys: action.sessionKeys,
         target: "taskId" in action.target ? action.target : { new: true } };
     const id = digest([projectId, identity]);
-    // Rejecting "merge X into Y" also answers "merge Y into X".
-    if (action.kind === "merge" && this.db.prepare("SELECT 1 FROM pa_organize_proposals WHERE id = ? AND status = 'rejected'")
+    // Rejecting "merge X into Y" also answers "merge Y into X"; while it awaits an answer, the reverse waits too.
+    if (action.kind === "merge" && this.db.prepare("SELECT 1 FROM pa_organize_proposals WHERE id = ? AND status IN ('rejected', 'pending')")
       .get(digest([projectId, { kind: "merge", fromTaskId: action.toTaskId, toTaskId: action.fromTaskId }]))) return false;
     const result = this.db.prepare(`INSERT INTO pa_organize_proposals (id, project_id, payload, task_versions, status, created_at)
       VALUES (?, ?, ?, ?, 'pending', ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,

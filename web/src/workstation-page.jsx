@@ -896,7 +896,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, [missingAssignment, visible, taskId]);
 
   // The move dialog belongs to the task it was opened on; going back or forward closes it.
-  useEffect(() => setMoveDialog(current => current && current.openedOn !== taskId ? null : current), [taskId]);
+  useEffect(() => {
+    setMoveDialog(current => current && current.openedOn !== taskId ? null : current);
+    setMovedSessions(current => current && current.taskId !== taskId ? null : current);
+  }, [taskId]);
 
   useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
     const input = composerInput.current;
@@ -1471,7 +1474,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     history.replaceState(history.state, "", next);
     client.setLastUrl(next);
     onRouteChange();
-    if (sessionMoveAvailable && task.lifecycle === "active") openMerge(task);
+    if (!sessionMoveAvailable) notifyError("当前工作机不支持并入任务。");
+    else if (task.lifecycle !== "active") notifyError("此任务已归档，不能再并入其他任务。");
+    else openMerge(task);
   }, [task, visible, bootstrap]);
 
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
@@ -1785,6 +1790,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         forkSourceRefreshing={forkSourceRefreshing}
         refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchForkId })}
         movedSessions={movedSessions?.taskId === taskId ? movedSessions.keys : undefined}
+        onMovedSessionsSeen={() => setMovedSessions(null)}
         onForkTarget={sessionMoveAvailable && transientSource?.source?.cursorId ? chooseForkTarget : undefined}
         onPickForkTarget={() => task && setMoveDialog({ mode: "pick", taskId: task.taskId, projectId: task.projectId, openedOn: taskId })}
         busy={disableForms} sourceBodyPending={selectedSourceLoading && !chosenResult.bodyError}

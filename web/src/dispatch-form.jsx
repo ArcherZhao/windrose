@@ -341,7 +341,7 @@ export function DispatchForm({
   projects, tools, assistantConflict, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
   continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
   taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment, onExistingSessionTarget,
-  forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget, movedSessions,
+  forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget, movedSessions, onMovedSessionsSeen,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, canFollowSession, queueSnapshotAt,
@@ -652,6 +652,7 @@ export function DispatchForm({
     if (sessionMode === "existing" && sessionId && toolId && movedSessions?.has(JSON.stringify([toolId, sessionId]))) {
       chooseSession({ sessionMode: defaultSessionMode, sessionId: "" });
     }
+    if (movedSessions) onMovedSessionsSeen?.();
   }, [movedSessions]);
   const sessionSelectionBlocked = pickingSession && !verifiedSessionId && projectAvailable && toolAvailable;
   const sessionMenuOpen = showSessionMenu && activeOverlay === "session-menu";

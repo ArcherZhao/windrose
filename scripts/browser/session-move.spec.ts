@@ -397,3 +397,31 @@ test("一个派发引用两个其他任务时，协作图列出两个来源任�
   await expect(revision).toHaveAttribute("href", /task=task-q#assignment-review-elsewhere/);
   await expect(card).not.toContainText("来源不可定位");
 });
+
+test("别处移走分叉所在的会话，刷新详情后分叉草稿并入任务草稿", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, targetId, second } = await twoSessionTask(origin, request);
+  const points = [{ cursorId: "after-answer", boundary: "after", canFork: true, anchor: { type: "agent_message", position: "after", messageId: "a" } }];
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", async route => {
+    const response = await route.fetch();
+    const detail = await response.json();
+    await route.fulfill({ response, json: { ...detail, assignments: detail.assignments?.map((item: object) => ({ ...item, forkPoints: points })) } });
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await input(page).fill("任务草稿");
+  await tab(page, "会话 2").click();
+  await pickFork(page, page.locator(`#assignment-${second}`), /答复之后.*从此分叉/);
+  await input(page).fill("别处移走前的分叉草稿");
+  const moving = (await taskAssignments(origin, request, taskId)).find((item: { assignmentId: string }) => item.assignmentId === second);
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const target = await (await request.get(`${origin}/api/tasks/${targetId}`)).json();
+  const moved = await request.post(`${origin}/api/tasks/${taskId}/sessions/move`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { sessionKeys: [moving.conversationKey], target: { taskId: targetId, expectedTaskVersion: target.resumeVersion },
+      expectedTaskVersion: detail.resumeVersion },
+  });
+  expect(moved.status()).toBe(200);
+  await expect(page.locator(`#assignment-${second}`)).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.locator("#dispatch .fork-target")).toHaveCount(0);
+  await expect(input(page)).toHaveText(/^任务草稿\s*别处移走前的分叉草稿$/);
+});
