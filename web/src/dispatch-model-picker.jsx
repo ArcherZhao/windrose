@@ -6,6 +6,7 @@ import { createPortal } from "react-dom";
 import { validSessionContext } from "../../src/session-telemetry.ts";
 import { extraOptionLabels, fallbackSpeedLabel, latestCatalogEntry, liveComposerTelemetry, normalizeSpeedChoice, optionAllows,
   savedComposerTelemetry, unavailableDispatchSettings } from "./composer-model-settings.js";
+import { popoverSurfaceClassName } from "./components/ui/dropdown-menu.tsx";
 import { ComposerPopover } from "./composer-popover.jsx";
 import { expectedWorkstationHeader } from "./memory-client.js";
 import { liveStates } from "./task-status.js";
@@ -114,19 +115,30 @@ function useComposerTelemetry({ feedbackStore, task, toolId, sessionId, pendingA
     refreshSession: () => wake.current?.() };
 }
 
-function ComposerContextProgress({ context }) {
+function ComposerContextProgress({ context, onCompact, busy }) {
   const ratio = context.used / context.size * 100;
   const percentage = Math.round(ratio);
-  return <Popover.Root>
+  const [open, setOpen] = useState(false);
+  const [problem, setProblem] = useState("");
+  return <Popover.Root open={open} onOpenChange={next => {
+    setOpen(next);
+    if (!next) setProblem("");
+  }}>
     <Popover.Trigger type="button" className="quiet composer-context" openOnHover delay={150}
       aria-label={`上下文占用 ${percentage}%`}>
       <span aria-hidden="true" className="composer-context-ring" style={{ "--context-used": `${Math.min(ratio, 100)}%` }} />
     </Popover.Trigger>
     <Popover.Portal>
       <Popover.Positioner className="usage-popover-positioner" side="top" align="end" sideOffset={6}>
-        <Popover.Popup className="usage-popover-panel composer-context-panel" aria-label="上下文占用" initialFocus={false}>
+        <Popover.Popup className={`usage-popover-panel composer-context-panel ${popoverSurfaceClassName}`} aria-label="上下文占用" initialFocus={false}>
           <p>上下文占用 <strong>{percentage}%</strong></p>
           <p className="muted">{context.used.toLocaleString("zh-CN")} / {context.size.toLocaleString("zh-CN")} token</p>
+          {onCompact && <button type="button" className="quiet composer-context-compact" disabled={busy} onClick={() => {
+            const failure = onCompact();
+            setProblem(failure ?? "");
+            if (!failure) setOpen(false);
+          }}>压缩上下文</button>}
+          {problem && <p className="composer-context-problem" role="alert">{problem}</p>}
         </Popover.Popup>
       </Popover.Positioner>
     </Popover.Portal>
@@ -204,7 +216,7 @@ function useSelectionLabels(modelChoices, draftKey, scope, models, modelId, cata
 }
 
 export function ModelPicker({ workstationUuid, projectId, isAssistant, toolId, resuming, composerSettings, busy, draftKey, scope, open, setOverlay, initialSettings, editorAnchor,
-  feedbackStore, task, sessionId, preflightSessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings }) {
+  feedbackStore, task, sessionId, preflightSessionId, pendingAssignmentId, canReadSessionTelemetry, statusHost, contextHost, onValidation, onDraftSettings, onCompact }) {
   const { api, modelChoices, modelCatalogs, pollWhileVisible, subscribe } = useContext(WorkspaceContext);
   const remembered = modelChoices.get(draftKey);
   const choice = remembered?.scope === scope ? remembered : null;
@@ -251,6 +263,10 @@ export function ModelPicker({ workstationUuid, projectId, isAssistant, toolId, r
   const baseForModel = candidate => catalogModelId && candidate?.data?.model?.currentValue === catalogModelId ? candidate : undefined;
   const sameModelBase = latestCatalogEntry(baseForModel(baseEntry), baseForModel(discoveryEntry));
   const catalog = latestCatalogEntry(entry, sameModelBase)?.data;
+  // Commands are only known once the tool has announced them; an announced list without compact rules it out.
+  const announcedCommands = catalog?.availableCommands;
+  const compactSupported = Boolean(onCompact) && (!announcedCommands?.length ||
+    announcedCommands.some(command => command.name.replace(/^\//u, "") === "compact"));
   // A newer tool-wide list can retire a model even when its own cached options still exist.
   const modelEvidence = latestCatalogEntry(groupEvidence, latestBase)?.data;
   const catalogIsFresh = entry?.expiresAt > Date.now();
@@ -423,7 +439,8 @@ export function ModelPicker({ workstationUuid, projectId, isAssistant, toolId, r
     {fastEnabled && <FastModeButton enabled disabled={busy || !canSwitchSpeed} detail={speedDetail}
       onClick={() => changeFastMode(false)} />}
     {statusHost && validation && createPortal(<span role="status">{validation}</span>, statusHost)}
-    {contextHost && context && createPortal(<ComposerContextProgress context={context} />, contextHost)}
+    {contextHost && context && createPortal(<ComposerContextProgress context={context} busy={busy}
+      onCompact={compactSupported ? onCompact : undefined} />, contextHost)}
     {dispatchSettings.modelId && <input type="hidden" name="modelId" value={dispatchSettings.modelId} />}
     {dispatchSettings.reasoningEffort && <input type="hidden" name="reasoningEffort" value={dispatchSettings.reasoningEffort} />}
     {expectedSessionModelId && <input type="hidden" name="expectedSessionModelId" value={expectedSessionModelId} />}

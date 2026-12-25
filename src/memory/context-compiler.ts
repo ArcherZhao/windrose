@@ -122,6 +122,8 @@ export function compileContext(config: EffectiveMemoryConfig, index: MemoryIndex
     if (context.pinIds?.length) throw new RequestError(422, "关闭上下文时无法固定记忆", "CONTEXT_PIN_INVALID");
     return finish(input.prompt);
   }
+  // Tools only run /compact when it opens the prompt, so it is sent without context sections.
+  if (input.mode === "resume" && /^\s*\/compact(?:\s|$)/iu.test(input.prompt)) return finish(input.prompt);
 
   const source = snapshot?.memory ?? index.read(identity, undefined, input.deferIndexWrites);
   const { relations, projectIdentityValid } = source;

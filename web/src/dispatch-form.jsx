@@ -949,6 +949,17 @@ export function DispatchForm({
   }, [keepDispatch, draftKey, currentDraftSettings, pendingDraftCommands, submitting]);
   const materialBlocked = (externalDraft && (externalDraft.workstationUuid !== workstationUuid || externalDraft.projectId !== projectId || externalDraft.toolId !== toolId) ? "交接目标已变更，请重新确认。" : "") || material.error || (!canHandoffMaterials && material.payload
     ? "当前工作机未启用固定材料交接，请明确移除材料后再提交。" : "");
+  // Sends the tool's /compact command to the session being continued, through the normal submit checks.
+  function compactSession() {
+    if (inputRef.current?.read().instruction.trim() || drafts.current.get(draftKey)?.image) {
+      return "输入框已有内容，请先发送或清空后再压缩。";
+    }
+    inputRef.current?.write(setDraft(drafts.current, draftKey, { instruction: "/compact", instructionParts: undefined }));
+    // The submit handler marks the draft as submitting synchronously; otherwise a check (or the
+    // context review it opens) is waiting, and /compact stays in the input for the user to send.
+    formRef.current?.requestSubmit();
+    return submittingDraft.current?.key === draftKey ? null : "已填入 /compact，请处理提示后发送。";
+  }
   const sessionControls = projectAvailable && toolAvailable && <ModelPicker key={modelScope + ":" + modelRevision} scope={modelScope}
       draftKey={draftKey} workstationUuid={workstationUuid} projectId={projectId} isAssistant={isAssistant} toolId={toolId}
       initialSettings={modelRecovery?.input}
@@ -957,7 +968,8 @@ export function DispatchForm({
       preflightSessionId={!missingSource ? targetSessionId : null}
       pendingAssignmentId={pendingRecent?.assignmentId} canReadSessionTelemetry={canReadSessionTelemetry}
       statusHost={modelStatusHost} contextHost={contextHost}
-      onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined} />;
+      onValidation={setModelValidation} onDraftSettings={keepDispatch || canCompileContext ? setDraftModel : undefined}
+      onCompact={action === "续聊" && !selectedResult ? compactSession : undefined} />;
 
   const currentRevision = useDraftValue(drafts, draftKey, draft => activeOverlay === "options" ? draft?.revision : undefined);
   const draftControls = "indexedDB" in window && <>

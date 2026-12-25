@@ -420,6 +420,7 @@ timelineTest("并行会话通过 SSE 各自连续阅读，断线重连与刷新�
   await expect(contextDetails).toBeHidden();
   await contextRing.hover();
   await expect(contextDetails).toContainText("512 / 8,192 token");
+  await expect(contextDetails.getByRole("button", { name: "压缩上下文", exact: true })).toBeVisible();
   await input(page).hover();
   await expect(contextDetails).toBeHidden();
   await contextRing.focus();
@@ -1633,4 +1634,57 @@ test("未升级旧工作机事件流返回普通 404 时提示升级且不清理
   await expect(page.locator(".assignment")).toContainText("测试结果 1");
   await page.waitForTimeout(200);
   expect(events.connections).toBe(1);
+});
+
+timelineTest("上下文占用浮层可压缩当前续聊会话", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const created = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId, instruction: "实时消息顺序" },
+  });
+  const { taskId } = await created.json();
+  workstation.releaseDelivery();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).map(item => item.state)).toEqual(["succeeded"]);
+  const [{ sessionId }] = await taskAssignments(origin, request, taskId);
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId, title: "原会话" }],
+  } }));
+  await page.goto(`${origin}/?task=${taskId}`);
+  await chooseSessionMode(page, "new");
+  await page.getByRole("combobox", { name: "执行工具", exact: true }).click();
+  await page.getByRole("option", { name: "测试工具", exact: true }).click();
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption(sessionId);
+  await page.keyboard.press("Escape");
+  const contextRing = page.locator(".composer-toolbar .composer-submit").getByRole("button", { name: /^上下文占用/ });
+  const details = page.getByRole("dialog", { name: "上下文占用" });
+  const compact = details.getByRole("button", { name: "压缩上下文", exact: true });
+
+  // Tapping the ring only opens the details; nothing is sent until the button is pressed.
+  let sent = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && isBoundRequest(request.url(), `/api/tasks/${taskId}/assignments`)) sent++;
+  });
+  await contextRing.click();
+  await expect(compact).toBeVisible();
+  expect(sent).toBe(0);
+  await page.keyboard.press("Escape");
+
+  await input(page).fill("还没发出的草稿");
+  await contextRing.click();
+  await compact.click();
+  await expect(details.getByRole("alert")).toHaveText("输入框已有内容，请先发送或清空后再压缩。");
+  await expect(input(page)).toHaveText("还没发出的草稿");
+  await page.keyboard.press("Escape");
+  await expect(details).toBeHidden();
+
+  await input(page).fill("");
+  const sending = page.waitForRequest(request => request.method() === "POST" &&
+    isBoundRequest(request.url(), `/api/tasks/${taskId}/assignments`));
+  await contextRing.click();
+  await compact.click();
+  expect((await sending).postDataJSON()).toMatchObject({ instruction: "/compact" });
+  await expect(details).toBeHidden();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).map(item => item.instruction))
+    .toEqual(["实时消息顺序", "/compact"]);
 });

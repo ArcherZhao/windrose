@@ -813,6 +813,10 @@ test("固定材料字节上限只限制自动记忆，续聊只注入固定的�
   const delta = memory.compile(input({ mode: "resume", history: [mounted.manifest],
     context: { pinIds: ["old", "new"] }, prompt: "继续" }));
   assert.match(delta.compiledPrompt, /增量上下文更新[\s\S]+本次的主库决定[\s\S]+继续/);
+  const compact = memory.compile(input({ mode: "resume", history: [mounted.manifest],
+    context: { pinIds: ["old", "new"] }, prompt: "/compact" }));
+  assert.equal(compact.compiledPrompt, "/compact");
+  assert.equal(compact.manifest.included.length, 0);
   assert.doesNotMatch(delta.compiledPrompt, /全局约束|以前的主库方案/);
   put("projects/shared~mine/facts/old.md", record("mine", "old", "以前的主库方案", "valid_until: 2010-01-01T00:00:00Z\n"));
   const expired = memory.compile(input({ mode: "fork", history: [mounted.manifest], prompt: "继续" }));

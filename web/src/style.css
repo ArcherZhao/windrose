@@ -1160,6 +1160,7 @@ select:where(:not([multiple], [size])):dir(rtl) {
   padding: 0;
   border-color: transparent;
 }
+.composer-context.quiet:hover { border-color: transparent; }
 .composer-context-ring {
   width: 12px;
   height: 12px;
@@ -1167,10 +1168,8 @@ select:where(:not([multiple], [size])):dir(rtl) {
   background: conic-gradient(var(--accent) var(--context-used), color-mix(in srgb, var(--muted) 45%, var(--panel)) 0);
   mask-image: radial-gradient(farthest-side, transparent calc(100% - 1.75px), #000 calc(100% - 1.25px));
 }
-.composer-context-panel {
-  font-size: var(--font-sm);
-  font-variant-numeric: tabular-nums;
-}
+.composer-context-panel { font-variant-numeric: tabular-nums; }
+.composer-context-problem { color: var(--danger); }
 .composer-context-panel > p:first-child {
   display: flex;
   justify-content: space-between;
