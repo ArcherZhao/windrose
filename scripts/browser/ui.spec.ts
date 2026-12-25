@@ -977,9 +977,34 @@ test("用量浮层随工作台加载，不单独请求可失败的脚本", async
   });
   await page.goto(`${origin}/?task=${taskId}`);
   await page.getByRole("button", { name: "本轮信息", exact: true }).click();
-  await expect(page.getByRole("dialog", { name: "本轮信息" })).toBeVisible();
+  const usage = page.getByRole("dialog", { name: "本轮信息" });
+  await expect(usage).toBeVisible();
   await expect(input(page)).toBeVisible();
   expect(usageRequests).toBe(0);
+  // Hover popovers share the dropdown menu surface.
+  const surface = (element: Element) => {
+    const style = getComputedStyle(element);
+    return [style.backgroundColor, style.borderRadius, style.boxShadow];
+  };
+  const usageSurface = await usage.evaluate(surface);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "更多", exact: true }).first().click();
+  expect(await page.getByRole("menu").evaluate(surface)).toEqual(usageSurface);
+});
+
+test("长指令默认折叠，可展开收起", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const instruction = Array.from({ length: 40 }, (_, index) => `第 ${index + 1} 行指令`).join("\n");
+  const taskId = await createDeliveredTask(origin, request, instruction);
+  await page.goto(`${origin}/?task=${taskId}`);
+  const bubble = page.locator(".message-user .instruction").first();
+  const toggle = page.locator(".message-user").first().getByRole("button", { name: "展开" });
+  await expect(toggle).toBeVisible();
+  const folded = await bubble.evaluate(element => element.clientHeight);
+  await toggle.click();
+  await expect.poll(() => bubble.evaluate(element => element.clientHeight)).toBeGreaterThan(folded);
+  await page.locator(".message-user").first().getByRole("button", { name: "收起" }).click();
+  await expect(toggle).toBeVisible();
 });
 
 const touchLayoutTest = test.extend({ hasTouch: true });

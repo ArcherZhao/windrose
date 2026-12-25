@@ -62,6 +62,15 @@ export async function submit(page: Page, instruction: string) {
   await send(page).click();
 }
 
+// Scroll-position tests use very long instructions to push content off-screen; keep them at full height.
+export async function keepInstructionsUnfolded(page: Page) {
+  await page.addInitScript(() => document.addEventListener("DOMContentLoaded", () => {
+    const style = document.createElement("style");
+    style.textContent = ".instruction[data-folded] { max-block-size: none !important; }";
+    document.head.append(style);
+  }));
+}
+
 export async function createDeliveredTask(origin: string, request: APIRequestContext, instruction: string, collectDiffs = false) {
   const response = await request.post(`${origin}/api/tasks`, {
     headers: { "Idempotency-Key": randomUUID() },

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { composerSettingsMediaType } from "../../src/instruction-parts.ts";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, mockTaskEvents, openPendingNotice, openWorkstationPanel, openSessionMenu, readTaskSnapshot, send, sessionSwitch, sessionToolbar, submit, taskAssignments } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, keepInstructionsUnfolded, mockTaskEvents, openPendingNotice, openWorkstationPanel, openSessionMenu, readTaskSnapshot, send, sessionSwitch, sessionToolbar, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
 
@@ -1180,6 +1180,7 @@ for (const editing of [false, true]) {
     const { origin } = workstation;
     await page.setViewportSize({ width: 390, height: 844 });
     const instruction = "长指令".repeat(1000) + "\n本次指令\n等待会话交付";
+    await keepInstructionsUnfolded(page);
     const created = await request.post(`${origin}/api/tasks`, { headers: { "Idempotency-Key": randomUUID() },
       data: { projectId, toolId, instruction } });
     const { taskId, assignmentId } = await created.json();

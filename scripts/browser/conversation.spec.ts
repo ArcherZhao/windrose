@@ -168,8 +168,8 @@ timelineTest("工具活动穿插同一消息时，正式 Markdown 与刷新后�
   await expect(activities.first()).toBeVisible();
   await process.click();
   await expect(activities.first()).toBeHidden();
-  await assignment.locator(".collaboration-turn-info summary").click();
-  await expect(assignment.locator(".collaboration-turn-meta")).toContainText(/开始于.*结束于.*总耗时/s);
+  await assignment.getByRole("button", { name: "本轮信息" }).click();
+  await expect(page.getByRole("dialog", { name: "本轮信息" }).locator(".collaboration-turn-meta")).toContainText(/开始于.*结束于.*总耗时/s);
   await page.reload();
   await verifyMarkdown();
   await expect(process).toBeVisible();
@@ -491,8 +491,8 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
     if (prompt === activityOnlyPrompt) {
       await expect(messages).toHaveText(["正式回复已交付。"]);
       expect(markdownScripts).toHaveLength(1);
-      await assignment.locator(".collaboration-turn-info summary").click();
-      const sent = assignment.locator(".collaboration-turn-meta");
+      await assignment.getByRole("button", { name: "本轮信息" }).click();
+      const sent = page.getByRole("dialog", { name: "本轮信息" }).locator(".collaboration-turn-meta");
       await expect(sent).toContainText(/发起于.*发出于/s);
       const saved = (await taskAssignments(origin, request, taskId)).find(item => item.assignmentId === assignmentId);
       await expect(sent.locator("time").first()).toHaveAttribute("datetime", "2026-01-01T12:00:00.000Z");

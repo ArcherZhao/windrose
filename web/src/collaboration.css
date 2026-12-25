@@ -134,8 +134,6 @@
   outline: 2px solid var(--accent); outline-offset: 2px;
 }
 .collaboration-turn-heading { display: flex; align-items: center; gap: 10px; font-size: var(--font-sm); font-weight: 550; color: var(--muted); }
-.collaboration-turn-info { font-size: var(--font-sm); color: var(--muted); }
-.collaboration-turn-info summary { cursor: pointer; min-height: 30px; align-content: center; }
 .collaboration-turn-meta { display: flex; flex-wrap: wrap; gap: 5px 12px; }
 .collaboration-sources {
   min-width: 0; background: var(--raised); border: 1px solid var(--line); border-inline-start: 3px solid var(--accent); border-radius: var(--radius-md);
@@ -163,7 +161,7 @@
 .collaboration-draft { border: 1px dashed var(--warning); color: var(--warning); padding: 7px 10px; border-radius: var(--radius-md); font-size: var(--font-sm); }
 .collaboration-draft small { display: block; font-size: var(--font-xs); color: var(--muted); }
 @media (pointer: coarse) {
-  .collaboration-link, .collaboration-edge-source .collaboration-link, .collaboration-turn-info summary,
+  .collaboration-link, .collaboration-edge-source .collaboration-link,
   .collaboration-sources summary { min-height: 44px; }
 }
 @media (max-width: 480px) {

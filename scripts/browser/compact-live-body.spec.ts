@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask, mockTaskEvents } from "./helpers.ts";
+import { createDeliveredTask, keepInstructionsUnfolded, mockTaskEvents } from "./helpers.ts";
 
 for (const takeOver of [false, true]) {
   test(takeOver ? "等待活跃派发正文时编辑接管定位" : "活跃派发结果深链定位补读后的正式结果", async ({ page, request, workstation }) => {
     const { origin } = workstation;
     const taskId = await createDeliveredTask(origin, request, "活跃派发结果深链");
+    await keepInstructionsUnfolded(page);
     const taskPath = `/api/tasks/${taskId}`;
     const detail = await (await request.get(origin + taskPath)).json();
     const { assignmentId, result } = detail.assignments[0];

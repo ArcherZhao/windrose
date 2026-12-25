@@ -1,5 +1,5 @@
 import { formatExternalHandoffPrompt } from "../../src/handoff.ts";
-import React, { useContext, useRef, useState } from "react";
+import React, { useContext, useLayoutEffect, useRef, useState } from "react";
 import ArrowRight from "lucide-react/icons/arrow-right";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
@@ -117,6 +117,34 @@ function ForkMenu({ points, busy, unavailable, onForkPoint, onRefresh }) {
   </DropdownMenu>;
 }
 
+// Long instructions start folded; a search match inside opens them so the highlight stays visible.
+function CollapsibleInstruction({ text, query }) {
+  const bubble = useRef(null);
+  const [overflowing, setOverflowing] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const matched = matchIndex(text, query) >= 0;
+  const open = expanded || matched;
+  useLayoutEffect(() => {
+    const element = bubble.current;
+    if (!element) return;
+    const measure = () => setOverflowing(element.scrollHeight > element.clientHeight + 1);
+    measure();
+    if (open || typeof ResizeObserver !== "function") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [text, open]);
+  const foldable = open ? expanded : overflowing;
+  return <>
+    <Bubble ref={bubble} align="end" variant="muted" className="instruction"
+      data-folded={open ? undefined : ""} data-overflowing={!open && overflowing ? "" : undefined}>
+      {matched ? highlightMatch(text, query) : text}
+    </Bubble>
+    {foldable && <button type="button" className="quiet instruction-toggle" aria-expanded={expanded}
+      onClick={() => setExpanded(value => !value)}>{expanded ? "收起" : "展开"}</button>}
+  </>;
+}
+
 export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed, bodyRead,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
@@ -134,7 +162,6 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   const succeeded = item.state === "succeeded";
   const elapsed = Date.parse(item.finishedAt) - Date.parse(item.startedAt);
   const showUsage = !item.cancelledAt && (item.telemetry || ["succeeded", "failed", "interrupted"].includes(item.state));
-  const usage = showUsage && <MessageUsage><UsageSummary telemetry={item.telemetry} /></MessageUsage>;
   const reviewActions = useRef(null);
   const moreActions = useRef(null);
   const canResume = succeeded && !item.review && item.sessionId && item.canResume !== false;
@@ -213,6 +240,26 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
     openContextMenu(event, selected ?? replyMenu, { touch: false, label: selected ? "选段操作" : "回复操作" });
   }
 
+  // Usage and turn details share the info popover in the toolbar.
+  const usage = <MessageUsage>
+    {showUsage && <UsageSummary telemetry={item.telemetry} />}
+    <div className="message-meta muted collaboration-turn-meta">
+      <span>{label}</span>
+      {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
+      {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
+      {item.promptAcceptedAt && <Timestamp label="加入会话于" value={item.promptAcceptedAt} />}
+      {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
+      {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
+      {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
+      {forkSource ? <span>分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></span>
+        : item.sourceTasks?.fork && forkId && taskHref && <span>分叉来源 <a href={taskHref(item.sourceTasks.fork.taskId, `assignment-${forkId}`)}
+          onClick={event => onOpenTask?.(event, item.sourceTasks.fork.taskId, `assignment-${forkId}`)}>任务「{item.sourceTasks.fork.title || "其他任务"}」 · 查看</a></span>}
+      {item.resumed && <span>续聊来源 {resumeSource
+        ? <a href={`#assignment-${resumeSource.item.assignmentId}`}>{resumeSource.label}</a> : "接续已有会话"}</span>}
+      {(item.modelId || item.reasoningEffort || item.timeoutMs || requestedOptions.length>0) &&
+        <span>派发请求值 · {[item.modelId && `模型 ${item.modelId}`,item.reasoningEffort && `推理强度 ${item.reasoningEffort}`,item.timeoutMs && `超时 ${executionDuration(item.timeoutMs)}`,...requestedOptions].filter(Boolean).join(" · ")}</span>}
+    </div>
+  </MessageUsage>;
   const replyActions = menu => <MessageFooter className="reply-toolbar" role="group" aria-label="回复操作">
     {canResume &&
       <ReplyAction icon={ArrowRight} label="继续此会话" text="继续" disabled={busy || dispatchUnavailable}
@@ -258,7 +305,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         onNavigate={onNavigate} onLoadSource={onLoadSource} observeSource={observeSource} taskHref={taskHref} onOpenTask={onOpenTask}/>}
       {!item.review && !bodyRead && <Message align="end">
         <MessageContent className="message-user">
-          <Bubble align="end" variant="muted" className="instruction">{highlightMatch(item.instruction, query)}</Bubble>
+          <CollapsibleInstruction text={item.instruction} query={query} />
           {item.image && <p className="assignment-image muted">截图 · {item.image.name} · {imageSize(item.image.byteLength)}</p>}
           <MessageFooter className="message-meta message-sent muted">
             {session && <SessionTag session={session} />}
@@ -408,25 +455,6 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           <AssignmentMoreMenu onOpenEvidence={item.hasContext ? onOpenEvidence : undefined} evidenceOpen={evidenceOpen} onMove={onMoveSession}>
           {menu => <MessageFooter className="reply-toolbar" role="group" aria-label="执行操作">{menu}</MessageFooter>}
         </AssignmentMoreMenu>}
-        <details className="collaboration-turn-info" id={`collaboration-info-${item.assignmentId}`}>
-          <summary>本轮信息</summary>
-          <div className="message-meta muted collaboration-turn-meta">
-            <span>{label}</span>
-            {item.clientSubmittedAt && <Timestamp label="发起于" value={item.clientSubmittedAt} />}
-            {item.promptSentAt && <Timestamp label="发出于" value={item.promptSentAt} />}
-            {item.promptAcceptedAt && <Timestamp label="加入会话于" value={item.promptAcceptedAt} />}
-            {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
-            {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
-            {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
-            {forkSource ? <span>分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></span>
-              : item.sourceTasks?.fork && forkId && taskHref && <span>分叉来源 <a href={taskHref(item.sourceTasks.fork.taskId, `assignment-${forkId}`)}
-                onClick={event => onOpenTask?.(event, item.sourceTasks.fork.taskId, `assignment-${forkId}`)}>任务「{item.sourceTasks.fork.title || "其他任务"}」 · 查看</a></span>}
-            {item.resumed && <span>续聊来源 {resumeSource
-              ? <a href={`#assignment-${resumeSource.item.assignmentId}`}>{resumeSource.label}</a> : "接续已有会话"}</span>}
-            {(item.modelId || item.reasoningEffort || item.timeoutMs || requestedOptions.length>0) &&
-              <span>派发请求值 · {[item.modelId && `模型 ${item.modelId}`,item.reasoningEffort && `推理强度 ${item.reasoningEffort}`,item.timeoutMs && `超时 ${executionDuration(item.timeoutMs)}`,...requestedOptions].filter(Boolean).join(" · ")}</span>}
-          </div>
-        </details>
         {collaboration && <CollaborationBranches projection={collaboration} item={item} taskId={taskId}
           feedbackStore={feedbackStore} onNavigate={onNavigate} expandedBranches={expandedBranches} draftReviewId={draftReviewId} pendingReviewIds={pendingReviewIds}/>}
       </MessageContent></Message>
