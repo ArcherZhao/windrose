@@ -166,7 +166,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
           send({
             jsonrpc: "2.0", id: msg.id, result: {
               protocolVersion: 2,
-              info: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+              info: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
               capabilities: { auth: { status: {} } },
               authMethods: [
                 { methodId: "chat-gpt", type: "agent", name: "ChatGPT" },
@@ -178,7 +178,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
           send({
             jsonrpc: "2.0", id: msg.id, result: {
               protocolVersion: 1,
-              agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+              agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
               agentCapabilities: { auth: { status: {}, logout: {} } },
               authMethods: [
                 { id: "chat-gpt", name: "ChatGPT" },
@@ -296,7 +296,7 @@ test("readToolHandshake and runToolAgentAuth work across ACP v1 and v2, includin
         send({
           jsonrpc: "2.0", id: msg.id, result: {
             protocolVersion: 1,
-            agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+            agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
             agentCapabilities: { auth: { logout: {} } },
             authMethods: [{ id: "chat-gpt", name: "ChatGPT" }],
           },
