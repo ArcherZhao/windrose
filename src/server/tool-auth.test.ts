@@ -48,7 +48,7 @@ function makeAuthCapability(methods: AcpAuthMethod[], canLogout = true): ToolAut
 function makeHandshake(methods: AcpAuthMethod[], overrides: Record<string, unknown> = {}) {
   return {
     agent: "@agentclientprotocol/codex-acp",
-    version: "2.16.1",
+    version: "2.18.0",
     protocolVersion: 2,
     authMethods: methods.length,
     authMethodList: methods,

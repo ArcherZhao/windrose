@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isSupportedCodex, readPermissionApproval, resolveApprovalOutcome } from "./approval.ts";
 
-test("isSupportedCodex 仅放行锁定版本 2.16.1，拒绝旧版本与其他适配器", () => {
-  assert.equal(isSupportedCodex("@agentclientprotocol/codex-acp", "2.16.1"), true);
+test("isSupportedCodex 仅放行锁定版本 2.18.0，拒绝旧版本与其他适配器", () => {
+  assert.equal(isSupportedCodex("@agentclientprotocol/codex-acp", "2.16.1"), false);
+  assert.equal(isSupportedCodex("@agentclientprotocol/codex-acp", "2.18.0"), true);
   assert.equal(isSupportedCodex("@agentclientprotocol/codex-acp", "2.9.0"), false);
   assert.equal(isSupportedCodex("@agentclientprotocol/claude-agent-acp", "0.119.2"), false);
 });
 
-test("readPermissionApproval 放行 Codex 2.16.1 普通命令审批、提取 locations，并拒绝网络或额外权限扩展", () => {
+test("readPermissionApproval 放行 Codex 2.18.0 普通命令审批、提取 locations，并拒绝网络或额外权限扩展", () => {
   const base = {
     sessionId: "sess-1",
     toolCall: {
@@ -25,7 +26,7 @@ test("readPermissionApproval 放行 Codex 2.16.1 普通命令审批、提取 loc
       { optionId: "decline", kind: "reject_once", name: "No, continue without running it" },
     ],
   };
-  const parsed = readPermissionApproval(base, "sess-1", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  const parsed = readPermissionApproval(base, "sess-1", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.ok(parsed);
   assert.equal(parsed.kind, "command");
   assert.equal(parsed.command, "/bin/zsh -lc 'cat a; cat b'");
@@ -40,7 +41,7 @@ test("readPermissionApproval 放行 Codex 2.16.1 普通命令审批、提取 loc
       rawInput: { ...base.toolCall.rawInput, url: "https://example.com" },
       content: [{ type: "content", content: { type: "text", text: "https access to example.com" } }],
     },
-  }, "sess-1", "@agentclientprotocol/codex-acp", "2.16.1", "codex"), undefined);
+  }, "sess-1", "@agentclientprotocol/codex-acp", "2.18.0", "codex"), undefined);
 
   // Additional permissions add additionalPermissions -> rejected.
   assert.equal(readPermissionApproval({
@@ -49,7 +50,7 @@ test("readPermissionApproval 放行 Codex 2.16.1 普通命令审批、提取 loc
       ...base.toolCall,
       rawInput: { ...base.toolCall.rawInput, additionalPermissions: { network: true } },
     },
-  }, "sess-1", "@agentclientprotocol/codex-acp", "2.16.1", "codex"), undefined);
+  }, "sess-1", "@agentclientprotocol/codex-acp", "2.18.0", "codex"), undefined);
 
   // Codex file edit approval preserves locations with optional line numbers.
   const fileEdit = readPermissionApproval({
@@ -65,7 +66,7 @@ test("readPermissionApproval 放行 Codex 2.16.1 普通命令审批、提取 loc
       { optionId: "allow_once", kind: "allow_once", name: "Yes, proceed" },
       { optionId: "decline", kind: "reject_once", name: "No" },
     ],
-  }, "sess-1", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "sess-1", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.ok(fileEdit);
   assert.equal(fileEdit.kind, "tool");
   assert.equal(fileEdit.title, "Edit files");
@@ -132,7 +133,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "implement_plan", name: "Yes, implement this plan", kind: "allow_once" },
       { optionId: "revise_plan", name: "No, and tell Codex what to do differently", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.equal(codexPlan?.kind, "plan");
   assert.deepEqual(codexPlan?.options?.map(o => o.optionId), ["implement_plan", "revise_plan"]);
 
@@ -144,7 +145,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "accept_execpolicy_amendment", name: "Always allow prefix", kind: "allow_always" },
       { optionId: "decline", name: "No", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex", { allowPersistentOptions: true });
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex", { allowPersistentOptions: true });
   // Even with allowPersistentOptions, execpolicy amendment is strictly blocked!
   assert.deepEqual(codexCmd?.options?.map(o => o.optionId), ["allow_once", "decline"]);
 
@@ -170,7 +171,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
     ["reject", "reject"],
   ]);
 
-  // 5. Codex 2.16.1 MCP confirmation preserves serverName + description detail, and rejects opaque prompts without detail.
+  // 5. Codex 2.18.0 MCP confirmation preserves serverName + description detail, and rejects opaque prompts without detail.
   const mcpA = readPermissionApproval({
     sessionId: "s-cx",
     toolCall: {
@@ -184,7 +185,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "accept", name: "Allow", kind: "allow_once" },
       { optionId: "decline", name: "Deny", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   const mcpB = readPermissionApproval({
     sessionId: "s-cx",
     toolCall: {
@@ -198,7 +199,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "accept", name: "Allow", kind: "allow_once" },
       { optionId: "decline", name: "Deny", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.ok(mcpA?.detail && mcpB?.detail);
   assert.match(mcpA.detail, /github/);
   assert.match(mcpA.detail, /Allow deleting branch main\?/);
@@ -210,7 +211,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "accept", name: "Allow", kind: "allow_once" },
       { optionId: "decline", name: "Deny", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.equal(opaqueMcp, undefined);
 
   // MCP confirmation with valid serverName but oversized (>8KiB) or invalid-control question body MUST be rejected, never silently dropped to serverName only.
@@ -227,7 +228,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "accept", name: "Allow", kind: "allow_once" },
       { optionId: "decline", name: "Deny", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.equal(oversizedMcp, undefined);
 
   const serverOnlyMcp = readPermissionApproval({
@@ -243,7 +244,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "accept", name: "Allow", kind: "allow_once" },
       { optionId: "decline", name: "Deny", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.equal(serverOnlyMcp, undefined);
 
   // 6. Plan text with composite ZWJ emoji is preserved; BiDi spoofing controls are rejected (not silently dropped).
@@ -260,7 +261,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "implement_plan", name: "Yes", kind: "allow_once" },
       { optionId: "revise_plan", name: "No", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.equal(emojiPlan?.plan, "👨‍💻 步骤一：更新审批解析\n🧑‍🔧 步骤二：补齐测试");
 
   const bidiPlan = readPermissionApproval({
@@ -276,7 +277,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "implement_plan", name: "Yes", kind: "allow_once" },
       { optionId: "revise_plan", name: "No", kind: "reject_once" },
     ],
-  }, "s-cx", "@agentclientprotocol/codex-acp", "2.16.1", "codex");
+  }, "s-cx", "@agentclientprotocol/codex-acp", "2.18.0", "codex");
   assert.equal(bidiPlan, undefined);
 
   // 7. Hermes edit approval extracts diff path into locations and maps allow_once / deny.

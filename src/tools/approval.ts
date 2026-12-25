@@ -44,7 +44,7 @@ export type ApprovalPolicy = {
 };
 
 export function isSupportedCodex(name: unknown, version: unknown) {
-  return name === "@agentclientprotocol/codex-acp" && version === "2.16.1";
+  return name === "@agentclientprotocol/codex-acp" && version === "2.18.0";
 }
 
 function isClaudeAgent(name: unknown, toolId?: string) {

@@ -53,7 +53,7 @@ async function fixture(t: TestContext, toolId: "codex" | "hermes", disabled = fa
   await writeFile(native, "#!" + process.execPath + "\n" + nativeFixture, { mode: 0o700 });
   const adapter = join(bin, toolId + "-acp");
   await writeFile(adapter, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@agentclientprotocol/codex-acp", version: "2.16.1" }));
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "@agentclientprotocol/codex-acp", version: "2.18.0" }));
   if (toolId === "hermes") {
     using db = new DatabaseSync(join(root, "state.db"));
     db.exec(`CREATE TABLE sessions (cwd TEXT, source TEXT, created_source TEXT, hidden INTEGER,

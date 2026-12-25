@@ -820,3 +820,34 @@ test("ACP v2 后台等待中收到停止信号立即收尾", async () => {
   }), /工具执行已中止/);
   assert.ok(performance.now() - started < 2500);
 });
+
+test("ACP v2 只经 token_usage 报告用量时按本轮模型调用累加，子会话用量不计入父轮", async () => {
+  // Codex 2.18 on v2: no usage on the prompt result or idle state, one token_usage per model call.
+  const script = String.raw`
+import { createInterface } from "node:readline";
+const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+const update = (sessionId,update) => send({method:"session/update",params:{sessionId,update}});
+for await(const line of createInterface({input:process.stdin})) {
+ const {id,method} = JSON.parse(line);
+ if(method==="initialize") send({id,result:{protocolVersion:2,info:{name:"@agentclientprotocol/codex-acp",version:"2.18.0"},capabilities:{session:{}}}});
+ else if(method==="session/new") {update("root",{sessionUpdate:"state_update",state:"idle"}); send({id,result:{sessionId:"root"}});}
+ else if(method==="session/prompt") {
+  send({id,result:{messageId:"u"}});
+  update("root",{sessionUpdate:"state_update",state:"running"});
+  update("root",{sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
+  update("root",{sessionUpdate:"token_usage",usage:{totalTokens:120,inputTokens:100,outputTokens:20,cachedReadTokens:80,thoughtTokens:5}});
+  update("child",{sessionUpdate:"token_usage",usage:{totalTokens:1000,inputTokens:900,outputTokens:100}});
+  update("root",{sessionUpdate:"agent_message_chunk",messageId:"a",content:{type:"text",text:"done"}});
+  update("root",{sessionUpdate:"token_usage",usage:{totalTokens:60,inputTokens:50,outputTokens:10,cachedReadTokens:40}});
+  update("root",{sessionUpdate:"state_update",state:"idle",stopReason:"end_turn"});
+ } else send({id,result:{}});
+}`;
+  let telemetry: import("./telemetry.ts").ToolTelemetry | undefined;
+  const result = await runTool({ acpVersion: 2, command: process.execPath, args: ["--input-type=module", "-e", script] }, {
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs: 3000, prompt: "q",
+    onTelemetry: sample => { telemetry = sample; },
+  });
+  assert.equal(result.text, "done");
+  assert.deepEqual(telemetry?.tokens, { totalTokens: 180, inputTokens: 150, outputTokens: 30, cachedReadTokens: 120, thoughtTokens: 5 });
+  assert.equal(telemetry?.tokenScope, "turn");
+});

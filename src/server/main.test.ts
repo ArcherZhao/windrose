@@ -8568,7 +8568,7 @@ test("新观测的掉登录/耗尽与空池重置不被旧缓存握手覆盖", a
   let phase = "exhaust";
   const service = await launch(config, {
     readHandshake: async (_tool, opts) => ({
-      agent: "@agentclientprotocol/codex-acp", version: "2.16.1", protocolVersion: 1, authMethods: 1,
+      agent: "@agentclientprotocol/codex-acp", version: "2.18.0", protocolVersion: 1, authMethods: 1,
       sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
       authStatus: true, quotaStatus: true, imagePrompt: true,
       ...(opts.includeAccountStatus ? {
@@ -8646,7 +8646,7 @@ test("握手进行期间到达的运行期 quota/status_update 不被后返回�
         await handshakeGate;
       }
       return {
-        agent: "@agentclientprotocol/codex-acp", version: "2.16.1", protocolVersion: 1, authMethods: 1,
+        agent: "@agentclientprotocol/codex-acp", version: "2.18.0", protocolVersion: 1, authMethods: 1,
         sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
         authStatus: true, quotaStatus: true, imagePrompt: true,
         ...(opts.includeAccountStatus ? {
@@ -9112,7 +9112,7 @@ test("ACP v2 优雅停止等待请求级取消期间，总览和审批接口均�
       const { id, method, params } = JSON.parse(line);
       const reply = result => send({ id, result });
       if (method === "initialize") reply({ protocolVersion: 2,
-        info: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, capabilities: { session: {} } });
+        info: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, capabilities: { session: {} } });
       else if (method === "session/new") { reply({ sessionId: "s" }); state("idle"); }
       else if (method === "session/prompt") {
         state("running");
@@ -9186,7 +9186,7 @@ test("ACP v2 插入前优雅停止不保存拒绝回执，执行错误保留插�
       const { id, method, params } = JSON.parse(line);
       const reply = result => send({ id, result });
       if (method === "initialize") reply({ protocolVersion: 2,
-        info: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, capabilities: { session: {} } });
+        info: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, capabilities: { session: {} } });
       else if (method === "session/new") { reply({ sessionId }); update({ sessionUpdate: "state_update", state: "idle" }); }
       else if (method === "session/prompt") {
         promptId = id;
@@ -9398,8 +9398,8 @@ for await (const line of createInterface({input: process.stdin})) {
   const { id, method, params } = JSON.parse(line);
   const reply = result => send({id, result});
   if (method === "initialize") reply(v === 1 ?
-    {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.16.1"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
-    {protocolVersion:2,info:{name:"@agentclientprotocol/codex-acp",version:"2.16.1"},capabilities:{session:{}}});
+    {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/codex-acp",version:"2.18.0"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
+    {protocolVersion:2,info:{name:"@agentclientprotocol/codex-acp",version:"2.18.0"},capabilities:{session:{}}});
   else if (method === "session/new") {if(v === 2) state("idle"); reply({sessionId:"root"});}
   else if (method === "session/prompt") {
     if(v === 2){
