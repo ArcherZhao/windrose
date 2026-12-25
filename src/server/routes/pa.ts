@@ -24,6 +24,16 @@ export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, local:
     const result = pa.command("inputs", "", body(request));
     return reply.code(result.status).send(result.body);
   });
+  app.post("/api/pa/standing", (request, reply) => {
+    local(request);
+    const result = pa.command("standing", "", body(request));
+    return reply.code(result.status).send(result.body);
+  });
+  app.post("/api/pa/chat/clear", (request, reply) => {
+    local(request);
+    const result = pa.command("clear-chat", "", body(request));
+    return reply.code(result.status).send(result.body);
+  });
   app.post("/api/pa/attention/dismiss", (request, reply) => {
     local(request);
     const result = pa.command("dismiss", "", body(request));

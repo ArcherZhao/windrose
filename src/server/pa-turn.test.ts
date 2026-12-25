@@ -69,11 +69,20 @@ async function fixture(t: TestContext, reply: (pa: PersonalAgent, request: any, 
     rmSync(cwd, { recursive: true, force: true });
     if (old === undefined) delete process.env[key]; else process.env[key] = old;
   });
-  const submit = (mode = "auto", extra: object = {}) => writeTransaction(pa.db, () =>
-    pa.input({ text: "做检查", mode, projectIds: ["p"], allowTasks: true, ...extra }));
+  // Tests model the standing scope in effect when each message is accepted.
+  const setScope = (projectIds: string[], allowTasks: boolean) => pa.run(
+    `INSERT INTO pa_standing(id,projectIds,allowTasks,recipient,updatedAt) VALUES(1,?,?,?,?)
+    ON CONFLICT(id) DO UPDATE SET projectIds=excluded.projectIds,allowTasks=excluded.allowTasks`,
+    JSON.stringify(projectIds), allowTasks ? 1 : 0, pa.recipient, new Date().toISOString());
+  const submit = (mode = "auto", extra: { projectIds?: string[]; allowTasks?: boolean; [key: string]: unknown } = {}) =>
+    writeTransaction(pa.db, () => {
+      const { projectIds = ["p"], allowTasks = true, ...rest } = extra;
+      setScope(projectIds, allowTasks);
+      return pa.input({ text: "做检查", mode, ...rest });
+    });
   const claim = () => writeTransaction(pa.db, () => pa.claim(true)!);
   const run = (event = claim()) => runClaim(pa, event, new AbortController().signal);
-  return { pa, requests, submit, claim, run, store };
+  return { pa, requests, submit, setScope, claim, run, store };
 }
 
 test("首次委托与草稿及输入决定原子保存，重放领取不再生成决定", async t => {
@@ -968,7 +977,8 @@ test("引用输入只投影选中的用户正文，引用答复才提供摘要�
   assert.equal(input.id, original.inputId);
   assert.equal(input.type, "input");
   assert.equal(input.text, "INPUT_ONLY_PRIVATE");
-  assert.doesNotMatch(inputWire, /ANSWER_ONLY_PRIVATE/);
+  // The conversation history may carry the answer; the citation itself must not.
+  assert.doesNotMatch(JSON.stringify(input), /ANSWER_ONLY_PRIVATE/);
   f.submit("question", { referenceInputId: answerId, projectIds: [], allowTasks: false });
   await f.run();
   const answerWire = f.requests[2].messages.at(-1).content[0].text;
@@ -977,7 +987,7 @@ test("引用输入只投影选中的用户正文，引用答复才提供摘要�
   assert.equal(answer.type, "answer");
   assert.equal(answer.text, "ANSWER_ONLY_PRIVATE");
   assert.match(answer.reference, /^summary:/);
-  assert.doesNotMatch(answerWire, /INPUT_ONLY_PRIVATE/);
+  assert.doesNotMatch(JSON.stringify(answer), /INPUT_ONLY_PRIVATE/);
 });
 
 test("已消费的补充要求在后续追问和验收中保留完整适用输入", async t => {
@@ -1221,7 +1231,7 @@ test("V2.5 首答后正常结算仍可确认，实质报告及异常变化阻止
   }
 });
 
-test("V2.4.2 已确认行动在证据版本变化时不能领取或执行，未关联任务变化不影响", async t => {
+test("V2.4.2 已确认行动在证据版本变化后仍可领取执行（确认时已核对）", async t => {
   let linked: any;
   const f = await fixture(t, (_pa, _wire, count) => {
     if (count === 1) return [fullDraft];
@@ -1243,7 +1253,7 @@ test("V2.4.2 已确认行动在证据版本变化时不能领取或执行，未�
   f.store.saveProcessFeedback(linked.assignmentId, {
     subagents: [{ sessionId: "root", parentId: "root", text: "新报告：复测失败" }],
   } as any);
-  assert.throws(() => f.pa.validateAssignment(accepted.assignmentId, action.id), /依据版本已变化/);
+  assert.doesNotThrow(() => f.pa.validateAssignment(accepted.assignmentId, action.id));
 });
 
 test("V2.4.2 跨代转述可定位原结果，行动冻结原始和摘要版本", async t => {
@@ -1427,8 +1437,9 @@ test("V2.5 任务状态在模型调用及确认前变化时仍可生成、重预
   assert.doesNotThrow(() => f.pa.validateAssignment(accepted.assignmentId, refreshed.id));
   const claimed = f.store.claim(false, (id, actionId) => f.pa.validateAssignment(id, actionId));
   assert.equal(claimed?.assignmentId, accepted.assignmentId);
+  // Deleting the task whose status was the evidence does not block the confirmed dispatch.
   f.pa.run("UPDATE tasks SET lifecycle='deleted' WHERE id=?", task.taskId);
-  assert.throws(() => f.pa.validateAssignment(accepted.assignmentId, refreshed.id), /失效|授权/);
+  assert.doesNotThrow(() => f.pa.validateAssignment(accepted.assignmentId, refreshed.id));
 });
 
 test("V2.4.2 A30 大列表状态来源可核对且跨代不向模型注入完整引用列表", async t => {
@@ -1555,4 +1566,301 @@ test("B02b 同一委托两次总结失败分别关联错误，重试后旧处理
   f.submit("bound", retry(again));
   assert.deepEqual(await processNext(), [second]);
   assert.equal(f.pa.all("SELECT id FROM pa_events WHERE text='PA 总结缺少核对说明'").length, 3);
+});
+
+test("长期授权默认只含个人助理，写入时校验目标，未迁移的旧接收方记录回到默认", async t => {
+  const f = await fixture(t, () => "好的");
+  const assistant = f.pa.targets().filter(target => target.kind === "assistant").map(target => target.projectId);
+  assert.deepEqual(f.pa.standing(), { projectIds: assistant, allowTasks: false, configured: false });
+  assert.throws(() => writeTransaction(f.pa.db, () => f.pa.setStanding({ projectIds: ["missing"], allowTasks: false })), /目标不存在/);
+  assert.throws(() => writeTransaction(f.pa.db, () => f.pa.setStanding({ projectIds: ["p"] })), /任务状态/);
+  writeTransaction(f.pa.db, () => f.pa.setStanding({ projectIds: ["p"], allowTasks: true }));
+  assert.deepEqual(f.pa.standing(), { projectIds: ["p"], allowTasks: true, configured: true });
+  f.pa.run("UPDATE pa_standing SET recipient='old-recipient'");
+  assert.deepEqual(f.pa.standing(), { projectIds: assistant, allowTasks: false, configured: false, recipientChanged: true });
+  // Starting under the new model carries the scope over, even with no grants yet.
+  writeTransaction(f.pa.db, () => f.pa.adoptRecipient());
+  assert.deepEqual(f.pa.standing(), { projectIds: ["p"], allowTasks: true, configured: true });
+});
+
+test("更换模型后沿用对话、可见范围和草稿，已确认的派发仍可执行", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "FIRST_ANSWER" : count === 2 ? [draft] : "好的");
+  f.submit("question", { text: "FIRST_TOPIC", projectIds: ["p"], allowTasks: true });
+  await f.run();
+  f.submit();
+  await f.run();
+  let view = f.pa.view();
+  const confirmed = view.actions![0];
+  const accepted = writeTransaction(f.pa.db, () => f.pa.action(confirmed.id, {
+    digest: confirmed.digest, revision: view.mandates[0].revision, decision: "confirm" }, false)) as any;
+  // Simulate the previous model: grants, scope and action digests were bound to it.
+  const real = f.pa.recipient;
+  f.pa.recipient = "old-recipient";
+  writeTransaction(f.pa.db, () => f.pa.adoptRecipient());
+  f.pa.recipient = real;
+  assert.throws(() => f.pa.validateAssignment(accepted.assignmentId, confirmed.id));
+  assert.equal(writeTransaction(f.pa.db, () => f.pa.adoptRecipient()), true);
+  assert.doesNotThrow(() => f.pa.validateAssignment(accepted.assignmentId, confirmed.id));
+  assert.deepEqual(f.pa.standing(), { projectIds: ["p"], allowTasks: true, configured: true });
+  f.submit("question", { text: "接着聊", projectIds: ["p"], allowTasks: true });
+  await f.run();
+  const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
+  assert.deepEqual(context.conversation.slice(0, 2).map((item: any) => item.text), ["FIRST_TOPIC", "FIRST_ANSWER"]);
+});
+
+test("停止读取某次派发的结果只收窄该链接，委托和对话保持不变", async t => {
+  const f = await fixture(t, () => [draft]);
+  f.submit();
+  await f.run();
+  let view = f.pa.view();
+  const action = view.actions![0];
+  writeTransaction(f.pa.db, () => f.pa.action(action.id, { digest: action.digest, revision: view.mandates[0].revision, decision: "confirm" }, false));
+  view = f.pa.view();
+  const m = view.mandates[0];
+  const link = m.links[0];
+  assert.equal(link.resultGrant, "first");
+  const texts = () => f.pa.all("SELECT text FROM pa_events WHERE mandateId=? ORDER BY rowid", m.id).map(row => row.text);
+  const before = texts();
+  writeTransaction(f.pa.db, () => f.pa.mutate("links", m.id, { taskId: link.taskId, assignmentId: link.assignmentId, resultGrant: "status", revision: m.revision }));
+  view = f.pa.view();
+  assert.equal(view.mandates[0].links[0].resultGrant, "status");
+  assert.equal(view.mandates[0].links[0].active, 1);
+  assert.equal(view.mandates[0].title, m.title);
+  assert.deepEqual(texts(), before);
+});
+
+test("清除闲聊只清空未归属委托的消息正文，由闲聊创建的委托照常保留", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "CHAT_ANSWER" : [draft]);
+  f.submit("question", { text: "CHAT_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  f.submit();
+  await f.run();
+  const mandate = f.pa.view().mandates[0];
+  const before = f.pa.all("SELECT text,status FROM pa_events WHERE mandateId=? ORDER BY rowid", mandate.id);
+  const pending = writeTransaction(f.pa.db, () => f.pa.input({ mode: "question", text: "STILL_PENDING" }));
+  const result = writeTransaction(f.pa.db, () => f.pa.mutate("clear-chat", "", {}));
+  assert.ok(result.cleared >= 2);
+  assert.equal(f.pa.all("SELECT 1 FROM pa_events WHERE text IN ('CHAT_TOPIC','CHAT_ANSWER')").length, 0);
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", pending.inputId)!.status, "pending");
+  assert.deepEqual(f.pa.all("SELECT text,status FROM pa_events WHERE mandateId=? ORDER BY rowid", mandate.id), before);
+  const view = f.pa.view();
+  assert.equal(view.mandates[0].title, mandate.title);
+  assert.equal(view.actions!.filter(a => a.status === "pending").length, 1);
+});
+
+test("闲聊消息按顺序领取，连续发送时后一条看到前一条的答复", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "FIRST_ANSWER" : "好的");
+  f.submit("question", { text: "FIRST_TOPIC", projectIds: [], allowTasks: false });
+  f.submit("question", { text: "接着刚才的", projectIds: [], allowTasks: false });
+  const first = f.claim();
+  assert.equal(writeTransaction(f.pa.db, () => f.pa.claim(true)), undefined);
+  await f.run(first);
+  await f.run();
+  const context = JSON.parse(f.requests[1].messages.at(-1).content[0].text).authorizedContext;
+  assert.deepEqual(context.conversation.map((item: any) => item.text), ["FIRST_TOPIC", "FIRST_ANSWER"]);
+});
+
+test("回答进行中清除闲聊不会让这次回答失败；被未确认草稿引用的答复暂时保留", async t => {
+  const f = await fixture(t, (pa, _wire, count) => {
+    if (count === 2) writeTransaction(pa.db, () => pa.mutate("clear-chat", "", {}));
+    return count === 1 ? "FIRST_ANSWER" : "SECOND_ANSWER";
+  });
+  f.submit("question", { text: "FIRST_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  const second = f.submit("question", { text: "SECOND_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", second.inputId)!.status, "done");
+  assert.equal(f.pa.all("SELECT 1 FROM pa_events WHERE text='FIRST_TOPIC'").length, 0);
+  // An unconfirmed draft citing a chat answer keeps that answer through a clear.
+  const answer = f.pa.get("SELECT id FROM pa_events WHERE text='SECOND_ANSWER'")!.id;
+  const m = f.pa.run("INSERT INTO pa_mandates(id,title,revision,status,scope,goalRevision) VALUES('mx','x',1,'active','sx',0)");
+  assert.ok(m);
+  f.pa.run(`INSERT INTO pa_actions(id,mandateId,revision,scope,inputId,payload,snapshot,digest,evidence,status)
+    VALUES('ax','mx',1,'sx',?,'{}','{}','d',?,'pending')`, second.inputId, JSON.stringify([{ reference: `summary:${answer}:v`, version: "v" }]));
+  const result = writeTransaction(f.pa.db, () => f.pa.mutate("clear-chat", "", {}));
+  assert.equal(f.pa.get("SELECT text FROM pa_events WHERE id=?", answer)!.text, "SECOND_ANSWER");
+  assert.ok(result.kept >= 1);
+});
+
+test("回答过程中缩小可见范围不会让这次回答失败", async t => {
+  const f = await fixture(t, (pa, _wire, count) => {
+    if (count === 1) {
+      writeTransaction(pa.db, () => pa.setStanding({ projectIds: ["p"], allowTasks: true }));
+      return [call("targets", "listTargets", {})];
+    }
+    return "好的";
+  }, true);
+  const sent = f.submit("question", { projectIds: ["p", "other"], allowTasks: true });
+  await f.run();
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", sent.inputId)!.status, "done");
+});
+
+test("清除闲聊会保留待处理消息间接引用的答复", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "ANSWER_Y" : "ANSWER_X");
+  f.submit("question", { text: "TOPIC_Y", projectIds: [], allowTasks: false });
+  await f.run();
+  f.submit("question", { text: "TOPIC_X", projectIds: [], allowTasks: false });
+  await f.run();
+  const id = (text: string) => f.pa.get("SELECT id FROM pa_events WHERE text=?", text)!.id;
+  const y = id("ANSWER_Y"), x = id("ANSWER_X");
+  f.pa.run("UPDATE pa_events SET data=json_set(data,'$.references',json_array(?)) WHERE id=?", `summary:${y}:v`, x);
+  const waiting = f.submit("question", { text: "引用 X", projectIds: [], allowTasks: false });
+  f.pa.run("UPDATE pa_events SET data=json_set(data,'$.referenceInputId',?) WHERE id=?", x, waiting.inputId);
+  writeTransaction(f.pa.db, () => f.pa.mutate("clear-chat", "", {}));
+  const text = (eventId: string) => f.pa.get("SELECT text FROM pa_events WHERE id=?", eventId)!.text;
+  assert.deepEqual([text(x), text(y)], ["ANSWER_X", "ANSWER_Y"]);
+  assert.equal(f.pa.all("SELECT 1 FROM pa_events WHERE text IN ('TOPIC_X','TOPIC_Y')").length, 0);
+});
+
+test("委托的派发全部指向已删除任务时显示已停止", async t => {
+  const f = await fixture(t, () => [draft]);
+  f.submit();
+  await f.run();
+  let view = f.pa.view();
+  const action = view.actions![0];
+  const accepted = writeTransaction(f.pa.db, () => f.pa.action(action.id, {
+    digest: action.digest, revision: view.mandates[0].revision, decision: "confirm" }, false)) as any;
+  f.pa.run("UPDATE tasks SET lifecycle='deleted' WHERE id=?", accepted.taskId);
+  view = f.pa.view();
+  assert.equal(view.mandates[0].links[0].taskDeleted, true);
+  assert.equal(view.mandates[0].phase, "stopped");
+});
+
+test("缩小长期范围不改动已有对话，之后（含已受理的消息）读不到被移除的项目", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count % 2 === 1 ? [call("list", "listTasks", {})] : "已列出", true);
+  f.store.createTask("p", "codex", "P 任务");
+  const first = f.submit("question", { projectIds: ["p", "other"], allowTasks: true });
+  await f.run();
+  const hidden = f.store.createTask("other", "codex", "OTHER 任务");
+  const second = f.submit("question", { projectIds: ["p", "other"], allowTasks: true });
+  await f.run();
+  assert.match(JSON.stringify(f.requests[3]), new RegExp(hidden.taskId));
+  writeTransaction(f.pa.db, () => f.pa.setStanding({ projectIds: ["p"], allowTasks: true }));
+  const status = (id: string) => f.pa.get("SELECT status FROM pa_events WHERE id=?", id)!.status;
+  assert.equal(status(first.inputId), "done");
+  assert.equal(status(second.inputId), "done");
+  // A message accepted under the wider scope is claimed after narrowing.
+  f.pa.run("UPDATE pa_standing SET projectIds=?", JSON.stringify(["p", "other"]));
+  const third = writeTransaction(f.pa.db, () => f.pa.input({ mode: "question", text: "再列一次" }));
+  writeTransaction(f.pa.db, () => f.pa.setStanding({ projectIds: ["p"], allowTasks: true }));
+  await f.run();
+  assert.doesNotMatch(JSON.stringify(f.requests.slice(4)), new RegExp(hidden.taskId));
+  assert.equal(status(third.inputId), "done");
+});
+
+test("未绑定委托的消息带上最近对话；撤回早先消息只把它移出上下文，不连带后续消息", async t => {
+  const f = await fixture(t, () => "FIRST_ANSWER");
+  const first = f.submit("question", { text: "FIRST_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  const second = f.submit("question", { text: "接着刚才的", projectIds: [], allowTasks: false });
+  await f.run();
+  const context = JSON.parse(f.requests[1].messages.at(-1).content[0].text).authorizedContext;
+  assert.deepEqual(context.conversation.map((item: any) => item.text), ["FIRST_TOPIC", "FIRST_ANSWER"]);
+  const grant = f.pa.get("SELECT grantId FROM pa_events WHERE id=?", first.inputId)!.grantId;
+  f.pa.run("UPDATE pa_grants SET active=0,version=version+1 WHERE id=?", grant);
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", second.inputId)!.status, "done");
+  f.submit("question", { text: "第三条", projectIds: [], allowTasks: false });
+  await f.run();
+  const third = JSON.stringify(JSON.parse(f.requests[2].messages.at(-1).content[0].text).authorizedContext.conversation);
+  assert.doesNotMatch(third, /FIRST_TOPIC/);
+  assert.match(third, /接着刚才的/);
+});
+
+test("读过项目材料的答复原样带入后续闲聊；缩小范围后对话不变", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? [call("list", "listTasks", {})] : count === 2 ? "MATERIAL_ANSWER" : "好的", true);
+  f.store.createTask("other", "codex", "OTHER_TASK");
+  const first = f.submit("question", { projectIds: ["p", "other"], allowTasks: true });
+  await f.run();
+  f.submit("question", { text: "LATER_PLAIN", projectIds: ["p", "other"], allowTasks: true });
+  await f.run();
+  const history = JSON.parse(f.requests[2].messages.at(-1).content[0].text).authorizedContext.conversation;
+  assert.ok(history.some((item: any) => item.type === "answer" && item.text === "MATERIAL_ANSWER"));
+  writeTransaction(f.pa.db, () => f.pa.setStanding({ projectIds: ["p"], allowTasks: true }));
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", first.inputId)!.status, "done");
+  f.submit("question", { text: "第三条", projectIds: ["p"], allowTasks: true });
+  await f.run();
+  const after = JSON.stringify(JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext.conversation);
+  assert.match(after, /MATERIAL_ANSWER/);
+  assert.match(after, /LATER_PLAIN/);
+});
+
+test("对话历史超出预算时整条丢弃最早的消息，不改写正文", async t => {
+  const f = await fixture(t, () => "ok");
+  const long = (tag: string) => tag + "长".repeat(1500);
+  for (const tag of ["OLD_A", "OLD_B", "OLD_C"]) {
+    f.submit("question", { text: long(tag), projectIds: [], allowTasks: false });
+    await f.run();
+  }
+  f.submit("question", { text: "现在", projectIds: [], allowTasks: false });
+  await f.run();
+  const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
+  const texts = context.conversation.map((item: any) => item.text);
+  assert.ok(!texts.some((text: string) => text.startsWith("OLD_A")));
+  assert.ok(texts.includes(long("OLD_C")));
+  assert.ok(context.earlierConversationOmitted >= 1);
+});
+
+test("@ 引用单个派发不要求项目在长期范围内，也不开放该项目的任务列表", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? [call("list", "listTasks", {})] : "已核对", true);
+  const outside = f.store.createTask("other", "codex", "范围外任务");
+  f.store.createTask("other", "codex", "OTHER_SIBLING");
+  f.submit("question", { projectIds: ["p"], allowTasks: false, ...outside });
+  await f.run();
+  const context = JSON.parse(f.requests[0].messages.at(-1).content[0].text).authorizedContext;
+  assert.equal(context.reference.assignmentId, outside.assignmentId);
+  assert.deepEqual(JSON.parse(f.requests[1].messages.find((m: any) => m.role === "tool").content).items, []);
+});
+
+test("草稿默认仅首次答复，视图给出四态与澄清选项", async t => {
+  const f = await fixture(t, () => [draft]);
+  f.submit();
+  await f.run();
+  let view = f.pa.view();
+  const action = view.actions![0];
+  assert.equal(action.payload.resultGrant, "first");
+  assert.equal(view.mandates[0].phase, "attention");
+  assert.deepEqual(view.standing, { projectIds: ["p"], allowTasks: true, configured: true });
+  writeTransaction(f.pa.db, () => f.pa.action(action.id, {
+    digest: action.digest, revision: view.mandates[0].revision, decision: "confirm",
+  }, false));
+  view = f.pa.view();
+  assert.equal(view.mandates[0].links[0].phase, "running");
+  assert.equal(view.mandates[0].phase, "running");
+  const answer = f.pa.event("x", null, "answer", "请选择", { clarification: "mandate", candidates: ["m1"] }, null, "done");
+  const shown = f.pa.view().events!.find(event => event.id === answer)!;
+  assert.equal(shown.clarification, "mandate");
+  assert.deepEqual(shown.candidates, ["m1"]);
+});
+
+test("取消排队的派发显示已停止；撤回后的委托显示已停止", async t => {
+  const f = await fixture(t, () => [draft]);
+  f.submit();
+  await f.run();
+  let view = f.pa.view();
+  const action = view.actions![0];
+  const { assignmentId } = writeTransaction(f.pa.db, () => f.pa.action(action.id, {
+    digest: action.digest, revision: view.mandates[0].revision, decision: "confirm",
+  }, false)) as any;
+  f.store.cancelQueued(assignmentId);
+  view = f.pa.view();
+  assert.equal(view.mandates[0].links[0].phase, "stopped");
+  assert.equal(view.mandates[0].phase, "done");
+  const grant = f.pa.get("SELECT grantId FROM pa_events WHERE mandateId=? AND type='input'", view.mandates[0].id)!.grantId;
+  f.pa.run("UPDATE pa_grants SET active=0,version=version+1 WHERE id=?", grant);
+  assert.equal(f.pa.view().mandates[0].phase, "stopped");
+});
+
+test("当前消息很长时只丢弃最早的历史，不整段删除", async t => {
+  const f = await fixture(t, () => "ok");
+  for (const tag of ["OLD_A", "OLD_B", "OLD_C"]) {
+    f.submit("question", { text: tag + "长".repeat(1500), projectIds: [], allowTasks: false });
+    await f.run();
+  }
+  f.submit("question", { text: "现".repeat(3000), projectIds: [], allowTasks: false });
+  await f.run();
+  const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
+  assert.ok(Array.isArray(context.conversation) && context.conversation.length > 0);
+  assert.equal(context.conversation.at(-1).text, "ok");
+  assert.ok(context.earlierConversationOmitted >= 2);
+  assert.equal(context.conversationTruncated, undefined);
 });

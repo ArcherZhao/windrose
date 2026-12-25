@@ -200,7 +200,12 @@ async function fixture(
       await delay(40);
     }
   }
-  return { request, restart, wire, counts, requests, wait, root };
+  // Material scope is a standing setting rather than a per-message field.
+  async function standing(projectIds: string[], allowTasks = false) {
+    const { recipient } = await request("/api/pa/events");
+    return request("/api/pa/standing", { recipient, requestId: randomUUID(), projectIds, allowTasks });
+  }
+  return { request, restart, wire, counts, requests, wait, root, standing };
 }
 
 test("本机 PA 从输入到确认、模拟 ACP 交付、授权总结和重启回执；跨站及关闭拦截", async (t) => {
@@ -212,11 +217,14 @@ test("本机 PA 从输入到确认、模拟 ACP 交付、授权总结和重启�
     recipient: initial.recipient,
     mode: "auto",
     text: instruction,
-    projectIds: ["one"],
     requestId: randomUUID(),
   };
+  await f.request("/api/pa/standing", { recipient: initial.recipient, requestId: randomUUID(), projectIds: ["one"], allowTasks: false },
+    403, { Origin: "http://untrusted.invalid" });
+  await f.standing(["one"]);
   await f.request("/api/pa/inputs", input, 403, { Origin: "http://untrusted.invalid" });
   await f.request("/api/pa/events", undefined, 403, { "Sec-Fetch-Site": "cross-site" });
+  await f.request("/api/pa/chat/clear", { recipient: initial.recipient, requestId: randomUUID() }, 403, { Origin: "http://untrusted.invalid" });
   assert.equal(f.requests.length, 0);
   const admitted = await f.request("/api/pa/inputs", input);
   const drafted = await f.wait(async () => {
@@ -317,7 +325,7 @@ test("模型切换后旧页面的未提交授权不适用于新接收方", async
 test("A17 零普通项目确认助理派发，实际写文件，状态和唯一派发引用不唤醒模型", async (t) => {
   const f = await fixture(t, true);
   const { recipient } = await f.request("/api/pa/events");
-  const input = { recipient, text: "写 trip.md", projectIds: ["@windrose-assistant"], requestId: randomUUID() };
+  const input = { recipient, text: "写 trip.md", requestId: randomUUID() };
   await f.request("/api/pa/inputs", input);
   const draft = await f.wait(async () => (await f.request("/api/pa/events")).actions[0], "未生成助理草稿");
   const confirmed = await f.request(`/api/pa/actions/${draft.id}/decision`, {
@@ -401,7 +409,8 @@ test("A8/A11/A25 独立问答转述到委托，撤权重启后只发送新材料
   const state = () => f.request("/api/pa/events");
   await send({ mode: "question", text: "A_PRIVATE" });
   const a = await f.wait(async () => (await state()).events.find((e: any) => e.type === "answer"), "未答复 A");
-  await send({ mode: "new", text: "混合 B", projectIds: ["one"], referenceInputId: a.id });
+  await f.standing(["one"]);
+  await send({ mode: "new", text: "混合 B", referenceInputId: a.id });
   const mixed = await f.wait(async () => (await state()).actions[0], "未建混合草稿");
   assert.match(JSON.stringify(f.requests[1].body), /A_PRIVATE/);
   assert.equal(f.wire().length, 0);
@@ -419,7 +428,6 @@ test("A8/A11/A25 独立问答转述到委托，撤权重启后只发送新材料
     mandateId: mandate.id,
     revision: mandate.revision,
     text: "单独重算 B",
-    projectIds: ["one"],
   });
   const b = await f.wait(async () => (await state()).actions[0], "未重算 B");
   const preview = await f.request(`/api/pa/actions/${b.id}/preview`, {
@@ -457,7 +465,8 @@ for (const change of ["pause", "delete"])
     });
     const { recipient } = await f.request("/api/pa/events");
     const send = (body: object) =>
-      f.request("/api/pa/inputs", { recipient, requestId: randomUUID(), projectIds: ["one"], text: "修改", ...body });
+      f.request("/api/pa/inputs", { recipient, requestId: randomUUID(), text: "修改", ...body });
+    await f.standing(["one"]);
     const state = () => f.request("/api/pa/events");
     await send({ mode: "new" });
     const draft = await f.wait(async () => (await state()).actions[0], "未建草稿");
@@ -468,7 +477,7 @@ for (const change of ["pause", "delete"])
         { kind: "project", projectId: "one", toolId: "codex", instruction: "手动来源" },
         201,
       );
-      reference = { taskId, assignmentId, allowTasks: true };
+      reference = { taskId, assignmentId };
       await f.wait(
         async () => (await f.request("/api/tasks/" + taskId)).assignments.find((x: any) => x.state === "succeeded"),
         "手动来源未交付",
@@ -508,7 +517,8 @@ test("主动跟进沿用总结、跨重启保留处理记录，过期补测及�
   const { recipient } = await read();
   const post = (body: object, status = 200) =>
     f.request("/api/pa/inputs", { recipient, requestId: randomUUID(), ...body }, status);
-  await post({ mode: "auto", text: instruction, projectIds: ["one"] });
+  await f.standing(["one"]);
+  await post({ mode: "auto", text: instruction });
   const draft = await f.wait(async () => (await read()).actions[0], "未生成草稿");
   const result = await f.request(`/api/pa/actions/${draft.id}/decision`, {
     recipient, requestId: randomUUID(), decision: "confirm", revision: draft.revision, digest: draft.digest,

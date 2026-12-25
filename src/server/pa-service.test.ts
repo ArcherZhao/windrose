@@ -96,6 +96,7 @@ test("撤回原始来源使转述、预览和未执行派发失效，回执不�
   const receipt = pa.command("revoke", a.grantId, { version: 1, recipient: pa.recipient, requestId: randomUUID() });
   assert.deepEqual(new Set(receipt.body.affectedMandateIds), new Set([a.id, b.id, c.id]));
   assert.equal(receipt.body.acceptedAssignments[0].assignmentId, result.assignmentId);
+  assert.equal(receipt.body.acceptedAssignments[0].state, "queued");
   assert.doesNotMatch(JSON.stringify(receipt.body), /检查报告/);
   assert.throws(() => pa.validateAssignment(String(result.assignmentId), c.actionId));
   assert.throws(() => b.confirm());
@@ -104,7 +105,7 @@ test("撤回原始来源使转述、预览和未执行派发失效，回执不�
   assert.equal(pa.all("SELECT * FROM assignments").length, 1);
 });
 
-test("结算后仅提取同派发可核验父会话，反馈重复不重发，删除原任务清除派生内容", (t) => {
+test("结算后仅提取同派发可核验父会话，反馈重复不重发，删除原任务后对话保留、读取说明已删除", (t) => {
   const { pa, draft } = setup(t);
   const a = draft();
   const { assignmentId, taskId, grantId } = a.confirm().body as Record<string, string>;
@@ -134,10 +135,12 @@ test("结算后仅提取同派发可核验父会话，反馈重复不重发，�
   assert.equal(resultPage(delivery(pa, grantId, a.scope), "followup").text, "测试失败");
   pa.run("UPDATE assignment_sessions SET session_id=NULL");
   assert.equal(delivery(pa, grantId, a.scope).content.followup, undefined);
+  // Deleting the task keeps the conversation; later reads explain it is gone.
   pa.run("UPDATE tasks SET lifecycle='deleted' WHERE id=?", taskId);
-  assert.equal(pa.valid(a.scope), false);
+  assert.equal(pa.valid(a.scope), true);
   assert.throws(() => delivery(pa, grantId, a.scope));
-  assert.equal(JSON.stringify(pa.view()).includes("检查报告"), false);
+  const link = pa.view().mandates.find((m: any) => m.id === a.id)!.links.find((l: any) => l.taskId === taskId);
+  assert.deepEqual([link.taskDeleted, link.phase, link.taskTitle], [true, "stopped", undefined]);
 });
 
 test("输入恢复沿用截止时间和已扣预算，修订先作废旧提案", (t) => {

@@ -61,7 +61,9 @@ export function delivery(records: PaRecords, grant: string, scope: string) {
     grant,
     scope,
   );
-  check(row, "派发或授权已失效");
+  check(row, records.get(`SELECT 1 FROM pa_task_links l JOIN tasks t ON t.id=l.taskId
+    WHERE l.grantId=? AND l.scope=? AND t.lifecycle='deleted'`, grant, scope)
+    ? "原任务已删除，无法再读取这次派发" : "派发或授权已失效");
   const feedback = JSON.parse(row.feedback ?? "{}") ?? {};
   const parents =
     row.root && Array.isArray(feedback.subagents)
