@@ -45,6 +45,7 @@ test("任务页提示条：确认后按建议移动并重置到来源任务，�
   await expect(moveItem.getByRole("link", { name: "查看" })).toHaveAttribute("href", new RegExp(targetId));
   await moveItem.getByRole("button", { name: "确认" }).click();
   await expect(notice(page, /已按 PA 建议将会话/)).toBeVisible();
+  await expect(notice(page, /已按 PA 建议将会话/).getByRole("link", { name: "前往" })).toHaveAttribute("href", new RegExp(targetId));
   await expect(banner(page)).toHaveCount(0);
   await expect(page.locator(`#assignment-${second}`)).toHaveCount(0);
   expect((await taskAssignments(origin, request, targetId)).map((item: { assignmentId: string }) => item.assignmentId)).toContain(second);
@@ -63,8 +64,9 @@ test("任务页提示条：确认后按建议移动并重置到来源任务，�
 
 test("项目菜单「让 PA 整理此项目」立即整理并列出建议，可在列表中确认；关闭的提示条不再显示", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const { sourceId, mergeId, targetId } = await seed(origin, request);
-  await page.goto(`${origin}/?task=${sourceId}`);
+  const { mergeId, targetId } = await seed(origin, request);
+  // Opened on the merge target: the confirmation notice has nowhere else to go.
+  await page.goto(`${origin}/?task=${targetId}`);
   await expect(banner(page)).toHaveCount(0);
   const heading = page.getByRole("complementary", { name: "任务侧栏" }).locator(".group-heading", { hasText: "浏览器测试项目" });
   await heading.click({ button: "right" });
@@ -75,6 +77,8 @@ test("项目菜单「让 PA 整理此项目」立即整理并列出建议，可�
   const merge = list.getByRole("listitem").filter({ hasText: "并入任务" });
   await merge.getByRole("button", { name: "确认" }).click();
   await expect(list.getByRole("listitem")).toHaveCount(1);
+  await expect(notice(page, /已按 PA 建议将任务/)).toBeVisible();
+  await expect(notice(page, /已按 PA 建议将任务/).getByRole("link", { name: "前往" })).toHaveCount(0);
   await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${mergeId}`)).json()).lifecycle).toBe("archived");
   expect(await taskAssignments(origin, request, targetId)).toHaveLength(2);
   await dialog.getByRole("button", { name: "关闭" }).click();
@@ -88,7 +92,7 @@ test("项目菜单「让 PA 整理此项目」立即整理并列出建议，可�
   await item.getByRole("button", { name: "关闭此建议" }).click();
   await expect(banner(page)).toHaveCount(0);
   await page.reload();
-  await expect(page.getByRole("tablist", { name: "任务会话" })).toBeVisible();
+  await expect(page.getByRole("region", { name: "派发记录" })).toBeVisible();
   await expect(banner(page)).toHaveCount(0);
   expect(await pending(origin, request)).toHaveLength(1);
 });

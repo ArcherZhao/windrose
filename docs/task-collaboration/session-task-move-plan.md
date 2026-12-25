@@ -162,6 +162,8 @@ target: { taskId } | { new: { title? } }
 
 - **存储：** 表 `pa_organize_proposals(id, project_id, payload, task_versions, status, created_at, decided_at)`。ID 取内容哈希，相同的建议只写一次，被拒绝后也不会再写入。
 - **失效：** 任一相关任务的版本变化后，建议显示为过期，不能确认，可以拒绝。重新扫描得出同一建议时，未决定的建议换成新版本，已拒绝或已确认的不再写入。
+- **身份：** 移到新任务的建议不按模型写的标题区分；拒绝「X 并入 Y」也挡住「Y 并入 X」。模型作答期间相关任务有变化的建议不保存。
+- **失败重试：** 模型输出无效（截断或不是 JSON）按完成一次扫描记录，等任务变化或到间隔再试；连接等传输失败从 5 分钟起指数退避，不超过扫描间隔。
 - **扫描水位：** 每个项目记录上次扫描时各任务的版本摘要（`pa_organize_scans`），没有变化时自动扫描和手动整理都不调用模型。
 - **接口：** 只在本机提供，与其他 PA 接口一样不经远程转发：`GET /api/pa/organize/proposals?projectId=|taskId=`、`POST /api/pa/organize/run`、`POST /api/pa/organize/proposals/:id/decide`。
 - **展示：** 在相关任务页顶部显示一条可关闭的提示（只在本标签页隐藏，不改变建议状态）。项目菜单的「让 PA 整理此项目」立即整理该项目，然后在小列表中列出它的全部待处理建议。PA 页面正在另一分支重做，本期不改 `personal-agent.jsx`，待重做合入后再决定是否在 PA 页面汇总。

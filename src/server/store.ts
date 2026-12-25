@@ -934,7 +934,9 @@ export class Store {
       const groups = new Map<string, SegmentRow[]>();
       for (const row of rows) {
         const key = segmentOf.get(row.id)!;
-        groups.set(key, [...groups.get(key) ?? [], row]);
+        const group = groups.get(key);
+        if (group) group.push(row);
+        else groups.set(key, [row]);
       }
       const segments = [...groups].map(([key, members]) => {
         const turns = members.filter(row => !row.reviewSourceId);

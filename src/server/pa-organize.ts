@@ -1,11 +1,13 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { PaConfig } from "../pa/config.ts";
-import { buildOrganizeBatch, requestOrganize, validateOrganize, type OrganizeSuggestion, type OrganizeTask } from "../pa/organize.ts";
+import { buildOrganizeBatch, OrganizeOutputError, requestOrganize, validateOrganize, type OrganizeSuggestion,
+  type OrganizeTask } from "../pa/organize.ts";
 import { digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
 import { RequestError } from "./request-error.ts";
 
 const lookback = 14 * 24 * 60 * 60_000;
+/** First retry after a transport failure; doubles per failure up to the scan interval. */
 const failureBackoff = 5 * 60_000;
 
 type Row = { id: string; project_id: string; payload: string; task_versions: string; status: string; created_at: string; decided_at: string | null };
@@ -42,15 +44,17 @@ export class PaOrganizer {
   private readonly request: (material: unknown, signal: AbortSignal) => Promise<unknown>;
   private readonly onError: (error: unknown) => void;
   private readonly abort = new AbortController();
-  private readonly retryAt = new Map<string, number>();
+  private readonly now: () => number;
+  private readonly retries = new Map<string, { at: number; failures: number }>();
   private running?: Promise<unknown>;
   private timer?: ReturnType<typeof setInterval>;
 
   constructor(options: {
     db: DatabaseSync; config: PaConfig; ready: () => boolean; isIdle: () => boolean;
     candidates: PaOrganizer["candidates"]; taskState: PaOrganizer["taskState"]; move: PaOrganizer["move"];
-    request?: PaOrganizer["request"]; onError: (error: unknown) => void;
+    request?: PaOrganizer["request"]; onError: (error: unknown) => void; now?: () => number;
   }) {
+    this.now = options.now ?? Date.now;
     this.db = options.db;
     this.config = options.config;
     this.ready = options.ready;
@@ -86,14 +90,19 @@ export class PaOrganizer {
   }
 
   wake() {
-    if (this.running || this.abort.signal.aborted || !this.isIdle()) return;
-    const now = Date.now();
-    const interval = this.config.organize.intervalMinutes * 60_000;
-    const due = this.projectIds().find(id => {
-      const scannedAt = Date.parse(this.scan(id)?.scanned_at ?? "");
-      return now >= (this.retryAt.get(id) ?? 0) && !(now - scannedAt < interval);
-    });
-    if (due) void this.run(due).catch(error => this.onError(error));
+    if (this.running || this.abort.signal.aborted) return;
+    try {
+      if (!this.isIdle()) return;
+      const now = this.now();
+      const interval = this.config.organize.intervalMinutes * 60_000;
+      const due = this.projectIds().find(id => {
+        const scannedAt = Date.parse(this.scan(id)?.scanned_at ?? "");
+        return now >= (this.retries.get(id)?.at ?? 0) && !(now - scannedAt < interval);
+      });
+      if (due) void this.run(due).catch(error => { if (!this.abort.signal.aborted) this.onError(error); });
+    } catch (error) {
+      this.onError(error);
+    }
   }
 
   /** Manual run from the project menu. Waits for a scan already in progress. */
@@ -112,28 +121,44 @@ export class PaOrganizer {
   }
 
   private run(projectId: string): Promise<{ status: "unchanged" | "empty" | "done"; created: number }> {
+    let watermark: string | undefined;
+    const record = () => {
+      this.db.prepare(`INSERT INTO pa_organize_scans (project_id, watermark, scanned_at) VALUES (?, ?, ?)
+        ON CONFLICT(project_id) DO UPDATE SET watermark = excluded.watermark, scanned_at = excluded.scanned_at`)
+        .run(projectId, watermark!, new Date(this.now()).toISOString());
+      this.retries.delete(projectId);
+    };
     const work = (async () => {
       try {
-        const candidates = this.candidates(projectId, new Date(Date.now() - lookback).toISOString());
-        const watermark = digest(candidates.map(task => [task.taskId, task.version]).sort());
-        const record = (created: number, status: "unchanged" | "empty" | "done") => {
-          this.db.prepare(`INSERT INTO pa_organize_scans (project_id, watermark, scanned_at) VALUES (?, ?, ?)
-            ON CONFLICT(project_id) DO UPDATE SET watermark = excluded.watermark, scanned_at = excluded.scanned_at`)
-            .run(projectId, watermark, new Date().toISOString());
-          this.retryAt.delete(projectId);
-          return { status, created };
-        };
+        const candidates = this.candidates(projectId, new Date(this.now() - lookback).toISOString());
+        watermark = digest(candidates.map(task => [task.taskId, task.version]).sort());
         // No task version changed since the last scan: nothing new to send.
-        if (this.scan(projectId)?.watermark === watermark) return record(0, "unchanged");
+        if (this.scan(projectId)?.watermark === watermark) {
+          record();
+          return { status: "unchanged" as const, created: 0 };
+        }
         const batch = buildOrganizeBatch(candidates);
-        if (!batch.sessionCount) return record(0, "empty");
+        if (!batch.sessionCount) {
+          record();
+          return { status: "empty" as const, created: 0 };
+        }
         const response = await this.request(batch.material, this.abort.signal);
         this.abort.signal.throwIfAborted();
         const suggestions = validateOrganize(response, batch);
-        const created = writeTransaction(this.db, () => suggestions.filter(item => this.save(projectId, item)).length);
-        return record(created, "done");
+        const created = writeTransaction(this.db, () => {
+          record();
+          return suggestions.filter(item => this.current(item) && this.save(projectId, item)).length;
+        });
+        return { status: "done" as const, created };
       } catch (error) {
-        this.retryAt.set(projectId, Date.now() + failureBackoff);
+        if (this.abort.signal.aborted) throw error;
+        // Unusable output for this material waits for a change or the interval, like a finished scan.
+        if (error instanceof OrganizeOutputError && watermark) record();
+        else {
+          const failures = (this.retries.get(projectId)?.failures ?? 0) + 1;
+          const delay = Math.min(failureBackoff * 2 ** (failures - 1), this.config.organize.intervalMinutes * 60_000);
+          this.retries.set(projectId, { at: this.now() + delay, failures });
+        }
         throw error;
       }
     })();
@@ -142,12 +167,25 @@ export class PaOrganizer {
     return work;
   }
 
+  /** Tasks may have changed while the model answered. Such a suggestion would only be saved expired. */
+  private current(suggestion: OrganizeSuggestion) {
+    return Object.entries(suggestion.taskVersions).every(([id, version]) => {
+      const state = this.taskState(id);
+      return state?.active && state.version === version;
+    });
+  }
+
   /** Same suggestion, same ID. A decided suggestion is never written again; an undecided one takes the new versions. */
   private save(projectId: string, suggestion: OrganizeSuggestion) {
     const { reason: _reason, taskVersions, ...action } = suggestion;
+    // The model writes the new task's title, so it is not part of the identity.
     const identity = action.kind === "merge" ? { kind: action.kind, fromTaskId: action.fromTaskId, toTaskId: action.toTaskId }
-      : { kind: action.kind, sourceTaskId: action.sourceTaskId, sessionKeys: action.sessionKeys, target: action.target };
+      : { kind: action.kind, sourceTaskId: action.sourceTaskId, sessionKeys: action.sessionKeys,
+        target: "taskId" in action.target ? action.target : { new: true } };
     const id = digest([projectId, identity]);
+    // Rejecting "merge X into Y" also answers "merge Y into X".
+    if (action.kind === "merge" && this.db.prepare("SELECT 1 FROM pa_organize_proposals WHERE id = ? AND status = 'rejected'")
+      .get(digest([projectId, { kind: "merge", fromTaskId: action.toTaskId, toTaskId: action.fromTaskId }]))) return false;
     const result = this.db.prepare(`INSERT INTO pa_organize_proposals (id, project_id, payload, task_versions, status, created_at)
       VALUES (?, ?, ?, ?, 'pending', ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload,
         task_versions = excluded.task_versions, created_at = excluded.created_at

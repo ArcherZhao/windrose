@@ -6,8 +6,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { readPaConfig } from "../pa/config.ts";
 import { createApp } from "./main.ts";
-import { PaOrganizer, type OrganizeMove } from "./pa-organize.ts";
-import { writeTransaction } from "./storage/sqlite.ts";
+import { OrganizeOutputError } from "../pa/organize.ts";
+import { PaOrganizer } from "./pa-organize.ts";
 import { Store } from "./store.ts";
 
 const scope = "scope";
@@ -25,25 +25,14 @@ function seed(store: Store) {
   return { a: a1.taskId, b: b1.taskId, a2: a2.assignmentId, keyA2: JSON.stringify(["codex", "a2"]) };
 }
 
-function moveVia(store: Store) {
-  return (move: OrganizeMove, settle: () => void) => {
-    const { requestId, sourceTaskId, merge, sessionKeys, target, expectedTaskVersion } = move;
-    const route = `/api/tasks/${sourceTaskId}/${merge ? "merge" : "sessions/move"}`;
-    return store.command("owner", requestId, route, { ...(sessionKeys ? { sessionKeys } : {}), target, expectedTaskVersion }, () => {
-      const body = store.moveSessions(sourceTaskId, sessionKeys ?? "all", target, expectedTaskVersion);
-      settle();
-      return { status: 200, body };
-    }).body;
-  };
-}
-
-function organizer(store: Store, respond: (material: Material) => unknown, options: { projectIds?: string[]; ready?: boolean } = {}) {
+type Options = { projectIds?: string[]; ready?: boolean; idle?: () => boolean; now?: () => number; onError?: (error: unknown) => void };
+function organizer(store: Store, respond: (material: Material, signal: AbortSignal) => unknown, options: Options = {}) {
   const requests: Material[] = [];
   const instance = new PaOrganizer({
     db: store.memoryWriteDatabase(),
     config: readPaConfig({ enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "local",
       organize: { enabled: true, projectIds: options.projectIds ?? ["project"] } }),
-    ready: () => options.ready ?? true, isIdle: () => true,
+    ready: () => options.ready ?? true, isIdle: options.idle ?? (() => true), now: options.now,
     candidates: (projectId, since) => store.organizeCandidates(projectId, since),
     taskState: taskId => {
       try {
@@ -51,12 +40,13 @@ function organizer(store: Store, respond: (material: Material) => unknown, optio
         return { version: store.resumeVersion(taskId), title: task.title, objective: task.objective, active: task.lifecycle === "active" };
       } catch { return undefined; }
     },
-    move: moveVia(store),
-    request: async material => {
+    // Confirmation runs main.ts's move command; it is covered by the HTTP test below.
+    move: () => { throw new Error("确认在接口测试中覆盖"); },
+    request: async (material, signal) => {
       requests.push(material as Material);
-      return respond(material as Material);
+      return respond(material as Material, signal);
     },
-    onError: error => { throw error; },
+    onError: options.onError ?? (error => { throw error; }),
   });
   return { instance, requests };
 }
@@ -160,41 +150,146 @@ test("带 PA 关联或进行中的会话不进入材料；过期建议不能确�
   assert.equal(db.prepare("SELECT status FROM pa_organize_proposals WHERE id = ?").get(proposal.id)?.status, "rejected");
 });
 
-test("确认建议与手动移动结果一致，重放同一回执", async t => {
-  const manualStore = new Store(":memory:");
+test("拒绝的新任务建议换了标题也不再出现；拒绝合并 X→Y 也挡住 Y→X；等待模型期间变化的任务不保存建议", async t => {
   const store = new Store(":memory:");
-  t.after(() => { manualStore.close(); store.close(); });
-  const manual = seed(manualStore);
-  const manualReceipt = manualStore.moveSessions(manual.a, [manual.keyA2],
-    { taskId: manual.b, expectedTaskVersion: manualStore.resumeVersion(manual.b) }, manualStore.resumeVersion(manual.a));
-
+  t.after(() => store.close());
   const s = seed(store);
-  const { instance } = organizer(store, moveA2ToB);
-  await instance.runNow("project");
-  const [proposal] = instance.list({ projectId: "project" });
-  const confirmed = instance.decide(proposal.id, "confirm");
-  const shape = (target: Store, ids: { a: string; b: string }, receipt: Record<string, unknown>) => ({
-    source: target.taskDetail(ids.a).assignments.map(item => item.instruction),
-    target: target.taskDetail(ids.b).assignments.map(item => item.instruction),
-    receipt: { ...receipt, taskId: receipt.taskId === ids.a, targetTaskId: receipt.targetTaskId === ids.b,
-      assignmentIds: (receipt.assignmentIds as string[]).length },
+  const db = store.memoryWriteDatabase();
+  let title = "拆出 A 会话二";
+  let merge: "ab" | "ba" = "ab";
+  const { instance } = organizer(store, material => {
+    const a = taskRef(material, "A 会话一");
+    const b = taskRef(material, "B 会话");
+    return { suggestions: [
+      { kind: "move", sessions: [refs(material, "A 会话二")], target: { new: { title } }, reason: "另一件事" },
+      { kind: "merge", fromTaskId: merge === "ab" ? a : b, toTaskId: merge === "ab" ? b : a, reason: "同一件事" },
+    ] };
   });
-  assert.deepEqual(shape(store, s, confirmed.receipt), shape(manualStore, manual, manualReceipt));
-  assert.deepEqual(instance.decide(proposal.id, "confirm"), confirmed);
+  await instance.runNow("project");
+  for (const proposal of instance.list({ projectId: "project" })) instance.decide(proposal.id, "reject");
+  title = "换个标题";
+  merge = "ba";
+  db.prepare("DELETE FROM pa_organize_scans").run();
+  assert.deepEqual(await instance.runNow("project"), { status: "done", created: 0 });
   assert.deepEqual(instance.list({ projectId: "project" }), []);
-  const receipt = store.receipt("owner", `pa-organize:${proposal.id}`);
-  assert.deepEqual(receipt?.body, confirmed.receipt);
-  assert.throws(() => instance.decide(proposal.id, "reject"), { errorCode: "PA_ORGANIZE_DECIDED" });
 
-  // A merge suggestion archives the source like the merge command.
-  writeTransaction(store.memoryWriteDatabase(), () => store.memoryWriteDatabase().prepare("DELETE FROM pa_organize_scans").run());
-  const merge = organizer(store, material => ({ suggestions: [{ kind: "merge",
-    fromTaskId: taskRef(material, "A 会话一"), toTaskId: taskRef(material, "B 会话"), reason: "同一件事" }] }));
-  await merge.instance.runNow("project");
-  const [mergeProposal] = merge.instance.list({ projectId: "project" });
-  assert.equal(mergeProposal.kind, "merge");
-  assert.equal(merge.instance.decide(mergeProposal.id, "confirm").receipt.archived, true);
-  assert.equal(store.task(s.a).lifecycle, "archived");
+  // Task B changes while the model answers: the suggestion would be born expired.
+  const racing = organizer(store, material => {
+    const turn = store.enqueue(s.b, "codex", "B 新一轮", null);
+    store.succeed(turn.assignmentId, "B2", { id: "b2", scope });
+    return moveA2ToB(material);
+  });
+  db.prepare("DELETE FROM pa_organize_scans").run();
+  assert.deepEqual(await racing.instance.runNow("project"), { status: "done", created: 0 });
+  assert.deepEqual(racing.instance.list({ projectId: "project" }), []);
+});
+
+test("自动扫描：只在空闲且到间隔时运行；传输失败按指数退避且不超过间隔；输出无效等到变化或间隔", async t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const s = seed(store);
+  let clock = Date.parse("2026-12-01T00:00:00.000Z");
+  let idle = false;
+  let mode: "ok" | "transport" | "output" = "ok";
+  const errors: unknown[] = [];
+  const { instance, requests } = organizer(store, material => {
+    if (mode === "transport") throw new Error("连接失败");
+    if (mode === "output") throw new OrganizeOutputError("PA 整理未返回有效 JSON");
+    return moveA2ToB(material);
+  }, { idle: () => idle, now: () => clock, onError: error => errors.push(error) });
+  const tick = async (minutes: number) => {
+    clock += minutes * 60_000;
+    instance.wake();
+    await delay(5);
+  };
+  const touch = (name: string) => {
+    const turn = store.enqueue(s.b, "codex", name, null);
+    store.succeed(turn.assignmentId, name, { id: name, scope });
+  };
+
+  await tick(0);
+  assert.equal(requests.length, 0);
+  idle = true;
+  await tick(0);
+  assert.equal(requests.length, 1);
+  touch("b-2");
+  await tick(29);
+  assert.equal(requests.length, 1);
+  mode = "transport";
+  await tick(1);
+  assert.equal(requests.length, 2);
+  await tick(4);
+  assert.equal(requests.length, 2);
+  await tick(1);
+  assert.equal(requests.length, 3);
+  await tick(9);
+  assert.equal(requests.length, 3);
+  await tick(1);
+  assert.equal(requests.length, 4);
+  await tick(19);
+  assert.equal(requests.length, 4);
+  await tick(1);
+  assert.equal(requests.length, 5);
+  // Capped at the 30-minute interval.
+  await tick(29);
+  assert.equal(requests.length, 5);
+  await tick(1);
+  assert.equal(requests.length, 6);
+  assert.equal(errors.length, 5);
+
+  mode = "output";
+  await tick(30);
+  assert.equal(requests.length, 7);
+  await tick(30);
+  assert.equal(requests.length, 7, "材料未变时不再请求");
+  touch("b-3");
+  await tick(29);
+  assert.equal(requests.length, 7);
+  await tick(1);
+  assert.equal(requests.length, 8);
+});
+
+test("关闭时中止进行中的扫描；手动整理等待自动扫描结束后再判断", async t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  seed(store);
+  const release = Promise.withResolvers<void>();
+  const errors: unknown[] = [];
+  const { instance, requests } = organizer(store, async (material, signal) => {
+    await Promise.race([release.promise, new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))]);
+    return moveA2ToB(material);
+  }, { onError: error => errors.push(error) });
+  instance.wake();
+  const manual = instance.runNow("project");
+  await delay(5);
+  assert.equal(requests.length, 1);
+  release.resolve();
+  assert.deepEqual(await manual, { status: "unchanged", created: 0 });
+  assert.equal(requests.length, 1);
+  assert.equal(instance.list({ projectId: "project" }).length, 1);
+
+  const closing = new Store(":memory:");
+  t.after(() => closing.close());
+  seed(closing);
+  const pending = organizer(closing, (_material, signal) => new Promise((_, reject) =>
+    signal.addEventListener("abort", () => reject(signal.reason))), { onError: error => errors.push(error) });
+  pending.instance.wake();
+  await delay(5);
+  assert.equal(pending.requests.length, 1);
+  await pending.instance.close();
+  assert.deepEqual(pending.instance.list({ projectId: "project" }), []);
+  assert.equal(closing.memoryWriteDatabase().prepare("SELECT count(*) AS count FROM pa_organize_scans").get()?.count, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("唤醒时读取状态出错交给 onError", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const errors: unknown[] = [];
+  const { instance } = organizer(store, () => ({ suggestions: [] }),
+    { idle: () => { throw new Error("读取失败"); }, onError: error => errors.push(error) });
+  instance.wake();
+  assert.equal(errors.length, 1);
 });
 
 async function service(t: TestContext) {
@@ -204,6 +299,7 @@ async function service(t: TestContext) {
   process.env[key] = "test";
   t.after(() => { delete process.env[key]; });
   const materials: Material[] = [];
+  const responder = { respond: moveA2ToB as (material: Material) => unknown };
   const app = createApp({
     port: 0, timeoutMs: 2000, databasePath: join(directory, "service.sqlite"),
     projects: [{ id: "test", name: "Test", cwd: directory }, { id: "unlisted", name: "Unlisted", cwd: directory }],
@@ -214,18 +310,18 @@ async function service(t: TestContext) {
     execute: async (_tool, options) => ({ text: "交付", sessionId: options.prompt }),
     paOrganizeRequest: async material => {
       materials.push(material as Material);
-      return moveA2ToB(material as Material);
+      return responder.respond(material as Material);
     },
   });
   const host = await app.listen({ host: "127.0.0.1", port: 0 });
   t.after(() => app.close());
   const post = (path: string, input: object, key?: string) => fetch(host + path, { method: "POST",
     headers: { "Content-Type": "application/json", ...(key ? { "Idempotency-Key": key } : {}) }, body: JSON.stringify(input) });
-  return { host, post, materials };
+  return { host, post, materials, responder };
 }
 
-test("整理接口：仅本机、按项目运行、确认后两边更新", async t => {
-  const { host, post, materials } = await service(t);
+test("整理接口：仅本机、按项目运行；确认与手动移动结果一致、重放同一回执；合并建议归档来源", async t => {
+  const { host, post, materials, responder } = await service(t);
   const settledTask = async (taskId: string, count: number) => {
     for (let attempt = 0; attempt < 80; attempt++) {
       const detail = await (await fetch(`${host}/api/tasks/${taskId}`)).json();
@@ -261,4 +357,31 @@ test("整理接口：仅本机、按项目运行、确认后两边更新", async
   assert.deepEqual(target.assignments.map((item: { instruction: string }) => item.instruction).sort(), ["A 会话二", "B 会话"]);
   const replay = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`, { decision: "confirm" });
   assert.deepEqual((await replay.json()).receipt, receipt);
+  const commandReceipt = await (await fetch(`${host}/api/commands/${encodeURIComponent(`pa-organize:${run.proposals[0].id}`)}`)).json();
+  assert.deepEqual(commandReceipt, receipt);
+
+  // The same move done by hand gives the same result.
+  const c = await (await post("/api/tasks", { projectId: "test", toolId: "one", instruction: "C 会话一" }, "c")).json();
+  await settledTask(c.taskId, 1);
+  await post(`/api/tasks/${c.taskId}/assignments`, { toolId: "one", instruction: "C 会话二", sourceResultId: null }, "c2");
+  const source = await settledTask(c.taskId, 2);
+  const d = await (await post("/api/tasks", { projectId: "test", toolId: "one", instruction: "D 会话" }, "d")).json();
+  const destination = await settledTask(d.taskId, 1);
+  const manual = await (await post(`/api/tasks/${c.taskId}/sessions/move`, { sessionKeys: [source.assignments[1].conversationKey],
+    target: { taskId: d.taskId, expectedTaskVersion: destination.resumeVersion }, expectedTaskVersion: source.resumeVersion }, "manual")).json();
+  const shape = async (receiptBody: Record<string, unknown>, from: string, to: string) => ({
+    receipt: { ...receiptBody, taskId: receiptBody.taskId === from, targetTaskId: receiptBody.targetTaskId === to,
+      assignmentIds: (receiptBody.assignmentIds as string[]).length },
+    source: (await (await fetch(`${host}/api/tasks/${from}`)).json()).assignments.length,
+    target: (await (await fetch(`${host}/api/tasks/${to}`)).json()).assignments.length,
+  });
+  assert.deepEqual(await shape(receipt, a.taskId, b.taskId), await shape(manual, c.taskId, d.taskId));
+
+  responder.respond = material => ({ suggestions: [{ kind: "merge", fromTaskId: taskRef(material, "C 会话一"),
+    toTaskId: taskRef(material, "D 会话"), reason: "同一件事" }] });
+  const merge = await (await post("/api/pa/organize/run", { projectId: "test" })).json();
+  assert.equal(merge.proposals[0].kind, "merge");
+  const merged = await (await post(`/api/pa/organize/proposals/${merge.proposals[0].id}/decide`, { decision: "confirm" })).json();
+  assert.equal(merged.receipt.archived, true);
+  assert.equal((await (await fetch(`${host}/api/tasks/${c.taskId}`)).json()).lifecycle, "archived");
 });
