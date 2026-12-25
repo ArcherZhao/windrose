@@ -38,7 +38,7 @@ export function overviewRowMenu({ workstation, item, statusPending, taskTitle, a
       title: taskTitle, savedTitle: item.title ?? null, disabled: archiveBusy,
       save: (title, expectedTitle) => taskMenu.rename(workstation, item, archiveUuid, title, expectedTitle),
     } : undefined,
-    merge: archiveUuid && !statusPending && !item.pinnedSummaryStale && taskMenu.canMerge?.(workstation.key)
+    merge: archiveUuid && !statusPending && !item.pinnedSummaryStale && (item.lifecycle ?? "active") === "active" && taskMenu.canMerge?.(workstation.key)
       ? { disabled: archiveBusy, run: () => taskMenu.merge(workstation, item) } : undefined,
     remove: archiveUuid ? { blocked, disabled: archiveBusy || blocked, run: () => taskMenu.remove(workstation, item, archiveUuid) } : undefined,
   };
