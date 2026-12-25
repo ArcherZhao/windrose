@@ -19,6 +19,7 @@ import { buildCollaboration, groupLatest } from "./collaboration.js";
 import { CollaborationRail, useCollaborationVisible } from "./collaboration.jsx";
 import { SessionTabs } from "./session-tabs.jsx";
 import { SessionMoveDialog } from "./session-move-dialog.jsx";
+import { OrganizeBanner, OrganizeDialog, organizeSummary } from "./pa-organize.jsx";
 import { sourceMoved, taskSegments } from "./session-move.js";
 import { TaskDrawer, useTaskReading } from "./task-reading.jsx";
 import { createBodyReader } from "./task-body-reader.js";
@@ -332,6 +333,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [dispatchNotice, setDispatchNotice] = useState(null);
   const [acceptance, setAcceptance] = useState(null);
   const [moveDialog, setMoveDialog] = useState(null);
+  const [organizeProject, setOrganizeProject] = useState(null);
+  const [organizeRefresh, setOrganizeRefresh] = useState(0);
   const [cancelMessage, setCancelMessage] = useState("");
   const [connectionError, setConnectionError] = useState(null);
   const [needsLogin, setNeedsLogin] = useState(false);
@@ -1321,6 +1324,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const receipt = await submit(path, { ...(merge ? {} : { sessionKeys }), target: apiTarget, expectedTaskVersion },
       merge ? "并入任务" : "移动会话");
     if (typeof receipt?.targetTaskId !== "string") return receipt?.message ? receipt : { message: "有请求正在提交或待核对，请稍后重试。" };
+    applyMoveReceipt(receipt, `${merge ? "已并入" : "已移到"}任务「${shortTitle(target.new ? target.title || "新任务" : target.title) || "已选任务"}」`);
+  }
+
+  // After any move (manual or a confirmed PA suggestion) the page stays on the source task.
+  function applyMoveReceipt(receipt, message) {
     // A send target among the moved turns goes back to the default. The draft text stays.
     if (receipt.taskId === currentTaskId.current) {
       const moved = new Set(receipt.assignmentIds);
@@ -1355,8 +1363,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         setSelectedAnchor("");
       }
     }
-    setAcceptance({ taskId: receipt.targetTaskId, url: documentUrl(), visit: getRouteVisit(), actionLabel: "前往",
-      message: `${merge ? "已并入" : "已移到"}任务「${shortTitle(target.new ? target.title || "新任务" : target.title) || "已选任务"}」` });
+    setAcceptance({ taskId: receipt.targetTaskId, url: documentUrl(), visit: getRouteVisit(), actionLabel: "前往", message });
+  }
+
+  function applyOrganizeReceipt(proposal, receipt) {
+    applyMoveReceipt(receipt, `已按 PA 建议${organizeSummary(proposal).replace(/^把/, "将")}`);
+    setOrganizeRefresh(value => value + 1);
+    setReload(value => value + 1);
   }
 
   // Changing where a cursor fork lands opens another draft; it starts with the current text.
@@ -1378,6 +1391,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   const canCompileContext = contextCapability(bootstrap);
   const canOpenPersonalAgent = !workstation.instanceId && (bootstrap?.personalAgent?.enabled === true || bootstrap?.personalAgent?.recoveryOnly === true);
+  const organizeProjectIds = !workstation.instanceId && Array.isArray(bootstrap?.personalAgent?.organizeProjectIds)
+    ? bootstrap.personalAgent.organizeProjectIds : [];
   const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
   const inboxCount = bootstrap?.memory?.inboxCount;
   const memoryAccess = {
@@ -1941,6 +1956,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         onDeleteTask={taskLifecycleAvailable ? entry => void deleteTask(entry) : undefined}
         onMergeTask={sessionMoveAvailable ? openMerge : undefined}
+        organizeProjectIds={organizeProjectIds} onOrganizeProject={setOrganizeProject}
         onRenameTask={bootstrap?.capabilities?.taskTitleEditing === true
           ? (entry, title, expectedTitle) => renameTask(entry.taskId, title, expectedTitle) : undefined}
         archiveBusy={disableForms}
@@ -2022,6 +2038,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                   reading.showLayer("graph", event.currentTarget)}>协作图</button>}
             </div>}
             {reading.missing && <div className="notice" role="status">原派发或结果已不可用，已停留在本任务。</div>}
+            {visible && task && !accessLost && organizeProjectIds.includes(task.projectId) &&
+              <OrganizeBanner api={api} taskId={task.taskId} version={task.version} refresh={organizeRefresh}
+                taskHref={taskLink} onFollowTask={(event, id) => followTaskLink(event, id)} onMoved={applyOrganizeReceipt} />}
             {visible && selectedApproval && (approvalScope.status === "invalid" || approvalScope.status === "ended" || currentTaskError?.missing) &&
               <div className="notice task-approval-reminder" role="status">
                 {approvalScope.status === "invalid" ? "审批链接无效或已失效。" : "链接中的审批请求已结束。"}
@@ -2123,6 +2142,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         historyQueue={historyQueue} workstationKey={workstation.storageKey("")} workstationUuid={bootstrap?.workstationUuid} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projects={projects} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
+      {organizeProject && visible && !accessLost && <OrganizeDialog api={api} projectId={organizeProject}
+        projectName={projectNames.get(organizeProject) ?? organizeProject} taskHref={taskLink}
+        onFollowTask={(event, id) => followTaskLink(event, id)} onMoved={applyOrganizeReceipt}
+        onClose={() => { setOrganizeProject(null); setOrganizeRefresh(value => value + 1); }} />}
       {moveDialog?.openedOn === taskId && visible && bootstrap && !accessLost && <SessionMoveDialog mode={moveDialog.mode}
         heading={moveDialog.mode === "merge" ? `将「${shortTitle(moveDialog.title) || "此任务"}」并入任务`
           : moveDialog.mode === "pick" ? "分叉到已有任务" : "移到任务"}

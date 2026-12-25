@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { PaOrganizer } from "../pa-organize.ts";
 import type { PersonalAgent } from "../pa-service.ts";
-import { body } from "../request-input.ts";
+import { body, text } from "../request-input.ts";
 import { RequestError } from "../request-error.ts";
 
 export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, local: (request: FastifyRequest) => void) {
@@ -53,4 +54,27 @@ export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, local:
       return reply.code(result.status).send(result.body);
     });
   }
+}
+
+export function registerPaOrganizeRoutes(app: FastifyInstance, organizer: PaOrganizer, local: (request: FastifyRequest) => void) {
+  app.get("/api/pa/organize/proposals", (request) => {
+    local(request);
+    const { projectId, taskId } = request.query as { projectId?: unknown; taskId?: unknown };
+    if ((projectId === undefined) === (taskId === undefined)) throw new RequestError(400, "请选择项目或任务");
+    return { proposals: organizer.list(taskId !== undefined ? { taskId: text(taskId, "任务 ID", 128) }
+      : { projectId: text(projectId, "项目 ID", 128) }) };
+  });
+  app.post("/api/pa/organize/run", async (request) => {
+    local(request);
+    const input = body(request);
+    const projectId = text(input.projectId, "项目 ID", 128);
+    const result = await organizer.runNow(projectId);
+    return { ...result, proposals: organizer.list({ projectId }) };
+  });
+  app.post<{ Params: { id: string } }>("/api/pa/organize/proposals/:id/decide", (request) => {
+    local(request);
+    const { decision } = body(request);
+    if (decision !== "confirm" && decision !== "reject") throw new RequestError(400, "无效的决定");
+    return organizer.decide(text(request.params.id, "建议 ID", 128), decision);
+  });
 }
