@@ -21,7 +21,7 @@ async function downloadHandoffMaterial(excerpt, sourceUrl) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, actionsRef, children }) {
+export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvidence, evidenceOpen, actionsRef, onMove, children }) {
   const [exportRange, setExportRange] = useState(null);
   const trigger = useRef(null);
   const movingToEvidence = useRef(false);
@@ -101,10 +101,14 @@ export function AssignmentMoreMenu({ result, sourceUrl, selectionFor, onOpenEvid
           onClick={() => void act("share", exportRange)}>分享选段</DropdownMenuItem>}
         <DropdownMenuSeparator />
       </>}
-      <DropdownMenuItem onClick={() => {
+      {onOpenEvidence && <DropdownMenuItem onClick={() => {
         movingToEvidence.current = !evidenceOpen;
         onOpenEvidence(trigger.current);
-      }}>交付核对</DropdownMenuItem>
+      }}>交付核对</DropdownMenuItem>}
+      {onMove && <>
+        {(result || onOpenEvidence) && <DropdownMenuSeparator />}
+        <DropdownMenuItem onClick={onMove}>将本会话移到任务…</DropdownMenuItem>
+      </>}
     </DropdownMenuContent>
   </DropdownMenu>;
 

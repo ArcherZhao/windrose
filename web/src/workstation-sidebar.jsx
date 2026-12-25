@@ -130,7 +130,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
-  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, onRenameTask, onDeleteTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
+  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, onRenameTask, onDeleteTask, onMergeTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const taskSearch = useSidebarTaskSearch();
   const { newTaskLink, taskLink, toolsLink, memoryLink, personalAgentLink } = workstation;
@@ -171,6 +171,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
           save: (nextTitle, expectedTitle) => onRenameTask(entry, nextTitle, expectedTitle) } : undefined,
         newTask: { label: `在「${project}」新建任务`,
           run: () => onNewTask(entry.projectId, entry.projectId === assistant?.id ? "assistant" : undefined) },
+        merge: onMergeTask && !stale ? { disabled: archiveBusy, run: () => onMergeTask(entry) } : undefined,
         remove: onDeleteTask && { blocked: !statusPending && entry.canArchive === false,
           disabled: archiveBusy || stale || (!statusPending && entry.canArchive === false), run: () => onDeleteTask(entry) },
       }}

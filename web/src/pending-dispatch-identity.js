@@ -1,6 +1,6 @@
 import { projectDraftKey } from "./dispatch-targets.js";
 import { externalHandoffDigestInput } from "../../src/handoff.ts";
-import { sameDraftInstruction } from "./composer-draft.js";
+import { forkTargetKey, sameDraftInstruction } from "./composer-draft.js";
 import { dispatchPath } from "./memory-client.js";
 import { canRestoreCommand } from "./pending-commands.js";
 
@@ -71,6 +71,8 @@ export function matchesDispatchContent(command, candidate, assignments = []) {
       !sameMaterial(command, input, dispatchIdentity?.materialDigest)) return false;
   if (original.sourceResultId) return true;
 
+  // A different target task is a different fork, even from the same point.
+  if (forkTargetKey(original.target) !== forkTargetKey(input.target)) return false;
   const originalSession = sessionFor(original, command.dispatchIdentity, assignments);
   const currentSession = sessionFor(input, dispatchIdentity, assignments);
   if (originalSession && currentSession) return originalSession === currentSession;

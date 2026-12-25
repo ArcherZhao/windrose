@@ -63,7 +63,7 @@ function TaskRowRename({ title, expectedTitle, save, onDone }) {
 }
 
 // `menu` adds actions beyond pin and archive: { href, rename: { title, savedTitle, save },
-// newTask: { label, run }, remove: { run, disabled, blocked } }.
+// newTask: { label, run }, merge: { run, disabled }, remove: { run, disabled, blocked } }.
 export function TaskListRow({ href, title, current, onNavigate, onArchive, canArchive, busy, open, onOpenChange,
   children, taskLink, pinId, pinned, onTogglePin, menu }) {
   const gesture = useRef(null);
@@ -92,6 +92,7 @@ export function TaskListRow({ href, title, current, onNavigate, onArchive, canAr
       pinned, onTogglePin,
       rename: menu?.rename && { disabled: menu.rename.disabled, run: () => setRenaming(true) },
       newTask: menu?.newTask,
+      merge: menu?.merge,
       archive: onArchive && { blocked: canArchive === false, disabled, run: onArchive },
       remove: menu?.remove,
     });

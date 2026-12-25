@@ -179,6 +179,7 @@ test("任务标题可独立保存、检索和核对原回执", async t => {
   const original = await detail();
   const bootstrap = await (await service.request("/api/bootstrap")).json();
   assert.equal(bootstrap.capabilities.taskTitleEditing, true);
+  assert.equal(bootstrap.capabilities.sessionMove, true);
   assert.equal(original.title, null);
 
   const titlePath = path + "/title";

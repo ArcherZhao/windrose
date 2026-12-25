@@ -17,7 +17,7 @@ export function dateRange(days) {
   };
 }
 
-function searchFailure(error, localRelay) {
+export function searchFailure(error, localRelay) {
   if (localRelay && (error.status === 401 || (!error.fromApi && [404, 429].includes(error.status)))) return error.message;
   if (error.status === 429) return "工作机仍在处理上一条检索，请稍后重试。";
   if (error.status === 401) return "登录已失效，请重新登录。";
@@ -35,12 +35,13 @@ function Filter({ label, value, onChange, children }) {
   </label>;
 }
 
-function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onNavigate }) {
+// `action` replaces the link, for lists that pick a task instead of opening it.
+export function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onNavigate, action, selected }) {
   const { hit, taskId } = item;
   const anchor = hit?.kind === "result" ? `result-${hit.resultId}` : hit?.assignmentId && hit.kind !== "title" ? `assignment-${hit.assignmentId}` : "";
   const label = hit?.kind === "result" ? "查看所在结果" : anchor ? "查看所在派发" : "打开任务";
   const state = item.latestCancelledAt ? "cancelled" : item.latestState;
-  return <li className="task-history-item">
+  return <li className="task-history-item" data-selected={selected ? "" : undefined}>
     <strong>{taskDisplayTitle(item)}</strong>
     <p className="muted">
       {projectNames.get(item.projectId) ?? item.projectId} · <time dateTime={item.createdAt}>
@@ -52,7 +53,7 @@ function HistoryItem({ item, projectNames, toolNames, statusNames, taskHref, onN
       <p className="muted">{toolNames.get(hit.toolId) ?? hit.toolId} · 第 {hit.turn} 次派发 · {hitLabels[hit.kind]}</p>
       <p className="task-history-excerpt">{hit.leading && "…"}{hit.before}<mark>{hit.match}</mark>{hit.after}{hit.trailing && "…"}</p>
     </>}
-    <a href={taskHref(taskId, anchor)} onClick={event => onNavigate(event, taskId, anchor)}>{label}</a>
+    {action ?? <a href={taskHref(taskId, anchor)} onClick={event => onNavigate(event, taskId, anchor)}>{label}</a>}
   </li>;
 }
 

@@ -55,7 +55,7 @@ export function deleteTaskPrompt(title, archived) {
 }
 
 // One list of task actions for both the row's "⋯" menu and its context menu.
-export function taskRowGroups({ open, openInNewTab, copyLink, pinned, onTogglePin, rename, newTask, archive, remove }) {
+export function taskRowGroups({ open, openInNewTab, copyLink, pinned, onTogglePin, rename, newTask, merge, archive, remove }) {
   return compactGroups([
     [
       open && { key: "open", label: "打开", onSelect: open },
@@ -66,6 +66,7 @@ export function taskRowGroups({ open, openInNewTab, copyLink, pinned, onTogglePi
       onTogglePin && { key: "pin", label: pinned ? "取消置顶" : "置顶", onSelect: onTogglePin },
       rename && { key: "rename", label: "重命名", disabled: rename.disabled, onSelect: rename.run },
       newTask && { key: "new-task", label: newTask.label, onSelect: newTask.run },
+      merge && { key: "merge", label: "并入任务…", disabled: merge.disabled, onSelect: merge.run },
     ],
     [
       archive && { key: "archive", label: archive.blocked ? "归档（有待处理项）" : "归档",

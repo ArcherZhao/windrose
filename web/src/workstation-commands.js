@@ -1,7 +1,7 @@
 import { sameTargetKind } from "./dispatch-targets.js";
 import { externalRequestDigest } from "./pending-dispatch-identity.js";
 import { dismissToast, notifyError, notifyStatus } from "./components/ui/toast.jsx";
-import { setDraft } from "./composer-draft.js";
+import { forkTargetKey, forkTargetSource, setDraft } from "./composer-draft.js";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
 import { composerSettingsMediaType, instructionPartsMediaType } from "../../src/instruction-parts.ts";
 import { contextCapability, contextReplay, dispatchPath, expectedWorkstationHeader, isContextCommand } from "./memory-client.js";
@@ -11,6 +11,7 @@ import { documentUrl } from "./workspace-navigation.jsx";
 import { taskLifecyclePath, validateTaskLifecycleReceipt } from "./task-lifecycle.js";
 import { boundWorkstationPath } from "./workstation-scope.js";
 import { reviewMutation } from "./review-client.js";
+import { taskMovePath } from "./session-move.js";
 import { isMissingTask, taskDetailPath, taskBodyPath } from "./workstation-task-reads.js";
 
 const preferencesPath = /^\/api\/tools\/([^/]+)\/preferences$/;
@@ -29,7 +30,8 @@ export function isDispatchCommand(command) {
 
 export function canCheckPendingReceipt(command) {
   return Boolean(command) && !canRestoreCommand(command) && (isDispatchCommand(command) || preferencesPath.test(command.path) ||
-    cancellationPath.test(command.path) || reviewMutation(command.path) || taskLifecyclePath.test(command.path) || taskTitlePath.test(command.path));
+    cancellationPath.test(command.path) || reviewMutation(command.path) || taskLifecyclePath.test(command.path) || taskTitlePath.test(command.path) ||
+    taskMovePath.test(command.path));
 }
 
 export function referenceRecoveryNeedsContextReview(command) {
@@ -130,7 +132,8 @@ export async function restorePendingDispatchCommand({
     }
     const source = sourceResultId ? { resultId: sourceResultId, range: sourceRange }
       : resumeFromAssignmentId ? { assignmentId: resumeFromAssignmentId }
-      : forkFromAssignmentId ? { forkFromAssignmentId, ...(command.input.cursorId ? { cursorId: command.input.cursorId } : {}) } : null;
+      : forkFromAssignmentId ? { forkFromAssignmentId, ...(command.input.cursorId ? { cursorId: command.input.cursorId,
+        ...(forkTargetSource(command.input.target) ? { target: forkTargetSource(command.input.target) } : {}) } : {}) } : null;
     let removeRevision = false;
     if (revisionOfReviewId && source) {
       const review = original?.assignments.find(item => item.assignmentId === revisionOfReviewId && item.state === "succeeded");
@@ -223,6 +226,7 @@ export async function sendPendingCommand({
   }
   const cancellation = cancellationPath.test(command.path);
   const lifecycle = taskLifecyclePath.exec(command.path);
+  const taskMove = taskMovePath.exec(command.path);
   const structuredDispatch = dispatch && Boolean(command.input?.instructionParts);
   const contextCommand = isContextCommand(command);
   const reviewAction = reviewMutation(command.path);
@@ -241,7 +245,7 @@ export async function sendPendingCommand({
       if (!automatic) notifyError(text);
       return;
     }
-    if (fresh && (reviewAction || titleChange) && originStillOpen(origin)) mutationError = { message: text };
+    if (fresh && (reviewAction || titleChange || taskMove) && originStillOpen(origin)) mutationError = { message: text };
     else setMessage(text, { pendingKey: recent || automatic ? command.key : undefined });
   };
   let checkingReceipt = automatic || checkOnly || command.materialTextMissing || (command.externalDigest && !command.input);
@@ -337,7 +341,7 @@ export async function sendPendingCommand({
         clearContextRecovery(command);
       }
       try {
-        const writePath = dispatch || reviewAction || lifecycle || titleChange ? boundWorkstationPath(command.path, boundUuid) : command.path;
+        const writePath = dispatch || reviewAction || lifecycle || titleChange || taskMove ? boundWorkstationPath(command.path, boundUuid) : command.path;
         receipt = await api(writePath, {
           method: "POST",
           headers: { "Content-Type": composerDispatch ? composerSettingsMediaType
@@ -415,6 +419,18 @@ export async function sendPendingCommand({
       }
       return receipt;
     }
+    if (taskMove) {
+      if (receipt.taskId !== decodeURIComponent(taskMove[1]) || typeof receipt.targetTaskId !== "string" ||
+          !Array.isArray(receipt.assignmentIds)) throw new Error("无法确认移动回执");
+      removePending(command.key);
+      if (automatic) refreshAfterAutomaticReceipts.current = true;
+      else {
+        setReload(value => value + 1);
+        wakeTaskPoll.current?.();
+        onWorkstationUpdate();
+      }
+      return receipt;
+    }
     if (lifecycle) {
       validateTaskLifecycleReceipt(command, receipt);
       removePending(command.key);
@@ -466,6 +482,10 @@ export async function sendPendingCommand({
       return "settled";
     }
     const stillAtOrigin = originStillOpen(origin);
+    // A dispatch is accepted into the task in its path, except a cursor fork sent to another task.
+    const routeTask = /^\/api\/tasks\/([^/]+)\/assignments/.exec(dispatchPath(command))?.[1];
+    const sourceTaskId = routeTask ? decodeURIComponent(routeTask) : null;
+    const crossTask = Boolean(dispatch && sourceTaskId && receipt.taskId !== sourceTaskId);
     const currentDraftKey = composerInput.current?.element?.dataset.draftKey;
     const sameDraft = origin.draftKey === undefined ? !drafts.current.has(currentDraftKey)
       : currentDraftKey === origin.draftKey && drafts.current.get(currentDraftKey)?.revision === origin.draftRevision;
@@ -478,16 +498,17 @@ export async function sendPendingCommand({
       drafts.current.delete(command.draft.key);
       draftRestoreGenerations.current.delete(command.draft.key);
       client.modelChoices.delete(command.draft.key);
-      const choiceKey = dispatchPath(command) === "/api/tasks" ? null : receipt.taskId;
+      const choiceKey = sourceTaskId;
       const choice = client.dispatchChoices.get(choiceKey);
       if (command.externalDigest) {
         client.clearExternalDraft(command.draft.key);
       } else if (command.input?.cursorId) {
-        const transient = client.dispatchSources.get(receipt.taskId);
+        const transient = client.dispatchSources.get(sourceTaskId);
         if (transient?.source?.cursorId === command.input.cursorId &&
-          transient.source.forkFromAssignmentId === command.input.forkFromAssignmentId) {
-          if (transient.beforeFork) client.dispatchSources.set(receipt.taskId, transient.beforeFork);
-          else client.dispatchSources.delete(receipt.taskId);
+          transient.source.forkFromAssignmentId === command.input.forkFromAssignmentId &&
+          forkTargetKey(transient.source.target) === forkTargetKey(command.input.target)) {
+          if (transient.beforeFork) client.dispatchSources.set(sourceTaskId, transient.beforeFork);
+          else client.dispatchSources.delete(sourceTaskId);
         }
       } else if (choice?.draftKey === command.draft.key || (choiceKey === null && choice?.project === command.input.projectId && sameTargetKind(choice, command.input.kind))) {
         client.dispatchChoices.delete(choiceKey);
@@ -495,12 +516,12 @@ export async function sendPendingCommand({
         if (choice.tool) client.dispatchChoices.set(choiceKey, { ...choice, sessionMode: "recent", sessionId: "" });
         else client.dispatchChoices.delete(choiceKey);
       }
-      if (choiceKey !== null && !command.input?.cursorId) client.dispatchSources.delete(receipt.taskId);
+      if (choiceKey !== null && !command.input?.cursorId) client.dispatchSources.delete(sourceTaskId);
       client.updateDispatchRecoveries(current => {
         const next = new Map(current);
         next.delete(command.draft.key);
-        if (command.input?.cursorId && receipt.taskId) {
-          const taskKey = JSON.stringify(["task", receipt.taskId]);
+        if (command.input?.cursorId && sourceTaskId) {
+          const taskKey = JSON.stringify(["task", sourceTaskId]);
           const source = next.get(taskKey)?.source;
           if (source?.cursorId === command.input.cursorId && source.forkFromAssignmentId === command.input.forkFromAssignmentId) next.delete(taskKey);
         }
@@ -510,8 +531,12 @@ export async function sendPendingCommand({
     }
     const confirmedNewTaskRetry = origin.taskId === null && !checkOnly && !automatic && !foundOriginalReceipt;
     const navigateAccepted = Boolean(dispatch && (fresh || confirmedNewTaskRetry) && !automatic && sameDraft && stillAtOrigin && !foundOriginalReceipt);
-    if (dispatch) onAccepted(receipt, navigateAccepted);
-    if (dispatch && (!navigateAccepted || command.input?.imageId)) {
+    if (crossTask) {
+      // The fork stays reachable from here; the reader keeps their place in the source task.
+      if (stillAtOrigin) setAcceptance({ taskId: receipt.taskId, assignmentId: receipt.assignmentId, url: documentUrl(),
+        visit: getRouteVisit(), kind: "fork", actionLabel: "前往", message: "已分叉到其他任务" });
+    } else if (dispatch) onAccepted(receipt, navigateAccepted);
+    if (dispatch && !crossTask && (!navigateAccepted || command.input?.imageId)) {
       setAcceptance({ taskId: receipt.taskId, assignmentId: receipt.assignmentId, url: documentUrl(), visit: getRouteVisit(),
         message: foundOriginalReceipt ? "已查到原回执，工作机已受理。"
           : command.input?.imageId ? "带图派发已受理。" : "工作机已受理派发。" });
@@ -653,7 +678,7 @@ export async function sendPendingCommand({
       report("当前工作机或中继不支持分叉派发。可取回草稿后改用带交接新开。");
     } else if (!checkingReceipt && !dispatch && error.fromApi && [400, 404, 409, 413, 415, 422].includes(error.status)) {
       removePending(command.key);
-      if ((lifecycle || titleChange) && [404, 409].includes(error.status)) setReload(value => value + 1);
+      if ((lifecycle || titleChange || taskMove) && [404, 409].includes(error.status)) setReload(value => value + 1);
       if (cancellation && error.status === 409) refreshAfterCancel(command.cancelTaskId);
       if (preferences) reportPreferenceFailure(error.message, preferences[1], command.input.projectId, origin, command.input.kind);
       else report(error.message);
@@ -689,10 +714,11 @@ export async function submitCommand({
   const preferences = preferencesPath.exec(path);
   const reviewAction = reviewMutation(path);
   const lifecycle = taskLifecyclePath.test(path);
-  if ((preferences || cancelTaskId || reviewAction || lifecycle || titleChange) && commands.some(command => !canRestoreCommand(command) &&
+  const taskMove = taskMovePath.test(path);
+  if ((preferences || cancelTaskId || reviewAction || lifecycle || titleChange || taskMove) && commands.some(command => !canRestoreCommand(command) &&
       command.path === path && (!preferences || command.input?.projectId === input.projectId && sameTargetKind(command.input, input.kind)))) {
     const message = "同一操作的原请求仍待核对，请在卡片中重试原请求。";
-    if (reviewAction || titleChange) return { message };
+    if (reviewAction || titleChange || taskMove) return { message };
     if (lifecycle) notifyError(message);
     else if (cancelTaskId) setCancelMessage(message);
     else reportPreferenceFailure(message, preferences[1], input.projectId, dispatchOrigin(), input.kind);
@@ -708,8 +734,8 @@ export async function submitCommand({
   const contextCommand = isContextCommand({ path, input });
   const structuredDispatch = Boolean(input.instructionParts);
   const expectedWorkstation = snapshot ? snapshot.expectedWorkstationUuid : bootstrap?.workstationUuid;
-  if ((external || contextCommand || structuredDispatch || reviewAction || lifecycle || titleChange) && !expectedWorkstation) {
-    if (reviewAction || titleChange) return { message: "暂时无法确认工作机身份，请稍后重试。" };
+  if ((external || contextCommand || structuredDispatch || reviewAction || lifecycle || titleChange || taskMove) && !expectedWorkstation) {
+    if (reviewAction || titleChange || taskMove) return { message: "暂时无法确认工作机身份，请稍后重试。" };
     if (lifecycle) notifyError("暂时无法确认工作机身份，请稍后重试。");
     else setMessage("暂时无法确认工作机身份，请稍后重试。");
     return;
@@ -835,7 +861,7 @@ export async function submitCommand({
     return await send(command, false, origin, { fresh: true });
   } catch {
     const failure = "浏览器无法暂存请求。请允许本地存储后重试。";
-    if (reviewAction || titleChange) return { message: failure };
+    if (reviewAction || titleChange || taskMove) return { message: failure };
     if (lifecycle) notifyError(failure);
     else if (cancelTaskId) setCancelMessage(failure);
     else if (preferences) reportPreferenceFailure(failure, preferences[1], input.projectId, origin, input.kind);

@@ -122,7 +122,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, reviewIsAssistant, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
   accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations,
-  selectionMenu, onReuseInstruction }) {
+  selectionMenu, onReuseInstruction, taskHref, onOpenTask, onMoveSession }) {
   const { api, workstation } = useContext(WorkspaceContext);
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
@@ -142,6 +142,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   const dispatchBlocked = busy || dispatchUnavailable;
 
   const resultId = item.result?.resultId;
+  const forkId = item.forkDeliveredFromAssignmentId ?? item.forkFromAssignmentId;
 
   function replyMenu() {
     const more = moreActions.current;
@@ -175,6 +176,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         succeeded && more?.canShare && { key: "share", label: "分享整段交接材料", disabled: more.busy, onSelect: () => more.act("share") },
         more && { key: "evidence", label: "交付核对", onSelect: more.openEvidence },
       ],
+      [onMoveSession && { key: "move", label: "将本会话移到任务…", onSelect: onMoveSession }],
     ];
   }
 
@@ -253,7 +255,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         <span>{session ? `第 ${collaboration.turns.get(item.assignmentId)} 轮` : label}</span>
       </div>}
       {collaboration && <CollaborationSources projection={collaboration} item={item} source={source}
-        onNavigate={onNavigate} onLoadSource={onLoadSource} observeSource={observeSource}/>}
+        onNavigate={onNavigate} onLoadSource={onLoadSource} observeSource={observeSource} taskHref={taskHref} onOpenTask={onOpenTask}/>}
       {!item.review && !bodyRead && <Message align="end">
         <MessageContent className="message-user">
           <Bubble align="end" variant="muted" className="instruction">{highlightMatch(item.instruction, query)}</Bubble>
@@ -362,7 +364,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           {succeeded && onExternalHandoff && <button className="quiet" type="button" onClick={() => onExternalHandoff()}>交给其他工作机</button>}
           <AssignmentMoreMenu result={succeeded ? item.result : undefined}
             sourceUrl={workstation.instanceId ? workstation.shareTaskLink(taskId, `result-${resultId}`, location.origin) : undefined}
-            selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen} actionsRef={moreActions}>
+            selectionFor={selectionFor} onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen} actionsRef={moreActions}
+            onMove={onMoveSession}>
             {replyActions}
           </AssignmentMoreMenu>
         </div>}
@@ -401,7 +404,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           </>
         )}
         {!item.result && usage}
-        {!item.result && item.hasContext && <AssignmentMoreMenu onOpenEvidence={onOpenEvidence} evidenceOpen={evidenceOpen}>
+        {!item.result && (item.hasContext || (onMoveSession && !executionActive && item.state !== "needs_check")) &&
+          <AssignmentMoreMenu onOpenEvidence={item.hasContext ? onOpenEvidence : undefined} evidenceOpen={evidenceOpen} onMove={onMoveSession}>
           {menu => <MessageFooter className="reply-toolbar" role="group" aria-label="执行操作">{menu}</MessageFooter>}
         </AssignmentMoreMenu>}
         <details className="collaboration-turn-info" id={`collaboration-info-${item.assignmentId}`}>
@@ -414,7 +418,9 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             {item.startedAt && <Timestamp label="开始于" value={item.startedAt} />}
             {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
             {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
-            {forkSource && <span>分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></span>}
+            {forkSource ? <span>分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></span>
+              : item.sourceTaskId && forkId && taskHref && <span>分叉来源 <a href={taskHref(item.sourceTaskId, `assignment-${forkId}`)}
+                onClick={event => onOpenTask?.(event, item.sourceTaskId, `assignment-${forkId}`)}>任务「{item.sourceTaskTitle || "其他任务"}」 · 查看</a></span>}
             {item.resumed && <span>续聊来源 {resumeSource
               ? <a href={`#assignment-${resumeSource.item.assignmentId}`}>{resumeSource.label}</a> : "接续已有会话"}</span>}
             {(item.modelId || item.reasoningEffort || item.timeoutMs || requestedOptions.length>0) &&

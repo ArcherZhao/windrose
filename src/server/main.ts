@@ -1505,7 +1505,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       workstationUuid: store.memoryIdentity().workstationUuid,
       capabilities: {
         independentReview: true, reviewRevision: true, projectFileReferences: true, composerSettings: true,
-        taskLifecycle: true, taskTitleEditing: true,
+        taskLifecycle: true, taskTitleEditing: true, sessionMove: true,
         sessionRead: readers.allowed(request), externalHandoff: true,
         assignmentRecovery: true, localExecutionConfirmation: isLocalRequest(request),
         toolAuth: toolAuthCapabilityFor(request), ...(memory ? {

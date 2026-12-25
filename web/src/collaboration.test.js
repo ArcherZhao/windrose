@@ -534,3 +534,14 @@ test("持续开页保留千轮反馈，纯文本更新只比较执行中的派�
   feedback = new Snapshot([...retained, ["other", { taskId: "task", assignmentId: "other" }]]);
   assert.equal(graph.getSnapshot().countsById.has("live"), false);
 });
+
+test("来源落在其他任务时显示为跨任务链接，不算来源不可定位", () => {
+  const p = projection([
+    e("h", "a", "1", { sourceResultId: "res-moved", sourceTaskId: "other", sourceTaskTitle: "任务 Y" }),
+    e("f", "a", "2", { forkFromAssignmentId: "moved", forkCursorId: "c", sourceTaskId: "other", sourceTaskTitle: "任务 Y" }),
+    e("lost", "a", "3", { sourceResultId: "res-gone" }),
+  ]);
+  assert.deepEqual(p.external.get("h"), [{ kind: "handoff", anchor: "result-res-moved", taskId: "other", title: "任务 Y" }]);
+  assert.deepEqual(p.external.get("f"), [{ kind: "fork", anchor: "assignment-moved", taskId: "other", title: "任务 Y" }]);
+  assert.deepEqual([...p.missing], ["lost"]);
+});
