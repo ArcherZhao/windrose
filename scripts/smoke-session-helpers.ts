@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { createApp, type ServiceConfig } from "../src/server/main.ts";
 import { expectedWorkstationHeader } from "../src/server/request-input.ts";
 import { runTool, UnconfirmedExitError } from "../src/tools/adapter.ts";
@@ -98,5 +100,31 @@ export function createSmokeWorkstation(
     else await rm(directory, { recursive: true, force: true });
   }
 
-  return { start, close, http, markUncertainExit, cleanup };
+  async function snapshot<T>(taskId: string): Promise<T> {
+    const response = await fetch(`${base}/api/tasks/${encodeURIComponent(taskId)}/events`, {
+      signal: AbortSignal.timeout(httpTimeoutMs),
+    });
+    if (!response.ok) throw new HttpError(response.status, `${response.status}: /api/tasks/${taskId}/events`);
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) throw new Error(`事件流在首帧快照前关闭: ${taskId}`);
+        buffer += decoder.decode(value, { stream: true });
+        for (const line of buffer.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const frame = JSON.parse(line.slice(6));
+          if (frame.type === "snapshot") return frame as T;
+        }
+        const last = buffer.lastIndexOf("\n");
+        if (last >= 0) buffer = buffer.slice(last + 1);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+
+  return { start, close, http, snapshot, markUncertainExit, cleanup };
 }

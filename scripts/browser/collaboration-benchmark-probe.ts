@@ -365,7 +365,7 @@ export function installCollaborationProbe({ rows, initial, firstJump = "idle" }:
           requestStart: resource ? resource.startTime - began : null, responseEnd: resource ? resource.responseEnd - began : null,
           jsonStart: consumption ? consumption.start - began : null,
           jsonEnd: consumption?.end !== undefined ? consumption.end - began : null,
-          statusOverlap: entries.filter(entry => new URL(entry.name).pathname.endsWith("/status") &&
+          statusOverlap: entries.filter(entry => new URL(entry.name).pathname.endsWith("/events") &&
             entry.responseEnd >= began - 30 && entry.startTime <= began + (state.visible ?? elapsed)).length });
       }
       function startInput(kind: InputKind, event: Event) {

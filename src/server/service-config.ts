@@ -67,7 +67,6 @@ export type ServiceConfig = {
   remoteWorkstations?: RemoteWorkstationConfig;
   remoteStateDirectory?: string;
   remoteProjectManagement?: boolean;
-  taskEvents?: boolean;
   pushNotifications?: boolean;
   pushVapidSubject?: string;
   pushDnsServer?: string;
@@ -193,9 +192,6 @@ export function loadConfig(filename: string): ServiceConfig {
   }
   if (raw.remoteProjectManagement !== undefined && typeof raw.remoteProjectManagement !== "boolean") {
     throw new Error("remoteProjectManagement 必须是布尔值");
-  }
-  if (raw.taskEvents !== undefined && typeof raw.taskEvents !== "boolean") {
-    throw new Error("taskEvents 必须是布尔值");
   }
   for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "localToolAuth", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);

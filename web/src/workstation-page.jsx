@@ -761,7 +761,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     currentTaskId, feedbackStore, forkRefreshRequest, pendingFeedback, preserveReading,
     setConnectionError, setNeedsLogin, setTask, setTaskError, taskDetailRevision, taskId, visible, wakeTaskPoll,
   }), [taskId, taskMissing, reload, forkRefreshRequest, bootstrapReady, connectionBlocked, clearMissingTask, clearWorkstationReads, feedbackStore, visible, preserveReading,
-    bootstrap?.taskEvents, bootstrap?.taskDetailCompact]);
+    bootstrap?.taskDetailCompact, bootstrap?.toolApprovals]);
 
 
   const approvalVisible = bootstrap?.toolApprovals === true;
@@ -1741,7 +1741,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <p>{connectionError.message}</p>
         </WorkspaceNotice>}
     {currentTaskError && <WorkspaceNotice tone="error" title={currentTaskError.missing ? "找不到任务" : "同步失败"}
-      action={currentTaskError.missing ? null : <button type="button" className="quiet" onClick={() => wakeTaskPoll.current?.()}>重试同步</button>}>
+      action={currentTaskError.missing ? null : <button type="button" className="quiet" onClick={() => wakeTaskPoll.current?.({ reconnect: true })}>重试同步</button>}>
       {currentTaskError.message !== "找不到任务" && <p>{currentTaskError.message}</p>}
     </WorkspaceNotice>}
     {dispatchMessage && <WorkspaceNotice tone={dispatchNotice.tone} title={dispatchMessage}>

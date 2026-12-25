@@ -2,11 +2,12 @@ import { jsonSchema, parseJsonEventStream } from "ai";
 
 const headersTimeoutMs = 15_000;
 const idleTimeoutMs = 35_000;
-const eventSizeLimit = 1024 * 1024;
+const eventSizeLimit = 8 * 1024 * 1024;
 
 const isRecord = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const isActivity = value => isRecord(value) && typeof value.kind === "string" &&
-  typeof value.status === "string" && typeof value.at === "string";
+  typeof value.status === "string" && typeof value.at === "string" &&
+  (value.title === undefined || typeof value.title === "string");
 const isPart = part => isRecord(part) && typeof part.id === "string" &&
   (part.type === "text" && typeof part.messageId === "string" && typeof part.text === "string" ||
     part.type === "data-activity" && isActivity(part.data) ||
@@ -14,11 +15,16 @@ const isPart = part => isRecord(part) && typeof part.id === "string" &&
     part.type === "data-notice" && isRecord(part.data) && typeof part.data.title === "string" ||
     part.type === "data-compaction" && isRecord(part.data) && typeof part.data.compactionId === "string" ||
     part.type === "data-steer" && isRecord(part.data) && typeof part.data.text === "string");
+const isPartsPatch = patch => isRecord(patch) &&
+  Number.isSafeInteger(patch.base) && patch.base >= 0 &&
+  Number.isSafeInteger(patch.length) && patch.length >= 0 &&
+  Array.isArray(patch.upserts) && patch.upserts.every(entry =>
+    isRecord(entry) && Number.isSafeInteger(entry.index) && entry.index >= 0 &&
+    entry.index < patch.length && isPart(entry.part));
 const isAssignment = entry => isRecord(entry) && typeof entry.assignmentId === "string" &&
   typeof entry.stage === "string" && typeof entry.serverTime === "string" && typeof entry.startedAt === "string" &&
   Number.isSafeInteger(entry.revision) && entry.revision >= 0 && typeof entry.truncated === "boolean" &&
   (entry.partsRevision === undefined || Number.isSafeInteger(entry.partsRevision) && entry.partsRevision >= 0) &&
-  (entry.preview === undefined || typeof entry.preview === "string") &&
   (entry.stopRequested === undefined || typeof entry.stopRequested === "boolean") &&
   (entry.acpVersion === undefined || [1, 2].includes(entry.acpVersion)) &&
   (entry.promptStatus === undefined || ["pending", "inserted", "rejected"].includes(entry.promptStatus)) &&
@@ -26,13 +32,15 @@ const isAssignment = entry => isRecord(entry) && typeof entry.assignmentId === "
   (entry.promptAcceptedAt === undefined || typeof entry.promptAcceptedAt === "string") &&
   (entry.activity === undefined || isActivity(entry.activity)) &&
   (entry.telemetry === undefined || isRecord(entry.telemetry)) &&
-  (entry.parts === undefined || Array.isArray(entry.parts) && entry.parts.every(isPart));
+  (entry.parts === undefined || Array.isArray(entry.parts) && entry.parts.every(isPart)) &&
+  (entry.partsPatch === undefined || isPartsPatch(entry.partsPatch));
 const isAssignments = value => Array.isArray(value) && value.every(isAssignment);
 
 const eventSchema = jsonSchema({ type: "object" }, {
   validate(value) {
     if (isRecord(value) && (value.type === "heartbeat" || value.type === "snapshot" &&
       typeof value.version === "string" && typeof value.resumeRevision === "string" && typeof value.active === "boolean" &&
+      (value.accountAlerts === undefined || isRecord(value.accountAlerts)) &&
       isAssignments(value.liveAssignments) &&
       (value.terminalAssignments === undefined || isAssignments(value.terminalAssignments)))) {
       return { success: true, value };
@@ -60,7 +68,7 @@ async function responseError(response, workstation) {
 export async function readTaskEventStream(workstation, taskId, { signal, onSnapshot }) {
   const connection = new AbortController();
   const combinedSignal = signal ? AbortSignal.any([signal, connection.signal]) : connection.signal;
-  const request = workstation.apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/events?subagents=delta`, {
+  const request = workstation.apiRequest(`/api/tasks/${encodeURIComponent(taskId)}/events`, {
     cache: "no-store",
     headers: { Accept: "text/event-stream" },
     signal: combinedSignal,

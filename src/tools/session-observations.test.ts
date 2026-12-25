@@ -829,6 +829,46 @@ test("ACP v2 后台等待中收到停止信号立即收尾", async () => {
   assert.ok(performance.now() - started < 2500);
 });
 
+test("子会话活动支持标题更新、null 清空且总标题预算 64KB", () => {
+  let progress = 0;
+  const tracker = new Subagents(() => {}, undefined, undefined, () => progress++);
+  tracker.setRoot("root");
+  tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: "child" });
+  tracker.observe("child", { sessionUpdate: "tool_call_update", toolCallId: "t1", kind: "execute", status: "in_progress", title: "git\nstatus" });
+  assert.equal(tracker.snapshot()[0].activities?.[0].title, "git status");
+  assert.equal(progress, 1);
+
+  // Title-only update changes title without triggering execution progress.
+  tracker.observe("child", { sessionUpdate: "tool_call_update", toolCallId: "t1", title: "git status -sb" });
+  assert.equal(tracker.snapshot()[0].activities?.[0].title, "git status -sb");
+  assert.equal(progress, 1);
+
+  // Null clears title.
+  tracker.observe("child", { sessionUpdate: "tool_call_update", toolCallId: "t1", title: null });
+  assert.equal(tracker.snapshot()[0].activities?.[0].title, undefined);
+  assert.equal(progress, 1);
+
+  // Total activity title budget across subagent snapshots is capped at 64KB.
+  const budget = new Subagents(() => {});
+  budget.setRoot("root");
+  const longTitle = "命".repeat(200); // 600 UTF-8 bytes each; 109 * 600 = 65400 > 65536
+  for (let c = 0; c < 2; c++) {
+    const sid = "child-" + c;
+    budget.observe("root", { sessionUpdate: "subagent_update", sessionId: sid });
+    for (let i = 0; i < 80; i++) {
+      budget.observe(sid, { sessionUpdate: "tool_call", toolCallId: `${c}-${i}`, kind: "execute", status: "completed", title: longTitle });
+    }
+  }
+  const snap = budget.snapshot();
+  const allActivities = snap.flatMap(child => child.activities ?? []);
+  assert.equal(allActivities.length, 160);
+  const titled = allActivities.filter(item => item.title !== undefined);
+  const untitled = allActivities.filter(item => item.title === undefined);
+  assert.ok(titled.length > 0 && untitled.length > 0);
+  const totalTitleBytes = titled.reduce((sum, item) => sum + Buffer.byteLength(item.title!), 0);
+  assert.ok(totalTitleBytes <= 64 * 1024);
+});
+
 test("ACP v2 只经 token_usage 报告用量时按本轮模型调用累加，子会话用量不计入父轮", async () => {
   // Codex 2.18 on v2: no usage on the prompt result or idle state, one token_usage per model call.
   const script = String.raw`

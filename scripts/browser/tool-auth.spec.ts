@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
+import { mockTaskEvents, readTaskSnapshot } from "./helpers.ts";
 
 test("本机工具认证：失败卡片直达、确认码解锁、登录/异步注销/切换账号并重置编辑中偏好，以及环境变量凭据留存提示", async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -21,6 +22,15 @@ test("本机工具认证：失败卡片直达、确认码解锁、登录/异步�
   let logoutPollCount = 0;
   let envRetainedOnLogout = false;
 
+  await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${taskId}`)).json()).assignments[0].state).toBe("succeeded");
+  const snapshot = await readTaskSnapshot(origin, taskId);
+  await mockTaskEvents(page, taskId, () => ({
+    ...snapshot,
+    active: false,
+    liveAssignments: [],
+    accountAlerts: { [toolId]: { authState: "unauthenticated" } },
+  }));
+
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
     const data = await response.json();
@@ -33,7 +43,6 @@ test("本机工具认证：失败卡片直达、确认码解锁、登录/异步�
           ...data.capabilities,
           toolAuth: unlocked ? { enabled: true } : { enabled: false, reason: "local_unlock_required" },
         },
-        taskEvents: false,
       },
     });
   });
@@ -223,7 +232,6 @@ test("远程只读视角：失败卡片提示查看认证状态，工具中心�
       json: {
         ...data,
         capabilities: { ...data.capabilities, toolAuth: { enabled: false, reason: "local_only" } },
-        taskEvents: false,
       },
     });
   });

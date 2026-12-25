@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { addRound, createDeliveredTask } from "./helpers.ts";
+import { addRound, createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 test.use({ workstationMode: "handoff" });
 
@@ -23,27 +23,31 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   const answers: { key: string; body: unknown }[] = [];
   let steers = 0;
 
+  const startedAt = new Date().toISOString();
+  let revision = 1;
+  const liveSnapshot = () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId, stage: "running", startedAt, serverTime: new Date().toISOString(),
+      revision, truncated: false, canSteer: true, parts: [],
+      approvals: [
+        { requestId: firstApprovalId, expiresAt, cwd: "/demo", command: "printf first", childKey: "child-a" },
+        ...(attempts.length < 2 ? [{ requestId: approvalId, expiresAt, cwd: "/demo", command: "printf review", childKey: "child-a" }] : []),
+      ],
+      subagents: [{ childKey: "child-a", title: "验证 Agent", state: "requires_action", generation: 3 }],
+      elicitations: answers.length < 2 ? [{ requestId: questionId, message: "请填写验证说明", expiresAt, childKey: "child-a",
+        fields: [{ type: "string", name: "note", title: "验证说明", required: true }] }] : [],
+    }],
+  });
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
+    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
   });
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
     route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }] } }));
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), version: detail.version,
-      resumeRevision: detail.resumeRevision, liveAssignments: [{
-        assignmentId, stage: "running", startedAt: new Date().toISOString(), serverTime: new Date().toISOString(),
-        revision: 1, truncated: false, canSteer: true, parts: [],
-        approvals: [
-          { requestId: firstApprovalId, expiresAt, cwd: "/demo", command: "printf first", childKey: "child-a" },
-          ...(attempts.length < 2 ? [{ requestId: approvalId, expiresAt, cwd: "/demo", command: "printf review", childKey: "child-a" }] : []),
-        ],
-        subagents: [{ childKey: "child-a", title: "验证 Agent", state: "requires_action", generation: 3 }],
-        elicitations: answers.length < 2 ? [{ requestId: questionId, message: "请填写验证说明", expiresAt, childKey: "child-a",
-          fields: [{ type: "string", name: "note", title: "验证说明", required: true }] }] : [],
-      }] } });
-  });
   await page.route(`**/api/assignments/${assignmentId}/approvals/${approvalId}`, async route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
@@ -102,6 +106,8 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   await expect.poll(() => attempts.length).toBe(2);
   expect(attempts[1]).toEqual(attempts[0]);
   expect(attempts[0].body).toEqual({ decision: "allow" });
+  revision++;
+  await events.push(liveSnapshot());
   const steerInput = card.getByLabel("中途纠偏内容");
   await steerInput.fill("请缩小验证范围");
   await card.getByRole("button", { name: "发送纠偏" }).click();
@@ -139,20 +145,18 @@ test("纠偏仅在明确拒绝后允许重新发送，损坏成功回执保留�
   const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
   const attempts: { key: string; body: unknown }[] = [];
   const rejected = "工具未能应用该条中途纠偏";
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), taskEvents: false } });
-  });
+  const startedAt = new Date().toISOString();
+  await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId, stage: "running", startedAt, serverTime: new Date().toISOString(),
+      revision: 1, truncated: false, canSteer: true, parts: [],
+    }],
+  }));
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
     route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }] } }));
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), version: detail.version,
-      resumeRevision: detail.resumeRevision, liveAssignments: [{
-        assignmentId, stage: "running", startedAt: new Date().toISOString(), serverTime: new Date().toISOString(),
-        revision: 1, canSteer: true, parts: [],
-      }] } });
-  });
   await page.route(`**/api/assignments/${assignmentId}/steer`, route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
@@ -209,20 +213,19 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   let revision = 1;
   let cancellations = 0;
   const notificationFingerprints: string[] = [];
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), taskEvents: false } });
+  const startedAt = new Date().toISOString();
+  const snapshot = () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId, stage: "running", startedAt, serverTime: new Date().toISOString(),
+      revision, truncated: false, parts: [], subagents: [{ ...child }],
+    }],
   });
+  const events = await mockTaskEvents(page, taskId, () => snapshot());
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
     route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], state: "running" }] } }));
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), version: detail.version,
-      resumeRevision: detail.resumeRevision, liveAssignments: [{
-        assignmentId, stage: "running", startedAt: new Date().toISOString(), serverTime: new Date().toISOString(),
-        revision, truncated: false, parts: [], subagents: [child],
-      }] } });
-  });
   await page.route(`**/api/assignments/${assignmentId}/subagents/${childKey}/cancel`, route => {
     cancellations++;
     expect(route.request().postDataJSON()).toEqual({ generation: 3 });
@@ -254,7 +257,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   child.cancelSupported = false;
   child.canNotifyParent = true;
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(reminder).toHaveCount(0);
   await expect(stop).toHaveCount(0);
   const notify = card.getByRole("button", { name: "通知父会话", exact: true });
@@ -268,7 +271,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   child.parentNotification = "failed";
   child.title = "验证 Agent · 首次失败";
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(card).toContainText(child.title);
   await expect(reminder).toHaveCount(0);
   await expect(card).toContainText("通知父会话失败");
@@ -283,7 +286,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   // projection revision, cannot settle the second attempt.
   child.title = "验证 Agent · 旧结果";
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(card).toContainText(child.title);
   await expect(reminder).toContainText("1 项待核对");
   await expect(notify).toHaveCount(0);
@@ -291,7 +294,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   child.parentNotificationFingerprint = notificationFingerprints[0];
   child.title = "验证 Agent · 旧标识";
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(card).toContainText(child.title);
   await expect(reminder).toContainText("1 项待核对");
   await expect(notify).toHaveCount(0);
@@ -302,7 +305,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   child.canNotifyParent = false;
   child.title = "验证 Agent · 未确认";
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(card).toContainText(child.title);
   await expect(reminder).toContainText("1 项待核对");
   await expect(notify).toHaveCount(0);
@@ -311,7 +314,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   child.canNotifyParent = true;
   child.title = "验证 Agent · 已确认未注入";
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(card).toContainText(child.title);
   await expect(reminder).toHaveCount(0);
   await expect(notify).toBeEnabled();
@@ -323,7 +326,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   child.parentNotificationFingerprint = notificationFingerprints[2];
   child.canNotifyParent = false;
   revision++;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(snapshot());
   await expect(reminder).toHaveCount(0);
   await expect(card).toContainText("通知已送达父会话");
   await expect(notify).toHaveCount(0);
@@ -346,14 +349,20 @@ for (const compact of [false, true]) {
     const readArchive = Promise.withResolvers<void>();
     const releaseArchive = Promise.withResolvers<void>();
     const bootstrap = await (await request.get(origin + "/api/bootstrap")).json();
-    const status = await (await request.get(origin + taskPath + "/status")).json();
-    await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, taskEvents: false, taskDetailCompact: compact } }));
-    await page.route(url => url.pathname === taskPath + "/status", route => {
+    const startedAt = new Date().toISOString();
+    const liveSnapshot = () => {
       const serverTime = new Date().toISOString();
-      return route.fulfill({ json: { ...status, version: version(), liveAssignments: finished ? [] : [{
-        assignmentId, revision: 1, stage: "running", startedAt: serverTime, serverTime, parts: [], subagents: [child],
-      }] } });
-    });
+      return {
+        version: version(),
+        resumeRevision: detail.resumeRevision,
+        active: !finished,
+        liveAssignments: finished ? [] : [{
+          assignmentId, revision: 1, stage: "running", startedAt, serverTime, truncated: false, parts: [], subagents: [child],
+        }],
+      };
+    };
+    const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
+    await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, taskDetailCompact: compact } }));
     await page.route(url => url.pathname === taskPath, async route => {
       if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
         expect(finished).toBe(true);
@@ -380,7 +389,7 @@ for (const compact of [false, true]) {
     await expect(reminder).toContainText("1 项待核对");
     try {
       finished = true;
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await events.push(liveSnapshot());
       if (compact) {
         await readArchive.promise;
         await expect(reminder).toContainText("1 项待核对");

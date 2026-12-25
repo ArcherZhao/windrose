@@ -172,7 +172,6 @@ export const test = base.extend<{
         webRoot: browserBuild,
         pushNotifications: false,
         memory,
-        ...(timelineFixture ? { taskEvents: true } : {}),
         ...(workstationMode === "organize" ? { personalAgent: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fixture",
           apiKeyEnv: organizeKey, organize: { enabled: true, projectIds: [projectId] } } } : {}),
       }, { ...(workstationMode === "organize" ? { paOrganizeRequest: organizeFixture } : {}), assistantCwd: assistantEnabled ? join(directory, "assistant") : false, ...(forkFixture ? {} : { execute: async (_tool, options) => {

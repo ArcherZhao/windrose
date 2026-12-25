@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask } from "./helpers.ts";
+import { createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 for (const takeOver of [false, true]) {
   test(takeOver ? "等待活跃派发正文时编辑接管定位" : "活跃派发结果深链定位补读后的正式结果", async ({ page, request, workstation }) => {
@@ -63,22 +63,25 @@ for (const scenario of ["retry", "approval", "editing"] as const) {
     let bodyReads = 0;
     const release = Promise.withResolvers<void>();
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.route("**/api/bootstrap", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
-    });
-    const status = await (await request.get(origin + taskPath + "/status")).json();
-    await page.route(url => url.pathname === taskPath + "/status", route => {
+    const startedAt = new Date().toISOString();
+    await mockTaskEvents(page, taskId, () => {
       const serverTime = new Date().toISOString();
-      return route.fulfill({ json: { ...status, version: detail.version,
+      return {
+        version: detail.version,
+        resumeRevision: detail.resumeRevision,
+        active: true,
         liveAssignments: [{
-          assignmentId, revision: 1, stage: "running", parentDelivered: true, startedAt: serverTime, serverTime,
+          assignmentId, revision: 1, stage: "running", parentDelivered: true, startedAt, serverTime,
           parts: [], truncated: false,
           subagents: [{ childKey: "child", title: "核对子任务", generation: 1, state: "requires_action" }],
           approvals: [{ requestId: approvalId, childKey: "child", command: "printf ready", cwd: "/demo",
             expiresAt: new Date(Date.now() + 120_000).toISOString() }],
         }],
-      } });
+      };
+    });
+    await page.route("**/api/bootstrap", async route => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
     });
     await page.route(url => url.pathname === taskPath, async route => {
       if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
@@ -141,19 +144,20 @@ test("仅正文补读取得子项终态时，结算取消与通知待核对", as
   const archiveRead = Promise.withResolvers<void>();
   const publishArchive = Promise.withResolvers<void>();
   const version = () => finished ? "f".repeat(64) : detail.version;
-  const bootstrap = await (await request.get(origin + "/api/bootstrap")).json();
-  const status = await (await request.get(origin + taskPath + "/status")).json();
-
-  await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, taskEvents: false } }));
-  await page.route(url => url.pathname === taskPath + "/status", route => {
+  const startedAt = new Date().toISOString();
+  const liveSnapshot = () => {
     const serverTime = new Date().toISOString();
-    return route.fulfill({ json: { ...status, version: version(),
+    return {
+      version: version(),
+      resumeRevision: detail.resumeRevision,
+      active: !finished,
       liveAssignments: finished ? [] : [{
-        assignmentId, revision: 1, stage: "running", startedAt: serverTime, serverTime,
+        assignmentId, revision: 1, stage: "running", startedAt, serverTime,
         parts: [], truncated: false, subagents: [canceled, notified],
       }],
-    } });
-  });
+    };
+  };
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
   await page.route(url => url.pathname === taskPath, async route => {
     if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
       expect(finished).toBe(true);
@@ -187,7 +191,7 @@ test("仅正文补读取得子项终态时，结算取消与通知待核对", as
   await card.getByRole("button", { name: "通知父会话", exact: true }).click();
   await expect(reminder).toContainText("2 项待核对");
   finished = true;
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(liveSnapshot());
   await archiveRead.promise;
   await expect(reminder).toContainText("2 项待核对");
   publishArchive.resolve();

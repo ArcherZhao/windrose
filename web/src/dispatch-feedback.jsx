@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useEffectEvent, useRef, useState, useSyn
 import { backgroundOutcomeText, dispatchStageLabel, hasPendingTaskFeedback, isFollowup, pendingTaskActions, samePendingTaskFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
 import { createApprovalLookups } from "./approval-target.js";
 import { createFeedbackOperations, feedbackOperation, feedbackRequests, operationDeadline, parentNotificationFingerprint } from "./dispatch-feedback-operations.js";
-import { MarkdownMessage } from "./dispatch-messages.jsx";
+import { ActivityGroup, MarkdownMessage, ToolActivity } from "./dispatch-messages.jsx";
 import "./dispatch-feedback.css";
 
 export function createDispatchFeedback() {
@@ -716,7 +716,15 @@ function SubagentBranch({ store, taskId, child, children, running, assignmentId,
       ? <MarkdownMessage partId={`followup-${child.childKey}`} text={child.text} streaming={active && running} />
       : <pre className="handoff-text">{child.text}</pre>)}
     {child.truncated && <p className="muted" role="status">部分正文或工具活动已省略。</p>}
-    {child.activities?.map((activity, i) => <p className="muted" key={i}>{activity.title ?? activity.kind} {activity.status}</p>)}
+    {child.activities?.length === 1 && <div data-activity-id={child.activities[0].id ?? `subagent:${child.childKey}:0`}>
+      <ToolActivity activity={child.activities[0]} />
+    </div>}
+    {child.activities?.length > 1 && <ActivityGroup
+      key={child.activities[0].id ?? `subagent:${child.childKey}:0`}
+      groupId={child.activities[0].id ?? `subagent:${child.childKey}:0`}
+      items={child.activities}
+      latestActivity={child.activities[child.activities.length - 1]}
+    />}
     {active && running && child.cancelSupported && <button type="button" className="quiet" disabled={!operation.allowed() || child.cancelling || child.cancelUnconfirmed || Boolean(pending)} onClick={cancel}>停止此子 Agent 的当前工作</button>}
     {child.cancelUnconfirmed ? <p role="status">停止结果未确认。</p> : child.cancelling ? <p role="status">正在停止…</p> : message && active ? <p role="status">{message}</p> : null}
     <ParentNotification key={child.generation} {...{ store, taskId, child, running, assignmentId, feedback, api, workstationUuid, onUpdate }} />

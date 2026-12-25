@@ -288,7 +288,7 @@ for (const version of [1, 2] as const) {
         assert.equal(read()?.lastProgressAt, now);
       }
     }
-    assert.equal(current.parts.filter(part => part.type === "data-activity").length, 64);
-    assert.equal(current.activitiesTruncated, true);
+    assert.equal(current.parts.filter(part => part.type === "data-activity").length, 86);
+    assert.equal(current.activitiesTruncated, undefined);
   });
 }

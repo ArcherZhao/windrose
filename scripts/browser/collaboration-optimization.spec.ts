@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask, input } from "./helpers.ts";
+import { createDeliveredTask, input, mockTaskEvents } from "./helpers.ts";
 
 test("工作机轮询更新真实工具名称与会话可继续性", async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -141,7 +141,7 @@ test("历史子 Agent 随缺失正文补齐而显示图入口，并可从图定�
     reads++;
     await delayed.promise;
     return route.fulfill({ json: { version: data.version, bodies: [{
-      assignmentId: base.assignmentId, instruction: "历史指令", result: base.result, processFeedback: { parts: [], subagents: [child] },
+      assignmentId: base.assignmentId, instruction: "历史指令", result: base.result, processFeedback: { hasProcess: false, subagents: [child] },
     }] } });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -174,9 +174,18 @@ test("活跃轮正文尚在读取时定位指定审批，后来正文返回不�
   const expiresAt = new Date(Date.now() + 120000).toISOString();
   const delayed = Promise.withResolvers<void>();
   let reads = 0;
+  await mockTaskEvents(page, taskId, () => ({
+    version: data.version,
+    resumeRevision: data.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId, stage: "running", startedAt, serverTime: new Date().toISOString(), revision: 1, truncated: false,
+      parts: [], approvals: [{ requestId, expiresAt, cwd: "/demo", command: "printf approved" }],
+    }],
+  }));
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
+    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
   });
   await page.route(url + "?**", async route => {
     if (new URL(route.request().url()).searchParams.get("view") !== "bodies") {
@@ -187,13 +196,6 @@ test("活跃轮正文尚在读取时定位指定审批，后来正文返回不�
     reads++;
     await delayed.promise;
     return route.fulfill({ json: { version: data.version, bodies: [{ assignmentId, instruction: "补齐活跃轮指令", result: null }] } });
-  });
-  await page.route(url + "/status**", async route => {
-    const response = await route.fetch();
-    return route.fulfill({ response, json: { ...await response.json(), version: data.version, resumeRevision: data.resumeRevision, liveAssignments: [{
-      assignmentId, stage: "running", startedAt, serverTime: new Date().toISOString(), revision: 1, truncated: false,
-      parts: [], approvals: [{ requestId, expiresAt, cwd: "/demo", command: "printf approved" }],
-    }] } });
   });
   const approval = page.locator(`#approval-${assignmentId}-${requestId}`);
   const button = approval.getByRole("button", { name: "仅本次允许" });
@@ -294,7 +296,7 @@ for (const status of [401, 403]) {
       return route.fulfill({ status, json: { error: "工作机访问已撤销" } });
     });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${records[0].assignmentId}`);
+    await page.goto(`${origin}/?task=${taskId}#assignment-${records[0].assignmentId}`);
     await expect(page.getByText("正文结果 0", { exact: true })).toBeInViewport();
     await page.locator("#collaboration-node-" + records[8].assignmentId).click();
     await expect.poll(() => reads.length).toBe(1);
@@ -326,7 +328,7 @@ test("已离开旧任务后旧正文 403 不影响新任务当前访问", async 
     catch { /* 导航中止旧 HTTP 后，浏览器可能已不再接收响应。 */ }
     finally { settled.resolve(); }
   });
-  await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${records[0].assignmentId}`);
+  await page.goto(`${origin}/?task=${taskId}#assignment-${records[0].assignmentId}`);
   try {
     await page.locator("#collaboration-node-" + records[1].assignmentId).click();
     await expect.poll(() => reads).toBe(1);
@@ -342,9 +344,9 @@ test("已离开旧任务后旧正文 403 不影响新任务当前访问", async 
   await expect(page.getByRole("button", { name: "本机历史", exact: true })).toBeEnabled();
 });
 
-test("同任务切换后轮询新增视口上方的交接关系，不改变当前段落偏移", async ({ page, request, workstation }) => {
+test("同任务切换后事件流新增视口上方的交接关系，不改变当前段落偏移", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const taskId = await createDeliveredTask(origin, request, "轮询更新交接");
+  const taskId = await createDeliveredTask(origin, request, "事件流更新交接");
   const url = `${origin}/api/tasks/${taskId}`;
   const data = await (await request.get(url)).json();
   const records = optimizationRecords(data.assignments[0], 20);
@@ -353,14 +355,20 @@ test("同任务切换后轮询新增视口上方的交接关系，不改变当�
   const branch = { ...records[0], assignmentId: randomUUID(), turn: 21, sessionId: "C", conversationKey: "C",
     sourceResultId: records[4].result.resultId, sourceRange: null, result: { ...records[0].result, resultId: randomUUID() } };
   let version = "1", revision = 0;
+  const liveSnapshot = () => ({
+    version,
+    resumeRevision: data.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId: live.assignmentId, stage: "running", startedAt, revision: ++revision, serverTime: new Date().toISOString(),
+      truncated: false, parts: [],
+    }],
+  });
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
   await page.route(url + "?**", route => route.fulfill({ json: { ...data, version, view: "compact",
     assignments: [...records.slice(0, 19), live, ...(version === "2" ? [branch] : [])] } }));
-  await page.route(url + "/status**", route => route.fulfill({ json: { ...data, version, resumeRevision: data.resumeRevision, liveAssignments: [{
-    assignmentId: live.assignmentId, stage: "running", startedAt, revision: ++revision, serverTime: new Date().toISOString(),
-    parts: [], preview: "live",
-  }] } }));
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${records[0].assignmentId}`);
+  await page.goto(`${origin}/?task=${taskId}#assignment-${records[0].assignmentId}`);
   await page.locator("#collaboration-node-" + records[12].assignmentId).click();
   const card = page.locator("#assignment-" + records[12].assignmentId);
   await expect(card).toBeFocused();
@@ -370,7 +378,7 @@ test("同任务切换后轮询新增视口上方的交接关系，不改变当�
   await expect(paragraph).toBeInViewport();
   const before = await offset();
   version = "2";
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await events.push(liveSnapshot());
   await expect(page.locator("#collaboration-node-" + branch.assignmentId)).toBeVisible();
   await expect.poll(async () => Math.abs(await offset() - before)).toBeLessThanOrEqual(2);
   await expect(paragraph).toBeInViewport();
@@ -397,7 +405,7 @@ for (const intervention of ["编辑", "滚动"]) {
       return route.fulfill({ json: { version: data.version, bodies: requestedBodies(records, ids) } });
     });
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${records[0].assignmentId}`);
+    await page.goto(`${origin}/?task=${taskId}#assignment-${records[0].assignmentId}`);
     const editor = input(page);
     try {
       await page.locator("#collaboration-node-" + target).click();
@@ -444,7 +452,7 @@ test("边缘预读失败后进入实际视口仅自动升级一次，明确失�
     return route.fulfill({ json: { version: data.version, bodies: requestedBodies(records, ids) } });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${records[1].assignmentId}`);
+  await page.goto(`${origin}/?task=${taskId}#assignment-${records[1].assignmentId}`);
   const viewport = page.getByRole("region", { name: "任务内容" });
   const card = page.locator("#assignment-" + target);
   const retry = card.getByRole("button", { name: "重试读取正文" });

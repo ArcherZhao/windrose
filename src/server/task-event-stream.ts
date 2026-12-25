@@ -97,6 +97,7 @@ export function createTaskEventStreams() {
   return {
     subscribe,
     hasSubscribers(taskId: string) { return subscriptions.has(taskId); },
+    subscribedKeys() { return [...subscriptions.keys()]; },
     publish(taskId: string, event: unknown, { terminal = false } = {}) {
       for (const subscription of subscriptions.get(taskId) ?? []) subscription.offer(event, terminal);
     },

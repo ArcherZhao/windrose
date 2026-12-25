@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type Page } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { chooseSessionMode, createDeliveredTask, input, isBoundRequest } from "./helpers.ts";
+import { chooseSessionMode, createDeliveredTask, input, isBoundRequest, mockTaskEvents } from "./helpers.ts";
 
 type Item = Record<string, any>;
 
@@ -114,15 +114,14 @@ test("待确认派发排队时从历史会话切回最近会话仍显式固定�
         },
   ];
   const dispatches: Array<{ url: string; body: Record<string, any> }> = [];
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ json: { ...await response.json(), taskEvents: false } });
-  });
   await page.route(url + "?**", route => route.fulfill({
     json: { ...detail, version: currentVersion(), assignments: currentAssignments() },
   }));
-  await page.route(url + "/status**", route => route.fulfill({
-    json: { version: currentVersion(), resumeRevision: detail.resumeRevision, liveAssignments: [] },
+  const events = await mockTaskEvents(page, taskId, () => ({
+    version: currentVersion(),
+    resumeRevision: detail.resumeRevision,
+    active: !completed,
+    liveAssignments: [],
   }));
   await page.route(`**/api/tasks/${taskId}/assignments**`, async route => {
     if (route.request().method() !== "POST") return route.fallback();
@@ -147,6 +146,12 @@ test("待确认派发排队时从历史会话切回最近会话仍显式固定�
   await expect(input(page)).toHaveText("准备发给会话 1 的草稿");
 
   completed = true;
+  await events.push({
+    version: currentVersion(),
+    resumeRevision: detail.resumeRevision,
+    active: false,
+    liveAssignments: [],
+  });
   await expect(tab(page, "会话 3")).toBeVisible();
   await expect(target(page, "会话 1")).toHaveCount(1);
   await expect(target(page, "会话 3")).toHaveCount(0);
@@ -308,26 +313,36 @@ test("被审轮次上方的审稿持续输出时，正文位置不跳动", async
   const finishedVersion = detail.version.replace(/.$/, last => last === "0" ? "1" : "0");
   let revision = 1;
   let done = false;
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ json: { ...await response.json(), taskEvents: false } });
-  });
+  const startedAt = new Date().toISOString();
+  const buildSnapshot = () => {
+    const text = "审稿输出\n\n".repeat(20 * revision) + "审稿第" + revision + "段";
+    return done
+      ? { version: finishedVersion, resumeRevision: detail.resumeRevision, active: false, liveAssignments: [] }
+      : {
+          version: detail.version,
+          resumeRevision: detail.resumeRevision,
+          active: true,
+          liveAssignments: [{
+            assignmentId: live.assignmentId,
+            revision,
+            stage: "running",
+            startedAt,
+            serverTime: new Date().toISOString(),
+            truncated: false,
+            partsRevision: revision,
+            parts: [{ type: "text", id: "a", messageId: "a", text }],
+          }],
+        };
+  };
   await page.route(url + "?**", route => route.fulfill({ json: { ...detail, version: done ? finishedVersion : detail.version,
     assignments: [a1, done ? finished : live, a2, other] } }));
-  await page.route(url + "/status**", route => {
-    const text = "审稿输出\n\n".repeat(20 * revision) + "审稿第" + revision + "段";
-    return route.fulfill({ json: done ? { version: finishedVersion, resumeRevision: detail.resumeRevision, liveAssignments: [] }
-      : { version: detail.version, resumeRevision: detail.resumeRevision, liveAssignments: [{
-        assignmentId: live.assignmentId, revision, stage: "running", serverTime: new Date().toISOString(), preview: text,
-        partsRevision: revision, parts: [{ type: "text", id: "a", messageId: "a", text }],
-      }] } });
-  });
+  const events = await mockTaskEvents(page, taskId, buildSnapshot);
   await page.setViewportSize({ width: 1000, height: 700 });
   await page.goto(`${origin}/?task=${taskId}#assignment-${a2.assignmentId}`);
   const viewport = page.getByRole("region", { name: "任务内容" });
   await expect(viewport).toContainText("审稿第1段");
   const card = page.locator(`#assignment-${a2.assignmentId}`);
-  const offset = () => card.evaluate(element => Math.round(element.getBoundingClientRect().top));
+  const offset = () => card.evaluate(element => element.getBoundingClientRect().top);
   await expect(card).toContainText("第二轮正文");
   // A real scroll takes over from the navigation's own anchor compensation; then
   // read inside the second turn, with the live review wholly above the viewport.
@@ -340,13 +355,15 @@ test("被审轮次上方的审稿持续输出时，正文位置不跳动", async
   const top = await viewport.evaluate(element => element.getBoundingClientRect().top);
   expect(Math.abs(before - top + 40)).toBeLessThan(2);
   revision++;
+  await events.push(buildSnapshot());
   await expect(viewport).toContainText("审稿第2段");
-  await expect.poll(offset).toBe(before);
+  await expect.poll(async () => Math.abs((await offset()) - before)).toBeLessThan(1);
   // Finishing swaps the live output for the result in a detail update, which the
   // reading anchor already corrects; the review observer must not add it again.
   done = true;
+  await events.push(buildSnapshot());
   await expect(viewport).toContainText("审稿完成");
-  await expect.poll(offset).toBe(before);
+  await expect.poll(async () => Math.abs((await offset()) - before)).toBeLessThan(1);
 });
 
 test("点协作图中的会话或审稿节点同步发送目标，点来源链接不改", async ({ page, request, workstation }) => {

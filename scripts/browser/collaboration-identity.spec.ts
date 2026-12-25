@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask } from "./helpers.ts";
+import { createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 test("compact 缓存命中行在补读、同会话前插和交接往返时保持业务身份", async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -54,12 +54,16 @@ test("compact 缓存命中行在补读、同会话前插和交接往返时保持
     });
     return route.fulfill({ json: { version, bodies } });
   });
-  await page.route(url + "/status**", route => route.fulfill({ json: {
-    ...data, version, resumeRevision: data.resumeRevision, liveAssignments: [{
+  const liveSnapshot = () => ({
+    version,
+    resumeRevision: data.resumeRevision,
+    active: true,
+    liveAssignments: [{
       assignmentId: live.assignmentId, stage: "running", startedAt, revision: ++revision,
-      serverTime: new Date().toISOString(), preview: "乙执行反馈", parts: [],
+      serverTime: new Date().toISOString(), truncated: false, parts: [],
     }],
-  } }));
+  });
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
   await page.setViewportSize({ width: 1440, height: 900 });
   const card = (id: string) => page.locator("#assignment-" + id);
   const cards = page.locator("article[data-assignment]");
@@ -69,7 +73,7 @@ test("compact 缓存命中行在补读、同会话前插和交接往返时保持
   const summary = raw.getByText("查看正式原文", { exact: true });
 
   try {
-    await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${cached.assignmentId}`);
+    await page.goto(`${origin}/?task=${taskId}#assignment-${cached.assignmentId}`);
     await expect(cachedCard.getByText("甲缓存正文", { exact: true })).toBeInViewport();
     expect(reads.filter(id => id === cached.assignmentId)).toHaveLength(1);
     await summary.click();
@@ -95,7 +99,7 @@ test("compact 缓存命中行在补读、同会话前插和交接往返时保持
     // their list positions without changing their assignment or result IDs.
     records = [inserted, ...records.map(item => ({ ...item, turn: item.turn + 1 }))];
     version = "identity-2";
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await events.push(liveSnapshot());
     await expect.poll(cardIds).toEqual([inserted, first, cached, spacer, deferred].map(item => item.assignmentId));
     expect(details).toContain(version);
     expect(await summary.evaluate((element, original) => element === original, originalSummary)).toBe(true);
@@ -130,7 +134,7 @@ test("compact 缓存命中行在补读、同会话前插和交接往返时保持
     await expect(branch).toBeFocused();
     await expect(raw).toHaveJSProperty("open", true);
     const lastRevision = revision;
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await events.push(liveSnapshot());
     await expect.poll(() => revision).toBeGreaterThan(lastRevision);
     expect(reads.slice().sort()).toEqual([...missing].sort());
   } finally {

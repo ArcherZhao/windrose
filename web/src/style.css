@@ -745,6 +745,16 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
 .dispatch-messages:target { box-shadow: inset 2px 0 var(--accent); }
 .message-trace { margin-inline-start: 4px; padding-inline-start: 8px; border-inline-start: 2px solid var(--line); font-size: var(--font-sm); }
 .message-trace[data-status="error"] { color: var(--danger); }
+.activity-line { display: inline-flex; align-items: baseline; gap: 6px; max-width: 100%; min-width: 0; vertical-align: bottom; }
+.activity-kind, .activity-meta { flex: none; white-space: nowrap; }
+.activity-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.activity-group { min-width: 0; }
+.activity-group > summary.activity-group-summary { display: flex; align-items: baseline; gap: 6px; cursor: pointer; list-style: none; min-width: 0; }
+.activity-group > summary.activity-group-summary::-webkit-details-marker { display: none; }
+.activity-group > summary.activity-group-summary::before { content: "▸"; flex: none; color: var(--muted); font-size: var(--font-xs); transition: transform 120ms ease; }
+.activity-group[open] > summary.activity-group-summary::before { transform: rotate(90deg); }
+.activity-group > summary.activity-group-summary > .activity-line { flex: 1 1 auto; }
+.activity-group-list { display: grid; gap: 4px; margin-block-start: 4px; padding-inline-start: 14px; max-height: 18rem; overflow-y: auto; min-width: 0; }
 .usage-popover-positioner { z-index: 8; }
 .usage-popover-panel {
   width: max-content;

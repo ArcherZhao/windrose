@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { approvalLinkState, backgroundOutcomeText, dispatchStageLabel, hasPendingTaskFeedback, pendingTaskActions, samePendingTaskFeedback, reconcileDispatchFeedback, reconcileTaskDispatchFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
+import { approvalLinkState, backgroundOutcomeText, dispatchStageLabel, hasPendingTaskFeedback, PartsPatchMismatchError, pendingTaskActions, samePendingTaskFeedback, reconcileDispatchFeedback, reconcileTaskDispatchFeedback, taskActionIndex } from "./dispatch-feedback-state.js";
 
 const live = {
   taskId: "current",
@@ -18,7 +18,6 @@ test("工作阶段与正文修订号不变时，工具活动仍能刷新", () =>
   const second = reconcileDispatchFeedback(first, "current", { ...live, activity: reading });
   assert.notEqual(second, first);
   assert.deepEqual(second.activity, reading);
-  assert.equal(second.preview, "");
   const completed = { ...reading, status: "completed", at: "2026-11-27T01:00:02Z" };
   const third = reconcileDispatchFeedback(second, "current", { ...live, activity: completed });
   assert.notEqual(third, second);
@@ -26,14 +25,15 @@ test("工作阶段与正文修订号不变时，工具活动仍能刷新", () =>
   assert.equal(reconcileDispatchFeedback(third, "current", { ...live, activity: { ...completed } }), third);
 });
 
-test("重连恢复当前活动并保留正文，切换任务时清除旧活动与正文", () => {
+test("重连恢复当前活动并保留片段，切换任务时清除旧活动与片段", () => {
   const activity = { kind: "edit", status: "in_progress", at: "2026-11-27T01:00:01Z" };
-  const first = reconcileDispatchFeedback(null, "current", { ...live, preview: "旧正文", activity });
-  const restored = reconcileDispatchFeedback({ ...first, stale: true }, "current", { ...live, activity });
+  const parts = [{ type: "text", id: "text:0", messageId: "acp:1", text: "旧正文" }];
+  const first = reconcileDispatchFeedback(null, "current", { ...live, partsRevision: 1, parts, activity });
+  const restored = reconcileDispatchFeedback({ ...first, stale: true }, "current", { ...live, partsRevision: 1, activity });
   assert.equal(restored.stale, false);
-  assert.equal(restored.preview, "旧正文");
+  assert.deepEqual(restored.parts, parts);
   const switched = reconcileDispatchFeedback(restored, "other", { ...live, assignmentId: "second" });
-  assert.equal(switched.preview, "");
+  assert.equal(switched.parts, undefined);
   assert.equal(switched.activity, undefined);
 });
 
@@ -44,20 +44,22 @@ test("停止请求在阶段和正文修订号不变时仍会刷新", () => {
   assert.equal(reconcileDispatchFeedback(stopping, "current", { ...live, stopRequested: true }), stopping);
 });
 
-test("并行派发分别保留正文与停止状态，结束一条时保留另一条", () => {
+test("并行派发分别保留片段与停止状态，结束一条时保留另一条", () => {
   const second = { ...live, assignmentId: "second" };
+  const firstParts = [{ type: "text", id: "text:0", messageId: "acp:1", text: "第一条预览" }];
+  const secondParts = [{ type: "text", id: "text:0", messageId: "acp:2", text: "第二条预览" }];
   const running = reconcileTaskDispatchFeedback(new Map(), "current", [
-    { ...live, preview: "第一条预览" }, { ...second, preview: "第二条预览" },
+    { ...live, partsRevision: 1, parts: firstParts }, { ...second, partsRevision: 1, parts: secondParts },
   ]);
   const stopping = reconcileTaskDispatchFeedback(running, "current", [
-    { ...live, stopRequested: true }, second,
+    { ...live, partsRevision: 1, stopRequested: true }, { ...second, partsRevision: 1 },
   ]);
-  assert.equal(stopping.get("first").preview, "第一条预览");
+  assert.deepEqual(stopping.get("first").parts, firstParts);
   assert.equal(stopping.get("first").stopRequested, true);
   assert.equal(stopping.get("second"), running.get("second"));
-  const remaining = reconcileTaskDispatchFeedback(stopping, "current", [second]);
+  const remaining = reconcileTaskDispatchFeedback(stopping, "current", [{ ...second, partsRevision: 1 }]);
   assert.equal(remaining.has("first"), false);
-  assert.equal(remaining.get("second").preview, "第二条预览");
+  assert.deepEqual(remaining.get("second").parts, secondParts);
 });
 
 test("纯阶段更新复用已收到的部件，正文更新后用新部件替换", () => {
@@ -382,4 +384,34 @@ test("后台工作同版本阶段变化仍刷新，父答案交付后审批和�
   const assignments = [{ assignmentId: "first", state: "running" }];
   const actions = pendingTaskActions(new Map([["first", delivered]]), "current", assignments);
   assert.deepEqual(actions.map(action => [action.kind, action.requestId]), [["approval", "approve"], ["elicitation", "answer"]]);
+});
+
+test("片段补丁按位置写入并截断，基准对不上时抛错触发重连，活动标题变化也会刷新", () => {
+  const firstPart = { type: "data-activity", id: "tool:acp:1", data: { kind: "execute", status: "in_progress", title: "git status", at: live.serverTime } };
+  const initial = reconcileDispatchFeedback(null, "current", {
+    ...live, revision: 1, partsRevision: 1, parts: [firstPart], activity: firstPart.data,
+  });
+  const updatedActivity = { ...firstPart.data, title: "git status --short" };
+  const updatedPart = { ...firstPart, data: updatedActivity };
+  const secondPart = { type: "data-activity", id: "tool:acp:2", data: { kind: "read", status: "completed", title: "README.md", at: live.serverTime } };
+  const patched = reconcileDispatchFeedback(initial, "current", {
+    ...live, revision: 2, partsRevision: 2, activity: secondPart.data,
+    partsPatch: { base: 1, length: 2, upserts: [{ index: 0, part: updatedPart }, { index: 1, part: secondPart }] },
+  });
+  assert.deepEqual(patched.parts, [updatedPart, secondPart]);
+  assert.equal(patched.partsPatch, undefined);
+  assert.equal(patched.activity.title, "README.md");
+
+  // Title-only change on activity refreshes snapshot.
+  const retitled = reconcileDispatchFeedback(initial, "current", {
+    ...live, revision: 1, partsRevision: 1, activity: updatedActivity,
+  });
+  assert.notEqual(retitled, initial);
+  assert.equal(retitled.activity.title, "git status --short");
+
+  // Base mismatch throws PartsPatchMismatchError.
+  assert.throws(() => reconcileDispatchFeedback(patched, "current", {
+    ...live, revision: 3, partsRevision: 4,
+    partsPatch: { base: 1, length: 2, upserts: [{ index: 0, part: updatedPart }] },
+  }), PartsPatchMismatchError);
 });

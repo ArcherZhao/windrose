@@ -65,8 +65,8 @@ import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { acquireSteering, appendLiveSteer, canNotifyParent, createDispatchRuntime, dispatchProgress, liveSnapshot, stoppedFeedback,
-  type LiveDispatch, type LiveProjection } from "./dispatch-runtime.ts";
+import { acquireSteering, appendLiveSteer, buildPartsPatch, canNotifyParent, createDispatchRuntime, dispatchProgress, liveSnapshot,
+  snapshotPartRevisions, stoppedFeedback, type LiveDispatch } from "./dispatch-runtime.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
@@ -654,9 +654,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
   let closing = false;
   let recovered = false;
   const reserveDirectImageUpload = imageUploadLimiter();
-  const taskEvents = config.taskEvents === true ? createTaskEventStreams() : undefined;
+  const taskEvents = createTaskEventStreams();
   const eventTimers = new Map<string, NodeJS.Timeout>();
-  const eventResumeRevisions = new Map<string, { checkedAt: number; revision: string }>();
+  const eventResumeRevisions = new Map<string, { checkedAt: number; revision: string; project?: Project }>();
+  const lastTaskEventState = new Map<string, { version: string; resumeRevision: string; alertsKey: string }>();
+  let taskEventSweep: NodeJS.Timeout | undefined;
   let closingRemote: Promise<void> | undefined;
   const statusProbes = new Map<string, Promise<ToolStatusSnapshot>>();
   const handshakeSnapshots = new Map<string, { expiresAt: number; snapshot: HandshakeSnapshot }>();
@@ -1046,47 +1048,145 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   }
 
-  function taskLiveSnapshots(taskId: string, serverTime: string, projection: LiveProjection,
-    known: Record<string, unknown> = {}, includeApproval = false, knownChildren: Record<string, unknown> = {}) {
-    return Array.from(live.values())
-      .filter(current => current.taskId === taskId)
-      .map(current => liveSnapshot(current, serverTime, projection, known[current.assignmentId], includeApproval,
-        knownChildren[current.assignmentId]));
-  }
-
   const approvalEventKey = (taskId: string) => `approvals:${taskId}`;
+  const hasTaskSubscribers = (taskId: string) =>
+    taskEvents.hasSubscribers(taskId) || taskEvents.hasSubscribers(approvalEventKey(taskId));
 
-  function taskEventSnapshot(taskId: string, terminal?: LiveDispatch, includeApproval = false) {
+  function taskEventFrame(taskId: string, terminal?: LiveDispatch, includeApproval = false) {
     const state = store.taskStatus(taskId);
     const now = Date.now();
     let access = eventResumeRevisions.get(state.projectId);
     if (!access || now - access.checkedAt >= 1500) {
-      access = { checkedAt: now, revision: taskResumeAccess(state.projectId).resumeRevision };
+      const resolved = taskResumeAccess(state.projectId);
+      access = { checkedAt: now, revision: resolved.resumeRevision, project: resolved.project };
       cacheToolSnapshot(eventResumeRevisions, state.projectId, access);
     }
+    const accountAlerts = cachedTaskAccountAlerts(store.taskToolIds(taskId), access.project);
     const serverTime = new Date(now).toISOString();
-    return {
-      type: "snapshot", version: state.version, resumeVersion: state.resumeVersion, active: state.active,
+    const partRevisions = new Map<string, number[]>();
+    const liveAssignments = Array.from(live.values())
+      .filter(current => current.taskId === taskId)
+      .map(current => {
+        partRevisions.set(current.assignmentId, snapshotPartRevisions(current));
+        return liveSnapshot(current, serverTime, includeApproval);
+      });
+    const terminalAssignments = terminal
+      ? (partRevisions.set(terminal.assignmentId, snapshotPartRevisions(terminal)), [liveSnapshot(terminal, serverTime)])
+      : undefined;
+    lastTaskEventState.set(taskId, {
+      version: state.version,
       resumeRevision: access.revision,
-      liveAssignments: taskLiveSnapshots(taskId, serverTime, "parts", undefined, includeApproval),
-      ...(terminal ? { terminalAssignments: [liveSnapshot(terminal, serverTime, "parts")] } : {}),
+      alertsKey: JSON.stringify(accountAlerts),
+    });
+    return {
+      snapshot: {
+        type: "snapshot", version: state.version, resumeVersion: state.resumeVersion, active: state.active,
+        resumeRevision: access.revision,
+        ...(Object.keys(accountAlerts).length ? { accountAlerts } : {}),
+        liveAssignments,
+        ...(terminalAssignments ? { terminalAssignments } : {}),
+      },
+      partRevisions,
+    };
+  }
+
+  function checkSubscribedTasks() {
+    if (closing) return;
+    const activeIds = new Set<string>();
+    for (const key of taskEvents.subscribedKeys()) {
+      activeIds.add(key.startsWith("approvals:") ? key.slice("approvals:".length) : key);
+    }
+    if (!activeIds.size) {
+      clearInterval(taskEventSweep);
+      taskEventSweep = undefined;
+      lastTaskEventState.clear();
+      return;
+    }
+    for (const taskId of lastTaskEventState.keys()) {
+      if (!activeIds.has(taskId)) lastTaskEventState.delete(taskId);
+    }
+    const accessByProject = new Map<string, ReturnType<typeof taskResumeAccess>>();
+    const resumeAccessFor = (projectId: string) => {
+      let resolved = accessByProject.get(projectId);
+      if (!resolved) {
+        resolved = taskResumeAccess(projectId);
+        accessByProject.set(projectId, resolved);
+      }
+      return resolved;
+    };
+    for (const taskId of activeIds) {
+      try {
+        const state = store.taskStatus(taskId);
+        const access = resumeAccessFor(state.projectId);
+        const refresh = access.project && refreshDeniedResumeAccess(taskId, access.project);
+        if (refresh) {
+          void refresh.then(() => {
+            if (closing || !hasTaskSubscribers(taskId)) return;
+            const nextAccess = taskResumeAccess(state.projectId);
+            const prior = lastTaskEventState.get(taskId);
+            if (prior && prior.resumeRevision !== nextAccess.resumeRevision) {
+              eventResumeRevisions.delete(state.projectId);
+              notifyTaskEvent(taskId);
+            }
+          }, () => {});
+        }
+        const accountAlerts = cachedTaskAccountAlerts(store.taskToolIds(taskId), access.project);
+        const alertsKey = JSON.stringify(accountAlerts);
+        const prior = lastTaskEventState.get(taskId);
+        if (!prior || prior.version !== state.version || prior.resumeRevision !== access.resumeRevision || prior.alertsKey !== alertsKey) {
+          eventResumeRevisions.delete(state.projectId);
+          notifyTaskEvent(taskId);
+        }
+      } catch (error) {
+        if (error instanceof RequestError && error.errorCode === "TASK_NOT_FOUND") {
+          taskEvents.disconnect(taskId);
+          taskEvents.disconnect(approvalEventKey(taskId));
+          lastTaskEventState.delete(taskId);
+        } else {
+          app.log.warn({ err: error, taskId }, "无法检查任务实时状态变化");
+        }
+      }
+    }
+  }
+
+  function ensureTaskEventSweep() {
+    if (!closing && !taskEventSweep) {
+      taskEventSweep = setInterval(checkSubscribedTasks, 2000).unref();
+    }
+  }
+
+  function stripAssignmentApprovals<T extends Record<string, unknown>>(item: T) {
+    const { approval: _approval, approvals: _approvals, ...rest } = item;
+    return rest;
+  }
+
+  function stripApprovalFromFrame(frame: ReturnType<typeof taskEventFrame>) {
+    return {
+      partRevisions: frame.partRevisions,
+      snapshot: {
+        ...frame.snapshot,
+        liveAssignments: frame.snapshot.liveAssignments.map(item => stripAssignmentApprovals(item)),
+      },
     };
   }
 
   function notifyTaskEvent(taskId: string, terminal?: LiveDispatch) {
     const protectedKey = approvalEventKey(taskId);
-    if (closing || !taskEvents || (!taskEvents.hasSubscribers(taskId) && !taskEvents.hasSubscribers(protectedKey))) return;
+    if (closing || !hasTaskSubscribers(taskId)) return;
     function publish() {
       try {
         const end = { terminal: terminal !== undefined };
-        if (taskEvents?.hasSubscribers(taskId)) taskEvents.publish(taskId, taskEventSnapshot(taskId, terminal), end);
-        if (taskEvents?.hasSubscribers(protectedKey)) {
-          taskEvents.publish(protectedKey, taskEventSnapshot(taskId, terminal, true), end);
-        }
+        const hasPublic = taskEvents.hasSubscribers(taskId);
+        const hasProtected = taskEvents.hasSubscribers(protectedKey);
+        if (!hasPublic && !hasProtected) return;
+        const frame = taskEventFrame(taskId, terminal, hasProtected);
+        if (hasProtected) taskEvents.publish(protectedKey, frame, end);
+        if (hasPublic) taskEvents.publish(taskId, hasProtected ? stripApprovalFromFrame(frame) : frame, end);
       } catch (error) {
         if (error instanceof RequestError && error.errorCode === "TASK_NOT_FOUND") {
-          taskEvents?.disconnect(taskId);
-          taskEvents?.disconnect(protectedKey);
+          taskEvents.disconnect(taskId);
+          taskEvents.disconnect(protectedKey);
+          lastTaskEventState.delete(taskId);
           return;
         }
         app.log.warn({ err: error, taskId }, "无法读取任务实时快照");
@@ -1552,7 +1652,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
       taskDetailCompact: true,
       ...(canApprove(request) ? { toolApprovals: true }
         : localToolApprovalsEnabled && isLocalRequest(request) ? { localApprovalUnlock: true } : {}),
-      ...(taskEvents ? { taskEvents: true } : {}),
       projects: [...entries.map(project => {
         const { id, name, previousId, archived } = project;
         return { id, name, ...(previousId ? { previousId } : {}), ...(archived ? { archived } : {}),
@@ -1969,79 +2068,66 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return { taskId };
   });
 
-  function revisionHints(raw?: string): Record<string, unknown> {
-    if (typeof raw === "string") {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-      } catch {
-        // Invalid hints request a full snapshot.
+  app.get<{ Params: { id: string } }>("/api/tasks/:id/events", { exposeHeadRoute: false }, async (request, reply) => {
+    requireTrustedRead(request);
+    const { id } = request.params;
+    const includeApproval = canApprove(request);
+    const sentParts = new Map<string, number>();
+    const sentSubagents = new Map<string, number>();
+    function project(rawFrame: unknown) {
+      const { snapshot, partRevisions } = rawFrame as ReturnType<typeof taskEventFrame>;
+      const dropApprovals = includeApproval && !canApprove(request);
+      function projectAssignment(item: ReturnType<typeof liveSnapshot>, isTerminal: boolean) {
+        let projected: Record<string, unknown> = dropApprovals ? stripAssignmentApprovals(item) : item;
+        const knownParts = sentParts.get(item.assignmentId);
+        if (knownParts === undefined || knownParts > item.partsRevision) {
+          if (!isTerminal) sentParts.set(item.assignmentId, item.partsRevision);
+        } else if (knownParts === item.partsRevision) {
+          const { parts: _parts, ...rest } = projected;
+          projected = rest;
+        } else {
+          const revisions = partRevisions.get(item.assignmentId);
+          if (revisions) {
+            const { parts: _parts, ...rest } = projected;
+            projected = { ...rest, partsPatch: buildPartsPatch(item.parts, revisions, knownParts) };
+          }
+          if (!isTerminal) sentParts.set(item.assignmentId, item.partsRevision);
+        }
+        if (item.subagentsRevision !== undefined && item.subagents) {
+          if (sentSubagents.get(item.assignmentId) === item.subagentsRevision) {
+            const { subagents: _subagents, ...rest } = projected;
+            projected = rest;
+          } else if (!isTerminal) {
+            sentSubagents.set(item.assignmentId, item.subagentsRevision);
+          }
+        }
+        if (isTerminal) {
+          sentParts.delete(item.assignmentId);
+          sentSubagents.delete(item.assignmentId);
+        }
+        return projected;
       }
-    }
-    return {};
-  }
-
-  app.get<{ Params: { id: string }; Querystring: { liveRevisions?: string; liveParts?: string; liveSubagents?: string } }>(
-    "/api/tasks/:id/status", async (request, reply) => {
-      requireTrustedRead(request);
-      reply.header("Cache-Control", "no-store");
-      const { id } = request.params;
-      let state = store.taskStatus(id);
-      let access = taskResumeAccess(state.projectId);
-      const refresh = access.project && refreshDeniedResumeAccess(id, access.project);
-      if (refresh) {
-        await refresh;
-        state = store.taskStatus(id);
-        access = taskResumeAccess(state.projectId);
+      const activeIds = new Set(snapshot.liveAssignments.map(item => item.assignmentId));
+      const terminalIds = new Set((snapshot.terminalAssignments ?? []).map(item => item.assignmentId));
+      for (const assignmentId of sentParts.keys()) {
+        if (!activeIds.has(assignmentId) && !terminalIds.has(assignmentId)) {
+          sentParts.delete(assignmentId);
+          sentSubagents.delete(assignmentId);
+        }
       }
-      const accountAlerts = cachedTaskAccountAlerts(store.taskToolIds(id), access.project);
-      const status = {
-        version: state.version,
-        resumeVersion: state.resumeVersion,
-        active: state.active,
-        resumeRevision: access.resumeRevision,
-        ...(Object.keys(accountAlerts).length ? { accountAlerts } : {}),
+      return {
+        ...snapshot,
+        liveAssignments: snapshot.liveAssignments.map(item => projectAssignment(item, false)),
+        ...(snapshot.terminalAssignments ? {
+          terminalAssignments: snapshot.terminalAssignments.map(item => projectAssignment(item, true)),
+        } : {}),
       };
-      const { liveRevisions, liveParts, liveSubagents } = request.query;
-      const projection = typeof liveParts === "string" ? "parts" : "legacy";
-      const revisions = projection === "parts" ? liveParts : liveRevisions;
-      return { ...status, liveAssignments: taskLiveSnapshots(id, new Date().toISOString(), projection,
-        revisionHints(revisions), canApprove(request), revisionHints(liveSubagents)) };
-    },
-  );
-  if (taskEvents) {
-    app.get<{ Params: { id: string }; Querystring: { subagents?: string } }>("/api/tasks/:id/events", { exposeHeadRoute: false }, async (request, reply) => {
-      requireTrustedRead(request);
-      const { id } = request.params;
-      const includeApproval = canApprove(request);
-      const sent = new Map<string, number>();
-      function delta(frame: unknown) {
-        const snapshot = frame as ReturnType<typeof taskEventSnapshot>;
-        const liveAssignments = snapshot.liveAssignments.map(item => {
-          if (item.subagentsRevision === undefined || !item.subagents) return item;
-          if (sent.get(item.assignmentId) === item.subagentsRevision) return { ...item, subagents: undefined };
-          sent.set(item.assignmentId, item.subagentsRevision);
-          return item;
-        });
-        for (const item of snapshot.terminalAssignments ?? []) sent.delete(item.assignmentId);
-        return { ...snapshot, liveAssignments };
-      }
-      const subagentDelta = request.query.subagents === "delta" ? delta : undefined;
-      // Approval frames are shared by every subscriber of the task. Drop the details once this page's
-      // grant is revoked; answering is checked again on submit.
-      const project = includeApproval ? (frame: unknown) => {
-        const projected = subagentDelta ? subagentDelta(frame) : frame as ReturnType<typeof taskEventSnapshot>;
-        if (canApprove(request)) return projected;
-        return { ...projected, liveAssignments: projected.liveAssignments.map(item => {
-          const { approval: _approval, approvals: _approvals, ...rest } = item as typeof item & { approval?: unknown; approvals?: unknown };
-          return rest;
-        }) };
-      } : subagentDelta;
-      taskEvents.subscribe(includeApproval ? approvalEventKey(id) : id, reply,
-        () => taskEventSnapshot(id, undefined, includeApproval), project);
-      return reply;
-    });
-  }
+    }
+    taskEvents.subscribe(includeApproval ? approvalEventKey(id) : id, reply,
+      () => taskEventFrame(id, undefined, includeApproval), project);
+    ensureTaskEventSweep();
+    return reply;
+  });
   app.post("/api/task-history/search", async (request, reply) => {
     reply.header("Cache-Control", "no-store");
     if (closing) return reply.code(503).send({ error: "工作机正在停止" });
@@ -2144,6 +2230,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const material = store.material(request.params.id, request.params.assignmentId);
       if (!material) throw new RequestError(404, "找不到固定材料");
       return { material };
+    },
+  );
+  app.get<{ Params: { id: string; assignmentId: string } }>(
+    "/api/tasks/:id/assignments/:assignmentId/process-parts", async (request, reply) => {
+      reply.header("Cache-Control", "no-store");
+      requireTrustedRead(request);
+      return store.processParts(request.params.id, request.params.assignmentId);
     },
   );
   app.get<{ Params: { id: string; resultId: string } }>(
@@ -3091,7 +3184,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
     clearInterval(candidateSweep);
     clearInterval(executionSweep);
     clearInterval(memorySweep);
-    taskEvents?.close();
+    clearInterval(taskEventSweep);
+    taskEventSweep = undefined;
+    taskEvents.close();
+    lastTaskEventState.clear();
     for (const timer of eventTimers.values()) clearTimeout(timer);
     eventTimers.clear();
     toolAuth.abortAll();

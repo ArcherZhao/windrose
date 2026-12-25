@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
+import { mockTaskEvents, readTaskSnapshot } from "./helpers.ts";
 
 test("本机审批授权：填写确认码后请求附带令牌，刷新后保留挑战，可重新发起被关闭的确认框", async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -15,26 +16,49 @@ test("本机审批授权：填写确认码后请求附带令牌，刷新后保�
   const requestId = randomUUID();
   const granted = (headers: Record<string, string>) => headers["x-windrose-local-approval"] === token;
 
+  let liveSnapshot!: Record<string, any>;
+  await expect.poll(async () => {
+    liveSnapshot = await readTaskSnapshot(origin, taskId);
+    return liveSnapshot.liveAssignments.length;
+  }).toBeGreaterThan(0);
+
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
     const data = await response.json();
     const extra = granted(route.request().headers()) ? { toolApprovals: true } : { localApprovalUnlock: true };
-    await route.fulfill({ response, json: { ...data, ...extra, taskEvents: false } });
+    await route.fulfill({ response, json: { ...data, ...extra } });
   });
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const headers = route.request().headers();
-    statusHeaders.push(headers["x-windrose-local-approval"]);
-    const response = await route.fetch();
-    const data = await response.json();
+  await mockTaskEvents(page, taskId, () => {
+    const serverTime = new Date().toISOString();
     const expiresAt = new Date(Date.now() + 60_000).toISOString();
-    for (const item of data.liveAssignments) {
-      item.approvalPending = { count: 1, expiresAt, locator: randomUUID() };
-      if (granted(headers)) {
-        item.approval = { requestId, cwd: "/demo", command: "printf local", requestedAt: data.serverTime, expiresAt };
-      }
-    }
-    await route.fulfill({ response, json: data });
+    const approved = statusHeaders.at(-1) === token;
+    return {
+      ...liveSnapshot,
+      liveAssignments: liveSnapshot.liveAssignments.map((item: Record<string, any>) => ({
+        ...item,
+        serverTime,
+        approvalPending: { count: 1, expiresAt, locator: randomUUID() },
+        ...(approved ? { approval: { requestId, cwd: "/demo", command: "printf local", requestedAt: serverTime, expiresAt } } : {}),
+      })),
+    };
   });
+  await page.exposeFunction("__recordLocalApprovalEventHeader", (header: string | null) => {
+    statusHeaders.push(header ?? undefined);
+  });
+  await page.addInitScript(({ taskId: targetTaskId }) => {
+    const suffix = `/api/tasks/${encodeURIComponent(targetTaskId)}/events`;
+    const wrappedFetch = window.fetch.bind(window);
+    window.fetch = async (inputArg, init) => {
+      const url = new URL(inputArg instanceof Request ? inputArg.url : String(inputArg), location.href);
+      if (url.pathname === suffix || url.pathname.endsWith(suffix)) {
+        const headers = new Headers(inputArg instanceof Request ? inputArg.headers : init?.headers);
+        await (window as Record<string, (value: string | null) => Promise<void>>).__recordLocalApprovalEventHeader(
+          headers.get("x-windrose-local-approval"),
+        );
+      }
+      return wrappedFetch(inputArg, init);
+    };
+  }, { taskId });
   let started = 0;
   await page.route("**/api/local-approval/challenge", async route => {
     expect(route.request().headers()["x-windrose-local-approval"]).toBeUndefined();
