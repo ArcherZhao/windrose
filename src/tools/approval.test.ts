@@ -5,7 +5,7 @@ import { isSupportedCodex, readPermissionApproval, resolveApprovalOutcome } from
 test("isSupportedCodex 仅放行锁定版本 2.16.1，拒绝旧版本与其他适配器", () => {
   assert.equal(isSupportedCodex("@agentclientprotocol/codex-acp", "2.16.1"), true);
   assert.equal(isSupportedCodex("@agentclientprotocol/codex-acp", "2.9.0"), false);
-  assert.equal(isSupportedCodex("@agentclientprotocol/claude-agent-acp", "0.118.1"), false);
+  assert.equal(isSupportedCodex("@agentclientprotocol/claude-agent-acp", "0.119.2"), false);
 });
 
 test("readPermissionApproval 放行 Codex 2.16.1 普通命令审批、提取 locations，并拒绝网络或额外权限扩展", () => {
@@ -91,7 +91,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "exit-plan-default", name: "Yes, manually approve edits", kind: "allow_once" },
       { optionId: "reject", name: "No, keep planning", kind: "reject_once" },
     ],
-  }, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.118.1", "claude");
+  }, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.119.2", "claude");
   assert.ok(claudePlan);
   assert.equal(claudePlan.kind, "plan");
   assert.equal(claudePlan.plan, "1. Edit a.ts\n2. Run tests");
@@ -118,9 +118,9 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "reject", name: "No", kind: "reject_once" },
     ],
   };
-  const defaultPolicy = readPermissionApproval(claudeBash, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.118.1", "claude");
+  const defaultPolicy = readPermissionApproval(claudeBash, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.119.2", "claude");
   assert.deepEqual(defaultPolicy?.options?.map(o => o.optionId), ["allow-once", "reject"]);
-  const persistentPolicy = readPermissionApproval(claudeBash, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.118.1", "claude",
+  const persistentPolicy = readPermissionApproval(claudeBash, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.119.2", "claude",
     { allowPersistentOptions: true });
   assert.deepEqual(persistentPolicy?.options?.map(o => o.optionId), ["allow-once", "allow-with-updates", "reject"]);
 
@@ -162,7 +162,7 @@ test("readPermissionApproval 按工具限制 optionId 作用域并拦截提权�
       { optionId: "allow-once", name: "Yes, enter plan mode", kind: "allow_once" },
       { optionId: "reject", name: "No", kind: "reject_once" },
     ],
-  }, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.118.1", "claude");
+  }, "s-cl", "@agentclientprotocol/claude-agent-acp", "0.119.2", "claude");
   assert.ok(claudeEnterPlan);
   assert.equal(claudeEnterPlan.kind, "tool");
   assert.deepEqual(claudeEnterPlan.options?.map(o => [o.optionId, o.scope]), [

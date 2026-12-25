@@ -37,7 +37,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (mode === "broken") reply({ protocolVersion: 2, capabilities: {} });
       else if (version === 1) reply({ protocolVersion: 1, agentCapabilities: {},
         ...(mode === "dual" ? { _meta: { steering: { supported: true } } } : {}) });
-      else reply({ protocolVersion: 2, info: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+      else reply({ protocolVersion: 2, info: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
         capabilities: { session: { options: {} } } });
       break;
     case "session/list":

@@ -8319,7 +8319,7 @@ test("多工具会话分叉：Claude 声明 sessionFork 后开放分叉且按工
   let forkEnabled = true;
   const service = await launch(config, {
     readHandshake: async tool => ({
-      agent: tool.id, version: "0.118.1", protocolVersion: 1, authMethods: 1,
+      agent: tool.id, version: "0.119.2", protocolVersion: 1, authMethods: 1,
       sessionList: true, sessionResume: true, sessionClose: true,
       sessionFork: tool.id === "claude" ? forkEnabled : false, imagePrompt: false,
     }),
@@ -8377,7 +8377,7 @@ test("工具状态暴露 ACP 认证与额度摘要，且模式切换在 HTTP 边
   ];
   const service = await launch(config, {
     readHandshake: async (_tool, opts) => ({
-      agent: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", protocolVersion: 1, authMethods: 1,
+      agent: "@agentclientprotocol/claude-agent-acp", version: "0.119.2", protocolVersion: 1, authMethods: 1,
       sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
       sessionOptions: true, authStatus: true, quotaStatus: true, imagePrompt: true,
       ...(opts.includeAccountStatus ? {
@@ -8497,7 +8497,7 @@ test("Claude 运行期观测的 quota/status_update 补充工具中心与任务�
     readHandshake: async (_tool, opts) => {
       handshakes++;
       return {
-        agent: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", protocolVersion: 1, authMethods: 1,
+        agent: "@agentclientprotocol/claude-agent-acp", version: "0.119.2", protocolVersion: 1, authMethods: 1,
         sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true,
         sessionOptions: true, authStatus: true, quotaStatus: true, imagePrompt: true,
         ...(opts.includeAccountStatus ? {
@@ -8973,7 +8973,7 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
     readHandshake: async () => {
       handshakeCalls++;
       return {
-        agent: "@agentclientprotocol/claude-agent-acp", version: "0.118.1", protocolVersion: 1, authMethods: 1,
+        agent: "@agentclientprotocol/claude-agent-acp", version: "0.119.2", protocolVersion: 1, authMethods: 1,
         sessionList: true, sessionResume: true, sessionClose: true, sessionFork: true, imagePrompt: true,
       };
     },

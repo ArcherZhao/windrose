@@ -2549,7 +2549,7 @@ test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex coll
         const reply = result => send({ id, result });
         if (method === "initialize") reply({
           protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+          agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
           agentCapabilities: { sessionCapabilities: { options: {}, resume: {} } },
         });
         else if (method === "session/new") {
@@ -2994,7 +2994,7 @@ test("Phase 2：按 optionId 精准回传计划审批、按需声明 elicitation
         appendFileSync(log, JSON.stringify({ method, params }) + "\n");
         if (method === "initialize") {
           send({ id, result: { protocolVersion: 1,
-            agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+            agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
             agentCapabilities: { sessionCapabilities: { list: {}, resume: {}, fork: {} } } } });
         } else if (method === "session/list") {
           send({ id, result: { sessions: [{ sessionId: "s-parent", cwd: process.cwd() }] } });
