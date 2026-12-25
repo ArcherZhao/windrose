@@ -1,7 +1,8 @@
 import { readPaConfig } from "../pa/config.ts";
 import { configurePrivateEnvironmentKeys } from "../tools/tool-environment.ts";
 import { PersonalAgent } from "./pa-service.ts";
-import { registerPaRoutes } from "./routes/pa.ts";
+import { PaOrganizer, type OrganizeMove } from "./pa-organize.ts";
+import { registerPaOrganizeRoutes, registerPaRoutes } from "./routes/pa.ts";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { accessSync, constants, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
@@ -388,6 +389,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   onRemoteDisabled?: () => void;
   /** Replace the system dialog (null forces the terminal code) and the terminal announcement. */
   localApproval?: { dialog?: LocalApprovalDialog | null; announce?: (code: string, expiresAt: Date) => void };
+  /** Replace the PA organize model call (tests). */
+  paOrganizeRequest?: (material: unknown, signal: AbortSignal) => Promise<unknown>;
 } = {}) {
   const dev = options.dev;
   const databasePath = resolveDatabasePath(dev?.databasePath ?? inputConfig.databasePath);
@@ -793,6 +796,22 @@ export function createApp(inputConfig: ServiceConfig, options: {
     progress: id => dispatchProgress(live.get(id)),
     queueAttention: (id, resolve) => push.queueAttention(id, resolve),
     schedule: () => schedule()},paConfig);
+  const organizer = new PaOrganizer({
+    db: store.memoryWriteDatabase(), config: paConfig, ready: () => pa.info().ready, isIdle: () => dispatchIdle(),
+    candidates: (projectId, since) => store.organizeCandidates(projectId, since),
+    taskState: taskId => {
+      try {
+        const task = store.task(taskId);
+        return { version: store.resumeVersion(taskId), title: task.title, objective: task.objective, active: task.lifecycle === "active" };
+      } catch (error) {
+        if (error instanceof RequestError) return;
+        throw error;
+      }
+    },
+    move: (move, settle) => moveCommand(move, settle).body,
+    request: options.paOrganizeRequest,
+    onError: error => app.log.warn({ err: error }, "PA 整理建议运行失败"),
+  });
   let toolAuth!: ReturnType<typeof createToolAuthRuntime>;
   const dispatch = createDispatchRuntime({
     validatePaAssignment: (assignment,action) => pa.validateAssignment(assignment,action),
@@ -859,7 +878,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     schedule();
     push.wake();
   }, () => closing);
-  memoryIdle = () => Boolean(memory) && recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
+  const dispatchIdle = () => recovered && !closing && live.size === 0 && !store.hasQueuedDispatches();
+  memoryIdle = () => Boolean(memory) && dispatchIdle();
 
   const handshakeKey = (toolId: string, cwd: string, projectId?: string) => {
     const binding = projectDirectoryBinding(cwd);
@@ -1311,7 +1331,12 @@ export function createApp(inputConfig: ServiceConfig, options: {
   function write(request: FastifyRequest, target: string, input: object, action: () => {
     status: number; body: Record<string, unknown>;
   }) {
-    const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
+    return writeCommand(text(request.headers["idempotency-key"], "Idempotency-Key", 128), target, input, action);
+  }
+
+  function writeCommand(requestId: string, target: string, input: object, action: () => {
+    status: number; body: Record<string, unknown>;
+  }) {
     const result = store.command(actor, requestId, target, input, () => {
       if (closing) throw new RequestError(503, "工作机调度不可用");
       return action();
@@ -1456,6 +1481,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   }
   registerPaRoutes(app, pa, requireLocalPa);
+  registerPaOrganizeRoutes(app, organizer, requireLocalPa);
   app.post("/api/pa/attention/device", async request => {
     requireLocalPa(request);
     const { id, enabled, subscription } = body(request);
@@ -1496,7 +1522,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
     return {
       ...(!remoteRequests.has(request.raw) && isLocalRequest(request)
-        ? paConfig.enabled ? { personalAgent: pa.info() }
+        ? paConfig.enabled ? { personalAgent: { ...pa.info(),
+            ...(organizer.projectIds().length ? { organizeProjectIds: organizer.projectIds() } : {}) } }
           : store.deletedPaChecks().length ? { personalAgent: { enabled: false, recoveryOnly: true } } : {}
         : {}),
       ...(assistant ? { assistant: { id: assistant.id, kind: assistant.kind, name: assistant.name,
@@ -1890,6 +1917,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return versioned ? { taskId, expectedTaskVersion: readTaskVersion(target.expectedTaskVersion, "目标任务版本") } : { taskId };
   }
 
+  /** The single move path for the move/merge routes and confirmed PA organize suggestions. */
+  function moveCommand(move: OrganizeMove, inTransaction?: () => void) {
+    const { requestId, sourceTaskId, merge, sessionKeys, target, expectedTaskVersion } = move;
+    const normalized = { ...(sessionKeys ? { sessionKeys } : {}), target, expectedTaskVersion };
+    const route = (merge ? taskMergePath : sessionMovePath).replace(":id", encodeURIComponent(sourceTaskId));
+    const receipt = writeCommand(requestId, route, normalized, () => {
+      const body = store.moveSessions(sourceTaskId, sessionKeys ?? "all", target, expectedTaskVersion);
+      inTransaction?.();
+      return { status: 200, body };
+    });
+    // writeCommand() refreshes the source task. The destination changed in the same transaction.
+    const { targetTaskId } = receipt.body;
+    if (typeof targetTaskId === "string") {
+      notifyTaskEvent(targetTaskId);
+      memory?.scheduleTask(targetTaskId);
+    }
+    return receipt;
+  }
+
   for (const [route, merge] of [[sessionMovePath, false], [taskMergePath, true]] as const) {
     for (const path of [route, boundWorkstationPath(route)]) {
       app.post<{ Params: { id: string } }>(path, (request, reply) => {
@@ -1909,16 +1955,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
         }
         const target = readTaskTarget(input.target, true);
         const expectedTaskVersion = readTaskVersion(input.expectedTaskVersion);
-        const normalized = { ...(sessionKeys ? { sessionKeys } : {}), target, expectedTaskVersion };
-        const receipt = write(request, route.replace(":id", encodeURIComponent(id)), normalized, () => ({
-          status: 200, body: store.moveSessions(id, sessionKeys ?? "all", target, expectedTaskVersion),
-        }));
-        // write() refreshes the source task. The destination changed in the same transaction.
-        const { targetTaskId } = receipt.body;
-        if (typeof targetTaskId === "string") {
-          notifyTaskEvent(targetTaskId);
-          memory?.scheduleTask(targetTaskId);
-        }
+        const receipt = moveCommand({ requestId: text(request.headers["idempotency-key"], "Idempotency-Key", 128),
+          sourceTaskId: id, merge, sessionKeys, target, expectedTaskVersion });
         return reply.code(receipt.status).send(receipt.body);
       });
     }
@@ -3030,6 +3068,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       }
       if (!closing) {
         pa.start();
+        organizer.start();
         recovered = true;
         candidateSweep = setInterval(() => {
           void retryBusy(() => { if (!closing) store.pruneMaterialCandidates(); }).catch(error => {
@@ -3058,6 +3097,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     toolAuth.abortAll();
     dispatch.abort();
     await pa.close();
+    await organizer.close();
     await readers.closeAll();
     void closeRemote();
     await memoryWriter?.close();

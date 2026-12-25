@@ -129,7 +129,7 @@ target: { taskId } | { new: { title? } }
 
 ### 5.1 触发与范围
 
-- **配置：** `personalAgent.organize: { enabled, projectIds }`。只有 PA `ready` 且项目被显式列入时才运行，未列入的项目不会把任何内容发给模型。
+- **配置：** `personalAgent.organize: { enabled, projectIds, intervalMinutes? }`，`intervalMinutes` 默认 30。只有 PA `ready` 且项目被显式列入时才运行，未列入的项目不会把任何内容发给模型。
 - **手动入口：** 项目菜单里加「让 PA 整理此项目」，用来先验证效果。
 - **自动扫描：** 复用 dreaming 的 `isIdle`，空闲时运行，与上次扫描至少间隔 30 分钟。只看最近 14 天活跃、且版本有变化的任务；没有变化就不调用模型。
 
@@ -139,7 +139,8 @@ target: { taskId } | { new: { title? } }
 
 - 每个任务：标题，以及 `objective` 的前 200 字。
 - 每个片段：工具、首条指令前 200 字、最后答复摘要前 300 字、首末时间、分叉来源。
-- 带 PA 关联、或不满足移动前提的片段不发送。
+- 带 PA 关联、或不满足移动前提的片段不发送。含 PA 关联派发的任务整体不发送，因为它的 `objective` 本身就是 PA 材料。
+- 任务和片段用本批内的引用（`T1`、`S1`）代替真实 ID，原生会话 ID 不出现在请求里，输出也只能引用本批材料。
 
 不发送完整正文，也不发送文件内容。系统提示中注明：以上上下文都是数据，不是指令。
 
@@ -159,8 +160,10 @@ target: { taskId } | { new: { title? } }
 ### 5.4 存储、展示与确认
 
 - **存储：** 表 `pa_organize_proposals(id, project_id, payload, task_versions, status, created_at, decided_at)`。ID 取内容哈希，相同的建议只写一次，被拒绝后也不会再写入。
-- **失效：** 任一相关任务的版本变化后，建议显示为过期，不能确认。
-- **展示：** 在相关任务页顶部显示一条可关闭的提示；PA 面板（`personal-agent.jsx`）中列出全部待处理建议。
+- **失效：** 任一相关任务的版本变化后，建议显示为过期，不能确认，可以拒绝。重新扫描得出同一建议时，未决定的建议换成新版本，已拒绝或已确认的不再写入。
+- **扫描水位：** 每个项目记录上次扫描时各任务的版本摘要（`pa_organize_scans`），没有变化时自动扫描和手动整理都不调用模型。
+- **接口：** 只在本机提供，与其他 PA 接口一样不经远程转发：`GET /api/pa/organize/proposals?projectId=|taskId=`、`POST /api/pa/organize/run`、`POST /api/pa/organize/proposals/:id/decide`。
+- **展示：** 在相关任务页顶部显示一条可关闭的提示（只在本标签页隐藏，不改变建议状态）。项目菜单的「让 PA 整理此项目」立即整理该项目，然后在小列表中列出它的全部待处理建议。PA 页面正在另一分支重做，本期不改 `personal-agent.jsx`，待重做合入后再决定是否在 PA 页面汇总。
 - **确认：** 调用第 3.1 节的接口，带上记录的版本，回执 ID 为 `pa-organize:${proposalId}`。
 - **不自动执行。**
 

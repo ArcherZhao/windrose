@@ -8,14 +8,35 @@ export type PaConfig = {
   requestTimeoutMs: number;
   maxSteps: number;
   maxOutputTokens: number;
+  /** PA session organizing suggestions. Only listed projects are ever sent to the model. */
+  organize: { enabled: boolean; projectIds: string[]; intervalMinutes: number };
 };
+
+function readOrganize(value: unknown): PaConfig["organize"] {
+  if (value === undefined) return { enabled: false, projectIds: [], intervalMinutes: 30 };
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("personalAgent.organize 必须是对象");
+  const input = value as Record<string, unknown>;
+  const unknown = Object.keys(input).find(key => !["enabled", "projectIds", "intervalMinutes"].includes(key));
+  if (unknown !== undefined) throw new Error(`未知配置项 personalAgent.organize.${unknown}`);
+  if (input.enabled !== undefined && typeof input.enabled !== "boolean") throw new Error("personalAgent.organize.enabled 必须是布尔值");
+  const ids = input.projectIds ?? [];
+  if (!Array.isArray(ids) || ids.length > 100 ||
+      ids.some(id => typeof id !== "string" || !id.trim() || id.length > 128)) {
+    throw new Error("personalAgent.organize.projectIds 必须是项目 ID 列表");
+  }
+  const interval = input.intervalMinutes ?? 30;
+  if (typeof interval !== "number" || !Number.isInteger(interval) || interval < 5 || interval > 24 * 60) {
+    throw new Error("personalAgent.organize.intervalMinutes 必须是 5 到 1440 之间的整数");
+  }
+  return { enabled: input.enabled === true, projectIds: [...new Set(ids as string[])], intervalMinutes: interval };
+}
 
 export function readPaConfig(
   value: unknown,
   tools: readonly { env?: Record<string, string | undefined> }[] = [],
   platform: NodeJS.Platform = process.platform,
 ): PaConfig {
-  const input = (value ?? {}) as Partial<PaConfig>;
+  const input = (value ?? {}) as Partial<Omit<PaConfig, "organize">> & { organize?: unknown };
   const apiKeyEnv = input.apiKeyEnv ?? "WINDROSE_PA_API_KEY";
   if (
     typeof apiKeyEnv !== "string" ||
@@ -81,5 +102,6 @@ export function readPaConfig(
     requestTimeoutMs: bound(input.requestTimeoutMs, 30_000),
     maxSteps: bound(input.maxSteps, 4),
     maxOutputTokens: bound(input.maxOutputTokens, 2048),
+    organize: readOrganize(input.organize),
   };
 }

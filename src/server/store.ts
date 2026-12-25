@@ -135,6 +135,13 @@ function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
   return end === text.length;
 }
 type Receipt = { status: number; body: Record<string, unknown> };
+type SegmentRow = {
+  id: string; toolId: string; active: number; instruction: string; reviewSourceId: string | null;
+  forkRootId: string | null; sessionId: string | null; paLinked: number;
+  resultId: string | null; sourceResultId: string | null; materialSourceResultId: string | null;
+  startedAt: string | null; finishedAt: string | null; answer: string | null;
+};
+export type OrganizeCandidate = ReturnType<Store["organizeCandidates"]>[number];
 type ImageSummary = { name: string; mimeType: InputImageMimeType; byteLength: number };
 export type ToolPreferences = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & { timeoutMs?: number };
 export type ProjectDirectoryBinding = { cwd: string; identity: string };
@@ -832,17 +839,40 @@ export class Store {
       .get(sourceTaskId, "taskId" in target ? target.taskId : sourceTaskId)) {
       throw new RequestError(409, "记忆正在整理相关任务，请稍后再移动", "TASK_MEMORY_BUSY");
     }
+    const { rows, segmentOf } = this.sessionSegments(sourceTaskId);
+    const selected = new Set(sessionKeys === "all" ? segmentOf.values() : sessionKeys);
+    const known = new Set(segmentOf.values());
+    if ([...selected].some(key => !known.has(key))) {
+      throw new RequestError(409, "要移动的会话已不在此任务中，请刷新后重试", "SESSION_MOVE_STALE");
+    }
+    const moved = rows.filter(row => selected.has(segmentOf.get(row.id)!));
+    const reasons = this.moveRejections(rows, moved);
+    if (reasons.size) throw new RequestError(409, [...reasons].join("；"), "SESSION_MOVE_REJECTED");
+    const targetTaskId = "taskId" in target ? target.taskId
+      : this.insertTask(source.projectId, moved[0]?.instruction ?? source.objective, target.new.title);
+    const assignmentIds = moved.map(row => row.id);
+    // Triggers advance only the new owner's revision.
+    this.db.prepare("UPDATE assignments SET task_id = ? WHERE id IN (SELECT value FROM json_each(?))")
+      .run(targetTaskId, JSON.stringify(assignmentIds));
+    this.advanceTaskRevision(sourceTaskId);
+    this.refreshLatestDelivery(sourceTaskId);
+    this.refreshLatestDelivery(targetTaskId);
+    const merge = sessionKeys === "all";
+    if (merge) this.changeTaskLifecycle(sourceTaskId, "archive");
+    return { taskId: sourceTaskId, targetTaskId, assignmentIds, sourceEmpty: moved.length === rows.length,
+      ...(merge ? { archived: true as const } : {}) };
+  }
+
+  /** Every turn of a task with its segment key: one per native session, or `assignment:<id>` for a turn without one. */
+  private sessionSegments(taskId: string) {
     const rows = this.db.prepare(`SELECT a.id, a.tool_id AS toolId, a.state IN (${activeAssignmentStates}) AS active, a.instruction,
         ar.source_assignment_id AS reviewSourceId, s.fork_from_assignment_id AS forkRootId,
         ${conversationSessionColumn} AS sessionId, (${paOriginPredicate(this.db, "a", { anyLink: true })}) AS paLinked,
-        r.id AS resultId, a.source_result_id AS sourceResultId, a.material_source_result_id AS materialSourceResultId
+        r.id AS resultId, a.source_result_id AS sourceResultId, a.material_source_result_id AS materialSourceResultId,
+        a.started_at AS startedAt, m.finished_at AS finishedAt, substr(r.text, 1, 300) AS answer
       FROM assignments a ${dispatchSessionJoins} LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
-      LEFT JOIN results r ON r.assignment_id = a.id
-      WHERE a.task_id = ? ORDER BY a.rowid`).all(sourceTaskId) as {
-        id: string; toolId: string; active: number; instruction: string; reviewSourceId: string | null;
-        forkRootId: string | null; sessionId: string | null; paLinked: number;
-        resultId: string | null; sourceResultId: string | null; materialSourceResultId: string | null;
-      }[];
+      LEFT JOIN results r ON r.assignment_id = a.id LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.task_id = ? ORDER BY a.rowid`).all(taskId) as SegmentRow[];
     const segmentOf = new Map<string, string>();
     for (const row of rows) {
       if (!row.reviewSourceId) segmentOf.set(row.id, row.sessionId === null ? `assignment:${row.id}` : JSON.stringify([row.toolId, row.sessionId]));
@@ -850,12 +880,11 @@ export class Store {
     for (const row of rows) {
       if (row.reviewSourceId) segmentOf.set(row.id, segmentOf.get(row.reviewSourceId) ?? `assignment:${row.id}`);
     }
-    const selected = new Set(sessionKeys === "all" ? segmentOf.values() : sessionKeys);
-    const known = new Set(segmentOf.values());
-    if ([...selected].some(key => !known.has(key))) {
-      throw new RequestError(409, "要移动的会话已不在此任务中，请刷新后重试", "SESSION_MOVE_STALE");
-    }
-    const moved = rows.filter(row => selected.has(segmentOf.get(row.id)!));
+    return { rows, segmentOf };
+  }
+
+  /** The reasons moving `moved` out of a task whose turns are `rows` is refused. */
+  private moveRejections(rows: SegmentRow[], moved: SegmentRow[]) {
     const movedIds = new Set(moved.map(row => row.id));
     const reasons = new Set<string>();
     for (const row of moved) {
@@ -874,20 +903,49 @@ export class Store {
         movedIds.has(row.id) !== movedIds.has(row.forkRootId))) {
       reasons.add("分叉重试与原失败派发需要一起移动");
     }
-    if (reasons.size) throw new RequestError(409, [...reasons].join("；"), "SESSION_MOVE_REJECTED");
-    const targetTaskId = "taskId" in target ? target.taskId
-      : this.insertTask(source.projectId, moved[0]?.instruction ?? source.objective, target.new.title);
-    const assignmentIds = moved.map(row => row.id);
-    // Triggers advance only the new owner's revision.
-    this.db.prepare("UPDATE assignments SET task_id = ? WHERE id IN (SELECT value FROM json_each(?))")
-      .run(targetTaskId, JSON.stringify(assignmentIds));
-    this.advanceTaskRevision(sourceTaskId);
-    this.refreshLatestDelivery(sourceTaskId);
-    this.refreshLatestDelivery(targetTaskId);
-    const merge = sessionKeys === "all";
-    if (merge) this.changeTaskLifecycle(sourceTaskId, "archive");
-    return { taskId: sourceTaskId, targetTaskId, assignmentIds, sourceEmpty: moved.length === rows.length,
-      ...(merge ? { archived: true as const } : {}) };
+    return reasons;
+  }
+
+  /**
+   * Bounded material for PA session organizing: the project's active tasks with activity since `since`, newest first,
+   * and the segments of each that can move on their own. Tasks with PA-delegated turns are left out. A task is mergeable when all of its segments can move together.
+   */
+  organizeCandidates(projectId: string, since: string, limit = 30) {
+    const tasks = this.db.prepare(`SELECT t.id AS taskId, t.title, t.objective,
+        max(t.created_at, coalesce(max(a.started_at), ''), coalesce(max(m.finished_at), '')) AS activeAt,
+        EXISTS (SELECT 1 FROM memory_dream_trajectories d WHERE d.task_id = t.id AND d.batch IS NOT NULL) AS memoryBusy
+      FROM tasks t LEFT JOIN assignments a ON a.task_id = t.id LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE t.project_id = ? AND t.lifecycle = 'active' GROUP BY t.id HAVING activeAt >= ?
+      ORDER BY activeAt DESC, t.rowid DESC LIMIT ?`).all(projectId, since, limit) as {
+        taskId: string; title: string | null; objective: string; activeAt: string; memoryBusy: number;
+      }[];
+    const ownerOf = this.db.prepare("SELECT task_id AS taskId FROM assignments WHERE id = ?");
+    return tasks.flatMap(task => {
+      const { rows, segmentOf } = this.sessionSegments(task.taskId);
+      // A task holding PA-delegated turns carries PA material in its objective too. Leave it out entirely.
+      if (rows.some(row => row.paLinked)) return [];
+      const groups = new Map<string, SegmentRow[]>();
+      for (const row of rows) {
+        const key = segmentOf.get(row.id)!;
+        groups.set(key, [...groups.get(key) ?? [], row]);
+      }
+      const segments = [...groups].map(([key, members]) => {
+        const turns = members.filter(row => !row.reviewSourceId);
+        const first = turns[0] ?? members[0];
+        const answered = turns.filter(row => row.answer !== null).at(-1);
+        const times = members.flatMap(row => [row.startedAt, row.finishedAt]).filter((value): value is string => Boolean(value)).sort();
+        const forkRoot = first.forkRootId && first.forkRootId !== first.id ? first.forkRootId : undefined;
+        const forkKey = forkRoot && segmentOf.get(forkRoot);
+        const forkTask = forkRoot && !forkKey ? (ownerOf.get(forkRoot) as { taskId: string } | undefined)?.taskId : undefined;
+        return { key, toolId: first.toolId, firstInstruction: first.instruction.slice(0, 200), lastAnswer: answered?.answer ?? null,
+          firstAt: times[0] ?? null, lastAt: times.at(-1) ?? null,
+          ...(forkKey && forkKey !== key ? { forkFromKey: forkKey } : {}), ...(forkTask ? { forkFromTaskId: forkTask } : {}),
+          movable: !task.memoryBusy && !this.moveRejections(rows, members).size };
+      });
+      return [{ taskId: task.taskId, title: task.title, objective: task.objective.slice(0, 200), version: this.resumeVersion(task.taskId),
+        memoryBusy: Boolean(task.memoryBusy), mergeable: !task.memoryBusy && rows.length > 0 && !this.moveRejections(rows, rows).size,
+        segments }];
+    });
   }
 
   /** Mirrors the overview_record_delivery_by_completion trigger for a task whose turns changed owner. */

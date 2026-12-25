@@ -84,7 +84,7 @@ export type ServiceConfig = {
   codexGracefulStop?: boolean;
   claudeGracefulStop?: boolean;
   memory?: Partial<Omit<MemoryConfig, "dreaming">> & { dreaming?: Partial<MemoryConfig["dreaming"]> };
-  personalAgent?: Partial<import("../pa/config.ts").PaConfig>;
+  personalAgent?: Partial<Omit<import("../pa/config.ts").PaConfig, "organize">> & { organize?: Partial<import("../pa/config.ts").PaConfig["organize"]> };
   review?: ReviewConfig;
 };
 

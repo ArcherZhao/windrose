@@ -2075,3 +2075,15 @@ select:where(:not([multiple], [size])):dir(rtl) {
 .task-move-actions { display: flex; justify-content: flex-end; }
 .fork-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
 .session-tab-detail-move { justify-self: start; }
+.pa-organize-banner ul, .pa-organize-dialog ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.pa-organize-banner { margin-top: 8px; }
+.pa-organize-item {
+  position: relative; display: grid; gap: 4px; padding: 8px 36px 8px 12px;
+  border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface);
+}
+.pa-organize-item p { margin: 0; overflow-wrap: anywhere; }
+.pa-organize-item strong { margin-right: 6px; }
+.pa-organize-item[data-status="expired"] > p:first-child { color: var(--muted); }
+.pa-organize-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pa-organize-dismiss { position: absolute; top: 4px; right: 4px; }
+.pa-organize-dialog .task-history-results { padding: 12px 14px; }

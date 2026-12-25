@@ -42,3 +42,13 @@ test("personalAgent 拒绝未知 provider 和不安全地址", () => {
   assert.throws(() => readPaConfig({ baseUrl: "not a url" }), /模型地址和协议/);
   assert.equal(readPaConfig({ baseUrl: "http://127.0.0.1:11434/v1" }).baseUrl, "http://127.0.0.1:11434/v1");
 });
+
+test("personalAgent.organize 默认关闭，校验项目列表和扫描间隔", () => {
+  assert.deepEqual(readPaConfig({}).organize, { enabled: false, projectIds: [], intervalMinutes: 30 });
+  assert.deepEqual(readPaConfig({ organize: { enabled: true, projectIds: ["a", "a", "b"], intervalMinutes: 60 } }).organize,
+    { enabled: true, projectIds: ["a", "b"], intervalMinutes: 60 });
+  assert.throws(() => readPaConfig({ organize: [] as never }), /organize 必须是对象/);
+  assert.throws(() => readPaConfig({ organize: { projectIds: "a" } as never }), /projectIds/);
+  assert.throws(() => readPaConfig({ organize: { intervalMinutes: 1 } }), /intervalMinutes/);
+  assert.throws(() => readPaConfig({ organize: { auto: true } as never }), /未知配置项/);
+});

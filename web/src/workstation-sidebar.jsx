@@ -130,7 +130,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
-  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, onRenameTask, onDeleteTask, onMergeTask, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
+  onQueueToggle, queueCounts, onOpenArchive, onArchiveTask, onRenameTask, onDeleteTask, onMergeTask, organizeProjectIds = [], onOrganizeProject, archiveBusy, onOpenOverviewArchive, taskPins, pinnedSummaries, sidebarFacts }) {
   const { workstation, taskStatuses } = useContext(WorkspaceContext);
   const taskSearch = useSidebarTaskSearch();
   const { newTaskLink, taskLink, toolsLink, memoryLink, personalAgentLink } = workstation;
@@ -251,7 +251,8 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
           <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
           {[...groups].map(([id, rows]) => <section className="task-group" key={id}>
             <ProjectGroupHeading newTask={() => onNewTask(id, id === assistant?.id ? "assistant" : undefined)}
-              manage={onManageProjects && id !== assistant?.id ? () => onManageProjects(id) : undefined}>
+              manage={onManageProjects && id !== assistant?.id ? () => onManageProjects(id) : undefined}
+              organize={onOrganizeProject && organizeProjectIds.includes(id) ? () => onOrganizeProject(id) : undefined}>
               {projectNames.get(id) ?? id} <small>· {targetLabel}</small>
               {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${projectNames.get(id) ?? id}新建任务`}
                 onClick={() => onNewTask(id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}

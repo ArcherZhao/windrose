@@ -69,7 +69,24 @@ const forkFixtureSource = `
   }
 `;
 
-type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "memory-recovery" | "review";
+type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "memory-recovery" | "review" | "organize";
+
+type OrganizeMaterial = { tasks: { id: string; title?: string; sessions: { id: string; firstInstruction: string }[] }[] };
+const organizeKey = "WINDROSE_PA_ORGANIZE_BROWSER_KEY";
+/** Fake PA organize runner: move the "move-b" session into "目标任务 B", and merge "要并入的任务" into it. */
+async function organizeFixture(material: unknown) {
+  const { tasks } = material as OrganizeMaterial;
+  const target = tasks.find(task => task.title === "目标任务 B");
+  if (!target) return { suggestions: [] };
+  const source = tasks.find(task => task.sessions.some(session => session.firstInstruction.endsWith("move-b")));
+  const session = source?.sessions.find(item => item.firstInstruction.endsWith("move-b"));
+  const merge = tasks.find(task => task.title === "要并入的任务");
+  return { suggestions: [
+    ...(source && session ? [{ kind: "move", sessions: [{ taskId: source.id, sessionKey: session.id }], target: { taskId: target.id },
+      reason: "会话二在处理目标任务 B 的问题" }] : []),
+    ...(merge ? [{ kind: "merge", fromTaskId: merge.id, toTaskId: target.id, reason: "两个任务在做同一件事" }] : []),
+  ] };
+}
 type Workstation = {
   origin: string;
   databasePath: string;
@@ -138,6 +155,7 @@ export const test = base.extend<{
         corruptMemoryIndexBaseWithWal(effective.indexDatabasePath);
       }
       if (reviewFixture) execFileSync("git", ["init", "--quiet", directory]);
+      if (workstationMode === "organize") process.env[organizeKey] = "fixture";
       app = createApp({
         port: 0,
         databasePath,
@@ -155,7 +173,9 @@ export const test = base.extend<{
         pushNotifications: false,
         memory,
         ...(timelineFixture ? { taskEvents: true } : {}),
-      }, { assistantCwd: assistantEnabled ? join(directory, "assistant") : false, ...(forkFixture ? {} : { execute: async (_tool, options) => {
+        ...(workstationMode === "organize" ? { personalAgent: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fixture",
+          apiKeyEnv: organizeKey, organize: { enabled: true, projectIds: [projectId] } } } : {}),
+      }, { ...(workstationMode === "organize" ? { paOrganizeRequest: organizeFixture } : {}), assistantCwd: assistantEnabled ? join(directory, "assistant") : false, ...(forkFixture ? {} : { execute: async (_tool, options) => {
         executions++;
         receivedPrompts.push(options.prompt);
         if (reviewFixture && options.prompt.includes("你是独立审稿官。严格只读。")) {
