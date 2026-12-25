@@ -116,8 +116,7 @@ export function trackV2Usage(sample: ToolTelemetry) {
 }
 
 /**
- * v2 `token_usage` reports the tokens of one model call. Sum the root session's calls in this turn.
- * A prompt result that carries `usage` still replaces the sum (see observeV2PromptUsage).
+ * v2 `token_usage` reports the tokens of one model call. Adds them to `sample.tokens`; the caller sets the scope.
  */
 export function addV2TokenUsage(sample: ToolTelemetry, usage: unknown) {
   if (!usage || typeof usage !== "object") return;
@@ -131,9 +130,7 @@ export function addV2TokenUsage(sample: ToolTelemetry, usage: unknown) {
     tokens[field] = sum;
     counted = true;
   }
-  if (!counted) return;
-  sample.tokens = tokens;
-  sample.tokenScope = "turn";
+  if (counted) sample.tokens = tokens;
 }
 
 /** Called only for the resolved foreground turn, never for repeated idle snapshots. */
