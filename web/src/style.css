@@ -2075,5 +2075,3 @@ select:where(:not([multiple], [size])):dir(rtl) {
 .task-move-actions { display: flex; justify-content: flex-end; }
 .fork-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
 .session-tab-detail-move { justify-self: start; }
-.task-move-actions button[type="submit"] { border-color: var(--accent-solid); background: var(--accent-solid); color: var(--accent-ink); }
-.task-move-actions button[type="submit"]:not(:disabled):hover { border-color: var(--accent-solid-hover); background: var(--accent-solid-hover); }

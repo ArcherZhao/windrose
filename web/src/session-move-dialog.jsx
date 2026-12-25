@@ -102,7 +102,7 @@ export function SessionMoveDialog({ mode, heading, request, historyQueue, queueK
           const selected = target?.taskId === item.taskId;
           return <HistoryItem key={item.taskId} item={item} projectNames={projectNames} toolNames={toolNames}
             statusNames={statusNames} selected={selected} action={<button type="button" className="quiet" aria-pressed={selected}
-              disabled={busy} onClick={() => choose(item)}>{selected ? "已选择" : "选择"}</button>} />;
+              aria-label={`选择「${taskDisplayTitle(item)}」`} disabled={busy} onClick={() => choose(item)}>{selected ? "已选择" : "选择"}</button>} />;
         })}
       </ul> : view.status === "ready" && <p role="status">{query.trim() ? "没有符合条件的任务。" : "同项目暂无其他进行中的任务。"}</p>)}
       {view.status === "ready" && view.more && <p className="muted">仅显示最近的任务，可输入关键词查找。</p>}
@@ -125,7 +125,7 @@ export function SessionMoveDialog({ mode, heading, request, historyQueue, queueK
       {mode === "merge" && <p className="muted">此任务的全部会话都会移过去，随后此任务归档。</p>}
       {error && <p className="notice" role="alert">{error}</p>}
       <div className="task-move-actions">
-        <button type="submit" disabled={busy || !target || (segments && !keys.size)}>{busy ? "正在处理…" : submitLabel}</button>
+        <button type="submit" className="tool-primary" disabled={busy || !target || (segments && !keys.size)}>{busy ? "正在处理…" : submitLabel}</button>
       </div>
     </form>
   </dialog>;
