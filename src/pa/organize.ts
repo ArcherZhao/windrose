@@ -133,6 +133,9 @@ export function validateOrganize(response: unknown, batch: OrganizeBatch): Organ
   return accepted;
 }
 
+/** The model answered but its output is unusable (truncated or not JSON). Retrying the same material will not help. */
+export class OrganizeOutputError extends Error {}
+
 /** A single read-only completion through the PA provider plumbing: no tools, no mandate conversation. */
 export async function requestOrganize(config: PaModelConfig, apiKey: string | undefined, material: unknown, signal: AbortSignal): Promise<unknown> {
   const model = makePaModel(config);
@@ -147,11 +150,12 @@ export async function requestOrganize(config: PaModelConfig, apiKey: string | un
     messages: [{ role: "user", content: JSON.stringify(material), timestamp: Date.now() }] });
   const message = await (await stream(model, context)).result();
   signal.throwIfAborted();
-  if (failure || message.stopReason !== "stop") throw new Error(failure ?? "PA 整理请求失败或输出被截断");
+  if (failure || (message.stopReason !== "stop" && message.stopReason !== "length")) throw new Error(failure ?? "PA 整理请求失败");
+  if (message.stopReason === "length") throw new OrganizeOutputError("PA 整理输出被截断");
   const text = message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("").trim();
   try {
     return JSON.parse(text.replace(/^\x60\x60\x60(?:json)?\s*/i, "").replace(/\s*\x60\x60\x60$/, ""));
   } catch {
-    throw new Error("PA 整理未返回有效 JSON");
+    throw new OrganizeOutputError("PA 整理未返回有效 JSON");
   }
 }
