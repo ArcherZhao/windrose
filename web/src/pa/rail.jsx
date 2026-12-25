@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { decideOrganize, organizeSummary } from "../pa-organize.jsx";
 import { statusNames } from "../task-status.js";
 import { attentionLabels, mandatePhaseLabel, phaseLabels, resultScopes, scopeLabel, timeLabel } from "./labels.js";
 
@@ -23,7 +24,8 @@ function needsYou(data) {
     groups.get(key).items.push(item);
   }
   const checks = data.deletedPaChecks ?? [];
-  return { drafts, groups, checks, count: drafts.length + groups.size + checks.length };
+  const organize = data.enabled ? data.organizeProposals ?? [] : [];
+  return { drafts, groups, checks, organize, count: drafts.length + groups.size + checks.length + organize.length };
 }
 
 /** Same count as the rail section, for the narrow-screen badge. */
@@ -60,9 +62,58 @@ function AttentionItem({ item, mandate, events, data, taskHref, onFollowTask, wr
   </li>;
 }
 
-function NeedsYou({ data, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid, taskHref, onFollowTask }) {
+function OrganizeProposal({ proposal, data, client, projectNames, taskHref, onFollowTask, onDecided, onError, disabled }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const expired = proposal.status === "expired";
+  const sourceTaskId = proposal.source?.taskId;
+  const targetTaskId = proposal.target?.taskId;
+  const projectName = projectNames?.get(proposal.projectId)
+    ?? data.targets?.find(target => target.projectId === proposal.projectId)?.name
+    ?? proposal.projectId;
+  async function decide(decision) {
+    setBusy(true);
+    setError("");
+    try {
+      const result = await decideOrganize(client.api, proposal.id, decision);
+      onDecided(proposal, result);
+    } catch (failure) {
+      if (mounted.current) {
+        setError(failure.message || "操作未完成，请重试。");
+        setBusy(false);
+      }
+      onError?.();
+    }
+  }
+  return <li className="pa-rail-item" data-phase={expired ? undefined : "attention"} data-status={proposal.status}>
+    <div className="pa-rail-heading">
+      <span>会话整理{expired ? " · 已过期" : ""}</span>
+      {projectName && <small>{projectName}</small>}
+    </div>
+    <div className="pa-rail-organize">
+      <p className="pa-rail-organize-summary">{organizeSummary(proposal)}</p>
+      <p className="muted">{proposal.reason}</p>
+      {expired && <p className="muted">相关任务已有变化，不能再确认，可拒绝后等待 PA 重新整理。</p>}
+      {error && <p className="notice" role="alert">{error}</p>}
+      <div className="pa-actions">
+        <button type="button" className="tool-primary" disabled={disabled || busy || expired} onClick={() => void decide("confirm")}>确认</button>
+        <button type="button" className="quiet" disabled={disabled || busy} onClick={() => void decide("reject")}>拒绝</button>
+        {sourceTaskId && <a className="pa-link" href={taskHref(sourceTaskId)} onClick={event => onFollowTask(event, sourceTaskId)}>来源任务</a>}
+        {targetTaskId && <a className="pa-link" href={taskHref(targetTaskId)} onClick={event => onFollowTask(event, targetTaskId)}>目标任务</a>}
+      </div>
+    </div>
+  </li>;
+}
+
+function NeedsYou({ data, client, projectNames, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid,
+  taskHref, onFollowTask, onOrganizeDecided, onOrganizeError }) {
   const mandates = data.mandates ?? [];
-  const { drafts, groups, checks, count } = needsYou(data);
+  const { drafts, groups, checks, organize, count } = needsYou(data);
   if (!count) return null;
   const events = new Map((data.events ?? []).map(event => [event.id, event]));
   const dismiss = items => write("/api/pa/attention/dismiss", { ids: items.map(item => item.id) });
@@ -95,6 +146,8 @@ function NeedsYou({ data, onFocus, write, onPrepare, preparing, disabled, recove
           </div>}
         </li>;
       })}
+      {organize.map(proposal => <OrganizeProposal key={proposal.id} {...{ proposal, data, client, projectNames, taskHref, onFollowTask,
+        disabled }} onDecided={onOrganizeDecided} onError={onOrganizeError} />)}
       {checks.map(item => <li key={item.assignmentId} className="pa-rail-item" data-phase="attention">
         <form className="pa-deleted-check" onSubmit={event => {
           event.preventDefault();
@@ -206,8 +259,8 @@ function MandateDetail({ mandate, data, client, taskHref, onFollowTask, write, o
   </div>;
 }
 
-export function Rail({ data, focusId, onFocus, client, taskHref, onFollowTask, write, post, onPrepare, preparing,
-  onStatus, statusFor, disabled, recoveryDisabled, workstationUuid }) {
+export function Rail({ data, focusId, onFocus, client, projectNames, taskHref, onFollowTask, write, post, onPrepare, preparing,
+  onStatus, statusFor, onOrganizeDecided, onOrganizeError, disabled, recoveryDisabled, workstationUuid }) {
   const [showEnded, setShowEnded] = useState(false);
   const mandates = data.mandates ?? [];
   const following = mandates.filter(m => m.status !== "cancelled").reverse();
@@ -222,7 +275,8 @@ export function Rail({ data, focusId, onFocus, client, taskHref, onFollowTask, w
       statusItems={statusFor(m.id)} />}
   </li>;
   return <>
-    <NeedsYou {...{ data, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid, taskHref, onFollowTask }} />
+    <NeedsYou {...{ data, client, projectNames, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid,
+      taskHref, onFollowTask, onOrganizeDecided, onOrganizeError }} />
     <section className="pa-rail-section" aria-label="在跟进">
       <h3>在跟进 <span className="pa-count">{following.length}</span></h3>
       {following.length ? <ul>{following.map(row)}</ul> : <p className="muted">确认派发后，委托会出现在这里。</p>}

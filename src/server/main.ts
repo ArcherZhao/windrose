@@ -1480,7 +1480,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       throw new RequestError(403,"请求来源不受信任");
     }
   }
-  registerPaRoutes(app, pa, requireLocalPa);
+  registerPaRoutes(app, pa, requireLocalPa, organizer);
   registerPaOrganizeRoutes(app, organizer, requireLocalPa);
   app.post("/api/pa/attention/device", async request => {
     requireLocalPa(request);

@@ -8,6 +8,8 @@ const shortTitle = title => {
 
 const dismissedKey = "windrose-pa-organize-dismissed";
 const post = (api, path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+export const decideOrganize = (api, id, decision) =>
+  post(api, `/api/pa/organize/proposals/${encodeURIComponent(id)}/decide`, { decision });
 const name = task => `「${shortTitle(task?.title ?? "") || "未命名任务"}」`;
 
 function readDismissed() {
@@ -32,7 +34,7 @@ function OrganizeItem({ api, proposal, currentTaskId, taskHref, onFollowTask, on
     setBusy(true);
     setError("");
     try {
-      const result = await post(api, `/api/pa/organize/proposals/${encodeURIComponent(proposal.id)}/decide`, { decision });
+      const result = await decideOrganize(api, proposal.id, decision);
       onDecided(proposal, result);
     } catch (failure) {
       setError(failure.message || "操作未完成，请重试。");

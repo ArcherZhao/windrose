@@ -208,14 +208,18 @@ export class PaOrganizer {
         target: "taskId" in payload.target ? task(payload.target.taskId) : { new: payload.target.new } };
   }
 
-  /** Undecided suggestions for a project or for every task they involve. */
-  list(filter: { projectId?: string; taskId?: string }) {
-    const rows = filter.taskId
+  /** Undecided suggestions for a project, for every task they involve, or across all listed projects. */
+  list(filter: { projectId?: string; taskId?: string } = {}) {
+    const allowed = new Set(this.listed());
+    if (!allowed.size) return [];
+    const rows = filter.taskId !== undefined
       ? this.db.prepare(`SELECT * FROM pa_organize_proposals WHERE status = 'pending' AND EXISTS (
           SELECT 1 FROM json_each(task_versions) WHERE key = ?) ORDER BY created_at DESC, rowid DESC`).all(filter.taskId)
-      : this.db.prepare(`SELECT * FROM pa_organize_proposals WHERE status = 'pending' AND project_id = ?
-          ORDER BY created_at DESC, rowid DESC`).all(filter.projectId ?? "");
-    const allowed = new Set(this.listed());
+      : filter.projectId !== undefined
+        ? this.db.prepare(`SELECT * FROM pa_organize_proposals WHERE status = 'pending' AND project_id = ?
+            ORDER BY created_at DESC, rowid DESC`).all(filter.projectId)
+        : this.db.prepare(`SELECT * FROM pa_organize_proposals WHERE status = 'pending'
+            ORDER BY created_at DESC, rowid DESC`).all();
     return (rows as Row[]).filter(row => allowed.has(row.project_id)).map(row => this.view(row));
   }
 

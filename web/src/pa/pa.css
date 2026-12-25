@@ -177,6 +177,17 @@
 .pa-rail-item[data-phase="done"] > .pa-rail-row::before { background: var(--success); }
 .pa-rail-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pa-rail-row > small { color: var(--subtle); font-size: var(--font-xs); white-space: nowrap; }
+.pa-rail-heading {
+  display: grid; grid-template-columns: 8px minmax(0, 1fr) auto; align-items: center; gap: 2px 8px;
+  min-height: 28px; padding: 4px 8px 0; font-size: var(--font-md);
+}
+.pa-rail-heading::before { content: ""; width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--subtle); }
+.pa-rail-item[data-phase="attention"] > .pa-rail-heading::before { background: var(--warning); }
+.pa-rail-heading > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pa-rail-heading > small { color: var(--subtle); font-size: var(--font-xs); white-space: nowrap; max-width: 100px; overflow: hidden; text-overflow: ellipsis; }
+.pa-rail-organize { display: grid; gap: 4px; padding: 0 8px 4px 24px; font-size: var(--font-sm); }
+.pa-rail-organize p { margin: 0; overflow-wrap: anywhere; }
+.pa-rail-item[data-status="expired"] .pa-rail-organize-summary { color: var(--muted); }
 .pa-rail-item > .pa-actions, .pa-detail, .pa-deleted-check { padding: 0 8px 0 24px; }
 .pa-rail-item .pa-actions button { font-size: var(--font-sm); }
 .pa-rail-item .pa-attention-items { display: grid; gap: 8px; margin: 0; padding: 0 8px 0 24px; list-style: none; }

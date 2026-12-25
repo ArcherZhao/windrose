@@ -96,3 +96,52 @@ test("项目菜单「让 PA 整理此项目」立即整理并列出建议，可�
   await expect(banner(page)).toHaveCount(0);
   expect(await pending(origin, request)).toHaveLength(1);
 });
+
+test("PA 右侧栏「需要你处理」：展示整理建议、确认后刷新过期状态，窄屏显示计数并可拒绝", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { sourceId, targetId, mergeId } = await seed(origin, request);
+  const run = await request.post(`${origin}/api/pa/organize/run`, { data: { projectId } });
+  expect((await run.json()).proposals).toHaveLength(2);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto(`${origin}/?pa`);
+  const rail = page.getByRole("complementary", { name: "跟进" });
+  const needsYou = rail.getByRole("region", { name: "需要你处理" });
+  await expect(needsYou.locator("h3")).toContainText("2");
+  await expect(needsYou.getByRole("listitem")).toHaveCount(2);
+
+  const mergeItem = needsYou.getByRole("listitem").filter({ hasText: "并入任务" });
+  await expect(mergeItem).toContainText("浏览器测试项目");
+  await expect(mergeItem).toContainText("两个任务在做同一件事");
+  await expect(mergeItem.getByRole("link", { name: "来源任务" })).toHaveAttribute("href", new RegExp(mergeId));
+  await expect(mergeItem.getByRole("link", { name: "目标任务" })).toHaveAttribute("href", new RegExp(targetId));
+
+  const moveItem = needsYou.getByRole("listitem").filter({ hasText: "移到任务" });
+  await expect(moveItem.getByRole("link", { name: "来源任务" })).toHaveAttribute("href", new RegExp(sourceId));
+  await expect(moveItem.getByRole("link", { name: "目标任务" })).toHaveAttribute("href", new RegExp(targetId));
+
+  await mergeItem.getByRole("button", { name: "确认" }).click();
+  await expect(notice(page, /已按 PA 建议将任务/)).toBeVisible();
+  await expect(notice(page, /已按 PA 建议将任务/).getByRole("link", { name: "前往" })).toHaveAttribute("href", new RegExp(targetId));
+  await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${mergeId}`)).json()).lifecycle).toBe("archived");
+  expect(await taskAssignments(origin, request, targetId)).toHaveLength(2);
+
+  // Confirming the merge changed task B, so the remaining move suggestion refreshes to expired immediately.
+  await expect(needsYou.locator("h3")).toContainText("1");
+  await expect(needsYou.getByRole("listitem")).toHaveCount(1);
+  await expect(moveItem).toContainText("已过期");
+  await expect(moveItem.getByRole("button", { name: "确认" })).toBeDisabled();
+
+  // Narrow viewport: badge shows the pending organize suggestion count and drawer allows rejecting it.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const railButton = page.getByRole("region", { name: "个人助理对话" }).getByRole("button", { name: /^跟进/ });
+  await expect(railButton).toContainText("1");
+  await railButton.click();
+  await expect(rail).toBeVisible();
+  const mobileNeedsYou = rail.getByRole("region", { name: "需要你处理" });
+  await expect(mobileNeedsYou.getByRole("listitem")).toHaveCount(1);
+  await mobileNeedsYou.getByRole("button", { name: "拒绝" }).click();
+  await expect(mobileNeedsYou).toHaveCount(0);
+  await expect(railButton).not.toContainText("1");
+  expect(await pending(origin, request)).toEqual([]);
+});

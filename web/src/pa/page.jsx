@@ -28,7 +28,8 @@ function readFlag(key) {
   try { return localStorage.getItem(key) === "1"; } catch { return false; }
 }
 
-export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tasks = [], projectNames, taskHref, onFollowTask, disabled = false }) {
+export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tasks = [], projectNames, taskHref, onFollowTask,
+  onOrganizeMoved, organizeRefresh = 0, disabled = false }) {
   const [data, setData] = useState(null);
   const [readError, setReadError] = useState("");
   const [writeError, setWriteError] = useState("");
@@ -66,6 +67,9 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
+  useEffect(() => {
+    if (organizeRefresh) wake.current?.();
+  }, [organizeRefresh]);
   useEffect(() => {
     if (disabled) { setData(null); return; }
     return client.pollWhileVisible(async (read, signal) => {
@@ -270,6 +274,19 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     });
     if (ok) setSettingsOpen(false);
   }
+  function onOrganizeDecided(proposal, result) {
+    if (!mounted.current) return;
+    readEpoch.current++;
+    setData(current => current ? {
+      ...current,
+      organizeProposals: (current.organizeProposals ?? []).filter(item => item.id !== proposal.id),
+    } : current);
+    if (result.receipt) onOrganizeMoved?.(proposal, result.receipt);
+    wake.current?.();
+  }
+  function onOrganizeError() {
+    if (mounted.current) wake.current?.();
+  }
 
   if (!data) return <section className="pa-shell" aria-label="个人助理对话">
     <div className="pa-main">
@@ -352,8 +369,8 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       const rail = <aside className={railOpen ? "pa-rail is-open" : "pa-rail"} aria-label="跟进">
       <button type="button" className="quiet pa-rail-close" onClick={() => setRailOpen(false)} aria-label="关闭跟进栏">
         <X size={16} aria-hidden="true" /></button>
-      <Rail {...{ data, focusId, client, taskHref, onFollowTask, write, post, workstationUuid }} onFocus={focusMandate}
-        onPrepare={prepareRetest} preparing={Boolean(retest)} onStatus={mandateStatus}
+      <Rail {...{ data, focusId, client, projectNames, taskHref, onFollowTask, write, post, workstationUuid, onOrganizeDecided, onOrganizeError }}
+        onFocus={focusMandate} onPrepare={prepareRetest} preparing={Boolean(retest)} onStatus={mandateStatus}
         statusFor={id => statusByMandate[id]} disabled={readOnly}
         recoveryDisabled={disabled || busy || Boolean(uncertain)} />
     </aside>;
