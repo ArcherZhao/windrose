@@ -210,6 +210,12 @@ test("按任务合计的保护线在双派发同时运行时生效，超限后 l
   assert.equal(first.parts.length, frozenCount);
   assert.equal(first.activity?.title, "README.md");
   assert.equal(first.activity?.status, "in_progress");
+
+  // Updating an existing activity in place still succeeds even after reaching the byte limit.
+  const firstId = first.parts[0].id.replace(/^tool:acp:/, "");
+  appendLiveActivity(first, { id: firstId, kind: "execute", status: "failed", title: title + " done", at: "2026-01-01T00:00:10Z" });
+  assert.equal(first.parts[0].type === "data-activity" && first.parts[0].data.status, "failed");
+  assert.equal(first.parts[0].type === "data-activity" && first.parts[0].data.title, title + " done");
 });
 
 test("editLiveMessage 触及字节保护线后不写入被拒内容，后续重投影仍受保护线约束，增量字节统计精确", () => {

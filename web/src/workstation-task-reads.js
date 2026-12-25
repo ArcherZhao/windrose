@@ -1,5 +1,4 @@
 import { reconcileTaskDispatchFeedback } from "./dispatch-feedback-state.js";
-import { liveStates } from "./task-status.js";
 import { overviewAccessLost as isWorkstationAccessLost } from "./workspace-overview.js";
 import { nextSidebarRequest, stampSidebarTasks } from "./sidebar-task-order.js";
 import { readTaskToolIndex } from "./task-tool-index.js";
@@ -87,13 +86,6 @@ export function startTaskUpdates({
   let announcedRevision;
   let disposed = false;
 
-  function keepRunning(snapshot, assignments) {
-    const running = assignments.filter(item => liveStates.has(item.state));
-    return new Map(running.flatMap(({ assignmentId }) => {
-      const entry = snapshot.get(assignmentId);
-      return entry?.taskId === taskId ? [[assignmentId, entry]] : [];
-    }));
-  }
   function publishFeedback(snapshot) {
     const pending = pendingFeedback.current;
     if (pending?.data.taskId === taskId) {
@@ -182,7 +174,6 @@ export function startTaskUpdates({
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
       });
       if (superseded() || document.hidden) return;
-      feedback = keepRunning(feedback, data.assignments);
       publishDetail(data, feedback);
       version = data.version;
       resumeRevision = data.resumeRevision;

@@ -230,26 +230,24 @@ function writeCachedProcessParts(key, parts) {
   processPartsCache.set(key, parts);
 }
 
-function fallbackHasProcess(feedback, result) {
+// Retained liveFeedback carries raw parts instead of persisted hasProcess metadata.
+function liveFallbackHasProcess(feedback, result) {
   if (!feedback) return false;
-  if (typeof feedback.hasProcess === "boolean") return feedback.hasProcess;
   if (feedback.activitiesTruncated || feedback.steersTruncated) return true;
-  if (Array.isArray(feedback.parts)) {
-    const visible = visibleMessageParts(feedback.parts);
-    if (visible.some(isProcessDataPart)) return true;
-    const messages = result && resultParts(result);
-    const matchesResult = Boolean(result && (visible.some(part => part.type === "result-text") ||
-      result.text.startsWith(visible.filter(part => part.type === "text").map(part => part.text).join(""))));
-    const delivered = matchesResult ? deliveredTimeline(visible, messages, false, feedback.truncated) : null;
-    if (delivered) return false;
-    return visible.some(part => part.type !== "result-text") || Boolean(feedback.truncated);
-  }
-  return Boolean(feedback.truncated);
+  const visible = visibleMessageParts(feedback.parts);
+  if (visible.some(isProcessDataPart)) return true;
+  const messages = result && resultParts(result);
+  const matchesResult = Boolean(result && (visible.some(part => part.type === "result-text") ||
+    result.text.startsWith(visible.filter(part => part.type === "text").map(part => part.text).join(""))));
+  const delivered = matchesResult ? deliveredTimeline(visible, messages, false, feedback.truncated) : null;
+  if (delivered) return false;
+  return visible.some(part => part.type !== "result-text") || Boolean(feedback.truncated);
 }
 
 export function DispatchMessages({ store, taskId, assignmentId, live, processFeedback, result, sourceMatch, renderSourceText }) {
   const workspace = useContext(WorkspaceContext);
   const liveFeedback = useDispatchFeedback(store, taskId, assignmentId);
+  const usingLiveFallback = !live && !processFeedback && Boolean(liveFeedback);
   const feedback = live ? liveFeedback : processFeedback ?? liveFeedback;
   const [processOpen, setProcessOpen] = useState(false);
   const [loadState, setLoadState] = useState(null);
@@ -258,15 +256,15 @@ export function DispatchMessages({ store, taskId, assignmentId, live, processFee
   const workstationKey = workspace?.workstation?.storageKey("") ?? "local";
   const partsVersion = feedback?.partsVersion ?? "";
   const cacheKey = `${workstationKey}:${taskId}:${assignmentId}:${partsVersion}`;
-  const inlineParts = live ? feedback?.parts : (Array.isArray(feedback?.parts) ? feedback.parts : undefined);
+  const inlineParts = live || usingLiveFallback ? feedback?.parts : undefined;
   const cachedParts = inlineParts ?? readCachedProcessParts(cacheKey);
   const loadedParts = cachedParts ?? (loadState?.key === cacheKey && loadState.status === "loaded" ? loadState.parts : undefined);
   const parts = visibleMessageParts(loadedParts);
   const hasProcess = live
     ? parts.length > 0 || Boolean(feedback?.activity) ||
       Boolean(feedback?.truncated || feedback?.activitiesTruncated || feedback?.steersTruncated)
-    : fallbackHasProcess(feedback, result);
-  const shouldLoadParts = !live && processOpen && hasProcess && loadedParts === undefined && Boolean(workspace?.api);
+    : processFeedback ? processFeedback.hasProcess === true : liveFallbackHasProcess(liveFeedback, result);
+  const shouldLoadParts = !live && !usingLiveFallback && processOpen && hasProcess && loadedParts === undefined && Boolean(workspace?.api);
 
   useEffect(() => {
     if (!shouldLoadParts) return;

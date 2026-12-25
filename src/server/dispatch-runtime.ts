@@ -519,7 +519,7 @@ export function appendLiveActivity(live: LiveDispatch, { id, ...activity }: Tool
   live.activity = activity;
   const part: LivePart = { type: "data-activity", id: partId, data: activity };
   if (existing !== undefined) {
-    if (!replaceLivePart(live, existing, part, true, true)) live.activitiesTruncated = true;
+    replaceLivePart(live, existing, part, true, false);
   } else if (pushLivePart(live, part, true)) {
     // Written into live parts.
   } else {
@@ -649,10 +649,8 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
     offset += part.text.length;
     return { type: "result-text", id: part.id, start, end: offset };
   }) : parts;
-  const hasProcess = hasProcessContent({ parts: processParts, truncated: truncated ? true : undefined, activitiesTruncated, steersTruncated });
   return {
     parts: processParts,
-    hasProcess,
     ...(subagents?.length ? { subagents: archivedChildren(subagents, true).map(child => {
       const notification = notificationFor(live, child);
       return notification ? { ...child, ...notificationProjection(notification, true) } : child;

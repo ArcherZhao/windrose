@@ -1105,10 +1105,19 @@ export function createApp(inputConfig: ServiceConfig, options: {
     for (const taskId of lastTaskEventState.keys()) {
       if (!activeIds.has(taskId)) lastTaskEventState.delete(taskId);
     }
+    const accessByProject = new Map<string, ReturnType<typeof taskResumeAccess>>();
+    const resumeAccessFor = (projectId: string) => {
+      let resolved = accessByProject.get(projectId);
+      if (!resolved) {
+        resolved = taskResumeAccess(projectId);
+        accessByProject.set(projectId, resolved);
+      }
+      return resolved;
+    };
     for (const taskId of activeIds) {
       try {
         const state = store.taskStatus(taskId);
-        const access = taskResumeAccess(state.projectId);
+        const access = resumeAccessFor(state.projectId);
         const refresh = access.project && refreshDeniedResumeAccess(taskId, access.project);
         if (refresh) {
           void refresh.then(() => {
@@ -1146,15 +1155,17 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   }
 
+  function stripAssignmentApprovals<T extends Record<string, unknown>>(item: T) {
+    const { approval: _approval, approvals: _approvals, ...rest } = item;
+    return rest;
+  }
+
   function stripApprovalFromFrame(frame: ReturnType<typeof taskEventFrame>) {
     return {
       partRevisions: frame.partRevisions,
       snapshot: {
         ...frame.snapshot,
-        liveAssignments: frame.snapshot.liveAssignments.map(item => {
-          const { approval: _approval, approvals: _approvals, ...rest } = item as typeof item & { approval?: unknown; approvals?: unknown };
-          return rest;
-        }),
+        liveAssignments: frame.snapshot.liveAssignments.map(item => stripAssignmentApprovals(item)),
       },
     };
   }
@@ -2067,11 +2078,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const { snapshot, partRevisions } = rawFrame as ReturnType<typeof taskEventFrame>;
       const dropApprovals = includeApproval && !canApprove(request);
       function projectAssignment(item: ReturnType<typeof liveSnapshot>, isTerminal: boolean) {
-        let projected: Record<string, unknown> = item;
-        if (dropApprovals) {
-          const { approval: _approval, approvals: _approvals, ...rest } = projected;
-          projected = rest;
-        }
+        let projected: Record<string, unknown> = dropApprovals ? stripAssignmentApprovals(item) : item;
         const knownParts = sentParts.get(item.assignmentId);
         if (knownParts === undefined || knownParts > item.partsRevision) {
           if (!isTerminal) sentParts.set(item.assignmentId, item.partsRevision);

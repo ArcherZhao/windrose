@@ -249,7 +249,7 @@ function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, 
 function splitProcessFeedback(processFeedback?: ProcessFeedback) {
   if (!processFeedback) return { feedbackJson: null, partsJson: null };
   const { parts, ...rest } = processFeedback;
-  const hasProcess = processFeedback.hasProcess ?? hasProcessContent(processFeedback);
+  const hasProcess = parts !== undefined ? hasProcessContent(processFeedback) : Boolean(processFeedback.hasProcess);
   const meta: ProcessFeedback = { ...rest, hasProcess, partsVersion: randomUUID() };
   return { feedbackJson: JSON.stringify(meta), partsJson: JSON.stringify(parts ?? []) };
 }
