@@ -391,3 +391,26 @@ test("v2 上下文与成本独立采用 patch 语义，前台 token 用量确认
   assert.deepEqual(telemetry.tokens, usage);
   assert.equal(telemetry.tokenScope, "turn");
 });
+
+test("v2 token_usage 按模型调用累加为本轮用量，提示结果带 usage 时以其为准", () => {
+  // An earlier attempt's tokens do not carry into this turn's sum.
+  const telemetry: ToolTelemetry = { tokens: { totalTokens: 999 }, tokenScope: "turn" };
+  const { observe } = createV2Updates({ cwd, agentName, telemetry, callbacks: {} });
+  assert.equal(observe({ sessionUpdate: "token_usage", usage: {
+    totalTokens: 120, inputTokens: 100, outputTokens: 20, cachedReadTokens: 80, thoughtTokens: 5,
+  } }), true);
+  assert.equal(observe({ sessionUpdate: "token_usage", usage: {
+    totalTokens: 60, inputTokens: 50, outputTokens: 10, cachedReadTokens: 40, cachedWriteTokens: 0,
+  } }), true);
+  observe({ sessionUpdate: "token_usage", usage: { totalTokens: -1, inputTokens: "x" } });
+  observe({ sessionUpdate: "token_usage" });
+  assert.deepEqual(telemetry.tokens, {
+    totalTokens: 180, inputTokens: 150, outputTokens: 30, cachedReadTokens: 120, cachedWriteTokens: 0, thoughtTokens: 5,
+  });
+  assert.equal(telemetry.tokenScope, "turn");
+  // Codex 2.18 omits prompt usage on v2; an agent that still sends it reports the turn total.
+  observeV2PromptUsage(telemetry, undefined);
+  assert.equal(telemetry.tokens?.totalTokens, 180);
+  observeV2PromptUsage(telemetry, { inputTokens: 7, outputTokens: 3, totalTokens: 10 });
+  assert.deepEqual(telemetry.tokens, { inputTokens: 7, outputTokens: 3, totalTokens: 10 });
+});

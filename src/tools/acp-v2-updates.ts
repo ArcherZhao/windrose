@@ -1,7 +1,7 @@
 import type { ToolOptions } from "./adapter.ts";
 import { createV2DeliveryEvidence } from "./delivery-evidence.ts";
 import { normalizeActivityTitle, toolActivityTrackerLimit, v2ToolActivity, type ToolActivity } from "./tool-activity.ts";
-import { trackV2Usage, type ToolTelemetry } from "./telemetry.ts";
+import { addV2TokenUsage, trackV2Usage, type ToolTelemetry } from "./telemetry.ts";
 
 type MessageKind = "text" | "thought";
 type UpdateOptions = {
@@ -34,6 +34,10 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
   // Reuse the telemetry identities for lifecycle deduplication, including calls beyond the preview.
   const seenCalls = new Map<string, ToolActivity["status"]>();
   const usage = trackV2Usage(telemetry);
+  // Per-call token counts of the root session's foreground turn. The driver stops forwarding at its
+  // idle, so background follow-up turns are not added. An earlier attempt's tokens must not carry over.
+  // A prompt result that carries `usage` still replaces the sum (see observeV2PromptUsage).
+  const turnTokens: ToolTelemetry = {};
   let truncated = false;
 
   function observeMessage(update: Record<string, unknown>, kind: MessageKind, chunk: boolean) {
@@ -134,6 +138,13 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
         }
         return true;
       }
+      case "token_usage":
+        addV2TokenUsage(turnTokens, update.usage);
+        if (turnTokens.tokens) {
+          telemetry.tokens = { ...turnTokens.tokens };
+          telemetry.tokenScope = "turn";
+        }
+        return true;
       // These v2 updates use the common settings and presentation paths.
       case "config_option_update":
       case "notice":

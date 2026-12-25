@@ -20,7 +20,7 @@ import type { PaExecutionSnapshot } from "./pa-execution.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
 import { RequestError } from "./request-error.ts";
-import { dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
+import { dispatchOccupancySessionId, dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
 import { assistantProjectIdOccupied, initializeSchema, paOriginPredicate, writeTransaction } from "./storage/sqlite.ts";
 import { taskIsBusy, WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
 import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
@@ -2382,10 +2382,10 @@ export class Store {
       for (;;) {
         const sql = `
         WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
-          SELECT a.rowid AS ordinal, ${dispatchSessionId} AS session_id
+          SELECT a.rowid AS ordinal, ${dispatchOccupancySessionId} AS session_id
           FROM assignments a ${dispatchSessionJoins}
           WHERE a.state = 'queued'${blocked ? " AND a.tool_id NOT IN (SELECT value FROM json_each(?))" : ""} AND NOT EXISTS (
-            SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchSessionId}
+            SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchOccupancySessionId}
           )
           ORDER BY a.rowid LIMIT 1
         )

@@ -8,6 +8,6 @@
     "node": ">=26.9.0 <27"
   },
   "dependencies": {
-    "@agentclientprotocol/codex-acp": "2.16.1"
+    "@agentclientprotocol/codex-acp": "2.18.0"
   }
 }

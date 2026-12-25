@@ -9,6 +9,7 @@ import { runTool } from "../tools/adapter.ts";
 import { createDispatchRuntime } from "./dispatch-runtime.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { PaDispatch } from "./pa-dispatch.ts";
+import { actionDigest } from "./pa-evidence.ts";
 import { ProjectCatalog } from "./project-management.ts";
 import { createPushService } from "./push-service.ts";
 import type { Tool } from "./service-config.ts";
@@ -132,7 +133,12 @@ function fixture(t: TestContext, scenario = "normal", additional = false) {
     store.enqueue(taskId, tool.id, "manual", null, {
       sessionId: null, resumeFromAssignmentId: assignmentId, ...sessionScopes(projects.requireActive("one"), tool),
     });
-  return { get store() { return store; }, get pa() { return pa; }, one, two, extra,
+  const appendCursorFork = (taskId: string, assignmentId: string, forkCursorId: string, elsewhere: boolean) =>
+    store.enqueue(taskId, tool.id, "fork", null, {
+      sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: assignmentId, forkCursorId,
+      ...sessionScopes(projects.requireActive("one"), tool),
+    }, undefined, undefined, undefined, undefined, elsewhere ? { target: { new: { title: "fork" } } } : undefined);
+  return { get store() { return store; }, get pa() { return pa; }, one, two, extra, appendCursorFork,
     releaseResume: () => writeFileSync(trace + ".resume", ""),
     createMandate, newDraft, continueDraft, confirm, newRoot, appendManual, run, wire, reopen };
 }
@@ -303,7 +309,56 @@ for (const stage of ["confirm", "claim"]) for (const directory of ["primary", "a
     } else {
       const result = f.confirm(second);
       assert.match(String(result.error), /目录/);
-      assert.deepEqual(result.conflicts, [{ taskId: first.taskId, assignmentId: first.assignmentId, kind: "pa" }]);
+      assert.deepEqual(result.conflicts, [{ taskId: first.taskId, assignmentId: first.assignmentId }]);
     }
   });
 }
+
+for (const elsewhere of [false, true]) {
+  for (const stage of ["queued", "starting", "running"] as const) {
+    test(`A23 原会话的定点分叉（${elsewhere ? "其他任务" : "同一任务"}，${stage}）不阻止 PA 确认并执行续聊原会话`, async t => {
+      const f = fixture(t);
+      const { mandate, taskId, assignmentId } = await f.newRoot();
+      f.store.recordForkPoints(assignmentId, "pa-session", [{ cursorId: "root-end", position: "after", boundary: "after",
+        canFork: true, anchor: { type: "agent_message", position: "after", messageId: "root-end" } }]);
+      const fork = f.appendCursorFork(taskId, assignmentId, "root-end", elsewhere);
+      assert.equal(fork.taskId !== taskId, elsewhere);
+      if (stage !== "queued") assert.equal(f.store.claim()?.assignmentId, fork.assignmentId);
+      if (stage === "running") f.store.setRunning(fork.assignmentId);
+      const forkState = () => f.store.taskDetail(fork.taskId).assignments.find(item => item.assignmentId === fork.assignmentId)?.state;
+      assert.equal(forkState(), stage);
+      // Preview and confirmation both happen while the fork shares the project directory.
+      const accepted = f.confirm(f.continueDraft(mandate, taskId, assignmentId));
+      assert.equal(accepted.error, undefined);
+      assert.equal(forkState(), stage);
+      await f.run();
+      assert.equal(f.store.taskDetail(taskId).assignments.find(item => item.assignmentId === accepted.assignmentId)?.state,
+        "succeeded");
+      const prompts = f.wire().filter(event => event.method === "session/prompt");
+      assert.deepEqual(prompts.at(-1)?.params.prompt, [{ type: "text", text: "check again" }]);
+      assert.equal(prompts.at(-1)?.params.sessionId, "pa-session");
+    });
+  }
+}
+
+test("A23 升级前已确认、仍在排队的旧格式续聊快照领取时不启动，提示重新预览", async t => {
+  const f = fixture(t);
+  const { mandate, taskId, assignmentId } = await f.newRoot();
+  const accepted = f.confirm(f.continueDraft(mandate, taskId, assignmentId));
+  // Snapshots confirmed before this release also froze the task version.
+  const row = f.pa.get("SELECT * FROM pa_actions WHERE assignmentId=?", accepted.assignmentId);
+  const legacy = JSON.parse(row.snapshot);
+  legacy.continuation.expectedTaskVersion = "legacy-version";
+  // Keep the action internally consistent, as it was stored by the previous release.
+  const digest = actionDigest(row.id, row.mandateId, row.revision, row.scope, JSON.parse(row.payload), legacy,
+    f.pa.recipient, JSON.parse(row.evidence));
+  f.pa.run("UPDATE pa_actions SET snapshot=?, digest=? WHERE id=?", JSON.stringify(legacy), digest, row.id);
+  (f.store as any).db.prepare("UPDATE assignments SET pa_execution_snapshot=? WHERE id=?")
+    .run(JSON.stringify(legacy), accepted.assignmentId);
+  f.reopen();
+  await f.run();
+  const item = f.store.taskDetail(taskId).assignments.find(entry => entry.assignmentId === accepted.assignmentId)!;
+  assert.equal(item.state, "failed");
+  assert.match(item.error ?? "", /重新预览/);
+  assert.equal(f.wire().filter(event => event.method === "session/prompt").length, 1, "旧快照不得发出指令");
+});

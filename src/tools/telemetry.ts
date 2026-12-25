@@ -115,6 +115,24 @@ export function trackV2Usage(sample: ToolTelemetry) {
   };
 }
 
+/**
+ * v2 `token_usage` reports the tokens of one model call. Adds them to `sample.tokens`; the caller sets the scope.
+ */
+export function addV2TokenUsage(sample: ToolTelemetry, usage: unknown) {
+  if (!usage || typeof usage !== "object") return;
+  const tokens: NonNullable<ToolTelemetry["tokens"]> = { ...sample.tokens };
+  let counted = false;
+  for (const field of tokenFields) {
+    const count = (usage as Record<string, unknown>)[field];
+    if (!tokenCount(count)) continue;
+    const sum = (tokens[field] ?? 0) + count;
+    if (!Number.isSafeInteger(sum)) continue;
+    tokens[field] = sum;
+    counted = true;
+  }
+  if (counted) sample.tokens = tokens;
+}
+
 /** Called only for the resolved foreground turn, never for repeated idle snapshots. */
 export function observeV2PromptUsage(sample: ToolTelemetry, usage: unknown) {
   if (!usage || typeof usage !== "object") return;

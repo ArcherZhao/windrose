@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { RequestError } from "../request-error.ts";
 import { activeAssignmentStates } from "../task-history.ts";
-import { dispatchSessionId, dispatchSessionJoins, indexedExecutionOccupants, indexedSessionOccupants,
+import { dispatchOccupancySessionId, dispatchSessionJoins, indexedExecutionOccupants, indexedSessionOccupants,
   legacyOccupantCondition, occupiedAssignmentStates } from "./dispatch-session-sql.ts";
 
 const hasActiveAssignment = (taskId: string) => `EXISTS (
@@ -124,12 +124,12 @@ export class WorkspaceQueries {
     // Resolve legacy session IDs once per page, with tools from this read transaction.
     const rows = this.db.prepare(`
       WITH queued AS MATERIALIZED (
-        SELECT a.id, a.tool_id, ${dispatchSessionId} AS session_id
+        SELECT a.id, a.tool_id, ${dispatchOccupancySessionId} AS session_id
         FROM json_each(?) requested CROSS JOIN assignments a ON a.id = requested.value
         ${dispatchSessionJoins}
-        WHERE ${dispatchSessionId} IS NOT NULL
+        WHERE ${dispatchOccupancySessionId} IS NOT NULL
       ), legacy AS MATERIALIZED (
-        SELECT a.rowid AS ordinal, a.state, a.tool_id, ${dispatchSessionId} AS session_id
+        SELECT a.rowid AS ordinal, a.state, a.tool_id, ${dispatchOccupancySessionId} AS session_id
         FROM (SELECT DISTINCT tool_id FROM queued) tools
         CROSS JOIN assignments a ON a.tool_id = tools.tool_id
         ${dispatchSessionJoins}
@@ -172,7 +172,7 @@ export class WorkspaceQueries {
     if (row) return row.state as "starting" | "running" | "needs_check";
     if (includeQueued && this.db.prepare(`
       SELECT 1 FROM assignments a ${dispatchSessionJoins}
-      WHERE a.state = 'queued' AND a.tool_id = ? AND ${dispatchSessionId} = ? LIMIT 1
+      WHERE a.state = 'queued' AND a.tool_id = ? AND ${dispatchOccupancySessionId} = ? LIMIT 1
     `).get(toolId, sessionId)) return "queued" as const;
   }
 

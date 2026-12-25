@@ -28,7 +28,7 @@ function fixture(t: { after(fn: () => void): void }, hooks: Partial<V2Hooks> = {
     const message = await next();
     assert.equal(message.method, "initialize");
     assert.equal((message.params as Record<string, unknown>).protocolVersion, 2);
-    await reply(message.id, { protocolVersion: 2, info: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, capabilities: { session: {} } });
+    await reply(message.id, { protocolVersion: 2, info: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, capabilities: { session: {} } });
     return request;
   };
   const resume = async () => {
@@ -215,7 +215,7 @@ test("v2 审批保留未知字段并拒绝额外权限，未注册请求返回 -
   const { readPermissionApproval } = await import("./approval.ts");
   const approved: { command: string; detail?: string }[] = [];
   const f = fixture(t, { onPermission: async params => {
-    const approval = readPermissionApproval(params, "s", "@agentclientprotocol/codex-acp", "2.16.1", "codex", undefined, 2);
+    const approval = readPermissionApproval(params, "s", "@agentclientprotocol/codex-acp", "2.18.0", "codex", undefined, 2);
     if (!approval) return { outcome: { outcome: "cancelled" } };
     approved.push({ command: approval.command!, detail: approval.detail });
     return { outcome: { outcome: "selected", optionId: "allow_once" } };
@@ -265,7 +265,7 @@ test("Codex v2 已启动命令的审批省略状态与终端引用，仍校验�
   const { readPermissionApproval } = await import("./approval.ts");
   const approved: unknown[] = [];
   const f = fixture(t, { onPermission: async params => {
-    const approval = readPermissionApproval(params, "s", "@agentclientprotocol/codex-acp", "2.16.1", "codex", undefined, 2);
+    const approval = readPermissionApproval(params, "s", "@agentclientprotocol/codex-acp", "2.18.0", "codex", undefined, 2);
     if (!approval) return { outcome: { outcome: "cancelled" } };
     approved.push(approval);
     return { outcome: { outcome: "selected", optionId: "allow_once" } };
@@ -333,7 +333,7 @@ test("Codex v2 在途命令审批返回时验证最新工具调用状态", async
     const f = fixture(t, {
       onPromptState: state => { if (state === "running") observed.resolve(); },
       onPermission: async params => {
-        const approval = readPermissionApproval(params, "s", "@agentclientprotocol/codex-acp", "2.16.1", "codex", undefined, 2);
+        const approval = readPermissionApproval(params, "s", "@agentclientprotocol/codex-acp", "2.18.0", "codex", undefined, 2);
         entered.resolve();
         await decision.promise;
         return approval ? { outcome: { outcome: "selected", optionId: "allow_once" } } : { outcome: { outcome: "cancelled" } };

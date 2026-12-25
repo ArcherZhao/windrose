@@ -137,51 +137,37 @@ export class PaDispatch extends PaRecords {
     );
     return { actionId: id, digest: hash };
   }
-  conflicts(snapshot: PaExecutionSnapshot, self = "", manual = true) {
+  // Only PA dispatches exclude each other. Manual dispatches, including forks, may share a directory with PA at
+  // any time, so they never hold back a PA confirmation.
+  conflicts(snapshot: PaExecutionSnapshot, self = "") {
     const rows = this.all(
-      `SELECT a.id,a.task_id AS taskId,a.pa_action_id,a.pa_execution_snapshot,t.project_id,p.id AS registered,p.snapshot,
+      `SELECT a.id,a.task_id AS taskId,a.pa_action_id,a.pa_execution_snapshot,p.id AS registered,p.snapshot,
         EXISTS (SELECT 1 FROM pa_task_links l WHERE l.assignmentId=a.id AND l.actionId IS NOT NULL) AS linked,
         EXISTS (SELECT 1 FROM pa_task_links l WHERE l.assignmentId=a.id AND l.taskId=a.task_id
           AND l.actionId=p.id AND l.mandateId=p.mandateId) AS linkMatches
-      FROM assignments a JOIN tasks t ON t.id=a.task_id LEFT JOIN pa_actions p ON p.assignmentId=a.id
+      FROM assignments a LEFT JOIN pa_actions p ON p.assignmentId=a.id
       WHERE a.state IN ('queued','starting','running','needs_check') AND a.id<>?`,
       self,
     );
     return rows.filter((row) => {
-      if (row.pa_action_id || row.registered || row.pa_execution_snapshot || row.linked) {
-        try {
-          const occupied = JSON.parse(row.snapshot) as PaExecutionSnapshot;
-          const current = (directory: { cwd: string; identity: string }) => {
-            const binding = projectDirectoryBinding(directory.cwd);
-            return binding?.cwd === directory.cwd && binding.identity === directory.identity;
-          };
-          return !row.registered || row.registered !== row.pa_action_id ||
-            row.snapshot !== row.pa_execution_snapshot || !row.linkMatches ||
-            ![occupied.workspace.primary, ...occupied.workspace.additional].every(current) ||
-            overlaps(snapshot, occupied);
-        } catch {
-          return true;
-        }
+      if (!(row.pa_action_id || row.registered || row.pa_execution_snapshot || row.linked)) return false;
+      try {
+        const occupied = JSON.parse(row.snapshot) as PaExecutionSnapshot;
+        const current = (directory: { cwd: string; identity: string }) => {
+          const binding = projectDirectoryBinding(directory.cwd);
+          return binding?.cwd === directory.cwd && binding.identity === directory.identity;
+        };
+        return !row.registered || row.registered !== row.pa_action_id ||
+          row.snapshot !== row.pa_execution_snapshot || !row.linkMatches ||
+          ![occupied.workspace.primary, ...occupied.workspace.additional].every(current) ||
+          overlaps(snapshot, occupied);
+      } catch {
+        return true;
       }
-      if (!manual) return false;
-      const project = this.host.projects.listDispatchTargets().find((p) => p.id === row.project_id);
-      if (!project) return false;
-      const dirs = [snapshot.workspace.primary, ...snapshot.workspace.additional];
-      return [project.cwd, ...(project.additionalDirectories ?? [])].some((path) => {
-        const binding = projectDirectoryBinding(path);
-        const actual = binding?.cwd ?? path;
-        return dirs.some(
-          (dir) => dir.identity === binding?.identity || contains(dir.cwd, actual) || contains(actual, dir.cwd),
-        );
-      });
-    }).map(row => ({
-      taskId: row.taskId,
-      assignmentId: row.id,
-      kind: row.pa_action_id || row.registered || row.pa_execution_snapshot || row.linked ? "pa" : "manual",
-    }));
+    }).map(row => ({ taskId: row.taskId, assignmentId: row.id }));
   }
-  conflict(snapshot: PaExecutionSnapshot, self = "", manual = true) {
-    return this.conflicts(snapshot, self, manual).length > 0;
+  conflict(snapshot: PaExecutionSnapshot, self = "") {
+    return this.conflicts(snapshot, self).length > 0;
   }
   validateAssignment(assignment: string, action: string) {
     const row = this.get(
@@ -205,7 +191,7 @@ export class PaDispatch extends PaRecords {
         row.tool_id === payload.tool &&
         row.project_id === payload.projectId &&
         row.digest === actionDigest(action, row.mandateId, row.revision, row.scope, payload, snapshot, this.recipient, evidence) &&
-        !this.conflict(snapshot, assignment, false),
+        !this.conflict(snapshot, assignment),
       "PA 执行范围或目录占用已变化",
     );
     if (snapshot.continuation) {

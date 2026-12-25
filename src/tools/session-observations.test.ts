@@ -91,8 +91,8 @@ const mirror = (sessionId,state,stopReason) => update("parent",{sessionUpdate:"s
 for await(const line of createInterface({input:process.stdin})) {
  const {id,method,params} = JSON.parse(line);
  if(method==="initialize") send({id,result:version===1 ?
- {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
- {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},capabilities:{session:{}}}});
+ {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
+ {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},capabilities:{session:{}}}});
  else if(method==="session/new") {if(version===2) state("parent","idle"); send({id,result:{sessionId:"parent"}});}
  else if(method==="session/prompt") {
     if(version===2){send({id,result:{messageId:"u"}});state("parent","running");update("parent",{sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});}
@@ -142,8 +142,8 @@ let remaining = 2;
 for await(const line of createInterface({input:process.stdin})) {
  const {id,method,params,result} = JSON.parse(line);
  if(method==="initialize") send({id,result:version===1 ?
- {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
- {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},capabilities:{session:{}}}});
+ {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
+ {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},capabilities:{session:{}}}});
  else if(method==="session/new") {if(version===2) state("parent","idle"); send({id,result:{sessionId:"parent"}});}
  else if(method==="session/prompt") {
     if(version===2){send({id,result:{messageId:"u"}});state("parent","running");update("parent",{sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});}
@@ -751,6 +751,7 @@ for await(const line of createInterface({input:process.stdin})) {
   if(mode!=="clear-before-response") send({id,result:{messageId:"u"}});
   state("running");update({sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
   chunk("answer","parent reply");
+  update({sessionUpdate:"token_usage",usage:{totalTokens:10,inputTokens:8,outputTokens:2}});
   state("idle","end_turn",mode==="none" ? [] : [{type:"terminal",terminalId:"t1"}]);
   if(mode!=="finish" && mode!=="clear-before-response") continue;
   if(mode==="finish") await later(300);
@@ -762,6 +763,7 @@ for await(const line of createInterface({input:process.stdin})) {
   await later(100);
   state("running");
   chunk("followup","FINISHED");
+  update({sessionUpdate:"token_usage",usage:{totalTokens:500,inputTokens:400,outputTokens:100}});
   state("idle","end_turn",[]);
  }
 }`;
@@ -769,15 +771,21 @@ test("ACP v2 交付后保留后台终端，结束后收取后续轮再收尾", a
   let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
   const counts: number[] = [];
   let delivered = false;
+  let parentTelemetry: import("./telemetry.ts").ToolTelemetry | undefined;
+  let telemetry: import("./telemetry.ts").ToolTelemetry | undefined;
   const result = await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",backgroundScript,"finish"]},{
     cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:250, signal:AbortSignal.timeout(4000),
     onSubagents: value => { snapshots = value; },
     onBackgroundWork: count => counts.push(count),
-    onParentDelivered(value) { delivered = true; assert.equal(value.text, "parent reply"); },
+    onParentDelivered(value, sample) { delivered = true; parentTelemetry = sample; assert.equal(value.text, "parent reply"); },
+    onTelemetry: sample => { telemetry = sample; },
   });
   assert.equal(delivered, true);
   assert.equal(result.text, "parent reply");
   assert.deepEqual(counts, [1, 0]);
+  // Turn tokens cover the foreground turn only; a background follow-up turn's token_usage is not added.
+  assert.deepEqual(parentTelemetry?.tokens, { inputTokens: 8, outputTokens: 2, totalTokens: 10 });
+  assert.deepEqual(telemetry?.tokens, { inputTokens: 8, outputTokens: 2, totalTokens: 10 });
   assert.equal(snapshots.length, 1);
   assert.equal(snapshots[0].title, "父会话后续工作");
   assert.equal(snapshots[0].text, "FINISHED");
@@ -859,4 +867,35 @@ test("子会话活动支持标题更新、null 清空且总标题预算 64KB", (
   assert.ok(titled.length > 0 && untitled.length > 0);
   const totalTitleBytes = titled.reduce((sum, item) => sum + Buffer.byteLength(item.title!), 0);
   assert.ok(totalTitleBytes <= 64 * 1024);
+});
+
+test("ACP v2 只经 token_usage 报告用量时按本轮模型调用累加，子会话用量不计入父轮", async () => {
+  // Codex 2.18 on v2: no usage on the prompt result or idle state, one token_usage per model call.
+  const script = String.raw`
+import { createInterface } from "node:readline";
+const send = msg => console.log(JSON.stringify({jsonrpc:"2.0", ...msg}));
+const update = (sessionId,update) => send({method:"session/update",params:{sessionId,update}});
+for await(const line of createInterface({input:process.stdin})) {
+ const {id,method} = JSON.parse(line);
+ if(method==="initialize") send({id,result:{protocolVersion:2,info:{name:"@agentclientprotocol/codex-acp",version:"2.18.0"},capabilities:{session:{}}}});
+ else if(method==="session/new") {update("root",{sessionUpdate:"state_update",state:"idle"}); send({id,result:{sessionId:"root"}});}
+ else if(method==="session/prompt") {
+  send({id,result:{messageId:"u"}});
+  update("root",{sessionUpdate:"state_update",state:"running"});
+  update("root",{sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
+  update("root",{sessionUpdate:"token_usage",usage:{totalTokens:120,inputTokens:100,outputTokens:20,cachedReadTokens:80,thoughtTokens:5}});
+  update("child",{sessionUpdate:"token_usage",usage:{totalTokens:1000,inputTokens:900,outputTokens:100}});
+  update("root",{sessionUpdate:"agent_message_chunk",messageId:"a",content:{type:"text",text:"done"}});
+  update("root",{sessionUpdate:"token_usage",usage:{totalTokens:60,inputTokens:50,outputTokens:10,cachedReadTokens:40}});
+  update("root",{sessionUpdate:"state_update",state:"idle",stopReason:"end_turn"});
+ } else send({id,result:{}});
+}`;
+  let telemetry: import("./telemetry.ts").ToolTelemetry | undefined;
+  const result = await runTool({ acpVersion: 2, command: process.execPath, args: ["--input-type=module", "-e", script] }, {
+    cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs: 3000, prompt: "q",
+    onTelemetry: sample => { telemetry = sample; },
+  });
+  assert.equal(result.text, "done");
+  assert.deepEqual(telemetry?.tokens, { totalTokens: 180, inputTokens: 150, outputTokens: 30, cachedReadTokens: 120, thoughtTokens: 5 });
+  assert.equal(telemetry?.tokenScope, "turn");
 });

@@ -164,7 +164,7 @@ function codexApprovalFixture(mode: "allow" | "disabled" | "unknown-range" | "st
     for await (const line of createInterface({ input: process.stdin })) {
       const request = JSON.parse(line);
       if (request.method === "initialize") send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: {},
-        agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" } } });
+        agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" } } });
       if (request.method === "session/new") send({ id: request.id, result: { sessionId: "session" } });
       if (request.method === "session/prompt") {
         prompt = request.id;
@@ -1080,7 +1080,7 @@ test("Codex 续聊优先用本地状态库验证项目归属，避开 session/li
         const send = packet => console.log(JSON.stringify({ jsonrpc: "2.0", ...packet }));
         const reply = result => send({ id, result });
         if (method === "initialize") reply({ protocolVersion: 1,
-          agentInfo: { name: agentName, version: "2.16.1" },
+          agentInfo: { name: agentName, version: "2.18.0" },
           agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } });
         if (method === "session/list" && listBehavior === "empty") reply({ sessions: [] });
         if (method === "session/resume") reply({ sessionId: params.sessionId });
@@ -1419,7 +1419,7 @@ function settingsTool(mode: "native" | "refused" | "hermes" | "hermes-deferred" 
       if (log) appendFileSync(log, method + " " + (params?.value ?? params?.prompt?.[0]?.text ?? "") + "\n");
       if (method === "initialize") reply({
         protocolVersion:1, agentInfo:isHermes ? {name:"hermes-agent",version:"0.22.3"}
-          : mode === "telemetry" ? {name:"@agentclientprotocol/codex-acp",version:"2.16.1"} : undefined,
+          : mode === "telemetry" ? {name:"@agentclientprotocol/codex-acp",version:"2.18.0"} : undefined,
         agentCapabilities:{sessionCapabilities:{list:{},resume:{},close:{}}},
       });
       if (method === "session/new") reply({sessionId,...setup()});
@@ -2054,7 +2054,7 @@ test("session/options 预检默认模型与已有会话时不建空会话，指�
         const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
         if (method === "initialize") reply({
           protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: { sessionCapabilities: { options: {}, resume: {}, close: {} } },
         });
         else if (method === "session/options") {
@@ -2131,7 +2131,7 @@ test("初始 configOptions 按依赖顺序提交并跳过冗余写入，静默�
         const reply = result => send({ id, result });
         if (method === "initialize") reply({
           protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: { sessionCapabilities: { options: {}, resume: {} } },
         });
         else if (method === "session/new") {
@@ -2202,7 +2202,7 @@ test("readToolHandshake 读取 ACP auth/status 与 quota/status（含标准 auth
       if (method === "initialize") {
         reply({
           protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: {
             auth: { status: {} },
             quota: {},
@@ -2463,7 +2463,7 @@ test("readToolHandshake 动态重算状态预算，auth/status 卡住不拖垮�
       if (method === "initialize") {
         reply({
           protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: { auth: { status: {} }, quota: {}, sessionCapabilities: { resume: {} } },
         });
       } else if (method === "quota/status") {
@@ -2485,7 +2485,7 @@ test("readToolHandshake 动态重算状态预算，auth/status 卡住不拖垮�
   `;
   const tool = { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
   const handshake = await readToolHandshake(tool, { cwd: process.cwd(), timeoutMs: 1400, includeAccountStatus: true });
-  assert.equal(handshake.version, "2.16.1");
+  assert.equal(handshake.version, "2.18.0");
   assert.equal(handshake.accountSections?.find(s => s.title === "ACP 账户额度")?.state, "available");
   assert.equal(handshake.accountSections?.find(s => s.title === "ACP 认证状态")?.state, "failed");
   assert.deepEqual(handshake.accountSummary, {
@@ -2504,7 +2504,7 @@ test("同时返回 configOptions 与 modes 时，轮次中的 current_mode_updat
       const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
       const reply = result => send({ id, result });
       if (method === "initialize") {
-        reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" }, agentCapabilities: {} });
+        reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, agentCapabilities: {} });
       } else if (method === "session/new") {
         reply({
           sessionId: "cm-1",
@@ -2556,7 +2556,7 @@ test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex coll
         const reply = result => send({ id, result });
         if (method === "initialize") reply({
           protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+          agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
           agentCapabilities: { sessionCapabilities: { options: {}, resume: {} } },
         });
         else if (method === "session/new") {
@@ -2592,7 +2592,7 @@ test("Claude 初始推理配置使用 effort 避免串行补写，且 Codex coll
         const reply = result => console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
         const cfg = () => [{ id: "collaboration_mode", name: "Collaboration", category: "collaboration_mode", type: "select",
           currentValue: collab, options: [{ value: "default", name: "Default" }, { value: "plan", name: "Plan" }] }];
-        if (method === "initialize") reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+        if (method === "initialize") reply({ protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: { sessionCapabilities: { options: {}, close: {} } } });
         else if (method === "session/options") reply({ configOptions: cfg() });
         else if (method === "session/new") {
@@ -2882,7 +2882,7 @@ test("Codex 历史 fast-mode=on 在初始 configOptions 中提前归一化为 fa
         appendFileSync(log, JSON.stringify({ method, configOptions: params?.configOptions }) + "\n");
         const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
         if (method === "initialize") send({ id, result: { protocolVersion: 1,
-          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+          agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: { sessionCapabilities: { options: {} } } } });
         else if (method === "session/new") {
           const fast = params.configOptions?.find(c => c.configId === "fast-mode")?.value ?? "off";
@@ -2917,7 +2917,7 @@ test("Phase 2：握手识别 _meta.steering，运行中句柄固定携带 idleBe
       if (id === undefined) continue;
       const send = msg => console.log(JSON.stringify({ jsonrpc: "2.0", ...msg }));
       if (method === "initialize") {
-        send({ id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.16.1" },
+        send({ id, result: { protocolVersion: 1, agentInfo: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" },
           agentCapabilities: { sessionCapabilities: { resume: {} } }, _meta: { steering: { supported: true } } } });
       } else if (method === "session/new") {
         send({ id, result: { sessionId: "steer-s1" } });
@@ -3001,7 +3001,7 @@ test("Phase 2：按 optionId 精准回传计划审批、按需声明 elicitation
         appendFileSync(log, JSON.stringify({ method, params }) + "\n");
         if (method === "initialize") {
           send({ id, result: { protocolVersion: 1,
-            agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+            agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
             agentCapabilities: { sessionCapabilities: { list: {}, resume: {}, fork: {} } } } });
         } else if (method === "session/list") {
           send({ id, result: { sessions: [{ sessionId: "s-parent", cwd: process.cwd() }] } });

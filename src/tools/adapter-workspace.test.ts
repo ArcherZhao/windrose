@@ -115,7 +115,7 @@ const interactionScript = String.raw`
     const { id, method, result } = JSON.parse(line);
     const reply = value => send({ id, result: value });
     if (method === "initialize") reply({ protocolVersion: 1,
-      agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.118.1" },
+      agentInfo: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
       agentCapabilities: {} });
     else if (method === "session/new") reply({ sessionId: "test" });
     else if (method === "session/prompt") {

@@ -132,7 +132,7 @@ assistant("窄屏派发草稿、目录冲突后重新预览及回流入口", asy
     sent.push({ path, body });
     if (path === "/api/pa/actions/a1/decision") {
       action.status = "conflict";
-      action.conflicts = [{ taskId, assignmentId: assignment.assignmentId, kind: "manual" }];
+      action.conflicts = [{ taskId, assignmentId: assignment.assignmentId }];
       return { status: 409, json: { error: "目录暂被占用" } };
     }
     if (path.endsWith("/preview")) {
