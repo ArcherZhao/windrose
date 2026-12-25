@@ -118,6 +118,107 @@ function remoteRequests(port: number, cert: Buffer, servername = tlsTestName) {
   };
 }
 
+function liveText(entry: { parts?: { type: string; text?: string }[] } | undefined) {
+  return (entry?.parts ?? []).filter(part => part.type === "text").map(part => part.text ?? "").join("");
+}
+
+async function eventSnapshot(service: { host: string } | string, taskId: string, headers: Record<string, string> = {}) {
+  const host = typeof service === "string" ? service : service.host;
+  const response = await fetch(`${host}/api/tasks/${encodeURIComponent(taskId)}/events`, {
+    headers: { Accept: "text/event-stream", ...headers },
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error(`事件流在首帧快照前关闭: ${taskId}`);
+      buffer += decoder.decode(value, { stream: true });
+      for (const line of buffer.split("\n")) {
+        if (!line.startsWith("data: ")) continue;
+        const frame = JSON.parse(line.slice(6));
+        if (frame.type === "snapshot") return frame;
+      }
+      const last = buffer.lastIndexOf("\n");
+      if (last >= 0) buffer = buffer.slice(last + 1);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+async function openTaskEventStream(service: { host: string } | string, taskId: string, headers: Record<string, string> = {}) {
+  const host = typeof service === "string" ? service : service.host;
+  const response = await fetch(`${host}/api/tasks/${encodeURIComponent(taskId)}/events`, {
+    headers: { Accept: "text/event-stream", ...headers },
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  const queue: unknown[] = [];
+  let buffer = "";
+  return {
+    async nextSnapshot() {
+      for (;;) {
+        if (queue.length) return queue.shift() as ReturnType<typeof JSON.parse>;
+        const { done, value } = await reader.read();
+        assert.equal(done, false, "事件流意外关闭");
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const frame = JSON.parse(line.slice(6));
+          if (frame.type === "snapshot") queue.push(frame);
+        }
+      }
+    },
+    async close() { await reader.cancel().catch(() => {}); },
+  };
+}
+
+function remoteEventSnapshot(port: number, cert: Buffer, taskId: string, headers: Record<string, string> = {}, servername = tlsTestName) {
+  return new Promise<ReturnType<typeof JSON.parse>>((resolve, reject) => {
+    const req = httpsRequest({
+      hostname: "127.0.0.1", port, path: `/api/tasks/${encodeURIComponent(taskId)}/events`,
+      ca: cert, servername, agent: false, method: "GET",
+      headers: { Accept: "text/event-stream", ...headers },
+      signal: AbortSignal.timeout(5000),
+    }, response => {
+      if (response.statusCode !== 200) {
+        response.resume();
+        return reject(new Error(`remote events HTTP ${response.statusCode}`));
+      }
+      let buffer = "";
+      let settled = false;
+      response.on("data", chunk => {
+        if (settled) return;
+        buffer += chunk.toString("utf8");
+        for (const line of buffer.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const frame = JSON.parse(line.slice(6));
+          if (frame.type === "snapshot") {
+            settled = true;
+            req.destroy();
+            resolve(frame);
+            return;
+          }
+        }
+        const last = buffer.lastIndexOf("\n");
+        if (last >= 0) buffer = buffer.slice(last + 1);
+      });
+      response.once("error", err => { if (!settled) reject(err); });
+      response.once("end", () => { if (!settled) reject(new Error("remote SSE ended before snapshot")); });
+    });
+    req.once("error", err => reject(err));
+    req.end();
+  });
+}
+
 async function launch(config: ServiceConfig, options?: Parameters<typeof createApp>[1]) {
   // Existing fixtures speak ACP v1. Tests exercising negotiation opt in explicitly.
   const app = createApp({ ...config, tools: config.tools.map(tool => ({ acpVersion: 1, ...tool })) }, options);
@@ -206,7 +307,7 @@ test("任务标题可独立保存、检索和核对原回执", async t => {
   assert.equal(renamed.taskRevision, receipt.taskRevision);
   assert.notEqual(renamed.version, original.version);
   assert.equal(renamed.resumeVersion, original.resumeVersion);
-  assert.equal((await (await service.request(path + "/status")).json()).resumeVersion, original.resumeVersion);
+  assert.equal((await eventSnapshot(service, taskId)).resumeVersion, original.resumeVersion);
   assert.equal(renamed.objective, objective);
   assert.equal(renamed.assignments[0].instruction, objective);
 
@@ -312,7 +413,7 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
     assert.equal((await change("delete")).status, 200);
     assert.deepEqual(await (await change("delete")).json(),
       { taskId, lifecycle: "deleted", taskRevision: archiveReceipt.taskRevision + 3 });
-    for (const suffix of ["", "/status", `?view=bodies&ids=${assignmentId}`]) {
+    for (const suffix of ["", "/events", `?view=bodies&ids=${assignmentId}`, `/assignments/${assignmentId}/process-parts`]) {
       assert.equal((await service.request(path + suffix)).status, 404);
     }
     const deletedDispatch = await service.request(path + "/assignments/recent", {
@@ -540,24 +641,35 @@ test("服务重开后，任务详情和按需正文保留结束派发的过程�
   const reopened = await launch(config);
   try {
     const path = `/api/tasks/${taskId!}`;
-    const expected = { parts: [activityPart,
-      { type: "result-text", id: "text:1", start: 0, end: "正式回复".length }], activitiesTruncated: true };
+    const expectedParts = [activityPart,
+      { type: "result-text", id: "text:1", start: 0, end: "正式回复".length }];
     for (const query of ["", "?view=compact"]) {
       const { assignments } = await (await reopened.request(path + query)).json();
-      assert.deepEqual(assignments[0].processFeedback, expected);
+      assert.equal(assignments[0].processFeedback.hasProcess, true);
+      assert.equal(assignments[0].processFeedback.activitiesTruncated, true);
+      assert.equal(typeof assignments[0].processFeedback.partsVersion, "string");
+      assert.equal(assignments[0].processFeedback.parts, undefined);
       assert.equal(assignments[0].result.text, "正式回复");
       assert.equal(assignments[1].processFeedback, undefined);
-      assert.deepEqual(assignments[2].processFeedback, { parts: [
-        { type: "text", id: "text:0", messageId: "acp:preview", text: "部分文字" },
-      ] });
-      assert.deepEqual(assignments[3].processFeedback, { parts: [
-        { type: "text", id: "text:0", messageId: "acp:unmatched", text: "未交付预览" },
-      ] });
+      assert.equal(assignments[2].processFeedback.hasProcess, true);
+      assert.equal(assignments[2].processFeedback.parts, undefined);
+      assert.equal(assignments[3].processFeedback.hasProcess, true);
+      assert.equal(assignments[3].processFeedback.parts, undefined);
     }
-    const { assignments } = await (await reopened.request(`${path}?view=compact&bodies=none`)).json();
-    assert.equal(assignments[0].processFeedback, undefined);
+    const { assignments: compactTurns } = await (await reopened.request(`${path}?view=compact&bodies=none`)).json();
+    assert.equal(compactTurns[0].processFeedback, undefined);
     const { bodies } = await (await reopened.request(`${path}?view=bodies&ids=${assignmentId!}`)).json();
-    assert.deepEqual(bodies[0].processFeedback, expected);
+    assert.equal(bodies[0].processFeedback.hasProcess, true);
+    assert.equal(bodies[0].processFeedback.activitiesTruncated, true);
+    assert.equal(bodies[0].processFeedback.parts, undefined);
+
+    const p0 = await (await reopened.request(`${path}/assignments/${compactTurns[0].assignmentId}/process-parts`)).json();
+    assert.deepEqual(p0.parts, expectedParts);
+    assert.equal(p0.partsVersion, bodies[0].processFeedback.partsVersion);
+    const p2 = await (await reopened.request(`${path}/assignments/${compactTurns[2].assignmentId}/process-parts`)).json();
+    assert.deepEqual(p2.parts, [{ type: "text", id: "text:0", messageId: "acp:preview", text: "部分文字" }]);
+    const p3 = await (await reopened.request(`${path}/assignments/${compactTurns[3].assignmentId}/process-parts`)).json();
+    assert.deepEqual(p3.parts, [{ type: "text", id: "text:0", messageId: "acp:unmatched", text: "未交付预览" }]);
   } finally {
     await reopened.close();
   }
@@ -579,17 +691,21 @@ test("紧凑详情同时包含大结果和工具活动，已匹配预览按 UTF-
     const response = await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "大结果" },
       "large-result-with-process");
     assert.equal(response.status, 201);
-    const { taskId } = await response.json();
+    const { taskId, assignmentId } = await response.json();
     await readState(service, taskId, 0, "succeeded");
     const { assignments: [turn] } = await (await service.request(`/api/tasks/${taskId}?view=compact`)).json();
     assert.equal(turn.bodiesLoaded, true);
     assert.equal(turn.result.text, first + tail);
-    assert.deepEqual(turn.processFeedback, { truncated: true, parts: [
+    assert.equal(turn.processFeedback.truncated, true);
+    assert.equal(turn.processFeedback.hasProcess, true);
+    assert.equal(turn.processFeedback.parts, undefined);
+    const loaded = await (await service.request(`/api/tasks/${taskId}/assignments/${assignmentId}/process-parts`)).json();
+    assert.deepEqual(loaded.parts, [
       { type: "result-text", id: "text:0", start: 0, end: first.length },
       { type: "data-activity", id: "tool:acp:read", data: activity },
       { type: "result-text", id: "text:2", start: first.length,
         end: first.length + 24 * 1024 - Buffer.byteLength(first) },
-    ] });
+    ]);
   } finally {
     await service.close();
   }
@@ -751,22 +867,17 @@ test("同会话跨任务按序执行，独立会话并行并可分别停止", as
       [first.assignmentId, other.assignmentId]);
     assert.deepEqual(queue.head.map((entry: { assignmentId: string }) => entry.assignmentId),
       [second.assignmentId, third.assignmentId]);
-    const statusPath = `/api/tasks/${first.taskId}/status`;
-    const status = await (await service.request(statusPath)).json();
-    const previews = status.liveAssignments as { assignmentId: string; preview?: string; revision: number }[];
-    assert.deepEqual(previews.map(item => [item.assignmentId, item.preview]), [
+    const status = await eventSnapshot(service, first.taskId);
+    const previews = status.liveAssignments as { assignmentId: string; parts?: { type: string; text?: string }[]; revision: number }[];
+    assert.deepEqual(previews.map(item => [item.assignmentId, liveText(item)]), [
       [first.assignmentId, "占用会话"], [other.assignmentId, "另一个会话"],
     ]);
-    const revisions = Object.fromEntries(previews.map(item => [item.assignmentId, item.revision]));
-    const query = new URLSearchParams({ liveRevisions: JSON.stringify(revisions) });
-    const unchanged = await (await service.request(statusPath + "?" + query)).json();
-    assert.ok(unchanged.liveAssignments.every((item: object) => !Object.hasOwn(item, "preview")));
 
     assert.equal((await service.request(`/api/assignments/${other.assignmentId}/stop`, {}, "stop-other")).status, 202);
     await readState(service, first.taskId, 1, "interrupted");
     await readState(service, first.taskId, 0, "running");
     await readState(service, second.taskId, 0, "queued");
-    const afterStop = await (await service.request(statusPath)).json();
+    const afterStop = await eventSnapshot(service, first.taskId);
     assert.deepEqual(afterStop.liveAssignments.map((item: { assignmentId: string }) => item.assignmentId),
       [first.assignmentId]);
 
@@ -1058,13 +1169,19 @@ test("配置项目目录失联时仍可查看已交付历史，恢复后更新�
     const detail = await unavailable.json();
     assert.equal(detail.assignments[0].result.text, "历史结果");
     assert.equal(detail.assignments[0].canResume, false);
-    const status = await (await service.request(path + "/status")).json();
+    const status = await eventSnapshot(service, taskId);
     assert.equal(status.version, before.version);
     assert.equal(status.resumeRevision, detail.resumeRevision);
     assert.notEqual(status.resumeRevision, before.resumeRevision);
     await rename(offline, cwd);
-    const restored = await (await service.request(path + "/status")).json();
-    assert.equal(restored.resumeRevision, before.resumeRevision);
+    const stream = await openTaskEventStream(service, taskId);
+    try {
+      let restored = await stream.nextSnapshot();
+      while (restored.resumeRevision !== before.resumeRevision) restored = await stream.nextSnapshot();
+      assert.equal(restored.resumeRevision, before.resumeRevision);
+    } finally {
+      await stream.close();
+    }
   } finally {
     await service.close();
   }
@@ -1079,11 +1196,12 @@ test("旧目录作用域资格变化时状态修订更新，派发版本保持",
   config.projects[0].cwd = previousCwd;
   const execute = async () => ({ text: "历史结果", sessionId: "saved-session" });
   const first = await launch(config, { execute });
+  let taskId: string;
   let path: string;
   try {
-    const { taskId } = await (await first.request("/api/tasks", {
+    ({ taskId } = await (await first.request("/api/tasks", {
       projectId: "test", toolId: "one", instruction: "历史指令",
-    }, "saved")).json();
+    }, "saved")).json());
     await readState(first, taskId, 0, "succeeded");
     path = `/api/tasks/${taskId}`;
   } finally {
@@ -1097,7 +1215,7 @@ test("旧目录作用域资格变化时状态修订更新，派发版本保持",
     const before = await (await reopened.request(path)).json();
     assert.equal(before.assignments[0].canResume, false);
     await rm(previousCwd, { recursive: true });
-    const status = await (await reopened.request(path + "/status")).json();
+    const status = await eventSnapshot(reopened, taskId);
     assert.equal(status.version, before.version);
     assert.notEqual(status.resumeRevision, before.resumeRevision);
     const restored = await (await reopened.request(path)).json();
@@ -1149,7 +1267,7 @@ test("已撤销的 ACP 恢复能力不可默认续聊，丢失回执仍可重放
     const probed = await service.request("/api/tools/one/status?projectId=test&refresh=1");
     assert.equal(probed.status, 200);
     assert.equal(handshakes, 2);
-    const status = await (await service.request(path + "/status")).json();
+    const status = await eventSnapshot(service, taskId);
     assert.equal(status.version, current.version);
     assert.notEqual(status.resumeRevision, current.resumeRevision);
     const changed = await (await service.request(path)).json();
@@ -1163,7 +1281,14 @@ test("已撤销的 ACP 恢复能力不可默认续聊，丢失回执仍可重放
     assert.equal(handshakes, 2);
     sessionResume = true;
     elapsed = 61_000;
-    const restored = await (await service.request(path + "/status")).json();
+    const stream = await openTaskEventStream(service, taskId);
+    let restored;
+    try {
+      restored = await stream.nextSnapshot();
+      while (restored.resumeRevision !== current.resumeRevision) restored = await stream.nextSnapshot();
+    } finally {
+      await stream.close();
+    }
     assert.equal(restored.resumeRevision, current.resumeRevision);
     assert.equal(restored.version, current.version);
     assert.equal(handshakes, 3);
@@ -1205,7 +1330,7 @@ for (const scenario of ["提交先于状态轮询", "共享进行中握手", "�
           imagePrompt: false, authMethods: 0, protocolVersion: 1, agent: undefined, version: undefined };
       },
     });
-    let status: Promise<Response> | undefined;
+    let stream: Awaited<ReturnType<typeof openTaskEventStream>> | undefined;
     let submission: Promise<Response> | undefined;
     try {
       const created = await service.request("/api/tasks", {
@@ -1225,8 +1350,9 @@ for (const scenario of ["提交先于状态轮询", "共享进行中握手", "�
       recovered = true;
       elapsed = 61_000;
       if (statusFirst) {
-        status = service.request(path + "/status");
-        await Promise.race([newestProbe.promise, status.then(() => { throw new Error("状态轮询没有启动握手"); })]);
+        stream = await openTaskEventStream(service, taskId);
+        await stream.nextSnapshot();
+        await Promise.race([newestProbe.promise, delay(4000).then(() => { throw new Error("事件流兜底检查没有启动握手"); })]);
       }
       const send = () => service.request(path + "/assignments/recent", {
         toolId: "one", instruction: "旧来源不能入队", expectedTaskVersion: before.version,
@@ -1251,7 +1377,6 @@ for (const scenario of ["提交先于状态轮询", "共享进行中握手", "�
       }
       assert.equal(response.status, 409);
       assert.equal((await response.json()).errorCode, "AUTO_RESUME_STALE");
-      if (status) assert.equal((await status).status, 200);
       const after = await (await service.request(path)).json();
       assert.equal(after.version, before.version);
       assert.equal(after.assignments.length, 2);
@@ -1259,7 +1384,8 @@ for (const scenario of ["提交先于状态轮询", "共享进行中握手", "�
       assert.equal(newestProbes, denyProbeFails ? 3 : 2);
     } finally {
       finishProbe.resolve();
-      await Promise.allSettled([status, submission]);
+      await stream?.close();
+      await Promise.allSettled([submission]);
       await service.close();
     }
   });
@@ -3598,9 +3724,7 @@ test("跨站任务详情读取无权从冷缓存启动分叉 ACP 握手", async 
     const path = `/api/tasks/${taskId}`;
     let active = true;
     for (let attempt = 0; attempt < 80 && active; attempt++) {
-      const status = await service.request(path + "/status");
-      assert.equal(status.status, 200);
-      active = (await status.json()).active;
+      active = (await eventSnapshot(service, taskId)).active;
       if (active) await delay(25);
     }
     assert.equal(active, false);
@@ -3943,7 +4067,7 @@ for (const { remoteStop, strippedToken } of [
       exited.then(([code, signal]) => { throw new Error(`测试服务提前退出 (${code ?? signal})`); }),
     ]);
     assert.match(host, /^http:\/\/127\.0\.0\.1:\d+$/);
-    return { child, exited, request: requests(host) };
+    return { child, exited, host, request: requests(host) };
   };
 
   try {
@@ -3954,10 +4078,9 @@ for (const { remoteStop, strippedToken } of [
     assert.ok(active.pid > 0);
     for (let attempt = 0; attempt < 80 && (await calls()).length === 0; attempt++) await delay(25);
     assert.deepEqual(await calls(), [{ pid: active.pid, instruction: "等待核对" }]);
-    const statusPath = `/api/tasks/${first.taskId}/status`;
     let preview;
     for (let attempt = 0; attempt < 80; attempt++) {
-      preview = (await (await firstService.request(statusPath)).json()).liveAssignments[0]?.preview;
+      preview = liveText((await eventSnapshot(firstService, first.taskId)).liveAssignments[0]);
       if (preview) break;
       await delay(25);
     }
@@ -3975,7 +4098,7 @@ for (const { remoteStop, strippedToken } of [
     assert.equal(recovered.executionCheckpoint.promptAttempted, true);
     assert.equal(recovered.executionCheckpoint.stopReason, null);
     assert.equal(recovered.executionCheckpoint.pid, active.pid);
-    assert.deepEqual((await (await service.request(statusPath)).json()).liveAssignments, []);
+    assert.deepEqual((await eventSnapshot(service, first.taskId)).liveAssignments, []);
     await readState(service, next.taskId, 0, "queued");
     const { queue, workstationUuid } = await (await service.request("/api/bootstrap")).json();
     assert.equal(queue.head[0].blockerAssignmentId, first.assignmentId);
@@ -4305,12 +4428,11 @@ test("单次审批仅由已授权的远程入口处理，同一轮中旧回执�
   const start = await remoteCall("/api/tasks", { projectId: "test", toolId: "codex", instruction: "启动受控任务" }, "approval-start");
   assert.equal(start.status, 201);
   const { taskId, assignmentId } = await start.json();
-  const statusPath = `/api/tasks/${taskId}/status`;
   const approvalPath = `/api/assignments/${assignmentId}/approvals/`;
 
   async function pending(command: string) {
     for (let attempt = 0; attempt < 50; attempt++) {
-      const snapshot = await (await remoteCall(statusPath)).json();
+      const snapshot = await remoteEventSnapshot(remote.port, tls.cert, taskId, authenticated);
       const approval = snapshot.liveAssignments[0]?.approval;
       if (approval?.command === command) return approval;
       await delay(20);
@@ -4319,7 +4441,7 @@ test("单次审批仅由已授权的远程入口处理，同一轮中旧回执�
   }
 
   const first = await pending("pwd");
-  const localStatus = await (await service.request(statusPath)).json();
+  const localStatus = await eventSnapshot(service, taskId);
   const local = localStatus.liveAssignments[0];
   const locator = local.approvalPending.locator;
   assert.match(locator, /^[a-f0-9-]{36}$/);
@@ -4339,7 +4461,7 @@ test("单次审批仅由已授权的远程入口处理，同一轮中旧回执�
   const firstReply = await remoteCall(approvalPath + first.requestId, { decision: "allow" }, "approval-first");
   assert.equal(firstReply.status, 202);
   const second = await pending("printf 'fixture'");
-  const delta = await (await service.request(statusPath + "?liveParts=")).json();
+  const delta = await eventSnapshot(service, taskId);
   const next = (await (await remoteCall("/api/overview")).json()).pendingApprovals[0];
   assert.notEqual(next.locator, locator);
   assert.deepEqual(delta.liveAssignments[0].approvalPending, { count: 1, expiresAt: second.expiresAt, locator: next.locator });
@@ -5580,13 +5702,12 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     const detail = await readState(service, first.taskId, 0, "succeeded");
     assert.equal(detail.result.text.length, 2000);
     const firstPath = "/api/tasks/" + first.taskId;
-    const before = await (await service.request(firstPath + "/status")).json();
+    const before = await eventSnapshot(service, first.taskId);
     const { version, resumeVersion, resumeRevision } = await (await service.request(firstPath)).json();
-    assert.deepEqual(before, { version, resumeVersion, resumeRevision, active: false, liveAssignments: [] });
+    assert.deepEqual(before, { type: "snapshot", version, resumeVersion, resumeRevision, active: false, liveAssignments: [] });
     const blocked = await post("占用名额", "blocked");
     await readState(service, blocked.taskId, 0, "needs_check");
-    const blockedPath = "/api/tasks/" + blocked.taskId;
-    const waiting = await (await service.request(blockedPath + "/status")).json();
+    const waiting = await eventSnapshot(service, blocked.taskId);
     assert.equal(waiting.active, true);
     const queued = [];
     for (let index = 0; index < 50; index++) queued.push(await post("🙂".repeat(170), "pending-" + index));
@@ -5611,12 +5732,12 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     const refused = await service.request(`/api/assignments/${blocked.assignmentId}/stop`, {}, "legacy-stop");
     assert.equal(refused.status, 409);
     assert.match((await refused.json()).error, /没有可验证的进程归属/);
-    assert.deepEqual(await (await service.request(blockedPath + "/status")).json(), waiting);
+    assert.deepEqual(await eventSnapshot(service, blocked.taskId), waiting);
     const binding = { "x-windrose-expected-workstation": home.workstationUuid };
     assert.equal((await service.request(`/api/assignments/${blocked.assignmentId}/confirm-stopped`,
       { confirmedStopped: true, note: "模拟执行器没有实际进程" }, "resolved", binding)).status, 200);
     await readState(service, blocked.taskId, 0, "failed");
-    const resolved = await (await service.request(blockedPath + "/status")).json();
+    const resolved = await eventSnapshot(service, blocked.taskId);
     assert.notEqual(resolved.version, waiting.version);
     assert.equal(resolved.active, false);
   } finally {
@@ -6006,7 +6127,7 @@ test("状态接口只展示当前派发的有界预览，同版本省略文字�
   const post = (key: string) => service.request("/api/tasks", {
     projectId: "test", toolId: "one", instruction: key, sessionId: "shared",
   }, key).then(reply => reply.json());
-  const status = (id: string, query = "") => service.request(`/api/tasks/${id}/status${query}`).then(reply => reply.json());
+  const status = (id: string) => eventSnapshot(service, id);
   try {
     const first = await post("first");
     const options = await firstRun.promise;
@@ -6027,25 +6148,30 @@ test("状态接口只展示当前派发的有界预览，同版本省略文字�
     assert.ok(Number.isFinite(Date.parse(runningDetail.assignments[0].promptSentAt)));
     const prefix = "x".repeat(24 * 1024 - 5);
     options.onVisibleText?.(prefix + "\ud83d");
-    assert.equal((await status(first.taskId)).liveAssignments[0].preview, prefix);
+    assert.equal(liveText((await status(first.taskId)).liveAssignments[0]), prefix);
     options.onVisibleText?.("\ude00");
     options.onVisibleText?.("你".repeat(30_000));
     const shown = await status(first.taskId);
     assert.equal(shown.version, revision.version);
     const shownLive = shown.liveAssignments[0];
-    assert.equal(shownLive.preview, prefix + "😀");
+    assert.equal(liveText(shownLive), prefix + "😀");
     assert.equal(shownLive.truncated, true);
-    const query = `?liveRevisions=${encodeURIComponent(JSON.stringify({ [first.assignmentId]: shownLive.revision }))}`;
-    options.onVisibleText?.("继续输出");
-    options.onStage?.("finishing");
-    const unchanged = await status(first.taskId, query);
-    const unchangedLive = unchanged.liveAssignments[0];
-    assert.equal(unchangedLive.stage, "finishing");
-    assert.ok(unchangedLive.revision > shownLive.revision);
-    const currentQuery = `?liveRevisions=${encodeURIComponent(JSON.stringify({ [first.assignmentId]: unchangedLive.revision }))}`;
-    const currentLive = (await status(first.taskId, currentQuery)).liveAssignments[0];
-    assert.equal(Object.hasOwn(currentLive, "preview"), false);
-    assert.equal(Object.hasOwn(currentLive, "parts"), false);
+    const stream = await openTaskEventStream(service, first.taskId);
+    try {
+      const initialFrame = await stream.nextSnapshot();
+      assert.equal(liveText(initialFrame.liveAssignments[0]), prefix + "😀");
+      options.onVisibleText?.("继续输出");
+      options.onStage?.("finishing");
+      const unchangedFrame = await stream.nextSnapshot();
+      const unchangedLive = unchangedFrame.liveAssignments[0];
+      assert.equal(unchangedLive.stage, "finishing");
+      assert.ok(unchangedLive.revision > shownLive.revision);
+      assert.equal(Object.hasOwn(unchangedLive, "preview"), false);
+      assert.equal(Object.hasOwn(unchangedLive, "parts"), false);
+      assert.equal(Object.hasOwn(unchangedLive, "partsPatch"), false);
+    } finally {
+      await stream.close();
+    }
     const next = await post("next");
     assert.deepEqual((await status(next.taskId)).liveAssignments, []);
     assert.deepEqual(await post("first"), first);
@@ -6053,8 +6179,8 @@ test("状态接口只展示当前派发的有界预览，同版本省略文字�
     finishFirst.resolve();
     await secondRun.promise;
     options.onVisibleText?.("迟到输出");
-    assert.equal((await status(next.taskId)).liveAssignments[0].preview, "");
-    assert.deepEqual((await status(first.taskId, query)).liveAssignments, []);
+    assert.equal(liveText((await status(next.taskId)).liveAssignments[0]), "");
+    assert.deepEqual((await status(first.taskId)).liveAssignments, []);
     assert.equal((await readState(service, first.taskId, 0, "succeeded")).result.text, fullResult);
     finishSecond.resolve();
     await readState(service, next.taskId, 0, "needs_check");
@@ -6561,9 +6687,8 @@ test("交付证据随答复持久化，旧库可升级且状态轮询不带摘�
     assert.equal(resumed.status, 201);
     assert.deepEqual((await readState(service, created.taskId, 1, "succeeded")).deliveryEvidence, expected);
     assert.doesNotMatch(await (await service.request(`/api/tasks/${created.taskId}`)).text(), /PRIVATE_|historical\.txt/);
-    for (const path of ["/api/bootstrap", `/api/tasks/${created.taskId}/status`]) {
-      assert.doesNotMatch(await (await service.request(path)).text(), /deliveryEvidence|processFeedback|summary\.txt/);
-    }
+    assert.doesNotMatch(await (await service.request("/api/bootstrap")).text(), /deliveryEvidence|processFeedback|summary\.txt/);
+    assert.doesNotMatch(JSON.stringify(await eventSnapshot(service, created.taskId)), /deliveryEvidence|processFeedback|summary\.txt/);
   } finally {
     await service.close();
   }
@@ -8457,11 +8582,14 @@ test("自动会话标题不覆盖人工标题，思考/提示/压缩进入过程
   }, "obs-1")).json();
   const done = await readState(service, created.taskId, 0, "succeeded");
   assert.equal(done.result.text, "正式正文");
-  assert.ok(done.processFeedback?.parts.some((p: { type: string; data?: { text?: string } }) =>
+  assert.equal(done.processFeedback?.hasProcess, true);
+  assert.equal(done.processFeedback?.parts, undefined);
+  const doneParts = (await (await service.request(`/api/tasks/${created.taskId}/assignments/${created.assignmentId}/process-parts`)).json()).parts;
+  assert.ok(doneParts.some((p: { type: string; data?: { text?: string } }) =>
     p.type === "data-thought" && p.data?.text === "第一段思考第二段思考"));
-  assert.ok(done.processFeedback?.parts.some((p: { type: string; data?: { title?: string } }) =>
+  assert.ok(doneParts.some((p: { type: string; data?: { title?: string } }) =>
     p.type === "data-notice" && p.data?.title === "策略提示"));
-  assert.ok(done.processFeedback?.parts.some((p: { type: string; data?: { status?: string } }) =>
+  assert.ok(doneParts.some((p: { type: string; data?: { status?: string } }) =>
     p.type === "data-compaction" && p.data?.status === "completed"));
 
   const detail = await (await service.request(`/api/tasks/${created.taskId}`)).json();
@@ -8482,7 +8610,7 @@ test("自动会话标题不覆盖人工标题，思考/提示/压缩进入过程
   assert.equal(after.title, "人工标题");
 
   // Cached availableCommands are exposed via /api/tool-options (not duplicated on live snapshots).
-  const liveStatus = await (await service.request(`/api/tasks/${created.taskId}/status`)).json();
+  const liveStatus = await eventSnapshot(service, created.taskId);
   assert.equal(liveStatus.live?.[0]?.availableCommands, undefined);
 });
 
@@ -8615,17 +8743,17 @@ test("新观测的掉登录/耗尽与空池重置不被旧缓存握手覆盖", a
   const detail = await (await service.request(`/api/tasks/${first.taskId}`)).json();
   assert.equal(detail.accountAlerts?.codex?.authState, "unauthenticated");
   assert.equal(detail.accountAlerts?.codex?.quotaExhausted, true);
-  const statusBeforeClear = await (await service.request(`/api/tasks/${first.taskId}/status`)).json();
+  const statusBeforeClear = await eventSnapshot(service, first.taskId);
   assert.equal(statusBeforeClear.accountAlerts?.codex?.authState, "unauthenticated");
   assert.equal(statusBeforeClear.accountAlerts?.codex?.quotaExhausted, true);
 
-  // 3. Newer runtime empty-pool quota/status_update clears the exhausted alert, and /status reflects it without version change.
+  // 3. Newer runtime empty-pool quota/status_update clears the exhausted alert, and events reflect it without version change.
   phase = "clear";
   const second = await (await service.request("/api/tasks", {
     projectId: "test", toolId: "codex", instruction: "恢复",
   }, "stale-2")).json();
   await readState(service, second.taskId, 0, "succeeded");
-  const statusAfterClear = await (await service.request(`/api/tasks/${first.taskId}/status`)).json();
+  const statusAfterClear = await eventSnapshot(service, first.taskId);
   assert.equal(statusAfterClear.version, statusBeforeClear.version);
   assert.equal(statusAfterClear.accountAlerts, undefined);
   const afterClear = await (await service.request(`/api/tasks/${first.taskId}`)).json();
@@ -8685,7 +8813,7 @@ test("握手进行期间到达的运行期 quota/status_update 不被后返回�
   releaseHandshake();
   const status = await (await slowHandshake).json();
   assert.equal(status.accountSummary?.quotaExhausted, true);
-  const taskStatus = await (await service.request(`/api/tasks/${failed.taskId}/status`)).json();
+  const taskStatus = await eventSnapshot(service, failed.taskId);
   assert.equal(taskStatus.accountAlerts?.codex?.quotaExhausted, true);
 });
 
@@ -8810,9 +8938,11 @@ test("Phase 2：运行中 Steer 严格按 outcome 分流，处理 injected、pro
   const secondSettled = await readState(service, created.taskId, 1, "succeeded");
   assert.equal(secondSettled.result.text, "follow:下一轮再做");
   const detailAfter = await (await service.request(`/api/tasks/${created.taskId}`)).json();
-  assert.ok(detailAfter.assignments[0].processFeedback?.parts?.some((p: { type: string; data?: { text?: string } }) =>
+  assert.equal(detailAfter.assignments[0].processFeedback?.hasProcess, true);
+  const steerParts = (await (await service.request(`/api/tasks/${created.taskId}/assignments/${created.assignmentId}/process-parts`)).json()).parts;
+  assert.ok(steerParts.some((p: { type: string; data?: { text?: string } }) =>
     p.type === "data-steer" && p.data?.text === "改成用 vitest"));
-  assert.ok(detailAfter.assignments[0].processFeedback?.parts?.some((p: { type: string; data?: { text?: string; truncated?: boolean } }) =>
+  assert.ok(steerParts.some((p: { type: string; data?: { text?: string; truncated?: boolean } }) =>
     p.type === "data-steer" && p.data?.text?.length === 2000 && p.data?.truncated === true));
 
   // 4. Stop race: stop requested while _session/steering is in flight returning promptRequired MUST NOT enqueue a fallback!
@@ -8903,10 +9033,10 @@ test("Phase 2：审批绑定具体 optionId 拦截越权选项，且表单 elici
   }, "phase2-perm-form");
   assert.equal(createdRes.status, 201);
   const created = await createdRes.json();
-  // Wait for pending approval on remote status.
+  // Wait for pending approval on remote events.
   let approvalReqId = "";
   for (let i = 0; i < 40; i++) {
-    const st = await (await remoteReq(`/api/tasks/${created.taskId}/status?liveParts={}`)).json();
+    const st = await remoteEventSnapshot(remote.port, tls.cert, created.taskId, authenticated);
     if (st.liveAssignments?.[0]?.approval?.requestId) {
       approvalReqId = st.liveAssignments[0].approval.requestId;
       break;
@@ -8926,10 +9056,10 @@ test("Phase 2：审批绑定具体 optionId 拦截越权选项，且表单 elici
   }, "perm-ok");
   assert.equal(accepted.status, 202);
 
-  // Wait for pending elicitation on local status.
+  // Wait for pending elicitation on local events.
   let elicitReqId = "";
   for (let i = 0; i < 40; i++) {
-    const st = await (await service.request(`/api/tasks/${created.taskId}/status?liveParts={}`)).json();
+    const st = await eventSnapshot(service, created.taskId);
     if (st.liveAssignments?.[0]?.elicitation?.requestId) {
       elicitReqId = st.liveAssignments[0].elicitation.requestId;
       break;
@@ -9145,17 +9275,16 @@ test("ACP v2 优雅停止等待请求级取消期间，总览和审批接口均�
     }, "approval-stop-start");
     assert.equal(created.status, 201);
     const { taskId, assignmentId } = await created.json();
-    const path = `/api/tasks/${taskId}/status`;
     let approval;
     for (let i = 0; i < 150; i++) {
-      approval = (await (await remoteCall(path)).json()).liveAssignments[0]?.approval;
+      approval = (await remoteEventSnapshot(remote.port, tls.cert, taskId, authenticated)).liveAssignments[0]?.approval;
       if (approval) break;
       await delay(20);
     }
     assert.ok(approval);
     assert.equal((await (await remoteCall("/api/overview")).json()).pendingApprovals[0].requestId, approval.requestId);
     assert.equal((await remoteCall(`/api/assignments/${assignmentId}/stop`, {}, "approval-stop-intent")).status, 202);
-    const stopping = (await (await remoteCall(path)).json()).liveAssignments[0];
+    const stopping = (await remoteEventSnapshot(remote.port, tls.cert, taskId, authenticated)).liveAssignments[0];
     assert.equal(stopping.stopRequested, true);
     assert.equal(stopping.approval, undefined);
     assert.equal(stopping.approvalPending, undefined);
@@ -9284,12 +9413,12 @@ test("父答复先交付，子级审批、表单、幂等取消和同会话排�
   const path = "/api/tasks/" + taskId;
   const parent = await readState(service, taskId, 0, "running");
   assert.equal(parent.result.text, "parent answer");
-  const status = (await (await call(path + "/status")).json()).liveAssignments[0];
+  const status = (await remoteEventSnapshot(config.remotePort, tls.cert, taskId, headers)).liveAssignments[0];
   assert.equal(status.parentDelivered, true);
   assert.equal(status.approvals.length, 2);
   assert.equal(status.approval, undefined);
   assert.equal(status.elicitations[0].childKey, children[1].childKey);
-  const localSnapshot = async () => (await (await service.request(path + "/status")).json()).liveAssignments[0];
+  const localSnapshot = async () => (await eventSnapshot(service, taskId)).liveAssignments[0];
   const local = await localSnapshot();
   assert.equal(local.approvals, undefined);
   const pending = (await (await call("/api/overview")).json()).pendingApprovals;
@@ -9443,7 +9572,7 @@ for (const version of [1, 2]) for (const stop of ["child", "whole", "graceful"])
     const route = "/api/assignments/" + assignmentId;
     let child;
     for (let n = 0; n < 250; n++) {
-      const live = (await (await service.request(taskPath + "/status")).json()).liveAssignments[0];
+      const live = (await eventSnapshot(service, taskId)).liveAssignments[0];
       if (live?.parentDelivered) { child = live.subagents[0]; break; }
       await delay(20);
     }
@@ -9612,40 +9741,49 @@ for (const version of [1, 2] as const) {
       const receipt = await (await service.request("/api/tasks", {projectId:"test",toolId:"one",instruction:"do work"},"init")).json();
       taskId = receipt.taskId;
       const opts = await ready.promise;
-      const status = async (revision?: number) => {
-        const query = new URLSearchParams({liveParts:"{}"});
-        if (revision !== undefined) query.set("liveSubagents", JSON.stringify({[receipt.assignmentId]:revision}));
-        return (await (await service.request("/api/tasks/"+taskId+"/status?"+query)).json()).liveAssignments[0];
+      const stream = await openTaskEventStream(service, taskId);
+      const nextLive = async (after = -1) => {
+        for (;;) {
+          const frame = await stream.nextSnapshot();
+          const current = frame.liveAssignments[0];
+          if (current && current.revision > after) return current;
+        }
       };
-      const initial = await status();
-      assert.equal(initial.subagents[0].cancelSupported,true);
-      opts.onVisibleText?.("answer");
-      assert.equal((await status(initial.subagentsRevision)).subagents,undefined);
-      const binding = { "x-windrose-expected-workstation": (await (await service.request("/api/bootstrap")).json()).workstationUuid };
-      const cancel = "/api/assignments/"+receipt.assignmentId+"/subagents/"+child.childKey+"/cancel";
-      assert.equal((await service.request(cancel,{generation:1},"stop-child",binding)).status,202);
-      const changed = await status(initial.subagentsRevision);
-      assert.notEqual(changed.subagentsRevision,initial.subagentsRevision);
-      assert.equal(changed.subagents[0].cancelSupported,false);
-      assert.equal(changed.subagents[0].cancelling,true);
-      assert.equal((await status()).subagents[0].text,"child");
-      delivered.resolve();
-      for (let i=0; i<100 && !(await status()).parentDelivered; i++) await delay(10);
-      const early = await readState(service,taskId,0,"running");
-      assert.equal(early.result.text,"answer");
-      assert.deepEqual(early.telemetry,telemetry);
+      try {
+        const initial = await nextLive();
+        assert.equal(initial.subagents[0].cancelSupported, true);
+        opts.onVisibleText?.("answer");
+        const afterText = await nextLive(initial.revision);
+        assert.equal(afterText.subagentsRevision, initial.subagentsRevision);
+        assert.equal(afterText.subagents, undefined);
+        const binding = { "x-windrose-expected-workstation": (await (await service.request("/api/bootstrap")).json()).workstationUuid };
+        const cancel = "/api/assignments/" + receipt.assignmentId + "/subagents/" + child.childKey + "/cancel";
+        assert.equal((await service.request(cancel, { generation: 1 }, "stop-child", binding)).status, 202);
+        const changed = await nextLive(afterText.revision);
+        assert.notEqual(changed.subagentsRevision, initial.subagentsRevision);
+        assert.equal(changed.subagents[0].cancelSupported, false);
+        assert.equal(changed.subagents[0].cancelling, true);
+        assert.equal((await eventSnapshot(service, taskId)).liveAssignments[0].subagents[0].text, "child");
+        delivered.resolve();
+        let deliveredLive = changed;
+        while (!deliveredLive.parentDelivered) deliveredLive = await nextLive(deliveredLive.revision);
+      } finally {
+        await stream.close();
+      }
+      const early = await readState(service, taskId, 0, "running");
+      assert.equal(early.result.text, "answer");
+      assert.deepEqual(early.telemetry, telemetry);
       finish.resolve();
-      assert.deepEqual((await readState(service,taskId,0,"succeeded")).telemetry,telemetry);
+      assert.deepEqual((await readState(service, taskId, 0, "succeeded")).telemetry, telemetry);
     } finally { delivered.resolve(); finish.resolve(); await service.close(); }
     const reopened = await launch(config);
     t.after(reopened.close);
-    assert.deepEqual((await readState(reopened,taskId,0,"succeeded")).telemetry,telemetry);
+    assert.deepEqual((await readState(reopened, taskId, 0, "succeeded")).telemetry, telemetry);
   });
 }
 
-test("SSE 按订阅者已收到的版本省略未变子树，重连和旧客户端始终拿到完整状态", async t => {
+test("SSE 按订阅者已收到的版本省略未变子树并按位置发送增量补丁，重连拿到完整状态", async t => {
   const config = await fixture(t);
-  config.taskEvents = true;
   const ready = Promise.withResolvers<ToolOptions>();
   const finish = Promise.withResolvers<void>();
   const child = { childKey: randomUUID(), parentId: "p", sessionId: "c", generation: 1,
@@ -9657,47 +9795,70 @@ test("SSE 按订阅者已收到的版本省略未变子树，重连和旧客户�
     await finish.promise;
     return { text: "answer" };
   } });
-  const streams: AbortController[] = [];
-  t.after(async () => { finish.resolve(); for (const signal of streams) signal.abort(); await service.close(); });
-  const { taskId } = await (await service.request("/api/tasks", {projectId:"test",toolId:"one",instruction:"SSE"}, "demo")).json();
+  const streams: Awaited<ReturnType<typeof openTaskEventStream>>[] = [];
+  t.after(async () => { finish.resolve(); for (const stream of streams) await stream.close(); await service.close(); });
+  const { taskId } = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "SSE" }, "demo")).json();
   const opts = await ready.promise;
-  async function connect(delta = true) {
-    const controller = new AbortController();
-    streams.push(controller);
-    const response = await fetch(service.host + "/api/tasks/" + taskId + "/events" + (delta ? "?subagents=delta" : ""),
-      { signal: AbortSignal.any([controller.signal,AbortSignal.timeout(6000)]) });
-    const lines = createInterface({ input: (await import("node:stream")).Readable.fromWeb(response.body!) });
-    const iterator = lines[Symbol.asyncIterator]();
+  async function connect() {
+    const stream = await openTaskEventStream(service, taskId);
+    streams.push(stream);
     return async (after = -1) => {
       for (;;) {
-        const line = await iterator.next();
-        assert.equal(line.done, false);
-        if (!line.value.startsWith("data: ")) continue;
-        const data = JSON.parse(line.value.slice(6));
-        const current = data.liveAssignments?.[0];
-        if (current && current.revision > after) return current;
+        const data = await stream.nextSnapshot();
+        const current = data.liveAssignments?.[0] ?? data.terminalAssignments?.[0];
+        if (current && current.revision > after) return { data, current };
       }
     };
   }
   const read = await connect();
-  const initial = await read();
+  const { current: initial } = await read();
   assert.equal(initial.subagents[0].text, "first");
+  assert.deepEqual(initial.parts, []);
   opts.onVisibleText?.("p");
-  const delta = await read(initial.revision);
+  const { current: delta } = await read(initial.revision);
   assert.equal(delta.subagentsRevision, initial.subagentsRevision);
   assert.equal(delta.subagents, undefined);
+  assert.equal(delta.parts, undefined);
+  assert.equal(delta.partsPatch.base, initial.partsRevision);
+  assert.equal(delta.partsPatch.length, 1);
+  assert.equal(delta.partsPatch.upserts[0].part.text, "p");
+
+  // Second subscriber connects later: gets full parts & full subagents independently.
   const other = await connect();
-  assert.equal((await other()).subagents[0].text, "first");
-  const legacy = await connect(false);
-  const old = await legacy();
-  opts.onSubagents?.([{...child,text:"changed"}]);
-  opts.onVisibleText?.("q");
-  const changed = await read(delta.revision);
+  const { current: otherInitial } = await other();
+  assert.equal(otherInitial.subagents[0].text, "first");
+  assert.equal(otherInitial.parts.length, 1);
+  assert.equal(otherInitial.parts[0].text, "p");
+
+  opts.onSubagents?.([{ ...child, text: "changed" }]);
+  opts.onActivity?.({ id: "a1", kind: "execute", status: "in_progress", title: "git status", at: "2026-12-25T00:00:00Z" });
+  const { current: changed } = await read(delta.revision);
   assert.equal(changed.subagents[0].text, "changed");
-  assert.equal((await other(delta.revision)).subagents[0].text, "changed");
-  const oldChanged = await legacy(old.revision);
-  opts.onVisibleText?.("r");
-  assert.equal((await legacy(oldChanged.revision)).subagents[0].text, "changed");
+  assert.equal(changed.partsPatch.base, delta.partsRevision);
+  assert.equal(changed.partsPatch.length, 2);
+  assert.equal(changed.partsPatch.upserts.length, 1);
+  assert.equal(changed.partsPatch.upserts[0].index, 1);
+  assert.equal(changed.partsPatch.upserts[0].part.data.title, "git status");
+  const { current: otherChanged } = await other(otherInitial.revision);
+  assert.equal(otherChanged.subagents[0].text, "changed");
+  assert.equal(otherChanged.partsPatch.base, otherInitial.partsRevision);
+
+  // Terminal frame also uses incremental partsPatch instead of resending all parts.
+  opts.onActivity?.({ id: "a1", kind: "execute", status: "completed", title: "git status", at: "2026-12-25T00:00:01Z" });
+  finish.resolve();
+  let terminalFrame;
+  for (;;) {
+    const next = await read(changed.revision);
+    if (next.data.terminalAssignments?.length) {
+      terminalFrame = next.data.terminalAssignments[0];
+      break;
+    }
+  }
+  assert.equal(terminalFrame.parts, undefined);
+  assert.equal(terminalFrame.partsPatch.base, changed.partsRevision);
+  assert.equal(terminalFrame.partsPatch.upserts.length, 1);
+  assert.equal(terminalFrame.partsPatch.upserts[0].index, 1);
+  assert.equal(terminalFrame.partsPatch.upserts[0].part.data.status, "completed");
 });
 
 test("后台工作正常结束不写后台结果，排队派发显示上一条的后台工作运行中", async t => {
@@ -9722,7 +9883,7 @@ test("后台工作正常结束不写后台结果，排队派发显示上一条�
   t.after(async () => { finish.resolve(); await service.close(); });
   const { taskId } = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "run tests" }, "bg-start")).json();
   await delivered.promise;
-  const live = (await (await service.request(`/api/tasks/${taskId}/status`)).json()).liveAssignments[0];
+  const live = (await eventSnapshot(service, taskId)).liveAssignments[0];
   assert.equal(live.parentDelivered, true);
   assert.equal(live.backgroundCount, 1);
   assert.equal((await service.request(`/api/tasks/${taskId}/assignments`, { toolId: "one", instruction: "done?", sessionId: "parent" },
@@ -9777,7 +9938,7 @@ test("后台等待超时：先落库结果和超时意图再发信号，手动�
     if (mode === "manual") assert.equal((await stop()).status, 202);
     await signalled.promise;
     if (mode === "timeout-then-manual") {
-      assert.equal((await (await service.request(`/api/tasks/${receipt.taskId}/status`)).json()).liveAssignments[0].backgroundTimedOut, true);
+      assert.equal((await eventSnapshot(service, receipt.taskId)).liveAssignments[0].backgroundTimedOut, true);
       assert.equal((await stop()).status, 202);
       using db = new DatabaseSync(config.databasePath);
       const intent = db.prepare("SELECT stop_requested AS value FROM assignment_execution_checkpoints WHERE assignment_id = ?").get(assignmentId);
@@ -9795,7 +9956,6 @@ test("后台等待超时：先落库结果和超时意图再发信号，手动�
 test("本机审批：确认码只显示在确认框，页面填写后用请求头令牌处理审批，撤销后实时流不再推送详情", async t => {
   const config = await fixture(t);
   config.localToolApprovals = true;
-  config.taskEvents = true;
   config.tools = [{ ...tools[0], id: "codex" }];
   const decisions: unknown[] = [];
   const dialogs: { code: string; origin: string }[] = [];
@@ -9815,8 +9975,8 @@ test("本机审批：确认码只显示在确认框，页面填写后用请求�
       return { text: "本机审批后继续" };
     },
   });
-  const streams: AbortController[] = [];
-  t.after(async () => { for (const stream of streams) stream.abort(); await service.close(); });
+  const streams: Awaited<ReturnType<typeof openTaskEventStream>>[] = [];
+  t.after(async () => { for (const stream of streams) await stream.close(); await service.close(); });
   const bootstrap = await (await service.request("/api/bootstrap")).json();
   assert.equal(bootstrap.toolApprovals, undefined);
   assert.equal(bootstrap.localApprovalUnlock, true);
@@ -9825,14 +9985,13 @@ test("本机审批：确认码只显示在确认框，页面填写后用请求�
   assert.equal(start.status, 201);
   const { taskId, assignmentId } = await start.json();
   const options = await running.promise;
-  const statusPath = `/api/tasks/${taskId}/status`;
   let pending: { locator: string } | undefined;
   for (let attempt = 0; attempt < 50 && !pending; attempt++) {
-    pending = (await (await service.request(statusPath)).json()).liveAssignments[0]?.approvalPending;
+    pending = (await eventSnapshot(service, taskId)).liveAssignments[0]?.approvalPending;
     if (!pending) await delay(20);
   }
   assert.ok(pending, "未授权时请求保持等待，页面能看到待审批摘要");
-  assert.equal((await (await service.request(statusPath)).json()).liveAssignments[0].approval, undefined);
+  assert.equal((await eventSnapshot(service, taskId)).liveAssignments[0].approval, undefined);
   const guessed = `/api/assignments/${assignmentId}/approvals/${pending.locator}`;
   assert.equal((await service.request(guessed, { decision: "allow" }, "local-approval-guess")).status, 403);
 
@@ -9862,20 +10021,14 @@ test("本机审批：确认码只显示在确认框，页面填写后用请求�
   const granted = { "x-windrose-local-approval": token };
 
   assert.equal((await (await service.request("/api/bootstrap", undefined, undefined, granted)).json()).toolApprovals, true);
-  const approval = (await (await service.request(statusPath, undefined, undefined, granted)).json()).liveAssignments[0].approval;
+  const approval = (await eventSnapshot(service, taskId, granted)).liveAssignments[0].approval;
   assert.equal(approval.command, "pwd");
 
-  const controller = new AbortController();
-  streams.push(controller);
-  const response = await fetch(service.host + `/api/tasks/${taskId}/events`,
-    { headers: granted, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]) });
-  const lines = createInterface({ input: (await import("node:stream")).Readable.fromWeb(response.body!) })[Symbol.asyncIterator]();
+  const stream = await openTaskEventStream(service, taskId, granted);
+  streams.push(stream);
   async function frame(after = -1) {
     for (;;) {
-      const line = await lines.next();
-      assert.equal(line.done, false);
-      if (!line.value.startsWith("data: ")) continue;
-      const current = JSON.parse(line.value.slice(6)).liveAssignments?.[0];
+      const current = (await stream.nextSnapshot()).liveAssignments?.[0];
       if (current && current.revision > after) return current;
     }
   }
@@ -10038,4 +10191,146 @@ test("B07 PA 设备提醒只允许本机当前订阅显式开启，远程不可�
   assert.ok(next.id && next.id !== id);
   assert.equal((await read()).subscriptions[0].paNotifications, undefined);
   assert.equal((await post(path, choice)).status, 409);
+});
+
+test("process_parts 拆分迁移跳过坏 JSON、正确计算 hasProcess，且大量活动不挤占正文额度", async t => {
+  const config = await fixture(t);
+  // 1. Seed a legacy database without process_parts column containing:
+  //    - a1: legacy row with activity + result-text (hasProcess = true)
+  //    - a2: legacy row with only subagents and empty parts (hasProcess = false)
+  //    - a3: legacy row with only result-text and truncated=true (hasProcess = false)
+  //    - a4: corrupted JSON in process_feedback (must be skipped without failing startup)
+  const a1 = randomUUID(), a2 = randomUUID(), a3 = randomUUID(), a4 = randomUUID();
+  const storeInit = new Store(config.databasePath);
+  storeInit.close();
+  {
+    using db = new DatabaseSync(config.databasePath);
+    // Drop process_parts to simulate upgrading from a pre-split database.
+    db.exec("ALTER TABLE assignment_metrics DROP COLUMN process_parts");
+    const now = "2026-12-25T00:00:00.000Z";
+    db.prepare("INSERT INTO tasks (id, project_id, objective, created_at) VALUES (?, ?, ?, ?)").run("legacy-task", "test", "迁移测试", now);
+    for (const id of [a1, a2, a3, a4]) {
+      db.prepare("INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, ?, ?, 'succeeded')")
+        .run(id, "legacy-task", "one", "指令 " + id);
+      db.prepare("INSERT INTO results (id, assignment_id, text) VALUES (?, ?, ?)").run("r-" + id, id, "正式回复 " + id);
+    }
+    const insertMetric = db.prepare("INSERT INTO assignment_metrics (assignment_id, finished_at, process_feedback) VALUES (?, ?, ?)");
+    insertMetric.run(a1, now, JSON.stringify({
+      parts: [
+        { type: "data-activity", id: "tool:acp:1", data: { kind: "execute", status: "completed", title: "ls", at: now } },
+        { type: "result-text", id: "text:1", start: 0, end: 7 },
+      ],
+    }));
+    insertMetric.run(a2, now, JSON.stringify({
+      parts: [],
+      subagents: [{ childKey: "c1", sessionId: "s1", parentId: "root", state: "idle", cancelSupported: false, generation: 1, text: "done" }],
+    }));
+    insertMetric.run(a3, now, JSON.stringify({
+      parts: [{ type: "result-text", id: "text:0", start: 0, end: 7 }],
+      truncated: true,
+    }));
+    insertMetric.run(a4, now, "{broken-json");
+  }
+
+  // 2. Reopen service: migration must succeed and split valid rows while skipping a4.
+  const service = await launch(config, {
+    execute: async (_tool, options) => {
+      options.onReady?.();
+      for (let i = 0; i < 400; i++) {
+        options.onActivity?.({ id: `act-${i}`, kind: "execute", status: "completed", title: `cmd-${i}-${"x".repeat(160)}`, at: "2026-12-25T00:00:00.000Z" });
+      }
+      return { text: "正常交付正文" };
+    },
+  });
+  t.after(() => service.close());
+
+  const migrated = await (await service.request("/api/tasks/legacy-task?view=compact&bodies=none")).json();
+  assert.equal(migrated.assignments.length, 4);
+  const { bodies } = await (await service.request(`/api/tasks/legacy-task?view=bodies&ids=${a1},${a2},${a3}`)).json();
+  assert.equal(bodies[0].processFeedback.hasProcess, true);
+  assert.equal(bodies[0].processFeedback.parts, undefined);
+  assert.equal(typeof bodies[0].processFeedback.partsVersion, "string");
+  assert.equal(bodies[1].processFeedback.hasProcess, false);
+  assert.equal(bodies[1].processFeedback.subagents.length, 1);
+  assert.equal(bodies[2].processFeedback.hasProcess, false);
+
+  // Cross-site request to process-parts must be rejected with 403 (same as bodies).
+  assert.equal((await service.request(`/api/tasks/legacy-task/assignments/${a1}/process-parts`, undefined, undefined,
+    { "Sec-Fetch-Site": "cross-site" })).status, 403);
+  const loadedA1 = await (await service.request(`/api/tasks/legacy-task/assignments/${a1}/process-parts`)).json();
+  assert.equal(loadedA1.parts.length, 2);
+  assert.equal(loadedA1.parts[0].data.title, "ls");
+  assert.equal(loadedA1.partsVersion, bodies[0].processFeedback.partsVersion);
+
+  // 3. Large activity turns must not crowd out sibling turns in the 256KB compact body budget.
+  const first = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "大活动轮 1" }, "big-1")).json();
+  await readState(service, first.taskId, 0, "succeeded");
+  for (let i = 2; i <= 4; i++) {
+    await service.request(`/api/tasks/${first.taskId}/assignments`, { toolId: "one", instruction: `大活动轮 ${i}` }, `big-${i}`);
+    await readState(service, first.taskId, i - 1, "succeeded");
+  }
+  const compact = await (await service.request(`/api/tasks/${first.taskId}?view=compact`)).json();
+  assert.equal(compact.assignments.length, 4);
+  assert.ok(compact.assignments.every((item: { bodiesLoaded?: boolean }) => item.bodiesLoaded === true),
+    "400 条大标题活动拆分后不应挤占同屏正文加载额度");
+  const loadedBig = await (await service.request(`/api/tasks/${first.taskId}/assignments/${first.assignmentId}/process-parts`)).json();
+  assert.equal(loadedBig.parts.length, 400);
+});
+
+test("事件流兜底检查在无主动通知的库写入后 2 秒左右推送新版本，后台重写更新 partsVersion", async t => {
+  const config = await fixture(t);
+  const delivered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  let liveOpts: ToolOptions | undefined;
+  const service = await launch(config, {
+    execute: async (_tool, opts) => {
+      liveOpts = opts;
+      opts.onSession?.("bg-ver");
+      opts.onReady?.();
+      opts.onProtocol?.(2);
+      opts.onActivity?.({ id: "a1", kind: "execute", status: "completed", title: "step 1", at: "2026-12-25T00:00:00Z" });
+      opts.onSubagents?.([{ childKey: "c1", sessionId: "child", parentId: "bg-ver", state: "running", generation: 1, cancelSupported: false, text: "" }]);
+      opts.onPromptTerminal?.("end_turn");
+      const result = { text: "先交付", sessionId: "bg-ver" };
+      await opts.onParentDelivered!(result);
+      delivered.resolve();
+      await finish.promise;
+      return result;
+    },
+  });
+  t.after(async () => { finish.resolve(); await service.close(); });
+
+  const { taskId, assignmentId } = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction: "后台重写与兜底检查",
+  }, "fallback-and-version")).json();
+  await delivered.promise;
+  const beforeRewrite = await (await service.request(`/api/tasks/${taskId}`)).json();
+  const version1 = beforeRewrite.assignments[0].processFeedback.partsVersion;
+  assert.ok(typeof version1 === "string");
+
+  // Background subagent finishes -> triggers saveProcessFeedback rewrite -> partsVersion must change.
+  liveOpts!.onActivity?.({ id: "a2", kind: "read", status: "completed", title: "step 2", at: "2026-12-25T00:00:02Z" });
+  liveOpts!.onSubagents?.([{ childKey: "c1", sessionId: "child", parentId: "bg-ver", state: "idle", stopReason: "end_turn", generation: 1, cancelSupported: false, text: "subagent done" }]);
+  finish.resolve();
+  const settled = await readState(service, taskId, 0, "succeeded");
+  const version2 = settled.processFeedback.partsVersion;
+  assert.ok(typeof version2 === "string" && version2 !== version1);
+  const partsAfter = await (await service.request(`/api/tasks/${taskId}/assignments/${assignmentId}/process-parts`)).json();
+  assert.equal(partsAfter.partsVersion, version2);
+  assert.equal(partsAfter.parts.filter((p: { type: string }) => p.type === "data-activity").length, 2);
+
+  // Direct DB write (simulating verdict/metrics change without notifyTaskEvent) must be pushed by 2s fallback watcher.
+  const stream = await openTaskEventStream(service, taskId);
+  try {
+    const initial = await stream.nextSnapshot();
+    {
+      using db = new DatabaseSync(config.databasePath);
+      db.prepare("INSERT INTO assignment_verdicts (assignment_id, verdict, reason_tags, note, updated_at) VALUES (?, 'accepted', '[]', 'ok', ?)")
+        .run(assignmentId, new Date().toISOString());
+    }
+    const updated = await stream.nextSnapshot();
+    assert.notEqual(updated.version, initial.version);
+  } finally {
+    await stream.close();
+  }
 });

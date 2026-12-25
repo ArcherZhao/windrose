@@ -1,5 +1,5 @@
 import { createHash, randomUUID, type Hash } from "node:crypto";
-import { v2ToolActivity, type ToolActivity } from "./tool-activity.ts";
+import { normalizeActivityTitle, v2ToolActivity, type ToolActivity } from "./tool-activity.ts";
 export type SessionUpdateEvent = { sessionId: string; update: Record<string, unknown> };
 export type CursorAnchor = { type: string; position: "before" | "after"; messageId?: string; toolCallId?: string; compactionId?: string };
 export type SessionForkPoint = { cursorId: string; anchor: CursorAnchor; position: "before" | "after"; boundary: "before" | "during" | "after"; canFork: boolean };
@@ -265,6 +265,7 @@ export class Subagents {
     const replies = this.replyTexts();
     let remainingText = 256 * 1024;
     let remainingActivities = 1024;
+    let remainingActivityTitles = 64 * 1024;
     // A replay reconstructs associations. Only current work belongs to this dispatch.
     // Keep ancestors of newly visible descendants so their nesting remains intact.
     const included = new Set<string>();
@@ -281,7 +282,17 @@ export class Subagents {
       const reports = [...(replies.get(view.sessionId)?.values() ?? [])];
       const full = view.text + reports.map(item => item.text).join("");
       const text = limitUtf8(full, Math.min(24 * 1024, remainingText));
-      const activities = view.activities?.slice(0, remainingActivities).map(item => ({ ...item }));
+      const activities = view.activities?.slice(0, remainingActivities).map(item => {
+        if (!item.title) return { ...item };
+        const bytes = Buffer.byteLength(item.title);
+        if (remainingActivityTitles > 0 && bytes <= remainingActivityTitles) {
+          remainingActivityTitles -= bytes;
+          return { ...item };
+        }
+        remainingActivityTitles = 0;
+        const { title: _title, ...withoutTitle } = item;
+        return withoutTitle;
+      });
       remainingText -= Buffer.byteLength(text);
       remainingActivities -= activities?.length ?? 0;
       return { ...view, text, activities,
@@ -448,8 +459,27 @@ export class Subagents {
         return;
       }
       const previousStatus = prior?.status;
-      const activity = prior ?? v2ToolActivity(update.toolCallId, update.kind, update.status);
-      if (typeof update.status === "string" || typeof update.kind === "string") Object.assign(activity, v2ToolActivity(update.toolCallId, update.kind ?? activity.kind, update.status ?? activity.status));
+      const nextTitle = !Object.hasOwn(update, "title")
+        ? prior?.title
+        : update.title === null
+          ? undefined
+          : typeof update.title === "string"
+            ? normalizeActivityTitle(update.title)
+            : prior?.title;
+      const activity = prior ?? v2ToolActivity(update.toolCallId, update.kind, update.status, nextTitle);
+      if (prior) {
+        const updated = v2ToolActivity(update.toolCallId,
+          typeof update.kind === "string" ? update.kind : activity.kind,
+          typeof update.status === "string" ? update.status : activity.status,
+          nextTitle);
+        if (updated.kind !== activity.kind || updated.status !== activity.status || updated.title !== activity.title) {
+          activity.kind = updated.kind;
+          activity.status = updated.status;
+          activity.at = updated.at;
+          if (updated.title !== undefined) activity.title = updated.title;
+          else delete activity.title;
+        }
+      }
       if (previousStatus !== activity.status) this.onExecutionProgress?.();
       if (!prior) activities.push(activity);
     } else return;

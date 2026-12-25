@@ -3,6 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createApp } from "./main.ts";
@@ -50,7 +52,30 @@ async function fixture(t: TestContext, version: 1 | 2, steer: ActiveTurnHandle["
     assert.equal((await post(base + "/cancel", {generation:1}, "cancel")).status, 202);
   };
   const confirmed: SubagentSnapshot = { ...child, state: "idle", stopReason: "cancelled", cancelSupported: false };
-  const status = async () => (await (await fetch(origin + task + "/status")).json()).liveAssignments[0]?.subagents[0];
+  const status = async () => {
+    const response = await fetch(origin + task + "/events", { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    const reader = response.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return undefined;
+        buffer += decoder.decode(value, { stream: true });
+        for (const line of buffer.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const frame = JSON.parse(line.slice(6));
+          if (frame.type === "snapshot") return frame.liveAssignments[0]?.subagents[0];
+        }
+        const last = buffer.lastIndexOf("\n");
+        if (last >= 0) buffer = buffer.slice(last + 1);
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  };
+  const processParts = async () => (await (await fetch(origin + task + "/assignments/" + assignmentId + "/process-parts")).json()).parts;
   const finish = async () => {
     done.resolve();
     for (let n = 0; n < 100; n++) {
@@ -61,7 +86,7 @@ async function fixture(t: TestContext, version: 1 | 2, steer: ActiveTurnHandle["
     }
     assert.fail("parent not delivered");
   };
-  return { post, cancel, notify, base, root, status, finish, child, confirmed, handle, opts, uuid };
+  return { post, cancel, notify, base, root, status, processParts, finish, child, confirmed, handle, opts, uuid };
 }
 
 for (const version of [1, 2] as const) {
@@ -109,7 +134,8 @@ for (const version of [1, 2] as const) {
     assert.doesNotMatch(messages[0], /private/);
     const final = await s.finish();
     assert.equal(final.processFeedback.subagents[0].parentNotification, "injected");
-    assert.equal(final.processFeedback.parts.filter((part: {type:string}) => part.type === "data-steer").length, 1);
+    assert.equal(final.processFeedback.hasProcess, true);
+    assert.equal((await s.processParts()).filter((part: {type:string}) => part.type === "data-steer").length, 1);
     assert.deepEqual(await (await s.notify("send")).json(), receipt);
     assert.equal((await s.notify("too-late")).status, 409);
     assert.equal(messages.length, 1);

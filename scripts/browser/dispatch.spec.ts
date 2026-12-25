@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { composerSettingsMediaType } from "../../src/instruction-parts.ts";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, openWorkstationPanel, openSessionMenu, send, sessionSwitch, sessionToolbar, submit, taskAssignments } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, mockTaskEvents, openPendingNotice, openWorkstationPanel, openSessionMenu, readTaskSnapshot, send, sessionSwitch, sessionToolbar, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
 
@@ -456,10 +456,18 @@ for (const deniedRead of ["工作机信息", "任务状态"]) {
       .run(randomUUID(), taskId, toolId, "权限变更前的核对记录");
     let status = 200;
     let statusDenied = false;
+    let resolveDenied: (() => void) | undefined;
+    const deniedEvent = new Promise<void>(resolve => { resolveDenied = resolve; });
+    const initialSnapshot = await readTaskSnapshot(origin, taskId);
+    const events = await mockTaskEvents(page, taskId, () => {
+      if (statusDenied) {
+        resolveDenied?.();
+        return { status: 403, json: { error: "工作机访问已撤销" } };
+      }
+      return { snapshot: initialSnapshot };
+    });
     await page.route(url => url.pathname === "/api/bootstrap", route => status === 200 ? route.continue() :
       route.fulfill({ status, json: { error: status === 403 ? "工作机访问已撤销" : "连接暂时中断" } }));
-    await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, route => statusDenied
-      ? route.fulfill({ status: 403, json: { error: "工作机访问已撤销" } }) : route.continue());
     const refresh = () => page.evaluate(() => window.dispatchEvent(new Event("online")));
 
     await page.goto(`${origin}/?task=${taskId}`);
@@ -475,12 +483,19 @@ for (const deniedRead of ["工作机信息", "任务状态"]) {
     await refresh();
     await expect(sidebar.getByText(/上次同步.*当前任务状态未知/)).toBeVisible();
     await expect(queue).toContainText("权限变更前的核对记录");
-    const deniedPath = deniedRead === "工作机信息" ? "/api/bootstrap" : `/api/tasks/${taskId}/status`;
-    const denied = page.waitForResponse(response => response.status() === 403 && new URL(response.url()).pathname === deniedPath);
-    if (deniedRead === "工作机信息") status = 403;
-    else statusDenied = true;
-    await refresh();
-    await denied;
+    if (deniedRead === "工作机信息") {
+      const denied = page.waitForResponse(response => response.status() === 403 && new URL(response.url()).pathname === "/api/bootstrap");
+      status = 403;
+      await refresh();
+      await denied;
+    } else {
+      await events.waitForConnection();
+      statusDenied = true;
+      await events.close();
+      await page.evaluate(() => new Promise(resolve => setTimeout(resolve, 50)));
+      await refresh();
+      await deniedEvent;
+    }
     await expect(queue).toHaveCount(0);
     await expect(recent).toHaveCount(0);
     await expect(page.getByRole("heading", { name: title, exact: true })).toHaveCount(0);
@@ -517,6 +532,22 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   await expect(resume).toBeEnabled();
   await input(page).fill("这条草稿需要先核对目标");
 
+  // Hold background task detail reloads so this page stays on the stale session
+  // until after it attempts the default resume.
+  let holdDetail = true;
+  const heldRoutes: Array<() => Promise<void>> = [];
+  const taskDetailMatcher = (url: URL) => url.pathname === `/api/tasks/${taskId}`;
+  await page.route(taskDetailMatcher, async route => {
+    if (holdDetail && route.request().method() === "GET") {
+      await new Promise<void>(resolve => heldRoutes.push(async () => {
+        await route.continue().catch(() => {});
+        resolve();
+      }));
+      return;
+    }
+    await route.continue();
+  });
+
   const latest = await addRound(origin, request, taskId, { instruction: "等待会话交付", sessionId: "session-b" }, "running");
   const posted = page.waitForResponse(response => response.request().method() === "POST" &&
     response.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
@@ -526,6 +557,9 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   const conflict = await posted;
   expect(conflict.status()).toBe(409);
   expect((await conflict.json()).errorCode).toBe("AUTO_RESUME_STALE");
+  holdDetail = false;
+  await page.unroute(taskDetailMatcher);
+  await Promise.all(heldRoutes.splice(0).map(release => release()));
   const originalKey = conflict.request().headers()["idempotency-key"];
   const missingReceipt = await lookup;
   expect(missingReceipt.url()).toMatch(new RegExp(`/api/commands/${originalKey}$`));
@@ -552,6 +586,8 @@ test("其他窗口已切换会话时，旧页面的默认续聊保留草稿且�
   // Clicking the node of the session already targeted only moves the reading position.
   await page.locator(`#collaboration-node-${latest}`).click();
   const delivered = page.locator(`#assignment-${latest}`);
+  await expect(delivered.locator("[id^='result-'] .message-markdown")).toHaveText("测试结果 2");
+  await delivered.getByText("过程消息", { exact: true }).click();
   await expect(delivered.getByText("正式结果", { exact: true })).toBeVisible();
   await expect(delivered.locator("[id^='result-'] .message-markdown")).toHaveText("测试结果 2");
   await delivered.getByText("查看正式原文", { exact: true }).click();
@@ -588,7 +624,8 @@ test("只改变续聊资格修订号也会刷新当前任务", async ({ page, re
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 restored-scope");
   const path = `/api/tasks/${taskId}`;
   let eligible = false;
-  await page.route(url => url.pathname === path || url.pathname === `${path}/status`, async route => {
+  const initialSnapshot = await readTaskSnapshot(origin, taskId);
+  await page.route(url => url.pathname === path, async route => {
     const response = await route.fetch();
     const data = await response.json();
     await route.fulfill({ response, json: {
@@ -596,16 +633,20 @@ test("只改变续聊资格修订号也会刷新当前任务", async ({ page, re
       ...(data.assignments && { assignments: data.assignments.map(item => ({ ...item, canResume: eligible })) }),
     } });
   });
+  const events = await mockTaskEvents(page, taskId, () => ({
+    ...initialSnapshot,
+    resumeRevision: eligible ? "available" : "unavailable",
+  }));
   await page.goto(`${origin}/?task=${taskId}`);
   await expect(page.getByRole("status").filter({ hasText: "暂无可续会话" })).toBeVisible();
   await input(page).fill("保留正在编辑的草稿");
   await expect(page.locator("#dispatch .send-button")).toBeDisabled();
 
   eligible = true;
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await events.waitForConnection();
+  await events.push({ ...initialSnapshot, resumeRevision: "available" });
   await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
   await expect(input(page)).toHaveText("保留正在编辑的草稿");
-  // Finish intercepted polls before the fixture closes the HTTP server.
   await page.unrouteAll({ behavior: "wait" });
 });
 
@@ -1145,19 +1186,30 @@ for (const editing of [false, true]) {
     const requestId = randomUUID();
     const ready = Promise.withResolvers<void>();
     let title = "请求审批";
+    let liveSnapshot!: Record<string, any>;
+    await expect.poll(async () => {
+      liveSnapshot = await readTaskSnapshot(origin, taskId);
+      return liveSnapshot.liveAssignments.length;
+    }).toBeGreaterThan(0);
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
+    const buildSnapshot = () => {
+      const serverTime = new Date().toISOString();
+      return {
+        ...liveSnapshot,
+        liveAssignments: liveSnapshot.liveAssignments.map((item: Record<string, any>) => ({
+          ...item,
+          serverTime,
+          approval: { requestId, title, cwd: "/demo", command: "printf hello", requestedAt: serverTime, expiresAt },
+        })),
+      };
+    };
     await page.route("**/api/bootstrap", async route => {
       const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: false } });
+      await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
     });
-    await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
+    const events = await mockTaskEvents(page, taskId, async () => {
       await ready.promise;
-      const response = await route.fetch();
-      const data = await response.json();
-      for (const item of data.liveAssignments) {
-        item.approval = { requestId, title, cwd: "/demo", command: "printf hello",
-          requestedAt: data.serverTime, expiresAt: new Date(Date.now() + 60_000).toISOString() };
-      }
-      await route.fulfill({ response, json: data });
+      return buildSnapshot();
     });
     const viewport = page.getByRole("region", { name: "任务内容" });
     let position = 0;
@@ -1196,7 +1248,7 @@ for (const editing of [false, true]) {
     await page.locator(`#assignment-${assignmentId} .instruction`).evaluate(node => node.scrollIntoView());
     await expect(approve).not.toBeInViewport();
     title = "轮询已更新";
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await events.push(buildSnapshot());
     await expect(page.locator(".dispatch-approvals")).toContainText(title);
     await expect(approve).not.toBeInViewport();
     await page.getByLabel("待审批提醒").getByRole("link", { name: "处理审批" }).click();
@@ -1216,26 +1268,43 @@ test("旧审批提醒保留原请求定位且不会批准同轮新请求", async
   let pending = true;
   let previousPending = true;
   const submissions: { key: string | undefined; input: unknown }[] = [];
+  let liveSnapshot!: Record<string, any>;
+  await expect.poll(async () => {
+    liveSnapshot = await readTaskSnapshot(origin, taskId);
+    return liveSnapshot.liveAssignments.length;
+  }).toBeGreaterThan(0);
+  let revision = 1;
+  const buildSnapshot = () => {
+    const serverTime = new Date().toISOString();
+    return {
+      ...liveSnapshot,
+      liveAssignments: liveSnapshot.liveAssignments.map((item: Record<string, any>) => {
+        const base = { ...item, revision: Math.max(item.revision ?? 0, revision), serverTime };
+        if (!pending) return base;
+        const approval = { requestId: active, cwd: "/demo", command: "printf hello",
+          requestedAt: serverTime, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+        return {
+          ...base,
+          approval,
+          approvals: previousPending
+            ? [{ ...approval, requestId: previous, command: "printf first" }, approval]
+            : [approval],
+        };
+      }),
+    };
+  };
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
   });
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    const data = await response.json();
-    if (pending) for (const item of data.liveAssignments) {
-      item.approval = { requestId: active, cwd: "/demo", command: "printf hello",
-        requestedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
-      item.approvals = previousPending
-        ? [{ ...item.approval, requestId: previous, command: "printf first" }, item.approval] : [item.approval];
-    }
-    await route.fulfill({ response, json: data });
-  });
+  const events = await mockTaskEvents(page, taskId, buildSnapshot);
   await page.route(`**/api/assignments/${assignmentId}/approvals/${active}`, async route => {
     submissions.push({ key: route.request().headers()["idempotency-key"], input: route.request().postDataJSON() });
     if (submissions.length === 1) return route.abort();
     pending = false;
+    revision++;
     await route.fulfill({ status: 202, json: { taskId, assignmentId, requestId: active } });
+    await events.push(buildSnapshot());
   });
   await page.route("**/api/commands/*", route => route.abort());
   const url = `${origin}/?task=${taskId}`;
@@ -1329,14 +1398,28 @@ for (const entry of ["local", "proxy"] as const) {
     const publicApproval = { requestId, locator, taskId, assignmentId, projectId, toolId, objective: "待核对",
       requestedAt, expiresAt };
     const approvalDetails = { requestId, locator, command: "printf fixture", cwd: "/demo", requestedAt, expiresAt };
-    await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-      const response = await route.fetch();
-      const data = await response.json();
-      for (const item of data.liveAssignments) if (pending) {
-        item.approvalPending = { count: 1, expiresAt, locator };
-      }
-      await route.fulfill({ response, json: data });
-    });
+    let liveSnapshot!: Record<string, any>;
+    await expect.poll(async () => {
+      liveSnapshot = await readTaskSnapshot(origin, taskId);
+      return liveSnapshot.liveAssignments.length;
+    }).toBeGreaterThan(0);
+    let revision = 1;
+    const buildSnapshot = () => {
+      const serverTime = new Date().toISOString();
+      return {
+        ...liveSnapshot,
+        liveAssignments: liveSnapshot.liveAssignments.map((item: Record<string, any>) => {
+          const base = { ...item, revision: Math.max(item.revision ?? 0, revision), serverTime };
+          if (!pending) return base;
+          return {
+            ...base,
+            approvalPending: { count: 1, expiresAt, locator },
+            ...(entry === "proxy" ? { approval: approvalDetails, approvals: [approvalDetails] } : {}),
+          };
+        }),
+      };
+    };
+    const events = await mockTaskEvents(page, taskId, buildSnapshot);
     // 代理的读请求通过远程目录路由，同时保留其设备绑定。
     await page.route(url => url.pathname.startsWith("/w/mac/"), async route => {
       const url = new URL(route.request().url());
@@ -1354,14 +1437,6 @@ for (const entry of ["local", "proxy"] as const) {
           pendingApprovals: pending ? [publicApproval] : [] } });
       } else if (url.pathname === "/api/bootstrap") {
         await route.fulfill({ response, json: { ...await response.json(), workstationUuid, toolApprovals: true } });
-      } else if (url.pathname === `/api/tasks/${taskId}/status`) {
-        const data = await response.json();
-        for (const item of data.liveAssignments) if (pending) {
-          item.approvalPending = { count: 1, expiresAt, locator };
-          item.approval = approvalDetails;
-          item.approvals = [approvalDetails];
-        }
-        await route.fulfill({ response, json: data });
       } else await route.fulfill({ response });
     });
     await page.context().route(`${shareOrigin}/**`, route => route.fulfill({
@@ -1399,7 +1474,9 @@ for (const entry of ["local", "proxy"] as const) {
     await expect(popup.getByText("远程认证入口")).toBeVisible();
     expect(localSubmissions).toBe(0);
     pending = false;
+    revision++;
     await popup.close();
+    await events.push(buildSnapshot());
     await expect(reminder).toHaveCount(0, { timeout: 10_000 });
     await page.goto("about:blank");
     await page.unrouteAll({ behavior: "wait" });

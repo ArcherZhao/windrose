@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
   nextReplyText, projectId, repeatedFootnotePrompt, toolId, test } from "./fixtures.ts";
-import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, openPendingNotice, openSessionMenu, send, sessionSwitch, taskAssignments } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, mockTaskEvents, openPendingNotice, openSessionMenu, readTaskSnapshot, send, sessionSwitch, taskAssignments } from "./helpers.ts";
 
 const timelineTest = test.extend({ workstationMode: "timeline" });
 const switchToolTest = test.extend({ workstationMode: "switch-tool" });
@@ -183,7 +183,7 @@ test("首次打开已完成的任务也能展开过程消息", async ({ page, re
   const { origin } = workstation;
   workstation.releaseDelivery();
   const taskId = await createDeliveredTask(origin, request, activityOnlyPrompt);
-  await page.goto(`${origin}/?task=${taskId}&live=poll`);
+  await page.goto(`${origin}/?task=${taskId}`);
 
   const assignment = page.locator(".assignment");
   const process = assignment.locator(".message-process");
@@ -318,7 +318,7 @@ test("Markdown 脚本加载失败时仍可查看正式原文", async ({ page, re
   await expect(assignment.locator("pre.result")).toHaveText("测试结果 1");
 });
 
-timelineTest("并行会话通过 SSE 各自连续阅读，轮询回退后保留消息边界", async ({ page, request, workstation }) => {
+timelineTest("并行会话通过 SSE 各自连续阅读，断线重连与刷新后保留消息边界", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   await page.setViewportSize({ width: 1280, height: 820 });
   const first = await request.post(`${origin}/api/tasks`, {
@@ -359,13 +359,14 @@ timelineTest("并行会话通过 SSE 各自连续阅读，轮询回退后保留�
     .toEqual(["succeeded", "succeeded"]);
   await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
 
-  await page.goto(`${origin}/?task=${taskId}&live=poll`);
+  await page.goto("about:blank");
+  await page.goto(`${origin}/?task=${taskId}`);
   await expect(other.getByText("第二栏实时答复。", { exact: true })).toBeVisible();
   await page.locator(`#collaboration-node-${assignmentId}`).click();
   await expect(original.getByText("独立说明。", { exact: true })).toBeVisible();
   await expect(original.getByText("先检查入口。再核对返回值。", { exact: true })).toBeVisible();
   await expect(other).toHaveCount(0);
-  expect(connections).toBe(2);
+  await expect.poll(() => connections).toBe(3);
   const showUsage = original.getByRole("button", { name: "本轮信息" });
   await showUsage.focus();
   await showUsage.press("Enter");
@@ -452,7 +453,7 @@ timelineTest("并行会话通过 SSE 各自连续阅读，轮询回退后保留�
 });
 
 for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyPrompt]) {
-  test(`轮询后${prompt}`, async ({ page, request, workstation }) => {
+  test(`事件流后${prompt}`, async ({ page, request, workstation }) => {
     const { origin } = workstation;
     const response = await request.post(`${origin}/api/tasks`, {
       headers: { "Idempotency-Key": randomUUID() },
@@ -460,10 +461,7 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
     });
     expect(response.status()).toBe(201);
     const { taskId, assignmentId } = await response.json();
-    const statusResponse = page.waitForResponse(response => {
-      const url = new URL(response.url());
-      return url.pathname === `/api/tasks/${taskId}/status` && url.searchParams.has("liveParts") && response.ok();
-    });
+    const statusRequests: string[] = [];
     const markdownScripts: string[] = [];
     if (prompt === activityOnlyPrompt) {
       await page.addInitScript(() => {
@@ -471,18 +469,21 @@ for (const prompt of [activityOnlyPrompt, activityAfterTextPrompt, longReplyProm
       });
     }
     page.on("request", request => {
-      if (markdownScriptPath.test(new URL(request.url()).pathname)) markdownScripts.push(request.url());
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.endsWith(`/api/tasks/${taskId}/status`)) statusRequests.push(request.url());
+      if (markdownScriptPath.test(pathname)) markdownScripts.push(request.url());
     });
-    await page.goto(`${origin}/?task=${taskId}&live=poll`);
-    const liveSnapshot = (await (await statusResponse).json()).liveAssignments[0];
-    expect(liveSnapshot.partsRevision).toEqual(expect.any(Number));
-    expect(liveSnapshot).not.toHaveProperty("preview");
+    await page.goto(`${origin}/?task=${taskId}`);
     const assignment = page.locator(`#assignment-${assignmentId}`);
     if (prompt !== longReplyPrompt) {
       await expect(assignment.locator("[data-activity-id]")).toBeVisible();
     } else {
       await expect(assignment.getByText("预览已截断，完成后查看完整结果。")).toBeVisible();
     }
+    const liveSnapshot = (await readTaskSnapshot(origin, taskId)).liveAssignments[0];
+    expect(liveSnapshot.partsRevision).toEqual(expect.any(Number));
+    expect(liveSnapshot).not.toHaveProperty("preview");
+    expect(statusRequests).toHaveLength(0);
     if (prompt === activityOnlyPrompt) expect(markdownScripts).toHaveLength(0);
     workstation.releaseDelivery();
 
@@ -1077,48 +1078,38 @@ test("材料派发晚于首次回执查询到达时，仍能自动核对原提�
   expect(submissions).toBe(1);
 });
 
-forkTest("已打开任务卡片随状态轮询更新账户告警，首次分叉预检确认模型后调整推理不触发额外探测", async ({ page, request, workstation }) => {
+forkTest("已打开任务卡片随事件流更新账户告警，首次分叉预检确认模型后调整推理不触发额外探测", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, assignmentId } = await startLockedForkTask(origin, request);
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))[0].state).toBe("failed");
+  const initialDetail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const accountAlerts = {
+    codex: {
+      authState: "authenticated",
+      quotaExhausted: true,
+      quotaRemainingSummary: "5小时窗口剩余 0%",
+      quotaCheckedAt: "2026-12-19T10:00:00.000Z",
+      authCheckedAt: "2026-12-19T12:00:00.000Z",
+      checkedAt: "2026-12-19T12:00:00.000Z",
+    },
+  };
   let alertActive = true;
   const optionRequests: string[] = [];
+  const eventsSnapshot = () => ({
+    version: initialDetail.version,
+    resumeRevision: initialDetail.resumeRevision,
+    active: false,
+    liveAssignments: [],
+    ...(alertActive ? { accountAlerts } : {}),
+  });
+  const events = await mockTaskEvents(page, taskId, () => eventsSnapshot());
 
   const matchPath = (url: URL, path: string) => isBoundRequest(url, path) || url.pathname === path;
   await page.route(url => matchPath(url, `/api/tasks/${taskId}`), async route => {
     const response = await route.fetch();
     const detail = await response.json();
-    if (alertActive) {
-      detail.accountAlerts = {
-        codex: {
-          authState: "authenticated",
-          quotaExhausted: true,
-          quotaRemainingSummary: "5小时窗口剩余 0%",
-          quotaCheckedAt: "2026-12-19T10:00:00.000Z",
-          authCheckedAt: "2026-12-19T12:00:00.000Z",
-          checkedAt: "2026-12-19T12:00:00.000Z",
-        },
-      };
-    }
+    if (alertActive) detail.accountAlerts = accountAlerts;
     return route.fulfill({ response, json: detail });
-  });
-  await page.route(url => matchPath(url, `/api/tasks/${taskId}/status`), async route => {
-    const response = await route.fetch();
-    const status = await response.json();
-    if (alertActive) {
-      status.accountAlerts = {
-        codex: {
-          authState: "authenticated",
-          quotaExhausted: true,
-          quotaRemainingSummary: "5小时窗口剩余 0%",
-          quotaCheckedAt: "2026-12-19T10:00:00.000Z",
-          authCheckedAt: "2026-12-19T12:00:00.000Z",
-          checkedAt: "2026-12-19T12:00:00.000Z",
-        },
-      };
-    } else {
-      delete status.accountAlerts;
-    }
-    return route.fulfill({ response, json: status });
   });
   await page.route("**/api/tool-options?**", async route => {
     optionRequests.push(route.request().url());
@@ -1148,12 +1139,11 @@ forkTest("已打开任务卡片随状态轮询更新账户告警，首次分叉�
   await page.goto(`${origin}/?task=${taskId}`);
   const failed = page.locator(`#assignment-${assignmentId}`);
   await expect(failed).toContainText("当前工具账户额度已用尽");
+  await events.waitForConnection();
 
-  // Account recovers without task version changing -> status poll clears the open card's alert.
+  // Account recovers without task version changing -> event stream clears the open card's alert.
   alertActive = false;
-  const refreshed = page.waitForResponse(response => response.url().includes(`/api/tasks/${taskId}/status`) && response.status() === 200);
-  await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await refreshed;
+  await events.push(eventsSnapshot());
   await expect(failed).not.toContainText("当前工具账户额度已用尽");
 
   // First-time fork preflight passes parent sessionId, unlocks reasoning immediately, and avoids extra /api/tool-options probe.
@@ -1226,13 +1216,36 @@ for (const replyAfterEnd of [true, false]) {
     const { origin } = workstation;
     const taskId = await createDeliveredTask(origin, request, "验证 Steer 结果未知提示不被卸载");
     const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
-    const initialStatus = await (await request.get(`${origin}/api/tasks/${taskId}/status`)).json();
     const assignmentId = detail.assignments[0].assignmentId;
 
     let running = true;
+    const startedAt = new Date().toISOString();
     const steerGate = Promise.withResolvers<void>();
     const steerReceived = Promise.withResolvers<void>();
     let steerRequests = 0;
+    const liveSnapshot = () => ({
+      version: "v-running",
+      resumeRevision: detail.resumeRevision,
+      active: true,
+      liveAssignments: [{
+        assignmentId,
+        stage: "running",
+        startedAt,
+        revision: 1,
+        partsRevision: 1,
+        truncated: false,
+        serverTime: new Date().toISOString(),
+        canSteer: true,
+        parts: [],
+      }],
+    });
+    const doneSnapshot = () => ({
+      version: "v-done",
+      resumeRevision: detail.resumeRevision,
+      active: false,
+      liveAssignments: [],
+    });
+    const events = await mockTaskEvents(page, taskId, () => running ? liveSnapshot() : doneSnapshot());
     await page.route(url => isBoundRequest(url, `/api/assignments/${assignmentId}/steer`) || url.pathname === `/api/assignments/${assignmentId}/steer`, async route => {
       steerRequests++;
       steerReceived.resolve();
@@ -1246,30 +1259,9 @@ for (const replyAfterEnd of [true, false]) {
     await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}`) || url.pathname === `/api/tasks/${taskId}`, async route => {
       const body = running ? {
         ...detail,
-        assignments: [{ ...detail.assignments[0], state: "running", result: null }, ...detail.assignments.slice(1)],
-      } : detail;
-      await route.fulfill({ json: body });
-    });
-    await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}/status`) || url.pathname === `/api/tasks/${taskId}/status`, async route => {
-      const body = running ? {
-        ...initialStatus,
         version: "v-running",
-        liveAssignments: [{
-          assignmentId,
-          stage: "running",
-          startedAt: new Date().toISOString(),
-          revision: 1,
-          partsRevision: 1,
-          truncated: false,
-          serverTime: new Date().toISOString(),
-          canSteer: true,
-          parts: [],
-        }],
-      } : {
-        ...initialStatus,
-        version: "v-done",
-        liveAssignments: [],
-      };
+        assignments: [{ ...detail.assignments[0], state: "running", result: null }, ...detail.assignments.slice(1)],
+      } : { ...detail, version: "v-done" };
       await route.fulfill({ json: body });
     });
 
@@ -1289,7 +1281,7 @@ for (const replyAfterEnd of [true, false]) {
     }
 
     running = false;
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await events.push(doneSnapshot());
     await expect(steerInput).toHaveCount(0);
     if (replyAfterEnd) {
       await expect(turn).toContainText("正在确认纠偏结果");
@@ -1320,8 +1312,11 @@ timelineTest("ACP v2 同时展示插入回执和等待状态，消息修订与�
   const assignment = page.locator(`#assignment-${assignmentId}`);
   await expect(assignment).toContainText("指令已加入会话");
   await expect(assignment).toContainText("等待操作");
-  await expect(assignment).toContainText("读取已暂停");
-  await expect(assignment).toContainText("编辑已取消");
+  const group = assignment.locator("details.activity-group");
+  await expect(group.locator("summary.activity-group-summary")).toContainText("编辑已取消");
+  await group.locator("summary.activity-group-summary").click();
+  await expect(group.locator(".activity-group-list")).toContainText("读取已暂停");
+  await expect(group.locator(".activity-group-list")).toContainText("编辑已取消");
   await expect(assignment).toContainText("修订后的正文");
   await expect(assignment).not.toContainText("已撤回正文");
   workstation.releaseDelivery();
@@ -1372,4 +1367,270 @@ handoffTest("续聊另一工具的会话时，从菜单选已有会话会直接�
   expect(new Set(listed)).toEqual(new Set(["alternate"]));
   await sessions.selectOption("session-b");
   await expect(target.locator(".composer-session-name")).toHaveText("会话 2");
+});
+
+test("连续工具活动折叠展示最新标题，展开后实时追加保持展开并按位置跟随滚动", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "连续活动折叠测试");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const assignment = detail.assignments[0];
+  const { assignmentId } = assignment;
+  const startedAt = new Date().toISOString();
+  const makeActivity = (id: string, kind: string, title: string, status: string) => ({
+    type: "data-activity",
+    id,
+    data: { kind, title, status, at: new Date().toISOString() },
+  });
+  const initialParts = [
+    makeActivity("act-1", "read", "Read src/index.ts", "completed"),
+    { type: "data-thought", id: "thought-mid", data: { text: "先核对依赖关系" } },
+    ...Array.from({ length: 18 }, (_, i) => makeActivity(`act-${i + 2}`, "execute", `echo step-${i + 2}`, "completed")),
+    makeActivity("act-20", "execute", "npm test -- --run", "in_progress"),
+  ];
+  const events = await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId,
+      stage: "running",
+      startedAt,
+      serverTime: new Date().toISOString(),
+      revision: 1,
+      partsRevision: 1,
+      truncated: false,
+      parts: initialParts,
+    }],
+  }));
+  await page.route(url => url.pathname === `/api/tasks/${taskId}`, route => route.fulfill({
+    json: {
+      ...detail,
+      assignments: [{ ...assignment, state: "running", result: null, finishedAt: null }],
+    },
+  }));
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  const card = page.locator(`#assignment-${assignmentId}`);
+  const group = card.locator("details.activity-group");
+  const summary = group.locator("summary.activity-group-summary");
+  const list = group.locator(".activity-group-list");
+
+  await expect(group).toHaveAttribute("data-activity-id", "act-1");
+  await expect(group).toHaveJSProperty("open", false);
+  await expect(summary.locator(".activity-kind")).toHaveText("执行命令");
+  await expect(summary.locator(".activity-title")).toHaveText("npm test -- --run");
+  await expect(summary.locator(".activity-title")).toHaveAttribute("title", "npm test -- --run");
+  await expect(summary.locator(".activity-meta")).toContainText("进行中");
+  await expect(list).toHaveCount(0);
+  await expect(card.getByText("Read src/index.ts", { exact: true })).toHaveCount(0);
+
+  await summary.click();
+  await expect(group).toHaveJSProperty("open", true);
+  await expect(list).toBeVisible();
+  await expect(list.locator("[data-activity-id]")).toHaveCount(20);
+  await expect(list).toContainText("Read src/index.ts");
+  await expect(list).toContainText("思考过程");
+  await expect(list).toContainText("npm test -- --run");
+  await expect.poll(() => list.evaluate(el => el.scrollHeight > el.clientHeight)).toBe(true);
+  await expect.poll(() => list.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(24);
+
+  // Append via incremental partsPatch while scrolled at bottom -> stays open & auto-scrolls.
+  await events.push({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId,
+      stage: "running",
+      startedAt,
+      serverTime: new Date().toISOString(),
+      revision: 2,
+      partsRevision: 2,
+      truncated: false,
+      partsPatch: {
+        base: 1,
+        length: 22,
+        upserts: [
+          { index: 20, part: makeActivity("act-20", "execute", "npm test -- --run", "completed") },
+          { index: 21, part: makeActivity("act-21", "execute", "git status --short", "in_progress") },
+        ],
+      },
+    }],
+  });
+  await expect(group).toHaveJSProperty("open", true);
+  await expect(summary.locator(".activity-title")).toHaveText("git status --short");
+  await expect(summary.locator(".activity-meta")).toContainText("进行中");
+  await expect(list.locator("[data-activity-id]")).toHaveCount(21);
+  await expect.poll(() => list.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThanOrEqual(24);
+
+  // Scroll up away from bottom -> subsequent append keeps scrollTop without jumping.
+  await list.evaluate(el => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event("scroll"));
+  });
+  await expect.poll(() => list.evaluate(el => el.scrollTop)).toBe(0);
+  await events.push({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId,
+      stage: "running",
+      startedAt,
+      serverTime: new Date().toISOString(),
+      revision: 3,
+      partsRevision: 3,
+      truncated: false,
+      partsPatch: {
+        base: 2,
+        length: 23,
+        upserts: [
+          { index: 21, part: makeActivity("act-21", "execute", "git status --short", "completed") },
+          { index: 22, part: makeActivity("act-22", "search", "rg activity-group web/src", "completed") },
+        ],
+      },
+    }],
+  });
+  await expect(group).toHaveJSProperty("open", true);
+  await expect(summary.locator(".activity-title")).toHaveText("rg activity-group web/src");
+  await expect(list.locator("[data-activity-id]")).toHaveCount(22);
+  expect(await list.evaluate(el => el.scrollTop)).toBe(0);
+});
+
+test("跨折叠工具活动组选区时阻止引用正式结果", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "跨折叠活动选区测试");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const assignment = detail.assignments[0];
+  const { assignmentId } = assignment;
+  const firstText = "第一段正式回复。";
+  const secondText = "第二段正式回复。";
+  const result = {
+    ...assignment.result,
+    text: firstText + secondText,
+    messageBoundaries: [
+      { id: "part-a", start: 0, end: firstText.length },
+      { id: "part-b", start: firstText.length, end: firstText.length + secondText.length },
+    ],
+  };
+  const at = new Date().toISOString();
+  await page.route(url => url.pathname === `/api/tasks/${taskId}`, route => route.fulfill({
+    json: {
+      ...detail,
+      assignments: [{
+        ...assignment,
+        result,
+        processFeedback: { hasProcess: true, partsVersion: "v1" },
+      }],
+    },
+  }));
+  await page.route(url => url.pathname === `/api/tasks/${taskId}/assignments/${assignmentId}/process-parts`, route => route.fulfill({
+    json: {
+      partsVersion: "v1",
+      parts: [
+        { type: "result-text", id: "part-a", start: 0, end: firstText.length },
+        { type: "data-activity", id: "act-1", data: { kind: "read", title: "Read src/a.ts", status: "completed", at } },
+        { type: "data-activity", id: "act-2", data: { kind: "edit", title: "Edit src/b.ts", status: "completed", at } },
+        { type: "result-text", id: "part-b", start: firstText.length, end: firstText.length + secondText.length },
+      ],
+    },
+  }));
+
+  await page.setViewportSize({ width: 1320, height: 860 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const card = page.locator(`#assignment-${assignmentId}`);
+  const toolbar = page.getByRole("toolbar").filter({ has: page.getByRole("button", { name: "引用选段", exact: true }) });
+  await card.getByText("过程消息", { exact: true }).click();
+  const group = card.locator("details.activity-group");
+  await expect(group).toBeVisible();
+  await expect(group.locator("summary.activity-group-summary")).toContainText("Edit src/b.ts");
+
+  const blocks = card.locator(".message-markdown");
+  await expect(blocks).toHaveCount(2);
+  // Selecting inside the first result block shows the quote toolbar.
+  await blocks.first().evaluate(el => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const node = walker.nextNode()!;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await expect(toolbar).toBeVisible();
+
+  // Selecting across the collapsed activity group hides the quote toolbar.
+  const selectAcrossGroup = () => blocks.evaluateAll(([firstEl, secondEl]) => {
+    const firstNode = document.createTreeWalker(firstEl, NodeFilter.SHOW_TEXT).nextNode()!;
+    const secondNode = document.createTreeWalker(secondEl, NodeFilter.SHOW_TEXT).nextNode()!;
+    const range = document.createRange();
+    range.setStart(firstNode, 0);
+    range.setEnd(secondNode, secondNode.textContent!.length);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await selectAcrossGroup();
+  await expect(toolbar).toBeHidden();
+
+  // Selecting across the expanded activity group also keeps the quote toolbar hidden.
+  await group.locator("summary.activity-group-summary").click();
+  await expect(group).toHaveJSProperty("open", true);
+  await selectAcrossGroup();
+  await expect(toolbar).toBeHidden();
+});
+
+test("已完成轮次收起时不请求过程片段，展开过程消息后按需加载并缓存", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, interleavedLongReplyPrompt);
+  const processPartsRequests: string[] = [];
+  page.on("request", req => {
+    if (new URL(req.url()).pathname.endsWith("/process-parts")) processPartsRequests.push(req.url());
+  });
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  const assignment = page.locator(".assignment");
+  const process = assignment.locator(".message-process");
+  const summary = process.locator("summary");
+  const activity = assignment.locator("[data-activity-id]");
+
+  await expect(assignment.getByText("正式交付结束。", { exact: true })).toBeVisible();
+  await expect(summary).toHaveText("过程消息");
+  await expect(assignment.getByText("正式结果", { exact: true })).toHaveCount(0);
+  await expect(activity).toHaveCount(0);
+  expect(processPartsRequests).toHaveLength(0);
+
+  await summary.click();
+  await expect(activity).toBeVisible();
+  await expect(activity).toHaveText(/读取已完成/);
+  await expect(assignment.getByText("正式结果", { exact: true })).toBeVisible();
+  expect(processPartsRequests).toHaveLength(1);
+
+  await summary.click();
+  await expect(activity).toHaveCount(0);
+  await expect(assignment.getByText("正式结果", { exact: true })).toHaveCount(0);
+  await summary.click();
+  await expect(activity).toBeVisible();
+  await expect(assignment.getByText("正式结果", { exact: true })).toBeVisible();
+  expect(processPartsRequests).toHaveLength(1);
+});
+
+test("未升级旧工作机事件流返回普通 404 时提示升级且不清理任务", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "旧工作机事件流测试");
+  const events = await mockTaskEvents(page, taskId, () => ({
+    status: 404,
+    json: { message: `Route GET:/api/tasks/${taskId}/events not found`, error: "Not Found", statusCode: 404 },
+  }));
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  await expect(page.locator(".assignment")).toContainText("测试结果 1");
+  const noticeButton = page.getByRole("button", { name: "同步失败", exact: true });
+  await expect(noticeButton).toBeVisible();
+  await noticeButton.click();
+  await expect(page.getByText("该工作机不支持实时更新，请升级", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`task=${taskId}`));
+  await expect(page.locator(".assignment")).toContainText("测试结果 1");
+  await page.waitForTimeout(200);
+  expect(events.connections).toBe(1);
 });

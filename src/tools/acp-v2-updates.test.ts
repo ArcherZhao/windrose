@@ -31,7 +31,7 @@ test("B04 v2 按原始正文变化识别进展，预览满后仍识别后缀和�
   assert.equal(finish().text, prefix + "B独立消息追加");
 });
 
-test("B04 v2 工具活动超出展示上限，启动和结束继续计入进展", () => {
+test("B04 v2 工具活动去掉 64 条上限，500 次调用全部输出，标题省略/null/替换及 content chunk 语义正确", () => {
   const activities: ToolActivity[] = [];
   let progress = 0;
   let truncated = 0;
@@ -41,25 +41,44 @@ test("B04 v2 工具活动超出展示上限，启动和结束继续计入进展"
     onActivity: activity => activities.push(activity),
     onActivitiesTruncated: () => { truncated++; },
   } });
-  const update = (toolCallId: string, status: string) =>
-    observe({ sessionUpdate: "tool_call_update", toolCallId, kind: "execute", status });
-  for (let i = 0; i < 86; i++) {
-    const id = String(i);
-    update(id, "in_progress");
-    update(id, "in_progress");
+  // Title semantics: string sets/replaces, omitted keeps, content chunk keeps, null clears.
+  observe({ sessionUpdate: "tool_call_update", toolCallId: "titled", kind: "execute", status: "in_progress", title: "npm test" });
+  assert.equal(activities.at(-1)?.title, "npm test");
+  assert.equal(progress, 1);
+  // Content chunk must not clear title or emit duplicate activity.
+  const countBeforeChunk = activities.length;
+  observe({ sessionUpdate: "tool_call_content_chunk", toolCallId: "titled", content: text("输出") });
+  assert.equal(activities.length, countBeforeChunk);
+  // Title-only replacement pushes update without counting as execution progress.
+  observe({ sessionUpdate: "tool_call_update", toolCallId: "titled", title: "npm test -- --run" });
+  assert.equal(activities.at(-1)?.title, "npm test -- --run");
+  assert.equal(progress, 1);
+  // Omitted title preserves existing title on status change.
+  observe({ sessionUpdate: "tool_call_update", toolCallId: "titled", status: "completed" });
+  assert.equal(activities.at(-1)?.title, "npm test -- --run");
+  assert.equal(progress, 2);
+  // Null clears title without counting as execution progress.
+  observe({ sessionUpdate: "tool_call_update", toolCallId: "titled", title: null });
+  assert.equal(activities.at(-1)?.title, undefined);
+  assert.equal(Object.hasOwn(activities.at(-1)!, "title"), false);
+  assert.equal(progress, 2);
+
+  const baseProgress = progress;
+  const baseActivities = activities.length;
+  for (let i = 0; i < 500; i++) {
+    const id = "call-" + i;
+    observe({ sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "in_progress", title: "cmd " + i });
+    observe({ sessionUpdate: "tool_call_update", toolCallId: id, kind: "execute", status: "in_progress" });
     observe({ sessionUpdate: "tool_call_content_chunk", toolCallId: id, content: text("输出") });
-    assert.equal(progress, 2 * i + 1);
-    update(id, "completed");
-    update(id, "completed");
-    assert.equal(progress, 2 * i + 2);
+    assert.equal(progress, baseProgress + 2 * i + 1);
+    observe({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    observe({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" });
+    assert.equal(progress, baseProgress + 2 * i + 2);
   }
-  update("64", "completed");
-  update("64", "in_progress");
-  assert.equal(progress, 172);
-  assert.equal(truncated, 1);
-  assert.equal(telemetry.toolCalls, 86);
-  assert.equal(new Set(activities.map(activity => activity.id)).size, 64);
-  assert.equal(activities.length, 128);
+  assert.equal(truncated, 0);
+  assert.equal(telemetry.toolCalls, 501);
+  assert.equal(activities.length - baseActivities, 1000);
+  assert.equal(activities.at(-1)?.title, "cmd 499");
 });
 
 test("v2 消息按 ID 和类型独立追加、替换和清除，交付顺序以首次出现为准", () => {

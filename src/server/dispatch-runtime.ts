@@ -15,7 +15,6 @@ import {
 import type { SessionWorkspaceBinding, ToolWorkspace } from "../tools/tool-workspace.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
-import { toolActivityLimit } from "../tools/tool-activity.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
 import { assertPaExecutionSnapshot, assertPaSessionWorkspace, assertPaSessionMode, paContinuationUnverified, paContinuationRewound, paExecutionChanged } from "./pa-execution.ts";
 import { recordPaSessionRewind } from "./pa-continuation.ts";
@@ -36,7 +35,7 @@ const liveThoughtLimit = 8 * 1024;
 const liveNoticeLimit = 16;
 const liveCompactionLimit = 16;
 const liveSteerLimit = 32;
-const livePartLimit = 128;
+export const taskLivePartsByteLimit = 4 * 1024 * 1024;
 const maxConcurrentExecutions = 4;
 const failureStages: readonly ToolFailureStage[] = ["starting", "creating_session", "resuming_session",
   "configuring_session", "running", "finishing"];
@@ -45,18 +44,20 @@ const reviewWorkspaceChanged = "审稿的工作目录已变化，请重新发起
 
 type ExecutionMemoryProject = { projectId: string; identity: ProjectIdentity; cwd: string };
 
-type LivePart = (TextUIPart & { id: string; messageId: string }) |
+export type LivePart = (TextUIPart & { id: string; messageId: string }) |
   (DataUIPart<{ activity: Omit<ToolActivity, "id"> }> & { id: string }) |
   (DataUIPart<{ thought: { text: string } }> & { id: string }) |
   (DataUIPart<{ notice: SessionNoticeSummary }> & { id: string }) |
   (DataUIPart<{ compaction: SessionCompactionSummary }> & { id: string }) |
   (DataUIPart<{ steer: { text: string; at: string; truncated?: true } }> & { id: string });
 
-type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
+export type ProcessPart = LivePart | { type: "result-text"; id: string; start: number; end: number };
+export type PartsPatch = { base: number; length: number; upserts: { index: number; part: LivePart }[] };
 // Windrose stopped the background work of a delivered dispatch. limitMs is the wait limit that expired.
 // A normal finish is not recorded.
 export type BackgroundOutcome = { outcome: "timeout" | "stopped"; limitMs?: number };
-export type ProcessFeedback = { parts: ProcessPart[]; subagents?: SubagentSnapshot[]; truncated?: true; activitiesTruncated?: true;
+export type ProcessFeedback = { parts?: ProcessPart[]; hasProcess?: boolean; partsVersion?: string;
+  subagents?: SubagentSnapshot[]; truncated?: true; activitiesTruncated?: true;
   steersTruncated?: true; background?: BackgroundOutcome };
 
 type Interaction<T> = T & { childKey?: string; projectId: string; toolId: string; objective: string };
@@ -89,7 +90,7 @@ export type LiveDispatch = {
   promptAcceptedAt?: string;
   messageEdits?: Map<string, { text: string; bytes: number; truncated: boolean }>;
   lastMessageIndex?: Partial<Record<"text" | "thought", number>>;
-  messageEditsOmitted?: boolean;
+  textEditsOmitted?: boolean;
   stopRequested?: true;
   workspace?: ToolWorkspace;
   turnHandle?: ActiveTurnHandle;
@@ -116,6 +117,15 @@ export type LiveDispatch = {
   pendingSurrogate: string;
   pendingMessageId?: string;
   parts: LivePart[];
+  partRevisions?: number[];
+  partIndex?: Map<string, number>;
+  partBytes?: number[];
+  partsBytes?: number;
+  noticeCount?: number;
+  compactionCount?: number;
+  steerCount?: number;
+  taskPartsBytes?: () => number;
+  partsByteLimit?: number;
   activitiesTruncated?: true;
   steersTruncated?: true;
 };
@@ -155,6 +165,109 @@ function childProgressChanged(previous: Map<string, SubagentSnapshot>, children:
   });
 }
 
+function partByteSize(part: LivePart) {
+  return Buffer.byteLength(JSON.stringify(part)) + 1;
+}
+
+// Exact UTF-8 JSON byte delta for appending a well-formed string chunk onto an existing JSON string field.
+function jsonStringDeltaBytes(chunk: string) {
+  return Buffer.byteLength(JSON.stringify(chunk)) - 2;
+}
+
+function syncPartTracking(live: LiveDispatch) {
+  const index = live.partIndex ??= new Map();
+  const revisions = live.partRevisions ??= [];
+  const sizes = live.partBytes ??= [];
+  if (revisions.length !== live.parts.length || sizes.length !== live.parts.length || (live.parts.length > 0 && index.size === 0)) {
+    index.clear();
+    let total = 0;
+    let notices = 0;
+    let compactions = 0;
+    let steers = 0;
+    for (let i = 0; i < live.parts.length; i++) {
+      const part = live.parts[i];
+      index.set(part.id, i);
+      if (revisions[i] === undefined) revisions[i] = live.partsRevision;
+      if (sizes[i] === undefined) sizes[i] = partByteSize(part);
+      total += sizes[i];
+      if (part.type === "data-notice") notices++;
+      else if (part.type === "data-compaction") compactions++;
+      else if (part.type === "data-steer") steers++;
+    }
+    revisions.length = live.parts.length;
+    sizes.length = live.parts.length;
+    live.partsBytes = total;
+    live.noticeCount = notices;
+    live.compactionCount = compactions;
+    live.steerCount = steers;
+  }
+  return { index, revisions, sizes };
+}
+
+function currentTaskPartsBytes(live: LiveDispatch) {
+  return live.taskPartsBytes ? live.taskPartsBytes() : (live.partsBytes ?? 0);
+}
+
+function canAddPartBytes(live: LiveDispatch, delta: number) {
+  return delta <= 0 || currentTaskPartsBytes(live) + delta <= (live.partsByteLimit ?? taskLivePartsByteLimit);
+}
+
+function pushLivePart(live: LiveDispatch, part: LivePart, bumpRevision: boolean) {
+  const { index, revisions, sizes } = syncPartTracking(live);
+  const size = partByteSize(part);
+  if (!canAddPartBytes(live, size)) return false;
+  const position = live.parts.length;
+  live.parts.push(part);
+  index.set(part.id, position);
+  sizes.push(size);
+  live.partsBytes = (live.partsBytes ?? 0) + size;
+  if (part.type === "data-notice") live.noticeCount = (live.noticeCount ?? 0) + 1;
+  else if (part.type === "data-compaction") live.compactionCount = (live.compactionCount ?? 0) + 1;
+  else if (part.type === "data-steer") live.steerCount = (live.steerCount ?? 0) + 1;
+  if (bumpRevision) live.partsRevision++;
+  // An unbumped placeholder gets partsRevision + 1 so any later patch includes it without holes.
+  revisions.push(bumpRevision ? live.partsRevision : live.partsRevision + 1);
+  return true;
+}
+
+function popLivePart(live: LiveDispatch) {
+  const { index, revisions, sizes } = syncPartTracking(live);
+  const removed = live.parts.pop();
+  if (!removed) return;
+  revisions.pop();
+  const size = sizes.pop() ?? 0;
+  live.partsBytes = Math.max(0, (live.partsBytes ?? 0) - size);
+  if (index.get(removed.id) === live.parts.length) index.delete(removed.id);
+  if (removed.type === "data-notice") live.noticeCount = Math.max(0, (live.noticeCount ?? 0) - 1);
+  else if (removed.type === "data-compaction") live.compactionCount = Math.max(0, (live.compactionCount ?? 0) - 1);
+  else if (removed.type === "data-steer") live.steerCount = Math.max(0, (live.steerCount ?? 0) - 1);
+}
+
+function replaceLivePart(live: LiveDispatch, position: number, part: LivePart, bumpRevision: boolean, checkLimit = false, byteDelta?: number) {
+  const { index, revisions, sizes } = syncPartTracking(live);
+  const delta = byteDelta !== undefined ? byteDelta : partByteSize(part) - sizes[position];
+  if (checkLimit && !canAddPartBytes(live, delta)) return false;
+  live.parts[position] = part;
+  index.set(part.id, position);
+  sizes[position] = sizes[position] + delta;
+  live.partsBytes = (live.partsBytes ?? 0) + delta;
+  if (bumpRevision) live.partsRevision++;
+  revisions[position] = live.partsRevision;
+  return true;
+}
+
+export function snapshotPartRevisions(current: LiveDispatch) {
+  return syncPartTracking(current).revisions.slice();
+}
+
+export function buildPartsPatch(parts: readonly LivePart[], partRevisions: readonly number[], base: number): PartsPatch {
+  const upserts: { index: number; part: LivePart }[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    if ((partRevisions[index] ?? 0) > base) upserts.push({ index, part: parts[index] });
+  }
+  return { base, length: parts.length, upserts };
+}
+
 function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: string | null) {
   if (!text || live.truncated) return;
   const requestedId = upstreamMessageId ? `acp:${upstreamMessageId}` : undefined;
@@ -189,17 +302,20 @@ function appendLiveText(live: LiveDispatch, text: string, upstreamMessageId?: st
   const messageId = requestedId ?? (lastPart?.type === "text" && lastPart.messageId.startsWith("local:")
     ? lastPart.messageId : `local:${live.parts.length}`);
   const merge = lastPart?.type === "text" && lastPart.messageId === messageId;
-  if (!merge && live.parts.length >= livePartLimit) {
-    live.truncated = true;
-    live.revision++;
-    return;
-  }
   const content = live.truncated ? Buffer.from(part).toString("utf8") : part.toWellFormed();
-  live.preview += content;
   if (content) {
-    if (merge) live.parts[live.parts.length - 1] = { ...lastPart, text: lastPart.text + content };
-    else live.parts.push({ type: "text", id: `text:${live.parts.length}`, messageId, text: content });
-    live.partsRevision++;
+    const nextPart: LivePart = merge
+      ? { ...lastPart, text: lastPart.text + content }
+      : { type: "text", id: `text:${live.parts.length}`, messageId, text: content };
+    const written = merge
+      ? replaceLivePart(live, live.parts.length - 1, nextPart, true, true, jsonStringDeltaBytes(content))
+      : pushLivePart(live, nextPart, true);
+    if (!written) {
+      live.truncated = true;
+      live.revision++;
+      return;
+    }
+    live.preview += content;
   }
   live.bytes += bytes;
   live.revision++;
@@ -229,19 +345,41 @@ export function editLiveMessage(live: LiveDispatch, kind: "text" | "thought", me
   const id = longIdHash ? `message:${kind}:hash:${longIdHash}` : `message:${kind}:id:${messageId}`;
   const edits = live.messageEdits ??= new Map();
   const previous = edits.get(id);
+  let pushedPlaceholder = false;
+  const previousLastIndex = live.lastMessageIndex?.[kind];
   if (!previous) {
-    if (live.parts.length >= livePartLimit) {
-      if (!live.messageEditsOmitted) {
-        live.messageEditsOmitted = true;
-        live.truncated = true;
-        live.revision++;
+    if (kind === "text" && (live.truncated || live.bytes >= livePreviewLimit)) {
+      if (text) {
+        live.textEditsOmitted = true;
+        if (!live.truncated) {
+          live.truncated = true;
+          live.revision++;
+        }
       }
       return;
     }
+    if (kind === "thought" && (live.thoughtTruncated || live.thoughtBytes >= liveThoughtLimit)) {
+      if (text) live.thoughtTruncated = true;
+      return;
+    }
     // Parts keep their first-seen positions, even when a message is cleared.
-    (live.lastMessageIndex ??= {})[kind] = live.parts.length;
-    live.parts.push(kind === "text" ? { type: "text", id, messageId: longIdHash ? `local:${longIdHash}` : `acp:${messageId}`, text: "" }
-      : { type: "data-thought", id, data: { text: "" } });
+    const placeholder: LivePart = kind === "text"
+      ? { type: "text", id, messageId: longIdHash ? `local:${longIdHash}` : `acp:${messageId}`, text: "" }
+      : { type: "data-thought", id, data: { text: "" } };
+    if (!pushLivePart(live, placeholder, false)) {
+      if (kind === "text") {
+        live.textEditsOmitted = true;
+        if (!live.truncated) {
+          live.truncated = true;
+          live.revision++;
+        }
+      } else {
+        live.thoughtTruncated = true;
+      }
+      return;
+    }
+    pushedPlaceholder = true;
+    (live.lastMessageIndex ??= {})[kind] = live.parts.length - 1;
   }
   const limit = kind === "text" ? livePreviewLimit : liveThoughtLimit;
   if (!replace && previous?.truncated) return;
@@ -255,11 +393,9 @@ export function editLiveMessage(live: LiveDispatch, kind: "text" | "thought", me
 
   // Text and thought have independent budgets. Later parts of another kind
   // don't affect this tail. Keep hidden bytes for later replacements.
-  if (!replace && last?.id === id && !joinsSurrogatePair && !live.messageEditsOmitted) {
+  if (!replace && last?.id === id && !joinsSurrogatePair && !(kind === "text" && live.textEditsOmitted)) {
     const bytes = previous?.bytes ?? 0;
     const addition = boundedText(text, limit - bytes);
-    edits.set(id, { text: (previous?.text ?? "") + addition.text, bytes: bytes + addition.bytes,
-      truncated: addition.truncated });
     const textPart = last.type === "text";
     const remaining = textPart
       ? (live.truncated ? 0 : livePreviewLimit - live.bytes)
@@ -267,16 +403,39 @@ export function editLiveMessage(live: LiveDispatch, kind: "text" | "thought", me
     const visible = boundedText(addition.text.toWellFormed(), remaining);
     const truncated = addition.truncated || visible.truncated;
     if (last.type === "text") {
-      live.preview += visible.text;
-      live.bytes += visible.bytes;
+      if (visible.text) {
+        if (!replaceLivePart(live, index, { ...last, text: last.text + visible.text }, true, true, jsonStringDeltaBytes(visible.text))) {
+          if (pushedPlaceholder) {
+            popLivePart(live);
+            if (live.lastMessageIndex) live.lastMessageIndex[kind] = previousLastIndex;
+          }
+          live.textEditsOmitted = true;
+          live.truncated = true;
+          live.revision++;
+          return;
+        }
+        live.preview += visible.text;
+        live.bytes += visible.bytes;
+      }
+      edits.set(id, { text: (previous?.text ?? "") + addition.text, bytes: bytes + addition.bytes,
+        truncated: addition.truncated });
       live.truncated ||= truncated;
-      if (visible.text) live.parts[index] = { ...last, text: last.text + visible.text };
     } else if (last.type === "data-thought") {
-      live.thoughtBytes += visible.bytes;
+      if (visible.text) {
+        if (!replaceLivePart(live, index, { ...last, data: { text: last.data.text + visible.text } }, true, true, jsonStringDeltaBytes(visible.text))) {
+          if (pushedPlaceholder) {
+            popLivePart(live);
+            if (live.lastMessageIndex) live.lastMessageIndex[kind] = previousLastIndex;
+          }
+          live.thoughtTruncated = true;
+          return;
+        }
+        live.thoughtBytes += visible.bytes;
+      }
+      edits.set(id, { text: (previous?.text ?? "") + addition.text, bytes: bytes + addition.bytes,
+        truncated: addition.truncated });
       if (truncated) live.thoughtTruncated = true;
-      if (visible.text) live.parts[index] = { ...last, data: { text: last.data.text + visible.text } };
     }
-    if (visible.text) live.partsRevision++;
     if (visible.text || wasTruncated !== live.truncated) live.revision++;
     return;
   }
@@ -285,37 +444,67 @@ export function editLiveMessage(live: LiveDispatch, kind: "text" | "thought", me
 
   // Reproject after replacements, interleaved edits or a joined surrogate
   // pair. Earlier text can change the visible budget of later messages.
+  const { revisions, sizes } = syncPartTracking(live);
   live.preview = "";
   live.bytes = 0;
   live.thoughtBytes = 0;
   let textTruncated = false;
-  let partsChanged = false;
+  const changedIndices: number[] = [];
+  let runningDelta = 0;
   live.thoughtTruncated = undefined;
-  live.parts = live.parts.map(part => {
+  live.parts = live.parts.map((part, i) => {
     const edit = edits.get(part.id);
     if (!edit) return part;
     if (part.type === "text") {
       const visible = boundedText(edit.text.toWellFormed(), textTruncated ? 0 : livePreviewLimit - live.bytes);
+      const nextPart: LivePart = part.text === visible.text ? part : { ...part, text: visible.text };
+      if (nextPart !== part) {
+        const delta = partByteSize(nextPart) - sizes[i];
+        if (!canAddPartBytes(live, runningDelta + delta)) {
+          live.textEditsOmitted = true;
+          textTruncated = true;
+          live.bytes += Buffer.byteLength(part.text);
+          live.preview += part.text;
+          return part;
+        }
+        runningDelta += delta;
+        changedIndices.push(i);
+      }
       live.bytes += visible.bytes;
       live.preview += visible.text;
       textTruncated ||= edit.truncated || visible.truncated;
-      if (part.text === visible.text) return part;
-      partsChanged = true;
-      return { ...part, text: visible.text };
+      return nextPart;
     }
     if (part.type === "data-thought") {
       const visible = boundedText(edit.text.toWellFormed(), live.thoughtTruncated ? 0 : liveThoughtLimit - live.thoughtBytes);
+      const nextPart: LivePart = part.data.text === visible.text ? part : { ...part, data: { text: visible.text } };
+      if (nextPart !== part) {
+        const delta = partByteSize(nextPart) - sizes[i];
+        if (!canAddPartBytes(live, runningDelta + delta)) {
+          live.thoughtTruncated = true;
+          live.thoughtBytes += Buffer.byteLength(part.data.text);
+          return part;
+        }
+        runningDelta += delta;
+        changedIndices.push(i);
+      }
       live.thoughtBytes += visible.bytes;
       if (edit.truncated || visible.truncated) live.thoughtTruncated = true;
-      if (part.data.text === visible.text) return part;
-      partsChanged = true;
-      return { ...part, data: { text: visible.text } };
+      return nextPart;
     }
     return part;
   });
-  live.truncated = textTruncated || Boolean(live.messageEditsOmitted);
-  if (partsChanged) live.partsRevision++;
-  if (partsChanged || wasTruncated !== live.truncated) live.revision++;
+  live.truncated = textTruncated || Boolean(live.textEditsOmitted);
+  if (changedIndices.length) {
+    live.partsRevision++;
+    for (const i of changedIndices) {
+      const nextSize = partByteSize(live.parts[i]);
+      live.partsBytes = (live.partsBytes ?? 0) + (nextSize - sizes[i]);
+      sizes[i] = nextSize;
+      revisions[i] = live.partsRevision;
+    }
+  }
+  if (changedIndices.length || wasTruncated !== live.truncated) live.revision++;
 }
 
 function visibleLiveParts(parts: LivePart[]) {
@@ -323,24 +512,23 @@ function visibleLiveParts(parts: LivePart[]) {
     : part.type === "data-thought" ? part.data.text.length > 0 : true);
 }
 
-function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
+export function appendLiveActivity(live: LiveDispatch, { id, ...activity }: ToolActivity) {
+  const { index: partIndex } = syncPartTracking(live);
   const partId = id ? `tool:acp:${id}` : `tool:local:${live.parts.length}`;
-  const index = live.parts.findIndex(part => part.id === partId);
+  const existing = partIndex.get(partId);
   live.activity = activity;
   const part: LivePart = { type: "data-activity", id: partId, data: activity };
-  if (index !== -1) {
-    live.parts[index] = part;
-    live.partsRevision++;
-  } else if (live.parts.length < livePartLimit && live.parts.filter(item => item.type === "data-activity").length < toolActivityLimit) {
-    live.parts.push(part);
-    live.partsRevision++;
+  if (existing !== undefined) {
+    if (!replaceLivePart(live, existing, part, true, true)) live.activitiesTruncated = true;
+  } else if (pushLivePart(live, part, true)) {
+    // Written into live parts.
   } else {
     live.activitiesTruncated = true;
   }
   live.revision++;
 }
 
-function appendLiveThought(live: LiveDispatch, chunk: string) {
+export function appendLiveThought(live: LiveDispatch, chunk: string) {
   if (!chunk || live.thoughtTruncated) return;
   const remaining = liveThoughtLimit - live.thoughtBytes;
   if (remaining <= 0) {
@@ -365,55 +553,51 @@ function appendLiveThought(live: LiveDispatch, chunk: string) {
   if (!safe) return;
   const lastPart = live.parts.at(-1);
   if (lastPart?.type === "data-thought") {
-    live.parts[live.parts.length - 1] = { ...lastPart, data: { text: lastPart.data.text + safe } };
-  } else {
-    if (live.parts.length >= livePartLimit) {
+    if (!replaceLivePart(live, live.parts.length - 1, { ...lastPart, data: { text: lastPart.data.text + safe } }, true, true, jsonStringDeltaBytes(safe))) {
       live.thoughtTruncated = true;
       return;
     }
-    live.parts.push({ type: "data-thought", id: `thought:${live.parts.length}`, data: { text: safe } });
+  } else if (!pushLivePart(live, { type: "data-thought", id: `thought:${live.parts.length}`, data: { text: safe } }, true)) {
+    live.thoughtTruncated = true;
+    return;
   }
   live.thoughtBytes += bytes;
-  live.partsRevision++;
   live.revision++;
 }
 
 function appendLiveNotice(live: LiveDispatch, notice: SessionNoticeSummary) {
-  if (live.parts.length >= livePartLimit || live.parts.filter(item => item.type === "data-notice").length >= liveNoticeLimit) return;
-  live.parts.push({ type: "data-notice", id: `notice:${live.parts.length}`, data: notice });
-  live.partsRevision++;
+  syncPartTracking(live);
+  if ((live.noticeCount ?? 0) >= liveNoticeLimit) return;
+  if (!pushLivePart(live, { type: "data-notice", id: `notice:${live.parts.length}`, data: notice }, true)) return;
   live.revision++;
 }
 
 function appendLiveCompaction(live: LiveDispatch, compaction: SessionCompactionSummary) {
+  const { index: partIndex } = syncPartTracking(live);
   const partId = `compaction:${compaction.compactionId}`;
-  const index = live.parts.findIndex(part => part.id === partId);
+  const existing = partIndex.get(partId);
   const part: LivePart = { type: "data-compaction", id: partId, data: compaction };
-  if (index !== -1) {
-    live.parts[index] = part;
-    live.partsRevision++;
-    live.revision++;
-  } else if (live.parts.length < livePartLimit && live.parts.filter(item => item.type === "data-compaction").length < liveCompactionLimit) {
-    live.parts.push(part);
-    live.partsRevision++;
+  if (existing !== undefined) {
+    if (replaceLivePart(live, existing, part, true, true)) live.revision++;
+  } else if ((live.compactionCount ?? 0) < liveCompactionLimit && pushLivePart(live, part, true)) {
     live.revision++;
   }
 }
 
 export function appendLiveSteer(live: LiveDispatch, text: string, at = new Date().toISOString()) {
   if (!text) return;
-  if (live.parts.length >= livePartLimit || live.parts.filter(item => item.type === "data-steer").length >= liveSteerLimit) {
+  syncPartTracking(live);
+  const truncated = text.length > 2000;
+  const part: LivePart = {
+    type: "data-steer",
+    id: `steer:${live.parts.length}`,
+    data: { text: truncated ? text.slice(0, 2000) : text, at, ...(truncated ? { truncated: true } : {}) },
+  };
+  if ((live.steerCount ?? 0) >= liveSteerLimit || !pushLivePart(live, part, true)) {
     live.steersTruncated = true;
     live.revision++;
     return;
   }
-  const truncated = text.length > 2000;
-  live.parts.push({
-    type: "data-steer",
-    id: `steer:${live.parts.length}`,
-    data: { text: truncated ? text.slice(0, 2000) : text, at, ...(truncated ? { truncated: true } : {}) },
-  });
-  live.partsRevision++;
   live.revision++;
 }
 
@@ -438,6 +622,18 @@ function withDefaultMode<T extends { sessionOptions?: Record<string, string> }>(
   return { ...settings, sessionOptions: { ...settings.sessionOptions, mode: defaultMode } };
 }
 
+export function hasProcessContent(feedback: Pick<ProcessFeedback, "parts" | "truncated" | "activitiesTruncated" | "steersTruncated">) {
+  const parts = (feedback.parts ?? []).filter(part => {
+    if (part.type === "text") return part.text.length > 0;
+    if (part.type === "data-thought") return part.data.text.length > 0;
+    if (part.type === "result-text") return part.end > part.start;
+    return true;
+  });
+  if (feedback.activitiesTruncated || feedback.steersTruncated) return true;
+  if (parts.some(part => part.type !== "result-text")) return true;
+  return Boolean(feedback.truncated && !parts.some(part => part.type === "result-text"));
+}
+
 function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): ProcessFeedback | undefined {
   let { parts, preview, truncated, activitiesTruncated, steersTruncated, subagents, background } = live;
   parts = visibleLiveParts(parts);
@@ -453,8 +649,10 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
     offset += part.text.length;
     return { type: "result-text", id: part.id, start, end: offset };
   }) : parts;
+  const hasProcess = hasProcessContent({ parts: processParts, truncated: truncated ? true : undefined, activitiesTruncated, steersTruncated });
   return {
     parts: processParts,
+    hasProcess,
     ...(subagents?.length ? { subagents: archivedChildren(subagents, true).map(child => {
       const notification = notificationFor(live, child);
       return notification ? { ...child, ...notificationProjection(notification, true) } : child;
@@ -470,8 +668,6 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
 export function stoppedFeedback(live: LiveDispatch) {
   return completedProcessFeedback({ ...live, background: { outcome: "stopped" } }, live.deliveredText);
 }
-
-export type LiveProjection = "legacy" | "parts";
 
 function notificationFor(live: LiveDispatch, child: SubagentSnapshot) {
   const notification = live.parentNotifications?.get(child.childKey);
@@ -515,12 +711,10 @@ function childrenChanged(current: LiveDispatch) {
   current.subagentsRevision = ++current.revision;
 }
 
-export function liveSnapshot(current: LiveDispatch, serverTime: string, projection: LiveProjection, knownRevision?: unknown,
-  includeApproval = false, knownSubagents?: unknown) {
-  const { assignmentId, stage, startedAt, revision, partsRevision, truncated, preview, parts, activity, telemetry,
+export function liveSnapshot(current: LiveDispatch, serverTime: string, includeApproval = false) {
+  syncPartTracking(current);
+  const { assignmentId, stage, startedAt, revision, partsRevision, truncated, parts, activity, telemetry,
     stopRequested, activitiesTruncated, steersTruncated, acpVersion, promptStatus, promptAcceptedAt, promptState } = current;
-  const legacy = projection === "legacy";
-  const unchanged = knownRevision === (legacy ? revision : partsRevision);
   const canSteer = Boolean(current.turnHandle?.steeringSupported && !stopRequested && !current.parentEnded);
   const childLabel = (childKey?: string) => childKey
     ? { childKey, childTitle: current.subagents?.find(child => child.childKey === childKey)?.title }
@@ -537,8 +731,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
   const approval = approvals.find(item => !item.childKey);
   const elicitation = elicitations.find(item => !item.childKey);
   return {
-    assignmentId, stage, startedAt, revision, truncated, serverTime,
-    ...(legacy ? {} : { partsRevision }),
+    assignmentId, stage, startedAt, revision, partsRevision, truncated, serverTime,
     ...(activity ? { activity } : {}),
     ...(activitiesTruncated ? { activitiesTruncated } : {}),
     ...(steersTruncated ? { steersTruncated } : {}),
@@ -558,8 +751,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
     ...(current.parentDelivered && current.backgroundCount ? { backgroundCount: current.backgroundCount } : {}),
     ...(current.backgroundTimedOut ? { backgroundTimedOut: true } : {}),
     ...(current.subagentsRevision !== undefined ? { subagentsRevision: current.subagentsRevision } : {}),
-    ...(current.subagents && (knownSubagents === undefined || knownSubagents !== current.subagentsRevision)
-      ? { subagents: current.subagents.map(child => ({
+    ...(current.subagents ? { subagents: current.subagents.map(child => ({
       ...child,
       ...(canNotifyParent(current, child) ? { canNotifyParent: true } : {}),
       ...notificationProjection(notificationFor(current, child)),
@@ -569,7 +761,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, projecti
         ? { cancelUnconfirmed: true } : current.cancelling?.get(child.childKey) === child.generation &&
         (child.state === "running" || child.state === "requires_action") ? { cancelling: true } : {}),
     })) } : {}),
-    ...(unchanged ? {} : legacy ? { preview } : { parts: visibleLiveParts(parts) }),
+    parts: parts.slice(),
   };
 }
 
@@ -623,7 +815,16 @@ export function createDispatchRuntime({
     const stopController = new AbortController();
     const current: LiveDispatch = {
       taskId: assignment.taskId, assignmentId, toolId: assignment.toolId, stage: "starting", startedAt: assignment.startedAt!,
-      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, thoughtBytes: 0, pendingSurrogate: "", parts: [], stopController,
+      revision: 0, partsRevision: 0, truncated: false, preview: "", bytes: 0, thoughtBytes: 0, pendingSurrogate: "", parts: [],
+      partRevisions: [], partIndex: new Map(), partBytes: [], partsBytes: 0,
+      taskPartsBytes: () => {
+        let total = 0;
+        for (const entry of live.values()) {
+          if (entry.taskId === assignment.taskId) total += entry.partsBytes ?? 0;
+        }
+        return total;
+      },
+      stopController,
     };
     const approvals = current.approvals = new Map<string, Interaction<ReturnType<typeof createDispatchApproval>>>();
     const elicitations = current.elicitations = new Map<string, Interaction<ReturnType<typeof createDispatchElicitation>>>();

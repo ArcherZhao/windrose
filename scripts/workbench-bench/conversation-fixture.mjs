@@ -21,7 +21,7 @@ export async function conversationFixture(webRoot, run) {
       port: 0, databasePath: join(directory, "tasks.sqlite"), timeoutMs: 120000,
       projects: [{ id: "bench", name: "性能基准项目", cwd: directory }],
       tools: [{ id: "fixture", name: "测试工具", command: process.execPath, args: [] }],
-      webRoot, pushNotifications: false, taskEvents: true,
+      webRoot, pushNotifications: false,
       memory: { enabled: false, root: join(directory, "memory") },
     }, { execute: async (_tool, options) => {
       options.onReady?.();

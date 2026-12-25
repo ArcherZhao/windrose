@@ -15,7 +15,7 @@ import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
 import type { SessionWorkspaceBinding } from "../tools/tool-workspace.ts";
-import type { ProcessFeedback } from "./dispatch-runtime.ts";
+import { hasProcessContent, type ProcessFeedback, type ProcessPart } from "./dispatch-runtime.ts";
 import type { PaExecutionSnapshot } from "./pa-execution.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";
@@ -244,6 +244,14 @@ function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, 
   sessionScope: string | null, resumeAccess?: ResumeAccess) {
   const access = state === "succeeded" && sessionId && sessionScope ? resumeAccess?.(toolId) : undefined;
   return Boolean(access && (sessionScope === access.scope || access.previousScopes?.includes(sessionScope)));
+}
+
+function splitProcessFeedback(processFeedback?: ProcessFeedback) {
+  if (!processFeedback) return { feedbackJson: null, partsJson: null };
+  const { parts, ...rest } = processFeedback;
+  const hasProcess = processFeedback.hasProcess ?? hasProcessContent(processFeedback);
+  const meta: ProcessFeedback = { ...rest, hasProcess, partsVersion: randomUUID() };
+  return { feedbackJson: JSON.stringify(meta), partsJson: JSON.stringify(parts ?? []) };
 }
 
 function taskVersionToken(taskId: string, revision: number) {
@@ -1066,6 +1074,21 @@ export class Store {
     } finally {
       this.db.exec("ROLLBACK");
     }
+  }
+
+  processParts(taskId: string, assignmentId: string) {
+    this.task(taskId);
+    const row = this.db.prepare(`SELECT m.process_parts AS processPartsJson, m.process_feedback AS processFeedbackJson
+      FROM assignments a LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+      WHERE a.task_id = ? AND a.id = ?`).get(taskId, assignmentId) as
+      { processPartsJson: string | null; processFeedbackJson: string | null } | undefined;
+    if (!row) throw new RequestError(404, "找不到对应的派发记录");
+    const meta = row.processFeedbackJson ? JSON.parse(row.processFeedbackJson) as ProcessFeedback : undefined;
+    const parts = row.processPartsJson ? JSON.parse(row.processPartsJson) as ProcessPart[] : [];
+    return {
+      parts,
+      ...(typeof meta?.partsVersion === "string" ? { partsVersion: meta.partsVersion } : {}),
+    };
   }
 
   taskDetail(taskId: string, forkAccess?: ResumeAccess, resumeAccess?: ResumeAccess,
@@ -2561,17 +2584,19 @@ export class Store {
   private finishMetrics(id: string, finishedAt: string | null, telemetry?: ToolTelemetry,
     deliveryEvidence?: DeliveryEvidence, failureStage?: ToolFailureStage, resumeConflict = false, processFeedback?: ProcessFeedback) {
     if (!finishedAt && !telemetry && !failureStage && !processFeedback) return;
+    const { feedbackJson, partsJson } = splitProcessFeedback(processFeedback);
     this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, finished_at, telemetry, delivery_evidence, failure_stage, resume_conflict,
-      process_feedback) VALUES (?, ?, ?, ?, ?, ?, ?)
+      process_feedback, process_parts) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(assignment_id) DO UPDATE SET
         finished_at = coalesce(assignment_metrics.finished_at, excluded.finished_at),
         telemetry = coalesce(excluded.telemetry, assignment_metrics.telemetry),
         delivery_evidence = coalesce(excluded.delivery_evidence, assignment_metrics.delivery_evidence),
         failure_stage = excluded.failure_stage,
         resume_conflict = excluded.resume_conflict,
-        process_feedback = coalesce(excluded.process_feedback, assignment_metrics.process_feedback)`)
+        process_feedback = coalesce(excluded.process_feedback, assignment_metrics.process_feedback),
+        process_parts = coalesce(excluded.process_parts, assignment_metrics.process_parts)`)
       .run(id, finishedAt, telemetry ? JSON.stringify(telemetry) : null, deliveryEvidence ? JSON.stringify(deliveryEvidence) : null,
-        failureStage ?? null, resumeConflict ? 1 : 0, processFeedback ? JSON.stringify(processFeedback) : null);
+        failureStage ?? null, resumeConflict ? 1 : 0, feedbackJson, partsJson);
   }
 
   succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
@@ -2634,9 +2659,12 @@ export class Store {
   }
 
   saveProcessFeedback(id: string, processFeedback: ProcessFeedback) {
-    this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, process_feedback) VALUES (?, ?)
-      ON CONFLICT(assignment_id) DO UPDATE SET process_feedback = excluded.process_feedback`)
-      .run(id, JSON.stringify(processFeedback));
+    const { feedbackJson, partsJson } = splitProcessFeedback(processFeedback);
+    this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, process_feedback, process_parts) VALUES (?, ?, ?)
+      ON CONFLICT(assignment_id) DO UPDATE SET
+        process_feedback = excluded.process_feedback,
+        process_parts = excluded.process_parts`)
+      .run(id, feedbackJson, partsJson);
   }
 
   /** Preserve why the service interrupted background work before signalling its tool. */

@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, type Page } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
-import { addRound, chooseSessionMode, createDeliveredTask, input, openPendingNotice, send, submit } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, mockTaskEvents, openPendingNotice, readTaskSnapshot, send, submit } from "./helpers.ts";
 
 function setVisualViewport(page: Page, event: "resize" | "scroll", height: number, offsetTop: number, scale = 1) {
   return page.evaluate(({ event, height, offsetTop, scale }) => {
@@ -781,6 +781,8 @@ for (const { label, width, height, keyboardOffset } of [
       const { origin } = workstation;
       const taskId = await createDeliveredTask(origin, request, "浮层布局测试");
       if (keyboardOffset) await page.addInitScript(() => Object.defineProperty(navigator, "standalone", { value: true }));
+      const initialSnapshot = await readTaskSnapshot(origin, taskId);
+      const events = await mockTaskEvents(page, taskId, () => initialSnapshot);
       await page.goto(`${origin}/?task=${taskId}`);
       const instruction = input(page);
       const sendMessage = send(page);
@@ -818,8 +820,9 @@ for (const { label, width, height, keyboardOffset } of [
       expect(await viewport.evaluate(element => element.scrollTop)).toBe(readingPosition);
       const before = await sendMessage.boundingBox();
 
-      await page.route(url => url.pathname.endsWith(`/api/tasks/${taskId}/status`), route => route.abort("connectionreset"));
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await page.route(url => url.pathname === `/api/tasks/${taskId}`, route => route.abort("connectionreset"));
+      await events.waitForConnection();
+      await events.push({ ...initialSnapshot, version: `${initialSnapshot.version}-fail` });
       await expect(syncFailure).toBeVisible();
       await expect(pending).toBeVisible();
       await expect(instruction).toBeFocused();

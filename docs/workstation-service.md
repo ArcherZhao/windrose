@@ -24,19 +24,17 @@
 | POST /api/assignments/{id}/subagents/{childKey}/notify-parent | 只传 generation，使用工作机绑定和独立幂等键。父轮必须仍可接收纠偏。响应 outcome 为 injected、failed、unavailable 或 unknown，不创建下一轮派发。 |
 | GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
 | POST /api/task-history/search | 按工作机检索并分页。默认查询未归档任务。传入 `lifecycle: "archived"` 查询归档任务，可用空关键字浏览。 |
-| GET /api/tasks/{id}/status | 返回 `version`、`resumeRevision`、`active` 与执行中的 `liveAssignments`。新版客户端传 `liveParts`，其值为派发 ID 到已缓存 `partsRevision` 的 JSON 对象，首次传 `{}`。响应仅在部件版本变化时发 `parts`。旧客户端收到 `preview`，可用 `liveRevisions` 省略未变化的预览。详情版本或续接能力变化时重读详情。 |
-| GET /api/tasks/{id}/events | 可选的任务级 SSE 订阅，传送同一任务内并行派发的实时快照与有界终态过程。断开订阅不停止执行。 |
+| GET /api/tasks/{id}/events | 任务级 SSE 订阅，传送同一任务内并行派发的实时快照、增量片段补丁、`accountAlerts` 与有界终态过程。首帧和重连后发送完整 `parts` 和子工作树，之后仅发送变化的片段补丁和子工作树。断开订阅不停止执行。 |
+| GET /api/tasks/{id}/assignments/{assignmentId}/process-parts | 按需读取已完成轮次的过程片段与 `partsVersion`，权限校验与任务正文读取一致。 |
 | GET /api/commands/{requestId} | 以当前登录身份查询已提交回执；查询不到时，客户端可用原请求标识和原内容重新提交。 |
 | POST /api/assignments/{id}/stop | 空 JSON 对象。返回 202 表示已受理停止请求，随后从派发详情查看结果。旧执行已确认停止时可返回 200 并释放会话。工作机无法验证进程归属或状态时可返回 409，保留占用。 |
 | POST /api/assignments/{id}/confirm-stopped | 仅限工作机本机，需绑定工作机 UUID 和 Idempotency-Key。请求体为 `{"confirmedStopped": true, "note": "…"}`，表示操作者已核实旧执行及其写操作停止。工作机先重新扫描，仍有可确认归属的存活进程，或只有 PID 的历史记录其原进程组仍有存活成员时返回 409；否则以待核对派发结算并释放会话，返回 200 及 taskId、assignmentId。请求体也可为 `{"keepRunning": true, "note": "…"}`：仅用于已交付答复的派发，不再核验存活，保留后台进程并释放会话，派发结算为成功；未交付的派发返回 409。派发不在待核对状态时返回 409，非本机请求返回 403。 |
 
-任务级 SSE 默认关闭。在工作机配置设置 `"taskEvents": true` 后可试用。远端入口需要允许该路由并逐帧转发。旧入口或连续连接失败时界面自动回到轮询。可用 URL 参数 `live=poll` 强制使用轮询。正式交付与停机状态仍以工作机记录为准。
-
-客户端只为已缓存完整子树的派发传递 `liveSubagents`，值为派发 ID 到 `subagentsRevision` 的 JSON 对象。SSE 用 `?subagents=delta` 请求同一优化。首次连接、重连或子工作内容和操作权限变化时发送完整子树。字段省略时，只能复用同一派发、同一修订号的树。审批和提问继续按入口权限独立返回。旧客户端不传版本时仍可获得完整快照。
+任务页实时更新默认通过任务级 SSE（`GET /api/tasks/{id}/events`）推送，不再提供状态轮询接口。远端入口需要允许该路由并逐帧转发。连接中断时界面标记内容可能滞后并按退避间隔重连，重连成功后通过首帧快照补齐并重读详情。首次连接、重连或子工作内容和操作权限变化时发送完整子树；未变化时省略 `subagents`，客户端复用同一派发、同一修订号的树。审批和提问继续按入口权限独立返回。正式交付与停机状态仍以工作机记录为准。
 
 总览和本机、远程工作机的任务列表均可归档。窄屏向左滑动任务行，再点「归档」。宽屏从行尾操作菜单归档。也可从任务详情归档。归档后可通过旧链接只读查看，在「已归档任务」中恢复或确认删除。从总览打开归档列表时，可按工作机查看。排队、启动、运行或待核对的派发会阻止归档。删除后，任务详情及关联正文在 Windrose 中不可访问。数据库保留记录，原生工具会话、项目文件及已发布记忆各自保留。
 
-派发结束时保存可供回看的工具活动和可见预览，随任务正文返回 `processFeedback`。预览匹配正式结果时，文本片段通过 UTF-16 偏移引用同轮正文。过程默认折叠，点击「过程消息」可展开。刷新或事后打开任务时也可查看已保存的过程。此前未保存过程的旧记录无法回看。
+派发结束时保存可供回看的工具活动和可见预览：元数据（含 `hasProcess`、`partsVersion`、子会话和后台结果）随任务正文返回在 `processFeedback` 中，过程片段单独存在 `process_parts` 列中，不计入任务页正文加载额度。预览匹配正式结果时，文本片段通过 UTF-16 偏移引用同轮正文。过程默认折叠，点击「过程消息」时按需请求 `process-parts` 接口加载片段并按 `partsVersion` 缓存。刷新或事后打开任务时也可查看已保存的过程。此前未保存过程的旧记录无法回看。
 
 交接请求示例，工具名可替换：
 

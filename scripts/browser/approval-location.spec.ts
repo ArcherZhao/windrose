@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { projectId, test, toolId } from "./fixtures.ts";
-import { createDeliveredTask } from "./helpers.ts";
+import { createDeliveredTask, mockTaskEvents, readTaskSnapshot } from "./helpers.ts";
 
 for (const localApprovalUnlock of [false, true]) test(`本机审批摘要共享远端定位，旧深链不会切换为另一项审批（本机授权入口 ${localApprovalUnlock}）`, async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -28,15 +28,25 @@ for (const localApprovalUnlock of [false, true]) test(`本机审批摘要共享�
       { taskId, assignmentId, requestId, locator, expiresAt },
     ] } });
   });
+  let liveSnapshot!: Record<string, any>;
+  await expect.poll(async () => {
+    liveSnapshot = await readTaskSnapshot(origin, taskId);
+    return liveSnapshot.liveAssignments.length;
+  }).toBeGreaterThan(0);
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: false, localApprovalUnlock, taskEvents: false } });
+    await route.fulfill({ response, json: { ...await response.json(), toolApprovals: false, localApprovalUnlock } });
   });
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    const data = await response.json();
-    for (const item of data.liveAssignments) item.approvalPending = { count: 1, expiresAt, locator };
-    await route.fulfill({ response, json: data });
+  await mockTaskEvents(page, taskId, () => {
+    const serverTime = new Date().toISOString();
+    return {
+      ...liveSnapshot,
+      liveAssignments: liveSnapshot.liveAssignments.map((item: Record<string, any>) => ({
+        ...item,
+        serverTime,
+        approvalPending: { count: 1, expiresAt, locator },
+      })),
+    };
   });
   const reminder = page.locator(".task-approval-reminder").getByRole("link", { name: /处理审批/ });
   const summary = page.getByLabel("审批摘要");
@@ -81,16 +91,22 @@ for (const { allowed, delayed } of [
     });
     await page.setViewportSize({ width: 1440, height: 900 });
     const bootstrap = await (await request.get(origin + "/api/bootstrap")).json();
-    await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, toolApprovals: allowed, taskEvents: false } }));
-    const status = await (await request.get(origin + path + "/status")).json();
-    await page.route(url => url.pathname === path + "/status", route => {
-      if (polls++ > 0) return route.fulfill({ status: 503, json: { error: "暂时掉线" } });
+    await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, toolApprovals: allowed } }));
+    const snapshot = await readTaskSnapshot(origin, taskId);
+    const events = await mockTaskEvents(page, taskId, () => {
+      if (polls++ > 0) return { status: 503, json: { error: "暂时掉线" } };
       const serverTime = new Date().toISOString();
-      return route.fulfill({ json: { ...status, version: detail.version, liveAssignments: [{
-        assignmentId, revision: 1, stage: "running", startedAt: serverTime, serverTime,
-        parts: [], truncated: false, approvalPending: { count: 1, expiresAt, locator },
-        ...(allowed ? { approvals: [{ requestId, expiresAt, cwd: "/demo", command: "printf approved" }] } : {}),
-      }] } });
+      return {
+        ...snapshot,
+        version: detail.version,
+        resumeRevision: detail.resumeRevision,
+        active: true,
+        liveAssignments: [{
+          assignmentId, revision: 1, stage: "running", startedAt: serverTime, serverTime,
+          parts: [], truncated: false, approvalPending: { count: 1, expiresAt, locator },
+          ...(allowed ? { approvals: [{ requestId, expiresAt, cwd: "/demo", command: "printf approved" }] } : {}),
+        }],
+      };
     });
     await page.route(url => url.pathname === path, async route => {
       if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
@@ -107,6 +123,8 @@ for (const { allowed, delayed } of [
     const target = card.locator(allowed ? `#approval-${assignmentId}-${requestId}` : `#approvals-${assignmentId}`);
     try {
       await page.goto(`${origin}/?task=${taskId}#assignment-${other.assignmentId}`);
+      await expect(page.locator(".task-approval-reminder")).toBeVisible();
+      await events.close();
       await page.getByRole("button", { name: "查看待核对" }).click();
       if (delayed) await requestedBody.promise;
       await expect(target).toContainText("审批状态待确认");

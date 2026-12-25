@@ -180,6 +180,45 @@ function equalValue(left, right) {
     keys.every(key => Object.hasOwn(right, key) && equalValue(left[key], right[key]));
 }
 
+export class PartsPatchMismatchError extends Error {
+  constructor(assignmentId, expected, received) {
+    super(`派发 ${assignmentId} 的片段补丁基准不匹配（期望 ${expected}，收到 ${received}）`);
+    this.name = "PartsPatchMismatchError";
+  }
+}
+
+function applyPartsPatch(previous, sameAssignment, live) {
+  const { partsPatch } = live;
+  if (live.parts !== undefined) return live.parts;
+  if (partsPatch !== undefined) {
+    if (!sameAssignment || !Array.isArray(previous.parts) || previous.partsRevision !== partsPatch.base) {
+      throw new PartsPatchMismatchError(live.assignmentId, sameAssignment ? previous?.partsRevision : undefined, partsPatch.base);
+    }
+    const next = previous.parts.slice(0, partsPatch.length);
+    for (const { index, part } of partsPatch.upserts) {
+      if (!Number.isSafeInteger(index) || index < 0 || index >= partsPatch.length) {
+        throw new PartsPatchMismatchError(live.assignmentId, previous.partsRevision, partsPatch.base);
+      }
+      next[index] = part;
+    }
+    next.length = partsPatch.length;
+    for (let i = 0; i < next.length; i++) {
+      if (next[i] === undefined) {
+        throw new PartsPatchMismatchError(live.assignmentId, previous.partsRevision, partsPatch.base);
+      }
+    }
+    return next;
+  }
+  if (sameAssignment) {
+    if (live.partsRevision !== undefined && previous.partsRevision !== undefined &&
+        live.partsRevision !== previous.partsRevision) {
+      throw new PartsPatchMismatchError(live.assignmentId, previous.partsRevision, live.partsRevision);
+    }
+    return previous.parts;
+  }
+  return undefined;
+}
+
 export function reconcileDispatchFeedback(previous, taskId, live) {
   if (!live) return null;
   const sameAssignment = previous?.taskId === taskId && previous.assignmentId === live.assignmentId;
@@ -191,9 +230,11 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   const activity = live.activity;
   const priorActivity = previous?.activity;
   const sameActivity = activity?.kind === priorActivity?.kind && activity?.status === priorActivity?.status &&
-    activity?.at === priorActivity?.at;
+    activity?.at === priorActivity?.at && activity?.title === priorActivity?.title;
   const telemetry = reconcileTelemetry(sameAssignment ? previous.telemetry : undefined, live.telemetry);
-  const sameParts = live.partsRevision === undefined || live.partsRevision === previous?.partsRevision;
+  const parts = applyPartsPatch(previous, sameAssignment, live);
+  const sameParts = live.partsPatch === undefined &&
+    (live.partsRevision === undefined || live.partsRevision === previous?.partsRevision);
   const approval = currentApproval(live.approval);
   const approvalPending = currentApprovalPending(live.approvalPending);
   const elicitation = currentElicitation(live.elicitation);
@@ -214,6 +255,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
   if (sameAssignment && sameActivity && telemetry === previous.telemetry && !previous.stale && previous.revision === live.revision &&
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&
     previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
+    previous.steersTruncated === live.steersTruncated &&
     previous.canSteer === live.canSteer && previous.acpVersion === live.acpVersion &&
     previous.promptStatus === live.promptStatus && previous.promptState === live.promptState && previous.parentDelivered === live.parentDelivered &&
     previous.backgroundCount === live.backgroundCount && previous.backgroundTimedOut === live.backgroundTimedOut &&
@@ -225,8 +267,9 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     sameParts && (live.parts === undefined || previous.parts !== undefined) &&
     sameDeadlineClock && clockDrift < 2000) return previous;
 
+  const { partsPatch: _partsPatch, ...rest } = live;
   return {
-    ...live,
+    ...rest,
     approval,
     approvalPending,
     elicitation,
@@ -234,8 +277,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     ...(telemetry ? { telemetry } : {}),
     taskId,
     stale: false,
-    preview: live.preview ?? (sameAssignment ? previous.preview : ""),
-    parts: live.parts ?? (sameAssignment ? previous.parts : undefined),
+    parts,
     elapsedMs,
     receivedAt,
   };

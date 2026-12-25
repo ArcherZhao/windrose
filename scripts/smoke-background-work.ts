@@ -58,7 +58,7 @@ for (const toolId of tools) {
     let assignment: Assignment | undefined;
     let maxCount = 0;
     while (performance.now() - started < 5 * 60_000) {
-      const live = (await workstation.http<{ liveAssignments?: Live[] }>(`/api/tasks/${taskId}/status`)).liveAssignments?.[0];
+      const live = (await workstation.snapshot<{ liveAssignments?: Live[] }>(taskId)).liveAssignments?.[0];
       if (live?.parentDelivered) {
         observation.deliveredAfterMs ??= Math.round(performance.now() - started);
         observation.markerAtDelivery ??= existsSync(marker);

@@ -162,7 +162,7 @@ async function smoke(entry: ServiceConfig["tools"][number], mode: "auto" | 1) {
     traced = { ...entry, command: process.execPath, args: [wrapperPath, tracePath,
       JSON.stringify([...markers, parentMarker]), entry.command, ...entry.args] };
   }
-  const { start, close, http, markUncertainExit, cleanup } = createSmokeWorkstation(directory, traced, mode, {
+  const { start, close, http, snapshot, markUncertainExit, cleanup } = createSmokeWorkstation(directory, traced, mode, {
     projectName: "子 Agent 临时验收", httpTimeoutMs: 30_000, bindWorkstation: true,
     paApiKeyEnv: configured.personalAgent?.apiKeyEnv,
   });
@@ -203,7 +203,7 @@ ${notifyParent ? `After launching both children, use your native wait_agent tool
     let final: Assignment | undefined;
     let attemptedGeneration: string | undefined;
     while (Date.now() < deadline) {
-      const status = await http<Status>(`/api/tasks/${receipt.taskId}/status`);
+      const status = await snapshot<Status>(receipt.taskId);
       const active = status.liveAssignments?.find(item => item.assignmentId === receipt!.assignmentId);
       const children = (active?.subagents ?? []).filter(child => child.parentId !== child.sessionId);
       if (children.length) observations.sawLive = true;

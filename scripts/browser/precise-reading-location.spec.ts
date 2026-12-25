@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask, input } from "./helpers.ts";
+import { createDeliveredTask, input, mockTaskEvents, readTaskSnapshot } from "./helpers.ts";
 
 for (const branch of ["提问", "子 Agent", "提问编辑", "用户接管"] as const) {
   test(`补读长正文时保留阅读焦点 · ${branch}`, async ({ page, request, workstation }) => {
@@ -19,11 +19,15 @@ for (const branch of ["提问", "子 Agent", "提问编辑", "用户接管"] as 
     let bodyReads = 0;
     await page.setViewportSize({ width: 1440, height: 900 });
     const bootstrap = await (await request.get(origin + "/api/bootstrap")).json();
-    await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, toolApprovals: true, taskEvents: false } }));
-    const status = await (await request.get(origin + path + "/status")).json();
-    await page.route(url => url.pathname === path + "/status", route => {
+    await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, toolApprovals: true } }));
+    const snapshot = await readTaskSnapshot(origin, taskId);
+    await mockTaskEvents(page, taskId, () => {
       const serverTime = new Date().toISOString();
-      return route.fulfill({ json: { ...status, version: detail.version,
+      return {
+        ...snapshot,
+        version: detail.version,
+        resumeRevision: detail.resumeRevision,
+        active: true,
         liveAssignments: [{
           assignmentId, revision: 1, stage: "running", parentDelivered: true, startedAt: serverTime, serverTime,
           parts: [], truncated: false,
@@ -32,7 +36,7 @@ for (const branch of ["提问", "子 Agent", "提问编辑", "用户接管"] as 
             fields: [{ type: "string", name: "note", title: "验证说明", required: true }],
             expiresAt: new Date(Date.now() + 120_000).toISOString() }],
         }],
-      } });
+      };
     });
     await page.route(url => url.pathname === path, async route => {
       if (new URL(route.request().url()).searchParams.get("view") === "bodies") {

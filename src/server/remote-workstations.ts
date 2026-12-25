@@ -39,11 +39,12 @@ const dispatchRoutes = ["/api/tasks", newContextPath, manualReviewPath, assignme
 // The relay forwards explicit browser routes, including aliases the receiving workstation must verify.
 const workspaceRoutes = {
   GET: ["/api/bootstrap", "/api/overview", "/api/queue/needs-check", "/api/queue/session",
-    "/api/projects/:id/files", "/api/tools/:id/status", "/api/tasks/:id/status",
+    "/api/projects/:id/files", "/api/tools/:id/status",
     "/api/tasks/:id", "/api/tasks/sidebar", commandReceiptPath, boundWorkstationPath(commandReceiptPath), "/api/sessions",
     "/api/composer-defaults", "/api/tool-options", "/api/push",
     "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",
     "/api/tasks/:id/assignments/:assignmentId/material",
+    "/api/tasks/:id/assignments/:assignmentId/process-parts",
     "/api/tasks/:id/results/:resultId/material-candidates", artifactListPath, artifactContentPath,
     assignmentContextPath, assignmentLocatePath, ...memoryReadPaths],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),

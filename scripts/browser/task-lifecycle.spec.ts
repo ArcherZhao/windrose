@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { test, projectId, toolId } from "./fixtures.ts";
-import { addRound, createDeliveredTask } from "./helpers.ts";
+import { addRound, createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 const legacyPinsKey = "windrose.sidebar-task-pins";
 const pinStoragePrefix = "windrose.sidebar-task-pin.v2.";
@@ -1079,6 +1079,7 @@ test("手机总览左滑归档，并从远程工作机恢复和删除", async ({
         archiveIds.push(request.headers()["x-windrose-expected-workstation"]);
       }
       target.pathname = target.pathname.replace(/^\/w\/alpha/, "");
+      if (target.pathname.endsWith("/events")) return route.continue({ url: target.href });
       await route.fulfill({ response: await route.fetch({ url: target.href }) });
     });
 
@@ -1353,9 +1354,13 @@ test("正文补读确认删除后立即清空已加载内容，迟到详情不�
   const release = Promise.withResolvers<void>();
   let initial = true;
   let retry = false;
-  await page.route("**/api/bootstrap", route => route.fulfill({ json: { ...bootstrap, taskEvents: false } }));
-  await page.route(url => url.pathname === path + "/status", route =>
-    route.fulfill({ json: { version: "new", liveAssignments: [] } }));
+  await page.route("**/api/bootstrap", route => route.fulfill({ json: bootstrap }));
+  const events = await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: false,
+    liveAssignments: [],
+  }));
   await page.route(url => url.pathname === path, async route => {
     if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
       if (!retry) return route.fulfill({ status: 404, json: { error: "仅本轮正文暂不可读" } });
@@ -1373,7 +1378,13 @@ test("正文补读确认删除后立即清空已加载内容，迟到详情不�
   const read = page.getByRole("button", { name: /重试读取正文/ });
   await expect(read).toBeVisible();
   await expect(loaded).toContainText("归档前已读内容");
-  await wakeSidebarReads(page);
+  await events.waitForConnection();
+  await events.push({
+    version: "new",
+    resumeRevision: detail.resumeRevision,
+    active: false,
+    liveAssignments: [],
+  });
   await pendingDetail.promise;
   try {
     await changeTaskInOtherEntry(request, origin, bootstrap.workstationUuid, taskId, "delete");

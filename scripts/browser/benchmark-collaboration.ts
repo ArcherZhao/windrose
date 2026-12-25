@@ -24,6 +24,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createApp } from "../../src/server/main.ts";
 import { installCollaborationProbe, type FirstJump } from "./collaboration-benchmark-probe.ts";
+import { mockTaskEvents, readTaskSnapshot } from "./helpers.ts";
 
 const [before, after] = process.argv.slice(2).map(path => resolve(path));
 if (!before) throw new Error("Pass one or two production build directories.");
@@ -80,7 +81,7 @@ try {
     await delay(50);
   }
   if(base.assignments?.[0]?.state!=="succeeded") throw new Error("Seed task failed");
-  const baseStatus=await (await fetch(`${origin}/api/tasks/${taskId}/status`)).json();
+  const baseSnapshot=await readTaskSnapshot(origin, taskId);
   function fixture(n:number, long:boolean, concurrent:boolean, main:boolean){
     const date=(second:number)=>new Date(Date.UTC(2026,0,1)+second*1000).toISOString();
     return Array.from({length:n},(_,index)=>{
@@ -183,7 +184,7 @@ try {
           .map(metric=>[metric.name,metric.value]));
       const errors:string[]=[];
       page.on("pageerror",error=>errors.push(error.message));
-      const counts={detail:0,bodies:0,status:0,bytes:0};
+      const counts={detail:0,bodies:0,events:0,bytes:0};
       const requests: {phase:string,view:string,ids:string[],returned:string[],bytes:number,failed?:string}[]=[];
       const loaded = new Set<string>();
       const inFlight = new Set<string>();
@@ -225,6 +226,24 @@ try {
         return bodies;
       };
       let revision=0;
+      const snapshotFrame = () => {
+        revision++;
+        const liveAssignments = records.filter(record => record.state === "running").map(record => ({
+          assignmentId: record.assignmentId, stage: "running", startedAt: record.startedAt, revision,
+          serverTime: new Date().toISOString(), truncated: false,
+          parts: [{ type: "text", id: "stream", messageId: "stream", text: `并发输出 ${revision} ${"流".repeat(250)}` }], partsRevision: revision,
+        }));
+        const frame = { ...baseSnapshot, version: base.version, resumeRevision: base.resumeRevision, active: concurrent, liveAssignments };
+        const bytes = Buffer.byteLength(`data: ${JSON.stringify({ type: "snapshot", ...frame })}\n\n`);
+        counts.events++;
+        counts.bytes += bytes;
+        requests.push({ phase, view: "events", ids: [], returned: [], bytes });
+        return frame;
+      };
+      const events = await mockTaskEvents(page, taskId, async () => {
+        if (networkDelay) await delay(networkDelay);
+        return snapshotFrame();
+      });
       await page.addInitScript(()=>{
         (window as any).__long=[];
         new PerformanceObserver(list=>(window as any).__long.push(...list.getEntries().map(entry=>entry.duration))).observe({type:"longtask",buffered:true});
@@ -266,20 +285,6 @@ try {
           if(networkDelay) await delay(networkDelay);
           return route.fulfill({status:200,contentType:"application/json",body});
         }
-        if(path===`/api/tasks/${taskId}/status`){
-          counts.status++; revision++;
-          const liveAssignments=records.filter(record=>record.state==="running").map(record=>({
-            assignmentId:record.assignmentId,stage:"running",startedAt:record.startedAt, revision,
-            serverTime:new Date().toISOString(),preview:`并发输出 ${revision} ${"流".repeat(250)}`,
-            parts:[{type:"text",id:"stream",messageId:"stream",text:`并发输出 ${revision} ${"流".repeat(250)}`}],partsRevision:revision,
-          }));
-          const body=JSON.stringify({...baseStatus,version:base.version,resumeRevision:base.resumeRevision,active:concurrent,liveAssignments});
-          counts.bytes+=Buffer.byteLength(body);
-          const log={phase,view:"status",ids:[],returned:[],bytes:Buffer.byteLength(body)};
-          requests.push(log); requestLog.set(route.request(),log);
-          if(networkDelay) await delay(networkDelay);
-          return route.fulfill({status:200,contentType:"application/json",body});
-        }
         if(path.startsWith("/api/")) return route.continue();
         const target = join(root,path==="/"?"index.html":path);
         return route.fulfill({path:target});
@@ -295,7 +300,7 @@ try {
           }
         };
         const start=performance.now();
-        await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${initial}`,{waitUntil:"domcontentloaded"});
+        await page.goto(`${origin}/?task=${taskId}#assignment-${initial}`,{waitUntil:"domcontentloaded"});
         if(mode==="legacy") await ready(selected);
         if (mode === "switch") await page.waitForFunction(condition => {
           const sample = (window as any).__collaborationProbe.startup;
@@ -533,7 +538,8 @@ try {
         const drift=round(Math.abs((await anchorOffset())-offset));
         if(concurrent) {
           await page.getByText(/并发输出 [0-9]+ 流/).first().waitFor({state:"visible",timeout:5000});
-          await page.waitForTimeout(3000);
+          await page.waitForTimeout(1000);
+          await events.push(snapshotFrame());
           await page.getByText(/并发输出 [2-9][0-9]* 流/).first().waitFor({state:"visible",timeout:5000});
         }
         const liveMounted=concurrent?await page.getByText(/并发输出 [0-9]+ 流/).count():0;

@@ -1,6 +1,6 @@
 import type { ToolOptions } from "./adapter.ts";
 import { createV2DeliveryEvidence } from "./delivery-evidence.ts";
-import { v2ToolActivity, toolActivityLimit, type ToolActivity } from "./tool-activity.ts";
+import { normalizeActivityTitle, toolActivityTrackerLimit, v2ToolActivity, type ToolActivity } from "./tool-activity.ts";
 import { trackV2Usage, type ToolTelemetry } from "./telemetry.ts";
 
 type MessageKind = "text" | "thought";
@@ -60,23 +60,41 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
   function observeActivity(update: Record<string, unknown>) {
     const id = update.toolCallId;
     if (typeof id !== "string" || !id || id.length > 128) return;
+    const isContentChunk = update.sessionUpdate === "tool_call_content_chunk";
     const lastStatus = seenCalls.get(id);
     if (!lastStatus) telemetry.toolCalls = (telemetry.toolCalls ?? 0) + 1;
     const previous = activities.get(id);
+    const nextTitle = isContentChunk || update.title === undefined
+      ? previous?.title
+      : update.title === null
+        ? undefined
+        : typeof update.title === "string"
+          ? normalizeActivityTitle(update.title)
+          : previous?.title;
     const activity = v2ToolActivity(id, update.kind === undefined ? previous?.kind : update.kind,
-      update.status === undefined ? previous?.status ?? lastStatus : update.status);
+      update.status === undefined ? previous?.status ?? lastStatus : update.status, nextTitle);
     if (lastStatus !== activity.status && lastStatus !== "completed" && lastStatus !== "failed" && lastStatus !== "cancelled") {
+      if (!lastStatus && seenCalls.size >= toolActivityTrackerLimit) {
+        let evict: string | undefined;
+        for (const [key, state] of seenCalls) {
+          if (state === "completed" || state === "failed" || state === "cancelled") {
+            evict = key;
+            break;
+          }
+        }
+        seenCalls.delete(evict ?? seenCalls.keys().next().value!);
+      }
       seenCalls.set(id, activity.status);
       callbacks.onExecutionProgress?.();
     }
-    if (!previous && activities.size >= toolActivityLimit) {
+    if (!previous && activities.size >= toolActivityTrackerLimit) {
       if (!truncated) {
         truncated = true;
         callbacks.onActivitiesTruncated?.();
       }
       return;
     }
-    if (!previous || activity.kind !== previous.kind || activity.status !== previous.status) {
+    if (!previous || activity.kind !== previous.kind || activity.status !== previous.status || activity.title !== previous.title) {
       activities.set(id, activity);
       callbacks.onActivity?.(activity);
     }

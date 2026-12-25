@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { syncBuiltinESMExports } from "node:module";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { test } from "node:test";
 import { setTimeout as delay, setImmediate as nextImmediate } from "node:timers/promises";
 import type { ToolOptions } from "../tools/adapter.ts";
@@ -9,7 +11,58 @@ import { ProjectCatalog } from "./project-management.ts";
 import { createPushService } from "./push-service.ts";
 import { Store } from "./store.ts";
 
-test("部件轮询只发变化的部件，阶段更新不重传有界正文", async () => {
+async function readEventSnapshot(url: string) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) throw new Error("事件流在首帧快照前关闭");
+      buffer += decoder.decode(value, { stream: true });
+      for (const line of buffer.split("\n")) {
+        if (!line.startsWith("data: ")) continue;
+        const frame = JSON.parse(line.slice(6));
+        if (frame.type === "snapshot") return frame;
+      }
+      const last = buffer.lastIndexOf("\n");
+      if (last >= 0) buffer = buffer.slice(last + 1);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+}
+
+async function openEventStream(url: string) {
+  const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+  assert.equal(response.status, 200);
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  const queue: unknown[] = [];
+  let buffer = "";
+  return {
+    async nextSnapshot() {
+      for (;;) {
+        if (queue.length) return queue.shift() as ReturnType<typeof JSON.parse>;
+        const { done, value } = await reader.read();
+        assert.equal(done, false);
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+        for (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const frame = JSON.parse(line.slice(6));
+          if (frame.type === "snapshot") queue.push(frame);
+        }
+      }
+    },
+    close() { void reader.cancel().catch(() => {}); },
+  };
+}
+
+test("事件流首帧发完整片段，阶段更新不重传片段，后续只发增量补丁", async () => {
   const started = Promise.withResolvers<ToolOptions>();
   const finish = Promise.withResolvers<void>();
   const preview = "x".repeat(24 * 1024);
@@ -28,42 +81,53 @@ test("部件轮询只发变化的部件，阶段更新不重传有界正文", as
     const host = await app.listen({ host: "127.0.0.1", port: 0 });
     const response = await fetch(`${host}/api/tasks`, {
       method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": "polling-parts-test" },
-      body: JSON.stringify({ projectId: "test", toolId: "fixture", instruction: "测试部件轮询" }),
+      body: JSON.stringify({ projectId: "test", toolId: "fixture", instruction: "测试事件流增量补丁" }),
     });
     assert.equal(response.status, 201);
-    const { taskId, assignmentId } = await response.json();
+    const { taskId } = await response.json();
     const options = await started.promise;
-    const path = `${host}/api/tasks/${taskId}/status`;
-    const partsQuery = (known = {}) => new URLSearchParams({ liveParts: JSON.stringify(known) });
-    const legacy = (await (await fetch(path)).json()).liveAssignments[0];
-    assert.equal(legacy.preview, preview);
-    assert.equal(Object.hasOwn(legacy, "parts"), false);
+    const eventsUrl = `${host}/api/tasks/${taskId}/events`;
+    // /status endpoint is removed.
+    assert.equal((await fetch(`${host}/api/tasks/${taskId}/status`)).status, 404);
 
-    const first = (await (await fetch(`${path}?${partsQuery()}`)).json()).liveAssignments[0];
-    assert.equal(Object.hasOwn(first, "preview"), false);
-    assert.equal(first.parts[0].text, preview);
-    assert.ok(Number.isSafeInteger(first.partsRevision));
+    const stream = await openEventStream(eventsUrl);
+    try {
+      const firstFrame = await stream.nextSnapshot();
+      const first = firstFrame.liveAssignments[0];
+      assert.equal(Object.hasOwn(first, "preview"), false);
+      assert.equal(first.parts[0].text, preview);
+      assert.ok(Number.isSafeInteger(first.partsRevision));
 
-    const known = partsQuery({ [assignmentId]: first.partsRevision });
-    options.onStage?.("finishing");
-    options.onLiveTelemetry?.({ context: { used: 10, size: 100 } });
-    options.onActivitiesTruncated?.();
-    const body = await (await fetch(`${path}?${known}`)).text();
-    const metadata = JSON.parse(body).liveAssignments[0];
-    assert.equal(metadata.stage, "finishing");
-    assert.equal(metadata.telemetry.context.used, 10);
-    assert.equal(metadata.activitiesTruncated, true);
-    assert.ok(metadata.revision > first.revision);
-    assert.equal(metadata.partsRevision, first.partsRevision);
-    assert.equal(Object.hasOwn(metadata, "parts"), false);
-    assert.equal(Object.hasOwn(metadata, "preview"), false);
-    assert.ok(Buffer.byteLength(body) < 1024);
+      options.onStage?.("finishing");
+      options.onLiveTelemetry?.({ context: { used: 10, size: 100 } });
+      options.onActivitiesTruncated?.();
+      const metaFrame = await stream.nextSnapshot();
+      const metadata = metaFrame.liveAssignments[0];
+      assert.equal(metadata.stage, "finishing");
+      assert.equal(metadata.telemetry.context.used, 10);
+      assert.equal(metadata.activitiesTruncated, true);
+      assert.ok(metadata.revision > first.revision);
+      assert.equal(metadata.partsRevision, first.partsRevision);
+      assert.equal(Object.hasOwn(metadata, "parts"), false);
+      assert.equal(Object.hasOwn(metadata, "partsPatch"), false);
+      assert.equal(Object.hasOwn(metadata, "preview"), false);
+      assert.ok(Buffer.byteLength(JSON.stringify(metaFrame)) < 1024);
 
-    options.onActivity?.({ id: "read", kind: "read", status: "completed", at: new Date().toISOString() });
-    const next = (await (await fetch(`${path}?${known}`)).json()).liveAssignments[0];
-    assert.ok(next.partsRevision > metadata.partsRevision);
-    assert.equal(next.parts[1].data.status, "completed");
-    assert.equal(Object.hasOwn(next, "preview"), false);
+      options.onActivity?.({ id: "read", kind: "read", status: "completed", title: "README.md", at: new Date().toISOString() });
+      const patchFrame = await stream.nextSnapshot();
+      const next = patchFrame.liveAssignments[0];
+      assert.ok(next.partsRevision > metadata.partsRevision);
+      assert.equal(Object.hasOwn(next, "parts"), false);
+      assert.equal(next.partsPatch.base, metadata.partsRevision);
+      assert.equal(next.partsPatch.length, 2);
+      assert.equal(next.partsPatch.upserts.length, 1);
+      assert.equal(next.partsPatch.upserts[0].index, 1);
+      assert.equal(next.partsPatch.upserts[0].part.data.status, "completed");
+      assert.equal(next.partsPatch.upserts[0].part.data.title, "README.md");
+      assert.ok(Buffer.byteLength(JSON.stringify(patchFrame)) < 1024);
+    } finally {
+      stream.close();
+    }
   } finally {
     finish.resolve();
     await app.close();
@@ -93,25 +157,23 @@ test("工具活动独立于正文更新，执行终态不明时可查回失败�
       body: JSON.stringify({ projectId: "test", toolId: "fixture", instruction: "测试活动" }),
     });
     assert.equal(response.status, 201);
-    const { taskId, assignmentId } = await response.json();
+    const { taskId } = await response.json();
     const options = await started.promise;
     const path = `${host}/api/tasks/${taskId}`;
-    const first = await (await fetch(`${path}/status`)).json();
+    const first = await readEventSnapshot(`${path}/events`);
     const firstLive = first.liveAssignments[0];
     assert.equal(firstLive.stage, "running");
     assert.equal(firstLive.activity.status, "in_progress");
 
     options.onVisibleText?.("第二条", "second");
     options.onActivity?.({ id: "edit", kind: "edit", status: "completed", at: "2026-11-27T00:00:02.000Z" });
-    const liveRevisions = JSON.stringify({ [assignmentId]: firstLive.revision });
-    const next = await (await fetch(`${path}/status?liveRevisions=${encodeURIComponent(liveRevisions)}`)).json();
+    const next = await readEventSnapshot(`${path}/events`);
     const nextLive = next.liveAssignments[0];
     assert.equal(next.version, first.version);
     assert.ok(nextLive.revision > firstLive.revision);
     assert.equal(nextLive.activity.status, "completed");
-    assert.equal(nextLive.preview, "第一条第二条");
-    const partsLive = (await (await fetch(`${path}/status?liveParts=%7B%7D`)).json()).liveAssignments[0];
-    assert.deepEqual(partsLive.parts.map(part => part.type === "text" ? [part.messageId, part.text] : part.data.status), [
+    assert.deepEqual(nextLive.parts.map((part: { type: string; messageId?: string; text?: string; data?: { status: string } }) =>
+      part.type === "text" ? [part.messageId, part.text] : part.data?.status), [
       ["acp:first", "第一条"], "completed", ["acp:second", "第二条"],
     ]);
 
@@ -120,7 +182,7 @@ test("工具活动独立于正文更新，执行终态不明时可查回失败�
       const { assignments } = await (await fetch(path)).json();
       if (assignments[0].state === "needs_check") {
         assert.equal(assignments[0].failureStage, "running");
-        assert.deepEqual((await (await fetch(`${path}/status`)).json()).liveAssignments, []);
+        assert.deepEqual((await readEventSnapshot(`${path}/events`)).liveAssignments, []);
         return;
       }
       await delay(20);
@@ -160,7 +222,9 @@ test("ACP v2 插入回执与前台状态分离，修订消息刷新预览并进�
     const { taskId } = await response.json();
     const options = await started.promise;
     const path = `${host}/api/tasks/${taskId}`;
-    const read = async () => (await (await fetch(path + "/status")).json()).liveAssignments[0];
+    const read = async () => (await readEventSnapshot(`${path}/events`)).liveAssignments[0];
+    const joinedText = (entry: { parts: { type: string; text?: string }[] }) =>
+      entry.parts.filter(part => part.type === "text").map(part => part.text).join("");
     assert.equal((await read()).promptStatus, "pending");
 
     options.onPromptState?.("requires_action");
@@ -170,11 +234,11 @@ test("ACP v2 插入回执与前台状态分离，修订消息刷新预览并进�
     const accepted = await read();
     assert.equal(accepted.promptStatus, "inserted");
     assert.equal(accepted.promptState, "requires_action");
-    assert.equal(accepted.preview, "已撤回正文");
+    assert.equal(joinedText(accepted), "已撤回正文");
 
     options.onMessageEdit?.("text", "message", "最终正文", true);
     options.onMessageEdit?.("thought", "message", "", true);
-    assert.equal((await read()).preview, "最终正文");
+    assert.equal(joinedText(await read()), "最终正文");
     options.onPromptState?.("idle");
     finish.resolve();
     let done;
@@ -229,7 +293,7 @@ test("ACP v2 暂时锁库后在执行期间重试回执并保留实际确认时�
     const options = await started.promise;
     const path = `${host}/api/tasks/${taskId}`;
     options.onPromptAccepted?.("user-id");
-    const { promptAcceptedAt } = (await (await fetch(path + "/status")).json()).liveAssignments[0];
+    const { promptAcceptedAt } = (await readEventSnapshot(`${path}/events`)).liveAssignments[0];
     let active;
     for (let i = 0; i < 80; ++i) {
       active = (await (await fetch(path)).json()).assignments[0];
@@ -293,14 +357,13 @@ test("ACP v2 拒绝回执重试期间禁止迟到输出和新的停止请求，�
       finish.resolve();
       await nextImmediate();
       options.onVisibleText?.("拒绝后的迟到输出");
-      const status = await fetch(`${host}/api/tasks/${taskId}/status`);
-      assert.equal(status.status, 200);
+      const snap = await readEventSnapshot(`${host}/api/tasks/${taskId}/events`);
       const stop = await fetch(`${host}/api/assignments/${assignmentId}/stop`, {
         method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": "v2-late-stop" },
         body: "{}",
       });
       assert.equal(stop.status, 409);
-      assert.equal((await status.json()).liveAssignments[0].preview, "");
+      assert.deepEqual(snap.liveAssignments[0].parts, []);
       assert.equal(attempts, 1);
     } finally {
       t.mock.timers.tick(50);

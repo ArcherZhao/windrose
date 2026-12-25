@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type Locator } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask } from "./helpers.ts";
+import { createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 const viewportSelector = '.workspace-scroll[aria-label="任务内容"]';
 const repeated = "同一段重复文字，仅靠文字匹配无法恢复位置。";
@@ -152,16 +152,23 @@ for (const live of [false, true]) for (const navigate of [false, true]) {
         : { result: { resultId: randomUUID(), text: mixedMarkdown } }) },
       { ...base, assignmentId: randomUUID(), turn: 2, conversationKey: "B", sessionId: "B", result: { resultId: randomUUID(), text: "另一个会话" } },
     ];
-    await page.route("**/api/bootstrap", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), taskEvents: false } });
-    });
     await page.route(url + "?**", route => route.fulfill({ json: { ...data, assignments: records } }));
-    await page.route(url + "/status**", route => route.fulfill({ json: { ...data,
-      version: data.version, resumeRevision: data.resumeRevision, liveAssignments: live ? [{
-        assignmentId: base.assignmentId, stage: "running", revision: 1, serverTime: new Date().toISOString(),
-        preview: mixedMarkdown, partsRevision: 1, parts: [{ type: "text", id: "mixed", messageId: "mixed", text: mixedMarkdown }],
-      }] : [] } }));
+    const startedAt = new Date().toISOString();
+    await mockTaskEvents(page, taskId, () => ({
+      version: data.version,
+      resumeRevision: data.resumeRevision,
+      active: live,
+      liveAssignments: live ? [{
+        assignmentId: base.assignmentId,
+        stage: "running",
+        startedAt,
+        revision: 1,
+        serverTime: new Date().toISOString(),
+        truncated: false,
+        partsRevision: 1,
+        parts: [{ type: "text", id: "mixed", messageId: "mixed", text: mixedMarkdown }],
+      }] : [],
+    }));
     const gate = Promise.withResolvers<void>();
     await page.route(/\/dispatch-markdown-[^/]+\.js$/, async route => {
       await gate.promise;
@@ -169,7 +176,7 @@ for (const live of [false, true]) for (const navigate of [false, true]) {
     });
     await page.setViewportSize({ width: 1440, height: 1000 });
     try {
-      await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${base.assignmentId}`, { waitUntil: "domcontentloaded" });
+      await page.goto(`${origin}/?task=${taskId}#assignment-${base.assignmentId}`, { waitUntil: "domcontentloaded" });
       const card = page.locator("#assignment-" + base.assignmentId);
       const fallback = card.locator(".message-markdown-fallback");
       const anchor = mixedTargets[1];
@@ -243,16 +250,23 @@ for (const fixture of normalizedCases) for (const navigate of [false, true]) {
         : { result: { resultId: randomUUID(), text: fixture.text } }) },
       { ...base, assignmentId: randomUUID(), turn: 2, conversationKey: "B", sessionId: "B", result: { resultId: randomUUID(), text: "另一个会话" } },
     ];
-    await page.route("**/api/bootstrap", async route => {
-      const response = await route.fetch();
-      await route.fulfill({ json: { ...await response.json(), taskEvents: false } });
-    });
     await page.route(url + "?**", route => route.fulfill({ json: { ...data, assignments: records } }));
-    await page.route(url + "/status**", route => route.fulfill({ json: { ...data,
-      version: data.version, resumeRevision: data.resumeRevision, liveAssignments: fixture.live ? [{
-        assignmentId: base.assignmentId, stage: "running", revision: 1, serverTime: new Date().toISOString(),
-        preview: fixture.text, partsRevision: 1, parts: [{ type: "text", id: "line", messageId: "line", text: fixture.text }],
-      }] : [] } }));
+    const startedAt = new Date().toISOString();
+    await mockTaskEvents(page, taskId, () => ({
+      version: data.version,
+      resumeRevision: data.resumeRevision,
+      active: fixture.live,
+      liveAssignments: fixture.live ? [{
+        assignmentId: base.assignmentId,
+        stage: "running",
+        startedAt,
+        revision: 1,
+        serverTime: new Date().toISOString(),
+        truncated: false,
+        partsRevision: 1,
+        parts: [{ type: "text", id: "line", messageId: "line", text: fixture.text }],
+      }] : [],
+    }));
     const gate = Promise.withResolvers<void>();
     await page.route(/\/dispatch-markdown-[^/]+\.js$/, async route => {
       await gate.promise;
@@ -260,7 +274,7 @@ for (const fixture of normalizedCases) for (const navigate of [false, true]) {
     });
     await page.setViewportSize({ width: 1440, height: 1000 });
     try {
-      await page.goto(`${origin}/?task=${taskId}&live=poll#assignment-${base.assignmentId}`, { waitUntil: "domcontentloaded" });
+      await page.goto(`${origin}/?task=${taskId}#assignment-${base.assignmentId}`, { waitUntil: "domcontentloaded" });
       const card = page.locator("#assignment-" + base.assignmentId);
       const fallback = card.locator(".message-markdown-fallback");
       await expect(fallback).toContainText(repeatLine);
@@ -340,7 +354,7 @@ test("父会话后续工作不折叠，按回答正文排版", async ({ page, re
   const url = origin + "/api/tasks/" + taskId;
   const data = await (await request.get(url)).json();
   const [base] = data.assignments;
-  const assignment = { ...base, processFeedback: { parts: [], subagents: [{
+  const assignment = { ...base, processFeedback: { hasProcess: false, subagents: [{
     childKey: "followup-0", sessionId: "root", parentId: "root", title: "父会话后续工作",
     text: "## 测试结果\n\n- 全部通过", state: "idle", generation: 1, cancelSupported: false,
   }] } };

@@ -91,7 +91,11 @@ test("父结果冻结后队列仍被占用，后续反馈与异常核验保留�
   const delivered = store.taskDetail(taskId).assignments[0];
   assert.equal(delivered.state, "running");
   assert.equal(delivered.result?.text, "父答复");
-  assert.deepEqual(delivered.processFeedback, before);
+  assert.equal(delivered.processFeedback?.hasProcess, false);
+  assert.equal(delivered.processFeedback?.parts, undefined);
+  assert.equal(typeof delivered.processFeedback?.partsVersion, "string");
+  assert.deepEqual(delivered.processFeedback?.subagents, before.subagents);
+  assert.deepEqual(store.processParts(taskId, assignmentId).parts, []);
   store.succeed(assignmentId, "迟到的重复父回复", parent);
   assert.equal(store.taskDetail(taskId).assignments[0].state, "running");
   assert.equal(store.taskDetail(taskId).assignments[0].result?.text, "父答复");
@@ -107,7 +111,10 @@ test("父结果冻结后队列仍被占用，后续反馈与异常核验保留�
   const settled = store.taskDetail(taskId).assignments[0];
   assert.equal(settled.state, "succeeded");
   assert.deepEqual(settled.result, delivered.result);
-  assert.deepEqual(settled.processFeedback, after);
+  assert.equal(settled.processFeedback?.hasProcess, false);
+  assert.equal(settled.processFeedback?.parts, undefined);
+  assert.notEqual(settled.processFeedback?.partsVersion, delivered.processFeedback?.partsVersion);
+  assert.deepEqual(settled.processFeedback?.subagents, after.subagents);
   assert.equal(store.claim()?.assignmentId, queued.assignmentId);
 });
 

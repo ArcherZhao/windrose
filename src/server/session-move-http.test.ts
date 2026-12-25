@@ -68,7 +68,6 @@ async function versions(service: Service, taskId: string, t: TestContext) {
 
 test("移动会话与合并任务接口：回执幂等、两边实时刷新、按派发定位", async t => {
   const config = await fixture(t);
-  config.taskEvents = true;
   const service = await launch(t, config, {
     execute: async (_tool, options) => ({ text: "交付", sessionId: options.prompt.includes("会话 B") ? "s-b" : "s-a" }),
   });

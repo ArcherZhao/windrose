@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { addRound, chooseSessionMode, createDeliveredTask, input, send, sessionSwitch } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, mockTaskEvents, send, sessionSwitch } from "./helpers.ts";
 
 test("七轮交错只挂载所读会话，交接往返保留材料、发送目标、位置与焦点", async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -202,29 +202,41 @@ test("从图进入执行中的会话，贴底跟随，主动上滚后下一批�
   const [first] = data.assignments;
   const live = {...first,assignmentId:randomUUID(),turn:2,conversationKey:"B",result:null,state:"running",finishedAt:null};
   let revision = 1;
-  await page.route("**/api/bootstrap",async route=>{
-    const response=await route.fetch();
-    await route.fulfill({json:{...await response.json(),taskEvents:false}});
-  });
-  await page.route(url+"?**", route=>route.fulfill({json:{...data,assignments:[first,live]}}));
-  await page.route(url+"/status**",route=>{
-    const text = "内容随轮次增长\n\n".repeat(30*revision)+"状态第"+revision+"段";
-    return route.fulfill({json:{version:data.version,resumeRevision:data.resumeRevision,liveAssignments:[{
-      assignmentId:live.assignmentId,revision,stage:"running",serverTime:new Date().toISOString(),preview:text,
-      partsRevision:revision,parts:[{type:"text",id:"a",messageId:"a",text}],
-    }]}});
-  });
+  const startedAt = new Date().toISOString();
+  const liveSnapshot = () => {
+    const text = "内容随轮次增长\n\n".repeat(30 * revision) + "状态第" + revision + "段";
+    return {
+      version: data.version,
+      resumeRevision: data.resumeRevision,
+      active: true,
+      liveAssignments: [{
+        assignmentId: live.assignmentId, revision, stage: "running", startedAt,
+        serverTime: new Date().toISOString(), truncated: false,
+        partsRevision: revision, parts: [{ type: "text", id: "a", messageId: "a", text }],
+      }],
+    };
+  };
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
+  await page.route(url + "?**", route => route.fulfill({ json: { ...data, assignments: [first, live] } }));
   await page.goto(`${origin}/?task=${taskId}#assignment-${first.assignmentId}`);
   await page.locator("#collaboration-node-"+live.assignmentId).click();
   const viewport=page.getByRole("region",{name:"任务内容"});
   await expect(viewport).toContainText("状态第1段");
-  await viewport.evaluate(el=>el.scrollTop=el.scrollHeight);
+  await viewport.evaluate(el => {
+    el.scrollTop = el.scrollHeight;
+    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
   await expect.poll(()=>viewport.evaluate(el=>el.scrollTop)).toBeGreaterThan(100);
   revision++;
+  await events.push(liveSnapshot());
   await expect(viewport).toContainText("状态第2段");
   await expect.poll(()=>viewport.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop)).toBeLessThan(9);
-  await viewport.evaluate(el=>el.scrollTop=100);
+  await viewport.evaluate(el => {
+    el.scrollTop = 100;
+    return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
   revision++;
+  await events.push(liveSnapshot());
   await expect(viewport).toContainText("状态第3段");
   await expect.poll(()=>viewport.evaluate(el=>el.scrollTop)).toBe(100);
 });
@@ -242,18 +254,18 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   }));
   const third = branches[2];
   Object.assign(third,{state:"running",result:null,finishedAt:null});
-  let steerPosts=0;
-  await page.route("**/api/bootstrap",async route=>{
-    const response=await route.fetch();
-    await route.fulfill({response,json:{...await response.json(),taskEvents:false}});
-  });
-  await page.route(url+"?**",route=>route.fulfill({json:{...detail,assignments:[source,...branches]}}));
-  await page.route(url+"/status**",route=>route.fulfill({json:{
-    version:detail.version,resumeRevision:detail.resumeRevision,liveAssignments:[{
-      assignmentId:third.assignmentId,revision:1,stage:"running",startedAt:new Date().toISOString(),
-      serverTime:new Date().toISOString(),truncated:false,canSteer:true,parts:[],
+  let steerPosts = 0;
+  const startedAt = new Date().toISOString();
+  await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId: third.assignmentId, revision: 1, stage: "running", startedAt,
+      serverTime: new Date().toISOString(), truncated: false, canSteer: true, parts: [],
     }],
-  }}));
+  }));
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [source, ...branches] } }));
   await page.route(`**/api/assignments/${third.assignmentId}/steer`,route=>{
     steerPosts++;
     return route.fulfill({status:503,json:{error:"中途纠偏结果未知",errorCode:"STEER_OUTCOME_UNKNOWN"}});
@@ -291,22 +303,22 @@ test("单会话提问变化不关闭或重新打开移动协作图，退出后�
   let revision = 1;
   let question = randomUUID();
   const expiresAt = new Date(Date.now() + 120_000).toISOString();
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), taskEvents: false } });
-  });
-  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [assignment] } }));
-  await page.route(url + "/status**", route => route.fulfill({ json: {
-    version: detail.version, resumeRevision: detail.resumeRevision, liveAssignments: [{
+  const liveSnapshot = () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
       assignmentId, revision, startedAt: assignment.startedAt, serverTime: new Date().toISOString(),
       stage: "running", canSteer: true, parts: [], truncated: false,
       elicitations: question ? [{ requestId: question, expiresAt, message: "请核对", fields: [] }] : [],
     }],
-  } }));
+  });
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [assignment] } }));
   const update = async (id: string) => {
     question = id;
     revision++;
-    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await events.push(liveSnapshot());
   };
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${origin}/?task=${taskId}`);
@@ -360,19 +372,19 @@ test("交接链连续展示，跨层选中和独立会话反馈正常更新", as
   let revision = 1;
   let waiting = false;
   const expiresAt = new Date(Date.now() + 120_000).toISOString();
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    await route.fulfill({json: {...await response.json(), taskEvents:false}});
-  });
-  await page.route(url+"?**", route=>route.fulfill({json:{...detail,assignments}}));
-  await page.route(url+"/status**", route=>route.fulfill({json:{
-    version:detail.version, resumeRevision:detail.resumeRevision, liveAssignments:[{
-      assignmentId:unrelated.assignmentId, revision, stage:"running", startedAt:unrelated.startedAt,
-      serverTime:new Date().toISOString(), parts:[], truncated:false,
-      subagents:[{childKey,title:"独立核对 Agent",generation:1,state:waiting?"requires_action":"running"}],
-      elicitations:waiting?[{requestId:questionId,childKey,expiresAt,message:"核对当前进度",fields:[]}]:[],
+  const liveSnapshot = () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{
+      assignmentId: unrelated.assignmentId, revision, stage: "running", startedAt: unrelated.startedAt,
+      serverTime: new Date().toISOString(), parts: [], truncated: false,
+      subagents: [{ childKey, title: "独立核对 Agent", generation: 1, state: waiting ? "requires_action" : "running" }],
+      elicitations: waiting ? [{ requestId: questionId, childKey, expiresAt, message: "核对当前进度", fields: [] }] : [],
     }],
-  }}));
+  });
+  const events = await mockTaskEvents(page, taskId, () => liveSnapshot());
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments } }));
   await page.setViewportSize({width:1440,height:900});
   await page.goto(`${origin}/?task=${taskId}#assignment-${first.assignmentId}`);
   const graph=page.getByRole("complementary",{name:"协作图"});
@@ -406,7 +418,7 @@ test("交接链连续展示，跨层选中和独立会话反馈正常更新", as
   await expect(agent).toContainText("执行中");
   waiting=true;
   revision++;
-  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await events.push(liveSnapshot());
   await expect(liveNode).toContainText("1 项待回答");
   await expect(agent).toContainText("等待操作");
   await selected(last.assignmentId);
@@ -421,7 +433,7 @@ test("交接链连续展示，跨层选中和独立会话反馈正常更新", as
 
   waiting=false;
   revision++;
-  await page.evaluate(()=>window.dispatchEvent(new Event("online")));
+  await events.push(liveSnapshot());
   await expect(liveNode).not.toContainText("待回答");
   await expect(agent).toContainText("执行中");
   await selected(first.assignmentId);

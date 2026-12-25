@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test, projectId, toolId } from "./fixtures.ts";
-import { chooseSessionMode, openPendingNotice, input, createDeliveredTask, addRound, send, pickFork } from "./helpers.ts";
+import { chooseSessionMode, openPendingNotice, input, createDeliveredTask, addRound, mockTaskEvents, send, pickFork } from "./helpers.ts";
 
 test("只读跟看读取空历史、自动追加正文，关闭后释放读取器且保留普通草稿", async ({ page, workstation }) => {
   const { origin } = workstation;
@@ -77,14 +77,12 @@ test("父轮已有正文仍显示子 Agent 审批与独立停止", async ({ page
   });
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
     route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], state: "running" }] } }));
-  let deltas = 0;
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    const known = JSON.parse(new URL(route.request().url()).searchParams.get("liveSubagents") ?? "{}");
-    const entry = known[assignmentId] === live.subagentsRevision ? { ...live, subagents: undefined } : live;
-    if (!entry.subagents) deltas++;
-    await route.fulfill({ response, json: { ...await response.json(), version: detail.version, resumeRevision: detail.resumeRevision, active: true, liveAssignments: [entry] } });
-  });
+  const events = await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [live],
+  }));
   let cancellations = 0;
   await page.route(`**/api/assignments/${assignmentId}/subagents/child-a/cancel`, route => {
     expect(route.request().postDataJSON()).toEqual({ generation: 3 });
@@ -105,7 +103,12 @@ test("父轮已有正文仍显示子 Agent 审批与独立停止", async ({ page
   await card.getByText("子 Agent · 1/1 活跃", { exact: true }).click();
   await expect(card).toContainText("需要用户确认");
   await expect(card).toContainText("部分正文或工具活动已省略");
-  await expect.poll(() => deltas).toBeGreaterThan(0);
+  await events.push({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: true,
+    liveAssignments: [{ ...live, revision: live.revision + 1, serverTime: new Date().toISOString(), subagents: undefined }],
+  });
   await expect(card).toContainText("需要用户确认");
   await card.getByRole("button", { name: "仅本次允许" }).click();
   await card.getByRole("button", { name: "停止此子 Agent 的当前工作" }).click();
@@ -133,13 +136,14 @@ for (const width of [1280, 390]) test(`后台等待显示数量、展开后续�
     activeSessionOccupant: { taskId, assignmentId: first.assignmentId, state: "running", backgroundWaiting: true } };
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
     route.fulfill({ json: { ...detail, assignments: settled
-      ? [{ ...first, processFeedback: { parts: [], subagents: [{ ...live.subagents[0], state: "idle" }], background: { outcome: "timeout", limitMs: 300_000 } } }]
+      ? [{ ...first, processFeedback: { hasProcess: false, subagents: [{ ...live.subagents[0], state: "idle" }], background: { outcome: "timeout", limitMs: 300_000 } } }]
       : [{ ...first, state: "running" }, queued] } }));
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), version: detail.version, resumeRevision: detail.resumeRevision,
-      active: !settled, liveAssignments: settled ? [] : [live] } });
-  });
+  await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: !settled,
+    liveAssignments: settled ? [] : [live],
+  }));
   let stops = 0;
   await page.route(`**/api/assignments/${first.assignmentId}/stop`, route => {
     stops++;
@@ -339,6 +343,7 @@ async function prepareTransfer({ page, request, workstation }: {
     if (beta) target.pathname = target.pathname.replace(`/api/workstations/${targetUuid}/`, `/api/workstations/${workstationUuid}/`);
     const headers = { ...route.request().headers() };
     if (beta && headers["x-windrose-expected-workstation"]) headers["x-windrose-expected-workstation"] = workstationUuid;
+    if (target.pathname.endsWith("/events")) return route.continue({ url: target.href, headers });
     const response = await route.fetch({ url: target.href, headers });
     if (beta && pauseTarget && target.pathname === "/api/bootstrap") await resumeCheck.promise;
     if (beta && ["/api/bootstrap", "/api/overview"].includes(target.pathname)) {

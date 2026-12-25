@@ -94,8 +94,8 @@ async function installProbe(page: Page, taskId: string) {
   }, taskId);
 }
 
-for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["poll", true]] as const) {
-  test(`${transport} ${directTerminal ? "由等待直接进入归档终态" : "并发发布跨会话正文加载、待办与正式交付"}，不抢阅读焦点`, async ({ page, request, workstation }, testInfo) => {
+for (const directTerminal of [false, true] as const) {
+  test(`sse ${directTerminal ? "由等待直接进入归档终态" : "并发发布跨会话正文加载、待办与正式交付"}，不抢阅读焦点`, async ({ page, request, workstation }, testInfo) => {
     const { origin } = workstation;
     const taskId = await createDeliveredTask(origin, request, "流式协作父会话");
     const otherId = await addRound(origin, request, taskId, { toolId: "alternate", instruction: "流式协作接手会话" });
@@ -117,8 +117,6 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
     let bodyReads = 0;
     let phase = "baseline";
     let terminal = false;
-    let pollingFailure = false;
-    let pollingFailures = 0;
     const live = (revision: number, text: string, withActions = false) => ({
       assignmentId: parentId, stage: "running", startedAt, serverTime: new Date().toISOString(),
       revision, partsRevision: revision, subagentsRevision: revision, truncated: false,
@@ -140,17 +138,13 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
     async function publish(name: string, next: typeof snapshot) {
       phase = name;
       snapshot = next;
-      if (transport === "sse") {
-        await page.evaluate(({ snapshot, phase }) => (window as ProbeWindow).streamProbe.publish(snapshot, phase), { snapshot, phase });
-      } else {
-        await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      }
+      await page.evaluate(({ snapshot, phase }) => (window as ProbeWindow).streamProbe.publish(snapshot, phase), { snapshot, phase });
     }
 
     await installProbe(page, taskId);
     await page.route("**/api/bootstrap", async route => {
       const response = await route.fetch();
-      return route.fulfill({ response, json: { ...await response.json(), toolApprovals: true, taskEvents: transport === "sse" } });
+      return route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
     });
     await page.route(url => url.pathname === path, async route => {
       if (new URL(route.request().url()).searchParams.get("view") === "bodies") {
@@ -162,18 +156,10 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
       return route.fulfill({ json: { ...detail, view: "compact", version: snapshot.version, assignments: [
         // Distinct sessions: dispatches without one are read together in the pending group.
         terminal ? { ...parent, conversationKey: "parent", bodiesLoaded: true, result: { ...parent.result, text: finalText },
-          processFeedback: { ...parent.processFeedback, parts: [], subagents: endedChildren } } :
+          processFeedback: { hasProcess: false, subagents: endedChildren } } :
           { ...parent, conversationKey: "parent", bodiesLoaded: true, state: "running", result: null, startedAt, finishedAt: undefined },
         { ...other, conversationKey: "other", bodiesLoaded: false, instruction: undefined, result: { ...other.result, text: undefined } },
       ] } });
-    });
-    await page.route(url => url.pathname === path + "/status", async route => {
-      if (pollingFailure) {
-        pollingFailure = false;
-        pollingFailures++;
-        return route.fulfill({ status: 503, json: { error: "模拟断流" } });
-      }
-      return route.fulfill({ headers: { "x-stream-test-phase": phase }, json: snapshot });
     });
 
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -184,9 +170,10 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
     const parentNode = page.locator(`#collaboration-node-${parentId}`);
     const otherNode = page.locator(`#collaboration-node-${otherId}`);
     const reminder = page.getByLabel("待审批提醒");
-    await page.goto(`${origin}/?task=${taskId}${transport === "poll" ? "&live=poll" : ""}#assignment-${parentId}`);
+    await page.goto(`${origin}/?task=${taskId}#assignment-${parentId}`);
+    await expect.poll(() => page.evaluate(() => (window as ProbeWindow).streamProbe.connections)).toBe(1);
+    await publish("baseline", snapshot);
     await expect(parentCard).toContainText("初始预览");
-    if (transport === "sse") await expect.poll(() => page.evaluate(() => (window as ProbeWindow).streamProbe.connections)).toBe(1);
 
     // 点击前的纯文本发布，等待主会话实际渲染。
     await watch("before-click", `${parentSelector} .message-markdown`, "点击前预览");
@@ -234,14 +221,8 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
     await expect(parentCard.locator(".message-markdown")).toContainText("定位后预览");
 
     // 断开后旧版本的文本和待办不能覆盖当前状态。
-    if (transport === "sse") {
-      await page.evaluate(() => (window as ProbeWindow).streamProbe.close());
-      await expect.poll(() => page.evaluate(() => (window as ProbeWindow).streamProbe.connections), { timeout: 10000 }).toBe(2);
-    } else {
-      pollingFailure = true;
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      await expect.poll(() => pollingFailures).toBe(1);
-    }
+    await page.evaluate(() => (window as ProbeWindow).streamProbe.close());
+    await expect.poll(() => page.evaluate(() => (window as ProbeWindow).streamProbe.connections), { timeout: 10000 }).toBe(2);
     await watch("stale-text", `${parentSelector} .message-markdown`, "迟到的旧预览");
     await publish("late-revision", { ...snapshot, liveAssignments: [live(2, "迟到的旧预览")] });
     // 旧消息只能保留两个尚待核验的身份。断流后可能降级待核对，
@@ -267,7 +248,7 @@ for (const [transport, directTerminal] of [["sse", false], ["poll", false], ["po
     terminal = true;
     await watch("terminal", `${parentSelector} .message-markdown`, finalText);
     const terminalSnapshot = { ...snapshot, version: "stream-version-2", active: false, liveAssignments: [],
-      ...(transport === "sse" ? { terminalAssignments: [{ ...live(7, "子工作已结束"), stage: "succeeded", subagents: endedChildren }] } : {}) };
+      ...(!directTerminal ? { terminalAssignments: [{ ...live(7, "子工作已结束"), stage: "succeeded", subagents: endedChildren }] } : {}) };
     await publish("terminal", terminalSnapshot);
     await expect(parentCard.locator(".message-markdown")).toHaveText(finalText);
     await expect(parentCard.getByText("查看正式原文", { exact: true })).toBeVisible();
@@ -303,13 +284,11 @@ test("同修订号小幅校时后无后续消息，审批操作、协作图和�
   await installProbe(page,taskId);
   await page.route("**/api/bootstrap", async route => {
     const response = await route.fetch();
-    return route.fulfill({response, json:{...await response.json(), toolApprovals:true, taskEvents:true}});
+    return route.fulfill({response, json:{...await response.json(), toolApprovals:true}});
   });
   await page.route(url => url.pathname === path, route => route.fulfill({json:{
     ...detail, assignments:[{...first,state:"running",result:null,finishedAt:undefined},second],
   }}));
-  await page.route(url => url.pathname === path + "/status", route =>
-    route.fulfill({json:{...snapshot,liveAssignments:[]}}));
   await page.setViewportSize({width:1440,height:900});
   await page.goto(`${origin}/?task=${taskId}#assignment-${assignmentId}`);
   const node = page.locator("#collaboration-node-" + assignmentId);

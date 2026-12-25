@@ -144,6 +144,7 @@ export function initializeSchema(db: DatabaseSync) {
       telemetry TEXT,
       delivery_evidence TEXT,
       process_feedback TEXT,
+      process_parts TEXT,
       failure_stage TEXT,
       resume_conflict INTEGER NOT NULL DEFAULT 0
     );
@@ -320,6 +321,38 @@ export function initializeSchema(db: DatabaseSync) {
     if (!metrics.some(column => column.name === "process_feedback")) {
       db.exec("ALTER TABLE assignment_metrics ADD COLUMN process_feedback TEXT");
     }
+    if (!metrics.some(column => column.name === "process_parts")) {
+      db.exec("ALTER TABLE assignment_metrics ADD COLUMN process_parts TEXT");
+    }
+    db.exec(`UPDATE assignment_metrics
+      SET
+        process_parts = json_extract(process_feedback, '$.parts'),
+        process_feedback = json_set(
+          json_remove(process_feedback, '$.parts'),
+          '$.hasProcess',
+          CASE WHEN (
+            coalesce(json_extract(process_feedback, '$.activitiesTruncated'), 0) = 1
+            OR coalesce(json_extract(process_feedback, '$.steersTruncated'), 0) = 1
+            OR EXISTS (
+              SELECT 1 FROM json_each(process_feedback, '$.parts')
+              WHERE json_extract(value, '$.type') <> 'result-text'
+            )
+            OR (
+              coalesce(json_extract(process_feedback, '$.truncated'), 0) = 1
+              AND NOT EXISTS (
+                SELECT 1 FROM json_each(process_feedback, '$.parts')
+                WHERE json_extract(value, '$.type') = 'result-text'
+              )
+            )
+          ) THEN json('true') ELSE json('false') END,
+          '$.partsVersion',
+          coalesce(json_extract(process_feedback, '$.partsVersion'), 'migrated')
+        )
+      WHERE process_parts IS NULL
+        AND process_feedback IS NOT NULL
+        AND json_valid(process_feedback)
+        AND json_type(process_feedback) = 'object'
+        AND json_type(process_feedback, '$.parts') = 'array'`);
     if (!metrics.some(column => column.name === "failure_stage")) {
       db.exec("ALTER TABLE assignment_metrics ADD COLUMN failure_stage TEXT");
     }

@@ -383,14 +383,14 @@ test("保留 ACP 助手消息 ID 和完整正文的 UTF-16 边界", async () => 
   ]);
 });
 
-test("工具活动超出上限后仍报告较早活动的终态", async () => {
+test("超过 64 条工具活动不截断，较早和较晚活动的终态都正常报告", async () => {
   const activities: ToolActivity[] = [];
   let truncations = 0;
   await runTool(fakeTool("many_activities"), {
     ...options, onActivity: activity => activities.push(activity), onActivitiesTruncated: () => { truncations++; },
   });
-  assert.equal(truncations, 1);
-  assert.equal(new Set(activities.map(activity => activity.id)).size, 64);
+  assert.equal(truncations, 0);
+  assert.ok(new Set(activities.map(activity => activity.id)).size > 64);
   assert.deepEqual(activities.filter(activity => activity.id === "first").map(activity => activity.status),
     ["in_progress", "completed"]);
 });
@@ -416,7 +416,7 @@ function editFixtureTool(interrupt: boolean) {
       for (const event of fixture.updates.slice(0, interrupt ? 3 : undefined)) {
         await update(event);
         if (event.sessionUpdate === "tool_call") {
-          await update({sessionUpdate:"tool_call_update",toolCallId:event.toolCallId,title:"UNSAFE_TITLE"});
+          await update({sessionUpdate:"tool_call_update",toolCallId:event.toolCallId,title:"updated\u202Etitle"});
         }
         if (event.status === "completed") {
           await update({sessionUpdate:"tool_call_update",toolCallId:event.toolCallId,status:"in_progress"});
@@ -433,7 +433,7 @@ function editFixtureTool(interrupt: boolean) {
   return { acpVersion: 1 as const, command: process.execPath, args: ["--input-type=module", "-e", script] };
 }
 
-test("用真实 Codex ACP 样本报告无正文期间的工具活动与部分状态更新", async () => {
+test("用真实 Codex ACP 样本报告无正文期间的工具活动、标题规范化与部分状态更新", async () => {
   const activity: ToolActivity[] = [];
   const order: string[] = [];
   const result = await runTool(editFixtureTool(false), {
@@ -443,21 +443,28 @@ test("用真实 Codex ACP 样本报告无正文期间的工具活动与部分状
   });
   assert.equal(result.text, "FIXTURE_DONE");
   assert.equal(result.diffCandidates, undefined);
-  assert.deepEqual(order, ["in_progress", "completed", "in_progress", "completed", "in_progress", "completed", "FIXTURE_DONE"]);
+  assert.deepEqual(order, [
+    "in_progress", "in_progress", "completed",
+    "in_progress", "in_progress", "completed",
+    "in_progress", "in_progress", "completed",
+    "FIXTURE_DONE",
+  ]);
   assert.deepEqual(activity.map(({ kind, status, at }) => {
     assert.ok(Number.isFinite(Date.parse(at)));
     return { kind, status };
   }), [
-    { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
-    { kind: "edit", status: "in_progress" }, { kind: "edit", status: "completed" },
-    { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
+    { kind: "read", status: "in_progress" }, { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
+    { kind: "edit", status: "in_progress" }, { kind: "edit", status: "in_progress" }, { kind: "edit", status: "completed" },
+    { kind: "read", status: "in_progress" }, { kind: "read", status: "in_progress" }, { kind: "read", status: "completed" },
   ]);
+  assert.equal(activity[1].title, "updated title");
+  assert.equal(activity[2].title, "updated title");
   for (const event of activity) {
-    assert.deepEqual(Object.keys(event).sort(), ["at", "id", "kind", "status"]);
+    assert.deepEqual(Object.keys(event).sort(), ["at", "id", "kind", "status", "title"]);
     assert.ok(event.id);
   }
-  assert.equal(activity[0].id, activity[1].id);
-  assert.notEqual(activity[0].id, activity[2].id);
+  assert.equal(activity[0].id, activity[2].id);
+  assert.notEqual(activity[0].id, activity[3].id);
 });
 
 test("Codex 同意采集后，完成编辑的差异片段随成功派发返回", async () => {
@@ -474,7 +481,7 @@ test("工具上报活动后中断仍需核对，记录执行阶段且不发布�
     ...options, onActivity: event => activity.push(event), onVisibleText: () => assert.fail("工具未返回正文"),
   }), { stage: "running", requiresCheck: true });
   assert.deepEqual(activity.map(event => [event.kind, event.status]), [
-    ["read", "in_progress"], ["read", "completed"], ["edit", "in_progress"],
+    ["read", "in_progress"], ["read", "in_progress"], ["read", "completed"], ["edit", "in_progress"], ["edit", "in_progress"],
   ]);
 });
 

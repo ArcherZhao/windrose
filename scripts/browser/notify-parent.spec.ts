@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask } from "./helpers.ts";
+import { createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 for (const acpVersion of [1, 2]) {
   test(`ACP v${acpVersion} 子工作取消后仅手动通知父会话，同一代次禁止重复送达`, async ({ page, request, workstation }) => {
@@ -18,18 +18,21 @@ for (const acpVersion of [1, 2]) {
     };
     await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
       route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], state: "running" }] } }));
-    await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-      const response = await route.fetch();
-      await route.fulfill({ response, json: { ...await response.json(), version: detail.version,
-        resumeRevision: detail.resumeRevision, active: true, liveAssignments: [live] } });
-    });
-    await page.route(`**/api/assignments/${assignmentId}/subagents/child-a/cancel`, route => {
+    const events = await mockTaskEvents(page, taskId, () => ({
+      version: detail.version,
+      resumeRevision: detail.resumeRevision,
+      active: true,
+      liveAssignments: [live],
+    }));
+    await page.route(`**/api/assignments/${assignmentId}/subagents/child-a/cancel`, async route => {
       child.state = "idle";
       child.stopReason = "cancelled";
       child.canNotifyParent = true;
       child.cancelSupported = false;
       live.revision++;
-      return route.fulfill({ status: 202, json: { assignmentId } });
+      live.serverTime = new Date().toISOString();
+      await route.fulfill({ status: 202, json: { assignmentId } });
+      await events.push({ version: detail.version, resumeRevision: detail.resumeRevision, active: true, liveAssignments: [live] });
     });
     const responseGate = Promise.withResolvers<void>();
     let notifications = 0;
@@ -40,11 +43,15 @@ for (const acpVersion of [1, 2]) {
       notifications++;
       child.parentNotification = "sending";
       live.revision++;
+      live.serverTime = new Date().toISOString();
+      await events.push({ version: detail.version, resumeRevision: detail.resumeRevision, active: true, liveAssignments: [live] });
       await responseGate.promise;
       child.parentNotification = "injected";
       child.canNotifyParent = false;
       live.revision++;
-      return route.fulfill({ json: { outcome: "injected" } });
+      live.serverTime = new Date().toISOString();
+      await route.fulfill({ json: { outcome: "injected" } });
+      await events.push({ version: detail.version, resumeRevision: detail.resumeRevision, active: true, liveAssignments: [live] });
     });
     await page.setViewportSize({ width: 390, height: 780 });
     await page.goto(`${origin}/?task=${taskId}`);
@@ -85,25 +92,30 @@ test("仅在服务端重新允许时手动重试失败，未知结果与历史�
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
     route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0],
       state: executionActive ? "running" : "succeeded",
-      processFeedback: { subagents: [child], parts: [] },
+      processFeedback: { hasProcess: false, subagents: [child] },
     }] } }));
-  await page.route(url => url.pathname === `/api/tasks/${taskId}/status`, async route => {
-    const response = await route.fetch();
-    await route.fulfill({ response, json: { ...await response.json(), version: detail.version,
-      resumeRevision: detail.resumeRevision, active: executionActive, liveAssignments: executionActive ? [live] : [] } });
-  });
+  const events = await mockTaskEvents(page, taskId, () => ({
+    version: detail.version,
+    resumeRevision: detail.resumeRevision,
+    active: executionActive,
+    liveAssignments: executionActive ? [live] : [],
+  }));
   const keys: string[] = [];
-  await page.route(`**/api/assignments/${assignmentId}/subagents/child-a/notify-parent`, route => {
+  await page.route(`**/api/assignments/${assignmentId}/subagents/child-a/notify-parent`, async route => {
     keys.push(route.request().headers()["idempotency-key"]);
     expect(route.request().postDataJSON()).toEqual({ generation: 3 });
     child.canNotifyParent = false;
     live.revision++;
+    live.serverTime = new Date().toISOString();
     if (keys.length === 1) {
       child.parentNotification = "failed";
-      return route.fulfill({ json: { outcome: "failed" } });
+      await route.fulfill({ json: { outcome: "failed" } });
+      await events.push({ version: detail.version, resumeRevision: detail.resumeRevision, active: executionActive, liveAssignments: [live] });
+      return;
     }
     child.parentNotification = "unknown";
-    return route.abort("connectionreset");
+    await route.abort("connectionreset");
+    await events.push({ version: detail.version, resumeRevision: detail.resumeRevision, active: executionActive, liveAssignments: [live] });
   });
   const card = page.locator(`#assignment-${assignmentId}`);
   const notify = card.getByRole("button", { name: "通知父会话", exact: true });
