@@ -537,11 +537,15 @@ test("持续开页保留千轮反馈，纯文本更新只比较执行中的派�
 
 test("来源落在其他任务时显示为跨任务链接，不算来源不可定位", () => {
   const p = projection([
-    e("h", "a", "1", { sourceResultId: "res-moved", sourceTaskId: "other", sourceTaskTitle: "任务 Y" }),
-    e("f", "a", "2", { forkFromAssignmentId: "moved", forkCursorId: "c", sourceTaskId: "other", sourceTaskTitle: "任务 Y" }),
+    e("h", "a", "1", { sourceResultId: "res-moved", sourceTasks: { handoff: { taskId: "other", title: "任务 Y" } } }),
+    e("f", "a", "2", { forkFromAssignmentId: "moved", forkCursorId: "c", sourceTasks: { fork: { taskId: "other", title: "任务 Y" } } }),
+    e("both", "a", "4", { sourceResultId: "res-p", revisionOfReviewId: "review-q",
+      sourceTasks: { handoff: { taskId: "p", title: "任务 P" }, revision: { taskId: "q", title: "任务 Q" } } }),
     e("lost", "a", "3", { sourceResultId: "res-gone" }),
   ]);
   assert.deepEqual(p.external.get("h"), [{ kind: "handoff", anchor: "result-res-moved", taskId: "other", title: "任务 Y" }]);
   assert.deepEqual(p.external.get("f"), [{ kind: "fork", anchor: "assignment-moved", taskId: "other", title: "任务 Y" }]);
+  assert.deepEqual(p.external.get("both"), [{ kind: "handoff", anchor: "result-res-p", taskId: "p", title: "任务 P" },
+    { kind: "revision", anchor: "assignment-review-q", taskId: "q", title: "任务 Q" }]);
   assert.deepEqual([...p.missing], ["lost"]);
 });

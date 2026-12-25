@@ -264,9 +264,8 @@ test("定点分叉可以写入新任务或已有任务，记忆截止与同任�
     assert.equal(store.task(created.taskId).objective, `分叉 ${cursorId}`);
     const item = store.taskDetail(created.taskId).assignments.find(entry => entry.assignmentId === created.assignmentId)!;
     assert.equal(item.forkDeliveredFromAssignmentId, t2.assignmentId);
-    assert.equal(item.sourceTaskId, t1.taskId);
-    assert.equal(item.sourceTaskTitle, "第一轮");
-    assert.equal(store.taskDetail(t1.taskId).assignments.find(entry => entry.assignmentId === same.assignmentId)?.sourceTaskId,
+    assert.deepEqual(item.sourceTasks, { fork: { taskId: t1.taskId, title: "第一轮" } });
+    assert.equal(store.taskDetail(t1.taskId).assignments.find(entry => entry.assignmentId === same.assignmentId)?.sourceTasks,
       undefined);
   }
   assert.deepEqual(fork("b-start").history?.map(item => item.included[0].id), ["A"]);
@@ -323,10 +322,24 @@ test("分叉父会话移走后，分叉子会话仍可在原任务补查历史�
   const moved = store.moveSessions(t1.taskId, [JSON.stringify(["codex", "parent"])], { new: {} }, store.resumeVersion(t1.taskId));
   const child = store.taskDetail(t1.taskId, access, access).assignments[0];
   assert.equal(child.assignmentId, forked.assignmentId);
-  assert.equal(child.sourceTaskId, moved.targetTaskId);
+  assert.equal(child.sourceTasks?.fork?.taskId, moved.targetTaskId);
   assert.equal(store.assignmentTaskId(forked.assignmentId), t1.taskId);
   store.revokeSessionCursor(t1.taskId, "codex", "branch", { scope }, "f-end");
   assert.deepEqual(store.taskDetail(t1.taskId, access, access).assignments[0].forkPoints?.map(item => item.canFork), [false]);
   store.reconcileForkHistory(t1.taskId, "codex", "branch", { scope }, [], true);
   assert.deepEqual(store.taskDetail(t1.taskId, access, access).assignments[0].forkPoints, []);
+});
+
+test("移走被交接的会话后，交接派发按引用种类报告来源任务", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const s = twoSessions(store);
+  const resultId = store.taskDetail(s.taskId).assignments.find(item => item.assignmentId === s.a2)!.result!.resultId;
+  const handoff = store.enqueue(s.taskId, "codex", "交接 A 的答复", resultId);
+  store.claim();
+  store.succeed(handoff.assignmentId, "交接答复", { id: "c", scope });
+  const moved = store.moveSessions(s.taskId, [s.keyA], { new: { title: "A 的新家" } }, store.resumeVersion(s.taskId));
+  const item = store.taskDetail(s.taskId).assignments.find(entry => entry.assignmentId === handoff.assignmentId)!;
+  assert.deepEqual(item.sourceTasks, { handoff: { taskId: moved.targetTaskId, title: "A 的新家" } });
+  assert.equal(store.taskDetail(s.taskId).assignments.find(entry => entry.assignmentId === s.b1)!.sourceTasks, undefined);
 });

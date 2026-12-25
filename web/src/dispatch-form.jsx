@@ -341,7 +341,7 @@ export function DispatchForm({
   projects, tools, assistantConflict, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
   continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
   taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment, onExistingSessionTarget,
-  forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget,
+  forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget, movedSessions,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, canFollowSession, queueSnapshotAt,
@@ -647,6 +647,12 @@ export function DispatchForm({
     onExistingSessionTarget?.(choiceKey, verifiedExistingKey);
     return () => onExistingSessionTarget?.(choiceKey, null);
   }, [onExistingSessionTarget, choiceKey, verifiedExistingKey]);
+  // A session picked from the list that has since moved to another task is no longer a target here.
+  useLayoutEffect(() => {
+    if (sessionMode === "existing" && sessionId && toolId && movedSessions?.has(JSON.stringify([toolId, sessionId]))) {
+      chooseSession({ sessionMode: defaultSessionMode, sessionId: "" });
+    }
+  }, [movedSessions]);
   const sessionSelectionBlocked = pickingSession && !verifiedSessionId && projectAvailable && toolAvailable;
   const sessionMenuOpen = showSessionMenu && activeOverlay === "session-menu";
   const sessionTarget = describeSessionTarget();

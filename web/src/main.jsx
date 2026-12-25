@@ -32,6 +32,7 @@ import { chooseWorkstationLink, documentUrl, followLink, GatewayLogout, historyF
   newTaskKeyshortcuts, overviewLink, PendingShortcutLinks, taskDisplayTitle, uuidPattern, WorkstationPicker,
   SidebarFilterProvider, SidebarTaskFilter, workstationUnavailable, workspaceView } from "./workspace-navigation.jsx";
 import { WorkstationPage } from "./workstation-page.jsx";
+import { mergeRequestLink } from "./session-move.js";
 import { WorkspaceNotice } from "./workspace-notice.jsx";
 import { parseApprovalLink } from "./approval-link.js";
 
@@ -637,10 +638,16 @@ export function Workspace() {
     return receipt;
   });
 
+  const onOverviewMerge = useCommittedCallback((workstation, item) => {
+    const entry = workstations.find(candidate => candidate.key === workstation.key);
+    if (entry) switchTo(entry, mergeRequestLink(entry.workstation.taskLink(item.taskId), location.href));
+  });
+
   const overviewTaskMenu = useMemo(() => ({
-    remove: onOverviewDelete, rename: onOverviewRename,
+    remove: onOverviewDelete, rename: onOverviewRename, merge: onOverviewMerge,
     canRename: key => lifecycleSnapshot(key)?.capabilities?.taskTitleEditing === true,
-  }), [onOverviewDelete, onOverviewRename, lifecycleSnapshot]);
+    canMerge: key => lifecycleSnapshot(key)?.capabilities?.sessionMove === true,
+  }), [onOverviewDelete, onOverviewRename, onOverviewMerge, lifecycleSnapshot]);
 
   function openOverview() {
     if (localEntry) switchTo(localEntry, overviewLink);

@@ -419,8 +419,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
             {item.finishedAt && <Timestamp label="结束于" value={item.finishedAt} />}
             {Number.isFinite(elapsed) && elapsed >= 0 && <span>总耗时 {executionDuration(elapsed)}</span>}
             {forkSource ? <span>分叉来源 <a href={`#assignment-${forkSource.item.assignmentId}`}>{forkSource.label}</a></span>
-              : item.sourceTaskId && forkId && taskHref && <span>分叉来源 <a href={taskHref(item.sourceTaskId, `assignment-${forkId}`)}
-                onClick={event => onOpenTask?.(event, item.sourceTaskId, `assignment-${forkId}`)}>任务「{item.sourceTaskTitle || "其他任务"}」 · 查看</a></span>}
+              : item.sourceTasks?.fork && forkId && taskHref && <span>分叉来源 <a href={taskHref(item.sourceTasks.fork.taskId, `assignment-${forkId}`)}
+                onClick={event => onOpenTask?.(event, item.sourceTasks.fork.taskId, `assignment-${forkId}`)}>任务「{item.sourceTasks.fork.title || "其他任务"}」 · 查看</a></span>}
             {item.resumed && <span>续聊来源 {resumeSource
               ? <a href={`#assignment-${resumeSource.item.assignmentId}`}>{resumeSource.label}</a> : "接续已有会话"}</span>}
             {(item.modelId || item.reasoningEffort || item.timeoutMs || requestedOptions.length>0) &&

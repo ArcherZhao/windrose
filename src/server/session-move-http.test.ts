@@ -169,7 +169,7 @@ test("定点分叉接口可以写入其他任务，恢复型分叉和普通派�
   assert.notEqual(forked.taskId, created.taskId);
   const target = await settled(service, forked.taskId, 1);
   assert.equal(target.title, "分叉任务");
-  assert.equal(target.assignments[0].sourceTaskId, created.taskId);
+  assert.equal(target.assignments[0].sourceTasks.fork.taskId, created.taskId);
   assert.equal(target.assignments[0].forkDeliveredFromAssignmentId, created.assignmentId);
   assert.equal((await detail(service, created.taskId)).assignments.length, 1);
   const replay = await service.request(path, { ...fork, target: { new: { title: "分叉任务" } } }, "fork-new");
@@ -181,7 +181,7 @@ test("定点分叉接口可以写入其他任务，恢复型分叉和普通派�
   assert.equal(toExisting.status, 201);
   assert.equal((await toExisting.json()).taskId, other.taskId);
   const joined = await settled(service, other.taskId, 2);
-  assert.equal(joined.assignments[1].sourceTaskId, created.taskId);
+  assert.equal(joined.assignments[1].sourceTasks.fork.taskId, created.taskId);
 
   const { cursorId: _cursorId, ...recovery } = fork;
   const rejected = await service.request(path, { ...recovery, target: { new: {} } }, "fork-recovery");

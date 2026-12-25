@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Page } from "@playwright/test";
 import { test, toolId } from "./fixtures.ts";
-import { addRound, createDeliveredTask, input, pickFork, taskAssignments } from "./helpers.ts";
+import { addRound, chooseSessionMode, createDeliveredTask, input, pickFork, sessionToolbar, taskAssignments } from "./helpers.ts";
 
 const tabs = (page: Page) => page.getByRole("tablist", { name: "任务会话" });
 const tab = (page: Page, name: string) => tabs(page).getByRole("tab", { name: new RegExp(`^${name} ·`) });
@@ -309,4 +309,91 @@ test("移走分叉所在的会话后回到分叉前的发送目标，分叉草�
   await expect(page.locator("#dispatch .source", { hasText: "交接结果" })).toBeVisible();
   await expect(input(page)).toHaveText(/^原来的任务草稿\s*分叉里写的草稿$/);
   expect((await taskAssignments(origin, request, targetId)).map((item: { assignmentId: string }) => item.assignmentId)).toContain(second);
+});
+
+test("在会话菜单手动选中的已有会话被移走后，发送目标回到默认且草稿保留", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, second } = await twoSessionTask(origin, request);
+  const moving = (await taskAssignments(origin, request, taskId)).find((item: { assignmentId: string }) => item.assignmentId === second);
+  const staying = (await taskAssignments(origin, request, taskId))[0];
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId: staying.sessionId, title: "留下的会话" }, { sessionId: moving.sessionId, title: "要移走的会话" }],
+  } }));
+  await page.goto(`${origin}/?task=${taskId}`);
+  await input(page).fill("手动选会话后的草稿");
+  await chooseSessionMode(page, "existing");
+  await page.getByRole("combobox", { name: "已有会话", exact: true }).selectOption(moving.sessionId);
+  await page.keyboard.press("Escape");
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "existing");
+
+  await tab(page, "会话 2").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "移到任务…" }).click();
+  await chooseTarget(page, "目标任务 B");
+  await moveDialog(page).getByRole("button", { name: "移动", exact: true }).click();
+  await expect(notice(page, "已移到任务「目标任务 B」")).toBeVisible();
+  await expect(sessionToolbar(page)).toHaveAttribute("data-session-mode", "recent");
+  await expect(input(page)).toHaveText("手动选会话后的草稿");
+});
+
+test("别处移走发送目标所在的会话，刷新详情后同样重置", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, targetId, second } = await twoSessionTask(origin, request);
+  await page.goto(`${origin}/?task=${taskId}`);
+  await input(page).fill("另一个标签页移走后的草稿");
+  await tab(page, "会话 2").click();
+  await page.locator(`#assignment-${second}`).getByRole("button", { name: "用此结果交接" }).click();
+  await expect(page.locator("#dispatch .source", { hasText: "交接结果" })).toBeVisible();
+  const moving = (await taskAssignments(origin, request, taskId)).find((item: { assignmentId: string }) => item.assignmentId === second);
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const target = await (await request.get(`${origin}/api/tasks/${targetId}`)).json();
+  const moved = await request.post(`${origin}/api/tasks/${taskId}/sessions/move`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { sessionKeys: [moving.conversationKey], target: { taskId: targetId, expectedTaskVersion: target.resumeVersion },
+      expectedTaskVersion: detail.resumeVersion },
+  });
+  expect(moved.status()).toBe(200);
+  await expect(page.locator(`#assignment-${second}`)).toHaveCount(0, { timeout: 15_000 });
+  await expect(page.locator("#dispatch .source", { hasText: "交接结果" })).toHaveCount(0);
+  await expect(page.locator("#dispatch")).not.toContainText("原分叉来源暂不可用");
+  await expect(input(page)).toHaveText("另一个标签页移走后的草稿");
+});
+
+test("概览侧栏的任务行也能并入任务，打开该任务后用同一个对话框", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const sourceId = await createDeliveredTask(origin, request, "概览并入来源内容");
+  await rename(origin, request, sourceId, "概览并入来源");
+  const targetId = await createDeliveredTask(origin, request, "概览并入目标内容");
+  await rename(origin, request, targetId, "概览并入目标");
+  await page.goto(origin);
+  const row = page.getByRole("complementary", { name: "任务侧栏" }).locator(".task-list-row").filter({ hasText: "概览并入来源" });
+  await row.locator("a").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "并入任务…" }).click();
+  await expect(page).toHaveURL(new RegExp(`task=${sourceId}`));
+  await expect(page).not.toHaveURL(/merge=/);
+  const dialog = moveDialog(page);
+  await expect(dialog.getByRole("heading", { name: "将「概览并入来源」并入任务" })).toBeVisible();
+  await chooseTarget(page, "概览并入目标");
+  await dialog.getByRole("button", { name: "并入", exact: true }).click();
+  await expect(notice(page, "已并入任务「概览并入目标」")).toBeVisible();
+  await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${sourceId}`)).json()).lifecycle).toBe("archived");
+  expect(await taskAssignments(origin, request, targetId)).toHaveLength(2);
+});
+
+test("一个派发引用两个其他任务时，协作图列出两个来源任务并各自链接", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 引用两处来源");
+  await addRound(origin, request, taskId, { instruction: "验证默认续聊 另一个会话" });
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const [first, item] = detail.assignments;
+  const sourceTasks = { handoff: { taskId: "task-p", title: "任务甲" }, revision: { taskId: "task-q", title: "任务乙" } };
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
+    route.fulfill({ json: { ...detail, assignments: [first, { ...item, sourceResultId: "result-elsewhere", revisionOfReviewId: "review-elsewhere", sourceTasks }] } }));
+  await page.goto(`${origin}/?task=${taskId}#assignment-${item.assignmentId}`);
+  await expect(page.locator(`#collaboration-node-${item.assignmentId}`)).toContainText("来自任务「任务甲」、「任务乙」");
+  const card = page.locator(`#assignment-${item.assignmentId}`);
+  const handoff = card.locator(".collaboration-source-row", { hasText: "交接来源" }).getByRole("link", { name: "任务「任务甲」 · 查看" });
+  await expect(handoff).toHaveAttribute("href", /task=task-p#result-result-elsewhere/);
+  const revision = card.locator(".collaboration-source-row", { hasText: "审稿来源" }).getByRole("link", { name: "任务「任务乙」 · 查看" });
+  await expect(revision).toHaveAttribute("href", /task=task-q#assignment-review-elsewhere/);
+  await expect(card).not.toContainText("来源不可定位");
 });

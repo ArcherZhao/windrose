@@ -128,7 +128,7 @@ const RailPoint = memo(function RailPoint({ entry, projection, selected, actionL
       {item.review?.parsedVerdict && <small>{verdictLabels[item.review.parsedVerdict] ?? item.review.parsedVerdict}</small>}
       {relationship && <small className={relationship.kind !== "revision" ? "sr-only" : undefined}><RelationCaption projection={projection} edge={relationship}/></small>}
       {projection.missing.has(id) && <small>来源不可定位</small>}
-      {projection.external.get(id) && <small>来自任务「{projection.external.get(id)[0].title || "其他任务"}」</small>}
+      {projection.external.get(id) && <small>来自{externalTaskTitles(projection.external.get(id))}</small>}
       {item.hasExternalHandoff && <small>跨机交接</small>}
     </button>
     {relations.map(edge => <div className="collaboration-edge-source" key={edge.kind+edge.sourceId}>
@@ -263,6 +263,12 @@ function BranchList({ projection, item, onNavigate, feedbackStore, taskId, draft
       aria-expanded={expanded} onClick={() => setState({ ...state, expanded: !expanded })}>{expanded ? "收起协作" : `另有 ${other} 条协作`}</button>}
     <DraftState draft={draftReviewId === item.assignmentId} pending={pendingReviewIds?.has(item.assignmentId)}/>
   </div>;
+}
+
+// Every other task a turn draws from, once each: 「任务 Y」、「任务 Z」.
+function externalTaskTitles(sources) {
+  const titles = new Map(sources.map(source => [source.taskId, source.title || "其他任务"]));
+  return `任务${[...titles.values()].map(title => `「${title}」`).join("、")}`;
 }
 
 const externalLabels = { fork: "分叉来源", handoff: "交接来源", revision: "审稿来源" };

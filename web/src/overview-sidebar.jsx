@@ -27,7 +27,8 @@ function OverviewSidebarRow({
   </TaskListRow>;
 }
 
-// Rename and delete for an overview row or card; both need the workstation's identity.
+// Rename, merge and delete for an overview row or card; they need the workstation's identity.
+// Merging opens the task on its workstation, where the merge dialog does the rest.
 export function overviewRowMenu({ workstation, item, statusPending, taskTitle, archiveUuid, archiveBusy, taskMenu, newTask }) {
   if (!taskMenu) return newTask ? { newTask } : undefined;
   const blocked = !statusPending && item.canArchive === false;
@@ -37,6 +38,8 @@ export function overviewRowMenu({ workstation, item, statusPending, taskTitle, a
       title: taskTitle, savedTitle: item.title ?? null, disabled: archiveBusy,
       save: (title, expectedTitle) => taskMenu.rename(workstation, item, archiveUuid, title, expectedTitle),
     } : undefined,
+    merge: archiveUuid && !statusPending && !item.pinnedSummaryStale && taskMenu.canMerge?.(workstation.key)
+      ? { disabled: archiveBusy, run: () => taskMenu.merge(workstation, item) } : undefined,
     remove: archiveUuid ? { blocked, disabled: archiveBusy || blocked, run: () => taskMenu.remove(workstation, item, archiveUuid) } : undefined,
   };
 }
