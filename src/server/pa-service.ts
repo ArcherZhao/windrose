@@ -11,11 +11,6 @@ import { text } from "./request-input.ts";
 
 type Row = Record<string, any>;
 
-/** Version pinned for an earlier conversation event that enters later context. */
-export function chatVersion(row: Row) {
-  return digest([row.id, row.scope, row.type, row.text, row.data, row.decision]);
-}
-
 /** Four user-facing phases. Raw states stay available for detail views. */
 export function linkPhase(link: Row) {
   if (link.active === 0 || link.active === false || link.stopped === true) return "stopped";
@@ -478,10 +473,18 @@ export class PersonalAgent extends PaDispatch {
       // Clears only the text of messages outside any mandate. No grant is
       // revoked, so mandates created from the chat keep running; anything that
       // quoted a cleared message just finds it unavailable (plan §5.0).
-      // Messages PA is still handling are left alone.
+      // Messages PA is still handling are left alone, and so are messages a
+      // pending message quotes or an unconfirmed draft cites as evidence, so
+      // clearing never breaks work in progress.
       const cleared = this.run(`UPDATE pa_events SET text='',data='{}',status='revoked',lease=NULL,sourceKey=NULL
-        WHERE mandateId IS NULL AND status NOT IN ('pending','running','revoked')`).changes;
-      return { cleared: Number(cleared) };
+        WHERE mandateId IS NULL AND status NOT IN ('pending','running','revoked')
+        AND NOT EXISTS (SELECT 1 FROM pa_events i WHERE i.status IN ('pending','running')
+          AND json_extract(i.data,'$.referenceInputId')=pa_events.id)
+        AND NOT EXISTS (SELECT 1 FROM pa_actions a, json_each(a.evidence) j WHERE a.status IN ('pending','conflict')
+          AND json_extract(j.value,'$.reference') LIKE 'summary:' || pa_events.id || ':%')`).changes;
+      const kept = this.get(`SELECT count(*) AS n FROM pa_events WHERE mandateId IS NULL
+        AND status NOT IN ('pending','running','revoked')`)!.n;
+      return { cleared: Number(cleared), kept: Number(kept) };
     }
     if (operation === "inputs") {
       check(this.info().ready, "模型未配置", 400);
@@ -613,6 +616,8 @@ export class PersonalAgent extends PaDispatch {
       `SELECT e.* FROM pa_events e LEFT JOIN pa_mandates m ON m.id=e.mandateId
       WHERE e.status='pending' AND (e.mandateId IS NULL OR (m.status='active' AND m.scope=e.scope))
       AND (e.type='input' OR ?=1) AND NOT EXISTS (SELECT 1 FROM pa_events r WHERE r.scope=e.scope AND r.status='running')
+      -- The free conversation is one thread: answer its messages in order.
+      AND NOT (e.mandateId IS NULL AND EXISTS (SELECT 1 FROM pa_events r WHERE r.mandateId IS NULL AND r.status='running'))
       ORDER BY e.type='notice',e.rowid LIMIT 1`,
       Number(background),
     );

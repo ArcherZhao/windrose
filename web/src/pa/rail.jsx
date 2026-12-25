@@ -199,7 +199,7 @@ function MandateDetail({ mandate, data, client, taskHref, onFollowTask, write, o
     <AddExisting key={mandate.revision} {...{ mandate, client, write, disabled }} />
     {grantEvent && <details className="pa-danger">
       <summary>撤回授权并清除正文</summary>
-      <p>清除本委托的 PA 对话正文，并撤回同一授权下的引用。原任务和已保存的记忆保留。已发送给模型的内容无法收回，执行中的任务不会停止。</p>
+      <p>清除本委托的 PA 对话正文，并撤回同一授权下的引用。已被转述到闲聊里的内容不会随之清除。原任务和已保存的记忆保留。已发送给模型的内容无法收回，执行中的任务不会停止。</p>
       <button type="button" disabled={disabled} onClick={() => void write(`/api/pa/grants/${encodeURIComponent(grantEvent.grantId)}/revoke`,
         { version: grantEvent.grantVersion })}>确认撤回</button>
     </details>}

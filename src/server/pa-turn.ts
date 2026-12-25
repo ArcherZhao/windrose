@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { runPaTurn } from "../pa/runtime.ts";
 import { boundPaToolResult, buildPaInput, jsonBytes } from "../pa/context.ts";
-import { chatVersion, type PersonalAgent } from "./pa-service.ts";
+import type { PersonalAgent } from "./pa-service.ts";
 import { check, digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
 import { delivery, resultPage } from "./pa-results.ts";
@@ -730,7 +730,9 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
   const context = writeTransaction(pa.db, () => {
     guard();
     const targetList = targets();
-    remember("targets", digest(targetList), () => digest(targets()));
+    // Not re-checked: narrowing the scope mid-turn must not fail the turn.
+    // Every read still goes through the live targets() and projectAllowed().
+    remember("targets", digest(targetList), undefined);
     const tools = notice || mode === "question" ? [] : pa.tools();
     if (tools.length) remember("tools", digest(tools), () => digest(pa.tools()));
     const result: Row = { mode, targets: targetList, tools };
@@ -814,11 +816,12 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
         }
       }
     }
-    // Read at claim time, so a message sent while PA was still answering the
-    // previous one sees that exchange once it is done.
+    // Read at claim time. Unbound inputs are claimed one at a time (see
+    // claim()), so a message sent while PA was still answering the previous
+    // one is claimed after that answer and sees it.
     const chatHistory: unknown[] = mandate || notice || data.retestTarget ? [] : pa.all(
       `SELECT id FROM pa_events WHERE mandateId IS NULL AND type IN ('input','answer') AND status='done'
-        AND rowid<(SELECT rowid FROM pa_events WHERE id=?) ORDER BY rowid DESC LIMIT 20`, e.id,
+        AND id<>? ORDER BY rowid DESC LIMIT 20`, e.id,
     ).reverse().map(row => row.id);
     if (chatHistory.length) {
       // Earlier unbound exchanges of the single conversation, as context only.
@@ -843,14 +846,8 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
         bytes += size;
         kept.unshift(row);
       }
-      for (const row of kept) {
-        // A revocation during this claim still stops it, without a stored dependency.
-        watched.set("chat-history:" + row.id, { version: chatVersion(row), current: () => {
-          const current = pa.get("SELECT * FROM pa_events WHERE id=?", row.id);
-          check(usable(current), "PA 对话历史已失效");
-          return chatVersion(current!);
-        } });
-      }
+      // Context only: not watched, so clearing or revoking an earlier message
+      // never fails the turn that is already using it.
       if (kept.length) result.conversation = kept.map(row => ({ type: row.type, text: row.text, createdAt: row.createdAt }));
       if (kept.length < rows.length) result.earlierConversationOmitted = rows.length - kept.length;
     }

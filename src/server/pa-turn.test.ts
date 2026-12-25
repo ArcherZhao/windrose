@@ -1648,6 +1648,40 @@ test("清除闲聊只清空未归属委托的消息正文，由闲聊创建的�
   assert.equal(view.actions!.filter(a => a.status === "pending").length, 1);
 });
 
+test("闲聊消息按顺序领取，连续发送时后一条看到前一条的答复", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "FIRST_ANSWER" : "好的");
+  f.submit("question", { text: "FIRST_TOPIC", projectIds: [], allowTasks: false });
+  f.submit("question", { text: "接着刚才的", projectIds: [], allowTasks: false });
+  const first = f.claim();
+  assert.equal(writeTransaction(f.pa.db, () => f.pa.claim(true)), undefined);
+  await f.run(first);
+  await f.run();
+  const context = JSON.parse(f.requests[1].messages.at(-1).content[0].text).authorizedContext;
+  assert.deepEqual(context.conversation.map((item: any) => item.text), ["FIRST_TOPIC", "FIRST_ANSWER"]);
+});
+
+test("回答进行中清除闲聊不会让这次回答失败；被未确认草稿引用的答复暂时保留", async t => {
+  const f = await fixture(t, (pa, _wire, count) => {
+    if (count === 2) writeTransaction(pa.db, () => pa.mutate("clear-chat", "", {}));
+    return count === 1 ? "FIRST_ANSWER" : "SECOND_ANSWER";
+  });
+  f.submit("question", { text: "FIRST_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  const second = f.submit("question", { text: "SECOND_TOPIC", projectIds: [], allowTasks: false });
+  await f.run();
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", second.inputId)!.status, "done");
+  assert.equal(f.pa.all("SELECT 1 FROM pa_events WHERE text='FIRST_TOPIC'").length, 0);
+  // An unconfirmed draft citing a chat answer keeps that answer through a clear.
+  const answer = f.pa.get("SELECT id FROM pa_events WHERE text='SECOND_ANSWER'")!.id;
+  const m = f.pa.run("INSERT INTO pa_mandates(id,title,revision,status,scope,goalRevision) VALUES('mx','x',1,'active','sx',0)");
+  assert.ok(m);
+  f.pa.run(`INSERT INTO pa_actions(id,mandateId,revision,scope,inputId,payload,snapshot,digest,evidence,status)
+    VALUES('ax','mx',1,'sx',?,'{}','{}','d',?,'pending')`, second.inputId, JSON.stringify([{ reference: `summary:${answer}:v`, version: "v" }]));
+  const result = writeTransaction(f.pa.db, () => f.pa.mutate("clear-chat", "", {}));
+  assert.equal(f.pa.get("SELECT text FROM pa_events WHERE id=?", answer)!.text, "SECOND_ANSWER");
+  assert.ok(result.kept >= 1);
+});
+
 test("委托的派发全部指向已删除任务时显示已停止", async t => {
   const f = await fixture(t, () => [draft]);
   f.submit();

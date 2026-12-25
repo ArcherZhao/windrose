@@ -289,7 +289,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       {!data.enabled && <InlineNotice tone="info">当前工作机已关闭 PA。已删除任务的目录占用仍可在右侧核对。</InlineNotice>}
       {data.enabled && !data.ready && <InlineNotice>模型配置或凭据尚未就绪。已有委托仍可查看。</InlineNotice>}
       {recipientNotice && <div className="pa-banner">
-        <span>PA 使用的模型已更换为 {data.model ?? "新模型"}。此前的对话和可见范围沿用，之后会发给新模型；未确认的派发草稿需要重新预览。</span>
+        <span>PA 使用的模型已更换为 {data.model ?? "新模型"}。此前的对话、可见范围和派发草稿都沿用，之后会发给新模型。</span>
         <button type="button" className="quiet" onClick={() => setRecipientNotice(false)}>知道了</button>
       </div>}
       {data.standing?.recipientChanged && <div className="pa-banner">
