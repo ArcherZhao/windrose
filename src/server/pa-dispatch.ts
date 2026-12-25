@@ -93,7 +93,7 @@ export class PaDispatch extends PaRecords {
       tool: tool.id,
       mode,
       instruction: text(raw.instruction, "instruction"),
-      resultGrant: resultGrant(raw.resultGrant),
+      resultGrant: resultGrant(raw.resultGrant ?? "first"),
       strictReadOnly: raw.strictReadOnly === true,
       ...(continuation ? { taskId: continuation.taskId, assignmentId: continuation.assignmentId } : {}),
     };
@@ -120,7 +120,8 @@ export class PaDispatch extends PaRecords {
     const { payload, snapshot } = this.prepare(raw, m);
     const id = randomUUID();
     const hash = actionDigest(id, m.id, m.revision, m.scope, payload, snapshot, this.recipient, evidence);
-    this.run("UPDATE pa_actions SET status='obsolete' WHERE mandateId=? AND status='pending'", m.id);
+    // A new draft supersedes earlier pending drafts and unresolved directory conflicts.
+    this.run("UPDATE pa_actions SET status='obsolete' WHERE mandateId=? AND status IN ('pending','conflict')", m.id);
     this.run(
       `INSERT INTO pa_actions(id,mandateId,revision,scope,inputId,payload,snapshot,digest,evidence,status)
       VALUES(?,?,?,?,?,?,?,?,?,'pending')`,
@@ -196,7 +197,9 @@ export class PaDispatch extends PaRecords {
     const payload = JSON.parse(row.payload);
     const snapshot = JSON.parse(row.snapshot);
     const evidence: PaActionEvidence = JSON.parse(row.evidence);
-    assertActionEvidence(this, row.scope, evidence);
+    // Evidence was verified when the user confirmed. Later changes to it
+    // (task deleted, result reads stopped, scope narrowed) do not block the
+    // confirmed dispatch from starting (plan §5.0).
     check(
       row.instruction === payload.instruction &&
         row.tool_id === payload.tool &&
@@ -242,6 +245,13 @@ export class PaDispatch extends PaRecords {
       assignmentId,
     );
     if (existing && existing.scope === m.scope && existing.active) {
+      // Narrowing to status stops later result reads without touching what
+      // PA already said about earlier results.
+      if (grant === "status" && existing.resultGrant !== "status") {
+        this.run(`UPDATE pa_task_links SET resultGrant='status',acceptance=NULL,acceptanceRevision=NULL,acceptanceActionId=NULL
+          WHERE grantId=?`, existing.grantId);
+        return { taskId, assignmentId, grantId: existing.grantId, resultGrant: "status" };
+      }
       check(existing.resultGrant === grant, "请先撤回已有结果授权");
       check(!condition || (existing.acceptance === condition && existing.acceptanceRevision === m.goalRevision),
         "已有跟进关系，请先撤回对应结果授权再修改验收条件");

@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { runPaTurn } from "../pa/runtime.ts";
 import { boundPaToolResult, buildPaInput, jsonBytes } from "../pa/context.ts";
-import type { PersonalAgent } from "./pa-service.ts";
+import { chatVersion, type PersonalAgent } from "./pa-service.ts";
 import { check, digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
 import { delivery, resultPage } from "./pa-results.ts";
 import { actionDigest, assertActionEvidence, currentAcceptanceAction, readTaskStatusEvidence, readTaskStatusReference, summaryVersion, type PaActionEvidence, type PaEvidenceDependency } from "./pa-evidence.ts";
 import { RequestError } from "./request-error.ts";
+
+/** Byte budget for earlier unbound exchanges within the 16 KiB initial input. */
+const CHAT_HISTORY_BYTES = 10 * 1024;
 
 type Row = Record<string, any>;
 type Args = Record<string, unknown>;
@@ -115,7 +118,12 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     return { text, sources };
   };
 
-  const targets = () => pa.targets().filter(target => allowed.has(target.projectId));
+  // The input snapshot can only narrow: a standing scope reduced after the
+  // message was accepted applies to this claim as well.
+  const targets = () => {
+    const standing = pa.standing();
+    return pa.targets().filter(target => allowed.has(target.projectId) && standing.projectIds.includes(target.projectId));
+  };
   const links = () => pa.all(`SELECT l.taskId,l.assignmentId,l.grantId,l.resultGrant,a.state,t.project_id AS projectId
       FROM pa_task_links l JOIN pa_grants g ON g.id=l.grantId AND g.active=1 AND g.recipient=?
       JOIN assignments a ON a.id=l.assignmentId AND a.task_id=l.taskId JOIN tasks t ON t.id=l.taskId
@@ -123,14 +131,17 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       ${notice ? "AND l.taskId=? AND l.assignmentId=? AND l.grantId=?" : ""}
       ORDER BY a.rowid DESC`, pa.recipient, e.scope,
       ...(notice ? [data.taskId, data.assignmentId, grantId] : []));
-  const projectAllowed = (id: string) => allowedTasks.has(id) && targets().some(target => target.projectId === id);
+  const projectAllowed = (id: string) => allowedTasks.has(id) && pa.standing().allowTasks &&
+    targets().some(target => target.projectId === id);
 
+  // Material that is gone is explained, not silently missing (plan §5.0).
+  const taskDeleted = (taskId: unknown) => !!pa.get("SELECT 1 FROM tasks WHERE id=? AND lifecycle='deleted'", taskId);
   const taskMetadata = (taskId: string) => {
     const task = pa.get("SELECT id,project_id AS projectId,title FROM tasks WHERE id=? AND lifecycle<>'deleted'", taskId);
-    check(task, "PA 任务不可用");
+    check(task, taskDeleted(taskId) ? "原任务已删除，无法再读取" : "PA 任务不可用");
     const linked = links().filter(l => l.taskId === taskId);
     const project = projectAllowed(task.projectId);
-    check(project || linked.length > 0, "PA 任务不可用");
+    check(project || linked.length > 0, "该任务不在 PA 的可见范围内，也未关联到本委托");
     const visible = project
       ? pa.all("SELECT id AS assignmentId,state,tool_id AS tool FROM assignments WHERE task_id=? ORDER BY rowid DESC LIMIT 10", taskId)
       : linked.map(({ assignmentId, state }) => ({ assignmentId, state }));
@@ -181,7 +192,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
 
   const getLink = (taskId: unknown, assignmentId: unknown) => {
     const link = links().find(l => l.taskId === taskId && l.assignmentId === assignmentId);
-    check(link, "PA 派发不可用或没有结果授权");
+    check(link, taskDeleted(taskId) ? "原任务已删除，无法再读取这次派发" : "PA 派发不可用或没有结果授权");
     return link;
   };
 
@@ -746,7 +757,12 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
           e.scope, e.id, historyBoundary, e.id).reverse().map(row => {
           if (row.type === "answer") {
             try { return exposeSummary(readSummary(row.id), 1000, retainedHistory); }
-            catch { return { type: row.type, unavailable: "摘要来源或版本无法核对" }; }
+            // The cited result may be gone (task deleted, result reads stopped).
+            // Keep what PA said; it just cannot serve as evidence any more.
+            catch {
+              return { id: row.id, type: row.type, createdAt: row.createdAt, text: compact(row.text, 1000), historical: true,
+                rule: "历史答复。所引用的结果已不可再读取（原任务已删除或已停止读取结果），不能作为行动依据。" };
+            }
           }
           if (row.type === "input") {
             try {
@@ -755,7 +771,8 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
                 () => digest(readInputBundle(row.id)), row.grantId));
               return { type: row.type, text: bundle.text, createdAt: row.createdAt, sources: bundle.sources };
             } catch {
-              return { type: row.type, unavailable: "原始用户要求的来源不可核对" };
+              return { type: row.type, text: row.text, createdAt: row.createdAt,
+                note: "当时引用的材料已不可再读取，以下只有用户原话" };
             }
           }
           return { type: row.type, text: compact(row.text, 1000), createdAt: row.createdAt };
@@ -796,6 +813,46 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
           }
         }
       }
+    }
+    // Read at claim time, so a message sent while PA was still answering the
+    // previous one sees that exchange once it is done.
+    const chatHistory: unknown[] = mandate || notice || data.retestTarget ? [] : pa.all(
+      `SELECT id FROM pa_events WHERE mandateId IS NULL AND type IN ('input','answer') AND status='done'
+        AND rowid<(SELECT rowid FROM pa_events WHERE id=?) ORDER BY rowid DESC LIMIT 20`, e.id,
+    ).reverse().map(row => row.id);
+    if (chatHistory.length) {
+      // Earlier unbound exchanges of the single conversation, as context only.
+      // They are not recorded as sources, so revoking one never cascades into
+      // later messages; it just leaves the context of the next turn. Entries
+      // are passed verbatim. When they exceed the budget, the oldest whole
+      // entries are dropped and the model is told so; nothing is rewritten.
+      const usable = (row: Row | undefined) => {
+        if (!row || row.status !== "done" || !pa.valid(row.scope)) return false;
+        const grant = pa.get("SELECT active,recipient FROM pa_grants WHERE id=?", row.grantId);
+        return grant?.active === 1 && grant.recipient === pa.recipient;
+      };
+      const rows = chatHistory.flatMap(id => {
+        const row = typeof id === "string" ? pa.get("SELECT * FROM pa_events WHERE id=?", id) : undefined;
+        return row && usable(row) ? [row] : [];
+      });
+      const kept: Row[] = [];
+      let bytes = 0;
+      for (const row of [...rows].reverse()) {
+        const size = jsonBytes({ type: row.type, text: row.text, createdAt: row.createdAt });
+        if (bytes + size > CHAT_HISTORY_BYTES) break;
+        bytes += size;
+        kept.unshift(row);
+      }
+      for (const row of kept) {
+        // A revocation during this claim still stops it, without a stored dependency.
+        watched.set("chat-history:" + row.id, { version: chatVersion(row), current: () => {
+          const current = pa.get("SELECT * FROM pa_events WHERE id=?", row.id);
+          check(usable(current), "PA 对话历史已失效");
+          return chatVersion(current!);
+        } });
+      }
+      if (kept.length) result.conversation = kept.map(row => ({ type: row.type, text: row.text, createdAt: row.createdAt }));
+      if (kept.length < rows.length) result.earlierConversationOmitted = rows.length - kept.length;
     }
     if (notice) {
       const value = readDelivery(getLink(data.taskId, data.assignmentId));
@@ -860,13 +917,12 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
         if (mode === "auto") result.candidates = candidateFootprints(undefined, retainedCandidates);
         return finalizeContext();
       }
+      // An explicit reference authorizes exactly this assignment.
       const reference = references[0];
-      const link = taskMetadata(reference.taskId);
-      check(link.projectId === reference.projectId && projectAllowed(reference.projectId), "PA 派发引用不可用");
       const current = pa.get(`SELECT t.id AS taskId,t.project_id AS projectId,a.id AS assignmentId,a.state
         FROM tasks t JOIN assignments a ON t.id=a.task_id WHERE t.lifecycle<>'deleted' AND t.id=? AND a.id=?`,
         reference.taskId, reference.assignmentId);
-      check(current && current.projectId === link.projectId, "PA 派发引用已失效");
+      check(current && current.projectId === reference.projectId, "PA 派发引用已失效");
       rememberStatus(current.taskId, current.assignmentId, reference.grantId, "assignment");
       result.reference = current;
       result.candidates = candidateFootprints(current, retainedCandidates);

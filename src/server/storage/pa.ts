@@ -16,6 +16,10 @@ export function initializePa(db: DatabaseSync) {
       id TEXT PRIMARY KEY, title TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, goalRevision INTEGER NOT NULL DEFAULT 1,
       status TEXT NOT NULL DEFAULT 'active', scope TEXT NOT NULL UNIQUE
     );
+    CREATE TABLE IF NOT EXISTS pa_standing (
+      id INTEGER PRIMARY KEY CHECK(id=1), projectIds TEXT NOT NULL, allowTasks INTEGER NOT NULL,
+      recipient TEXT NOT NULL, updatedAt TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS pa_grants (
       id TEXT PRIMARY KEY, scope TEXT NOT NULL, recipient TEXT NOT NULL, purpose TEXT NOT NULL,
       version INTEGER NOT NULL DEFAULT 1, active INTEGER NOT NULL DEFAULT 1
@@ -79,12 +83,9 @@ export function initializePa(db: DatabaseSync) {
       UPDATE pa_mandates SET title='材料已失效', revision=revision+1, scope=lower(hex(randomblob(16)))
         WHERE scope IN (SELECT scope FROM pa_grants WHERE active=0) AND status<>'revoked';
     END;
-    CREATE TRIGGER IF NOT EXISTS pa_task_deleted AFTER UPDATE OF lifecycle ON tasks
-    WHEN NEW.lifecycle='deleted' BEGIN
-      UPDATE pa_grants SET active=0,version=version+1 WHERE active=1 AND id IN (
-        SELECT grantId FROM pa_sources WHERE taskId=NEW.id
-        UNION SELECT grantId FROM pa_task_links WHERE taskId=NEW.id);
-    END;
+    -- Deleting a task no longer revokes PA grants: earlier conversation stays
+    -- as it was, and later reads of the deleted task explain that it is gone.
+    DROP TRIGGER IF EXISTS pa_task_deleted;
   `);
   const attentionColumns = db.prepare("PRAGMA table_info(pa_attention)").all();
   if (!attentionColumns.some(column => column.name === "batchId")) {

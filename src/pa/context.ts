@@ -35,6 +35,19 @@ export function buildPaInput(text: string, context: Record<string, unknown>): st
     data.candidatesTruncated = true;
   }
   const payload = { userInput: text, authorizedContext: data };
+  // The free conversation is context only (no evidence is bound to it) and is
+  // ordered oldest first: drop whole entries from the front so recent context
+  // survives a long current message.
+  if (Array.isArray(data.conversation)) {
+    const conversation = data.conversation as unknown[];
+    let dropped = 0;
+    while (conversation.length && jsonBytes(payload) > PA_INITIAL_INPUT_BYTES) {
+      conversation.shift();
+      dropped++;
+    }
+    if (dropped) data.earlierConversationOmitted = Number(data.earlierConversationOmitted ?? 0) + dropped;
+    if (!conversation.length) delete data.conversation;
+  }
   // Preserve the input, explicit referencedInputs (including full user
   // requirements), instructions, constraints and current mandate intact.
   // Drop lower-priority material first; the host can request a narrower scope.

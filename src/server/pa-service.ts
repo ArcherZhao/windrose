@@ -1,5 +1,5 @@
 import { syncAttention, dismissAttention, inspectionUnknown, resetInspection, attentionTarget } from "./pa-attention.ts";
-import { actionHasStatusContext, eventSourceRefs, eventEvidenceChanged } from "./pa-evidence.ts";
+import { actionDigest, actionHasStatusContext, eventSourceRefs, eventEvidenceChanged } from "./pa-evidence.ts";
 import { randomUUID } from "node:crypto";
 import type { PaConfig } from "../pa/config.ts";
 import { PaDispatch, type PaHost } from "./pa-dispatch.ts";
@@ -10,6 +10,32 @@ import { RequestError } from "./request-error.ts";
 import { text } from "./request-input.ts";
 
 type Row = Record<string, any>;
+
+/** Version pinned for an earlier conversation event that enters later context. */
+export function chatVersion(row: Row) {
+  return digest([row.id, row.scope, row.type, row.text, row.data, row.decision]);
+}
+
+/** Four user-facing phases. Raw states stay available for detail views. */
+export function linkPhase(link: Row) {
+  if (link.active === 0 || link.active === false || link.stopped === true) return "stopped";
+  if (["queued", "starting", "running"].includes(link.state)) return "running";
+  if (["needs_check", "failed", "interrupted"].includes(link.state)) return "attention";
+  if (link.background === "pending") return "running";
+  if (link.background === "unknown" || link.background === "timeout") return "attention";
+  if (link.background === "stopped") return "stopped";
+  if (link.delivery === "missing") return "attention";
+  return "done";
+}
+
+function mandatePhase(m: Row, facts: { pendingAction: boolean; attention: boolean; busy: boolean; revoked: boolean }) {
+  if (m.status !== "active" || facts.revoked) return "stopped";
+  const phases = (m.links as Row[]).map((link) => link.phase);
+  if (facts.pendingAction || facts.attention || phases.includes("attention")) return "attention";
+  if (facts.busy || phases.includes("running")) return "running";
+  // Nothing outstanding: every dispatch ended, or PA only answered.
+  return "done";
+}
 
 export class PersonalAgent extends PaDispatch {
   config: PaConfig;
@@ -33,10 +59,24 @@ export class PersonalAgent extends PaDispatch {
     writeTransaction(this.db, () => {
       // The workstation lock guarantees earlier claims have lost their owner.
       this.run("UPDATE pa_events SET status='pending',lease=NULL WHERE status='running'");
-      this.run("UPDATE pa_grants SET active=0,version=version+1 WHERE active=1 AND recipient<>?", this.recipient);
+      this.adoptRecipient();
     });
     this.timer = setInterval(() => this.wake(), 1500).unref();
     this.wake();
+  }
+  /** A model change keeps the conversation, scope and drafts: grants and
+   * action digests move to the new recipient (plan §5.0). */
+  adoptRecipient() {
+    this.run("UPDATE pa_standing SET recipient=? WHERE recipient<>?", this.recipient, this.recipient);
+    if (!this.get("SELECT 1 FROM pa_grants WHERE active=1 AND recipient<>?", this.recipient)) return false;
+    this.run("UPDATE pa_grants SET recipient=? WHERE active=1 AND recipient<>?", this.recipient, this.recipient);
+    // Action digests bind the recipient. Re-sign them so confirmed dispatches
+    // still start, confirmed goals stay verifiable and drafts stay confirmable.
+    for (const row of this.all("SELECT * FROM pa_actions WHERE status<>'revoked'")) {
+      this.run("UPDATE pa_actions SET digest=? WHERE id=?", actionDigest(row.id, row.mandateId, row.revision, row.scope,
+        JSON.parse(row.payload), JSON.parse(row.snapshot), this.recipient, JSON.parse(row.evidence ?? "[]")), row.id);
+    }
+    return true;
   }
   async close() {
     this.closed = true;
@@ -44,6 +84,52 @@ export class PersonalAgent extends PaDispatch {
     resetInspection(this);
     for (const turn of this.active.values()) turn.abort.abort();
     await Promise.allSettled([...this.active.values()].map((x) => x.work));
+  }
+  /** Standing material scope for the current recipient. A missing row or a
+   * row stored for another recipient falls back to the built-in assistant. */
+  standing() {
+    const targets = this.targets();
+    const row = this.get("SELECT * FROM pa_standing WHERE id=1");
+    if (row && row.recipient === this.recipient) {
+      const stored: unknown = JSON.parse(row.projectIds);
+      const ids = Array.isArray(stored) ? stored.filter((id) => targets.some((t) => t.projectId === id)) : [];
+      return { projectIds: ids as string[], allowTasks: row.allowTasks === 1, configured: true };
+    }
+    return {
+      projectIds: targets.filter((t) => t.kind === "assistant").map((t) => t.projectId),
+      allowTasks: false, configured: false, ...(row ? { recipientChanged: true } : {}),
+    };
+  }
+  /** Mandates and accepted dispatches that revoking this grant would reach. */
+  affectedBy(grantId: string) {
+    return this.all(
+        `WITH RECURSIVE affected(scope) AS (
+          SELECT scope FROM pa_grants WHERE id=? AND active=1
+          UNION SELECT s.scope FROM affected a JOIN pa_grants g ON g.scope=a.scope
+            JOIN pa_sources s ON s.grantId=g.id
+        ) SELECT m.id AS mandateId,p.taskId,p.assignmentId,
+          (SELECT state FROM assignments WHERE id=p.assignmentId) AS state
+          FROM affected a JOIN pa_mandates m ON m.scope=a.scope
+          LEFT JOIN pa_actions p ON p.scope=a.scope AND p.status='accepted'`,
+      grantId,
+    );
+  }
+  /** Narrowing only limits later reads; it never revokes (plan §5.0). */
+  setStanding(raw: Row) {
+    const ids = raw.projectIds;
+    check(
+      Array.isArray(ids) && ids.length <= 50 &&
+        ids.every((id) => typeof id === "string" && this.targets().some((t) => t.projectId === id)),
+      "目标不存在", 400,
+    );
+    check(typeof raw.allowTasks === "boolean", "请选择是否允许读取任务状态", 400);
+    this.run(
+      `INSERT INTO pa_standing(id,projectIds,allowTasks,recipient,updatedAt) VALUES(1,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET projectIds=excluded.projectIds,allowTasks=excluded.allowTasks,
+        recipient=excluded.recipient,updatedAt=excluded.updatedAt`,
+      JSON.stringify([...new Set(ids)]), raw.allowTasks ? 1 : 0, this.recipient, new Date().toISOString(),
+    );
+    return { standing: this.standing() };
   }
   view(after = 0) {
     const info = this.info();
@@ -58,19 +144,26 @@ export class PersonalAgent extends PaDispatch {
       status: m.status,
       links: this.all(
         `SELECT l.taskId,l.assignmentId,l.resultGrant,l.grantId,g.version AS grantVersion,
-          g.active,a.state,r.id AS resultId FROM pa_task_links l JOIN pa_grants g ON g.id=l.grantId
+          g.active,a.state,a.tool_id AS toolId,coalesce(nullif(t.title,''),substr(t.objective,1,60)) AS taskTitle,r.id AS resultId,
+          t.lifecycle='deleted' AS taskDeleted FROM pa_task_links l JOIN pa_grants g ON g.id=l.grantId
           JOIN assignments a ON a.id=l.assignmentId LEFT JOIN results r ON r.assignment_id=a.id
-          JOIN tasks t ON t.id=l.taskId WHERE l.mandateId=? AND t.lifecycle<>'deleted'`,
+          JOIN tasks t ON t.id=l.taskId WHERE l.mandateId=?`,
         m.id,
-      ).map((link) => ({
-        ...link, ...assignmentStatus(this, link.assignmentId),
-        ...(link.active && m.status === "active" && unknown?.has(link.assignmentId) ? { progressUnknown: true } : {}),
-      })),
+      ).map(({ taskTitle, taskDeleted, ...link }) => {
+        if (taskDeleted) return { ...link, taskDeleted: true, phase: "stopped" };
+        // A task created from revoked material carries that material in its
+        // title. Only an active link may show it.
+        const facts = { ...link, ...(link.active ? { taskTitle } : {}), ...assignmentStatus(this, link.assignmentId) };
+        return {
+          ...facts, phase: linkPhase(facts),
+          ...(link.active && m.status === "active" && unknown?.has(link.assignmentId) ? { progressUnknown: true } : {}),
+        };
+      }),
     }));
     const cursor = Number(this.get("SELECT coalesce(max(seq),0) AS cursor FROM pa_events")!.cursor);
     check(after <= cursor, "事件游标已失效，请重新获取完整快照");
     const events = this.all(
-      `SELECT e.id,e.seq,e.mandateId,e.type,e.text,e.status,e.createdAt,e.grantId,g.version AS grantVersion,
+      `SELECT e.id,e.seq,e.mandateId,e.type,e.text,e.status,e.createdAt,e.grantId,g.version AS grantVersion,e.decision,
         e.scope,e.data,m.goalRevision
       FROM pa_events e LEFT JOIN pa_grants g ON g.id=e.grantId
       LEFT JOIN pa_mandates m ON m.id=e.mandateId
@@ -84,10 +177,16 @@ export class PersonalAgent extends PaDispatch {
       const sourceRefs = eventSourceRefs(this, row);
       const statusQuery = event.status !== "revoked" && (detail.statusQuery === true ||
         sourceRefs.some((ref) => ref.kind === "status"));
+      // Routing hints let the page offer one-click choices. They carry IDs only.
+      const routing = event.status === "done" && event.type === "answer" ? {
+        ...(typeof detail.clarification === "string" ? { clarification: detail.clarification, candidates: detail.candidates } : {}),
+        ...(detail.binding ? { binding: detail.binding } : {}),
+      } : {};
       return {
         ...event, sourceRefs, evidenceChanged: eventEvidenceChanged(this, row),
         ...(previousGoal ? { previousGoal: true } : {}),
         ...(statusQuery ? { statusQuery } : {}),
+        ...routing,
       };
     });
     const actions = this.all("SELECT id,mandateId,revision,inputId,payload,snapshot,digest,status,taskId,assignmentId,evidence FROM pa_actions WHERE status<>'revoked' ORDER BY rowid").map(({ evidence, ...a }) => {
@@ -101,16 +200,32 @@ export class PersonalAgent extends PaDispatch {
         ...(conflicts ? { available: !conflicts.length, conflicts } : {}),
       };
     });
-    return { ...info, ...(attention ? { attention } : {}), deletedPaChecks, cursor, targets: this.targets(), tools: this.tools(), mandates, events, actions };
+    const busy = new Set(this.all(
+      "SELECT DISTINCT mandateId FROM pa_events WHERE mandateId IS NOT NULL AND status IN ('pending','running')",
+    ).map((row) => row.mandateId));
+    for (const m of mandates as Row[]) {
+      m.phase = mandatePhase(m, {
+        pendingAction: actions.some((a) => a.mandateId === m.id && a.revision === m.revision &&
+          ["pending", "conflict"].includes(a.status)),
+        // Revocation rotates the mandate scope, leaving it without an active grant.
+        revoked: !this.get("SELECT 1 FROM pa_grants WHERE scope=(SELECT scope FROM pa_mandates WHERE id=?) AND active=1", m.id),
+        attention: (attention ?? []).some((item: Row) => item.mandateId === m.id),
+        busy: busy.has(m.id),
+      });
+    }
+    return { ...info, ...(attention ? { attention } : {}), deletedPaChecks, cursor, standing: this.standing(),
+      targets: this.targets(), tools: this.tools(), mandates, events, actions };
   }
-  private reference(raw: Row, ids: string[]) {
+  private reference(raw: Row) {
     const ref = this.get(
       `SELECT t.id AS taskId,t.project_id AS projectId,a.id AS assignmentId
        FROM tasks t JOIN assignments a ON t.id=a.task_id WHERE t.lifecycle<>'deleted' AND t.id=? AND a.id=?`,
       text(raw.taskId, "taskId", 128),
       text(raw.assignmentId, "assignmentId", 128),
     );
-    check(raw.allowTasks === true && ref && ids.includes(ref.projectId), "派发引用不可用", 400);
+    // An explicit reference authorizes this one assignment, independent of
+    // the standing project scope.
+    check(ref, "派发引用不可用", 400);
     return ref;
   }
   private status(raw: Row) {
@@ -128,15 +243,7 @@ export class PersonalAgent extends PaDispatch {
         m.scope,
       );
     } else {
-      check(Array.isArray(raw.projectIds), "请选择项目", 400);
-      rows = [
-        this.reference(
-          raw,
-          this.targets()
-            .map((t) => t.projectId)
-            .filter((id) => raw.projectIds.includes(id)),
-        ),
-      ];
+      rows = [this.reference(raw)];
     }
     return {
       statusItems: rows.map(({ taskId, assignmentId }) => ({
@@ -192,15 +299,9 @@ export class PersonalAgent extends PaDispatch {
     );
     check(!raw.replaceEarlier || mode === "bound", "仅可替代同一委托的未处理输入", 400);
     const content = text(raw.text, "text", 16000);
-    const ids = raw.projectIds ?? [];
-    check(
-      Array.isArray(ids) &&
-        ids.length <= 50 &&
-        ids.every((id) => typeof id === "string" && this.targets().some((t) => t.projectId === id)),
-      "目标不存在",
-      400,
-    );
-    const allowTasks = raw.allowTasks === true;
+    // Material scope comes from the standing setting; the snapshot is kept
+    // for audit and is intersected with the current setting at claim time.
+    const { projectIds: ids, allowTasks } = this.standing();
     let m;
     if (mode === "bound") {
       const id = text(raw.mandateId, "mandateId", 128);
@@ -209,14 +310,15 @@ export class PersonalAgent extends PaDispatch {
     }
     const scope = m?.scope ?? randomUUID();
     const grant = this.grant(scope, "input");
-    const reference = raw.taskId || raw.assignmentId ? this.reference(raw, ids) : undefined;
+    const reference = raw.taskId || raw.assignmentId ? this.reference(raw) : undefined;
     const referenceInputId = raw.referenceInputId ? text(raw.referenceInputId, "referenceInputId", 128) : undefined;
     const inputId = this.event(
       scope,
       m?.id ?? null,
       "input",
       content,
-      { mode, projectIds: ids, allowTasks, reference, referenceInputId, retestTarget, replaceEarlier: raw.replaceEarlier },
+      { mode, projectIds: ids, allowTasks, reference, referenceInputId, retestTarget, replaceEarlier: raw.replaceEarlier,
+ },
       grant,
       "pending",
     );
@@ -351,16 +453,7 @@ export class PersonalAgent extends PaDispatch {
     }
     if (operation === "revoke") {
       // Capture affected IDs before the revocation trigger rotates scopes.
-      const affected = this.all(
-        `WITH RECURSIVE affected(scope) AS (
-          SELECT scope FROM pa_grants WHERE id=? AND active=1
-          UNION SELECT s.scope FROM affected a JOIN pa_grants g ON g.scope=a.scope
-            JOIN pa_sources s ON s.grantId=g.id
-        ) SELECT m.id AS mandateId,p.taskId,p.assignmentId
-          FROM affected a JOIN pa_mandates m ON m.scope=a.scope
-          LEFT JOIN pa_actions p ON p.scope=a.scope AND p.status='accepted'`,
-        id,
-      );
+      const affected = this.affectedBy(id);
       check(
         Number.isSafeInteger(raw.version) &&
           this.run(
@@ -377,6 +470,7 @@ export class PersonalAgent extends PaDispatch {
         acceptedAssignments: affected.filter(row => row.assignmentId),
       };
     }
+    if (operation === "standing") return this.setStanding(raw);
     if (operation === "inputs") {
       check(this.info().ready, "模型未配置", 400);
       return this.input(raw);
