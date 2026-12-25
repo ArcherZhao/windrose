@@ -11,7 +11,7 @@ const post = (api, path, body) => api(path, { method: "POST", headers: { "Conten
 export const decideOrganize = (api, id, decision, expectedVersion) =>
   post(api, `/api/pa/organize/proposals/${encodeURIComponent(id)}/decide`,
     decision === "confirm" ? { decision, expectedVersion } : { decision });
-export const organizeExpiredHint = "相关任务已有变化，不能再确认。重新整理后会更新此建议；若点「拒绝」，之后将不再推荐相同操作。";
+export const organizeExpiredHint = "相关任务已有变化，不能再确认。若 PA 再次建议相同操作，此建议会更新。拒绝后将不再推荐相同操作。";
 const name = task => `「${shortTitle(task?.title ?? "") || "未命名任务"}」`;
 
 function readDismissed() {

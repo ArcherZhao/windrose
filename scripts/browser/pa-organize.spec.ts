@@ -130,7 +130,7 @@ test("PA 右侧栏「需要你处理」：展示整理建议、确认后刷新�
   await expect(needsYou.locator("h3")).toContainText("1");
   await expect(needsYou.getByRole("listitem")).toHaveCount(1);
   await expect(moveItem).toContainText("已过期");
-  await expect(moveItem).toContainText("若点「拒绝」，之后将不再推荐相同操作");
+  await expect(moveItem).toContainText("拒绝后将不再推荐相同操作");
   await expect(moveItem.getByRole("button", { name: "确认" })).toBeDisabled();
 
   // Narrow viewport: badge shows the pending organize suggestion count and drawer allows rejecting it.
@@ -156,7 +156,10 @@ test("PA 右侧栏：同 ID 建议重扫更新版本后，确认旧视图被 409
 
   let freezeEvents = false;
   let initialSnapshot: Record<string, unknown> | null = null;
+  let countingAfterConfirm = false;
+  let eventsAfterConfirm = 0;
   await page.route("**/api/pa/events*", async route => {
+    if (countingAfterConfirm) eventsAfterConfirm += 1;
     if (freezeEvents && initialSnapshot) {
       await route.fulfill({ json: initialSnapshot });
       return;
@@ -197,13 +200,23 @@ test("PA 右侧栏：同 ID 建议重扫更新版本后，确认旧视图被 409
 
   await mergeItem.getByRole("button", { name: "确认" }).click();
   expect((await staleResponse).status()).toBe(409);
+  const staleAt = Date.now();
   await expect(mergeItem.getByRole("alert")).toContainText("建议已更新");
   expect((await (await request.get(`${origin}/api/tasks/${mergeId}`)).json()).lifecycle).toBe("active");
   await refreshedEvents;
+  // Immediate wake on 409, well before the 2.5s periodic poll interval.
+  expect(Date.now() - staleAt).toBeLessThan(1500);
 
-  // Confirming again uses the refreshed version and succeeds (now moving both rounds of mergeId into targetId).
+  // Confirming again uses the refreshed version, succeeds, and triggers exactly one immediate /api/pa/events refresh.
+  countingAfterConfirm = true;
+  const confirmResponse = page.waitForResponse(res => res.url().includes(`/api/pa/organize/proposals/${updatedMerge.id}/decide`));
+  const postConfirmEvents = page.waitForResponse(res => res.url().includes("/api/pa/events"));
   await mergeItem.getByRole("button", { name: "确认" }).click();
+  expect((await confirmResponse).status()).toBe(200);
+  await postConfirmEvents;
   await expect(notice(page, /已按 PA 建议将任务/)).toBeVisible();
+  await page.waitForTimeout(400);
+  expect(eventsAfterConfirm).toBe(1);
   await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${mergeId}`)).json()).lifecycle).toBe("archived");
   expect(await taskAssignments(origin, request, targetId)).toHaveLength(3);
 });
