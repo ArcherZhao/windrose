@@ -265,7 +265,10 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     });
   }
   async function clearChat() {
-    if (await write("/api/pa/chat/clear", {})) setSettingsOpen(false);
+    const ok = await write("/api/pa/chat/clear", {}, result => {
+      if (result.kept) setHint(`已清除闲聊。${result.kept} 条消息仍被进行中的工作引用，暂时保留。`);
+    });
+    if (ok) setSettingsOpen(false);
   }
 
   if (!data) return <section className="pa-shell" aria-label="个人助理对话">

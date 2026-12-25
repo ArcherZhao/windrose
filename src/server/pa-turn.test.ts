@@ -1682,6 +1682,36 @@ test("回答进行中清除闲聊不会让这次回答失败；被未确认草�
   assert.ok(result.kept >= 1);
 });
 
+test("回答过程中缩小可见范围不会让这次回答失败", async t => {
+  const f = await fixture(t, (pa, _wire, count) => {
+    if (count === 1) {
+      writeTransaction(pa.db, () => pa.setStanding({ projectIds: ["p"], allowTasks: true }));
+      return [call("targets", "listTargets", {})];
+    }
+    return "好的";
+  }, true);
+  const sent = f.submit("question", { projectIds: ["p", "other"], allowTasks: true });
+  await f.run();
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", sent.inputId)!.status, "done");
+});
+
+test("清除闲聊会保留待处理消息间接引用的答复", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? "ANSWER_Y" : "ANSWER_X");
+  f.submit("question", { text: "TOPIC_Y", projectIds: [], allowTasks: false });
+  await f.run();
+  f.submit("question", { text: "TOPIC_X", projectIds: [], allowTasks: false });
+  await f.run();
+  const id = (text: string) => f.pa.get("SELECT id FROM pa_events WHERE text=?", text)!.id;
+  const y = id("ANSWER_Y"), x = id("ANSWER_X");
+  f.pa.run("UPDATE pa_events SET data=json_set(data,'$.references',json_array(?)) WHERE id=?", `summary:${y}:v`, x);
+  const waiting = f.submit("question", { text: "引用 X", projectIds: [], allowTasks: false });
+  f.pa.run("UPDATE pa_events SET data=json_set(data,'$.referenceInputId',?) WHERE id=?", x, waiting.inputId);
+  writeTransaction(f.pa.db, () => f.pa.mutate("clear-chat", "", {}));
+  const text = (eventId: string) => f.pa.get("SELECT text FROM pa_events WHERE id=?", eventId)!.text;
+  assert.deepEqual([text(x), text(y)], ["ANSWER_X", "ANSWER_Y"]);
+  assert.equal(f.pa.all("SELECT 1 FROM pa_events WHERE text IN ('TOPIC_X','TOPIC_Y')").length, 0);
+});
+
 test("委托的派发全部指向已删除任务时显示已停止", async t => {
   const f = await fixture(t, () => [draft]);
   f.submit();

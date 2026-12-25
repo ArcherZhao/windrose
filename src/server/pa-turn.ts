@@ -518,7 +518,9 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
         const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
         const values = targets().map(t => ({ ...t, id: t.projectId })).sort((a, b) => compare(a.id, b.id));
         const result = page(values.filter(t => compare(t.id, String(args.cursor ?? "")) > 0), Math.min(Number(args.limit ?? 8), 8));
-        remember("targets", digest(targets()), () => digest(targets()));
+        // Same as at claim: what the model saw is recorded, but narrowing the
+        // scope later in the turn must not fail it.
+        if (!watched.has("targets")) remember("targets", digest(targets()), undefined);
         return result;
       }
       case "listTasks": case "listPending":

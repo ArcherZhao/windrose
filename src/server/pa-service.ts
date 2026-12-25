@@ -476,12 +476,25 @@ export class PersonalAgent extends PaDispatch {
       // Messages PA is still handling are left alone, and so are messages a
       // pending message quotes or an unconfirmed draft cites as evidence, so
       // clearing never breaks work in progress.
-      const cleared = this.run(`UPDATE pa_events SET text='',data='{}',status='revoked',lease=NULL,sourceKey=NULL
+      // Keep everything work in progress may still read, transitively:
+      // quotes of waiting messages, summaries a running or waiting turn has
+      // read, evidence of unconfirmed drafts, and the summaries those cite.
+      const cleared = this.run(`WITH RECURSIVE keep(id) AS (
+          SELECT json_extract(i.data,'$.referenceInputId') FROM pa_events i
+            WHERE i.status IN ('pending','running') AND json_extract(i.data,'$.referenceInputId') IS NOT NULL
+          UNION SELECT s.source FROM pa_sources s JOIN pa_events i ON i.id=s.requestId
+            WHERE i.status IN ('pending','running') AND s.source LIKE 'summary:%'
+          UNION SELECT json_extract(j.value,'$.reference') FROM pa_actions a, json_each(a.evidence) j
+            WHERE a.status IN ('pending','conflict','obsolete') AND json_extract(j.value,'$.reference') LIKE 'summary:%'
+          UNION SELECT r.value FROM keep k JOIN pa_events e
+            ON e.id=CASE WHEN k.id LIKE 'summary:%' THEN substr(k.id,9,instr(substr(k.id,9),':')-1) ELSE k.id END,
+            json_each(e.data,'$.references') r WHERE r.value LIKE 'summary:%'
+        ), kept(id) AS (
+          SELECT CASE WHEN id LIKE 'summary:%' THEN substr(id,9,instr(substr(id,9),':')-1) ELSE id END FROM keep
+        )
+        UPDATE pa_events SET text='',data='{}',status='revoked',lease=NULL,sourceKey=NULL
         WHERE mandateId IS NULL AND status NOT IN ('pending','running','revoked')
-        AND NOT EXISTS (SELECT 1 FROM pa_events i WHERE i.status IN ('pending','running')
-          AND json_extract(i.data,'$.referenceInputId')=pa_events.id)
-        AND NOT EXISTS (SELECT 1 FROM pa_actions a, json_each(a.evidence) j WHERE a.status IN ('pending','conflict')
-          AND json_extract(j.value,'$.reference') LIKE 'summary:' || pa_events.id || ':%')`).changes;
+        AND id NOT IN (SELECT id FROM kept WHERE id IS NOT NULL)`).changes;
       const kept = this.get(`SELECT count(*) AS n FROM pa_events WHERE mandateId IS NULL
         AND status NOT IN ('pending','running','revoked')`)!.n;
       return { cleared: Number(cleared), kept: Number(kept) };
