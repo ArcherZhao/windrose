@@ -584,7 +584,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     if (execution.turnEnded) { rejectStopped(new ToolAbortError("工具执行已中止")); return; }
     const supported = isSupportedCodex(execution.agentName, execution.agentVersion) ||
       (protocolVersion === 2 && execution.agentName === "@agentclientprotocol/claude-agent-acp" &&
-        execution.agentVersion === "0.118.1");
+        execution.agentVersion === "0.119.2");
     if (!connection || !promptSessionId || !supported) {
       rejectStopped(new ToolAbortError("工具执行已中止"));
       return;

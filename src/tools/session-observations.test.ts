@@ -91,8 +91,8 @@ const mirror = (sessionId,state,stopReason) => update("parent",{sessionUpdate:"s
 for await(const line of createInterface({input:process.stdin})) {
  const {id,method,params} = JSON.parse(line);
  if(method==="initialize") send({id,result:version===1 ?
- {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
- {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},capabilities:{session:{}}}});
+ {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
+ {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},capabilities:{session:{}}}});
  else if(method==="session/new") {if(version===2) state("parent","idle"); send({id,result:{sessionId:"parent"}});}
  else if(method==="session/prompt") {
     if(version===2){send({id,result:{messageId:"u"}});state("parent","running");update("parent",{sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});}
@@ -142,8 +142,8 @@ let remaining = 2;
 for await(const line of createInterface({input:process.stdin})) {
  const {id,method,params,result} = JSON.parse(line);
  if(method==="initialize") send({id,result:version===1 ?
- {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
- {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.118.1"},capabilities:{session:{}}}});
+ {protocolVersion:1,agentInfo:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},agentCapabilities:{sessionCapabilities:{resume:{}}}} :
+ {protocolVersion:2,info:{name:"@agentclientprotocol/claude-agent-acp",version:"0.119.2"},capabilities:{session:{}}}});
  else if(method==="session/new") {if(version===2) state("parent","idle"); send({id,result:{sessionId:"parent"}});}
  else if(method==="session/prompt") {
     if(version===2){send({id,result:{messageId:"u"}});state("parent","running");update("parent",{sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});}
