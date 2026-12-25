@@ -6,10 +6,75 @@ import { taskStatusStore } from "./task-status.js";
 import { canRestoreCommand, pendingCommandStore } from "./pending-commands.js";
 import { createDraftJournal, keepTextDrafts } from "./pwa-drafts.js";
 
+export function cancelledQueueReturnStore(workstation, events = new EventTarget(), storage) {
+  const storageKey = workstation.storageKey("cancelled-queue-returns");
+  const fallback = new Map();
+  const plans = new Map();
+  let storageFailed = false;
+  function area() {
+    return storage ?? globalThis.localStorage;
+  }
+  function readStored() {
+    if (storageFailed) return [...fallback.values()];
+    try {
+      const raw = area()?.getItem(storageKey);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.filter(item => typeof item?.taskId === "string" && typeof item?.assignmentId === "string")
+        : [];
+    } catch {
+      return [...fallback.values()];
+    }
+  }
+  function writeStored(records) {
+    fallback.clear();
+    for (const record of records) fallback.set(record.assignmentId, record);
+    try {
+      if (records.length) area()?.setItem(storageKey, JSON.stringify(records));
+      else area()?.removeItem(storageKey);
+      storageFailed = false;
+    } catch {
+      // Once storage writes fail (e.g. quota exceeded), prefer the in-memory list until a write succeeds.
+      storageFailed = true;
+    }
+    events.dispatchEvent(new Event("cancelled-queue"));
+  }
+  return {
+    list() {
+      const records = readStored();
+      const active = new Set(records.map(item => item.assignmentId));
+      for (const id of plans.keys()) if (!active.has(id)) plans.delete(id);
+      return records;
+    },
+    save(record, plan) {
+      const { taskId, assignmentId, workstationUuid = null, reason, problem } = record;
+      const entry = { taskId, assignmentId, workstationUuid, reason, ...(problem ? { problem } : {}) };
+      if (plan !== undefined) plans.set(assignmentId, plan);
+      const next = readStored().filter(item => item.assignmentId !== assignmentId);
+      next.push(entry);
+      writeStored(next);
+    },
+    remove(assignmentId) {
+      plans.delete(assignmentId);
+      const current = readStored();
+      const next = current.filter(item => item.assignmentId !== assignmentId);
+      if (next.length !== current.length || fallback.has(assignmentId)) writeStored(next);
+    },
+    planOf(assignmentId) {
+      return plans.get(assignmentId);
+    },
+    affectsStorageEvent(event) {
+      return event.key === null || event.key === storageKey;
+    },
+  };
+}
+
 export function createWorkspaceClient(workstation, allDrafts) {
   const modelCatalogs = createModelCatalogs();
   const events = new EventTarget();
   const store = pendingCommandStore(workstation);
+  const cancelledQueueReturns = cancelledQueueReturnStore(workstation, events);
   const drafts = createDraftStore();
   const dispatchChoiceStore = createDraftStore();
   const draftJournal = createDraftJournal(workstation);
@@ -290,6 +355,8 @@ export function createWorkspaceClient(workstation, allDrafts) {
     workstation, api, readArtifact, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
     readSidebarTasks: (path, options) => api(path, options, workstation.instanceId, { shareCooldown: false }),
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
+    cancelledQueueReturns,
+    subscribeCancelledQueue: listener => subscribe("cancelled-queue", listener),
     updatePendingRecovery, markContextRecovery, clearContextRecovery, markReceiptMissing, getBindingError, isLoginError,
     subscribe, beginWrite, getWriting: () => writing, getWriteEpoch: () => writeEpoch,
     subscribeBinding: listener => subscribe("binding", listener),
@@ -339,6 +406,10 @@ export function createWorkspaceClient(workstation, allDrafts) {
     },
     draftCleared(key) {
       events.dispatchEvent(new CustomEvent("draft-cleared", { detail: key }));
+    },
+    setExternalDraft(draft) {
+      this.externalDraft = draft;
+      events.dispatchEvent(new Event("external-draft"));
     },
     lastUrl: workstation.homePath,
     setLastUrl(url) { this.lastUrl = url; },

@@ -509,6 +509,9 @@ export function DispatchForm({
     if (externalDraft) { setExternalDraft(null); return; }
     setChoice(previous => ({ ...previous, sessionMode: defaultSessionMode, sessionId: "" }));
   }), [subscribe, choiceKey, draftKey, defaultSessionMode, externalDraft, pointDraft]);
+  useLayoutEffect(() => subscribe("external-draft", () => {
+    if (!task) setExternalDraft(client.externalDraft ?? null);
+  }), [subscribe, task, client]);
   const storedRecovery = dispatchRecoveries.get(taskKey);
   const pointRecovery = pointDraft ? dispatchRecoveries.get(draftKey) : undefined;
   const recovered = pointDraft ? pointRecovery ?? (storedRecovery?.source?.cursorId === dispatchSource.cursorId && storedRecovery.source.forkFromAssignmentId === dispatchSource.forkFromAssignmentId ? storedRecovery : undefined) : dispatchRecoveries.get(draftKey);

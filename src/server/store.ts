@@ -1104,7 +1104,9 @@ export class Store {
           a.revision_of_review_id AS revisionOfReviewId, a.revision_quote_kind AS revisionQuoteKind,
           a.revision_quote_start AS revisionQuoteStart, a.revision_quote_end AS revisionQuoteEnd,
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
-          CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
+          CASE WHEN a.state IN (${activeAssignmentStates})
+            OR (a.cancelled_at IS NOT NULL AND a.started_at IS NULL AND s.fork_from_assignment_id IS NULL)
+            THEN ${dispatchSessionId} END AS targetSessionId,
           ${conversationSessionColumn} AS conversationSessionId,
           ${sourceTaskColumn("coalesce(CASE WHEN s.fork_cursor_id IS NOT NULL THEN s.fork_delivered_from_assignment_id END, s.fork_from_assignment_id)")} AS forkSourceTaskJson,
           ${sourceTaskColumn("(SELECT assignment_id FROM results WHERE id = a.source_result_id)")} AS handoffSourceTaskJson,
@@ -1606,7 +1608,8 @@ export class Store {
       const assignmentId = reuse ?? source.assignmentId;
       if (reuse && !this.db.prepare(`SELECT 1 FROM assignments
         WHERE id = ? AND task_id = ? AND source_result_id = ?
-          AND (state IN ('failed', 'needs_check') OR (state = 'interrupted' AND resolution IS NOT NULL AND cancelled_at IS NULL))
+          AND (state IN ('failed', 'needs_check') OR (state = 'interrupted' AND resolution IS NOT NULL AND cancelled_at IS NULL)
+            OR (state = 'interrupted' AND cancelled_at IS NOT NULL AND started_at IS NULL))
           AND source_start IS ? AND source_end IS ?
       `).get(reuse, taskId, sourceResultId, sourceRange?.start ?? null, sourceRange?.end ?? null)) {
         throw new RequestError(400, "失败派发的材料与当前交接来源不一致");

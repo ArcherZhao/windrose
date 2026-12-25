@@ -197,7 +197,7 @@ export async function copyWorkspaceText({
 export async function sendPendingCommand({
   client, acceptedTitle, automaticReceiptChecks, clearMissingTask, composerInput, currentTaskId, dispatchOrigin,
   getRouteVisit, invalidateTaskDetail, onAccepted, onTaskLifecycleChange, onWorkstationUpdate, originStillOpen,
-  readReceiptTarget, receiptTarget, refreshAfterAutomaticReceipts, refreshAfterCancel, reportPreferenceFailure,
+  readReceiptTarget, receiptTarget, refreshAfterAutomaticReceipts, refreshAfterCancel, onQueueCancelled, reportPreferenceFailure,
   setAcceptance, setBusy, setCancelMessage, setDispatchNotice, setMessage, setNeedsLogin, setQueueReload, setReload,
   setTask, wakeTaskPoll, reviewReasonDrafts,
 }, command, checkOnly = false, origin = dispatchOrigin(), { fresh = false, automatic = false } = {}) {
@@ -444,6 +444,8 @@ export async function sendPendingCommand({
       removePending(command.key);
       if (automatic) refreshAfterAutomaticReceipts.current = true;
       else refreshAfterCancel(receipt.taskId);
+      // A cancelled queue entry hands its instruction back, whether the receipt came now or from a later check.
+      if (/\/cancel$/.test(command.path)) onQueueCancelled?.(receipt, command);
       if (originStillOpen(origin)) {
         if (confirmation) setMessage("已记录本机核对结果，原会话已释放。", { tone: "status" });
         else if (oldStop) setMessage("已请求停止旧执行。", { tone: "status" });

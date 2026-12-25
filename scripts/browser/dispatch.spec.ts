@@ -6,6 +6,7 @@ import { projectId, toolId, test } from "./fixtures.ts";
 import { addRound, chooseSessionMode, createDeliveredTask, input, isBoundRequest, keepInstructionsUnfolded, mockTaskEvents, openPendingNotice, openWorkstationPanel, openSessionMenu, readTaskSnapshot, send, sessionSwitch, sessionToolbar, submit, taskAssignments } from "./helpers.ts";
 
 const defaultToolTest = test.extend({ workstationMode: "default-tool" });
+const forkTest = test.extend({ workstationMode: "fork" });
 
 defaultToolTest("新任务直接使用默认工具发送，也可改选其他工具", async ({ page, workstation }) => {
   const { origin } = workstation;
@@ -327,6 +328,508 @@ test("总览和工作机队列能定位跨任务的会话占用派发", async ({
     .filter({ hasText: "等待另一任务释放会话" });
   await expect(queued).toContainText("等待同一会话 · 占用派发执行中");
   await expect(queued.getByRole("link", { name: "查看占用派发" })).toHaveAttribute("href", href);
+});
+
+test("取消排队后指令回到输入框并保留原会话，消息流只去掉该条", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const source = await createDeliveredTask(origin, request, "占用会话");
+  const target = await createDeliveredTask(origin, request, "等待会话的原有回复");
+  await addRound(origin, request, source, { instruction: "等待会话交付", sessionId: "cancel-session" }, "running");
+  const queued = await addRound(origin, request, target, { instruction: "排队中的指令", sessionId: "cancel-session" }, "queued");
+
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "cancel-session", title: "原会话" }],
+  } }));
+  await page.goto(`${origin}/?task=${target}`);
+  const card = page.locator(`#assignment-${queued}`);
+  await expect(card).toBeVisible();
+  await card.getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect(card).toHaveCount(0);
+  await expect(input(page)).toHaveText("排队中的指令");
+  await expect(page.locator('form [name="sessionId"]')).toHaveValue("cancel-session");
+  await expect(page.getByText("已取消排队派发。")).toBeVisible();
+  expect((await taskAssignments(origin, request, target)).at(-1)).toMatchObject({ assignmentId: queued, state: "interrupted" });
+  const messages = page.getByRole("region", { name: "任务内容" });
+  await expect(messages.getByText("等待会话的原有回复", { exact: true })).toBeVisible();
+  // The task summary skips the cancelled entry like the conversation does.
+  const summary = (await (await request.get(`${origin}/api/bootstrap`)).json()).tasks.find(entry => entry.taskId === target);
+  expect(summary).toMatchObject({ latestState: "succeeded", latestCancelledAt: null });
+
+  // The default reading target skips the cancelled entry after a reload.
+  await page.reload();
+  await expect(messages.getByText("等待会话的原有回复", { exact: true })).toBeVisible();
+  await expect(card).toHaveCount(0);
+});
+
+test("取消排队前读不到原指令或拒绝替换草稿时，排队保持不变", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const source = await createDeliveredTask(origin, request, "保持排队占用会话");
+  const target = await createDeliveredTask(origin, request, "保持排队等待会话");
+  await addRound(origin, request, source, { instruction: "等待会话交付", sessionId: "keep-session" }, "running");
+  const queued = await addRound(origin, request, target, { instruction: "保持排队的指令", sessionId: "keep-session" }, "queued");
+  let cancels = 0;
+  await page.route(`**/api/assignments/${queued}/cancel`, route => { cancels++; return route.continue(); });
+
+  // From another task the instruction must be read first; a failed read leaves the queue alone.
+  await page.goto(`${origin}/?task=${source}`);
+  await page.route(url => url.pathname === `/api/tasks/${target}` && !url.search, route =>
+    route.fulfill({ status: 503, json: { error: "暂时不可用" } }), { times: 1 });
+  await openWorkstationPanel(page);
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  const row = page.getByRole("list", { name: "工作机队列" }).getByRole("listitem").filter({ hasText: "保持排队的指令" });
+  await row.getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect(page.getByText(/未能读取原指令，排队未取消/)).toBeVisible();
+
+  // Declining to replace a different draft keeps the queue entry too.
+  await page.goto(`${origin}/?task=${target}`);
+  await input(page).fill("另一份草稿");
+  page.once("dialog", dialog => dialog.dismiss());
+  await page.locator(`#assignment-${queued}`).getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect(page.getByText("已保留排队，输入框未改动。")).toBeVisible();
+  await expect(input(page)).toHaveText("另一份草稿");
+  await expect(page.locator(`#assignment-${queued}`)).toBeVisible();
+  expect(cancels).toBe(0);
+
+  // A refused cancel (the entry already left the queue) leaves the composer as it was, even after a confirmed replace.
+  await page.route(`**/api/assignments/${queued}/cancel`, route =>
+    route.fulfill({ status: 409, json: { error: "派发已离开队列，无法取消排队" } }), { times: 1 });
+  page.once("dialog", dialog => dialog.accept());
+  await page.locator(`#assignment-${queued}`).getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect(page.getByText(/派发已离开队列，无法取消排队/)).toBeVisible();
+  await expect(input(page)).toHaveText("另一份草稿");
+  await expect(page.locator(`#assignment-${queued}`)).toBeVisible();
+  expect((await taskAssignments(origin, request, target)).at(-1)).toMatchObject({ assignmentId: queued, state: "queued" });
+});
+
+test("从工作机队列取消其他任务的排队，回到原任务并取回指令", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const source = await createDeliveredTask(origin, request, "队列占用会话");
+  const target = await createDeliveredTask(origin, request, "队列等待会话");
+  await addRound(origin, request, source, { instruction: "等待会话交付", sessionId: "queue-cancel-session" }, "running");
+  const queued = await addRound(origin, request, target, { instruction: "队列里的指令", sessionId: "queue-cancel-session" }, "queued");
+
+  await page.goto(`${origin}/?task=${source}`);
+  await openWorkstationPanel(page);
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  await page.getByRole("list", { name: "工作机队列" }).getByRole("listitem").filter({ hasText: "队列里的指令" })
+    .getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect(page).toHaveURL(new RegExp(`task=${target}`));
+  await expect(input(page)).toHaveText("队列里的指令");
+  await expect.poll(async () => (await taskAssignments(origin, request, target)).at(-1)?.state).toBe("interrupted");
+  await expect(page.locator(`#assignment-${queued}`)).toHaveCount(0);
+});
+
+test("取消回执丢失后由后台核对确认时，原指令写回原任务且不跳转当前页面", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const source = await createDeliveredTask(origin, request, "回执丢失占用会话");
+  const target = await createDeliveredTask(origin, request, "回执丢失等待会话");
+  await addRound(origin, request, source, { instruction: "等待会话交付", sessionId: "lost-receipt-session" }, "running");
+  const queued = await addRound(origin, request, target, { instruction: "回执丢失的指令", sessionId: "lost-receipt-session" }, "queued");
+  // The cancel reaches the server, but its response never reaches the page.
+  await page.route(`**/api/assignments/${queued}/cancel`, async route => {
+    await route.fetch();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+
+  await page.goto(`${origin}/?task=${source}`);
+  await openWorkstationPanel(page);
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  await page.getByRole("list", { name: "工作机队列" }).getByRole("listitem").filter({ hasText: "回执丢失的指令" })
+    .getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect.poll(async () => (await taskAssignments(origin, request, target)).at(-1)?.state).toBe("interrupted");
+
+  // The background receipt check confirms the cancel; the draft goes to the original task while this page stays.
+  await expect(page.getByText("已取消排队派发，原指令已放回原任务的输入框。")).toBeVisible();
+  await expect(input(page)).not.toHaveText("回执丢失的指令");
+  await expect(page).toHaveURL(new RegExp(`task=${source}`));
+  await page.getByRole("navigation").getByRole("link", { name: /^回执丢失等待会话/ }).first().click();
+  await expect(page).toHaveURL(new RegExp(`task=${target}`));
+  await expect(input(page)).toHaveText("回执丢失的指令");
+  await expect(page.locator(`#assignment-${queued}`)).toHaveCount(0);
+});
+
+test("取消排队等待响应期间输入新草稿时，不覆盖新草稿并保留取回入口", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const source = await createDeliveredTask(origin, request, "等待响应占用会话");
+  const target = await createDeliveredTask(origin, request, "等待响应目标任务");
+  await addRound(origin, request, source, { instruction: "等待会话交付", sessionId: "inflight-draft-session" }, "running");
+  const queued = await addRound(origin, request, target, { instruction: "原排队指令", sessionId: "inflight-draft-session" }, "queued");
+  const releaseCancel = Promise.withResolvers<void>();
+  const cancelSent = Promise.withResolvers<void>();
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "inflight-draft-session", title: "原会话" }],
+  } }));
+  await page.route(`**/api/assignments/${queued}/cancel`, async route => {
+    cancelSent.resolve();
+    await releaseCancel.promise;
+    await route.continue();
+  }, { times: 1 });
+
+  await page.goto(`${origin}/?task=${target}`);
+  const card = page.locator(`#assignment-${queued}`);
+  await card.getByRole("button", { name: "取消排队", exact: true }).click();
+  await cancelSent.promise;
+  // User types a new draft while the cancel request is in flight.
+  await input(page).fill("刚输入的新草稿");
+  releaseCancel.resolve();
+
+  await expect(card).toHaveCount(0);
+  await expect(input(page)).toHaveText("刚输入的新草稿");
+  const retrieve = page.getByRole("button", { name: "取回原指令", exact: true });
+  await expect(retrieve).toBeVisible();
+
+  // Declining replace keeps both the new draft and the recovery entry.
+  page.once("dialog", dialog => dialog.dismiss());
+  await retrieve.click();
+  await expect(input(page)).toHaveText("刚输入的新草稿");
+  await expect(retrieve).toBeVisible();
+
+  // Clearing the new draft lets the user retrieve the original instruction without losing anything.
+  await input(page).fill("");
+  await retrieve.click();
+  await expect(input(page)).toHaveText("原排队指令");
+  await expect(page.locator('form [name="sessionId"]')).toHaveValue("inflight-draft-session");
+  await expect(retrieve).toHaveCount(0);
+});
+
+test("取消回执延迟确认后读取原指令失败时，保留恢复记录并支持刷新后重试取回并重发", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const source = await createDeliveredTask(origin, request, "延迟读取占用会话");
+  const target = await createDeliveredTask(origin, request, "延迟读取目标任务");
+  await addRound(origin, request, source, { instruction: "等待会话交付", sessionId: "delayed-read-session" }, "running");
+  const queued = await addRound(origin, request, target, { instruction: "延迟恢复的指令", sessionId: "delayed-read-session" }, "queued");
+  let failTargetReads = false;
+  await page.route(url => url.pathname === "/api/sessions", route => route.fulfill({ json: {
+    sessions: [{ sessionId: "delayed-read-session", title: "延迟恢复会话" }],
+  } }));
+  await page.route(`**/api/assignments/${queued}/cancel`, async route => {
+    await route.fetch();
+    failTargetReads = true;
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await page.route(url => url.pathname === `/api/tasks/${target}` && !url.search, route =>
+    failTargetReads ? route.fulfill({ status: 503, json: { error: "目标任务暂时不可用" } }) : route.continue());
+
+  await page.goto(`${origin}/?task=${source}`);
+  await openWorkstationPanel(page);
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  await page.getByRole("list", { name: "工作机队列" }).getByRole("listitem").filter({ hasText: "延迟恢复的指令" })
+    .getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect.poll(async () => (await taskAssignments(origin, request, target)).at(-1)?.state).toBe("interrupted");
+
+  // Delayed receipt confirmation fails to read the original instruction, but keeps a retryable recovery notice.
+  const retrieve = page.getByRole("button", { name: "取回原指令", exact: true });
+  await expect(retrieve).toBeVisible();
+  await expect(page.getByText("已取消排队，但未能读取原指令")).toBeVisible();
+
+  // Recovery survives reload; once the server is reachable again, clicking restores both text and original session,
+  // and the user can immediately resend to that session.
+  failTargetReads = false;
+  await page.reload();
+  await expect(retrieve).toBeVisible();
+  await retrieve.click();
+  await expect(page).toHaveURL(new RegExp(`task=${target}`));
+  await expect(input(page)).toHaveText("延迟恢复的指令");
+  await expect(page.locator('form [name="sessionId"]')).toHaveValue("delayed-read-session");
+  await expect(retrieve).toHaveCount(0);
+
+  const submitButton = page.locator('#dispatch button[type="submit"]');
+  const resent = page.waitForRequest(req => req.method() === "POST" && isBoundRequest(req.url(), `/api/tasks/${target}/assignments`));
+  await expect(submitButton).toBeEnabled();
+  await submitButton.click();
+  expect((await resent).postDataJSON()).toMatchObject({
+    instruction: "延迟恢复的指令",
+    sessionId: "delayed-read-session",
+  });
+});
+
+forkTest("跨任务定点分叉取消排队后回到来源任务并保留目标任务，经真实服务端重发并交付到目标任务", async ({ page, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  // Probe the real codex session scope via a failed resume, then seed a delivered cursor-fork source in sourceTask.
+  const probe = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId: "codex", sessionId: "original-session", instruction: "初始化分叉作用域" },
+  });
+  expect(probe.status()).toBe(201);
+  const { taskId: sourceTask, assignmentId: probeId } = await probe.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, sourceTask))[0].state).toBe("failed");
+
+  const targetCreated = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId: "codex", sessionId: "forked-session", instruction: "跨任务分叉目标" },
+  });
+  expect(targetCreated.status()).toBe(201);
+  const { taskId: targetTask } = await targetCreated.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, targetTask))[0].state).toBe("succeeded");
+
+  const originRoundId = randomUUID();
+  const originResultId = randomUUID();
+  const queuedForkId = randomUUID();
+  const points = [{ cursorId: "after-answer", boundary: "after", canFork: true,
+    anchor: { type: "agent_message", position: "after", messageId: "a" } }];
+  using db = new DatabaseSync(databasePath);
+  const { scope } = db.prepare("SELECT scope FROM assignment_sessions WHERE assignment_id = ?")
+    .get(probeId) as { scope: string };
+  db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, 'codex', '来源首轮', 'succeeded')`)
+    .run(originRoundId, sourceTask);
+  db.prepare(`INSERT INTO results (id, assignment_id, text) VALUES (?, ?, '来源交付结果')`)
+    .run(originResultId, originRoundId);
+  db.prepare(`INSERT INTO assignment_sessions (assignment_id, scope, session_id, cursor_id, cursor_position, fork_points)
+    VALUES (?, ?, 'original-session', 'after-answer', 'after', ?)`)
+    .run(originRoundId, scope, JSON.stringify(points));
+  db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, 'codex', '跨任务分叉重发指令', 'queued')`)
+    .run(queuedForkId, targetTask);
+  db.prepare(`INSERT INTO assignment_sessions
+    (assignment_id, scope, requested_session_id, fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id)
+    VALUES (?, ?, 'original-session', ?, ?, 'after-answer')`)
+    .run(queuedForkId, `fork:${scope}`, queuedForkId, originRoundId);
+
+  await page.goto(`${origin}/?task=${targetTask}`);
+  const card = page.locator(`#assignment-${queuedForkId}`);
+  await expect(card).toBeVisible();
+  await card.getByRole("button", { name: "取消排队", exact: true }).click();
+
+  // Recovery navigates to the fork's origin task, preserves targetTask, and resends via the real /assignments/fork API.
+  await expect(page).toHaveURL(new RegExp(`task=${sourceTask}`));
+  await expect(page.locator("#dispatch")).toHaveAttribute("aria-label", "分叉续聊");
+  await expect(page.locator("#dispatch")).toContainText("跨任务分叉目标");
+  await expect(input(page)).toHaveText("跨任务分叉重发指令");
+  const confirmFork = page.getByRole("button", { name: "确认分叉并发送", exact: true });
+  await expect(confirmFork).toBeEnabled();
+  await confirmFork.click();
+
+  await expect.poll(async () => {
+    const items = await taskAssignments(origin, request, targetTask);
+    const delivered = items.find((item: { assignmentId: string; state: string; instruction: string }) =>
+      item.assignmentId !== queuedForkId && item.instruction === "跨任务分叉重发指令");
+    return delivered && {
+      state: delivered.state,
+      sessionId: delivered.sessionId,
+      forkDeliveredFromAssignmentId: delivered.forkDeliveredFromAssignmentId,
+      forkCursorId: delivered.forkCursorId,
+    };
+  }).toEqual({
+    state: "succeeded",
+    sessionId: "forked-session",
+    forkDeliveredFromAssignmentId: originRoundId,
+    forkCursorId: "after-answer",
+  });
+});
+
+forkTest("恢复型分叉取消排队后保留分叉来源，即时取消和延迟取回均经真实分叉接口重发至新分支", async ({ page, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  const firstCreated = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId: "codex", sessionId: "original-session", instruction: "即时恢复型分叉原失败" },
+  });
+  expect(firstCreated.status()).toBe(201);
+  const { taskId, assignmentId: failedId } = await firstCreated.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))[0].state).toBe("failed");
+
+  // Block original-session so the real recovery fork stays queued.
+  const blockerId = randomUUID();
+  using db = new DatabaseSync(databasePath);
+  db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state, execution_session_id)
+    VALUES (?, ?, 'codex', '会话占位', 'needs_check', 'original-session')`).run(blockerId, taskId);
+  const enqueued = await request.post(`${origin}/api/tasks/${taskId}/assignments/fork`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { toolId: "codex", instruction: "即时恢复型分叉指令", forkFromAssignmentId: failedId },
+  });
+  expect(enqueued.status()).toBe(201);
+  const { assignmentId: queuedForkId } = await enqueued.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))
+    .find((item: { assignmentId: string }) => item.assignmentId === queuedForkId)?.state).toBe("queued");
+
+  // Immediate cancel preserves fork source (not plain existing parent session).
+  await page.goto(`${origin}/?task=${taskId}`);
+  const card = page.locator(`#assignment-${queuedForkId}`);
+  await expect(card).toBeVisible();
+  await card.getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect(card).toHaveCount(0);
+  await expect(page.locator("#dispatch")).toHaveAttribute("aria-label", "分叉续聊");
+  await expect(input(page)).toHaveText("即时恢复型分叉指令");
+  await expect(page.locator('form [name="sessionId"]')).toHaveCount(0);
+
+  // Release blocker and resend via real /assignments/fork -> delivers on forked-session.
+  db.prepare("UPDATE assignments SET state = 'interrupted' WHERE id = ?").run(blockerId);
+  const confirmFork = page.getByRole("button", { name: "确认分叉并发送", exact: true });
+  await expect(confirmFork).toBeEnabled();
+  await confirmFork.click();
+  await expect.poll(async () => {
+    const resent = (await taskAssignments(origin, request, taskId))
+      .find((item: { assignmentId: string; instruction: string }) =>
+        item.assignmentId !== queuedForkId && item.instruction === "即时恢复型分叉指令");
+    return resent && { state: resent.state, sessionId: resent.sessionId, forkFromAssignmentId: resent.forkFromAssignmentId };
+  }).toEqual({ state: "succeeded", sessionId: "forked-session", forkFromAssignmentId: failedId });
+
+  // Delayed receipt confirmation after failed read + reload also preserves recovery fork source.
+  const secondCreated = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { projectId, toolId: "codex", sessionId: "original-session", instruction: "延迟恢复型分叉原失败" },
+  });
+  expect(secondCreated.status()).toBe(201);
+  const { taskId: task2, assignmentId: failed2 } = await secondCreated.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, task2))[0].state).toBe("failed");
+
+  const blocker2 = randomUUID();
+  db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state, execution_session_id)
+    VALUES (?, ?, 'codex', '延迟占位', 'needs_check', 'original-session')`).run(blocker2, task2);
+  const enqueued2 = await request.post(`${origin}/api/tasks/${task2}/assignments/fork`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { toolId: "codex", instruction: "延迟恢复型分叉指令", forkFromAssignmentId: failed2 },
+  });
+  expect(enqueued2.status()).toBe(201);
+  const { assignmentId: queuedFork2 } = await enqueued2.json();
+
+  let failTask2 = false;
+  await page.route(`**/api/assignments/${queuedFork2}/cancel`, async route => {
+    await route.fetch();
+    failTask2 = true;
+    await route.abort("connectionreset");
+  }, { times: 1 });
+  await page.route(url => url.pathname === `/api/tasks/${task2}` && !url.search, route =>
+    failTask2 ? route.fulfill({ status: 503, json: { error: "暂时不可用" } }) : route.continue());
+
+  await page.goto(`${origin}/?task=${taskId}`);
+  await openWorkstationPanel(page);
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  await page.getByRole("list", { name: "工作机队列" }).getByRole("listitem").filter({ hasText: "延迟恢复型分叉指令" })
+    .getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect.poll(async () => (await taskAssignments(origin, request, task2))
+    .find((item: { assignmentId: string }) => item.assignmentId === queuedFork2)?.state).toBe("interrupted");
+
+  const retrieve = page.getByRole("button", { name: "取回原指令", exact: true });
+  await expect(retrieve).toBeVisible();
+  failTask2 = false;
+  db.prepare("UPDATE assignments SET state = 'interrupted' WHERE id = ?").run(blocker2);
+  await page.reload();
+  await expect(retrieve).toBeVisible();
+  await retrieve.click();
+
+  await expect(page).toHaveURL(new RegExp(`task=${task2}`));
+  await expect(page.locator("#dispatch")).toHaveAttribute("aria-label", "分叉续聊");
+  await expect(input(page)).toHaveText("延迟恢复型分叉指令");
+  await expect(confirmFork).toBeEnabled();
+  await confirmFork.click();
+  await expect.poll(async () => {
+    const resent = (await taskAssignments(origin, request, task2))
+      .find((item: { assignmentId: string; instruction: string }) =>
+        item.assignmentId !== queuedFork2 && item.instruction === "延迟恢复型分叉指令");
+    return resent && { state: resent.state, sessionId: resent.sessionId, forkFromAssignmentId: resent.forkFromAssignmentId };
+  }).toEqual({ state: "succeeded", sessionId: "forked-session", forkFromAssignmentId: failed2 });
+});
+
+test("跨工作机交接取消排队后恢复完整材料到新任务，重发经真实服务端保留交接正文", async ({ page, request, workstation }) => {
+  const { origin, receivedPrompts } = workstation;
+  // Hold all 4 concurrent execution slots so the real external-handoff task stays queued.
+  for (let index = 0; index < 4; index++) {
+    const hold = await request.post(`${origin}/api/tasks`, {
+      headers: { "Idempotency-Key": randomUUID() },
+      data: { projectId, toolId, instruction: "等待会话交付" },
+    });
+    expect(hold.status()).toBe(201);
+    const { taskId: holdTask } = await hold.json();
+    await expect.poll(async () => (await taskAssignments(origin, request, holdTask))[0].state).toBe("running");
+  }
+  const externalMaterial = {
+    kind: "external",
+    source: {
+      workstationUuid: randomUUID(),
+      projectId: "remote-project",
+      taskId: "remote-task",
+      assignmentId: "remote-assignment",
+      resultId: "remote-result",
+      label: "远端开发机",
+    },
+    quote: { objective: "远端原始目标", text: "远端交付的关键上下文正文" },
+    evidence: { text: "远端核对差异证据" },
+  };
+  const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const created = await request.post(`${origin}/api/tasks`, {
+    headers: { "Idempotency-Key": randomUUID(), "X-Windrose-Expected-Workstation": workstationUuid },
+    data: { projectId, toolId, instruction: "跨机续办指令", material: externalMaterial },
+  });
+  expect(created.status()).toBe(201);
+  const { taskId: externalTask, assignmentId: queuedExternalId } = await created.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, externalTask))[0].state).toBe("queued");
+
+  await page.goto(`${origin}/?task=${externalTask}`);
+  const card = page.locator(`#assignment-${queuedExternalId}`);
+  await expect(card).toBeVisible();
+  await card.getByRole("button", { name: "取消排队", exact: true }).click();
+
+  // Cancelling restores the full external handoff material and instruction into the new-task composer.
+  await expect(page).toHaveURL(/\/\?new/);
+  await expect(input(page)).toHaveText("跨机续办指令");
+  await expect(page.locator("#dispatch")).toContainText("远端开发机");
+  await expect(page.locator("#dispatch")).toContainText("远端交付的关键上下文正文");
+  await expect(page.locator("#dispatch")).toContainText("远端核对差异证据");
+
+  workstation.releaseDelivery();
+  const createdResent = page.waitForResponse(res => res.request().method() === "POST" &&
+    isBoundRequest(res.url(), "/api/tasks") && res.status() === 201);
+  const submitButton = page.locator('#dispatch button[type="submit"]');
+  await expect(submitButton).toBeEnabled();
+  await submitButton.click();
+  const { taskId: resentTaskId } = await (await createdResent).json();
+  expect(resentTaskId).not.toBe(externalTask);
+  await expect.poll(async () => (await taskAssignments(origin, request, resentTaskId))[0].state).toBe("succeeded");
+  const [resentAssignment] = await taskAssignments(origin, request, resentTaskId);
+  expect(resentAssignment.externalHandoff).toEqual(externalMaterial);
+  expect(receivedPrompts.some(prompt =>
+    prompt.includes("远端交付的关键上下文正文") && prompt.includes("远端核对差异证据") && prompt.includes("跨机续办指令"),
+  )).toBe(true);
+});
+
+test("后台核对确认其他任务的分叉取消时，不改动当前任务的输入框和分叉来源", async ({ page, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  const currentTask = await createDeliveredTask(origin, request, "当前停留任务");
+  const otherTask = await createDeliveredTask(origin, request, "验证默认续聊 后台分叉目标任务");
+  const [otherRound] = await taskAssignments(origin, request, otherTask);
+  const queuedForkId = randomUUID();
+  const points = [{ cursorId: "other-after", boundary: "after", canFork: true,
+    anchor: { type: "agent_message", position: "after", messageId: "b" } }];
+  using db = new DatabaseSync(databasePath);
+  db.prepare(`INSERT INTO assignments (id, task_id, tool_id, instruction, state) VALUES (?, ?, ?, ?, 'queued')`)
+    .run(queuedForkId, otherTask, toolId, "后台分叉原指令");
+  db.prepare(`INSERT INTO assignment_sessions
+    (assignment_id, scope, requested_session_id, fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id)
+    VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(queuedForkId, "fork-scope", "fork-session", queuedForkId, otherRound.assignmentId, "other-after");
+
+  await page.route(url => url.pathname === `/api/tasks/${otherTask}` && url.searchParams.get("view") !== "bodies", async route => {
+    const response = await route.fetch();
+    const detail = await response.json();
+    await route.fulfill({ response, json: {
+      ...detail,
+      assignments: detail.assignments?.map((item: { assignmentId: string }) =>
+        item.assignmentId === otherRound.assignmentId ? { ...item, forkPoints: points } : item),
+    } });
+  });
+  await page.route(`**/api/assignments/${queuedForkId}/cancel`, async route => {
+    await route.fetch();
+    await route.abort("connectionreset");
+  }, { times: 1 });
+
+  await page.goto(`${origin}/?task=${currentTask}`);
+  await input(page).fill("当前任务的草稿");
+  await openWorkstationPanel(page);
+  await page.getByText(/工作机队列 · 1 条等待/).click();
+  await page.getByRole("list", { name: "工作机队列" }).getByRole("listitem").filter({ hasText: "后台分叉原指令" })
+    .getByRole("button", { name: "取消排队", exact: true }).click();
+  await expect.poll(async () => (await taskAssignments(origin, request, otherTask)).at(-1)?.state).toBe("interrupted");
+
+  // Background check restores otherTask's fork without disturbing currentTask's composer or fork source.
+  await expect(page.getByText("已取消排队派发，原指令已放回原任务的输入框。")).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`task=${currentTask}`));
+  await expect(page.locator("#dispatch")).not.toHaveAttribute("aria-label", "分叉续聊");
+  await expect(input(page)).toHaveText("当前任务的草稿");
+
+  // Opening otherTask shows its restored fork source and instruction.
+  await page.getByRole("navigation").getByRole("link", { name: /^验证默认续聊 后台分叉目标任务/ }).first().click();
+  await expect(page).toHaveURL(new RegExp(`task=${otherTask}`));
+  await expect(page.locator("#dispatch")).toHaveAttribute("aria-label", "分叉续聊");
+  await expect(input(page)).toHaveText("后台分叉原指令");
 });
 
 test("从总览打开阻塞派发，可远程停止旧执行或只取回草稿", async ({ page, request, workstation }) => {

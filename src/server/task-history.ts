@@ -11,6 +11,9 @@ export const taskStatusAssignment = `coalesce((
   SELECT rowid FROM assignments WHERE task_id = t.id AND state IN (${activeAssignmentStates})
   ORDER BY CASE state WHEN 'needs_check' THEN 1 WHEN 'queued' THEN 2 ELSE 0 END, rowid DESC LIMIT 1
 ), (
+  -- Cancelled queue entries left the conversation; they speak for the task only when nothing else is there.
+  SELECT rowid FROM assignments WHERE task_id = t.id AND cancelled_at IS NULL ORDER BY rowid DESC LIMIT 1
+), (
   SELECT rowid FROM assignments WHERE task_id = t.id ORDER BY rowid DESC LIMIT 1
 ))`;
 
@@ -98,7 +101,7 @@ function prepareSnippet(db: DatabaseSync) {
     FROM tasks WHERE id = $taskId`);
   const firstAssignment = db.prepare(`
     SELECT rowid AS ordinal, id AS assignmentId, tool_id AS toolId
-    FROM assignments WHERE task_id = ? ORDER BY rowid LIMIT 1
+    FROM assignments WHERE task_id = ? AND cancelled_at IS NULL ORDER BY rowid LIMIT 1
   `);
   // Iterate position metadata in index order so a winning row stops the scan immediately.
   const positions = db.prepare(`
@@ -106,7 +109,7 @@ function prepareSnippet(db: DatabaseSync) {
       ${matchAt("r.text")} AS resultAt, ${matchAt("a.error")} AS errorAt,
       ${matchAt("a.instruction")} AS instructionAt
     FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-    WHERE a.task_id = $taskId ORDER BY a.rowid DESC
+    WHERE a.task_id = $taskId AND a.cancelled_at IS NULL ORDER BY a.rowid DESC
   `);
   function locate(taskId: string, query: string): MatchSource | undefined {
     const positionsInTask = taskPosition.get({ $taskId: taskId, $query: query });
@@ -220,7 +223,7 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
   if (query) {
     clauses.push(`(${matchAt("t.title")} > 0 OR ${matchAt("t.objective")} > 0 OR EXISTS (
       SELECT 1 FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-      WHERE a.task_id = t.id AND ${matchingAssignment}
+      WHERE a.task_id = t.id AND a.cancelled_at IS NULL AND ${matchingAssignment}
     ))`);
     params.$query = query;
   }

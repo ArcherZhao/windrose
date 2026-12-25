@@ -62,6 +62,11 @@ const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
 
 const requestTransportError = /^(?:failed to fetch|load failed|networkerror[^。]*)/i;
 
+// Cancelled queue entries never ran and their instruction went back to the composer; views leave them out.
+function visibleAssignments(task) {
+  return task.assignments.filter(item => !item.cancelledAt);
+}
+
 function approvalFromLocation() {
   return parseApprovalLink(new URL(location.href));
 }
@@ -319,6 +324,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [projectManagerOpen, setProjectManagerOpen] = useState(false);
   const [pending, setPending] = useState(pendingCommands);
+  const [cancelledReturns, setCancelledReturns] = useState(() => client.cancelledQueueReturns.list());
+  const [resolvingCancelledReturns, setResolvingCancelledReturns] = useState(() => new Set());
+  const [preparingCancel, setPreparingCancel] = useState(null);
+  const queueReturns = useRef(new Map());
   const [checkingReceiptKey, setCheckingReceiptKey] = useState(null);
   const [receiptWake, wakeReceiptCheck] = useState(0);
   const automaticReceiptChecks = useRef(new Map());
@@ -480,10 +489,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     showDispatchRecoveries(client.updateDispatchRecoveries(update));
   }
 
+  function setTransientSourceFor(targetTaskId, source) {
+    if (source) client.dispatchSources.set(targetTaskId, source);
+    else client.dispatchSources.delete(targetTaskId);
+    if (currentTaskId.current === targetTaskId) showTransientSource(source);
+  }
+
   function setTransientSource(source) {
-    if (source) client.dispatchSources.set(currentTaskId.current, source);
-    else client.dispatchSources.delete(currentTaskId.current);
-    showTransientSource(source);
+    setTransientSourceFor(currentTaskId.current, source);
   }
 
   function updateRecovery(key, changes) {
@@ -537,9 +550,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, [reviewReasonDrafts, pending, writing]);
   const records = task?.assignments;
   const { assignmentsById, results } = useMemo(() => {
+    // Cancelled queue entries never ran and their instruction went back to the composer, so reading leaves them out.
+    // Turn numbers still count them, matching compact reads and history search.
     const assignments = records?.map((item, index) => ({
       item, turn: item.turn ?? index + 1, toolName: toolNames.get(item.toolId) ?? item.toolId, label: `第 ${item.turn ?? index + 1} 次派发 · ${toolNames.get(item.toolId) ?? item.toolId}`,
-    })) ?? [];
+    })).filter(entry => !entry.item.cancelledAt) ?? [];
     return {
       assignmentsById: new Map(assignments.map(entry => [entry.item.assignmentId, entry])),
       results: new Map(assignments.flatMap(({ item, label }) =>
@@ -803,8 +818,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   useEffect(() => {
     const sync = () => setPending(pendingCommands());
     const stopSync = subscribe("pending", sync);
+    const syncCancelled = () => setCancelledReturns(client.cancelledQueueReturns.list());
+    const stopCancelledSync = client.subscribeCancelledQueue(syncCancelled);
     sync();
+    syncCancelled();
     const syncStorage = event => {
+      if (client.cancelledQueueReturns.affectsStorageEvent(event)) syncCancelled();
       if (!affectsStorageEvent(event)) return;
       if (event.key === null) {
         automaticReceiptChecks.current.clear();
@@ -818,6 +837,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const restore = event => {
       if (event.persisted) {
         sync();
+        syncCancelled();
         setReload(value => value + 1);
       }
     };
@@ -851,6 +871,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     window.addEventListener("windrose-launch", routeChanged);
     return () => {
       stopSync();
+      stopCancelledSync();
       window.removeEventListener("storage", syncStorage);
       window.removeEventListener("pageshow", restore);
       window.removeEventListener("popstate", routeChanged);
@@ -925,13 +946,45 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     if (affectedTaskId === currentTaskId.current) wakeTaskPoll.current?.();
   }
 
-  async function restoreDraft(command, key, { source = null } = {}) {
+  // Runs only for a successful queue cancel, so a refused or unsent cancel never touches the composer.
+  function onQueueCancelled(receipt, command) {
+    const queued = /^\/api\/assignments\/([^/]+)\/cancel$/.exec(command.path);
+    if (!queued || typeof receipt.taskId !== "string") return;
+    const assignmentId = decodeURIComponent(queued[1]);
+    const prepared = queueReturns.current.get(assignmentId);
+    queueReturns.current.delete(assignmentId);
+    void returnCancelledDispatch(receipt.taskId, assignmentId, prepared, command.workstationUuid);
+  }
+
+  function draftSnapshot(key) {
+    const existing = drafts.current.get(key);
+    const previous = client.dispatchRecoveries.get(key);
+    const editor = composerInput.current?.element;
+    const activeForm = editor?.dataset.draftKey === key ? editor.closest("form") : null;
+    return {
+      revision: existing?.revision ?? null,
+      recoveryKey: previous?.key ?? null,
+      source: activeForm ? dispatchSource : null,
+      sessionId: activeForm?.elements.namedItem("sessionId")?.value ?? "",
+    };
+  }
+
+  function sameDraftSnapshot(before, after) {
+    return Boolean(before) &&
+      before.revision === after.revision &&
+      before.recoveryKey === after.recoveryKey &&
+      sameDispatchSource(before.source, after.source) &&
+      before.sessionId === after.sessionId;
+  }
+
+  // Whether restoring `command` into the draft at `key` would replace something the user has there.
+  function draftReplacementConflict(command, key, source = null) {
     const { instruction, instructionParts, fileReferenceBinding } = command.input;
     const content = { instruction, instructionParts, fileReferenceBinding };
     const existing = drafts.current.get(key);
     const sameImage = existing?.image && command.draft?.imageDraftId &&
       imageDraftIds.get(existing.image.file) === command.draft.imageDraftId;
-    const previous = dispatchRecoveries.get(key);
+    const previous = client.dispatchRecoveries.get(key);
     const editor = composerInput.current?.element;
     const activeForm = editor?.dataset.draftKey === key ? editor.closest("form") : null;
     const previousSource = previous ? previous.source : activeForm ? dispatchSource : null;
@@ -940,9 +993,19 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const bareSession = previousSource && Object.keys(previousSource).length === 1 && Boolean(previousSource.assignmentId);
     const emptyDefault = !previous && (automatic || bareSession) && !existing?.instruction && !existing?.image && !previousSession;
     const replacesSource = previousSource && !emptyDefault && !sameDispatchSource(previousSource, source);
-    if ((existing?.instruction && !sameDraftInstruction(existing, content) || existing?.image && !sameImage ||
-      replacesSource || previousSession) &&
-      !window.confirm("取回将替换当前草稿中不同的指令、截图或派发来源。继续吗？")) return false;
+    return Boolean(existing?.instruction && !sameDraftInstruction(existing, content) || existing?.image && !sameImage ||
+      replacesSource || previousSession);
+  }
+
+  const replaceDraftQuestion = "取回将替换当前草稿中不同的指令、截图或派发来源。继续吗？";
+
+  async function restoreDraft(command, key, { source = null, preconfirmed = false } = {}) {
+    const { instruction, instructionParts, fileReferenceBinding } = command.input;
+    const content = { instruction, instructionParts, fileReferenceBinding };
+    const existing = drafts.current.get(key);
+    const sameImage = existing?.image && command.draft?.imageDraftId &&
+      imageDraftIds.get(existing.image.file) === command.draft.imageDraftId;
+    if (!preconfirmed && draftReplacementConflict(command, key, source) && !window.confirm(replaceDraftQuestion)) return false;
     if (command.key) {
       const pending = pendingCommands();
       if (!pending.some(item => item.key === command.key)) {
@@ -1003,27 +1066,36 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     return true;
   }
 
-  async function recoverDispatch(command, id, projectId, source, {
-    fromFailed = false, fromUnconfirmed = false, reselectMaterial = false, handoff = false, unconfirmedFork = false, origin,
-  } = {}) {
+  function recoveryKeyFor(command, id, projectId, source) {
     const key = id ? JSON.stringify(["task", id]) : projectDraftKey(projectId, bootstrap?.workstationUuid,
       command.input.kind === "assistant");
-    const recoveryDraftKey = id && source?.cursorId ? forkPointDraftKey(id, source) : key;
-    if (!await restoreDraft(command, recoveryDraftKey, { source }) || (origin && !originStillOpen(origin))) return;
-    const switchingTask = currentTaskId.current !== id;
+    return id && source?.cursorId ? forkPointDraftKey(id, source) : key;
+  }
+
+  async function recoverDispatch(command, id, projectId, source, {
+    fromFailed = false, fromUnconfirmed = false, reselectMaterial = false, handoff = false, unconfirmedFork = false, cancelled = false,
+    preconfirmed = false, stay = false, origin,
+  } = {}) {
+    const recoveryDraftKey = recoveryKeyFor(command, id, projectId, source);
+    if (!await restoreDraft(command, recoveryDraftKey, { source, preconfirmed }) || (origin && !originStillOpen(origin))) return false;
+    // `stay` writes another task's draft in place; the user finds it when they open that task.
+    const switchingTask = !stay && currentTaskId.current !== id;
     if (switchingTask) navigate(id);
     if (source?.cursorId && id) {
       const previous = client.dispatchSources.get(id);
-      setTransientSource({ source, explicit: true,
+      setTransientSourceFor(id, { source, explicit: true,
         beforeFork: previous?.source?.cursorId ? previous.beforeFork : previous });
     } else if (id && client.dispatchSources.get(id)?.source?.cursorId) {
       // The new task recovery owns the composer. The fork's separate draft remains available.
-      setTransientSource(undefined);
+      setTransientSourceFor(id, undefined);
     }
-    if (isForkCommand(command) && source?.forkFromAssignmentId) {
+    if ((isForkCommand(command) || cancelled) && source?.forkFromAssignmentId && (!stay || currentTaskId.current === id)) {
       setForkRefreshRequest({ taskId: id, assignmentId: source.forkFromAssignmentId });
     }
-    const sessionMode = isRecentCommand(command) ? "recent" : command.input.sessionId || command.input.reselectSession ? "existing" : "new";
+    // A cancelled queue entry still names the session it was sent to; keep that choice.
+    const keptSession = cancelled && !source && command.targetSessionId ? command.targetSessionId : "";
+    const sessionMode = isRecentCommand(command) ? "recent"
+      : keptSession || command.input.sessionId || command.input.reselectSession ? "existing" : "new";
     setDispatchRecoveries(current => new Map(current).set(recoveryDraftKey, {
       key: crypto.randomUUID(), input: command.input, source, toolId: command.input.toolId, handoff,
       ...(command.input.composerSettings && { modelTarget: modelRecoveryTarget({
@@ -1035,38 +1107,79 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       ...(command.contextRecovery === "downgraded" ? { legacyWorkstationUuid: bootstrap?.workstationUuid ?? null } : {}),
       requiresContextReview: referenceRecoveryNeedsContextReview(command) ||
         ["preview-stale", "identity-changed"].includes(command.contextRecovery),
-      sessionMode, sessionId: "",
+      sessionMode, sessionId: keptSession,
     }));
     if (!id) setRecoveryProject({ id: projectId, kind: command.input.kind });
+    const elsewhere = stay && currentTaskId.current !== id;
     if (switchingTask) focusTaskComposer.current = true;
-    else focusComposer();
-    setMessage(unconfirmedFork ? "已取回分叉草稿。原派发的受理状态仍未确认。"
+    else if (!elsewhere) focusComposer();
+    setMessage(cancelled && elsewhere ? "已取消排队派发，原指令已放回原任务的输入框。"
+      : cancelled ? "已取消排队，原指令已放回输入框。"
+      : unconfirmedFork ? "已取回分叉草稿。原派发的受理状态仍未确认。"
       : fromUnconfirmed ? `已取回派发草稿。旧执行可能仍在修改原项目。${reselectMaterial ? "原交接材料需重新选择。" : ""}`
       : fromFailed ? "已取回失败派发。原派发可能已产生文件或其他副作用，请检查后再提交。"
       : "已取回派发草稿。请核对来源、工具和截图后再提交。", { tone: unconfirmedFork ? "error" : "status" });
+    return true;
   }
 
   function restoreFailedDispatch(item, mode) {
+    if (busy) return;
+    const plan = dispatchRecoveryPlan(item, mode);
+    if (plan) void recoverDispatch(plan.command, plan.id, plan.projectId, plan.source, plan.options);
+  }
+
+  // The draft a recovery would write, without touching the composer yet.
+  function dispatchRecoveryPlan(item, mode, { detail = task, cancelled = false, alreadyCancelled = false } = {}) {
     const fromUnconfirmed = item.state === "needs_check";
-    if (!task || (!canRecoverAssignment(item) && (!fromUnconfirmed || item.review || mode)) || busy) return;
-    if (!projects.some(project => project.id === task.projectId)) {
-      setMessage("原项目已不可用。可复制本轮指令。");
-      return;
+    if (!detail || (!cancelled && !canRecoverAssignment(item) && (!fromUnconfirmed || item.review || mode))) return null;
+    const project = projects.find(entry => entry.id === detail.projectId);
+    if (!project) {
+      if (!alreadyCancelled) setMessage(cancelled ? "原项目已不可用，排队未取消。可复制本轮指令。" : "原项目已不可用。可复制本轮指令。");
+      return null;
+    }
+    if (cancelled && !mode && item.externalHandoff) {
+      const { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings } = item;
+      return {
+        command: { input: { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings } },
+        id: null,
+        projectId: detail.projectId,
+        source: null,
+        externalHandoff: {
+          projectId: detail.projectId,
+          ...(project.kind === "assistant" ? { kind: "assistant" } : {}),
+          toolId,
+          workstationUuid: bootstrap?.workstationUuid ?? null,
+          material: item.externalHandoff,
+        },
+        options: { fromFailed: false, fromUnconfirmed: false, cancelled: true, reselectMaterial: false, handoff: false },
+      };
     }
     const originalSource = item.sourceResultId ? { resultId: item.sourceResultId, range: item.sourceRange,
       ...(item.sourceRange === undefined ? { unknownRange: true } : {}) }
       : !fromUnconfirmed && item.resumeFromAssignmentId ? { assignmentId: item.resumeFromAssignmentId } : null;
     const handoff = mode === "handoff";
     const fork = mode === "fork";
-    if (fork && (!item.canFork || item.forkStatus === "unknown")) return;
+    if (fork && (!item.canFork || item.forkStatus === "unknown")) return null;
     // A fixed attachment or explicit result range belongs to its original result.
     const keepHandoffSource = handoff && item.sourceResultId &&
       (item.hasMaterial || item.sourceRange || item.sourceRange === undefined);
     const latestResult = handoff && !keepHandoffSource
-      ? task.assignments.findLast(entry => entry.state === "succeeded" && entry.result)?.result : null;
-    const rejectedFork = item.forkStatus === "rejected" && !mode;
-    const source = rejectedFork && item.forkDeliveredFromAssignmentId && item.forkCursorId
-      ? { forkFromAssignmentId: item.forkDeliveredFromAssignmentId, cursorId: item.forkCursorId }
+      ? detail.assignments.findLast(entry => entry.state === "succeeded" && entry.result)?.result : null;
+    const rejectedFork = (item.forkStatus === "rejected" || cancelled) && !mode;
+    const forkRoot = item.forkFromAssignmentId && item.forkFromAssignmentId !== item.assignmentId
+      ? detail.assignments.find(entry => entry.assignmentId === item.forkFromAssignmentId) : null;
+    const cursorFork = Boolean(rejectedFork && item.forkDeliveredFromAssignmentId && item.forkCursorId &&
+      forkRoot?.forkStatus !== "created");
+    const recoveryFork = Boolean(cancelled && !mode && !cursorFork && item.forkFromAssignmentId);
+    const crossTaskFork = Boolean(cursorFork && item.sourceTasks?.fork?.taskId &&
+      item.sourceTasks.fork.taskId !== detail.taskId);
+    const source = cursorFork
+      ? {
+        forkFromAssignmentId: item.forkDeliveredFromAssignmentId,
+        cursorId: item.forkCursorId,
+        ...(crossTaskFork ? { target: { taskId: detail.taskId, title: taskDisplayTitle(detail) } } : {}),
+      }
+      : recoveryFork ? { forkFromAssignmentId: item.forkFromAssignmentId }
       : fork ? { forkFromAssignmentId: item.assignmentId }
       : handoff && !keepHandoffSource ? latestResult && { resultId: latestResult.resultId }
       : originalSource;
@@ -1077,11 +1190,265 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     const reuseMaterial = item.hasMaterial && source?.resultId === item.sourceResultId &&
       (!fromUnconfirmed || bootstrap?.capabilities?.assignmentRecovery === true);
     const { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings } = item;
-    void recoverDispatch({ input: { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings,
+    return { command: { input: { instruction, instructionParts, fileReferenceBinding, toolId, modelId, reasoningEffort, sessionOptions, composerSettings,
       ...(reuseMaterial ? { material: { reuseFromAssignmentId: item.assignmentId } } : {}),
-      reselectSession: !mode && !fromUnconfirmed && item.resumed && !item.resumeFromAssignmentId },
-      targetSessionId: mode || fromUnconfirmed ? undefined : item.targetSessionId, hadImage: Boolean(item.image) },
-    task.taskId, task.projectId, source, { fromFailed: true, fromUnconfirmed, reselectMaterial: item.hasMaterial && !reuseMaterial, handoff });
+      reselectSession: !mode && !fromUnconfirmed && !cursorFork && !recoveryFork && item.resumed && !item.resumeFromAssignmentId },
+      targetSessionId: mode || fromUnconfirmed || cursorFork || recoveryFork ? undefined : item.targetSessionId, hadImage: Boolean(item.image) },
+    id: crossTaskFork ? item.sourceTasks.fork.taskId : detail.taskId, projectId: detail.projectId, source, options: { fromFailed: !cancelled, fromUnconfirmed, cancelled,
+      reselectMaterial: item.hasMaterial && !reuseMaterial, handoff } };
+  }
+
+  const replaceExternalDraftQuestion = "当前窗口中还有未提交的跨机交接草稿。是否替换它？";
+
+  function restoreExternalHandoffDraft(plan, { stay = false, preconfirmed = false } = {}) {
+    const previous = client.externalDraft;
+    if (!preconfirmed && previous && !window.confirm(replaceExternalDraftQuestion)) return false;
+    if (previous) {
+      const previousKey = JSON.stringify(["external", previous.key, previous.projectId]);
+      client.clearExternalDraft(previousKey);
+    }
+    const nextExternal = { ...plan.externalHandoff, key: crypto.randomUUID() };
+    const nextKey = JSON.stringify(["external", nextExternal.key, nextExternal.projectId]);
+    const { instruction, instructionParts, fileReferenceBinding, toolId, composerSettings } = plan.command.input;
+    setDraft(drafts.current, nextKey, { instruction, instructionParts, fileReferenceBinding });
+    setDispatchRecoveries(current => new Map(current).set(nextKey, {
+      key: crypto.randomUUID(),
+      input: plan.command.input,
+      source: null,
+      toolId,
+      handoff: false,
+      ...(composerSettings && { modelTarget: modelRecoveryTarget({
+        workstationUuid: plan.externalHandoff.workstationUuid ?? bootstrap?.workstationUuid,
+        toolId, sessionMode: "new",
+      }) }),
+      requireImage: false,
+      legacyContextDispatch: false,
+      requiresContextReview: false,
+      sessionMode: "new",
+      sessionId: "",
+    }));
+    client.setExternalDraft(nextExternal);
+    const onNewTask = currentTaskId.current === null && !toolsPage && !memoryPage && !personalAgentPage;
+    const switchingTask = !stay && !onNewTask;
+    if (switchingTask) navigate(null);
+    if (switchingTask) focusTaskComposer.current = true;
+    else if (!stay || onNewTask) focusComposer();
+    setMessage(stay && !onNewTask
+      ? "已取消排队派发，原指令和交接材料已放回新任务输入框。"
+      : "已取消排队，原指令和交接材料已放回新任务输入框。", { tone: "status" });
+    return true;
+  }
+
+  // A queued dispatch never reached the tool, so cancelling it hands its instruction back to the composer.
+  // Reading the original and settling any draft replacement happen before the cancel is sent; the composer is
+  // written only once the cancel succeeds. A failed read, a declined replacement or a failed cancel leaves both
+  // the queue entry and the composer as they were.
+  async function queuedDispatchPlan(taskId, assignmentId, { alreadyCancelled = false } = {}) {
+    let detail = task?.taskId === taskId ? task : null;
+    let item = detail?.assignments.find(entry => entry.assignmentId === assignmentId);
+    if (typeof item?.instruction !== "string" || (item.hasExternalHandoff && !item.externalHandoff)) {
+      try {
+        detail = await api(`/api/tasks/${encodeURIComponent(taskId)}`);
+      } catch (error) {
+        return { problem: alreadyCancelled ? (error.message || "未能读取原指令。")
+          : `未能读取原指令，排队未取消。${error.message ?? ""}` };
+      }
+      item = detail?.assignments?.find(entry => entry.assignmentId === assignmentId);
+    }
+    // Reviews are not composer drafts; they are cancelled without a restore.
+    if (item?.review) return { review: true };
+    if (!item || typeof item.instruction !== "string") {
+      return { problem: alreadyCancelled ? "未能读取原指令。" : "未能读取原指令，排队未取消。" };
+    }
+    if (item.hasExternalHandoff && !item.externalHandoff) {
+      return { problem: alreadyCancelled ? "未能读取跨机交接材料。" : "未能读取跨机交接材料，排队未取消。" };
+    }
+    if (alreadyCancelled && !projects.some(project => project.id === detail.projectId)) {
+      return { projectMissing: true, problem: "原项目已不可用。" };
+    }
+    const plan = dispatchRecoveryPlan(item, undefined, { detail, cancelled: true, alreadyCancelled });
+    return plan ? { plan } : { problem: "" };
+  }
+
+  async function returnCancelledDispatch(taskId, assignmentId, prepared, workstationUuid) {
+    const targetWorkstation = workstationUuid ?? bootstrap?.workstationUuid ?? null;
+    if (prepared) {
+      if (prepared.externalHandoff) {
+        const currentExternalKey = client.externalDraft?.key ?? null;
+        if (currentExternalKey !== prepared.externalDraftKeyBeforeCancel && client.externalDraft) {
+          client.cancelledQueueReturns.save({
+            taskId, assignmentId, workstationUuid: targetWorkstation, reason: "draft-changed",
+          }, prepared);
+          setMessage("已取消排队，但已有新的跨机交接草稿。原指令和交接材料已保留，可随时取回。", { tone: "status" });
+          return;
+        }
+        if (restoreExternalHandoffDraft(prepared, { preconfirmed: true, stay: false })) {
+          client.cancelledQueueReturns.remove(assignmentId);
+        }
+        return;
+      }
+      const { command, id, projectId, source, draftKey, draftBeforeCancel } = prepared;
+      const unchanged = sameDraftSnapshot(draftBeforeCancel, draftSnapshot(draftKey));
+      if (!unchanged && draftReplacementConflict(command, draftKey, source)) {
+        client.cancelledQueueReturns.save({
+          taskId, assignmentId, workstationUuid: targetWorkstation, reason: "draft-changed",
+        }, prepared);
+        setMessage("已取消排队，但输入框已有新内容。原指令已保留，可随时取回。", { tone: "status" });
+        return;
+      }
+      const restored = await recoverDispatch(command, id, projectId, source,
+        { ...prepared.options, preconfirmed: true, stay: false });
+      if (restored) client.cancelledQueueReturns.remove(assignmentId);
+      else client.cancelledQueueReturns.save({
+        taskId, assignmentId, workstationUuid: targetWorkstation, reason: "draft-changed",
+      }, prepared);
+      return;
+    }
+    // Persist before reading so a reload or read failure after delayed cancel confirmation never loses recovery.
+    client.cancelledQueueReturns.save({
+      taskId, assignmentId, workstationUuid: targetWorkstation, reason: "pending-read",
+    });
+    setResolvingCancelledReturns(current => new Set(current).add(assignmentId));
+    await (async () => {
+      const result = await queuedDispatchPlan(taskId, assignmentId, { alreadyCancelled: true });
+      if (result.review) {
+        client.cancelledQueueReturns.remove(assignmentId);
+        return;
+      }
+      if (!result.plan) {
+        client.cancelledQueueReturns.save({
+          taskId, assignmentId, workstationUuid: targetWorkstation,
+          reason: result.projectMissing ? "project-unavailable" : "read-failed",
+          problem: result.problem,
+        });
+        setMessage(`已取消排队派发，${result.projectMissing ? "原项目暂不可用" : "但未能读取原指令"}。可在上方重试取回。`);
+        return;
+      }
+      if (result.plan.externalHandoff) {
+        if (client.externalDraft) {
+          client.cancelledQueueReturns.save({
+            taskId, assignmentId, workstationUuid: targetWorkstation, reason: "draft-changed",
+          }, result.plan);
+          setMessage("已取消排队派发，但当前已有未提交的跨机交接草稿。原指令和交接材料已保留，可随时取回。", { tone: "status" });
+          return;
+        }
+        if (restoreExternalHandoffDraft(result.plan, { preconfirmed: true, stay: true })) {
+          client.cancelledQueueReturns.remove(assignmentId);
+        }
+        return;
+      }
+      const { command, id, projectId, source } = result.plan;
+      const draftKey = recoveryKeyFor(command, id, projectId, source);
+      if (draftReplacementConflict(command, draftKey, source)) {
+        client.cancelledQueueReturns.save({
+          taskId, assignmentId, workstationUuid: targetWorkstation, reason: "draft-changed",
+        }, result.plan);
+        setMessage("已取消排队派发，但原任务输入框已有其他内容。原指令已保留，可随时取回。", { tone: "status" });
+        return;
+      }
+      // Confirmed later by a background receipt check: write the original task's draft without leaving the
+      // current page.
+      const restored = await recoverDispatch(command, id, projectId, source,
+        { ...result.plan.options, preconfirmed: true, stay: true });
+      if (restored) client.cancelledQueueReturns.remove(assignmentId);
+      else client.cancelledQueueReturns.save({
+        taskId, assignmentId, workstationUuid: targetWorkstation, reason: "draft-changed",
+      }, result.plan);
+    })().finally(() => {
+      setResolvingCancelledReturns(current => {
+        if (!current.has(assignmentId)) return current;
+        const next = new Set(current);
+        next.delete(assignmentId);
+        return next;
+      });
+    });
+  }
+
+  async function restoreCancelledReturn(record) {
+    if (busy || preparingCancel) return;
+    setPreparingCancel(record.assignmentId);
+    await (async () => {
+      let plan = client.cancelledQueueReturns.planOf(record.assignmentId);
+      if (!plan) {
+        const result = await queuedDispatchPlan(record.taskId, record.assignmentId, { alreadyCancelled: true });
+        if (result.review) {
+          client.cancelledQueueReturns.remove(record.assignmentId);
+          return;
+        }
+        if (!result.plan) {
+          client.cancelledQueueReturns.save({
+            ...record,
+            reason: result.projectMissing ? "project-unavailable" : "read-failed",
+            problem: result.problem,
+          });
+          setMessage(result.projectMissing ? "原项目暂不可用，原指令仍已保留。"
+            : `未能读取原指令，请稍后重试。${result.problem ?? ""}`);
+          return;
+        }
+        plan = result.plan;
+        client.cancelledQueueReturns.save({ ...record, reason: "draft-changed", problem: undefined }, plan);
+      }
+      const restored = plan.externalHandoff
+        ? restoreExternalHandoffDraft(plan, { preconfirmed: false, stay: false })
+        : await recoverDispatch(plan.command, plan.id, plan.projectId, plan.source,
+          { ...plan.options, preconfirmed: false, stay: false });
+      if (restored) client.cancelledQueueReturns.remove(record.assignmentId);
+    })().finally(() => setPreparingCancel(null));
+  }
+
+  function discardCancelledReturn(record) {
+    if (!window.confirm("放弃取回这条已取消排队的原指令？")) return;
+    client.cancelledQueueReturns.remove(record.assignmentId);
+  }
+
+  async function cancelAssignment(assignmentId, affectedTaskId) {
+    if (busy || preparingCancel) return;
+    setPreparingCancel(assignmentId);
+    await cancelQueued(assignmentId, affectedTaskId).finally(() => {
+      queueReturns.current.delete(assignmentId);
+      setPreparingCancel(null);
+    });
+  }
+
+  async function cancelQueued(assignmentId, affectedTaskId) {
+    const origin = dispatchOrigin();
+    const result = await queuedDispatchPlan(affectedTaskId, assignmentId);
+    if (!originStillOpen(origin)) return;
+    if (result.problem !== undefined) {
+      if (result.problem) setMessage(result.problem);
+      return;
+    }
+    if (result.plan) {
+      if (result.plan.externalHandoff) {
+        if (client.externalDraft && !window.confirm(replaceExternalDraftQuestion)) {
+          setMessage("已保留排队，输入框未改动。", { tone: "status" });
+          return;
+        }
+        queueReturns.current.set(assignmentId, {
+          ...result.plan,
+          externalDraftKeyBeforeCancel: client.externalDraft?.key ?? null,
+        });
+      } else {
+        const { command, id, projectId, source } = result.plan;
+        const draftKey = recoveryKeyFor(command, id, projectId, source);
+        if (draftReplacementConflict(command, draftKey, source) &&
+            !window.confirm(replaceDraftQuestion)) {
+          setMessage("已保留排队，输入框未改动。", { tone: "status" });
+          return;
+        }
+        queueReturns.current.set(assignmentId, {
+          ...result.plan,
+          draftKey,
+          draftBeforeCancel: draftSnapshot(draftKey),
+        });
+      }
+    }
+    const path = cancelPath(assignmentId);
+    // An earlier cancel still awaiting its receipt is reported by submit itself.
+    const reportedBySubmit = pendingCommands().some(command => command.path === path);
+    let sent = false;
+    await submit(path, {}, "取消排队", undefined, affectedTaskId, () => { sent = true; });
+    if (!sent && !reportedBySubmit) setMessage("排队未取消，有其他请求正在处理或待核对。请稍后重试。");
   }
 
   const canRestoreHere = useNavigationHandler((origin, id) => !(taskMissing && taskId === id) && originStillOpen(origin));
@@ -1131,7 +1498,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     return sendPendingCommand({
       client, acceptedTitle, automaticReceiptChecks, clearMissingTask, composerInput, currentTaskId, dispatchOrigin,
       getRouteVisit, invalidateTaskDetail, onTaskLifecycleChange, onWorkstationUpdate, originStillOpen,
-      readReceiptTarget, receiptTarget, refreshAfterAutomaticReceipts, refreshAfterCancel, reportPreferenceFailure,
+      readReceiptTarget, receiptTarget, refreshAfterAutomaticReceipts, refreshAfterCancel, onQueueCancelled, reportPreferenceFailure,
       setAcceptance, setBusy, setCancelMessage, setDispatchNotice, setMessage, setNeedsLogin, setQueueReload,
       setReload, setTask, wakeTaskPoll, reviewReasonDrafts,
       onAccepted(receipt, navigateAccepted) {
@@ -1236,10 +1603,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }, path, input, label, snapshot, cancelTaskId);
   }
 
-  function cancelAssignment(assignmentId, affectedTaskId) {
-    void submit(cancelPath(assignmentId), {}, "取消排队", undefined, affectedTaskId);
-  }
-
   function stopAssignment(assignmentId, affectedTaskId, label = "停止执行") {
     void submit(stopPath(assignmentId), {}, label, undefined, affectedTaskId);
   }
@@ -1285,7 +1648,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   function openMove(assignmentId) {
     if (!task) return;
-    const key = taskSegments(task.assignments).segmentOf.get(assignmentId);
+    const key = taskSegments(visibleAssignments(task)).segmentOf.get(assignmentId);
     setMoveDialog({ mode: "move", taskId: task.taskId, projectId: task.projectId, keys: key ? [key] : [], openedOn: taskId });
   }
 
@@ -1296,7 +1659,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   // The dialog lists every segment of the task; it starts with the chosen one checked.
   function moveSegments() {
     if (task?.taskId !== moveDialog?.taskId) return [];
-    const { segments } = taskSegments(task.assignments);
+    const { segments } = taskSegments(visibleAssignments(task));
     const nameOf = segment => {
       const first = segment.items.find(item => !item.review) ?? segment.items[0];
       const session = sessionsByTask.byAssignment.get(first.assignmentId);
@@ -1480,7 +1843,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }, [task, visible, bootstrap]);
 
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
-  const cancelDisabled = disableForms || Boolean(connectionError);
+  const cancelDisabled = disableForms || Boolean(connectionError) || Boolean(preparingCancel);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
   const projectNames = new Map(projects.map(project => [project.id, project.name]));
   const currentSummary = taskMissing
@@ -1489,7 +1852,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const projectDispatchUnavailable = projects.some(project => project.id === projectId &&
     (project.archived || project.directoryUnavailable));
   const taskTitle = taskDisplayTitle(task ?? currentSummary);
-  const executionAssignments = task?.assignments.filter(item => !item.review);
+  // Cancelled queue entries left the conversation, so the header status skips them like the sidebar summary does.
+  const executionAssignments = task?.assignments.filter(item => !item.review && !item.cancelledAt);
   const currentAssignment = executionAssignments && (executionAssignments.findLast(item => liveStates.has(item.state))
     ?? executionAssignments.findLast(item => item.state === "needs_check")
     ?? executionAssignments.findLast(item => item.state === "queued")
@@ -1758,6 +2122,27 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onClick={event => followTaskLink(event, acceptance.taskId, false, acceptanceAnchor)}>{acceptance.actionLabel ?? "查看已受理任务"}</a>} />}
     {taskEmpty && <WorkspaceNotice title="此任务已没有会话" action={taskLifecycleAvailable &&
       <button type="button" className="quiet" disabled={disableForms} onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>} />}
+    {cancelledReturns.filter(record =>
+      !resolvingCancelledReturns.has(record.assignmentId) &&
+      (!record.workstationUuid || !bootstrap?.workstationUuid || record.workstationUuid === bootstrap.workstationUuid)
+    ).map(record => {
+      const title = record.reason === "draft-changed" || record.reason === "pending-read"
+        ? "已取消排队的原指令尚未放回输入框"
+        : record.reason === "project-unavailable"
+          ? "已取消排队的原项目暂不可用"
+          : "已取消排队，但未能读取原指令";
+      return <WorkspaceNotice key={`cancelled-return-${record.assignmentId}`}
+        tone={record.reason === "draft-changed" || record.reason === "pending-read" ? "status" : "error"}
+        title={title}
+        action={<>
+          <button type="button" className="quiet" disabled={busy || accessLost || !bootstrapReady || Boolean(preparingCancel)}
+            onClick={() => void restoreCancelledReturn(record)}>取回原指令</button>
+          <button type="button" className="quiet" disabled={busy || Boolean(preparingCancel)}
+            onClick={() => discardCancelledReturn(record)}>放弃</button>
+        </>}>
+        {record.problem && <p>{record.problem}</p>}
+      </WorkspaceNotice>;
+    })}
     <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, focus: focusPendingNotice, revision: focusRevision }}
       disabled={busy || accessLost} checkingKey={checkingReceiptKey} copyWhenDisabled={Boolean(bindingError)} onSend={send}
       canRetryReview={command => bootstrap?.capabilities?.independentReview === true && bootstrap.workstationUuid === command.workstationUuid}

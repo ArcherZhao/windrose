@@ -75,12 +75,14 @@ test("磁盘历史直接检索已有记录与后续提交，按最新派发和�
   assert.equal(objective.objective, expectedObjective);
   assert.deepEqual([objective.hit?.kind, objective.hit?.assignmentId, objective.hit?.turn], ["objective", "first-000", 1]);
 
+  // The cancelled queue entry left the conversation, so the newest other dispatch speaks for the task.
+  assert.equal((await search({ query: "📌 配置超时 marker", status: "cancelled" })).items.length, 0);
   const marker = (await search({
-    query: "📌 配置超时 marker", toolId: "codex", status: "cancelled", createdFrom: date,
+    query: "📌 配置超时 marker", toolId: "codex", status: "failed", createdFrom: date,
   })).items[0];
   assert.equal(marker.latestToolId, "hermes");
-  assert.equal(marker.latestState, "interrupted");
-  assert.equal(marker.latestCancelledAt, date);
+  assert.equal(marker.latestState, "failed");
+  assert.equal(marker.latestCancelledAt, null);
   assert.deepEqual([marker.hit?.kind, marker.hit?.assignmentId, marker.hit?.turn, marker.hit?.resultId],
     ["result", "second", 2, "result"]);
   assert.equal(marker.hit?.match, "📌 配置超时 Marker");
@@ -90,7 +92,9 @@ test("磁盘历史直接检索已有记录与后续提交，按最新派发和�
   assert.equal((await search({ query: "配置超时" })).items[0]?.hit?.match, "配置超时");
   assert.equal((await search({ query: "marker" })).items[0]?.hit?.kind, "result");
   assert.equal((await search({ query: "detailserr" })).items[0]?.hit?.kind, "error");
-  assert.equal((await search({ query: "fileid" })).items[0]?.hit?.kind, "instruction");
+  // A cancelled queue entry left the conversation, so its instruction is not a search hit.
+  assert.equal((await search({ query: "fileid" })).items.length, 0);
+  assert.equal((await search({ query: "检查" })).items[0]?.hit?.kind, "instruction");
   assert.equal((await search({ query: "%" })).items.length, 1);
   assert.equal((await search({ query: "配置超时", status: "interrupted" })).items.length, 0);
   assert.equal((await search({ query: "配置超时", createdBefore: date })).items.length, 0);

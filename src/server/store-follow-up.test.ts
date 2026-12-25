@@ -58,7 +58,7 @@ test("材料容量淘汰较早候选组，保留原结果", t => {
   assert.equal(store.materialCandidates(next.taskId, next.resultId)?.candidates[0].id, "diff-1");
 });
 
-test("核对旧执行停止后可按原来源和范围复用固定材料，取消排队不允许复用", t => {
+test("核对旧执行停止或取消排队后，可按原来源和范围复用固定材料", t => {
   const store = new Store(":memory:");
   t.after(() => store.close());
   const { taskId, assignmentId } = store.createTask("project", "codex", "目标");
@@ -83,7 +83,12 @@ test("核对旧执行停止后可按原来源和范围复用固定材料，取�
     const retried = enqueue({ reuseFromAssignmentId: stopped.assignmentId });
     assert.deepEqual(store.material(taskId, retried.assignmentId), store.material(taskId, stopped.assignmentId));
     store.cancelQueued(retried.assignmentId);
-    assert.throws(() => enqueue({ reuseFromAssignmentId: retried.assignmentId }), /失败派发的材料与当前交接来源不一致/);
+    // A cancelled queue entry never ran; its instruction returns to the composer with the same material.
+    assert.throws(() => store.enqueue(taskId, "codex", "交接", resultId, undefined, undefined, undefined, undefined,
+      { start: 1, end: 2 }, { material: { reuseFromAssignmentId: retried.assignmentId } }), /失败派发的材料与当前交接来源不一致/);
+    const resent = enqueue({ reuseFromAssignmentId: retried.assignmentId });
+    assert.deepEqual(store.material(taskId, resent.assignmentId), store.material(taskId, stopped.assignmentId));
+    store.cancelQueued(resent.assignmentId);
     assert.throws(() => store.requestCheckedExecutionStop(retried.assignmentId), /派发当前未执行/);
   }
 });
@@ -430,4 +435,45 @@ test("ACP v2 恢复核对区分尚未发送、发送意图已记录与缺少检�
     assert.equal(detail.state, "failed");
     assert.match(detail.error!, scenario === "before_prompt" ? /尚未发送指令/ : /指令是否加入会话未知/);
   }
+});
+
+test("取消排队的普通续聊保留 targetSessionId 供延迟取回，已开始中断或分叉取消不返回", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { taskId, assignmentId: first } = store.createTask("project", "codex", "首轮");
+  assert.equal(store.claim(true)?.assignmentId, first);
+  store.succeed(first, "完成", { id: "session-keep", scope: "scope-a" },
+    undefined, undefined, undefined, undefined, undefined, true, undefined, undefined, undefined,
+    { cursorId: "after-1", position: "after" },
+    [{ cursorId: "after-1", boundary: "after", canFork: true }]);
+
+  // Active running round blocks session-keep so the plain resume stays queued.
+  const { assignmentId: running } = store.enqueue(taskId, "codex", "占用中", null, {
+    sessionId: "session-keep", scope: "scope-a", resumeFromAssignmentId: first,
+  });
+  assert.equal(store.claim(true)?.assignmentId, running);
+  const { assignmentId: queued } = store.enqueue(taskId, "codex", "排队续聊", null, {
+    sessionId: "session-keep", scope: "scope-a", resumeFromAssignmentId: null,
+  });
+  assert.equal(store.cancelQueued(queued)?.assignmentId, queued);
+
+  // Stop the already-started round; started+interrupted must not expose targetSessionId.
+  store.fail(running, "手动停止", false, undefined, undefined, "interrupted");
+
+  // A cancelled cursor fork must not expose targetSessionId either.
+  const { assignmentId: queuedFork } = store.enqueue(taskId, "codex", "排队分叉", null, {
+    sessionId: "session-keep", scope: "scope-a", resumeFromAssignmentId: null,
+    forkFromAssignmentId: first, forkCursorId: "after-1",
+  });
+  assert.equal(store.cancelQueued(queuedFork)?.assignmentId, queuedFork);
+
+  const detail = store.taskDetail(taskId).assignments;
+  const cancelledItem = detail.find(item => item.assignmentId === queued)!;
+  const stoppedItem = detail.find(item => item.assignmentId === running)!;
+  const cancelledFork = detail.find(item => item.assignmentId === queuedFork)!;
+  assert.equal(cancelledItem.state, "interrupted");
+  assert.ok(cancelledItem.cancelledAt);
+  assert.equal(cancelledItem.targetSessionId, "session-keep");
+  assert.equal(stoppedItem.targetSessionId, null);
+  assert.equal(cancelledFork.targetSessionId, null);
 });

@@ -150,7 +150,8 @@ function readingTarget(visit, scope, anchor, results, task, assignments, remembe
   const missing = Boolean(task && (/^(result|assignment)-/.test(anchor) && !assignments.has(explicit)
     || saved?.selectedId && !assignments.has(saved.selectedId)));
   const selectedId = [saved?.selectedId, explicit, remembered?.selectedId].find(id => assignments.has(id)) ??
-    (task?.assignments.findLast(item => !item.review) ?? task?.assignments.at(-1))?.assignmentId;
+    (task?.assignments.findLast(item => !item.review && assignments.has(item.assignmentId)) ??
+      task?.assignments.findLast(item => assignments.has(item.assignmentId)))?.assignmentId;
   return { saved, layer, missing, remembered, selectedId };
 }
 
