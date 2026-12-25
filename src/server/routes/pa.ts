@@ -4,15 +4,20 @@ import type { PersonalAgent } from "../pa-service.ts";
 import { body, text } from "../request-input.ts";
 import { RequestError } from "../request-error.ts";
 
-export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, local: (request: FastifyRequest) => void) {
+export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, local: (request: FastifyRequest) => void, organizer?: PaOrganizer) {
   app.get("/api/pa/events", (request) => {
     local(request);
     const { after } = request.query as { after?: unknown };
-    if (after === undefined) return pa.view();
-    if (typeof after !== "string" || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) {
-      throw new RequestError(400, "无效的 PA 事件游标");
+    let view;
+    if (after === undefined) {
+      view = pa.view();
+    } else {
+      if (typeof after !== "string" || !/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) {
+        throw new RequestError(400, "无效的 PA 事件游标");
+      }
+      view = pa.view(Number(after));
     }
-    return pa.view(Number(after));
+    return organizer ? { ...view, organizeProposals: view.enabled ? organizer.list() : [] } : view;
   });
   app.get<{ Params: { id: string } }>("/api/pa/mandates/:id", (request) => {
     local(request);

@@ -109,6 +109,7 @@ test("越界输出被丢弃，只保留引用本批材料且满足前提的建�
   assert.deepEqual(proposal.source, { taskId: s.a, title: "A 会话一" });
   assert.deepEqual(proposal.target, { taskId: s.b, title: "B 会话" });
   assert.deepEqual(instance.list({ taskId: s.b }).map(item => item.id), [proposal.id]);
+  assert.deepEqual(instance.list().map(item => item.id), [proposal.id]);
 
   const extraKeys = organizer(store, material => ({ suggestions: [{ ...moveA2ToB(material).suggestions[0], extra: true },
     { ...moveA2ToB(material).suggestions[0], sessions: [{ taskId: taskRef(material, "B 会话"), sessionKey: refs(material, "A 会话二").sessionKey }] },
@@ -367,6 +368,8 @@ test("整理接口：仅本机、按项目运行；确认与手动移动结果�
   assert.equal(run.proposals.length, 1);
   const forTask = await (await fetch(`${host}/api/pa/organize/proposals?taskId=${a.taskId}`)).json();
   assert.equal(forTask.proposals[0].id, run.proposals[0].id);
+  const paEventsBefore = await (await fetch(`${host}/api/pa/events`)).json();
+  assert.deepEqual(paEventsBefore.organizeProposals.map((item: { id: string }) => item.id), [run.proposals[0].id]);
   assert.equal((await fetch(`${host}/api/pa/organize/proposals?taskId=${a.taskId}`,
     { headers: { origin: "https://elsewhere.example" } })).status, 403);
 
@@ -374,6 +377,8 @@ test("整理接口：仅本机、按项目运行；确认与手动移动结果�
   assert.equal(decide.status, 200);
   const { receipt } = await decide.json();
   assert.equal(receipt.targetTaskId, b.taskId);
+  const paEventsAfter = await (await fetch(`${host}/api/pa/events`)).json();
+  assert.deepEqual(paEventsAfter.organizeProposals, []);
   const target = await (await fetch(`${host}/api/tasks/${b.taskId}`)).json();
   assert.deepEqual(target.assignments.map((item: { instruction: string }) => item.instruction).sort(), ["A 会话二", "B 会话"]);
   const replay = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`, { decision: "confirm" });

@@ -2096,7 +2096,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             {personalAgentPage ? visible && (canOpenPersonalAgent && PersonalAgent ? <PersonalAgent
               key={bootstrap.workstationUuid} client={client} workstationUuid={bootstrap.workstationUuid}
               targetLabel={targetLabel} tools={tools} tasks={bootstrap.tasks ?? []} projectNames={projectNames}
-              onFollowTask={followTaskLink} taskHref={taskLink} disabled={accessLost || Boolean(connectionError)} />
+              onFollowTask={followTaskLink} taskHref={taskLink} onOrganizeMoved={applyOrganizeReceipt}
+              organizeRefresh={organizeRefresh} disabled={accessLost || Boolean(connectionError)} />
               : bootstrap && <p className="muted">当前工作机未启用 PA。</p>)
               : memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))}
               tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
