@@ -751,6 +751,7 @@ for await(const line of createInterface({input:process.stdin})) {
   if(mode!=="clear-before-response") send({id,result:{messageId:"u"}});
   state("running");update({sessionUpdate:"user_message_chunk",messageId:"u",content:{type:"text",text:"q"}});
   chunk("answer","parent reply");
+  update({sessionUpdate:"token_usage",usage:{totalTokens:10,inputTokens:8,outputTokens:2}});
   state("idle","end_turn",mode==="none" ? [] : [{type:"terminal",terminalId:"t1"}]);
   if(mode!=="finish" && mode!=="clear-before-response") continue;
   if(mode==="finish") await later(300);
@@ -762,6 +763,7 @@ for await(const line of createInterface({input:process.stdin})) {
   await later(100);
   state("running");
   chunk("followup","FINISHED");
+  update({sessionUpdate:"token_usage",usage:{totalTokens:500,inputTokens:400,outputTokens:100}});
   state("idle","end_turn",[]);
  }
 }`;
@@ -769,15 +771,21 @@ test("ACP v2 交付后保留后台终端，结束后收取后续轮再收尾", a
   let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
   const counts: number[] = [];
   let delivered = false;
+  let parentTelemetry: import("./telemetry.ts").ToolTelemetry | undefined;
+  let telemetry: import("./telemetry.ts").ToolTelemetry | undefined;
   const result = await runTool({acpVersion:2,command:process.execPath,args:["--input-type=module","-e",backgroundScript,"finish"]},{
     cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()),  timeoutMs:3000, prompt:"q", unlimitedExecution:true, backgroundGraceMs:250, signal:AbortSignal.timeout(4000),
     onSubagents: value => { snapshots = value; },
     onBackgroundWork: count => counts.push(count),
-    onParentDelivered(value) { delivered = true; assert.equal(value.text, "parent reply"); },
+    onParentDelivered(value, sample) { delivered = true; parentTelemetry = sample; assert.equal(value.text, "parent reply"); },
+    onTelemetry: sample => { telemetry = sample; },
   });
   assert.equal(delivered, true);
   assert.equal(result.text, "parent reply");
   assert.deepEqual(counts, [1, 0]);
+  // Turn tokens cover the foreground turn only; a background follow-up turn's token_usage is not added.
+  assert.deepEqual(parentTelemetry?.tokens, { inputTokens: 8, outputTokens: 2, totalTokens: 10 });
+  assert.deepEqual(telemetry?.tokens, { inputTokens: 8, outputTokens: 2, totalTokens: 10 });
   assert.equal(snapshots.length, 1);
   assert.equal(snapshots[0].title, "父会话后续工作");
   assert.equal(snapshots[0].text, "FINISHED");

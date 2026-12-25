@@ -34,7 +34,9 @@ export function createV2Updates({ telemetry, cwd, agentName, collectDiffs, addit
   // Reuse the telemetry identities for lifecycle deduplication, including calls beyond the preview.
   const seenCalls = new Map<string, ToolActivity["status"]>();
   const usage = trackV2Usage(telemetry);
-  // Per-call token counts of this turn only; an earlier attempt's tokens must not carry over.
+  // Per-call token counts of the root session's foreground turn. The driver stops forwarding at its
+  // idle, so background follow-up turns are not added. An earlier attempt's tokens must not carry over.
+  // A prompt result that carries `usage` still replaces the sum (see observeV2PromptUsage).
   const turnTokens: ToolTelemetry = {};
   let truncated = false;
 
