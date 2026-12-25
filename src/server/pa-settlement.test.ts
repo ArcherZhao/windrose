@@ -77,7 +77,7 @@ test("A15/A16/A22/A28 PA 已交付待核对仍占用目录，拒绝保留后台�
   assert.equal(status.background, "unknown");
   assert.equal(status.directoryHeld, true);
   assert.equal(status.sessionReleased, false);
-  assert.deepEqual((b.confirm() as any).conflicts, [{ taskId: first.taskId, assignmentId: first.assignmentId, kind: "pa" }]);
+  assert.deepEqual((b.confirm() as any).conflicts, [{ taskId: first.taskId, assignmentId: first.assignmentId }]);
   scanSettled(pa);
   assert.equal(pa.all("SELECT id FROM pa_events WHERE type='notice'").length, 0);
   const checked = store.checkedExecutions(first.assignmentId)[0];

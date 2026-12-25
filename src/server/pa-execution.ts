@@ -16,7 +16,6 @@ export type PaContinuation = {
   resultId: string;
   sessionId: string;
   sessionScope: string;
-  expectedTaskVersion: string;
   historyVersion: string;
 };
 
