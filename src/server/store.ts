@@ -225,6 +225,13 @@ const conversationSessionColumn = `CASE WHEN s.fork_from_assignment_id IS NOT NU
     CASE WHEN a.execution_session_id = f.branch_session_id OR a.state IN (${activeAssignmentStates})
       THEN f.branch_session_id END)
   ELSE coalesce(s.session_id, a.execution_session_id, s.requested_session_id) END`;
+// The task holding a referenced turn, when that turn now lives in another task (it was moved, or
+// this turn was forked here from it). Each reference kind reports its own.
+type SourceTask = { taskId: string; title: string };
+const sourceTaskColumn = (reference: string) => `(SELECT json_object('taskId', origin.id,
+    'title', coalesce(origin.title, substr(origin.objective, 1, 160)))
+  FROM assignments reference JOIN tasks origin ON origin.id = reference.task_id
+  WHERE reference.id = ${reference} AND reference.task_id <> a.task_id AND origin.lifecycle <> 'deleted')`;
 export const taskBodiesLimit = 24;
 const taskBodyBudget = 256 * 1024;
 const materialCandidateLifetimeMs = 7 * 24 * 60 * 60_000;
@@ -1074,14 +1081,9 @@ export class Store {
           s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
           CASE WHEN a.state IN (${activeAssignmentStates}) THEN ${dispatchSessionId} END AS targetSessionId,
           ${conversationSessionColumn} AS conversationSessionId,
-          (SELECT json_object('taskId', origin.id, 'title', coalesce(origin.title, substr(origin.objective, 1, 160)))
-            FROM assignments reference JOIN tasks origin ON origin.id = reference.task_id
-            WHERE reference.id = coalesce(
-              CASE WHEN s.fork_cursor_id IS NOT NULL THEN s.fork_delivered_from_assignment_id END,
-              s.fork_from_assignment_id,
-              (SELECT assignment_id FROM results WHERE id = a.source_result_id),
-              a.revision_of_review_id)
-              AND reference.task_id <> a.task_id AND origin.lifecycle <> 'deleted') AS sourceTaskJson,
+          ${sourceTaskColumn("coalesce(CASE WHEN s.fork_cursor_id IS NOT NULL THEN s.fork_delivered_from_assignment_id END, s.fork_from_assignment_id)")} AS forkSourceTaskJson,
+          ${sourceTaskColumn("(SELECT assignment_id FROM results WHERE id = a.source_result_id)")} AS handoffSourceTaskJson,
+          ${sourceTaskColumn("a.revision_of_review_id")} AS revisionSourceTaskJson,
           s.fork_from_assignment_id AS forkFromAssignmentId,
           s.fork_delivered_from_assignment_id AS forkDeliveredFromAssignmentId,
           s.fork_points AS forkPointsJson,
@@ -1129,7 +1131,7 @@ export class Store {
         WHERE a.task_id = ? ORDER BY a.rowid
       `).all(taskId) as (Omit<Assignment, "instruction" | "error"> &
         Partial<Omit<BodyRow, "assignmentId" | "resultId">> & {
-        resultId: string | null; sessionId: string | null; sessionScope: string | null; sourceTaskJson: string | null;
+        resultId: string | null; sessionId: string | null; sessionScope: string | null; forkSourceTaskJson: string | null; handoffSourceTaskJson: string | null; revisionSourceTaskJson: string | null;
         revisionOfReviewId: string | null; revisionQuoteKind: "full" | "source" | null;
         revisionQuoteStart: number | null; revisionQuoteEnd: number | null;
         targetSessionId: string | null; conversationSessionId: string | null;
@@ -1176,7 +1178,7 @@ export class Store {
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson,
           revisionOfReviewId, revisionQuoteKind, revisionQuoteStart, revisionQuoteEnd,
           acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason,
-          paOriginated, settlementKind, sourceTaskJson, ...item }, index) => {
+          paOriginated, settlementKind, forkSourceTaskJson, handoffSourceTaskJson, revisionSourceTaskJson, ...item }, index) => {
           const toolFork = task.lifecycle === "active" && (item.state === "failed" || item.state === "interrupted")
             ? forkAccess?.(item.toolId) : undefined;
           const recovery = toolFork
@@ -1192,10 +1194,11 @@ export class Store {
             : undefined;
           const body = bodies?.get(item.assignmentId);
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
-          const sourceTask = sourceTaskJson ? JSON.parse(sourceTaskJson) as { taskId: string; title: string } : undefined;
+          const sourceTasks = Object.fromEntries(Object.entries({ fork: forkSourceTaskJson, handoff: handoffSourceTaskJson,
+            revision: revisionSourceTaskJson }).flatMap(([kind, json]) => json ? [[kind, JSON.parse(json) as SourceTask]] : []));
           return {
             ...item, paOriginated: Boolean(paOriginated), settlementKind,
-            ...(sourceTask ? { sourceTaskId: sourceTask.taskId, sourceTaskTitle: sourceTask.title } : {}),
+            ...(Object.keys(sourceTasks).length ? { sourceTasks } : {}),
             ...(hasContext ? { hasContext: true } : {}), ...blockers.get(item.assignmentId),
             ...(revisionOfReviewId ? { revisionOfReviewId, revisionQuoteKind,
               ...(revisionQuoteStart !== null && revisionQuoteEnd !== null

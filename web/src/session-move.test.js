@@ -64,3 +64,18 @@ test("分叉目标计入草稿身份，新任务标题不计入；请求与恢�
   assert.equal(forkTargetKey(forkTargetInput({ taskId: "other" })), forkTargetKey({ taskId: "other", title: "其他" }));
   assert.equal(forkTargetKey(forkTargetInput({ new: true })), "new");
 });
+
+test("刷新前后对比得出离开任务的轮次与整段离开的会话", async () => {
+  const { taskTurns, turnsGone, mergeRequestLink } = await import("./session-move.js");
+  const before = taskTurns([
+    turn("a1", "one", { result: { resultId: "r1" } }), turn("a2", "one"), turn("b1", "two"), turn("f1", null),
+  ]);
+  assert.deepEqual([...before.owners], [["r1", "a1"]]);
+  const partly = turnsGone(before, taskTurns([turn("a1", "one"), turn("b1", "two")]));
+  assert.deepEqual([...partly.moved], ["a2", "f1"]);
+  assert.deepEqual([...partly.sessions], []);
+  const whole = turnsGone(before, taskTurns([turn("b1", "two")]));
+  assert.deepEqual([...whole.sessions], [JSON.stringify(["codex", "one"])]);
+  assert.equal(turnsGone(before, before).moved.size, 0);
+  assert.equal(mergeRequestLink("/w/x/?task=t#assignment-a", "https://h/"), "/w/x/?task=t&merge=1#assignment-a");
+});

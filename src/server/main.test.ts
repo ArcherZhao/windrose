@@ -5751,6 +5751,7 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
   assert.equal(overview.queuedCount, 60);
   assert.equal(overview.workstationUuid, bootstrap.workstationUuid);
   assert.equal(overview.capabilities.taskLifecycle, true);
+  assert.equal(overview.capabilities.sessionMove, true);
   assert.deepEqual(overview.projects, [
     { id: "@windrose-assistant", name: "个人助理", kind: "assistant" },
     { id: "test", name: "Test" }, { id: "archived", name: "已归档项目" },

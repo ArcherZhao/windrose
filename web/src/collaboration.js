@@ -73,9 +73,10 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
   const external = new Map();
   function unresolved(item, kind, anchor, local) {
     const id = item.assignmentId;
-    if (!item.sourceTaskId || local) return missing.add(id);
+    const origin = item.sourceTasks?.[kind];
+    if (!origin?.taskId || local) return missing.add(id);
     if (!external.has(id)) external.set(id, []);
-    external.get(id).push({ kind, anchor, taskId: item.sourceTaskId, title: item.sourceTaskTitle });
+    external.get(id).push({ kind, anchor, taskId: origin.taskId, title: origin.title });
   }
   for (const entry of entries) {
     const { item } = entry;

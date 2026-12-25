@@ -20,7 +20,7 @@ import { CollaborationRail, useCollaborationVisible } from "./collaboration.jsx"
 import { SessionTabs } from "./session-tabs.jsx";
 import { SessionMoveDialog } from "./session-move-dialog.jsx";
 import { OrganizeBanner, OrganizeDialog, organizeSummary } from "./pa-organize.jsx";
-import { sourceMoved, taskSegments } from "./session-move.js";
+import { sourceMoved, taskSegments, taskTurns, turnsGone } from "./session-move.js";
 import { TaskDrawer, useTaskReading } from "./task-reading.jsx";
 import { createBodyReader } from "./task-body-reader.js";
 import { TaskMessage, useMessageReads, useBodyResult, useBodyEntry, useNavigationHandler } from "./task-messages.jsx";
@@ -333,6 +333,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [dispatchNotice, setDispatchNotice] = useState(null);
   const [acceptance, setAcceptance] = useState(null);
   const [moveDialog, setMoveDialog] = useState(null);
+  const [movedSessions, setMovedSessions] = useState(null);
   const [organizeProject, setOrganizeProject] = useState(null);
   const [organizeRefresh, setOrganizeRefresh] = useState(0);
   const [cancelMessage, setCancelMessage] = useState("");
@@ -1327,31 +1328,40 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     applyMoveReceipt(receipt, `${merge ? "已并入" : "已移到"}任务「${shortTitle(target.new ? target.title || "新任务" : target.title) || "已选任务"}」`);
   }
 
+  // A send target among turns that left the task goes back to the default (or to where a fork
+  // started from). The draft text stays; a fork draft joins the task draft.
+  function resetMovedTargets({ moved, sessions }, owners) {
+    if (!moved.size) return;
+    const taskKey = JSON.stringify(["task", currentTaskId.current]);
+    if (sourceMoved(transientSource?.source, moved, owners)) {
+      const fork = transientSource.source.cursorId ? transientSource.source : undefined;
+      const before = fork ? transientSource.beforeFork : undefined;
+      if (fork) {
+        const from = forkPointDraftKey(currentTaskId.current, fork);
+        const editor = composerInput.current;
+        const draft = editor?.element?.dataset.draftKey === from ? editor.read() : drafts.current.get(from);
+        if (draft?.instruction) {
+          setDraft(drafts.current, taskKey, appendDraftInstruction(drafts.current.get(taskKey), draft));
+          setDraft(drafts.current, from, { instruction: "", instructionParts: undefined, fileReferenceBinding: undefined });
+        }
+      }
+      setTransientSource(before && !sourceMoved(before.source, moved, owners) ? before : undefined);
+    }
+    if (taskRecovery && sourceMoved(taskRecovery.source, moved, owners)) {
+      updateRecovery(taskKey, { source: null, sessionMode: "recent", sessionId: "" });
+    }
+    // A session picked from the session list is reset inside the composer.
+    if (sessions.size) setMovedSessions({ taskId: currentTaskId.current, keys: sessions });
+  }
+
   // After any move (manual or a confirmed PA suggestion) the page stays on the source task.
   function applyMoveReceipt(receipt, message) {
-    // A send target among the moved turns goes back to the default. The draft text stays.
     if (receipt.taskId === currentTaskId.current) {
       const moved = new Set(receipt.assignmentIds);
-      const owners = new Map([...results].map(([id, result]) => [id, result.assignmentId]));
-      if (sourceMoved(transientSource?.source, moved, owners)) {
-        const fork = transientSource.source.cursorId ? transientSource.source : undefined;
-        const before = fork ? transientSource.beforeFork : undefined;
-        // A fork draft rejoins the task draft so its text is not left behind under the moved turn.
-        if (fork) {
-          const from = forkPointDraftKey(receipt.taskId, fork);
-          const to = JSON.stringify(["task", receipt.taskId]);
-          const editor = composerInput.current;
-          const draft = editor?.element?.dataset.draftKey === from ? editor.read() : drafts.current.get(from);
-          if (draft?.instruction) {
-            setDraft(drafts.current, to, appendDraftInstruction(drafts.current.get(to), draft));
-            setDraft(drafts.current, from, { instruction: "", instructionParts: undefined, fileReferenceBinding: undefined });
-          }
-        }
-        setTransientSource(before && !sourceMoved(before.source, moved, owners) ? before : undefined);
-      }
-      if (taskRecovery && sourceMoved(taskRecovery.source, moved, owners)) {
-        updateRecovery(taskDraftKey, { source: null, sessionMode: "recent", sessionId: "" });
-      }
+      const assignments = task?.taskId === receipt.taskId ? task.assignments : [];
+      const previous = taskTurns(assignments);
+      const owners = new Map([...previous.owners, ...[...results].map(([id, result]) => [id, result.assignmentId])]);
+      resetMovedTargets({ moved, sessions: turnsGone(previous, taskTurns(assignments.filter(item => !moved.has(item.assignmentId)))).sessions }, owners);
       // Reading stays in this task rather than following the moved turn.
       const [, kind, id] = /^(assignment|result)-(.+)$/.exec(selectedAnchor) ?? [];
       if (moved.has(kind === "result" ? owners.get(id) : id)) {
@@ -1440,6 +1450,30 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     ? projectId => setProjectManagerOpen(typeof projectId === "string" ? { projectId } : true) : undefined;
   const taskLifecycleAvailable = bootstrap?.capabilities?.taskLifecycle === true && Boolean(bootstrap.workstationUuid);
   const sessionMoveAvailable = bootstrap?.capabilities?.sessionMove === true && Boolean(bootstrap.workstationUuid);
+
+  // Turns can leave the task elsewhere (another tab, a retried request, a receipt check). When a
+  // refresh shows that, a send target among them is reset as after a move made here.
+  const heldTurns = useRef(null);
+  useEffect(() => {
+    if (!task) return;
+    const current = taskTurns(task.assignments);
+    const previous = heldTurns.current;
+    heldTurns.current = { taskId: task.taskId, ...current };
+    if (previous?.taskId === task.taskId) resetMovedTargets(turnsGone(previous, current), previous.owners);
+  }, [task]);
+
+  // The overview's "并入任务…" lands here with `?merge`; the dialog opens once the task is read.
+  useEffect(() => {
+    if (!task || !visible || !bootstrap || !new URLSearchParams(location.search).has("merge")) return;
+    const url = new URL(location.href);
+    url.searchParams.delete("merge");
+    const next = url.pathname + url.search + url.hash;
+    history.replaceState(history.state, "", next);
+    client.setLastUrl(next);
+    onRouteChange();
+    if (sessionMoveAvailable && task.lifecycle === "active") openMerge(task);
+  }, [task, visible, bootstrap]);
+
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
@@ -1750,6 +1784,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         }}
         forkSourceRefreshing={forkSourceRefreshing}
         refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchForkId })}
+        movedSessions={movedSessions?.taskId === taskId ? movedSessions.keys : undefined}
         onForkTarget={sessionMoveAvailable && transientSource?.source?.cursorId ? chooseForkTarget : undefined}
         onPickForkTarget={() => task && setMoveDialog({ mode: "pick", taskId: task.taskId, projectId: task.projectId, openedOn: taskId })}
         busy={disableForms} sourceBodyPending={selectedSourceLoading && !chosenResult.bodyError}

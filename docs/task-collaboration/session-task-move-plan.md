@@ -87,7 +87,7 @@ target: { taskId } | { new: { title? } }
 
 | 位置 | 改动 |
 | --- | --- |
-| 详情：分叉来源、交接来源 `source_result_id`、`revisionOfReviewId` | 引用落在其他任务时，额外返回 `sourceTaskId` 和来源任务标题 |
+| 详情：分叉来源、交接来源 `source_result_id`、`revisionOfReviewId` | 引用落在其他任务时，按引用种类返回 `sourceTasks: { fork?, handoff?, revision? }`，每项为 `{ taskId, title }` |
 | `saveVerdict` / `reviewSource` | 审稿随被审片段移动，同任务约束仍然成立，不改 |
 | 推送 | `push_events` 按派发存储，发送时通过关联得到 taskId，不改 |
 
@@ -110,19 +110,20 @@ target: { taskId } | { new: { title? } }
 - **入口：**
   - 会话标签的右键或长按菜单（`session-tabs.jsx:187` 目前屏蔽了右键），以及标签弹层详情：「移到任务…」。
   - 回复区的 `AssignmentMoreMenu`：「将本会话移到任务…」。null-key 派发也从这里移动。
-  - 侧栏任务行菜单（`task-list-row.jsx:85-94`）：「并入任务…」。
+  - 侧栏任务行菜单（`task-list-row.jsx:85-94`）：「并入任务…」。工作机侧栏和概览侧栏都有；概览侧栏打开该任务（带 `?merge`），由工作机页面弹出同一个对话框并提交。
 - **移动对话框：**
   - 上部是任务选择器和新建选项。
   - 下部是片段勾选列表：默认勾选当前片段；分叉子会话列出但不勾选；不满足前提的片段置灰并写明原因。
 - **任务选择器：** 复用 `/api/task-history/search` 和 `HistoryItem`，限定同项目、active，并排除当前任务。该接口同一时刻只处理一条请求，超出返回 429（`main.ts:1929`），所以输入时防抖 300ms，并丢弃过期的响应。
 - **移动后：**
   - 停留在来源任务，显示「已移到 任务 Y · 前往」。
-  - 如果输入框的发送目标是被移走的片段，重置为默认目标；草稿正文保留。
+  - 发送目标统一按「移走即重置」处理：无论是临时来源、恢复出来的来源，还是在会话菜单里手动选中的会话，只要指向被移走的片段，就重置为默认目标；定点分叉的来源被移走时回到分叉前的发送目标（它也被移走则回到默认）。草稿正文保留，分叉草稿并入任务草稿。
+  - 手动移动和确认 PA 建议走同一处理。移动发生在别处（其他标签页、待核对请求的重试或自动核对）时，任务详情刷新后发现这些派发已不在本任务，也按同样规则重置；`missingSource` 只作为最后的保护。
 
 ### 4.3 跨任务链接
 
-- `Assignment` 接收 `taskHref`，复用 `workstation.taskLink`（`main.jsx:657`）。引用带有 `sourceTaskId` 时，链接显示为「任务 Y · …」。
-- 协作图里带 `sourceTaskId` 的来源（分叉、交接、交接修订）显示为外部节点「来自任务 Y」，不再归入 `missing`（`collaboration.js:80-89`）。
+- `Assignment` 接收 `taskHref`，复用 `workstation.taskLink`（`main.jsx:657`）。引用在 `sourceTasks` 里有对应种类时，链接显示为「任务「Y」 · 查看」。
+- 协作图里落在其他任务的来源（分叉、交接、交接修订）不再归入 `missing`（`collaboration.js:80-89`）。节点下写一行「来自任务「Y」、「Z」」，列出全部来源任务；来源区每种引用各一行链接。不另画外部节点。
 - 会话编号仍然只保存在内存里。刷新后会重新编号，这和现在的行为一致。
 
 ## 5. PA 整理建议

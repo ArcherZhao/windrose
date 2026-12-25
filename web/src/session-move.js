@@ -47,3 +47,30 @@ export function sourceMoved(source, movedIds, resultOwners) {
   return [source.assignmentId, source.forkFromAssignmentId, source.revisionOfReviewId, resultOwners.get(source.resultId)]
     .some(id => id && movedIds.has(id));
 }
+
+// What a send target can point at in a task: its turns, the results they own and their sessions.
+export function taskTurns(assignments = []) {
+  return {
+    ids: new Set(assignments.map(item => item.assignmentId)),
+    owners: new Map(assignments.flatMap(item => item.result?.resultId ? [[item.result.resultId, item.assignmentId]] : [])),
+    sessions: new Map(assignments.flatMap(item => item.conversationKey ? [[item.assignmentId, item.conversationKey]] : [])),
+  };
+}
+
+// Turns of `previous` that `current` no longer holds, with the sessions that left entirely.
+export function turnsGone(previous, current) {
+  const moved = new Set([...previous.ids].filter(id => !current.ids.has(id)));
+  const remaining = new Set(current.sessions.values());
+  const sessions = new Set([...moved].flatMap(id => {
+    const key = previous.sessions.get(id);
+    return key && !remaining.has(key) ? [key] : [];
+  }));
+  return { moved, sessions };
+}
+
+// The overview asks a workstation page to open the merge dialog for a task through `?merge`.
+export function mergeRequestLink(link, base) {
+  const url = new URL(link, base);
+  url.searchParams.set("merge", "1");
+  return url.pathname + url.search + url.hash;
+}
