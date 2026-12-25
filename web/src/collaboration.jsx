@@ -128,6 +128,7 @@ const RailPoint = memo(function RailPoint({ entry, projection, selected, actionL
       {item.review?.parsedVerdict && <small>{verdictLabels[item.review.parsedVerdict] ?? item.review.parsedVerdict}</small>}
       {relationship && <small className={relationship.kind !== "revision" ? "sr-only" : undefined}><RelationCaption projection={projection} edge={relationship}/></small>}
       {projection.missing.has(id) && <small>来源不可定位</small>}
+      {projection.external.get(id) && <small>来自任务「{projection.external.get(id)[0].title || "其他任务"}」</small>}
       {item.hasExternalHandoff && <small>跨机交接</small>}
     </button>
     {relations.map(edge => <div className="collaboration-edge-source" key={edge.kind+edge.sourceId}>
@@ -264,7 +265,15 @@ function BranchList({ projection, item, onNavigate, feedbackStore, taskId, draft
   </div>;
 }
 
-export function CollaborationSources({ projection, item, source, onLoadSource, observeSource, onNavigate }) {
+const externalLabels = { fork: "分叉来源", handoff: "交接来源", revision: "审稿来源" };
+
+function ExternalSource({ source, taskHref, onOpenTask }) {
+  const href = taskHref?.(source.taskId, source.anchor);
+  return href ? <a href={href} onClick={event => onOpenTask?.(event, source.taskId, source.anchor)}>
+    任务「{source.title || "其他任务"}」 · 查看</a> : <span>任务「{source.title || "其他任务"}」</span>;
+}
+
+export function CollaborationSources({ projection, item, source, onLoadSource, observeSource, onNavigate, taskHref, onOpenTask }) {
   const [open, setOpen] = useState(false);
   const id = item.assignmentId;
   const relations = projection?.incoming.get(id) ?? [];
@@ -274,7 +283,9 @@ export function CollaborationSources({ projection, item, source, onLoadSource, o
   useEffect(() => {
     if (open && sourceId) return observeSource(id, sourceId);
   }, [id, open, sourceId, observeSource]);
-  if (!relations.length && !projection?.missing.has(id) && !item.sourceResultId) return null;
+  const external = projection?.external.get(id) ?? [];
+  const externalHandoff = external.find(entry => entry.kind === "handoff");
+  if (!relations.length && !projection?.missing.has(id) && !external.length && !item.sourceResultId) return null;
   return <div className="collaboration-sources">
     {relations.filter(edge=>edge.kind!=="handoff").map(edge=><div className="collaboration-source-row" key={edge.kind+edge.sourceId}>
       <span>{edge.kind==="review"?"审查原交付":edge.kind==="revision"?"审稿来源":"分叉来源"}</span>
@@ -282,11 +293,17 @@ export function CollaborationSources({ projection, item, source, onLoadSource, o
         resultId={edge.source.item.result?.resultId}/>
       {edge.kind==="revision" && <RevisionDetails projection={projection} edge={edge}/>}
     </div>)}
+    {external.filter(entry => entry.kind !== "handoff").map(entry => <div className="collaboration-source-row" key={entry.kind}>
+      <span>{externalLabels[entry.kind]}</span>
+      <ExternalSource source={entry} taskHref={taskHref} onOpenTask={onOpenTask} />
+    </div>)}
     {item.sourceResultId && !item.review && <div>
       <div className="collaboration-source-row">
         <span>交接来源</span>
         {handoff ? <SourceLink id={`collaboration-incoming-${id}-handoff`} entry={handoff.source}
-          projection={projection} onNavigate={onNavigate} resultId={item.sourceResultId}/> : <span>来源不可定位</span>}
+          projection={projection} onNavigate={onNavigate} resultId={item.sourceResultId}/>
+          : externalHandoff ? <ExternalSource source={externalHandoff} taskHref={taskHref} onOpenTask={onOpenTask} />
+          : <span>来源不可定位</span>}
       </div>
       <details id={`collaboration-material-${id}`} className="handoff-history" onToggle={event=>{
         const next=event.currentTarget.open;

@@ -8,7 +8,7 @@ import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
-import { forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
+import { forkPointDraftKey, forkTargetKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
 import { DeliveryEvidence } from "./delivery-evidence.jsx";
 import { createDispatchFeedback, TaskApprovalReminder } from "./dispatch-feedback.jsx";
 import { approvalLoginHref, parseApprovalLink } from "./approval-link.js";
@@ -18,6 +18,8 @@ import { taskSessions, taskSessionTarget } from "./session-labels.js";
 import { buildCollaboration, groupLatest } from "./collaboration.js";
 import { CollaborationRail, useCollaborationVisible } from "./collaboration.jsx";
 import { SessionTabs } from "./session-tabs.jsx";
+import { SessionMoveDialog } from "./session-move-dialog.jsx";
+import { sourceMoved, taskSegments } from "./session-move.js";
 import { TaskDrawer, useTaskReading } from "./task-reading.jsx";
 import { createBodyReader } from "./task-body-reader.js";
 import { TaskMessage, useMessageReads, useBodyResult, useBodyEntry, useNavigationHandler } from "./task-messages.jsx";
@@ -106,8 +108,13 @@ function sameDispatchSource(left, right) {
     left?.revisionOfReviewId === right?.revisionOfReviewId &&
     left?.revisionQuoteRange?.start === right?.revisionQuoteRange?.start &&
     left?.revisionQuoteRange?.end === right?.revisionQuoteRange?.end &&
-    Boolean(left?.unknownRange) === Boolean(right?.unknownRange);
+    Boolean(left?.unknownRange) === Boolean(right?.unknownRange) && forkTargetKey(left?.target) === forkTargetKey(right?.target);
 }
+
+const shortTitle = title => {
+  const characters = Array.from((title ?? "").replace(/\s+/g, " ").trim());
+  return characters.length > 40 ? `${characters.slice(0, 39).join("")}…` : characters.join("");
+};
 
 function modelRecoveryTarget({ workstationUuid, toolId, sessionMode, sessionId, source }) {
   return { workstationUuid, toolId, sessionMode, sessionId,
@@ -324,6 +331,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const uploadingImage = useSyncExternalStore(subscribeUpload, getUploadingImage);
   const [dispatchNotice, setDispatchNotice] = useState(null);
   const [acceptance, setAcceptance] = useState(null);
+  const [moveDialog, setMoveDialog] = useState(null);
   const [cancelMessage, setCancelMessage] = useState("");
   const [connectionError, setConnectionError] = useState(null);
   const [needsLogin, setNeedsLogin] = useState(false);
@@ -848,6 +856,37 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     };
   }, []);
 
+  // An #assignment link can outlive a move. Follow the turn to the task that holds it now.
+  const locating = useRef(null);
+  const anchorAssignment = task?.taskId === taskId ? /^assignment-(.+)$/.exec(selectedAnchor)?.[1] : undefined;
+  const missingAssignment = reading.missing && anchorAssignment;
+  // Only a link that never matched here is followed; a turn just moved away keeps the reader in place.
+  useLayoutEffect(() => {
+    if (anchorAssignment && !reading.missing) locating.current = `${taskId}:${anchorAssignment}`;
+  }, [anchorAssignment, reading.missing, taskId]);
+  useEffect(() => {
+    if (!missingAssignment || !visible || locating.current === `${taskId}:${missingAssignment}`) return;
+    locating.current = `${taskId}:${missingAssignment}`;
+    const anchor = selectedAnchor;
+    let current = true, settled = false;
+    api(`/api/assignments/${encodeURIComponent(missingAssignment)}/locate`).then(({ taskId: located }) => {
+      settled = true;
+      if (!current || !isCurrent() || currentTaskId.current !== taskId || typeof located !== "string" || located === taskId) return;
+      const url = taskLink(located, anchor);
+      history.replaceState({ ...history.state, taskReading: undefined }, "", url);
+      client.setLastUrl(url);
+      onRouteChange();
+      reading.reset();
+      selectTask(located);
+      setSelectedAnchor(anchor);
+      selectApproval(null);
+    }).catch(() => { settled = true; });
+    return () => {
+      current = false;
+      if (!settled) locating.current = null;
+    };
+  }, [missingAssignment, visible, taskId]);
+
   useLayoutEffect(() => subscribe("draft-cleared", ({ detail: key }) => {
     const input = composerInput.current;
     if (input?.element?.dataset.draftKey === key) input.write({ instruction: "" });
@@ -1228,6 +1267,94 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     throw new Error(result?.message ?? "标题保存未确认，请核对请求后重试。");
   }
 
+  const readTaskVersion = id => api(`/api/tasks/${encodeURIComponent(id)}?view=compact&bodies=none`);
+
+  function openMove(assignmentId) {
+    if (!task) return;
+    const key = taskSegments(task.assignments).segmentOf.get(assignmentId);
+    setMoveDialog({ mode: "move", taskId: task.taskId, projectId: task.projectId, keys: key ? [key] : [] });
+  }
+
+  function openMerge(entry) {
+    setMoveDialog({ mode: "merge", taskId: entry.taskId, projectId: entry.projectId, title: taskDisplayTitle(entry) });
+  }
+
+  // The dialog lists every segment of the task; it starts with the chosen one checked.
+  function moveSegments() {
+    if (task?.taskId !== moveDialog?.taskId) return [];
+    const { segments } = taskSegments(task.assignments);
+    const nameOf = segment => {
+      const first = segment.items.find(item => !item.review) ?? segment.items[0];
+      const session = sessionsByTask.byAssignment.get(first.assignmentId);
+      return session ? `${session.name} · ${session.toolName}` : assignmentsById.get(first.assignmentId)?.label ?? "派发";
+    };
+    return segments.map(segment => {
+      const first = segment.items.find(item => !item.review) ?? segment.items[0];
+      const parent = segment.forkParent && segment.forkParent !== segment.key && segments.find(item => item.key === segment.forkParent);
+      const instruction = typeof first.instruction === "string" ? shortTitle(first.instruction) : "";
+      return { key: segment.key, label: nameOf(segment), blocked: segment.blocked,
+        note: [parent && `分叉自${nameOf(parent)}`, instruction].filter(Boolean).join(" · ") };
+    });
+  }
+
+  async function submitMove(dialog, { target, sessionKeys }) {
+    const merge = dialog.mode === "merge";
+    let apiTarget;
+    if (target.new) {
+      const title = target.title.trim();
+      apiTarget = { new: title ? { title } : {} };
+    } else {
+      const detail = await readTaskVersion(target.taskId);
+      if (detail.lifecycle !== "active" || detail.projectId !== dialog.projectId) return { message: "目标任务已归档或不在同一项目，请重新选择。" };
+      apiTarget = { taskId: target.taskId, expectedTaskVersion: detail.resumeVersion };
+    }
+    // A move applies to the turns on screen; a merge takes whatever the task holds now.
+    const expectedTaskVersion = !merge && task?.taskId === dialog.taskId ? task.resumeVersion
+      : (await readTaskVersion(dialog.taskId)).resumeVersion;
+    const path = `/api/tasks/${encodeURIComponent(dialog.taskId)}/${merge ? "merge" : "sessions/move"}`;
+    const receipt = await submit(path, { ...(merge ? {} : { sessionKeys }), target: apiTarget, expectedTaskVersion },
+      merge ? "并入任务" : "移动会话");
+    if (typeof receipt?.targetTaskId !== "string") return receipt?.message ? receipt : { message: "有请求正在提交或待核对，请稍后重试。" };
+    // A send target among the moved turns goes back to the default. The draft text stays.
+    if (receipt.taskId === currentTaskId.current) {
+      const moved = new Set(receipt.assignmentIds);
+      const owners = new Map([...results].map(([id, result]) => [id, result.assignmentId]));
+      if (sourceMoved(transientSource?.source, moved, owners)) setTransientSource(undefined);
+      if (taskRecovery && sourceMoved(taskRecovery.source, moved, owners)) {
+        updateRecovery(taskDraftKey, { source: null, sessionMode: "recent", sessionId: "" });
+      }
+      // Reading stays in this task rather than following the moved turn.
+      const [, kind, id] = /^(assignment|result)-(.+)$/.exec(selectedAnchor) ?? [];
+      if (moved.has(kind === "result" ? owners.get(id) : id)) {
+        const url = taskLink(receipt.taskId);
+        history.replaceState({ ...history.state, taskReading: undefined }, "", url);
+        client.setLastUrl(url);
+        onRouteChange();
+        reading.reset();
+        setSelectedAnchor("");
+      }
+    }
+    setAcceptance({ taskId: receipt.targetTaskId, url: documentUrl(), visit: getRouteVisit(), actionLabel: "前往",
+      message: `${merge ? "已并入" : "已移到"}任务「${shortTitle(target.new ? target.title || "新任务" : target.title) || "已选任务"}」` });
+  }
+
+  // Changing where a cursor fork lands opens another draft; it starts with the current text.
+  function chooseForkTarget(target) {
+    const current = transientSource?.source;
+    if (!current?.cursorId) return;
+    const { target: previous, ...rest } = current;
+    const next = target ? { ...rest, target } : rest;
+    const from = forkPointDraftKey(taskId, current);
+    const to = forkPointDraftKey(taskId, next);
+    const editor = composerInput.current;
+    const draft = editor?.element?.dataset.draftKey === from ? editor.read() : drafts.current.get(from);
+    if (from !== to && draft?.instruction && !drafts.current.get(to)?.instruction) {
+      setDraft(drafts.current, to, { instruction: draft.instruction, instructionParts: draft.instructionParts,
+        fileReferenceBinding: draft.fileReferenceBinding });
+    }
+    setTransientSource({ ...transientSource, source: next });
+  }
+
   const canCompileContext = contextCapability(bootstrap);
   const canOpenPersonalAgent = !workstation.instanceId && (bootstrap?.personalAgent?.enabled === true || bootstrap?.personalAgent?.recoveryOnly === true);
   const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
@@ -1276,6 +1403,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const manageProjects = bootstrap?.projectManagement === true && !connectionBlocked
     ? projectId => setProjectManagerOpen(typeof projectId === "string" ? { projectId } : true) : undefined;
   const taskLifecycleAvailable = bootstrap?.capabilities?.taskLifecycle === true && Boolean(bootstrap.workstationUuid);
+  const sessionMoveAvailable = bootstrap?.capabilities?.sessionMove === true && Boolean(bootstrap.workstationUuid);
   const disableForms = accessLost || Boolean(connectionError) || busy || pending.some(blocksDispatch);
   const cancelDisabled = disableForms || Boolean(connectionError);
   const cancellingPath = busy && pending.find(command => command.cancelTaskId)?.path;
@@ -1489,6 +1617,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     composerInput.current.focus({ preventScroll: true });
   }, [showComposer, taskId]);
   const showAcceptance = acceptance && acceptance.visit === routeVisitSnapshot && acceptance.url === routeVisitSnapshot.url;
+  // A cross-task fork names its task once the sidebar lists it.
+  const forkedInto = acceptance?.kind === "fork" && bootstrap?.tasks.find(entry => entry.taskId === acceptance.taskId);
+  const acceptanceMessage = acceptance?.kind === "fork"
+    ? `已分叉到任务「${shortTitle(taskDisplayTitle(forkedInto)) || "新任务"}」` : acceptance?.message;
+  const acceptanceAnchor = acceptance?.kind === "fork" && acceptance.assignmentId ? `assignment-${acceptance.assignmentId}` : "";
+  const taskEmpty = task?.lifecycle === "active" && task.assignments.length === 0;
   const currentTaskError = taskError?.taskId === taskId ? taskError : null;
   const approvalScope = approvalLinkState(selectedApproval, taskId, bootstrap?.workstationUuid, task?.assignments);
   const dispatchMessage = message && message.replace(requestTransportError,
@@ -1498,7 +1632,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const contentFailed = workstationContent === false;
   const hasWorkspaceNotices = Boolean(contentFailed || updateAction || launchNotice || pwaLaunchFeedback || showImportNotice ||
     bindingError || needsLogin || connectionError || currentTaskError || dispatchMessage ||
-    (!sidebarOpen && cancelNotice) || showAcceptance || workspacePending.length);
+    (!sidebarOpen && cancelNotice) || showAcceptance || taskEmpty || workspacePending.length);
   const workspaceNotices = <>
     {contentFailed && <WorkspaceNotice tone="error" title="工作台内容加载失败。" action={
       <button type="button" className="quiet" onClick={reloadWorkspace}>重新加载</button>} />}
@@ -1541,11 +1675,14 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     {!sidebarOpen && cancelNotice && <WorkspaceNotice tone="error" title={cancelNotice}>
       {(cancelNotice !== cancelMessage || cancelMessage.length > 24) && <p>{cancelMessage}</p>}
     </WorkspaceNotice>}
-    {showAcceptance && <WorkspaceNotice title={acceptance.message} action={acceptance.taskId && taskId === acceptance.taskId && acceptance.assignmentId ?
+    {showAcceptance && <WorkspaceNotice title={acceptanceMessage} action={acceptance.taskId && taskId === acceptance.taskId && acceptance.assignmentId ?
       <a className="quiet" href={taskLink(acceptance.taskId, `assignment-${acceptance.assignmentId}`)}
         onClick={event => followTaskLink(event, acceptance.taskId, false, `assignment-${acceptance.assignmentId}`)}>查看已受理派发</a>
       : acceptance.taskId && taskId !== acceptance.taskId &&
-      <a className="quiet" href={taskLink(acceptance.taskId)} onClick={event => followTaskLink(event, acceptance.taskId)}>查看已受理任务</a>} />}
+      <a className="quiet" href={taskLink(acceptance.taskId, acceptanceAnchor)}
+        onClick={event => followTaskLink(event, acceptance.taskId, false, acceptanceAnchor)}>{acceptance.actionLabel ?? "查看已受理任务"}</a>} />}
+    {taskEmpty && <WorkspaceNotice title="此任务已没有会话" action={taskLifecycleAvailable &&
+      <button type="button" className="quiet" disabled={disableForms} onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>} />}
     <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, focus: focusPendingNotice, revision: focusRevision }}
       disabled={busy || accessLost} checkingKey={checkingReceiptKey} copyWhenDisabled={Boolean(bindingError)} onSend={send}
       canRetryReview={command => bootstrap?.capabilities?.independentReview === true && bootstrap.workstationUuid === command.workstationUuid}
@@ -1577,6 +1714,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         }}
         forkSourceRefreshing={forkSourceRefreshing}
         refreshForkSource={() => setForkRefreshRequest({ taskId, assignmentId: dispatchForkId })}
+        onForkTarget={sessionMoveAvailable && transientSource?.source?.cursorId ? chooseForkTarget : undefined}
+        onPickForkTarget={() => task && setMoveDialog({ mode: "pick", taskId: task.taskId, projectId: task.projectId })}
         busy={disableForms} sourceBodyPending={selectedSourceLoading && !chosenResult.bodyError}
         onSubmit={submit} inputRef={composerInput} pendingDraftCommands={pending} pendingContextReview={pendingContextReview}
         isPendingInstruction={pending.some(command => command.receiptMissing === true && isDispatchCommand(command)) ? (key, path, input, image, identity) => {
@@ -1631,6 +1770,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       },
     };
     return <Assignment key={item.assignmentId} item={item} bodyRead={bodyRead}
+    taskHref={taskLink} onOpenTask={(event, id, anchor) => followTaskLink(event, id, false, anchor)}
+    onMoveSession={sessionMoveAvailable && !taskArchived ? () => openMove(item.assignmentId) : undefined}
     collaboration={projection} onNavigate={navigateAssignment} onLoadSource={loadSource} observeSource={observeSource}
     expandedBranches={reading.expandedBranches}
     {...{ selectableWorkstations, draftReviewId, pendingReviewIds }}
@@ -1778,6 +1919,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onOpenOverviewArchive={onOpenOverviewArchive}
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         onDeleteTask={taskLifecycleAvailable ? entry => void deleteTask(entry) : undefined}
+        onMergeTask={sessionMoveAvailable ? openMerge : undefined}
         onRenameTask={bootstrap?.capabilities?.taskTitleEditing === true
           ? (entry, title, expectedTitle) => renameTask(entry.taskId, title, expectedTitle) : undefined}
         archiveBusy={disableForms}
@@ -1850,7 +1992,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 onSelect={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId, pickSession: true })}
                 onView={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId })}
                 onContinue={disableForms ? undefined : session =>
-                  chooseSource({ assignmentId: session.resumable.item.assignmentId })} />}
+                  chooseSource({ assignmentId: session.resumable.item.assignmentId })}
+                onMove={sessionMoveAvailable && !taskArchived ? group => openMove(groupLatest(group).assignmentId) : undefined} />}
               {(reading.back || selectedAnchor) && <button className="quiet" type="button"
                 onClick={() => reading.back ? history.back() : navigate(taskId)}>{reading.back ? "返回原位置" : "返回本任务"}</button>}
               {graphVisible && <button id="task-graph-toggle" type="button" className="quiet" aria-expanded={showGraph}
@@ -1959,6 +2102,15 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         historyQueue={historyQueue} workstationKey={workstation.storageKey("")} workstationUuid={bootstrap?.workstationUuid} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projects={projects} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
+      {moveDialog && visible && bootstrap && !accessLost && <SessionMoveDialog mode={moveDialog.mode}
+        heading={moveDialog.mode === "merge" ? `将「${shortTitle(moveDialog.title) || "此任务"}」并入任务`
+          : moveDialog.mode === "pick" ? "分叉到已有任务" : "移到任务"}
+        request={api} historyQueue={historyQueue} queueKey={bootstrap.workstationUuid ?? workstationKey}
+        localRelay={Boolean(workstation.targetBinding)} projectId={moveDialog.projectId} excludeTaskId={moveDialog.taskId}
+        projectNames={projectNames} toolNames={toolNames} statusNames={statusNames}
+        segments={moveDialog.mode === "move" ? moveSegments() : undefined} initialKeys={moveDialog.keys}
+        onSubmit={moveDialog.mode === "pick" ? ({ target }) => chooseForkTarget(target) : choice => submitMove(moveDialog, choice)}
+        onClose={() => setMoveDialog(null)} />}
     </>
   );
 }

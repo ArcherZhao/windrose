@@ -24,7 +24,7 @@ function tabName(group) {
   return group.session ? group.session.name : `待确认 ${group.entries.length}`;
 }
 
-function Details({ projection, group, status }) {
+function Details({ projection, group, status, onMove }) {
   const { session } = group;
   const main = group.entries.filter(entry => !entry.item.review);
   const latest = status.last;
@@ -43,12 +43,13 @@ function Details({ projection, group, status }) {
     {edge && relationLabels[edge.kind] && sourceGroup && sourceGroup !== group &&
       <span className="session-tab-detail-muted">{relationLabels[edge.kind]} {sourceGroup.session?.name ?? "待确认会话"}</span>}
     {!session?.resumable && <span className="session-tab-detail-muted">{session ? "此会话暂不可续聊" : "会话尚未确认，暂不可续聊"}</span>}
+    {onMove && session && <button type="button" className="quiet session-tab-detail-move" onClick={() => onMove(group)}>移到任务…</button>}
   </>;
 }
 
 // A row of the task's sessions above the conversation. Tool and status are icons;
 // the rest is in a hover (pointer) or long-press (touch) detail.
-export function SessionTabs({ projection, feedbackStore, taskId, selectedId, targetSession, onSelect, onView, onContinue }) {
+export function SessionTabs({ projection, feedbackStore, taskId, selectedId, targetSession, onSelect, onView, onContinue, onMove }) {
   const feedback = useFeedback(projection, feedbackStore, taskId);
   const { groups } = projection;
   const current = projection.groupFor(selectedId) ?? groups.at(-1);
@@ -141,6 +142,7 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
           onSelect: () => void copyToClipboard(session.sessionId, "已复制会话 ID。") },
         { key: "details", label: "查看会话详情", onSelect: () => setDetail({ key: group.key, anchor: tab }) },
       ],
+      [session && onMove && { key: "move", label: "移到任务…", onSelect: () => onMove(group) }],
     ];
   }
 
@@ -223,7 +225,8 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
       <Popover.Portal>
         <Popover.Positioner className="session-tab-detail-positioner" anchor={detail?.anchor} side="bottom" align="start" sideOffset={6}>
           <Popover.Popup className="session-tab-detail" initialFocus={false} finalFocus={false}>
-            {detailGroup && <Details projection={projection} group={detailGroup} status={statuses.get(detailGroup.key)} />}
+            {detailGroup && <Details projection={projection} group={detailGroup} status={statuses.get(detailGroup.key)}
+              onMove={onMove && (group => { close(); onMove(group); })} />}
           </Popover.Popup>
         </Popover.Positioner>
       </Popover.Portal>

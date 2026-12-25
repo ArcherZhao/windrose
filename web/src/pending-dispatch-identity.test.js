@@ -153,3 +153,14 @@ test("交接请求摘要区分同 ID 的普通项目和助理", async () => {
   assert.notEqual(await externalRequestDigest("/api/tasks", "mac", input),
     await externalRequestDigest("/api/tasks", "mac", { ...input, kind: "assistant" }));
 });
+
+test("同一分叉点改了目标任务就是另一份未决请求", () => {
+  const forkPath = `${basePath}/fork`;
+  const input = { instruction: "继续检查", toolId: "codex", forkFromAssignmentId: "fork", cursorId: "after" };
+  const fork = { ...original, path: forkPath, input: { ...input, target: { taskId: "other" } } };
+  const same = candidate({ forkFromAssignmentId: "fork", cursorId: "after", target: { taskId: "other" } }, { path: forkPath });
+  assert.equal(matchesPendingDispatch(fork, same, []), true);
+  assert.equal(matchesPendingDispatch(fork, candidate({ forkFromAssignmentId: "fork", cursorId: "after" }, { path: forkPath }), []), false);
+  assert.equal(matchesPendingDispatch(fork, candidate({ forkFromAssignmentId: "fork", cursorId: "after", target: { new: {} } },
+    { path: forkPath }), []), false);
+});

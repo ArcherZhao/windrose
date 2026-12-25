@@ -2052,3 +2052,28 @@ select:where(:not([multiple], [size])):dir(rtl) {
 @media (forced-colors: active) {
   .session-dot { forced-color-adjust: none; border: 1px solid CanvasText; }
 }
+
+.task-history.task-move[open] { grid-template-rows: auto auto minmax(0, 1fr) auto; }
+.task-move-new { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.task-move-new input, .fork-target input {
+  min-width: 0;
+  flex: 1 1 12rem;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  background: var(--surface);
+}
+.task-move [aria-pressed="true"] { background: var(--accent-soft); color: var(--text); }
+.task-history-item[data-selected] { border-color: var(--accent); }
+.task-move-footer { display: grid; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--line); }
+.task-move-segments { display: grid; gap: 6px; max-height: 28dvh; overflow: auto; margin: 0; padding: 0; border: 0; }
+.task-move-segments legend { margin-bottom: 4px; color: var(--muted); font-size: var(--font-sm); }
+.task-move-segments label { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: baseline; gap: 2px 8px; }
+.task-move-segments label small { grid-column: 2; overflow-wrap: anywhere; }
+.task-move-segments label[data-blocked] > span { color: var(--subtle); }
+.task-move-actions { display: flex; justify-content: flex-end; }
+.fork-target { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 4px; }
+.session-tab-detail-move { justify-self: start; }
+.task-move-actions button[type="submit"] { border-color: var(--accent-solid); background: var(--accent-solid); color: var(--accent-ink); }
+.task-move-actions button[type="submit"]:not(:disabled):hover { border-color: var(--accent-solid-hover); background: var(--accent-solid-hover); }

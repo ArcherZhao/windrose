@@ -36,6 +36,26 @@ export function setDraft(drafts, key, changes) {
   return draft;
 }
 
+// A cursor fork may land in another task: `{ taskId, title? }` or `{ new: true, title? }` in the
+// composer, `{ taskId }` or `{ new: { title? } }` on the wire. The title never changes the identity.
+export function forkTargetKey(target) {
+  return target?.taskId ? `task:${target.taskId}` : target?.new ? "new" : "";
+}
+
+export function forkTargetInput(target) {
+  if (target?.taskId) return { taskId: target.taskId };
+  if (!target?.new) return undefined;
+  const title = typeof target.title === "string" ? target.title.trim() : "";
+  return { new: title ? { title } : {} };
+}
+
+export function forkTargetSource(input) {
+  if (typeof input?.taskId === "string" && input.taskId) return { taskId: input.taskId };
+  if (input?.new && typeof input.new === "object") return { new: true, title: input.new.title ?? "" };
+  return undefined;
+}
+
 export function forkPointDraftKey(taskId, source) {
-  return JSON.stringify(["fork", taskId, source.forkFromAssignmentId, source.cursorId]);
+  const target = forkTargetKey(source.target);
+  return JSON.stringify(["fork", taskId, source.forkFromAssignmentId, source.cursorId, ...(target ? [target] : [])]);
 }

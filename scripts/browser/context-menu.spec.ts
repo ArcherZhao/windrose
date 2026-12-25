@@ -34,7 +34,7 @@ test("工作机侧栏右键：菜单项、行内重命名、删除活动任务",
   const row = sidebarRow(page, "右键菜单保留的任务");
   await row.locator("a").click({ button: "right" });
   expect(await menuItems(page)).toEqual(["打开", "在新标签页打开", "复制任务链接", "置顶", "重命名",
-    expect.stringMatching(/^在「.+」新建任务$/), "归档", "删除…"]);
+    expect.stringMatching(/^在「.+」新建任务$/), "并入任务…", "归档", "删除…"]);
 
   await appMenu(page).getByRole("menuitem", { name: "重命名" }).click();
   await expect(appMenu(page)).toBeHidden();
@@ -185,7 +185,8 @@ test("会话标签右键：仅查看不切换发送目标", async ({ page, reque
   await expect(tab("会话 1").locator(".session-tab-target")).toHaveCount(1);
 
   await tab("会话 2").click({ button: "right" });
-  expect(await menuItems(page)).toEqual(["切换到此会话", "仅查看，不切换发送目标", "继续会话 2", "复制会话 ID", "查看会话详情"]);
+  expect(await menuItems(page)).toEqual(["切换到此会话", "仅查看，不切换发送目标", "继续会话 2", "复制会话 ID", "查看会话详情",
+    "移到任务…"]);
   await appMenu(page).getByRole("menuitem", { name: "仅查看，不切换发送目标" }).click();
   await expect(tab("会话 2")).toHaveAttribute("aria-selected", "true");
   await expect(tab("会话 1").locator(".session-tab-target")).toHaveCount(1);

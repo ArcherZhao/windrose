@@ -69,6 +69,14 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
     return true;
   }
   const missing = new Set();
+  // A source moved to (or forked from) another task is a link out, not a lost source.
+  const external = new Map();
+  function unresolved(item, kind, anchor, local) {
+    const id = item.assignmentId;
+    if (!item.sourceTaskId || local) return missing.add(id);
+    if (!external.has(id)) external.set(id, []);
+    external.get(id).push({ kind, anchor, taskId: item.sourceTaskId, title: item.sourceTaskTitle });
+  }
   for (const entry of entries) {
     const { item } = entry;
     if (item.review) {
@@ -81,12 +89,14 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
       const validRevision = Boolean(revisionReview?.item.review && revisionOriginal?.item.result?.resultId &&
         revisionOriginal.item.result.resultId === revisionReview.item.review.sourceResultId);
       if (item.sourceResultId && !(validRevision && revisionReview.item.result?.resultId === item.sourceResultId)) {
-        if (!link("handoff", byResult.get(item.sourceResultId), entry)) missing.add(item.assignmentId);
+        if (!link("handoff", byResult.get(item.sourceResultId), entry)) {
+          unresolved(item, "handoff", `result-${item.sourceResultId}`, byResult.has(item.sourceResultId));
+        }
       }
       const forkId = item.forkDeliveredFromAssignmentId ?? item.forkFromAssignmentId;
-      if (forkId && !link("fork", byId.get(forkId), entry)) missing.add(item.assignmentId);
-      if (item.revisionOfReviewId) {
-        if (!validRevision || !link("revision", revisionReview, entry)) missing.add(item.assignmentId);
+      if (forkId && !link("fork", byId.get(forkId), entry)) unresolved(item, "fork", `assignment-${forkId}`, byId.has(forkId));
+      if (item.revisionOfReviewId && (!validRevision || !link("revision", revisionReview, entry))) {
+        unresolved(item, "revision", `assignment-${item.revisionOfReviewId}`, Boolean(revisionReview));
       }
     }
   }
@@ -114,7 +124,7 @@ export function buildCollaboration(entries, sessions, reader, scope, version) {
         (item.state === "succeeded" || entry.version === version)) return entry.body;
   }
   return {
-    byId, byResult, nodes, turns, incoming, outgoing, missing, childrenById, sessions, reader, bodyFor,
+    byId, byResult, nodes, turns, incoming, outgoing, missing, external, childrenById, sessions, reader, bodyFor,
     scopeFor: id => scopeById.get(id),
     groups,
     groupFor: id => groupById.get(id),

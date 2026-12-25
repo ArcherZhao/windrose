@@ -3,6 +3,7 @@ import { SessionReader } from "./session-read.jsx";
 import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@base-ui/react/select";
 import ArrowUp from "lucide-react/icons/arrow-up";
+import ChevronDown from "lucide-react/icons/chevron-down";
 import CircleOff from "lucide-react/icons/circle-off";
 import Clock from "lucide-react/icons/clock";
 import Ellipsis from "lucide-react/icons/ellipsis";
@@ -13,7 +14,8 @@ import Type from "lucide-react/icons/type";
 import { formatExternalHandoffPrompt, formatHandoffPrompt, handoffPromptByteLimit, handoffSourceText, isValidSourceRange } from "../../src/handoff.ts";
 import { instructionPartLimit, projectFilePaths, projectFileReferenceLimit, sameFileReferenceBinding } from "../../src/instruction-parts.ts";
 import { ToolIcon } from "./tool-icon.jsx";
-import { appendDraftInstruction, forkPointDraftKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
+import { appendDraftInstruction, forkPointDraftKey, forkTargetInput, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "./components/ui/dropdown-menu.tsx";
 import { useDraftValue } from "./use-draft.js";
 import { ComposerInput, imageSize } from "./composer-input.jsx";
 import { ComposerPopover } from "./composer-popover.jsx";
@@ -235,7 +237,7 @@ function useImageConnection(workstationUuid, projectId, isAssistant, tool, boots
 
 function selectDispatch({
   pickingSession, verifiedSessionId, toolId, taskId, projectId, kind, resultId, sourceRange,
-  materialPayload, entryId, forkRequested, forkFromAssignmentId, cursorId, sessionId, automaticResume, canCompileContext, revisionOfReviewId, revisionQuoteRange,
+  materialPayload, entryId, forkRequested, forkFromAssignmentId, cursorId, forkTarget, sessionId, automaticResume, canCompileContext, revisionOfReviewId, revisionQuoteRange,
 }, selectedSessionId) {
   if (pickingSession && (!verifiedSessionId || verifiedSessionId !== selectedSessionId)) return null;
   const fields = { toolId };
@@ -254,6 +256,8 @@ function selectDispatch({
   if (forkRequested) {
     fields.forkFromAssignmentId = forkFromAssignmentId;
     if (cursorId) fields.cursorId = cursorId;
+    const target = cursorId && forkTargetInput(forkTarget);
+    if (target) fields.target = target;
   }
   if (pickingSession) fields.sessionId = sessionId;
   const actionPath = automaticResume ? "/recent"
@@ -313,11 +317,31 @@ function useContextRequest(selectionFields, requestOptions, instruction, instruc
   }, [selectionFields, requestOptions, instruction, instructionParts, fileReferenceBinding, sessionId, model]);
 }
 
+// Where a cursor fork lands. The title of a new task is optional and does not change the draft.
+function ForkTarget({ target, disabled, onChange, onPick }) {
+  const label = target?.taskId ? `任务「${target.title || "已选任务"}」` : target?.new ? "新任务" : "当前任务";
+  return <div className="fork-target">
+    <span className="muted">分叉到</span>
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger type="button" className="quiet" disabled={disabled} aria-label={`分叉到：${label}`}>
+        {label}<ChevronDown size={13} aria-hidden="true" />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-max min-w-40">
+        <DropdownMenuItem onClick={() => onChange(null)}>当前任务</DropdownMenuItem>
+        <DropdownMenuItem onClick={() => onChange({ new: true, title: target?.new ? target.title : "" })}>新建任务</DropdownMenuItem>
+        {onPick && <DropdownMenuItem onClick={onPick}>选择已有任务…</DropdownMenuItem>}
+      </DropdownMenuContent>
+    </DropdownMenu>
+    {target?.new && <input type="text" aria-label="新任务标题" placeholder="新任务标题（可选）" maxLength={160}
+      value={target.title ?? ""} disabled={disabled} onChange={event => onChange({ new: true, title: event.target.value })} />}
+  </div>;
+}
+
 export function DispatchForm({
   projects, tools, assistantConflict, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
   continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
   taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment, onExistingSessionTarget,
-  forkSourceRefreshing, refreshForkSource,
+  forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, canFollowSession, queueSnapshotAt,
@@ -1053,6 +1077,8 @@ export function DispatchForm({
           : !dispatchSource?.cursorId && forkFrom?.item.forkStatus === "created"
           ? "发送后继续已建立的分支。分支与原会话共用项目目录。"
           : "确认发送后会复制原会话历史，创建独立会话。两条会话共用项目目录。"}</p>
+        {pointDraft && onForkTarget && <ForkTarget target={dispatchSource.target} disabled={busy || Boolean(recovered)}
+          onChange={onForkTarget} onPick={onPickForkTarget} />}
       </div>
       <div className="source-actions">
         {missingSource && <button type="button" className="quiet" disabled={busy}
@@ -1125,7 +1151,8 @@ export function DispatchForm({
   const selectionFields = {
     pickingSession, verifiedSessionId, toolId, taskId: task?.taskId, projectId, kind: choice.kind, resultId: selectedResult?.resultId,
     sourceRange: selectionRange, materialPayload, entryId: entry?.assignmentId, forkRequested,
-    forkFromAssignmentId: dispatchSource?.forkFromAssignmentId, cursorId: dispatchSource?.cursorId, sessionId, automaticResume, canCompileContext,
+    forkFromAssignmentId: dispatchSource?.forkFromAssignmentId, cursorId: dispatchSource?.cursorId, forkTarget: dispatchSource?.target,
+    sessionId, automaticResume, canCompileContext,
     revisionOfReviewId, revisionQuoteRange: dispatchSource?.revisionQuoteRange,
   };
   const requestOptions = {
