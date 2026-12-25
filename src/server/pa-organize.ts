@@ -194,6 +194,10 @@ export class PaOrganizer {
     return result.changes > 0;
   }
 
+  private proposalVersion(row: Row) {
+    return digest([row.task_versions, row.payload]);
+  }
+
   private view(row: Row) {
     const payload = JSON.parse(row.payload) as OrganizeSuggestion;
     const versions = JSON.parse(row.task_versions) as Record<string, string>;
@@ -201,8 +205,8 @@ export class PaOrganizer {
     const expired = row.status === "pending" &&
       Object.entries(versions).some(([id, version]) => !states[id]?.active || states[id]!.version !== version);
     const task = (taskId: string) => ({ taskId, title: states[taskId]?.title ?? states[taskId]?.objective.slice(0, 80) ?? null });
-    const base = { id: row.id, projectId: row.project_id, reason: payload.reason, createdAt: row.created_at,
-      status: expired ? "expired" : row.status };
+    const base = { id: row.id, version: this.proposalVersion(row), projectId: row.project_id, reason: payload.reason,
+      createdAt: row.created_at, status: expired ? "expired" : row.status };
     return payload.kind === "merge" ? { ...base, kind: "merge", source: task(payload.fromTaskId), target: task(payload.toTaskId) }
       : { ...base, kind: "move", source: task(payload.sourceTaskId), sessions: payload.sessions,
         target: "taskId" in payload.target ? task(payload.target.taskId) : { new: payload.target.new } };
@@ -223,7 +227,7 @@ export class PaOrganizer {
     return (rows as Row[]).filter(row => allowed.has(row.project_id)).map(row => this.view(row));
   }
 
-  decide(id: string, decision: "confirm" | "reject") {
+  decide(id: string, decision: "confirm" | "reject", expectedVersion?: string) {
     const row = this.db.prepare("SELECT * FROM pa_organize_proposals WHERE id = ?").get(id) as Row | undefined;
     if (!row || !this.listed().includes(row.project_id)) throw new RequestError(404, "找不到整理建议");
     if (decision === "reject") {
@@ -233,6 +237,10 @@ export class PaOrganizer {
       return { id, status: "rejected" };
     }
     if (row.status === "rejected") throw new RequestError(409, "建议已拒绝", "PA_ORGANIZE_DECIDED");
+    if (!expectedVersion) throw new RequestError(400, "缺少建议版本");
+    if (expectedVersion !== this.proposalVersion(row)) {
+      throw new RequestError(409, "建议已更新，请核对最新内容后再确认", "PA_ORGANIZE_STALE");
+    }
     if (row.status === "pending" && this.view(row).status === "expired") {
       throw new RequestError(409, "相关任务已有变化，此建议已过期", "PA_ORGANIZE_STALE");
     }

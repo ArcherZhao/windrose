@@ -140,7 +140,7 @@ test("带 PA 关联或进行中的会话不进入材料；过期建议不能确�
   const extra = store.enqueue(s.a, "codex", "A 会话三", null);
   store.succeed(extra.assignmentId, "A3", { id: "a3", scope });
   assert.equal(instance.list({ projectId: "project" })[0].status, "expired");
-  assert.throws(() => instance.decide(proposal.id, "confirm"), { errorCode: "PA_ORGANIZE_STALE" });
+  assert.throws(() => instance.decide(proposal.id, "confirm", proposal.version), { errorCode: "PA_ORGANIZE_STALE" });
   assert.deepEqual(instance.decide(proposal.id, "reject"), { id: proposal.id, status: "rejected" });
   assert.deepEqual(instance.list({ projectId: "project" }), []);
 
@@ -373,7 +373,10 @@ test("整理接口：仅本机、按项目运行；确认与手动移动结果�
   assert.equal((await fetch(`${host}/api/pa/organize/proposals?taskId=${a.taskId}`,
     { headers: { origin: "https://elsewhere.example" } })).status, 403);
 
-  const decide = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`, { decision: "confirm" });
+  const missingVersion = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`, { decision: "confirm" });
+  assert.equal(missingVersion.status, 400);
+  const decide = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`,
+    { decision: "confirm", expectedVersion: run.proposals[0].version });
   assert.equal(decide.status, 200);
   const { receipt } = await decide.json();
   assert.equal(receipt.targetTaskId, b.taskId);
@@ -381,7 +384,8 @@ test("整理接口：仅本机、按项目运行；确认与手动移动结果�
   assert.deepEqual(paEventsAfter.organizeProposals, []);
   const target = await (await fetch(`${host}/api/tasks/${b.taskId}`)).json();
   assert.deepEqual(target.assignments.map((item: { instruction: string }) => item.instruction).sort(), ["A 会话二", "B 会话"]);
-  const replay = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`, { decision: "confirm" });
+  const replay = await post(`/api/pa/organize/proposals/${run.proposals[0].id}/decide`,
+    { decision: "confirm", expectedVersion: run.proposals[0].version });
   assert.deepEqual((await replay.json()).receipt, receipt);
   const commandReceipt = await (await fetch(`${host}/api/commands/${encodeURIComponent(`pa-organize:${run.proposals[0].id}`)}`)).json();
   assert.deepEqual(commandReceipt, receipt);
@@ -407,7 +411,25 @@ test("整理接口：仅本机、按项目运行；确认与手动移动结果�
     toTaskId: taskRef(material, "D 会话"), reason: "同一件事" }] });
   const merge = await (await post("/api/pa/organize/run", { projectId: "test" })).json();
   assert.equal(merge.proposals[0].kind, "merge");
-  const merged = await (await post(`/api/pa/organize/proposals/${merge.proposals[0].id}/decide`, { decision: "confirm" })).json();
+
+  // Task C gets a new session and a rescan updates the same proposal ID with new versions:
+  // confirming with the old version must fail with 409 and leave C active.
+  await post(`/api/tasks/${c.taskId}/assignments`, { toolId: "one", instruction: "C 新增会话", sourceResultId: null }, "c3");
+  await settledTask(c.taskId, 2);
+  const rescanned = await (await post("/api/pa/organize/run", { projectId: "test" })).json();
+  assert.equal(rescanned.proposals[0].id, merge.proposals[0].id);
+  assert.notEqual(rescanned.proposals[0].version, merge.proposals[0].version);
+  const staleConfirm = await post(`/api/pa/organize/proposals/${merge.proposals[0].id}/decide`,
+    { decision: "confirm", expectedVersion: merge.proposals[0].version });
+  assert.equal(staleConfirm.status, 409);
+  assert.equal((await staleConfirm.json()).errorCode, "PA_ORGANIZE_STALE");
+  assert.equal((await (await fetch(`${host}/api/tasks/${c.taskId}`)).json()).lifecycle, "active");
+
+  const merged = await (await post(`/api/pa/organize/proposals/${rescanned.proposals[0].id}/decide`,
+    { decision: "confirm", expectedVersion: rescanned.proposals[0].version })).json();
   assert.equal(merged.receipt.archived, true);
   assert.equal((await (await fetch(`${host}/api/tasks/${c.taskId}`)).json()).lifecycle, "archived");
+  const staleReplay = await post(`/api/pa/organize/proposals/${merge.proposals[0].id}/decide`,
+    { decision: "confirm", expectedVersion: merge.proposals[0].version });
+  assert.equal(staleReplay.status, 409);
 });

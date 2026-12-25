@@ -8,8 +8,10 @@ const shortTitle = title => {
 
 const dismissedKey = "windrose-pa-organize-dismissed";
 const post = (api, path, body) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-export const decideOrganize = (api, id, decision) =>
-  post(api, `/api/pa/organize/proposals/${encodeURIComponent(id)}/decide`, { decision });
+export const decideOrganize = (api, id, decision, expectedVersion) =>
+  post(api, `/api/pa/organize/proposals/${encodeURIComponent(id)}/decide`,
+    decision === "confirm" ? { decision, expectedVersion } : { decision });
+export const organizeExpiredHint = "相关任务已有变化，不能再确认。重新整理后会更新此建议；若点「拒绝」，之后将不再推荐相同操作。";
 const name = task => `「${shortTitle(task?.title ?? "") || "未命名任务"}」`;
 
 function readDismissed() {
@@ -25,7 +27,7 @@ export function organizeSummary(proposal) {
 }
 
 // One PA suggestion with its reason. Confirming runs the regular move with the versions PA saw.
-function OrganizeItem({ api, proposal, currentTaskId, taskHref, onFollowTask, onDecided, onDismiss }) {
+function OrganizeItem({ api, proposal, currentTaskId, taskHref, onFollowTask, onDecided, onError, onDismiss }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const expired = proposal.status === "expired";
@@ -34,17 +36,18 @@ function OrganizeItem({ api, proposal, currentTaskId, taskHref, onFollowTask, on
     setBusy(true);
     setError("");
     try {
-      const result = await decideOrganize(api, proposal.id, decision);
+      const result = await decideOrganize(api, proposal.id, decision, proposal.version);
       onDecided(proposal, result);
     } catch (failure) {
       setError(failure.message || "操作未完成，请重试。");
       setBusy(false);
+      onError?.();
     }
   }
   return <li className="pa-organize-item" data-status={proposal.status}>
     <p><strong>PA 建议</strong>{organizeSummary(proposal)}{expired && <span className="muted">（已过期）</span>}</p>
     <p className="muted">{proposal.reason}</p>
-    {expired && <p className="muted">相关任务已有变化，不能再确认，可拒绝后等待 PA 重新整理。</p>}
+    {expired && <p className="muted">{organizeExpiredHint}</p>}
     {error && <p className="notice" role="alert">{error}</p>}
     <div className="pa-organize-actions">
       <button type="button" className="tool-primary" disabled={busy || expired} onClick={() => void decide("confirm")}>确认</button>
@@ -61,13 +64,14 @@ function OrganizeItem({ api, proposal, currentTaskId, taskHref, onFollowTask, on
 export function OrganizeBanner({ api, taskId, version, refresh, taskHref, onFollowTask, onMoved }) {
   const [proposals, setProposals] = useState([]);
   const [dismissed, setDismissed] = useState(readDismissed);
+  const [reload, setReload] = useState(0);
   useEffect(() => {
     let current = true;
     api(`/api/pa/organize/proposals?taskId=${encodeURIComponent(taskId)}`)
       .then(result => { if (current) setProposals(Array.isArray(result.proposals) ? result.proposals : []); })
       .catch(() => { if (current) setProposals([]); });
     return () => { current = false; };
-  }, [api, taskId, version, refresh]);
+  }, [api, taskId, version, refresh, reload]);
   const visible = proposals.filter(item => !dismissed.has(item.id));
   if (!visible.length) return null;
   const dismiss = id => setDismissed(current => {
@@ -78,6 +82,7 @@ export function OrganizeBanner({ api, taskId, version, refresh, taskHref, onFoll
   return <section className="pa-organize-banner" aria-label="PA 整理建议">
     <ul>{visible.map(proposal => <OrganizeItem key={proposal.id} api={api} proposal={proposal} currentTaskId={taskId}
       taskHref={taskHref} onFollowTask={onFollowTask} onDismiss={() => dismiss(proposal.id)}
+      onError={() => setReload(value => value + 1)}
       onDecided={(item, result) => {
         setProposals(current => current.filter(entry => entry.id !== item.id));
         if (result.receipt) onMoved(item, result.receipt);
@@ -88,6 +93,7 @@ export function OrganizeBanner({ api, taskId, version, refresh, taskHref, onFoll
 // Opened from the project menu: runs PA organizing for the project now, then lists its pending suggestions.
 export function OrganizeDialog({ api, projectId, projectName, taskHref, onFollowTask, onMoved, onClose }) {
   const dialog = useRef(null);
+  const mounted = useRef(true);
   const titleId = useId();
   const [view, setView] = useState({ status: "running" });
   useLayoutEffect(() => {
@@ -95,6 +101,15 @@ export function OrganizeDialog({ api, projectId, projectName, taskHref, onFollow
     element.showModal();
     return () => element.close();
   }, []);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  function refreshProposals() {
+    api(`/api/pa/organize/proposals?projectId=${encodeURIComponent(projectId)}`)
+      .then(result => { if (mounted.current) setView(state => ({ ...state, proposals: result.proposals ?? [] })); })
+      .catch(() => {});
+  }
   useEffect(() => {
     let current = true;
     post(api, "/api/pa/organize/run", { projectId })
@@ -122,6 +137,7 @@ export function OrganizeDialog({ api, projectId, projectName, taskHref, onFollow
       {view.status !== "running" && (proposals.length ? <ul aria-label="待处理的整理建议">
         {proposals.map(proposal => <OrganizeItem key={proposal.id} api={api} proposal={proposal} taskHref={taskHref}
           onFollowTask={(event, taskId) => { onClose(); onFollowTask(event, taskId); }}
+          onError={refreshProposals}
           onDecided={(item, result) => {
             setView(state => ({ ...state, proposals: state.proposals.filter(entry => entry.id !== item.id) }));
             if (result.receipt) onMoved(item, result.receipt);

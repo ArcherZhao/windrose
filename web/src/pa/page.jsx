@@ -59,6 +59,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const inFlight = useRef(false);
   const readEpoch = useRef(0);
   const mounted = useRef(false);
+  const lastOrganizeRefresh = useRef(organizeRefresh);
   const inputRef = useRef(null);
   const endRef = useRef(null);
   const narrow = useSyncExternalStore(subscribeNarrow, () => narrowQuery?.matches ?? false);
@@ -68,7 +69,9 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     return () => { mounted.current = false; };
   }, []);
   useEffect(() => {
-    if (organizeRefresh) wake.current?.();
+    if (organizeRefresh === lastOrganizeRefresh.current) return;
+    lastOrganizeRefresh.current = organizeRefresh;
+    wake.current?.();
   }, [organizeRefresh]);
   useEffect(() => {
     if (disabled) { setData(null); return; }
@@ -281,8 +284,9 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       ...current,
       organizeProposals: (current.organizeProposals ?? []).filter(item => item.id !== proposal.id),
     } : current);
-    if (result.receipt) onOrganizeMoved?.(proposal, result.receipt);
-    wake.current?.();
+    // Confirming notifies the parent, whose organizeRefresh increment wakes polling once; rejecting wakes directly.
+    if (result.receipt && onOrganizeMoved) onOrganizeMoved(proposal, result.receipt);
+    else wake.current?.();
   }
   function onOrganizeError() {
     if (mounted.current) wake.current?.();
