@@ -99,7 +99,8 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
   const busy = saving || checking !== null;
   const availableTools = tools.filter(tool => tool.available);
   const projects = view?.projects ?? [];
-  const visibleProjects = archivedOnly ? projects.filter(project => project.archived) : projects;
+  const visibleProjects = archivedOnly ? projects.filter(project => project.archived)
+    : view?.assistantDirectory ? [view.assistantDirectory, ...projects] : projects;
   const additionalDirectoriesSupported = view?.additionalDirectoriesSupported === true;
   const refreshing = !readError && view?.revision !== reload;
   const candidates = projectDirectoryCandidates(scans, projects);
@@ -128,6 +129,7 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
       signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     }).then(data => {
       if (!controller.signal.aborted) setView({ projects: data.projects, revision: reload,
+        assistantDirectory: data.assistantDirectory,
         additionalDirectoriesSupported: data.additionalDirectoriesSupported,
         projectDeletionSupported: data.projectDeletionSupported });
     }).catch(error => {
@@ -291,7 +293,9 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                     {project.additionalDirectories.map(path => <li key={path}><code>{path}</code></li>)}
                   </ul>}
                   {project.directoryConfirmationToken && <p className="muted">{project.directoryDeviceChanged
-                    ? "文件系统设备号已变化。请核对这里仍是原项目目录，再确认绑定。"
+                    ? project.source === "assistant"
+                      ? "文件系统设备号已变化。请在工作机核对这里仍是个人助理的原目录，再确认绑定。"
+                      : "文件系统设备号已变化。请核对这里仍是原项目目录，再确认绑定。"
                     : "再次派发前，请确认这里仍是原项目目录。"}</p>}
                   {project.directoryUnavailable && !project.directoryConfirmationToken &&
                     <p className="muted">原目录已移动、不可访问或被替换。</p>}
@@ -300,13 +304,15 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                 <div className="project-manager-actions">
                   {project.directoryConfirmationToken && <button type="button" className="quiet" disabled={busy}
                     onClick={() => {
-                      if (!window.confirm(`确认 ${project.cwd} 仍是「${project.name}」原来的项目目录？`)) return;
-                      const feedback = project.directoryDeviceChanged && project.additionalDirectories?.length
+                      const directory = project.source === "assistant" ? "目录" : "项目目录";
+                      if (!window.confirm(`确认 ${project.cwd} 仍是「${project.name}」原来的${directory}？`)) return;
+                      const feedback = project.source === "assistant" ? "已确认个人助理目录。"
+                        : project.directoryDeviceChanged && project.additionalDirectories?.length
                         ? "已确认项目主目录。若派发提示额外目录不可用，请在完整项目管理中点击「编辑额外目录」，移除失配路径并保存，核对后重新添加。"
                         : "已确认项目目录。";
-                      void save(project.id, { confirmDirectory: project.directoryConfirmationToken }, "确认项目目录", feedback);
+                      void save(project.id, { confirmDirectory: project.directoryConfirmationToken }, `确认${directory}`, feedback);
                     }}>确认原目录</button>}
-                  {!archivedOnly && <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
+                  {!archivedOnly && project.source !== "assistant" && <button type="button" className="quiet" disabled={busy || editingId === project.id} onClick={() => {
                     setAdding(false);
                     setDirectoriesEditor(null);
                     setProjectError(null);
@@ -320,10 +326,10 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                       setProjectError(null);
                       setDirectoriesEditor({ projectId: project.id, text: (project.additionalDirectories ?? []).join("\n") });
                     }}>编辑额外目录</button>}
-                  <button type="button" className="quiet" disabled={busy || (project.archived &&
+                  {project.source !== "assistant" && <button type="button" className="quiet" disabled={busy || (project.archived &&
                     Boolean(project.directoryUnavailable || project.directoryConfirmationToken))}
                     onClick={() => void save(project.id, { archived: !project.archived },
-                      project.archived ? "恢复项目" : "归档项目", project.archived ? "已恢复项目。" : "已归档项目。")}>{project.archived ? "恢复" : "归档"}</button>
+                      project.archived ? "恢复项目" : "归档项目", project.archived ? "已恢复项目。" : "已归档项目。")}>{project.archived ? "恢复" : "归档"}</button>}
                   {archivedOnly && view.projectDeletionSupported === true && project.source === "managed" &&
                     <button type="button" className="quiet archived-task-delete" disabled={busy} onClick={() => {
                       if (window.confirm(`删除「${project.name}」的项目登记？历史任务和磁盘文件会保留。`)) {

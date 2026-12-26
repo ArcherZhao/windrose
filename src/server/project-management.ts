@@ -19,6 +19,7 @@ export type RegisteredProject = Project & {
   archived?: true; source: "config" | "managed" | "assistant"; directoryIdentity?: string;
   additionalDirectoryBindings?: ProjectDirectoryBinding[];
   assistantUnavailableReason?: string;
+  assistantDirectoryCandidate?: ProjectDirectoryBinding;
 };
 type WorkspaceCheck = (active: RegisteredProject, readBinding: (path: string) => ProjectDirectoryBinding | undefined) => void;
 type ObservedDirectory = NonNullable<ReturnType<typeof identifyProjectDirectory>>;
@@ -103,22 +104,28 @@ function canConfirmDirectory(project: RegisteredProject, directory: ObservedDire
     { cwd: directory.cwd, identity: registrationIdentity(directory) }, platform);
 }
 
-function directoryConfirmationToken(project: RegisteredProject, directory: ObservedDirectory) {
-  const identity = registrationIdentity(directory);
+function directoryConfirmationToken(project: RegisteredProject, { cwd, identity }: ProjectDirectoryBinding) {
   const input = project.directoryIdentity ?
-    [project.id, project.cwd, project.directoryIdentity, directory.cwd, identity] : [project.id, project.cwd, identity];
+    [project.id, project.cwd, project.directoryIdentity, cwd, identity] : [project.id, project.cwd, identity];
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
-export function projectDirectoryPresentation(project: RegisteredProject, platform = process.platform) {
-  if (project.source === "config") return { cwd: identifyProjectDirectory(project.cwd)?.cwd ?? project.cwd };
-  const directory = observeManagedDirectory(project);
+export function projectDirectoryPresentation(project: RegisteredProject, platform = process.platform,
+  read: DirectoryReader = identifyProjectDirectory) {
+  if (project.source === "config") return { cwd: read(project.cwd)?.cwd ?? project.cwd };
+  if (project.source === "assistant") {
+    const candidate = project.assistantDirectoryCandidate;
+    return { cwd: project.cwd, ...(project.assistantUnavailableReason ? { directoryUnavailable: true as const } : {}),
+      ...(candidate ? { directoryDeviceChanged: true as const,
+        directoryConfirmationToken: directoryConfirmationToken(project, candidate) } : {}) };
+  }
+  const directory = observeManagedDirectory(project, read);
   if (directory) {
     const identity = registrationIdentity(directory);
     if (identity === project.directoryIdentity) return { cwd: directory.cwd };
     if (canConfirmDirectory(project, directory, platform)) {
       return { cwd: directory.cwd, directoryUnavailable: true as const,
-        directoryConfirmationToken: directoryConfirmationToken(project, directory),
+        directoryConfirmationToken: directoryConfirmationToken(project, { cwd: directory.cwd, identity }),
         ...(project.directoryIdentity ? { directoryDeviceChanged: true as const } : {}) };
     }
   }
@@ -127,7 +134,8 @@ export function projectDirectoryPresentation(project: RegisteredProject, platfor
 
 export function projectAvailability(project: RegisteredProject, platform = process.platform) {
   if (project.source === "assistant") return project.assistantUnavailableReason ?
-    { directoryUnavailable: true, directoryUnavailableReason: project.assistantUnavailableReason } : {};
+    { directoryUnavailable: true, directoryUnavailableReason: project.assistantUnavailableReason,
+      ...(project.assistantDirectoryCandidate ? { needsDirectoryConfirmation: true } : {}) } : {};
   if (project.source === "config") return {};
   const directory = observeManagedDirectory(project);
   if (directory && registrationIdentity(directory) === project.directoryIdentity) return {};
@@ -247,13 +255,13 @@ export class ProjectCatalog {
     if (assistant && !idConflict &&
         (existing?.projectId === assistantProjectId || !hasReservedProjectMemory(assistant, store)) &&
         store.initializeAssistantWorkspace(assistantProjectId)) {
-      this.assistantWorkspace = new AssistantWorkspace(assistant, store);
+      this.assistantWorkspace = new AssistantWorkspace(assistant, store, platform);
     } else if (assistant) {
       this.assistantConflict = true;
     }
     if (existing?.cwd) {
       this.assistantDirectory = assistant?.cwd ?? existing.cwd;
-      const matches = assistantDirectoryMatcher(this.assistantDirectory, existing);
+      const matches = assistantDirectoryMatcher(this.assistantDirectory, existing, directoryReader());
       if (projects.some(project => conflictsWithAssistantDirectory(project, matches))) {
         throw new Error("普通项目目录与内置个人助理冲突");
       }
@@ -279,6 +287,10 @@ export class ProjectCatalog {
 
   isAssistantTarget(id: string): boolean {
     return id === assistantProjectId && this.assistantWorkspace !== undefined;
+  }
+
+  pendingAssistantConfirmation(projects: RegisteredProject[], read: DirectoryReader) {
+    return this.assistantWorkspace?.pendingConfirmation(projects, read);
   }
 
   listDispatchTargets(): RegisteredProject[] {
@@ -478,6 +490,18 @@ export class ProjectCatalog {
 
   update(id: string, change: { name: string } | { archived: boolean } | { confirmDirectory: string } | { delete: true }) {
     const projects = this.list();
+    if (id === assistantProjectId && this.assistantWorkspace && "confirmDirectory" in change) {
+      const project = this.assistantWorkspace.project(projects, directoryReader());
+      if (!project.assistantUnavailableReason) {
+        throw new RequestError(409, "该项目无需确认目录", "PROJECT_DIRECTORY_CONFIRMATION_UNNECESSARY");
+      }
+      const candidate = project.assistantDirectoryCandidate;
+      if (!candidate || !project.directoryIdentity || directoryConfirmationToken(project, candidate) !== change.confirmDirectory ||
+          !this.store.confirmAssistantDirectory(project.cwd, candidate.identity, project.directoryIdentity)) {
+        throw new RequestError(409, "个人助理目录已变化，请刷新项目列表后核对目录", "PROJECT_DIRECTORY_CONFIRMATION_STALE");
+      }
+      return id;
+    }
     const project = projects.find(item => item.id === id);
     if (!project) throw new RequestError(404, "未找到要修改的项目");
     if ("name" in change) this.store.renameProjectRegistration(project.id, change.name);
@@ -515,7 +539,8 @@ export class ProjectCatalog {
     if (directory && registrationIdentity(directory) === project.directoryIdentity) {
       throw new RequestError(409, "该项目无需确认目录", "PROJECT_DIRECTORY_CONFIRMATION_UNNECESSARY");
     }
-    if (!directory || !canConfirmDirectory(project, directory, this.platform) || directoryConfirmationToken(project, directory) !== token) {
+    if (!directory || !canConfirmDirectory(project, directory, this.platform) ||
+        directoryConfirmationToken(project, { cwd: directory.cwd, identity: registrationIdentity(directory) }) !== token) {
       throw new RequestError(409, "项目目录已变化，请刷新项目列表后核对目录", "PROJECT_DIRECTORY_CONFIRMATION_STALE");
     }
     this.assertAssistantDirectoriesAvailable([directory.cwd, ...(project.additionalDirectories ?? [])]);

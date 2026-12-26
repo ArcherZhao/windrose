@@ -165,6 +165,8 @@ test("两个同来源草稿合并后片段超限时分别保留", async ({ page,
   await picker.getByRole("button", { name: /^工作机 B / }).click();
   await expect(fileToken(page)).toHaveCount(right);
   await expect(send(page)).toBeEnabled();
+  // Switching workstations can leave a composer-defaults request in flight.
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("同地址换工作机后恢复旧草稿，转换及撤销均保留绑定约束", async ({ page, workstation }) => {

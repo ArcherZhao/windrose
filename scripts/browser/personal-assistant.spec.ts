@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { expect } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
 import { chooseSessionMode, input, isBoundRequest, openSessionMenu, openPendingNotice, send, sessionToolbar, taskAssignments } from "./helpers.ts";
@@ -8,6 +9,43 @@ import { chooseSessionMode, input, isBoundRequest, openSessionMenu, openPendingN
 const assistantId = "@windrose-assistant";
 const assistantOnly = test.extend({ assistantEnabled: true, noProjects: true });
 const withProject = test.extend({ assistantEnabled: true });
+
+assistantOnly("助理目录设备号变化后须在项目管理中人工确认才能派发", async ({ page, workstation, request }) => {
+  test.skip(process.platform !== "darwin", "仅 macOS 支持确认设备号变化");
+  const { origin, databasePath } = workstation;
+  const first = await request.post(`${origin}/api/tasks`, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() },
+    data: { projectId: assistantId, kind: "assistant", toolId, instruction: "首次绑定" },
+  });
+  expect(first.status()).toBe(201);
+  const { taskId } = await first.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))[0].state).toBe("succeeded");
+  const cwd = join(dirname(databasePath), "assistant");
+  const { dev, ino, birthtimeNs } = await stat(cwd, { bigint: true });
+  const db = new DatabaseSync(databasePath);
+  try {
+    db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(`${dev + 1n}:${ino}:${birthtimeNs}`);
+  } finally { db.close(); }
+  await page.goto(`${origin}/?new`);
+  await input(page).fill("保留草稿");
+  await expect(send(page)).toBeDisabled();
+  await expect(page.getByText(/个人助理目录设备号已变化/)).toBeVisible();
+  await page.getByRole("button", { name: "项目管理", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "项目管理", exact: true });
+  const row = dialog.locator(`[data-project-id="${assistantId}"]`);
+  await expect(row).toContainText(cwd);
+  await expect(row.getByRole("button")).toHaveCount(1);
+  const confirm = row.getByRole("button", { name: "确认原目录" });
+  page.once("dialog", prompt => prompt.dismiss());
+  await confirm.click();
+  await expect(confirm).toBeVisible();
+  page.once("dialog", prompt => prompt.accept());
+  await confirm.click();
+  await expect(row).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(input(page)).toHaveText("保留草稿");
+  await expect(send(page)).toBeEnabled();
+});
 
 assistantOnly("零项目仍能创建独立助理会话并续聊", async ({ page, workstation, request }) => {
   await page.goto(`${workstation.origin}/?new`);

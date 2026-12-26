@@ -1,4 +1,4 @@
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { runPaTurn, type PaTurnOptions } from "./runtime.ts";
@@ -100,6 +100,222 @@ test("OpenAI Terra 声明工具时显式关闭推理", async t => {
   });
   assert.equal(result.text, "已完成查询");
   assert.equal(transport.mock.callCount(), 1);
+});
+
+test("OpenAI Terra 开启推理且声明工具时走 Responses API，透传强度与输出上限且不泄露思考正文", async t => {
+  const responsesEvents = [
+    { type: "response.created", response: { id: "resp_1", status: "in_progress" } },
+    { type: "response.output_item.added", output_index: 0, item: { id: "rs_1", type: "reasoning", summary: [] } },
+    { type: "response.reasoning_summary_text.delta", output_index: 0, delta: "PRIVATE_REASONING_SUMMARY" },
+    { type: "response.output_item.done", output_index: 0, item: { id: "rs_1", type: "reasoning", summary: [{ type: "summary_text", text: "PRIVATE_REASONING_SUMMARY" }], encrypted_content: "enc_1" } },
+    { type: "response.output_item.added", output_index: 1, item: { id: "msg_1", type: "message", role: "assistant", content: [] } },
+    { type: "response.output_text.delta", output_index: 1, delta: "已完成深度核对" },
+    { type: "response.output_item.done", output_index: 1, item: { id: "msg_1", type: "message", role: "assistant", content: [{ type: "output_text", text: "已完成深度核对" }] } },
+    { type: "response.completed", response: { id: "resp_1", status: "completed", output: [], usage: { input_tokens: 120, output_tokens: 45, total_tokens: 165 } } },
+  ];
+  const transport = t.mock.method(globalThis, "fetch", async (input, init) => {
+    assert.equal(String(input), "https://api.openai.com/v1/responses");
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.model, "gpt-6.1-terra");
+    assert.equal(body.store, false);
+    assert.equal(body.max_output_tokens, 16384);
+    assert.equal(body.reasoning?.effort, "high");
+    assert.deepEqual(body.include, ["reasoning.encrypted_content"]);
+    assert(body.tools.length > 0);
+    const stream = responsesEvents.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  });
+  const result = await runPaTurn({
+    config: {
+      provider: "openai",
+      baseUrl: "https://api.openai.com/v1",
+      model: "gpt-6.1-terra",
+      reasoningEffort: "high",
+      maxOutputTokens: 16384,
+      requestTimeoutMs: 180000,
+    },
+    apiKey: "sk-test-private-key",
+    text: "核对进度",
+    context: {},
+    beforeRequest: () => {},
+    beforeTool: () => {},
+    query: () => assert.fail("不应执行查询"),
+    propose: () => assert.fail("不应生成提案"),
+  });
+  assert.equal(result.text, "已完成深度核对");
+  assert.doesNotMatch(result.text, /PRIVATE_REASONING_SUMMARY/);
+  assert.deepEqual(result.usage, { inputTokens: 120, outputTokens: 45 });
+  assert.equal(transport.mock.callCount(), 1);
+});
+
+test("OpenAI-compatible 模型按配置透传 reasoning_effort 与提高后的 max_completion_tokens", async () => {
+  for (const effort of ["none", "high", "xhigh"] as const) {
+    await withEndpoint(async (options, requests) => {
+      options.config = { ...options.config, reasoningEffort: effort, maxOutputTokens: 16384, requestTimeoutMs: 180000 };
+      const result = await runPaTurn(options);
+      assert.equal(result.text, "已完成查询");
+      assert.equal(requests[0].reasoning_effort, effort);
+      assert.equal(requests[0].max_completion_tokens ?? requests[0].max_tokens, 16384);
+    }, [() => events()]);
+  }
+});
+
+test("直接调用 PA 时超限配置与读取配置采用相同默认值", async () => {
+  await withEndpoint(async (options, requests) => {
+    options.config = { ...options.config, maxOutputTokens: 65_537, maxSteps: 17 };
+    await assert.rejects(runPaTurn(options), /PA 推理或上下文预算已耗尽/);
+    assert.equal(requests.length, 4);
+    assert.equal(requests[0].max_completion_tokens ?? requests[0].max_tokens, 2048);
+  }, Array.from({ length: 5 }, (_, index) => () => events([call("id" + index, "getTask", { taskId: "task-" + index })])));
+});
+
+const openAiOptions = (): PaTurnOptions => ({
+  config: { provider: "openai", baseUrl: "https://api.openai.com/v1", model: "gpt-6.1-terra", reasoningEffort: "high" },
+  apiKey: "sk-test-private-key",
+  text: "核对进度",
+  context: {},
+  beforeRequest: () => {},
+  beforeTool: () => {},
+  query: (_name, args) => ({ taskId: args.taskId }),
+  propose: () => assert.fail("不应生成提案"),
+});
+
+test("已知不支持推理的模型省略关闭参数，显式请求不支持的推理档位时发送前拒绝", async t => {
+  const requests: any[] = [];
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    const stream = events().map(event => "data: " + JSON.stringify(event) + "\n\n").join("");
+    return new Response(stream + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  });
+  for (const model of ["gpt-4o", "gpt-4.1", "gpt-4.1-2025-04-14"]) {
+    for (const reasoningEffort of [undefined, "none"] as const) {
+      const options = openAiOptions();
+      options.config = { ...options.config, model, reasoningEffort };
+      await runPaTurn(options);
+      assert.equal(requests.at(-1).reasoning_effort, undefined);
+    }
+  }
+  for (const [model, reasoningEffort] of [["gpt-4o", "high"], ["gpt-5", "xhigh"]] as const) {
+    const options = openAiOptions();
+    options.config = { ...options.config, model, reasoningEffort };
+    await assert.rejects(runPaTurn(options), /不支持.*推理/);
+  }
+  assert.equal(requests.length, 6);
+  const options = openAiOptions();
+  options.config = { ...options.config, model: "gpt-5.2", reasoningEffort: "xhigh" };
+  await runPaTurn(options);
+  assert.equal(requests.at(-1).reasoning_effort, "xhigh");
+});
+
+function mockResponses(t: TestContext, rounds: { call_id?: string | null; id: string }[][],
+  change?: (events: any[]) => void) {
+  const requests: any[] = [];
+  t.mock.method(globalThis, "fetch", async (_input, init) => {
+    requests.push(JSON.parse(String(init?.body)));
+    const calls = rounds[requests.length - 1] ?? [];
+    const items = calls.length ? calls.map((ids, index) => ({
+      ...ids, type: "function_call", name: "getTask", arguments: JSON.stringify({ taskId: "task-" + index }),
+    })) : [{ type: "message", role: "assistant", id: "msg_1", content: [{ type: "output_text", text: "已核对" }] }];
+    const output = items.flatMap((item, output_index) => [
+      { type: "response.output_item.added", output_index, item },
+      { type: "response.output_item.done", output_index, item },
+    ]);
+    const frames = [...output, { type: "response.completed", response: { id: "resp_1", status: "completed", output: items } }]
+      .map(frame => structuredClone(frame));
+    change?.(frames);
+    const stream = frames
+      .map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+    return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+  });
+  return requests;
+}
+
+test("Responses 流中工具身份变化或终态不一致时整批零执行", async t => {
+  for (const [name, change] of Object.entries({
+    "结束时重复 ID": (frames: any[]) => {
+      frames[3].item.call_id = frames[4].response.output[1].call_id = "call_1";
+    },
+    "草稿被替换": (frames: any[]) => {
+      frames[2].item.name = "proposeDispatch";
+      frames[3].item.arguments = JSON.stringify({ kind: "project", projectId: "p", tool: "codex", instruction: "检查" });
+    },
+    "工具类型变化": (frames: any[]) => { frames[3].item.type = "custom_tool_call"; },
+    "条目 ID 变化": (frames: any[]) => { frames[3].item.id = "fc_new"; },
+    "缺少起始事件": (frames: any[]) => { frames.splice(2, 1); },
+    "缺少结束事件": (frames: any[]) => { frames.splice(3, 1); },
+    "终态重复 ID": (frames: any[]) => { frames[4].response.output[1].call_id = "call_1"; },
+    "终态漏项": (frames: any[]) => { frames[4].response.output.pop(); },
+    "终态多项": (frames: any[]) => { frames[4].response.output.push(frames[4].response.output[0]); },
+  })) await t.test(name, async t => {
+    const requests = mockResponses(t, [[{ call_id: "call_1", id: "fc_1" }, { call_id: "call_2", id: "fc_2" }]], change);
+    const options = openAiOptions();
+    let effects = 0;
+    options.query = options.propose = () => { effects++; return {}; };
+    await assert.rejects(runPaTurn(options), /PA/);
+    assert.equal(effects, 0);
+    assert.equal(requests.length, 1);
+  });
+});
+
+test("Responses 低于 16 token 时发送前拒绝，合法调用按原始 ID 及顺序回放", async t => {
+  const requests = mockResponses(t, [[{ call_id: "call_1", id: "fc_1" }, { call_id: "call_2", id: "fc_2" }]]);
+  const options = openAiOptions();
+  options.config.maxOutputTokens = 15;
+  await assert.rejects(runPaTurn(options), /至少.*16/);
+  assert.equal(requests.length, 0);
+  options.config.maxOutputTokens = 16;
+  const result = await runPaTurn(options);
+  assert.equal(result.text, "已核对");
+  assert.equal(result.toolCount, 2);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].max_output_tokens, 16);
+  const replay = requests[1].input.filter((item: any) => item.type === "function_call");
+  assert.deepEqual(replay.map((item: any) => [item.call_id, item.id]), [["call_1", "fc_1"], ["call_2", "fc_2"]]);
+  const results = requests[1].input.filter((item: any) => item.type === "function_call_output");
+  assert.deepEqual(results.map((item: any) => [item.call_id, JSON.parse(item.output).taskId]),
+    [["call_1", "task-0"], ["call_2", "task-1"]]);
+});
+
+test("Responses 预检拒绝空缺、非法或重复的原始调用 ID，跨轮重复也不执行整批", async t => {
+  const first = { call_id: "call_1", id: "fc_1" };
+  const duplicate = { call_id: "call_1", id: "fc_2" };
+  for (const call_id of [undefined, null, "", " ", "call_2|extra", "call_1"]) {
+    await t.test(String(call_id), async t => {
+      const requests = mockResponses(t, [[first, { call_id, id: "fc_2" }]]);
+      const options = openAiOptions();
+      let effects = 0;
+      options.query = () => { effects++; return {}; };
+      await assert.rejects(runPaTurn(options), /PA 工具调用 ID/);
+      assert.equal(effects, 0);
+      assert.equal(requests.length, 1);
+    });
+  }
+  await t.test("跨轮", async t => {
+    const requests = mockResponses(t, [[first], [{ call_id: "call_2", id: "fc_3" }, duplicate]]);
+    const options = openAiOptions();
+    let effects = 0;
+    options.query = () => { effects++; return {}; };
+    await assert.rejects(runPaTurn(options), /PA 工具调用 ID/);
+    assert.equal(effects, 1);
+    assert.equal(requests.length, 2);
+  });
+});
+
+test("Responses 部分查询失败时展示安全的原始调用 ID，隐藏内部 ID 和不安全字符", async t => {
+  const requests = mockResponses(t, [[{ call_id: "call_ok", id: "fc_1" }, { call_id: "call_bad", id: "fc_2" },
+    { call_id: "private:raw", id: "fc_3" }]]);
+  const options = openAiOptions();
+  options.query = (_name, args) => {
+    if (args.taskId === "task-1") throw new Error("private");
+    return { ok: true };
+  };
+  await assert.rejects(runPaTurn(options), (error: Error) => {
+    assert.match(error.message, /成功查询 call_ok/);
+    assert.match(error.message, /失败调用 call_bad/);
+    assert.doesNotMatch(error.message, /fc_|private/);
+    return true;
+  });
+  assert.equal(requests.length, 1);
 });
 
 test("整批原始调用预检，非法、未知、参数截断、多提案、重复 ID 全部零执行和零续轮", async t => {

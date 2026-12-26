@@ -7,7 +7,8 @@ import { timeLabel } from "./labels.js";
 /** Merge events and drafts into one ordered list. A draft follows the
  * proposal its input produced; consecutive invalidated events collapse. */
 export function timelineItems(events, actions, focusId) {
-  const visible = events.filter(event => !focusId || event.mandateId === focusId);
+  const visible = events.filter(event => !event.contextOnly && (!focusId || event.mandateId === focusId));
+  const paged = events.some(event => event.position != null);
   const byAnchor = new Map();
   const inputs = new Map(events.map(event => [event.id, event]));
   const placed = new Set();
@@ -33,7 +34,8 @@ export function timelineItems(events, actions, focusId) {
     }
   }
   for (const action of actions) {
-    if (!placed.has(action.id) && (!focusId || action.mandateId === focusId))
+    if (!placed.has(action.id) && (!focusId || action.mandateId === focusId) &&
+        (!paged || ["pending", "conflict"].includes(action.status)))
       items.push({ kind: "action", key: `action-${action.id}`, action });
   }
   return items;

@@ -208,6 +208,65 @@ async function fixture(
   return { request, restart, wire, counts, requests, wait, root, standing };
 }
 
+test("PA 历史按创建顺序分页，空闲轮询不重传正文，旧行更新和删除可同步，重启重建快照", async (t) => {
+  const f = await fixture(t);
+  const path = "/api/pa/events?window=1";
+  const poll = (snapshot: string, older = false) => f.request(path + "&snapshot=" + snapshot + (older ? "&older=1" : ""));
+  const db = new DatabaseSync(join(f.root, "main.sqlite"));
+  t.after(() => db.close());
+  const insert = db.prepare(`INSERT INTO pa_events(id,scope,type,text,data,createdAt,status)
+    VALUES(?, 'scope', 'answer', ?, '{}', '2026-01-01', 'done')`);
+  for (let i = 0; i < 85; i++) insert.run("event-" + i, "回答" + i + "甲".repeat(4096));
+  const initial = await f.request(path);
+  assert.equal(initial.reset, true);
+  assert.equal(initial.hasOlder, true);
+  assert.equal(initial.events.length, 40);
+  assert.equal(initial.events[0].id, "event-45");
+  assert.equal(initial.events.at(-1).id, "event-84");
+  assert.deepEqual(await poll(initial.snapshot), { unchanged: true, snapshot: initial.snapshot });
+  db.exec("CREATE TABLE unrelated (value TEXT)");
+  for (let i = 0; i < 20; i++) {
+    db.exec("INSERT INTO unrelated VALUES ('更新')");
+    assert.deepEqual(await poll(initial.snapshot), { unchanged: true, snapshot: initial.snapshot });
+  }
+  // More than one tab can poll the same workstation without losing its window.
+  for (let i = 0; i < 18; i++) {
+    await f.request(path);
+    assert.deepEqual(await poll(initial.snapshot), { unchanged: true, snapshot: initial.snapshot });
+  }
+  const older = await poll(initial.snapshot, true);
+  assert.equal(older.events.length, 40);
+  assert.equal(older.events[0].id, "event-5");
+  assert.equal(older.events.at(-1).id, "event-44");
+  db.exec("UPDATE pa_events SET text='',status='revoked' WHERE id='event-8'");
+  db.exec("DELETE FROM pa_events WHERE id='event-49'");
+  insert.run("new", "新增");
+  const delta = await poll(older.snapshot);
+  assert.deepEqual(delta.events.map((e: any) => [e.id, e.text]), [["event-8", ""], ["new", "新增"]]);
+  assert.deepEqual(delta.removed, ["event-49"]);
+  assert.equal(delta.events[0].position, older.events[3].position);
+  const last = await poll(delta.snapshot, true);
+  assert.equal(last.hasOlder, false);
+  assert.equal(last.events.length, 5);
+  assert.deepEqual(await poll(last.snapshot), { unchanged: true, snapshot: last.snapshot });
+  const tabs = await Promise.all(Array.from({ length: 12 }, () => f.request(path)));
+  insert.run("next", "同步更新");
+  for (const tab of tabs) {
+    const updated = await poll(tab.snapshot);
+    assert.equal(updated.reset, false);
+    assert.deepEqual(updated.events.map((event: any) => event.id), ["next"]);
+  }
+  await f.restart(true);
+  const restarted = await poll(last.snapshot);
+  assert.equal(restarted.reset, true);
+  assert.equal(restarted.events.length, 40);
+  assert.ok(restarted.events.every((e: any) => e.id !== "event-49"));
+  assert.equal(restarted.events.at(-1).id, "next");
+  await f.request(path + "&snapshot=invalid", undefined, 400);
+  await f.request(path + "&older=1", undefined, 400);
+  await f.request(path, undefined, 403, { "Sec-Fetch-Site": "cross-site" });
+});
+
 test("本机 PA 从输入到确认、模拟 ACP 交付、授权总结和重启回执；跨站及关闭拦截", async (t) => {
   const f = await fixture(t);
   const initial = await f.request("/api/pa/events");

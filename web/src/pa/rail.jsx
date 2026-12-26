@@ -219,7 +219,7 @@ function AddExisting({ mandate, client, write, disabled }) {
 
 function MandateDetail({ mandate, data, client, taskHref, onFollowTask, write, onStatus, statusItems, disabled }) {
   const control = action => write(mandatePath(mandate.id, "control"), { action, revision: mandate.revision });
-  const grantEvent = (data.events ?? []).find(event => event.mandateId === mandate.id && event.type === "input" &&
+  const grantEvent = mandate.inputGrant ?? (data.events ?? []).find(event => event.mandateId === mandate.id && event.type === "input" &&
     event.grantId && event.grantVersion != null && event.status !== "revoked");
   const states = new Map((statusItems ?? []).map(item => [item.assignmentId, item]));
   return <div className="pa-detail">

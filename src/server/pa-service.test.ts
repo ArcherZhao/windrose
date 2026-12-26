@@ -269,6 +269,30 @@ test("事件增量游标包含旧事件的撤权更新，客户端能清空原�
   assert.deepEqual(delta.actions, []);
 });
 
+test("分段历史保留委托授权、跨页澄清和待处理输入，撤权后清除旧上下文", (t) => {
+  const { pa, draft } = setup(t);
+  const a = draft();
+  const input = pa.get("SELECT id FROM pa_events WHERE mandateId=?", a.id)!.id;
+  const pending = pa.event(a.scope, a.id, "input", "待处理要求", {}, a.grantId, "pending");
+  for (let i = 0; i < 40; i++) pa.event("other", null, "answer", "其他消息");
+  const answer = pa.event(a.scope, a.id, "answer", "请选择委托", {
+    clarification: "mandate", candidates: [a.id],
+  }, a.grantId);
+  pa.run("UPDATE pa_events SET decision=? WHERE id=?", answer, input);
+  const first = pa.eventWindow();
+  assert.equal(first.mandates![0].inputGrant.grantId, a.grantId);
+  assert.equal(first.events!.find(event => event.id === input)?.contextOnly, true);
+  assert.equal(first.events!.find(event => event.id === pending)?.status, "pending");
+  assert.equal(first.events!.find(event => event.id === answer)?.clarification, "mandate");
+  pa.command("revoke", a.grantId, { version: 1, recipient: pa.recipient, requestId: randomUUID() });
+  const revoked = pa.eventWindow(first.snapshot);
+  assert.equal(revoked.mandates![0].inputGrant, undefined);
+  assert.deepEqual(revoked.actions, []);
+  assert.ok(revoked.removed!.includes(pending));
+  assert.equal(revoked.events!.find(event => event.id === answer)?.text, "");
+  assert.doesNotMatch(JSON.stringify(revoked), /检查报告|待处理要求|请选择委托/);
+});
+
 test("控制命令冻结剩余推理时间，恢复不重置次数，也不改变要求版本", (t) => {
   const { pa, draft } = setup(t);
   const { id } = draft();

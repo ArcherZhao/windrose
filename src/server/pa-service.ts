@@ -1,7 +1,7 @@
 import { syncAttention, dismissAttention, inspectionUnknown, resetInspection, attentionTarget } from "./pa-attention.ts";
 import { actionDigest, actionHasStatusContext, eventSourceRefs, eventEvidenceChanged } from "./pa-evidence.ts";
 import { randomUUID } from "node:crypto";
-import type { PaConfig } from "../pa/config.ts";
+import { paTurnBudgetMs, type PaConfig } from "../pa/config.ts";
 import { PaDispatch, type PaHost } from "./pa-dispatch.ts";
 import { check, digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
@@ -10,6 +10,15 @@ import { RequestError } from "./request-error.ts";
 import { text } from "./request-input.ts";
 
 type Row = Record<string, any>;
+
+const pageSize = 40;
+type EventSnapshot = {
+  first: number;
+  database: string;
+  metadata: string;
+  hashes: Map<string, string>;
+  superseded?: boolean;
+};
 
 /** Four user-facing phases. Raw states stay available for detail views. */
 export function linkPhase(link: Row) {
@@ -129,17 +138,24 @@ export class PersonalAgent extends PaDispatch {
     );
     return { standing: this.standing() };
   }
-  view(after = 0) {
+  private readonly snapshots = new Map<string, EventSnapshot>();
+
+  private metadata(windowed = false) {
     const info = this.info();
     const deletedPaChecks = this.host.store.deletedPaChecks();
     if (!info.enabled) return { enabled: false, ready: false, mandates: [], deletedPaChecks };
-    const attention = info.followUp ? writeTransaction(this.db, () => syncAttention(this, info.ready)) : undefined;
+    const attention = info.followUp
+      ? this.db.isTransaction ? syncAttention(this, info.ready) : writeTransaction(this.db, () => syncAttention(this, info.ready))
+      : undefined;
     const unknown = info.followUp ? inspectionUnknown(this) : undefined;
     const mandates = this.all("SELECT * FROM pa_mandates ORDER BY rowid").map((m) => ({
       id: m.id,
       title: m.title,
       revision: m.revision,
       status: m.status,
+      ...(windowed ? { inputGrant: this.get(`SELECT e.grantId,g.version AS grantVersion FROM pa_events e
+        JOIN pa_grants g ON g.id=e.grantId WHERE e.scope=? AND e.mandateId=? AND e.type='input'
+        AND e.status<>'revoked' AND g.active=1 AND g.recipient=? ORDER BY e.rowid LIMIT 1`, m.scope, m.id, this.recipient) } : {}),
       links: this.all(
         `SELECT l.taskId,l.assignmentId,l.resultGrant,l.grantId,g.version AS grantVersion,
           g.active,a.state,a.tool_id AS toolId,coalesce(nullif(t.title,''),substr(t.objective,1,60)) AS taskTitle,r.id AS resultId,
@@ -159,34 +175,6 @@ export class PersonalAgent extends PaDispatch {
       }),
     }));
     const cursor = Number(this.get("SELECT coalesce(max(seq),0) AS cursor FROM pa_events")!.cursor);
-    check(after <= cursor, "事件游标已失效，请重新获取完整快照");
-    const events = this.all(
-      `SELECT e.id,e.seq,e.mandateId,e.type,e.text,e.status,e.createdAt,e.grantId,g.version AS grantVersion,e.decision,
-        e.scope,e.data,m.goalRevision
-      FROM pa_events e LEFT JOIN pa_grants g ON g.id=e.grantId
-      LEFT JOIN pa_mandates m ON m.id=e.mandateId
-      WHERE e.seq>? ORDER BY e.rowid`,
-      after,
-    ).map((row) => {
-      const { scope, data, goalRevision, ...event } = row;
-      const detail = JSON.parse(data ?? "{}");
-      const previousGoal = info.followUp && event.type === "answer" && event.status === "done" &&
-        detail.goalRevision != null && detail.goalRevision !== goalRevision;
-      const sourceRefs = eventSourceRefs(this, row);
-      const statusQuery = event.status !== "revoked" && (detail.statusQuery === true ||
-        sourceRefs.some((ref) => ref.kind === "status"));
-      // Routing hints let the page offer one-click choices. They carry IDs only.
-      const routing = event.status === "done" && event.type === "answer" ? {
-        ...(typeof detail.clarification === "string" ? { clarification: detail.clarification, candidates: detail.candidates } : {}),
-        ...(detail.binding ? { binding: detail.binding } : {}),
-      } : {};
-      return {
-        ...event, sourceRefs, evidenceChanged: eventEvidenceChanged(this, row),
-        ...(previousGoal ? { previousGoal: true } : {}),
-        ...(statusQuery ? { statusQuery } : {}),
-        ...routing,
-      };
-    });
     const actions = this.all("SELECT id,mandateId,revision,inputId,payload,snapshot,digest,status,taskId,assignmentId,evidence FROM pa_actions WHERE status<>'revoked' ORDER BY rowid").map(({ evidence, ...a }) => {
       const snapshot = JSON.parse(a.snapshot);
       const conflicts = a.status === "conflict" ? this.conflicts(snapshot) : undefined;
@@ -212,8 +200,145 @@ export class PersonalAgent extends PaDispatch {
       });
     }
     return { ...info, ...(attention ? { attention } : {}), deletedPaChecks, cursor, standing: this.standing(),
-      targets: this.targets(), tools: this.tools(), mandates, events, actions };
+      targets: this.targets(), tools: this.tools(), mandates, actions };
   }
+  private projectEvent(row: Row) {
+    const { scope, data, goalRevision, ...event } = row;
+    const detail = JSON.parse(data ?? "{}");
+    const previousGoal = this.config.followUp && event.type === "answer" && event.status === "done" &&
+      detail.goalRevision != null && detail.goalRevision !== goalRevision;
+    const sourceRefs = eventSourceRefs(this, row);
+    const statusQuery = event.status !== "revoked" && (detail.statusQuery === true ||
+      sourceRefs.some((ref) => ref.kind === "status"));
+    // Routing hints let the page offer one-click choices. They carry IDs only.
+    const routing = event.status === "done" && event.type === "answer" ? {
+      ...(typeof detail.clarification === "string" ? { clarification: detail.clarification, candidates: detail.candidates } : {}),
+      ...(detail.binding ? { binding: detail.binding } : {}),
+    } : {};
+    return {
+      ...event, sourceRefs, evidenceChanged: eventEvidenceChanged(this, row),
+      ...(previousGoal ? { previousGoal: true } : {}),
+      ...(statusQuery ? { statusQuery } : {}),
+      ...routing,
+    };
+  }
+
+  view(after = 0) {
+    const meta = this.metadata();
+    if (!meta.enabled) return meta;
+    check(after <= meta.cursor, "事件游标已失效，请重新获取完整快照");
+    const events = this.all(
+      `SELECT e.id,e.seq,e.mandateId,e.type,e.text,e.status,e.createdAt,e.grantId,g.version AS grantVersion,e.decision,
+        e.scope,e.data,m.goalRevision
+      FROM pa_events e LEFT JOIN pa_grants g ON g.id=e.grantId
+      LEFT JOIN pa_mandates m ON m.id=e.mandateId
+      WHERE e.seq>? ORDER BY e.rowid`,
+      after,
+    ).map(row => this.projectEvent(row));
+    return { ...meta, events };
+  }
+
+  /** A snapshot holds only hashes and a history boundary, never message bodies.
+   * A lost token (e.g. restart) starts a new window. The client replaces its
+   * cache on reset, including any messages subsequently cleared or revoked. */
+  eventWindow(snapshot?: string, older = false, proposals?: () => unknown) {
+    const read = () => this.readWindow(snapshot, older, proposals);
+    if (this.db.isTransaction) return read();
+    if (this.config.followUp) return writeTransaction(this.db, read);
+    this.db.exec("BEGIN");
+    try {
+      return read();
+    } finally {
+      this.db.exec("ROLLBACK");
+    }
+  }
+
+  private readWindow(snapshot?: string, older = false, proposals?: () => unknown) {
+    const meta = this.metadata(true);
+    const attention = meta.attention?.map(item => item.waitedMs === undefined ? item :
+      { ...item, waitedMs: Math.round(item.waitedMs / 60_000) * 60_000 });
+    const state = { ...meta, ...(attention ? { attention } : {}),
+      ...(proposals ? { organizeProposals: meta.enabled ? proposals() : [] } : {}) };
+    const previous = snapshot ? this.snapshots.get(snapshot) : undefined;
+    const metadata = digest(state);
+    const database = digest(this.get("SELECT total_changes() AS changes, data_version FROM pragma_data_version"));
+    if (snapshot && previous) {
+      // Keep active tabs in the bounded cache even if they have no new events.
+      this.snapshots.delete(snapshot);
+      this.snapshots.set(snapshot, previous);
+      previous.superseded = false;
+    }
+    if (previous && !older && previous.metadata === metadata && (!meta.enabled || previous.database === database)) {
+      return { unchanged: true, snapshot };
+    }
+    if (!meta.enabled) {
+      const next = this.rememberSnapshot({ first: 0, database, metadata, hashes: new Map() }, previous);
+      return { ...state, reset: true, snapshot: next };
+    }
+
+    // A sequence follows updates, so it cannot serve as a chronological cursor.
+    let first = previous?.first ?? 0;
+    if (!previous || (older && first)) {
+      const rows = this.all(`SELECT rowid AS position FROM pa_events
+        ${previous ? "WHERE rowid<?" : ""} ORDER BY rowid DESC LIMIT ?`,
+        ...(previous ? [first] : []), pageSize + 1);
+      first = rows.length > pageSize ? rows[pageSize - 1].position : 0;
+    }
+    const hasOlder = first > 0 && !!this.get("SELECT 1 FROM pa_events WHERE rowid<? LIMIT 1", first);
+    if (!hasOlder) first = 0;
+
+    // The attention rail and clarification choices need their original events,
+    // even when those events precede the visible page.
+    const references = (meta.attention ?? []).flatMap(item => [item.eventId, item.retryOf].filter(Boolean));
+    const rows = this.all(`WITH visible AS (
+        SELECT rowid AS position FROM pa_events WHERE rowid>=?
+        UNION SELECT rowid FROM pa_events WHERE id IN (SELECT value FROM json_each(?))
+        UNION SELECT rowid FROM pa_events WHERE status IN ('pending','running')
+        UNION SELECT rowid FROM pa_events WHERE type='input' AND decision IN
+          (SELECT id FROM pa_events WHERE rowid>=? AND type='answer')
+      )
+      SELECT e.rowid AS position,e.id,e.seq,e.mandateId,e.type,e.status,e.createdAt,e.grantId,
+        g.version AS grantVersion,e.decision,e.scope,e.data,m.goalRevision
+      FROM visible v JOIN pa_events e ON e.rowid=v.position
+      LEFT JOIN pa_grants g ON g.id=e.grantId LEFT JOIN pa_mandates m ON m.id=e.mandateId
+      ORDER BY e.rowid`, first, JSON.stringify(references), first);
+    const hashes = new Map<string, string>();
+    const events: Row[] = [];
+    for (const row of rows) {
+      const event = this.projectEvent(row);
+      const contextOnly = row.position < first && !["pending", "running"].includes(row.status);
+      const projection = { ...event, ...(contextOnly ? { contextOnly } : {}) };
+      // The text update trigger advances seq. Reproject live source links and
+      // goal revisions independently because those may change without a new seq.
+      const hash = digest(projection);
+      hashes.set(row.id, hash);
+      if (previous?.hashes.get(row.id) !== hash) events.push(projection);
+    }
+    const removed = previous ? [...previous.hashes.keys()].filter(id => !hashes.has(id)) : [];
+    if (previous && previous.metadata === metadata && previous.first === first && !events.length && !removed.length) {
+      previous.database = database;
+      return { unchanged: true, snapshot };
+    }
+    if (events.length) {
+      const texts = new Map(this.all(`SELECT id,text FROM pa_events WHERE id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(events.map(event => event.id))).map(row => [row.id, row.text]));
+      for (const event of events) event.text = texts.get(event.id);
+    }
+    const next = this.rememberSnapshot({ first, database, metadata, hashes }, previous);
+    return { ...state, reset: !previous, snapshot: next, hasOlder, events, removed };
+  }
+
+  private rememberSnapshot(state: EventSnapshot, previous?: EventSnapshot) {
+    const next = randomUUID();
+    if (previous) previous.superseded = true;
+    this.snapshots.set(next, state);
+    if (this.snapshots.size > 16) {
+      const superseded = [...this.snapshots].find(([, entry]) => entry.superseded);
+      this.snapshots.delete(superseded?.[0] ?? this.snapshots.keys().next().value!);
+    }
+    return next;
+  }
+
   private reference(raw: Row) {
     const ref = this.get(
       `SELECT t.id AS taskId,t.project_id AS projectId,a.id AS assignmentId
@@ -650,7 +775,7 @@ export class PersonalAgent extends PaDispatch {
         });
     }
     e.lease = randomUUID();
-    e.deadline ??= Date.now() + (e.pausedBudgetMs ?? 90000);
+    e.deadline ??= Date.now() + (e.pausedBudgetMs ?? paTurnBudgetMs(this.config));
     this.run(
       "UPDATE pa_events SET status='running',lease=?,expires=?,deadline=?,pausedBudgetMs=NULL WHERE id=?",
       e.lease,

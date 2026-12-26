@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { assistantProjectId } from "../assistant-id.ts";
 import type { CompiledContext, ContextHistory, ContextManifest, ContextMode, MemoryIdentity, MemoryTask,
   ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
 import { tasteScanLimit, type TasteTask, type TasteTurn } from "../memory/trajectory-types.ts";
@@ -555,6 +556,16 @@ export class Store {
     this.db.prepare(`UPDATE assistant_workspace SET cwd = ?, directory_identity = ?
       WHERE singleton = 1 AND cwd IS NULL AND directory_identity IS NULL`).run(binding.cwd, binding.identity);
     return this.assistantWorkspace();
+  }
+
+  confirmAssistantDirectory(cwd: string, directoryIdentity: string, previousIdentity: string) {
+    if (!this.db.isTransaction) {
+      return writeTransaction(this.db, () => this.confirmAssistantDirectory(cwd, directoryIdentity, previousIdentity));
+    }
+    const result = this.db.prepare(`UPDATE assistant_workspace SET directory_identity = ?
+      WHERE singleton = 1 AND project_id = ? AND cwd = ? AND directory_identity = ?`)
+      .run(directoryIdentity, assistantProjectId, cwd, previousIdentity);
+    return result.changes === 1;
   }
 
   projectRegistration(id: string) {

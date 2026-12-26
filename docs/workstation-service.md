@@ -78,6 +78,8 @@ Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `
 
 macOS 上，网页登记的真实路径、inode 和非零创建时间一致，仅设备号变化时，可在项目管理中确认原目录。操作会核对新旧绑定与目录占用，保留项目 ID 和归档状态。整卷复制或还原也可能保留这些字段，确认前须由操作者核对原目录。
 
+内置个人助理遇到同样的设备号变化时暂停执行。启动和查询保留旧绑定。只有原路径、inode 和非零创建时间匹配，且目录未与普通项目、记忆或私有路径冲突时，「项目管理」才提供确认入口。提交时重新检查目录与旧绑定，失配后需重新核对。其他身份变化仍需恢复原目录。
+
 同一真实目录的配置项目与网页项目同时启用时，启动报告冲突。多个有效的网页登记同时启用时，派发和恢复检查同目录冲突，项目管理仍可归档重复登记。配置中的 `previousCwd` 保留给迁移，目录发现会跳过这些旧路径。
 
 `additionalDirectories` 为项目的额外目录列表。主目录仍用于启动进程、匹配历史会话和解析 Windrose 的项目文件引用。ACP Agent 声明额外目录能力时，新建、加载和恢复会话会在请求发出前核对当前完整列表。网页登记时保存额外目录的真实路径和文件系统身份。派发准备或保存时若校验失败，错误会指出受影响路径，可在「项目管理 → 编辑额外目录」移除该路径并保存，核对后重新添加。
@@ -86,9 +88,9 @@ macOS 上，网页登记的真实路径、inode 和非零创建时间一致，�
 
 | 接口 | 受理及响应 |
 |---|---|
-| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。读取列表时直接返回额外目录登记。可确认的旧项目附 `directoryConfirmationToken`。macOS 上仅设备号失配且可确认时，附 `directoryDeviceChanged: true`。主目录无法使用时返回 `directoryUnavailable`。 |
+| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。读取列表时直接返回额外目录登记。可确认的旧项目附 `directoryConfirmationToken`。个人助理仅在可确认时单独返回顶层 `assistantDirectory`，不加入 `projects`。macOS 上仅设备号失配且可确认时，附 `directoryDeviceChanged: true`。主目录无法使用时返回 `directoryUnavailable`。 |
 | POST /api/project-management/projects | 提供绝对路径 `cwd`，可附 `name` 和绝对路径数组 `additionalDirectories`。成功返回 `projectId`。 |
-| POST /api/project-management/projects/{id} | 提供 `name` 改名、`archived` 指定归档状态、`delete: true` 删除已归档的网页登记项目、`confirmDirectory` 确认旧项目目录，或用 `additionalDirectories` 替换网页登记项目的额外目录列表。传空数组可清空列表。成功返回 `projectId`。 |
+| POST /api/project-management/projects/{id} | 提供 `name` 改名、`archived` 指定归档状态、`delete: true` 删除已归档的网页登记项目、`confirmDirectory` 确认旧项目目录，或用 `additionalDirectories` 替换网页登记项目的额外目录列表。内置个人助理仅接受 `confirmDirectory`，值为本次核对的 `directoryConfirmationToken`。传空数组可清空列表。成功返回 `projectId`。 |
 | POST /api/project-management/discover | 提供 toolId，返回工具会话中可用的目录候选和截断状态。 |
 
 管理写操作的回执只包含项目 ID。归档与活动派发检查在同一事务内完成。归档后的项目仍能查询历史和回执，新的派发、续聊与交接会被拒绝。发现目录只读取有界的会话索引，工具入口支持情况决定可见范围。管理接口在远端默认关闭，开启时仍走工作机认证和同源校验。

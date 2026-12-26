@@ -266,6 +266,8 @@ for (const directTerminal of [false, true] as const) {
     const timingPath = testInfo.outputPath("collaboration-timing.json");
     await writeFile(timingPath, JSON.stringify(events, null, 2));
     await testInfo.attach("协作更新时序", { path: timingPath, contentType: "application/json" });
+    // Finish any bootstrap refresh while the workstation fixture is still serving.
+    await page.unrouteAll({ behavior: "wait" });
   });
 }
 

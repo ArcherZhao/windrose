@@ -1,3 +1,15 @@
+export const paReasoningEfforts = ["none", "low", "medium", "high", "xhigh"] as const;
+export type PaReasoningEffort = typeof paReasoningEfforts[number];
+
+export const PA_DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const PA_MAX_REQUEST_TIMEOUT_MS = 1_800_000;
+export const PA_DEFAULT_MAX_STEPS = 4;
+export const PA_MAX_STEPS = 16;
+export const PA_DEFAULT_MAX_OUTPUT_TOKENS = 2048;
+export const PA_MAX_OUTPUT_TOKENS = 65_536;
+export const PA_DEFAULT_TURN_BUDGET_MS = 90_000;
+export const PA_MAX_TURN_BUDGET_MS = 1_800_000;
+
 export type PaConfig = {
   enabled: boolean;
   followUp: boolean;
@@ -5,12 +17,42 @@ export type PaConfig = {
   baseUrl: string;
   model: string;
   apiKeyEnv: string;
+  reasoningEffort?: PaReasoningEffort;
   requestTimeoutMs: number;
   maxSteps: number;
   maxOutputTokens: number;
   /** PA session organizing suggestions. Only listed projects are ever sent to the model. */
   organize: { enabled: boolean; projectIds: string[]; intervalMinutes: number };
 };
+
+function readReasoningEffort(value: unknown): PaReasoningEffort | undefined {
+  if (value === undefined) return;
+  const effort = paReasoningEfforts.find(option => option === value);
+  if (!effort) throw new Error("personalAgent.reasoningEffort 须为 " + paReasoningEfforts.join("、"));
+  return effort;
+}
+
+function bound(value: unknown, fallback: number, maximum: number) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= maximum ? value : fallback;
+}
+
+type PaLimits = Pick<PaConfig, "requestTimeoutMs" | "maxSteps" | "maxOutputTokens">;
+
+export function paLimits(config: Partial<PaLimits>): PaLimits {
+  return {
+    requestTimeoutMs: bound(config.requestTimeoutMs, PA_DEFAULT_REQUEST_TIMEOUT_MS, PA_MAX_REQUEST_TIMEOUT_MS),
+    maxSteps: bound(config.maxSteps, PA_DEFAULT_MAX_STEPS, PA_MAX_STEPS),
+    maxOutputTokens: bound(config.maxOutputTokens, PA_DEFAULT_MAX_OUTPUT_TOKENS, PA_MAX_OUTPUT_TOKENS),
+  };
+}
+
+export function paTurnBudgetMs(config: Partial<PaLimits>) {
+  const { requestTimeoutMs, maxSteps } = paLimits(config);
+  if (requestTimeoutMs <= PA_DEFAULT_REQUEST_TIMEOUT_MS && maxSteps <= PA_DEFAULT_MAX_STEPS) {
+    return PA_DEFAULT_TURN_BUDGET_MS;
+  }
+  return Math.min(PA_MAX_TURN_BUDGET_MS, Math.max(PA_DEFAULT_TURN_BUDGET_MS, requestTimeoutMs * maxSteps));
+}
 
 function readOrganize(value: unknown): PaConfig["organize"] {
   if (value === undefined) return { enabled: false, projectIds: [], intervalMinutes: 30 };
@@ -55,8 +97,7 @@ export function readPaConfig(
       if (reserved.has(normalize(key))) throw new Error(`tool.env 与 PA 密钥环境变量重名，请使用独立名称：${key}`);
     }
   }
-  const bound = (value: unknown, fallback: number) =>
-    typeof value === "number" && Number.isInteger(value) && value > 0 && value <= fallback ? value : fallback;
+  const reasoningEffort = readReasoningEffort(input.reasoningEffort);
   // Provider rules mirror memory.dreaming: "openai" defaults to the official
   // endpoint, needs an explicit model, and needs an explicit apiKeyEnv when
   // pointed elsewhere so an OpenAI key is never sent to a third party by default.
@@ -99,9 +140,8 @@ export function readPaConfig(
     baseUrl,
     model,
     apiKeyEnv,
-    requestTimeoutMs: bound(input.requestTimeoutMs, 30_000),
-    maxSteps: bound(input.maxSteps, 4),
-    maxOutputTokens: bound(input.maxOutputTokens, 2048),
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...paLimits(input),
     organize: readOrganize(input.organize),
   };
 }

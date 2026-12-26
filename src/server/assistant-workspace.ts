@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assistantProjectId } from "../assistant-id.ts";
 import { localProjectIdentity } from "../memory/project-key.ts";
-import { directoryIdentity, identifyProjectDirectory, registeredDirectoryIdentity, type DirectoryReader } from "../tools/working-directory.ts";
+import { directoryIdentity, identifyProjectDirectory, onlyDirectoryDeviceChanged, registeredDirectoryIdentity, type DirectoryReader } from "../tools/working-directory.ts";
 import type { RegisteredProject } from "./project-management.ts";
 import { RequestError } from "./request-error.ts";
 import type { Store } from "./store.ts";
@@ -71,10 +71,12 @@ export function conflictsWithAssistantDirectory(project: RegisteredProject, matc
 export class AssistantWorkspace {
   private readonly options: AssistantWorkspaceOptions;
   private readonly store: Store;
+  private readonly platform: NodeJS.Platform;
 
-  constructor(options: AssistantWorkspaceOptions, store: Store) {
+  constructor(options: AssistantWorkspaceOptions, store: Store, platform: NodeJS.Platform = process.platform) {
     this.options = options;
     this.store = store;
+    this.platform = platform;
   }
 
   private pathIssue(projects: RegisteredProject[], binding: ReturnType<Store["assistantWorkspace"]>, read?: DirectoryReader) {
@@ -96,12 +98,46 @@ export class AssistantWorkspace {
     }
   }
 
-  project(projects: RegisteredProject[], read?: DirectoryReader): RegisteredProject {
+  private deviceChange(row: ReturnType<Store["assistantWorkspace"]>, directory: ReturnType<DirectoryReader>) {
+    if (!row?.cwd || !row.identity || !directory) return;
+    const candidate = { cwd: directory.cwd, identity: registeredDirectoryIdentity(directory) };
+    if (onlyDirectoryDeviceChanged({ cwd: row.cwd, identity: row.identity }, candidate, this.platform)) return candidate;
+  }
+
+  pendingConfirmation(projects: RegisteredProject[], read: DirectoryReader) {
+    if (this.platform !== "darwin") return;
     const row = this.store.assistantWorkspace();
+    if (!row?.cwd || !row.identity) return;
+    const candidate = this.deviceChange(row, read(this.options.cwd));
+    if (!candidate || this.pathIssue(projects, { ...row, identity: candidate.identity }, read)) return;
+    return {
+      id: assistantProjectId, name: "个人助理", source: "assistant" as const, cwd: row.cwd,
+      directoryIdentity: row.identity, assistantDirectoryCandidate: candidate,
+      assistantUnavailableReason: "个人助理目录设备号已变化，请在项目管理中核对并确认原目录",
+    };
+  }
+
+  project(projects: RegisteredProject[], read?: DirectoryReader): RegisteredProject {
     const directory = (read ?? identifyProjectDirectory)(this.options.cwd);
-    let issue = row?.cwd && (!directory || row.cwd !== directory.cwd ||
-      row.identity !== registeredDirectoryIdentity(directory)) ?
-      "个人助理目录不可用或已变化，请恢复原目录" : this.pathIssue(projects, row, read);
+    const row = this.store.assistantWorkspace();
+    const identity = directory && registeredDirectoryIdentity(directory);
+    const changed = row?.cwd && (row.cwd !== directory?.cwd || row.identity !== identity);
+    let candidate: RegisteredProject["assistantDirectoryCandidate"];
+    let issue: string | undefined;
+    if (changed) {
+      const next = this.deviceChange(row, directory);
+      if (next) {
+        issue = this.pathIssue(projects, { ...row, identity: next.identity }, read);
+        if (!issue) {
+          candidate = next;
+          issue = "个人助理目录设备号已变化，请在项目管理中核对并确认原目录";
+        }
+      } else {
+        issue = "个人助理目录不可用或已变化，请恢复原目录";
+      }
+    } else {
+      issue = this.pathIssue(projects, row, read);
+    }
     if (!issue && !directory) {
       try {
         lstatSync(this.options.cwd);
@@ -115,6 +151,7 @@ export class AssistantWorkspace {
       cwd: row?.cwd ?? directory?.cwd ?? this.options.cwd,
       ...(row?.identity ? { directoryIdentity: row.identity } : {}),
       ...(issue ? { assistantUnavailableReason: issue } : {}),
+      ...(candidate ? { assistantDirectoryCandidate: candidate } : {}),
     };
   }
 

@@ -35,6 +35,7 @@ export function initializePa(db: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS pa_events_ready ON pa_events(status,mandateId);
     CREATE INDEX IF NOT EXISTS pa_events_scope ON pa_events(scope);
     CREATE INDEX IF NOT EXISTS pa_events_seq ON pa_events(seq);
+    CREATE INDEX IF NOT EXISTS pa_input_decision ON pa_events(decision) WHERE type='input' AND decision IS NOT NULL;
     CREATE TRIGGER IF NOT EXISTS pa_event_insert AFTER INSERT ON pa_events BEGIN
       UPDATE pa_events SET seq=(SELECT max(seq)+1 FROM pa_events) WHERE id=NEW.id;
     END;

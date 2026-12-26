@@ -7,7 +7,15 @@ import { RequestError } from "../request-error.ts";
 export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, local: (request: FastifyRequest) => void, organizer?: PaOrganizer) {
   app.get("/api/pa/events", (request) => {
     local(request);
-    const { after } = request.query as { after?: unknown };
+    const { after, window, snapshot, older } = request.query as Record<string, unknown>;
+    if (window !== undefined || snapshot !== undefined || older !== undefined) {
+      if (window !== "1" || after !== undefined ||
+          (snapshot !== undefined && (typeof snapshot !== "string" || !/^[a-f0-9-]{36}$/.test(snapshot))) ||
+          (older !== undefined && (older !== "1" || !snapshot))) {
+        throw new RequestError(400, "无效的 PA 历史分页参数");
+      }
+      return pa.eventWindow(snapshot as string | undefined, older === "1", organizer && (() => organizer.list()));
+    }
     let view;
     if (after === undefined) {
       view = pa.view();

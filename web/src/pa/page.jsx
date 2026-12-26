@@ -6,6 +6,7 @@ import { expectedWorkstationHeader } from "../memory-client.js";
 import { InlineNotice } from "../components/ui/inline-notice.jsx";
 import { statusNames } from "../task-status.js";
 import { Composer } from "./composer.jsx";
+import { mergeEvents } from "./events.js";
 import { needsYouCount, Rail } from "./rail.jsx";
 import { Settings } from "./settings.jsx";
 import { Timeline, timelineItems } from "./timeline.jsx";
@@ -35,7 +36,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const [writeError, setWriteError] = useState("");
   const [hint, setHint] = useState("");
   const [busy, setBusy] = useState(false);
-  const [refreshing, setRefreshing] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [uncertain, setUncertain] = useState(null);
   const [recipientNotice, setRecipientNotice] = useState(false);
   const [statusByMandate, setStatusByMandate] = useState({});
@@ -58,6 +59,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const wake = useRef(null);
   const inFlight = useRef(false);
   const readEpoch = useRef(0);
+  const olderRequest = useRef(false);
   const mounted = useRef(false);
   const lastOrganizeRefresh = useRef(organizeRefresh);
   const inputRef = useRef(null);
@@ -74,14 +76,29 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     wake.current?.();
   }, [organizeRefresh]);
   useEffect(() => {
-    if (disabled) { setData(null); return; }
+    let current = null;
+    olderRequest.current = false;
+    setLoadingOlder(false);
+    setData(null);
+    if (disabled) return;
     return client.pollWhileVisible(async (read, signal) => {
       const epoch = readEpoch.current;
-      const result = await settle(read("/api/pa/events"));
+      const params = new URLSearchParams({ window: "1" });
+      if (current?.snapshot) {
+        params.set("snapshot", current.snapshot);
+        if (olderRequest.current) params.set("older", "1");
+      }
+      const result = await settle(read("/api/pa/events?" + params).then(response => mergeEvents(current, response)));
       if (signal.aborted || epoch !== readEpoch.current || inFlight.current) return 2500;
+      if (olderRequest.current) {
+        olderRequest.current = false;
+        setLoadingOlder(false);
+      }
+      if (result.ok && result.data === current) return 2500;
       if (result.ok) {
         const { recipient } = result.data;
         if (result.data.enabled && (typeof recipient !== "string" || !/^[a-f0-9]{64}$/.test(recipient))) {
+          current = null;
           setData(null);
           setReadError("无法核实 PA 材料接收方，请更新工作机后重试。");
         } else {
@@ -95,17 +112,26 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
             setStatusByMandate({}); setTaskStatus(null);
           }
           if (recipient) activeRecipient.current = recipient;
-          setData(result.data);
+          current = result.data;
+          setData(current);
           setReadError("");
         }
       } else {
+        current = null;
         setData(null);
         setReadError(result.error?.fromApi ? result.error.message : "暂时无法读取 PA。");
       }
-      setRefreshing(false);
       return 2500;
     }, wake);
   }, [client, disabled, workstationUuid]);
+
+  function loadOlder() {
+    if (!data?.hasOlder || loadingOlder || busy) return;
+    olderRequest.current = true;
+    setLoadingOlder(true);
+    readEpoch.current++;
+    wake.current?.();
+  }
 
   async function post(command, onSuccess) {
     if (disabled || inFlight.current || (!command.recovery && command.body.recipient !== activeRecipient.current)) return;
@@ -128,6 +154,10 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
         // A new message or a revocation does not stop dispatches already accepted.
         const running = (result.data?.acceptedAssignments ?? []).filter(item => liveStates.has(item.state));
         if (running.length) setReceipt({ revoke: !command.path.endsWith("/inputs"), items: running });
+        if (command.path.endsWith("/decision") && command.body.decision === "confirm" &&
+            result.data?.taskId && result.data.assignmentId) {
+          setReceipt({ confirmed: true, items: [{ taskId: result.data.taskId, assignmentId: result.data.assignmentId }] });
+        }
         onSuccess?.(result.data);
       } else if (result.error.fromApi && result.error.status < 500) {
         setWriteError(result.error.message);
@@ -141,7 +171,6 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     release();
     if (mounted.current) {
       setBusy(false);
-      setRefreshing(true);
       wake.current?.();
     }
     return result.ok;
@@ -159,6 +188,8 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const focus = mandates.find(m => m.id === focusId);
   const replyMandate = mandates.find(m => m.id === (retest?.mandateId ?? replyId) && m.status === "active");
   const quote = events.find(event => event.id === quoteId && event.text && ["done", "consumed"].includes(event.status));
+  const missingQuote = Boolean(!retest && quoteId && !quote);
+  const missingReply = Boolean(!retest && replyId && !replyMandate);
   const items = data ? timelineItems(events, data.actions ?? [], focusId) : [];
   const pendingReplace = replyMandate && events.some(event => event.mandateId === replyMandate.id &&
     event.type === "input" && event.status === "pending");
@@ -167,10 +198,12 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   const retestMandate = retest && mandates.find(m => m.id === retest.mandateId);
   const retestStale = Boolean(retest && data && (retestMandate?.status !== "active" ||
     retestMandate?.revision !== retest.revision || !(data.attention ?? []).some(item => item.id === retest.id)));
+  const sendBlocked = retestStale || missingQuote || missingReply;
 
+  const lastItem = items.at(-1)?.key;
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
-  }, [items.length, focusId]);
+  }, [lastItem, focusId]);
 
   // The active mandate following any dispatch of this task, if one does.
   function ownerOf(taskId) {
@@ -240,7 +273,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     return write("/api/pa/inputs", choice);
   }
   function send() {
-    if (readOnly || !text.trim() || retestStale) return;
+    if (readOnly || !text.trim() || sendBlocked) return;
     if (retest) {
       void write("/api/pa/inputs", {
         mode: "bound", mandateId: retest.mandateId, revision: retest.revision,
@@ -333,6 +366,8 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       </div>}
       {focus && <div className="pa-filter">只看：{focus.title}
         <button type="button" className="quiet" onClick={() => focusMandate(null)}>显示全部</button></div>}
+      {data.hasOlder && <button type="button" className="quiet" onClick={loadOlder} disabled={loadingOlder || busy}>
+        {loadingOlder ? "正在加载…" : "加载更早的消息"}</button>}
       <Timeline {...{ data, items, tasks, tools, targetLabel, taskHref, onFollowTask, write }} disabled={readOnly}
         onQuote={quoteEvent} onReply={reply} onRetry={retry} onChoose={choose} />
       <div ref={endRef} />
@@ -345,25 +380,36 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
           </div>}
         </div>}
         {receipt && <div className="pa-receipt" role="status" aria-label="已受理派发回执">
-          <p>{receipt.revoke ? "撤回授权不会停止已在执行的派发" : "新消息不会停止已在执行的派发"}，需要时可到原任务审批或停止：</p>
+          <p>{receipt.confirmed ? "已受理派发，查看任务详情" :
+            receipt.revoke ? "撤回授权不会停止已在执行的派发，需要时可到原任务审批或停止" :
+            "新消息不会停止已在执行的派发，需要时可到原任务审批或停止"}</p>
           <ul>{receipt.items.map(item => {
             const anchor = `assignment-${item.assignmentId}`;
             const task = tasks.find(entry => entry.taskId === item.taskId);
             const title = task?.title || task?.objective;
             return <li key={item.assignmentId}><a href={taskHref(item.taskId, anchor)}
-              onClick={event => onFollowTask(event, item.taskId, false, anchor)}>{title || "查看派发"} · {statusNames[item.state] ?? item.state}</a></li>;
+              onClick={event => onFollowTask(event, item.taskId, false, anchor)}>{title || "查看派发"}
+              {item.state && ` · ${statusNames[item.state] ?? item.state}`}</a></li>;
           })}</ul>
           <button type="button" className="quiet pa-receipt-close" aria-label="关闭回执" onClick={() => setReceipt(null)}>
             <X size={14} aria-hidden="true" /></button>
         </div>}
         {retestStale && <p className="pa-hint" role="status">补测来源或委托版本已变化，不能发送。可以复制已写的内容后取消补测，再重新准备。</p>}
+        {missingQuote && <div className="pa-hint" role="status">
+          引用消息暂不可用。请{data.hasOlder ? "加载更早的消息或" : ""}移除引用后再发送。
+          <button type="button" className="pa-link" onClick={() => setQuoteId(null)}>移除引用</button>
+        </div>}
+        {missingReply && <div className="pa-hint" role="status">
+          回复的委托已不可用，请重新选择委托或移除回复后再发送。
+          <button type="button" className="pa-link" onClick={() => setReplyId(null)}>移除回复</button>
+        </div>}
         {taskStatus && taskStatus.ref === taskRef && <p className="pa-hint" role="status">
           {taskStatus.ref.title} · {taskStatus.items.map(item => statusNames[item.state] ?? item.state).join("、") || "暂无状态"}（仅本机读取）
         </p>}
         <Composer {...{ inputRef, text, setText, taskRef, setTaskRef, tasks, projectNames, busy, pendingReplace }} onPickTask={pickTask}
           reply={replyMandate ? { title: replyMandate.title } : null} onClearReply={() => { setReplyId(null); setFocusId(null); }}
           quote={quote} onClearQuote={() => setQuoteId(null)} retest={retest}
-          onCancelRetest={endRetest} sendBlocked={retestStale}
+          onCancelRetest={endRetest} sendBlocked={sendBlocked}
           disabled={readOnly || !data.ready} onSend={send} onStatus={referenceStatus} />
       </div>}
     </div>

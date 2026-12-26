@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readPaConfig } from "./config.ts";
+import { paTurnBudgetMs, readPaConfig } from "./config.ts";
 
 test("personalAgent 默认按 openai-compatible 解析，未填地址时不就绪", () => {
   const config = readPaConfig({ enabled: true, model: "local" });
@@ -51,4 +51,38 @@ test("personalAgent.organize 默认关闭，校验项目列表和扫描间隔", 
   assert.throws(() => readPaConfig({ organize: { projectIds: "a" } as never }), /projectIds/);
   assert.throws(() => readPaConfig({ organize: { intervalMinutes: 1 } }), /intervalMinutes/);
   assert.throws(() => readPaConfig({ organize: { auto: true } as never }), /未知配置项/);
+});
+
+test("personalAgent 支持 reasoningEffort 与提高后的超时、输出和步数上限", () => {
+  const defaults = readPaConfig({});
+  assert.equal(defaults.reasoningEffort, undefined);
+  assert.equal(defaults.requestTimeoutMs, 30_000);
+  assert.equal(defaults.maxSteps, 4);
+  assert.equal(defaults.maxOutputTokens, 2048);
+  assert.equal(paTurnBudgetMs(defaults), 90_000);
+
+  for (const effort of ["none", "low", "medium", "high", "xhigh"] as const) {
+    assert.equal(readPaConfig({ reasoningEffort: effort }).reasoningEffort, effort);
+  }
+  assert.throws(() => readPaConfig({ reasoningEffort: "ultra" as never }), /reasoningEffort/);
+
+  const raised = readPaConfig({
+    provider: "openai",
+    model: "gpt-6.1-terra",
+    reasoningEffort: "high",
+    requestTimeoutMs: 180_000,
+    maxOutputTokens: 16_384,
+    maxSteps: 12,
+  });
+  assert.equal(raised.reasoningEffort, "high");
+  assert.equal(raised.requestTimeoutMs, 180_000);
+  assert.equal(raised.maxOutputTokens, 16_384);
+  assert.equal(raised.maxSteps, 12);
+  assert.equal(paTurnBudgetMs({ requestTimeoutMs: 180_000, maxSteps: 4 }), 720_000);
+  assert.equal(paTurnBudgetMs({ requestTimeoutMs: 1_800_000, maxSteps: 16 }), 1_800_000);
+
+  const overLimit = readPaConfig({ requestTimeoutMs: 1_800_001, maxOutputTokens: 65_537, maxSteps: 17 });
+  assert.equal(overLimit.requestTimeoutMs, 30_000);
+  assert.equal(overLimit.maxOutputTokens, 2048);
+  assert.equal(overLimit.maxSteps, 4);
 });

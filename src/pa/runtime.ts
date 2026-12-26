@@ -1,7 +1,8 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { boundPaToolResult, buildPaInput, PA_REQUEST_BYTES, PA_SYSTEM_PROMPT, PA_TOOL_RESULTS_BYTES, jsonBytes } from "./context.ts";
-import { makePaModel, makePaStream, type PaModelConfig } from "./model.ts";
+import { paLimits, paTurnBudgetMs } from "./config.ts";
+import { boundPaToolResult, buildPaInput, PA_SYSTEM_PROMPT, PA_TOOL_RESULTS_BYTES, jsonBytes } from "./context.ts";
+import { makePaModel, makePaStream, paRequestByteLimit, paThinkingLevel, type PaModelConfig } from "./model.ts";
 import { isPaProposal, makePaTools, validatePaToolArgs } from "./tools.ts";
 
 type Args = Record<string, unknown>;
@@ -58,9 +59,11 @@ function canonicalJson(value: unknown): string {
  * tool state is owned here; host callbacks must validate capability and version. */
 export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
   const model = makePaModel(options.config);
-  const requestLimit = nonnegativeLimit(options.requestLimit, nonnegativeLimit(options.config.maxSteps, 4));
+  const requestLimit = nonnegativeLimit(options.requestLimit, paLimits(options.config).maxSteps);
   const toolLimit = nonnegativeLimit(options.toolLimit, 8);
-  const timeout = Math.min(90000, (options.deadlineAt ?? Date.now() + 90000) - Date.now());
+  const maxTurnMs = paTurnBudgetMs(options.config);
+  const timeout = Math.min(maxTurnMs, (options.deadlineAt ?? Date.now() + maxTurnMs) - Date.now());
+  const requestByteLimit = paRequestByteLimit(options.config);
   if (timeout <= 0 || requestLimit <= 0) throw new Error("PA 唤醒预算已耗尽");
   const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
   const input = buildPaInput(options.text, options.context);
@@ -75,6 +78,8 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
   let responseUsageKnown = false;
   const usage = { inputTokens: 0, outputTokens: 0 };
   const seenIds = new Set<string>();
+  // Pi replays Responses calls as call_id|item.id, but the endpoint matches results by call_id alone.
+  const callId = (id: string) => model.api === "openai-responses" ? id.split("|", 1)[0] : id;
   let lastQueryBatch: string | undefined;
   let current: Batch | undefined;
   const batches = new WeakMap<AssistantMessage, Batch>();
@@ -87,7 +92,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
     if (cached) return cached;
     // The tool result becomes a string inside the subsequent JSON request.
     // Reserve room for escaped content and protocol overhead.
-    const resultBudget = Math.max(0, Math.floor((PA_REQUEST_BYTES - contextBytes - 4096) / 2));
+    const resultBudget = Math.max(0, Math.floor((requestByteLimit - contextBytes - 4096) / 2));
     const batch: Batch = { valid: false, failed: false, failedIds: new Set(), calls: [], results: new Map(), resultBudget };
     batches.set(message, batch);
     current = batch;
@@ -100,9 +105,10 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
       }
       const ids = new Set<string>();
       for (const call of rawCalls) {
-        if (!call.id || ids.has(call.id) || seenIds.has(call.id)) throw new Error("PA 工具调用 ID 重复或缺失");
+        const id = callId(call.id);
+        if (!id?.trim() || ids.has(id) || seenIds.has(id)) throw new Error("PA 工具调用 ID 重复或缺失");
         if (call.argumentsError) throw new Error("PA 工具参数解析失败");
-        ids.add(call.id);
+        ids.add(id);
         batch.calls.push({ id: call.id, name: call.name, args: validatePaToolArgs(call.name, call.arguments) });
       }
       const proposals = batch.calls.filter(call => isPaProposal(call.name));
@@ -172,7 +178,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
   });
 
   const agent = new Agent({
-    initialState: { model, systemPrompt: PA_SYSTEM_PROMPT, tools, thinkingLevel: "off" },
+    initialState: { model, systemPrompt: PA_SYSTEM_PROMPT, tools, thinkingLevel: paThinkingLevel(options.config.reasoningEffort) },
     identity: { attribution: null, client: "windrose-pa" },
     streamFn: makePaStream(model, options.config, options.apiKey, signal, {
       fail,
@@ -189,7 +195,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
       checkActive();
       // The wire payload is checked again by model.ts. Do not silently drop
       // protocol tool IDs, active source references or user instructions.
-      if (jsonBytes(request.context.messages) > PA_REQUEST_BYTES) {
+      if (jsonBytes(request.context.messages) > requestByteLimit) {
         fail("PA 模型请求超出上下文预算");
         throw new Error("PA 模型请求超出上下文预算");
       }
@@ -271,7 +277,10 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
       const partial = !proposal && current?.valid && current.failed ? (() => {
         // Tool IDs originate in the provider. Render safe identifiers only,
         // and display host-issued references without returning source bodies.
-        const label = (id: string) => /^[A-Za-z0-9_-]{1,80}$/.test(id) ? id : "未显示的调用 ID";
+        const label = (id: string) => {
+          const publicId = callId(id);
+          return /^[A-Za-z0-9_-]{1,80}$/.test(publicId) ? publicId : "未显示的调用 ID";
+        };
         const completed = [...current.results].map(([id, encoded]) => {
           const reference = JSON.parse(encoded)?.reference;
           return label(id) + (typeof reference === "string" && /^[a-f0-9]{64}$/.test(reference) ? `（引用 ${reference}）` : "");

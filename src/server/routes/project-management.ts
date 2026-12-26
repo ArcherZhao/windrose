@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { discoverToolDirectories } from "../../tools/adapter.ts";
+import { directoryReader } from "../../tools/working-directory.ts";
 import { projectDirectoryPresentation, readAdditionalDirectoryPaths, type ProjectCatalog } from "../project-management.ts";
 import { RequestError } from "../request-error.ts";
 import { body, text } from "../request-input.ts";
@@ -36,15 +37,22 @@ export function registerProjectManagementRoutes(app: FastifyInstance, { projects
     return write(request, target, input, () => ({ status, body: { projectId: commit() } }));
   }
 
-  app.get(projectManagementPath, async () => ({
-    additionalDirectoriesSupported: true,
-    projectDeletionSupported: true,
-    projects: projects.list().map(project => {
+  app.get(projectManagementPath, async () => {
+    const read = directoryReader();
+    const targets = projects.list();
+    const assistant = projects.pendingAssistantConfirmation(targets, read);
+    const present = (project: typeof targets[number]) => {
       const { id, name, archived, source, additionalDirectories } = project;
-      return { id, name, ...projectDirectoryPresentation(project, projects.platform),
+      return { id, name, ...projectDirectoryPresentation(project, projects.platform, read),
         ...(additionalDirectories?.length ? { additionalDirectories } : {}), ...(archived ? { archived } : {}), source };
-    }),
-  }));
+    };
+    return {
+      additionalDirectoriesSupported: true,
+      projectDeletionSupported: true,
+      projects: targets.map(present),
+      ...(assistant?.assistantDirectoryCandidate ? { assistantDirectory: present(assistant) } : {}),
+    };
+  });
 
   app.post(projectManagementPath + "/projects", async (request, reply) => {
     const input = body(request);

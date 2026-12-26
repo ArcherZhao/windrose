@@ -1286,7 +1286,13 @@ test("V2.4.2 跨代转述可定位原结果，行动冻结原始和摘要版本"
     revision: action.revision, digest: action.digest, decision: "confirm",
   }, false)), /依据版本已变化/);
   f.pa.run("UPDATE pa_events SET text='已结算的摘要' WHERE id=?", earlier);
+  const before = f.pa.eventWindow();
   f.pa.run("UPDATE results SET text='版本变化' WHERE assignment_id=?", linked.assignmentId);
+  const changed = f.pa.eventWindow(before.snapshot);
+  assert.equal(changed.cursor, before.cursor);
+  const updated = changed.events!.find(event => event.id === referred)!;
+  assert.deepEqual(updated.sourceRefs, []);
+  assert.equal(updated.evidenceChanged, true);
   assert.throws(() => writeTransaction(f.pa.db, () => f.pa.action(action.id, {
     revision: action.revision, digest: action.digest, decision: "confirm",
   }, false)), /依据版本已变化/);

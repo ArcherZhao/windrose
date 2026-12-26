@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { link, mkdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { createApp, loadConfig } from "./main.ts";
 import { Store } from "./store.ts";
+import { assistantProjectId } from "./assistant-workspace.ts";
 import { type ToolOptions } from "../tools/adapter.ts";
 import { fixture, launch, projectManagement, projectRegistrations, readState, tools } from "./main.test-fixture.ts";
 
@@ -766,6 +768,65 @@ test("历史重复网页项目阻止派发且可在项目管理归档冲突条�
   } finally {
     await service.close();
   }
+});
+
+test("项目管理仅为待确认的助理目录提供确认入口，确认后恢复派发", async t => {
+  const config = await fixture(t);
+  const cwd = join(config.projects[0]!.cwd, "assistant");
+  const extra = join(config.projects[0]!.cwd, "extra");
+  await mkdir(extra);
+  config.projects[0]!.additionalDirectories = [extra];
+  const service = await launch(config, { assistantCwd: cwd, projectDirectoryPlatform: "darwin",
+    execute: async () => ({ text: "完成" }) });
+  t.after(() => service.close());
+  const origin = { origin: service.host };
+  const management = async () => (await service.request(projectManagement)).json();
+  const checkNoExtraScan = async () => {
+    const observe = t.mock.method(realpathSync, "native");
+    try {
+      assert.equal((await management()).assistantDirectory, undefined);
+      assert.equal(observe.mock.calls.filter(call => call.arguments[0] === extra).length, 0);
+    } finally { observe.mock.restore(); }
+  };
+  await checkNoExtraScan();
+  const dispatch = (key: string) => service.request("/api/tasks", {
+    projectId: assistantProjectId, kind: "assistant", toolId: "one", instruction: "派发",
+  }, key, origin);
+  const initial = await dispatch("first");
+  assert.equal(initial.status, 201);
+  await readState(service, (await initial.json()).taskId, 0, "succeeded");
+  await checkNoExtraScan();
+  const { dev, ino, birthtimeNs } = await stat(cwd, { bigint: true });
+  if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
+  using db = new DatabaseSync(config.databasePath);
+  const stale = `${dev + 1n}:${ino}:${birthtimeNs}`;
+  db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(stale);
+  const view = await management();
+  assert.deepEqual(view.projects.map((project: { id: string }) => project.id), ["test"]);
+  assert.equal(view.assistantDirectory.id, assistantProjectId);
+  assert.equal(view.assistantDirectory.cwd, cwd);
+  assert.equal(view.assistantDirectory.directoryDeviceChanged, true);
+  const token = view.assistantDirectory.directoryConfirmationToken;
+  assert.match(token, /^[a-f0-9]{64}$/);
+  const bootstrap = (await (await service.request("/api/bootstrap")).json()).assistant;
+  assert.equal(bootstrap.needsDirectoryConfirmation, true);
+  assert.equal(bootstrap.directoryUnavailable, true);
+  assert.equal(bootstrap.directoryConfirmationToken, undefined);
+  assert.equal(bootstrap.cwd, undefined);
+  assert.equal((await dispatch("blocked")).status, 400);
+  assert.equal(db.prepare("SELECT directory_identity FROM assistant_workspace").get()?.directory_identity, stale);
+  const path = projectRegistrations + "/" + encodeURIComponent(assistantProjectId);
+  const confirm = { confirmDirectory: token };
+  assert.equal((await service.request(path, confirm, "missing-origin")).status, 403);
+  assert.equal((await service.request(path, { name: "改名" }, "rename", origin)).status, 404);
+  const results = await Promise.all(["confirm-a", "confirm-b"].map(key => service.request(path, confirm, key, origin)));
+  assert.deepEqual(results.map(response => response.status).sort(), [200, 409]);
+  const successKey = results[0]!.ok ? "confirm-a" : "confirm-b";
+  assert.deepEqual(await (await service.request(path, confirm, successKey, origin)).json(), { projectId: assistantProjectId });
+  assert.equal((await management()).assistantDirectory, undefined);
+  const resumed = await dispatch("resumed");
+  assert.equal(resumed.status, 201);
+  await readState(service, (await resumed.json()).taskId, 0, "succeeded");
 });
 
 for (const platform of ["darwin", "linux"] as const) test(

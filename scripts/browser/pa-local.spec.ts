@@ -55,6 +55,79 @@ async function startModel(source?: { taskId: string; assignmentId: string }) {
   return { model, requests, port };
 }
 
+test("PA 按页加载历史后可引用旧消息，撤权移除正文和引用", async ({ page, browserBuild }) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-history-")));
+  const key = "PA_TEST_HISTORY_KEY";
+  const previousKey = process.env[key];
+  process.env[key] = "fixture-only";
+  const databasePath = join(root, "main.sqlite");
+  const app = createApp({
+    port: 0, databasePath, webRoot: browserBuild, timeoutMs: 5000,
+    pushNotifications: false, projects: [],
+    tools: [{ id: "codex", name: "Codex", command: process.execPath, args: [], defaultMode: "workspace-write" }],
+    memory: { enabled: false, root: join(root, "memory") },
+    personalAgent: { enabled: true, model: "local", baseUrl: "http://127.0.0.1:1/v1", apiKeyEnv: key },
+  }, { assistantCwd: join(root, "assistant") });
+  try {
+    const url = await app.listen({ host: "127.0.0.1", port: 0 });
+    const db = new DatabaseSync(databasePath);
+    try {
+      const insert = db.prepare(`INSERT INTO pa_events(id,scope,type,text,data,createdAt,status)
+        VALUES(?, 'scope', 'input', ?, '{}', '2026-01-01', 'done')`);
+      for (let i = 0; i < 41; i++) insert.run("event-" + i, "历史消息" + i);
+      await page.goto(url + "/?pa");
+      const pa = page.getByRole("region", { name: "个人助理对话" });
+      const older = pa.getByRole("button", { name: "加载更早的消息" });
+      await expect(older).toBeVisible();
+      await expect(pa.locator(".pa-timeline > li")).toHaveCount(40);
+      await older.click();
+      await expect(pa.locator(".pa-timeline > li")).toHaveCount(41);
+      await expect(older).toHaveCount(0);
+      const first = pa.locator(".pa-timeline > li").first();
+      await expect(first).toContainText("历史消息0");
+      await first.getByRole("button", { name: "引用" }).click();
+      await expect(pa.getByText("引用：历史消息0")).toBeVisible();
+      const message = pa.getByLabel("发给 PA 的消息");
+      const submit = pa.getByRole("button", { name: "发送", exact: true });
+      await message.fill("继续前面的要求");
+      await expect(submit).toBeEnabled();
+      const writes: unknown[] = [];
+      await page.route("**/api/pa/inputs", async route => {
+        writes.push(route.request().postDataJSON());
+        await route.fulfill({ json: { inputId: "sent" } });
+      });
+      // Simulate a lost snapshot by fetching the newest page on the next poll.
+      await page.route("**/api/pa/events*", async route => {
+        const response = await route.fetch({ url: url + "/api/pa/events?window=1" });
+        await route.fulfill({ response });
+      }, { times: 1 });
+      await expect(pa.getByText(/引用消息暂不可用/)).toBeVisible({ timeout: 8000 });
+      await expect(submit).toBeDisabled();
+      await message.press("Enter");
+      expect(writes).toEqual([]);
+      await older.click();
+      await expect(pa.getByText("引用：历史消息0")).toBeVisible();
+      await expect(submit).toBeEnabled();
+      db.exec("UPDATE pa_events SET text='',status='revoked' WHERE id='event-0'");
+      await expect(pa.getByText("1 条消息已清除")).toBeVisible({ timeout: 8000 });
+      await expect(pa.getByText("历史消息0", { exact: true })).toHaveCount(0);
+      await expect(pa.getByText("引用：历史消息0")).toHaveCount(0);
+      await expect(submit).toBeDisabled();
+      await pa.getByRole("button", { name: "移除引用", exact: true }).click();
+      await expect(submit).toBeEnabled();
+      await expect(message).toHaveValue("继续前面的要求");
+      await expect(pa.locator(".pa-timeline > li").last()).toContainText("历史消息40");
+    } finally {
+      db.close();
+    }
+  } finally {
+    await app.close();
+    if (previousKey === undefined) delete process.env[key];
+    else process.env[key] = previousKey;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("零项目双页确认幂等、状态直达及模型缺失时原助理新建续聊分叉", async ({ page, context, browserBuild, request }) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pa-zero-projects-")));
   const key = "WINDROSE_PA_BROWSER_TEST_KEY";
@@ -112,7 +185,7 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
     expect(prompts).toHaveLength(0);
     const secondPage = await context.newPage();
     let oldSnapshot: unknown;
-    await secondPage.route("**/api/pa/events", async route => {
+    await secondPage.route("**/api/pa/events*", async route => {
       if (!oldSnapshot) oldSnapshot = await (await route.fetch()).json();
       await route.fulfill({ json: oldSnapshot });
     });
@@ -254,7 +327,23 @@ test("B01 关闭页面后收到后台失败报告，重启工作机后只引用�
     const pa = page.getByRole("region", { name: "个人助理对话" });
     await pa.getByLabel("发给 PA 的消息").fill("验证重启恢复");
     await pa.getByLabel("发给 PA 的消息").press("Enter");
-    await pa.getByRole("button", { name: "确认派发", exact: true }).click({ timeout: 12000 });
+    const confirm = pa.getByRole("button", { name: "确认派发", exact: true });
+    await expect(confirm).toBeVisible({ timeout: 12000 });
+    const history = new DatabaseSync(join(root, "main.sqlite"));
+    try {
+      const add = history.prepare(`INSERT INTO pa_events(id,scope,type,text,data,createdAt,status)
+        VALUES(?, 'history', 'input', '其他历史消息', '{}', '2026-01-01', 'done')`);
+      for (let i = 0; i < 41; i++) add.run("history-" + i);
+    } finally {
+      history.close();
+    }
+    await page.reload();
+    await expect(pa.getByRole("button", { name: "加载更早的消息" })).toBeVisible();
+    await confirm.click({ timeout: 12000 });
+    const receipt = pa.getByRole("status", { name: "已受理派发回执" });
+    await expect(receipt).toContainText("已受理派发");
+    const { taskId, assignmentId } = (await (await request.get(url + "/api/pa/events")).json()).actions[0];
+    await expect(receipt.getByRole("link")).toHaveAttribute("href", new RegExp(taskId + ".*assignment-" + assignmentId));
     await page.close();
     const read = async () => (await request.get(url + "/api/pa/events")).json();
     await expect.poll(async () => (await read()).mandates[0]?.links[0]?.resultId).toBeTruthy();

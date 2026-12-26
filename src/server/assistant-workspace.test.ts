@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { realpathSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { getProjectIdentity } from "../memory/project-key.ts";
 import { assistantProjectId } from "./assistant-workspace.ts";
-import { ProjectCatalog, projectAvailability, projectDirectoryBinding, type Project } from "./project-management.ts";
+import { ProjectCatalog, projectAvailability, projectDirectoryBinding, projectDirectoryPresentation, type Project } from "./project-management.ts";
 import { Store } from "./store.ts";
 
 async function fixture(t: TestContext) {
@@ -312,4 +313,88 @@ test("任务历史会话来源须已交付且匹配目标、工具与会话范�
   store.changeTaskLifecycle(taskId, "archive");
   store.changeTaskLifecycle(taskId, "delete");
   assert.equal(lookup(), false);
+});
+
+test("macOS 设备号变化时启动和运行期均需人工确认，过期凭据不能改写绑定", async t => {
+  const { root, options, openStore } = await fixture(t);
+  const store = openStore();
+  const ordinary = { id: "ordinary", name: "ordinary", cwd: join(root, "ordinary") };
+  await mkdir(ordinary.cwd);
+  const initial = new ProjectCatalog([ordinary], store, "darwin", options);
+  const original = initial.requireActive(assistantProjectId);
+  const { dev, ino, birthtimeNs } = await stat(original.cwd, { bigint: true });
+  if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
+  const identity = (device: bigint) => `${device}:${ino}:${birthtimeNs}`;
+  const stale = identity(dev + 1n);
+  const newer = identity(dev + 2n);
+  assert.equal(store.confirmAssistantDirectory(original.cwd, stale, original.directoryIdentity!), true);
+  const pending = (catalog: ProjectCatalog) => {
+    const project = catalog.assistant()!;
+    assert.equal(projectAvailability(project).directoryUnavailable, true);
+    assert.equal(projectAvailability(project).needsDirectoryConfirmation, true);
+    assert.throws(() => catalog.requireActive(assistantProjectId), /确认原目录/);
+    assert.throws(() => catalog.toolOptionsTarget(assistantProjectId), /确认原目录/);
+    const presentation = projectDirectoryPresentation(project, catalog.platform);
+    assert.equal(presentation.directoryDeviceChanged, true);
+    assert.match(presentation.directoryConfirmationToken!, /^[a-f0-9]{64}$/);
+    return { confirmDirectory: presentation.directoryConfirmationToken! };
+  };
+  const runtimeToken = pending(initial);
+  assert.equal(store.assistantWorkspace()?.identity, stale);
+  const observe = t.mock.method(realpathSync, "native");
+  const restarted = new ProjectCatalog([ordinary], openStore(), "darwin", options);
+  assert.equal(observe.mock.calls.filter(call => call.arguments[0] === ordinary.cwd).length, 1);
+  assert.equal(store.assistantWorkspace()?.identity, stale);
+  assert.deepEqual(pending(restarted), runtimeToken);
+  assert.equal(store.confirmAssistantDirectory(original.cwd, newer, stale), true);
+  assert.throws(() => restarted.update(assistantProjectId, runtimeToken), /刷新项目列表/);
+  assert.equal(store.assistantWorkspace()?.identity, newer);
+  const token = pending(restarted);
+  const moved = join(root, "original");
+  await rename(options.cwd, moved);
+  await mkdir(options.cwd);
+  assert.throws(() => restarted.update(assistantProjectId, token), /刷新项目列表/);
+  assert.equal(store.assistantWorkspace()?.identity, newer);
+  await rm(options.cwd, { recursive: true });
+  await rename(moved, options.cwd);
+  const conflicting = new ProjectCatalog([], openStore(), "darwin", { ...options, memoryRoot: options.cwd });
+  assert.throws(() => conflicting.update(assistantProjectId, token), /刷新项目列表/);
+  assert.equal(store.assistantWorkspace()?.identity, newer);
+  const alias = join(root, "ordinary-alias");
+  await symlink(ordinary.cwd, alias, "junction");
+  const withAlias = new ProjectCatalog([{ ...ordinary, cwd: alias }], openStore(), "darwin", options);
+  await rm(alias);
+  await symlink(options.cwd, alias, "junction");
+  assert.throws(() => withAlias.update(assistantProjectId, token), /刷新项目列表/);
+  assert.equal(store.assistantWorkspace()?.identity, newer);
+  assert.equal(restarted.update(assistantProjectId, token), assistantProjectId);
+  assert.deepEqual(restarted.requireActive(assistantProjectId), original);
+  assert.throws(() => restarted.update(assistantProjectId, token), /无需确认/);
+  assert.equal(store.assistantWorkspace()?.identity, original.directoryIdentity);
+  observe.mock.resetCalls();
+  new ProjectCatalog([ordinary], openStore(), "darwin", options);
+  assert.equal(observe.mock.calls.filter(call => call.arguments[0] === ordinary.cwd).length, 1);
+});
+
+test("助理目录仅创建时间或 inode 变化、非 macOS 设备号变化均不能确认", async t => {
+  const { options, openStore } = await fixture(t);
+  const store = openStore();
+  const original = new ProjectCatalog([], store, "darwin", options).requireActive(assistantProjectId);
+  const { dev, ino, birthtimeNs } = await stat(original.cwd, { bigint: true });
+  if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
+  for (const [platform, identity] of [
+    ["darwin", `${dev}:${ino}:${birthtimeNs + 1n}`],
+    ["darwin", `${dev}:${ino + 1n}:${birthtimeNs}`],
+    ["linux", `${dev + 1n}:${ino}:${birthtimeNs}`],
+  ] as const) {
+    assert.equal(store.confirmAssistantDirectory(original.cwd, identity, store.assistantWorkspace()!.identity!), true);
+    const projects = new ProjectCatalog([], openStore(), platform, options);
+    const assistant = projects.assistant()!;
+    assert.equal(projectAvailability(assistant).directoryUnavailable, true);
+    assert.equal(projectAvailability(assistant).needsDirectoryConfirmation, undefined);
+    assert.equal(projectDirectoryPresentation(assistant, platform).directoryConfirmationToken, undefined);
+    assert.throws(() => projects.requireActive(assistantProjectId), /请恢复原目录/);
+    assert.throws(() => projects.update(assistantProjectId, { confirmDirectory: "0".repeat(64) }), /刷新项目列表/);
+    assert.equal(store.assistantWorkspace()?.identity, identity);
+  }
 });

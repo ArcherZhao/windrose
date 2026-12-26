@@ -3,3 +3,6 @@ dist/
 var/
 *.local.json
 test-results/
+
+*.swp
+.DS_Store
