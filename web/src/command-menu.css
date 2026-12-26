@@ -80,3 +80,9 @@
 .workspace-command-empty { padding: 0 12px 12px; }
 .workspace-shortcut-list > div + div { border-top: 1px solid var(--line); }
 .workspace-shortcut-list dd { margin: 0; text-align: end; }
+/* The dialog clips an outer ring to a line under the header. */
+.workspace-shortcut-list:focus-visible { outline-offset: -2px; }
+@media (pointer: coarse) {
+  .workspace-command-header button { width: var(--touch-target); min-height: var(--touch-target); }
+  .workspace-command-list li { min-height: var(--touch-target); }
+}

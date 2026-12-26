@@ -92,14 +92,18 @@ test("完整审批去重并逐请求计数，本机仅摘要，失去可操作�
   assert.ok(pendingTaskActions(snapshot, taskId, scope.assignments).every(item => item.kind === "needs_check"));
 });
 
-test("未挂载的提问过期后清理输入及冻结请求体，迟到响应无法重新写入", async () => {
+test("未挂载的提问过期后清理输入及冻结请求体，迟到响应无法重新写入", t => {
+  let now = 1000;
+  t.mock.method(performance, "now", () => now);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const { store, feedback } = fixture();
   feedback.elicitations[0].expiresAt = new Date(Date.parse(feedback.serverTime) + 25).toISOString();
   const question = feedbackOperation(feedback, "elicitation", feedback.elicitations[0]);
   const key = store.operationKey(question);
   const attempt = { key: "old", body: { action: "accept", content: { secret: "answer" } } };
   store.updateOperation(key, question, () => ({ phase: "sending", attempt }));
-  await new Promise(resolve => setTimeout(resolve, 60));
+  now += 60;
+  t.mock.timers.tick(60);
   assert.equal(store.getOperations().has(key), false);
   assert.equal(store.operationAllowed(question), false);
   assert.equal(store.updateOperation(key, question, () => ({ phase: "unknown" }), attempt), false);

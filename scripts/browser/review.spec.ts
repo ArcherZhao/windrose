@@ -46,7 +46,7 @@ touchLayoutTest("输入框上方的触屏工具栏在窄屏不溢出并显示状
       }
     }
     const [, , sessionButton, reviewButton, contextButton] = controls;
-    expect(sessionButton.height).toBeGreaterThanOrEqual(44);
+    expect(sessionButton.height).toBeGreaterThanOrEqual(38);
     expect(reviewButton.width).toBe(contextButton.width);
     expect(reviewButton.height).toBe(contextButton.height);
     await expect(context.locator(".lucide-layers")).toBeVisible();
@@ -342,7 +342,7 @@ reviewTest("手动审稿显示工作区变化，驳回记录与无会话交接�
 });
 
 const touchReviewTest = reviewTest.extend({ hasTouch: true });
-touchReviewTest("手机触屏下审稿裁决占满整行，按钮不低于 44px", async ({ page, workstation, request }) => {
+touchReviewTest("手机触屏下审稿裁决占满整行，按钮不低于 38px", async ({ page, workstation, request }) => {
   const taskId = await createDeliveredTask(workstation.origin, request, "触屏裁决按钮");
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`${workstation.origin}/?task=${taskId}`);
@@ -361,7 +361,7 @@ touchReviewTest("手机触屏下审稿裁决占满整行，按钮不低于 44px"
   }));
   expect(sizes.group).toBeGreaterThanOrEqual(sizes.row - 1);
   expect(sizes.buttons).toHaveLength(3);
-  for (const height of sizes.buttons) expect(height).toBeGreaterThanOrEqual(44);
+  for (const height of sizes.buttons) expect(height).toBeGreaterThanOrEqual(38);
 });
 
 reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支持时用原请求重新确认", async ({ page, request, workstation }) => {

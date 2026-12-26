@@ -152,7 +152,7 @@ v2 实测中，根会话结束时 `background` 只有 `terminal` 一项，正是
 
 - 单元：根会话只有 `terminal` 后台项时判定为有工作；`null` 与 `[]` 的区别；`wait()` 在宽限期内遇到新工作不返回、宽限期满才返回；`queuedSessionBlocker` 的后台等待原因。
 - Adapter：用 `src/tools/testdata` 的假 ACP agent 覆盖：交付后报告后台工作时进入等待并调用 `onParentDelivered`；列表清空后收尾；停止信号让等待退出。
-- 派发运行时（`main.test.ts`）：
+- 派发运行时（`main-sessions.test.ts`）：
   - 超时写入 `stop_requested = 2`，且不设 `stopRequested`；后台结果先于 `abort()` 写入 `processFeedback`。
   - 超时和手动停止都走失败路径结算（`store.fail` → `finishDeliveredExecution`），结算后 `background` 仍在。
   - 子 Agent idle 触发的重写之后，`background` 仍在；先入队的旧写入不会覆盖新结果。

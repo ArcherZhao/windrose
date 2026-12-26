@@ -245,7 +245,7 @@ V5 代码通过 `pnpm test` 全部 1,140 项（无跳过）和 `pnpm exec playwr
 - [协议协商测试](../src/tools/acp-dual.test.ts)验证正常的目录别名在两次进程启动前都经过校验，且会话请求使用相同的规范目录。
 - [会话目录回归测试](../src/server/assistant-session-workspace.test.ts)通过模拟 ACP 子进程记录实际工作目录及会话请求。覆盖派发和模型探测回退、列表握手与等待响应期间换向、主目录和附加目录换向、助理停用、链接切回和发送前复核。
 - [纠偏回归测试](../src/server/assistant-steer.test.ts)覆盖主目录与附加目录在任务执行中换向。核对工具收到的实际纠偏请求、原回执重放、拒绝后不自动排队及恢复目录后再次纠偏。
-- [适配器测试](../src/tools/adapter.test.ts)核对新建、恢复、加载、分叉与模型探测传给校验回调的目录，覆盖工具未声明附加目录能力的情况。模型探测从 `session/options` 转入 `session/new` 前再次校验，失败时不创建会话。
+- [适配器测试](../src/tools/adapter-sessions.test.ts)核对新建、恢复、加载、分叉与模型探测传给校验回调的目录，覆盖工具未声明附加目录能力的情况。模型探测从 `session/options` 转入 `session/new` 前再次校验，失败时不创建会话。
 - [数据库启动测试](../src/server/assistant-upgrade.test.ts)覆盖拒绝 V4 和中间版 V5 表、失败重试、原数据保留、新库启动及无助理表时首次建表。
 - [审稿浏览器测试](../scripts/browser/assistant-review.spec.ts)模拟残留的普通项目列表和模型目录，刷新后真实审稿请求仅携带默认工具 `alternate`，返回 201。原普通项目偏好保持不变。另测切换目标后旧浮层关闭、迟到响应无效。
 - [目录与身份](../src/server/assistant-workspace.ts)、[派发集成测试](../src/server/assistant-dispatch.test.ts)、[记忆隔离测试](../src/server/assistant-memory.test.ts)及[工作台测试](../scripts/browser/personal-assistant.spec.ts)已落地。[历史分叉测试](../src/server/assistant-fork.test.ts)覆盖来源校验及读取期间删除任务。首版没有目录重绑入口。

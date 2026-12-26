@@ -15,5 +15,5 @@
 }
 
 @media (pointer: coarse) {
-  .result-selection-toolbar button { min-height: 44px; }
+  .result-selection-toolbar button { min-height: var(--touch-target); }
 }

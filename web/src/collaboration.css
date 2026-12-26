@@ -110,7 +110,7 @@
 .collaboration-point:has(> [aria-current])::after { background: var(--accent); border-color: var(--accent); }
 .collaboration-icon { inline-size: 17px; block-size: 17px; display: inline-grid; place-content: center; flex: none; }
 .collaboration-icon > img, .collaboration-icon > span { width: 17px; height: 17px; font-size: 11px; }
-.collaboration-rail header button { min-width: 44px; min-height: 44px; }
+.collaboration-rail header button { min-width: var(--touch-target); min-height: var(--touch-target); }
 .collaboration-node[data-state="done"] small:first-of-type { color: var(--success); }
 .collaboration-branch .collaboration-icon { align-self: flex-start; margin-block-start: 3px; }
 .collaboration-branch-text small:empty { display: none; }
@@ -162,7 +162,7 @@
 .collaboration-draft small { display: block; font-size: var(--font-xs); color: var(--muted); }
 @media (pointer: coarse) {
   .collaboration-link, .collaboration-edge-source .collaboration-link,
-  .collaboration-sources summary { min-height: 44px; }
+  .collaboration-sources summary { min-height: var(--touch-target); }
 }
 @media (max-width: 480px) {
   .collaboration-branch { flex-wrap: wrap; gap: 6px; }

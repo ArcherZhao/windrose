@@ -29,7 +29,7 @@
 .task-drawer::backdrop { background: var(--scrim); }
 .task-drawer > aside { height: 100%; padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom); }
 .task-drawer .workspace-evidence { padding-block: max(14px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-bottom)); }
-.task-drawer .evidence-header button { min-height: 44px; }
+.task-drawer .evidence-header button { min-height: var(--touch-target); }
 .task-reading-actions {
   display: flex;
   flex-wrap: wrap;
@@ -47,7 +47,7 @@
 .task-workspace .workspace-scroll { overflow-anchor: none; }
 @media (max-width: 760px) {
   .task-workspace .conversation { padding: 14px 15px 22px; }
-  .task-reading-actions button { min-height: 44px; }
+  .task-reading-actions button { min-height: var(--touch-target); }
   .task-workspace .workspace-topbar-content { row-gap: 0; padding-bottom: 4px; }
   .task-workspace :is(input,textarea,[contenteditable=true]) { font-size: max(16px, 1em); }
 }
@@ -62,7 +62,7 @@
 }
 .task-workspace [data-body-missing] button {
   width: 100%;
-  min-height: 44px;
+  min-height: var(--touch-target);
   overflow-wrap: anywhere;
   font-size: var(--font-sm);
 }

@@ -222,7 +222,7 @@
     padding-inline-end: 24px;
     mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
   }
-  .memory-tabs > button.quiet { flex: none; min-height: 44px; }
+  .memory-tabs > button.quiet { flex: none; min-height: var(--touch-target); }
 }
 
 /* Theme colours for every field; the 32px floor is for single-line inputs only, so the

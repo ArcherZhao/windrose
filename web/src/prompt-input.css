@@ -157,7 +157,7 @@
 }
 
 @media (pointer: coarse) {
-  .composer-tool-option { min-height: 44px; }
+  .composer-tool-option { min-height: var(--touch-target); }
 }
 
 .windrose-prompt .composer-settings .model-picker {
@@ -295,8 +295,8 @@
 }
 
 @media (pointer: coarse) {
-  .windrose-prompt-menu [role="menuitem"] { min-height: 44px; }
-  .windrose-prompt .composer-attachment [data-slot="attachment-action"] { min-height: 44px; width: 44px; }
+  .windrose-prompt-menu [role="menuitem"] { min-height: var(--touch-target); }
+  .windrose-prompt .composer-attachment [data-slot="attachment-action"] { min-height: var(--touch-target); width: var(--touch-target); }
 }
 
 /* The dispatch toolbar and the editor read as one card: the toolbar is the
@@ -318,6 +318,20 @@
 .dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor:has(:focus:not([data-pointer-focus])) {
   border-top-color: var(--line);
 }
+/* The ring follows the whole card. Each part draws its own half, clipped at the seam. */
+.dispatch-form > .dispatch-targets { position: relative; }
+.dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor { box-shadow: none; }
+.dispatch-form:has(> .windrose-prompt.composer-editor [data-slot="input-group-control"]:focus-visible:not([data-pointer-focus])) >
+  :is(.dispatch-targets, .dispatch-targets + .windrose-prompt.composer-editor)::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 50%, transparent);
+  pointer-events: none;
+}
+.dispatch-form > .dispatch-targets::before { clip-path: inset(-3px -3px 0); }
+.dispatch-form > .dispatch-targets + .windrose-prompt.composer-editor::before { clip-path: inset(1px -3px -3px); }
 @media (max-width: 400px) {
   .dispatch-form > .dispatch-targets { padding-inline: 4px; }
 }

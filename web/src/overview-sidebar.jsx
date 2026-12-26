@@ -99,7 +99,7 @@ export function OverviewTaskNavigation({ workstations, snapshots, displaySnapsho
       <h2 className="sidebar-machine-heading">{workstation.name}</h2>
       {[...projects].map(([id, project]) => <section key={id} className="task-group">
         <ProjectGroupHeading as="h3"
-          newTask={onNewTask && (() => onNewTask(workstation.key, id, id === assistant?.id ? "assistant" : undefined))}>{project.name}
+          newTask={onNewTask && (() => onNewTask(workstation.key, id, id === assistant?.id ? "assistant" : undefined))}><span className="group-heading-name" title={project.name}>{project.name}</span>
           {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${workstation.name}的${project.name}新建任务`}
             onClick={() => onNewTask?.(workstation.key, id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
         </ProjectGroupHeading>

@@ -38,5 +38,5 @@ flowchart LR
 ## 验证入口
 
 - `pnpm test` 运行 Node 测试，覆盖调度、回执、旧库升级、ACP 和前端状态。
-- `pnpm run test:browser` 从 [`scripts/browser/`](../scripts/browser/) 发现工作区、派发、会话和 UI 用例。用例显式选择工作机测试环境，使用生产前端构建、临时数据库和受控执行器。
+- `pnpm run test:browser` 从 [`scripts/browser/`](../scripts/browser/) 发现工作区、派发、会话和 UI 用例。用例显式选择工作机测试环境，使用生产前端构建、临时数据库和受控执行器。前端每次运行只构建一次，用例按 CPU 核数的 70% 并行，因此不能共享端口、数据库或目录。
 - `pnpm run smoke:workstation` 使用真实本机工具，需要工作机已完成工具认证。

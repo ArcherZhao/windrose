@@ -160,7 +160,7 @@
   display: flex; align-items: center; gap: 6px; margin: 0; padding: 0;
   border: 0; background: none; color: var(--muted); font: inherit; font-size: var(--font-sm); font-weight: 600; cursor: default;
 }
-.pa-rail-toggle { cursor: pointer; }
+.pa-rail-toggle { justify-content: flex-start; cursor: pointer; }
 .pa-rail-section ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; }
 .pa-rail-section > p { margin: 0; font-size: var(--font-sm); }
 .pa-rail-item { display: grid; gap: 6px; border-radius: var(--radius-md); }
@@ -209,6 +209,10 @@
 .pa-links .pa-link { justify-self: end; }
 .pa-add-existing, .pa-deleted-check { display: grid; gap: 6px; font-size: var(--font-sm); }
 .pa-deleted-check small { color: var(--muted); }
+.pa-deleted-check input {
+  min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--panel); color: var(--text);
+}
 
 @media (max-width: 960px) {
   .pa-shell { grid-template-columns: minmax(0, 1fr); }
@@ -219,10 +223,10 @@
     transform: translateX(105%); transition: transform .18s ease; visibility: hidden;
   }
   .pa-rail.is-open { transform: none; visibility: visible; }
-  .pa-rail-close { display: inline-grid; justify-self: end; min-width: 44px; min-height: 44px; place-items: center; }
+  .pa-rail-close { display: inline-grid; justify-self: end; min-width: var(--touch-target); min-height: var(--touch-target); place-items: center; }
   .pa-scrim { display: block; position: fixed; inset: 0; z-index: 39; background: var(--scrim); }
   .pa-rail-row { min-height: 44px; }
-  .pa-send { width: 44px; height: 44px; }
+  .pa-send { width: var(--touch-target); height: var(--touch-target); }
   .pa-message-actions { opacity: 1; }
 }
 
@@ -232,3 +236,18 @@
 .pa-receipt ul { margin: 0; padding-left: 18px; }
 .pa-receipt a { overflow-wrap: anywhere; }
 .pa-receipt .pa-receipt-close { position: absolute; top: 6px; right: 6px; padding: 2px; min-height: 0; border: 0; background: transparent; }
+
+@media (pointer: coarse) {
+  .pa-link, .pa-links li > a, .pa-attention-item > a {
+    display: inline-flex; align-items: center; justify-self: start; min-width: var(--touch-target); min-height: var(--touch-target);
+  }
+  .pa-message-actions .pa-link { justify-content: center; }
+  /* The narrow rail is portaled out of the workspace, so it does not inherit workspace button sizes. */
+  :is(.pa-shell, .pa-rail) :is(.tool-primary, .quiet, button[type="submit"], .pa-danger button), .pa-choices button,
+  .pa-deleted-check input, .pa-rail-toggle, .pa-check, .pa-scope, .pa-scope select { min-height: var(--touch-target); }
+  .pa-links li { align-items: center; }
+  .pa-more summary, .pa-danger summary { padding-block: 11px; }
+  .pa-chip button { min-width: var(--touch-target); min-height: var(--touch-target); }
+  .pa-receipt { padding-right: 48px; }
+  .pa-receipt .pa-receipt-close { min-width: var(--touch-target); min-height: var(--touch-target); }
+}

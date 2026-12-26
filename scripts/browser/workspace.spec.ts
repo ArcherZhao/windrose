@@ -112,7 +112,7 @@ async function expectPickerLayout(group: Locator, width: number) {
   expect(layout.pageOverflow).toBe(false);
   if (width <= 390) {
     expect(layout).toMatchObject({ rows: 1, overflow: true, horizontalScroll: "auto" });
-    expect(layout.shortestButton).toBeGreaterThanOrEqual(44);
+    expect(layout.shortestButton).toBeGreaterThanOrEqual(38);
     await group.evaluate(strip => { strip.scrollLeft = strip.scrollWidth; });
     await expect.poll(() => group.evaluate(strip => strip.scrollLeft)).toBeGreaterThan(0);
   } else {

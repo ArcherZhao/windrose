@@ -71,7 +71,7 @@
 
 ## 验收
 
-自动化测试覆盖于 `src/server/local-approval.test.ts` 和 `src/server/main.test.ts`（「本机审批」）：
+自动化测试覆盖于 `src/server/local-approval.test.ts` 和 `src/server/main-sessions.test.ts`（「本机审批」）：
 
 - 开关关闭时，bootstrap 不含 `localApprovalUnlock`，授权接口返回 404。
 - 未授权时，请求保持等待，页面只看到摘要；没有令牌的回环请求无法批准。

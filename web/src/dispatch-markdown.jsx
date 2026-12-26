@@ -66,6 +66,14 @@ const components = {
     : alt ?? null,
 };
 
+const translations = {
+  copyCode: "复制代码", copied: "已复制", downloadFile: "下载文件",
+  copyTable: "复制表格", copyTableAsMarkdown: "复制为 Markdown", copyTableAsCsv: "复制为 CSV", copyTableAsTsv: "复制为 TSV",
+  downloadTable: "下载表格", downloadTableAsCsv: "下载为 CSV", downloadTableAsMarkdown: "下载为 Markdown",
+  viewFullscreen: "全屏查看", exitFullscreen: "退出全屏", close: "关闭",
+  openExternalLink: "打开外部链接？", externalLinkWarning: "即将访问外部网站。", copyLink: "复制链接", openLink: "打开链接",
+};
+
 const SourceBlocks = createContext(null);
 
 // Streaming Streamdown parses blocks independently and may append repaired
@@ -102,6 +110,6 @@ export default function DispatchMarkdown({ text, streaming }) {
   }, [text, streaming]);
   return <SourceBlocks.Provider value={sourceBlocks}>
     <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming}
-      BlockComponent={ReadingBlock} components={components} rehypePlugins={plugins} skipHtml>{text}</Streamdown>
+      BlockComponent={ReadingBlock} components={components} rehypePlugins={plugins} translations={translations} skipHtml>{text}</Streamdown>
   </SourceBlocks.Provider>;
 }

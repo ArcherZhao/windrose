@@ -416,14 +416,14 @@ test("绑定的工作机 UUID 变化，待确认请求停止重放", async ({ pa
 });
 
 const touchMemoryTest = test.extend({ hasTouch: true });
-touchMemoryTest("手机触屏记忆中心栏目按钮不低于 44px，摘录正文框保持多行高度", async ({ page, workstation }) => {
+touchMemoryTest("手机触屏记忆中心栏目按钮不低于 38px，摘录正文框保持多行高度", async ({ page, workstation }) => {
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`${workstation.origin}/?memory`);
   const tabs = page.getByRole("navigation", { name: "记忆中心栏目" }).getByRole("button");
   await expect(tabs.first()).toBeVisible();
   const heights = await tabs.evaluateAll(buttons => buttons.map(button => button.getBoundingClientRect().height));
   expect(heights.length).toBeGreaterThan(0);
-  for (const height of heights) expect(height).toBeGreaterThanOrEqual(44);
+  for (const height of heights) expect(height).toBeGreaterThanOrEqual(38);
   await tabs.filter({ hasText: "显式摘录" }).tap();
   await page.getByRole("combobox", { name: "摘录来源" }).selectOption("manual");
   const body = page.getByRole("textbox", { name: "摘录正文" });
