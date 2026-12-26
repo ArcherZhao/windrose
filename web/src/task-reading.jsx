@@ -179,6 +179,7 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
   function preserve() {
     const viewport = workspaceScroll.current;
     if (!viewport || applied.current?.visit !== visit || scrolledTaskId.current !== taskId) return;
+    settleReviews.current?.();
     const feedback = focusedFeedbackTarget(viewport);
     if (!feedback && viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 48) return;
     // A short live placeholder may be at the tail while a request holds focus.
@@ -193,6 +194,8 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
   const current = useRef(null);
   // Records inline review heights as already accounted for by an anchor correction.
   const rebaselineReviews = useRef(null);
+  // Applies review growth that its size observer has not delivered yet.
+  const settleReviews = useRef(null);
   const route = useRef(location.href);
   const { saved, layer, missing, remembered, selectedId } =
     readingTarget(visit, scope, selectedAnchor, results, task, assignmentsById, fallback);
@@ -368,6 +371,9 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     // changes height. All fragments in the same commit share one snapshot.
     function beforeMarkdown() {
       if (applied.current?.visit !== visit || readingAnchor.current) return;
+      // The review may have grown earlier in this frame. Any position measured before
+      // settling that growth would move the text or control in use.
+      settleReviews.current();
       const feedback = focusedFeedbackTarget(viewport);
       if (feedback) setFollowingVisit(null);
       readingAnchor.current = { ...(feedback ?? snapshot(viewport)), taskId, visit };
@@ -378,18 +384,18 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     // Created before the anchor observer, so that one then measures no offset; a
     // correction of the anchor (here or on navigation) re-baselines the heights it already accounted for.
     const reviewHeights = new Map();
-    const reviews = new ResizeObserver(entries => {
+    settleReviews.current = () => {
       const top = viewport.getBoundingClientRect().top;
       let shift = 0;
-      for (const { target } of entries) {
+      for (const [target, before] of reviewHeights) {
         const rect = target.getBoundingClientRect();
-        const before = reviewHeights.get(target);
         reviewHeights.set(target, rect.height);
         if (before === undefined) continue;
         if (rect.bottom - (rect.height - before) <= top) shift += rect.height - before;
       }
       if (shift && applied.current?.visit === visit) viewport.scrollTop += shift;
-    });
+    };
+    const reviews = new ResizeObserver(() => settleReviews.current?.());
     const watch = element => {
       if (reviewHeights.has(element)) return;
       reviewHeights.set(element, undefined);
@@ -441,6 +447,7 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
       observer.disconnect();
       reviews.disconnect();
       rebaselineReviews.current = null;
+      settleReviews.current = null;
       bodyChanges.disconnect();
       viewport.removeEventListener("windrose:before-markdown", beforeMarkdown);
       events.forEach(name => workspace.removeEventListener(name, cancel, true));

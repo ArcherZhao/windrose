@@ -363,7 +363,54 @@ test("被审轮次上方的审稿持续输出时，正文位置不跳动", async
   done = true;
   await events.push(buildSnapshot());
   await expect(viewport).toContainText("审稿完成");
-  await expect.poll(async () => Math.abs((await offset()) - before)).toBeLessThan(1);
+  // Two corrections have each been rounded to a whole scroll pixel by now.
+  await expect.poll(async () => Math.abs((await offset()) - before)).toBeLessThan(2);
+});
+
+for (const focused of [false, true]) test(`审稿增高后立即更新正文，${focused ? "正在操作的子 Agent " : "阅读位置"}不跳动`, async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 review-growth");
+  const url = `${origin}/api/tasks/${taskId}`;
+  const detail = await (await request.get(url)).json();
+  const base = detail.assignments[0];
+  const a1 = { ...base, sessionId: "one", conversationKey: "one", canResume: true };
+  const review = { ...base, assignmentId: randomUUID(), turn: 2, sessionId: "rev", conversationKey: "rev",
+    result: { ...base.result, resultId: randomUUID(), text: "审稿结论\n\n".repeat(60) },
+    review: { sourceAssignmentId: a1.assignmentId, sourceResultId: a1.result.resultId } };
+  const a2 = { ...base, assignmentId: randomUUID(), turn: 3, sessionId: "one", conversationKey: "one", canResume: true,
+    result: { ...base.result, resultId: randomUUID(), text: "第二轮正文\n\n".repeat(60) },
+    processFeedback: { hasProcess: false, subagents: [{ childKey: "child", title: "子任务", state: "idle", generation: 1, text: "子任务输出" }] } };
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [a1, review, a2] } }));
+  await page.setViewportSize({ width: 1000, height: 700 });
+  await page.goto(`${origin}/?task=${taskId}#assignment-${a2.assignmentId}`);
+  const viewport = page.getByRole("region", { name: "任务内容" });
+  await expect(viewport.locator("article[data-inline-review]")).toContainText("审稿结论");
+  await viewport.getByText(/^子 Agent · /).click();
+  const branch = viewport.locator(".subagent-branch");
+  await expect(branch).toBeVisible();
+  await viewport.dispatchEvent("wheel");
+  // Two frames let the size observer record the current review height.
+  const moved = await viewport.evaluate(async (element, focus) => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const target = element.querySelector<HTMLElement>(".subagent-branch")!;
+    const inline = element.querySelector<HTMLElement>("article[data-inline-review]")!;
+    const offset = () => target.getBoundingClientRect().top - element.getBoundingClientRect().top;
+    element.scrollTop += offset() - 100;
+    if (focus) target.focus({ preventScroll: true });
+    else (document.activeElement as HTMLElement | null)?.blur();
+    await frame();
+    await frame();
+    const before = offset();
+    const above = inline.getBoundingClientRect().bottom <= element.getBoundingClientRect().top;
+    inline.style.paddingBottom = "200px"; // Small enough to keep the target in view.
+    element.dispatchEvent(new Event("windrose:before-markdown"));
+    target.append(document.createElement("span"));
+    await frame();
+    await frame();
+    return { above, focused: document.activeElement === target, distance: Math.abs(offset() - before) };
+  }, focused);
+  expect(moved).toMatchObject({ above: true, focused });
+  expect(moved.distance).toBeLessThan(2);
 });
 
 test("点协作图中的会话或审稿节点同步发送目标，点来源链接不改", async ({ page, request, workstation }) => {
