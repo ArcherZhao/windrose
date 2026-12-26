@@ -954,23 +954,33 @@ export function Workspace() {
     </main>
     <main className="workspace target-picker-page" hidden={!showPicker}>
       <header className="workspace-topbar">
-        <a href={overviewLink} className="quiet" onClick={event => followLink(event, openOverview)}>
+        <a href={overviewLink} className="quiet overview-back" onClick={event => followLink(event, openOverview)}>
           <ChevronLeft size={14} aria-hidden="true" />总览
         </a>
         <button type="button" className="sidebar-toggle quiet" aria-label="任务列表" aria-controls="task-sidebar"
           aria-expanded={sidebarOpen} onClick={() => toggleSidebar(setSidebarOpen)}>
           <PanelLeft size={14} aria-hidden="true" />任务
         </button>
-        <h1 className="workspace-title">新任务</h1></header>
+        <div className="workspace-heading">
+          <p className="workspace-project">选择工作机</p>
+          <h1 className="workspace-title">新任务</h1>
+        </div>
+      </header>
       <div className="workspace-scroll">
         <div className="conversation">
-          <section className="target-picker">
-            <WorkstationPicker entries={selectableWorkstations} value="" onChange={key => openNewTask(
-              workstations.find(item => item.key === key), { content: { instruction: chooserInstruction }, fromChooser: true })} />
-            <label>任务指令
-              <textarea value={chooserInstruction} maxLength={instructionLimit}
-                onChange={event => setChooserInstruction(event.target.value)} placeholder="可先输入，再选择工作机。" />
-            </label>
+          <section className="new-task-stage">
+            <header className="new-task-hero">
+              <h2>要派发什么任务？</h2>
+              <p className="muted">选择工作机后，再确认项目和工具。指令可以先写，会一起带过去。</p>
+            </header>
+            <div className="target-picker">
+              <WorkstationPicker entries={selectableWorkstations} value="" onChange={key => openNewTask(
+                workstations.find(item => item.key === key), { content: { instruction: chooserInstruction }, fromChooser: true })} />
+              <label><span className="sr-only">任务指令</span>
+                <textarea value={chooserInstruction} maxLength={instructionLimit}
+                  onChange={event => setChooserInstruction(event.target.value)} placeholder="可先输入，再选择工作机。" />
+              </label>
+            </div>
             {importFiles?.length > 0 && <p className="muted">选择工作机和项目后预览导入内容。</p>}
             {directory?.message && <p className="muted" role="status">{directory.message}</p>}
           </section>

@@ -258,7 +258,8 @@
 }
 
 @media (pointer: coarse) {
-  .workspace-overview button { min-height: 44px; }
+  .workspace-overview button, .overview-search-field input, .overview-search-filters label { min-height: var(--touch-target); }
+  .overview-search-filters select { min-height: calc(var(--touch-target) - 2px); }
 }
 
 .overview-archive-machine {

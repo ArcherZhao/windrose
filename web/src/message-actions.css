@@ -41,15 +41,22 @@
 @media (pointer: coarse) {
   .reply-toolbar { gap: 1px; }
 
+  .reply-action { min-inline-size: var(--touch-target); min-block-size: var(--touch-target); }
+
   .reply-toolbar .reply-action {
-    inline-size: 44px;
+    inline-size: var(--touch-target);
     min-inline-size: 32px;
-    block-size: 44px;
-    min-block-size: 44px;
+    block-size: var(--touch-target);
+    min-block-size: var(--touch-target);
   }
 
   @container (inline-size >= 330px) {
-    .reply-toolbar .reply-action-text { inline-size: auto; }
+    .reply-toolbar .reply-action-text { inline-size: auto; padding-inline: 4px; }
+  }
+
+  /* Narrower rows trade width for keeping every action on one line. */
+  @container (inline-size >= 350px) {
+    .reply-toolbar .reply-action { min-inline-size: var(--touch-target); }
   }
 }
 

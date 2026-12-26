@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { expect, type Page } from "@playwright/test";
+import { expect, type Locator, type Page } from "@playwright/test";
 import { projectId, toolId, test } from "./fixtures.ts";
 import { addRound, chooseSessionMode, createDeliveredTask, input, mockTaskEvents, openPendingNotice, readTaskSnapshot, send, submit } from "./helpers.ts";
 
@@ -40,6 +40,9 @@ function installTestLaunchQueue(page: Page) {
   });
 }
 
+// The ring spans the toolbar and the editor, so it is drawn by a pseudo-element on each.
+const composerRing = (editor: Locator) => editor.evaluate(element => getComputedStyle(element, "::before").boxShadow);
+
 test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ page, workstation }) => {
   const { origin } = workstation;
   await page.goto(`${origin}/?new`);
@@ -48,13 +51,13 @@ test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ pa
   await instruction.click();
   await expect(instruction).toBeFocused();
   await instruction.pressSequentially("test");
-  await expect(editor).toHaveCSS("box-shadow", "none");
+  await expect.poll(() => composerRing(editor)).toBe("none");
   await page.keyboard.press("Tab");
   await page.keyboard.press("Shift+Tab");
   await expect(instruction).toBeFocused();
-  await expect(editor).not.toHaveCSS("box-shadow", "none");
+  await expect.poll(() => composerRing(editor)).not.toBe("none");
   await instruction.click();
-  await expect(editor).toHaveCSS("box-shadow", "none");
+  await expect.poll(() => composerRing(editor)).toBe("none");
 
   await page.goto(origin);
   const search = page.getByRole("searchbox", { name: "搜索任务、指令或结果", exact: true });
@@ -68,7 +71,7 @@ test("鼠标点击隐藏焦点轮廓，键盘切换焦点时显示", async ({ pa
 
   await page.getByRole("complementary", { name: "任务侧栏" }).getByRole("link", { name: "新任务", exact: true }).click();
   await expect(instruction).toBeFocused();
-  await expect(editor).toHaveCSS("box-shadow", "none");
+  await expect.poll(() => composerRing(editor)).toBe("none");
 });
 
 test("打字、回车或程序移交焦点后不显示焦点轮廓", async ({ page, request, workstation }) => {
@@ -92,7 +95,7 @@ test("打字、回车或程序移交焦点后不显示焦点轮廓", async ({ pa
     active.focus();
   });
   await expect(instruction).toBeFocused();
-  await expect(editor).toHaveCSS("box-shadow", "none");
+  await expect.poll(() => composerRing(editor)).toBe("none");
 
   // Saving the title with Enter returns focus to the title button without a ring.
   const titleButton = page.locator(".task-title-button");
@@ -662,7 +665,7 @@ test("iOS 主屏幕模式为页头和抽屉留出顶部空间", async ({ page, r
   await page.reload();
   await expect(shell).toHaveCSS("padding-top", "24px");
   const menu = page.getByRole("button", { name: "工作台菜单" });
-  await expect(menu).toHaveCSS("min-height", "44px");
+  await expect(menu).toHaveCSS("min-height", "38px");
   await menu.click();
   await expect(page.getByRole("complementary", { name: "任务侧栏" })).toHaveCSS("top", "24px");
 
@@ -677,14 +680,14 @@ test("iOS 主屏幕模式为页头和抽屉留出顶部空间", async ({ page, r
     return color;
   });
   await expect(header).toHaveCSS("background-color", surface);
-  await expect(header.getByRole("link", { name: /总览/ })).toHaveCSS("min-height", "44px");
+  await expect(header.getByRole("link", { name: /总览/ })).toHaveCSS("min-height", "38px");
   const scroller = page.locator(".task-workspace .workspace-scroll");
   await expect.poll(() => scroller.evaluate(view => view.scrollHeight - view.clientHeight)).toBeGreaterThan(0);
   await scroller.evaluate(view => { view.scrollTop = view.scrollHeight; });
   expect((await header.boundingBox())?.y).toBe(24);
 
   const notification = header.locator("summary");
-  await expect(notification).toHaveCSS("min-height", "44px");
+  await expect(notification).toHaveCSS("min-height", "38px");
   await notification.click();
   await expect(header.locator("details")).toHaveAttribute("open", "");
 });
@@ -1148,9 +1151,9 @@ for (const width of [320, 390, 768, 1280]) {
     expect(toolbar).toMatchObject({ fits: true, aligned: true });
     expect(toolbar.rows).toBe(toolbar.panelWidth > 350 ? 1 : 2);
     expect(toolbar.height).toBeLessThanOrEqual(toolbar.panelWidth > 350 ? 57 : 106);
-    expect(toolbar.shortest).toBeGreaterThanOrEqual(width <= 390 ? 44 : 34);
+    expect(toolbar.shortest).toBeGreaterThanOrEqual(width <= 390 ? 38 : 34);
     const toolPicker = page.getByRole("group", { name: "派发工具栏" }).getByRole("combobox", { name: "执行工具", exact: true });
-    const toolPickerSize = width <= 390 ? 44 : 34;
+    const toolPickerSize = width <= 390 ? 38 : 34;
     await expect(toolPicker).toHaveCSS("width", `${toolPickerSize}px`);
     await expect(toolPicker).toHaveCSS("height", `${toolPickerSize}px`);
     await expect(page.locator(".composer-tool-initial")).toBeVisible();
@@ -1272,7 +1275,7 @@ for (const width of [320, 390, 768, 1280]) {
       const configuredToolbar = await measureToolbar();
       expect(configuredToolbar).toMatchObject({ rows: 2, fits: true, aligned: true });
       expect(configuredToolbar.height).toBeLessThanOrEqual(106);
-      expect(configuredToolbar.shortest).toBeGreaterThanOrEqual(44);
+      expect(configuredToolbar.shortest).toBeGreaterThanOrEqual(38);
       await expect(model).toHaveText(/H ·\s*测试模型/);
       await expect(model).toHaveAccessibleName("模型与推理 · 推理 高 · 测试模型 · 快速模式 开启");
       await page.setViewportSize({ width: 1280, height: 800 });
@@ -1302,8 +1305,8 @@ for (const width of [320, 390, 768, 1280]) {
         const projectBounds = (await project.boundingBox())!;
         const toolBounds = (await tool.boundingBox())!;
         const editorBounds = (await instruction.boundingBox())!;
-        expect(toolBounds.width).toBe(44);
-        expect(toolBounds.height).toBe(44);
+        expect(toolBounds.width).toBe(38);
+        expect(toolBounds.height).toBe(38);
         expect(projectBounds.y + projectBounds.height / 2).toBeCloseTo(toolBounds.y + toolBounds.height / 2);
         expect(projectBounds.x + projectBounds.width).toBeLessThan(toolBounds.x);
         expect(toolBounds.x + toolBounds.width).toBeLessThan(editorBounds.x + editorBounds.width);

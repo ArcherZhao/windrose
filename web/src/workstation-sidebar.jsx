@@ -253,7 +253,7 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
             <ProjectGroupHeading newTask={() => onNewTask(id, id === assistant?.id ? "assistant" : undefined)}
               manage={onManageProjects && id !== assistant?.id ? () => onManageProjects(id) : undefined}
               organize={onOrganizeProject && organizeProjectIds.includes(id) ? () => onOrganizeProject(id) : undefined}>
-              {projectNames.get(id) ?? id} <small>· {targetLabel}</small>
+              <span className="group-heading-name" title={projectNames.get(id) ?? id}>{projectNames.get(id) ?? id}</span> <small>· {targetLabel}</small>
               {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${projectNames.get(id) ?? id}新建任务`}
                 onClick={() => onNewTask(id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
             </ProjectGroupHeading>

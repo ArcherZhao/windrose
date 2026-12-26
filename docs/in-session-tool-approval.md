@@ -15,7 +15,7 @@
 | 额外沙箱权限、单独的网络或文件审批、表单输入、登录、浏览器接管 | 保留现有行为。先收集真实请求，再决定能否在页面支持。 |
 | 旧派发状态为「待核对」 | 继续使用现有核对流程，保留原有会话占用规则。 |
 
-仅对已登记且验证过的工具启用，并核对本轮握手的 `agentInfo.name` 和 `version` 分别为 `@agentclientprotocol/codex-acp` 和 `2.16.1`。命令和工作目录取自 `toolCall.rawInput`，展示适配器上报的完整命令文本（`2.16.1` 保留完整执行命令与外层 shell 包装，一次请求可能包含多条命令）。要求命令和目录齐全，唯一的单次批准选项的 ID 和 kind 均为 `allow_once`。使用 SDK 自定义请求解析器保留原始字段。含非空 `toolCall.content`、`url`、`additionalPermissions` 或未知授权字段的请求走现有回绝流程。部分网络审批通过 `content` 描述网络范围。 [锁定版本命令投影](https://github.com/agentclientprotocol/codex-acp/blob/v2.16.1/src/tool-calls/reporters/CommandReporter.ts)
+仅对已登记且验证过的工具启用，并核对本轮握手的 `agentInfo.name` 和 `version` 分别为 `@agentclientprotocol/codex-acp` 和 `2.18.0`。命令和工作目录取自 `toolCall.rawInput`，展示适配器上报的完整命令文本（`2.18.0` 的 `rawInput.command` 保留完整执行命令与外层 shell 包装，只有标题去掉包装；一次请求可能包含多条命令）。要求命令和目录齐全，唯一的单次批准选项的 ID 和 kind 均为 `allow_once`。使用 SDK 自定义请求解析器保留原始字段。含非空 `toolCall.content`、`url`、`additionalPermissions` 或未知授权字段的请求走现有回绝流程。部分网络审批通过 `content` 描述网络范围。 [锁定版本命令投影](https://github.com/agentclientprotocol/codex-acp/blob/v2.18.0/src/tool-calls/reporters/CommandReporter.ts)
 
 ## 实现
 

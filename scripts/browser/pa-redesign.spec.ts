@@ -114,8 +114,9 @@ test("PA 单一对话：无模式选择、上下文延续、草稿内联、右�
     const standing = await (await page.request.get(url + "/api/pa/events")).json();
     expect(standing.standing).toMatchObject({ projectIds: ["@windrose-assistant", "one"], configured: true });
 
-    const phone = await page.context().newPage();
-    await phone.setViewportSize({ width: 390, height: 844 });
+    const phoneContext = await page.context().browser()!.newContext({ hasTouch: true, viewport: { width: 390, height: 844 } });
+    const phone = await phoneContext.newPage();
+    phone.on("pageerror", error => errors.push(error.message));
     await phone.goto(url + "/?pa");
     const phoneRail = phone.getByRole("complementary", { name: "跟进" });
     await expect(phone.getByLabel("发给 PA 的消息")).toBeVisible();
@@ -125,7 +126,50 @@ test("PA 单一对话：无模式选择、上下文延续、草稿内联、右�
     await expect(phoneRail).toBeVisible();
     await expect(phoneRail.getByRole("button", { name: /生成行程表/ })).toBeInViewport({ ratio: 1 });
     await phone.screenshot({ path: testInfo.outputPath("pa-mobile-rail.png") });
-    await phone.close();
+
+    // Fill every rail section around the real mandate, then check each control on a touch screen.
+    await phone.route("**/api/pa/events*", async route => {
+      const response = await route.fetch();
+      const data = await response.json();
+      const mandate = data.mandates[0];
+      const link = mandate.links[0];
+      const item = { mandateId: mandate.id, taskId: link.taskId, assignmentId: link.assignmentId, reason: "needs_check" };
+      await route.fulfill({ response, json: { ...data, followUp: true,
+        mandates: [{ ...mandate, id: "ended", title: "已取消的委托", status: "cancelled", links: [] }, ...data.mandates],
+        attention: [{ ...item, id: "attention-1" }, { ...item, id: "attention-2" }],
+        organizeProposals: [{ id: "organize-1", version: "v1", kind: "merge", status: "pending", projectId: "one", reason: "两个任务目标相同。",
+          source: { taskId: link.taskId, title: "一个标题很长、需要在窄屏右栏里换行显示的来源任务" }, target: { taskId: link.taskId, title: "目标任务" } }],
+        deletedPaChecks: [{ taskId: "old", assignmentId: "past", canRequestStop: true }] } });
+    });
+    await phone.reload();
+    const openRail = () => phone.getByRole("region", { name: "个人助理对话" }).getByRole("button", { name: /^跟进/ }).tap();
+    const expectTouchControls = async (name: string) => {
+      const problems = await phone.locator(".pa-shell, .pa-rail").evaluateAll(roots => roots.flatMap(root =>
+        [...root.querySelectorAll("button, summary, select, textarea, a, .pa-check, input:not([type=checkbox])")]
+          .filter(element => element.checkVisibility({ visibilityProperty: true }))
+          .map(element => ({ label: element.getAttribute("aria-label") || element.textContent, box: element.getBoundingClientRect() }))
+          .filter(({ box }) => box.width < 38 || box.height < 38 || box.left < 0 || box.right > innerWidth)
+          .map(({ label, box }) => `${label} ${box.width}×${box.height} @${box.left}-${box.right}`)));
+      expect(problems, name).toEqual([]);
+    };
+    await openRail();
+    await phoneRail.getByRole("button", { name: /^已结束/ }).tap();
+    await expect(phoneRail.getByText("已取消的委托")).toBeVisible();
+    await expect(phoneRail.getByRole("button", { name: "请求停止旧执行" })).toBeVisible();
+    await expect(phoneRail).toHaveCSS("transform", "none");
+    await expectTouchControls("右栏");
+    await phone.screenshot({ path: testInfo.outputPath("pa-mobile-rail-full.png") });
+    await phoneRail.getByRole("region", { name: "在跟进" }).getByRole("button").first().tap();
+    await expect(phoneRail).toBeHidden();
+    await expectTouchControls("委托对话");
+    await phone.screenshot({ path: testInfo.outputPath("pa-mobile-focus.png") });
+    await openRail();
+    await expect(phoneRail.getByText("撤回授权并清除正文")).toBeVisible();
+    await expect(phoneRail).toHaveCSS("transform", "none");
+    await expectTouchControls("委托详情");
+    await phoneRail.getByRole("button", { name: "取消委托" }).scrollIntoViewIfNeeded();
+    await phone.screenshot({ path: testInfo.outputPath("pa-mobile-detail.png") });
+    await phoneContext.close();
     expect(errors).toEqual([]);
   } finally {
     await page.close();
