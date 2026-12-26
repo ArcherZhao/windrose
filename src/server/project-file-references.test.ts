@@ -174,6 +174,55 @@ test("项目文件补全用真实路径拼写派发结构化引用", async t => 
   }
 });
 
+test("以 / 或 ~/ 开头时补全项目外文件，返回规范化的绝对路径", { skip: process.platform === "win32" }, async t => {
+  const { config, project } = await fixture(t);
+  const outside = join(dirname(project), "外部 资料");
+  await mkdir(join(outside, "dist"), { recursive: true });
+  await writeFile(join(outside, "报告 1.pdf"), "pdf");
+  await writeFile(join(outside, "dist", "a.txt"), "text");
+  await symlink(outside, join(dirname(project), "link"));
+  await symlink("loop", join(dirname(project), "loop"));
+  const home = process.env.HOME;
+  process.env.HOME = dirname(project);
+  t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
+  const service = await serve(config);
+  try {
+    const listed = [{ path: join(outside, "报告 1.pdf"), kind: "file" }, { path: join(outside, "dist"), kind: "directory" }];
+    const sorted = (entries: { path: string }[]) => entries.toSorted((a, b) => a.path < b.path ? -1 : 1);
+    for (const query of [`${outside}/`, "~/外部 资料/", "~/link/"]) {
+      assert.deepEqual(sorted((await lookupFiles(service, query)).entries), sorted(listed), query);
+    }
+    assert.deepEqual((await lookupFiles(service, "~/外部 资料/报告")).entries, [listed[0]]);
+    assert.deepEqual((await lookupFiles(service, `${outside}/dist/a.txt`)).entries, [{ path: join(outside, "dist", "a.txt"), kind: "file" }]);
+    assert.deepEqual((await lookupFiles(service, "~/link")).entries, [{ path: outside, kind: "directory" }]);
+    for (const query of ["~/missing/", "~/loop", "~/外部 资料/报告 1.pdf/", `~/${"a".repeat(300)}`, "a".repeat(300)]) {
+      assert.deepEqual((await lookupFiles(service, query)).entries, [], query);
+    }
+  } finally {
+    await service.close();
+  }
+});
+
+test("项目外目录的隐藏项不挤掉普通目录，输入点号时优先列出隐藏项", { skip: process.platform === "win32" }, async t => {
+  const { config, project } = await fixture(t);
+  const outside = join(dirname(project), "home");
+  await mkdir(join(outside, "Documents"), { recursive: true });
+  await writeFile(join(outside, "a.note"), "");
+  await Promise.all(Array.from({ length: 35 }, (_, index) => writeFile(join(outside, `.n${index}`), "")));
+  const service = await serve(config);
+  try {
+    const names = async (query: string) => (await lookupFiles(service, `${outside}/${query}`)).entries.map(entry => entry.path.slice(outside.length + 1));
+    const listed = await names("");
+    assert.equal(listed.length, 30);
+    assert.deepEqual(listed.slice(0, 2), ["a.note", "Documents"]);
+    const hidden = await names(".n");
+    assert.equal(hidden.length, 30);
+    assert.ok(hidden.every(name => name.startsWith(".")));
+  } finally {
+    await service.close();
+  }
+});
+
 test("候选过滤盘符形根路径并保留 POSIX 子目录中的冒号文件名", { skip: process.platform === "win32" }, async t => {
   const { config, project } = await fixture(t);
   await writeFile(join(project, "a:notes.md"), "root\n");

@@ -48,7 +48,7 @@ import { readProviderStatus, type StatusSection } from "../tools/status-provider
 import type { ApprovalDecision } from "../tools/approval.ts";
 import { validateElicitationContent, type ElicitationDecision } from "../tools/elicitation.ts";
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
-import { completeProjectFiles } from "./project-files.ts";
+import { completeProjectFiles, completeWorkstationFiles, isWorkstationFileQuery } from "./project-files.ts";
 import { projectDirectoriesKey, projectDirectoryBinding, projectDirectorySettings, projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
 import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
@@ -1754,6 +1754,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
       requireTrustedRead(request);
       reply.header("Cache-Control", "no-store");
       const project = projects.requireActive(request.params.id);
+      const query = request.query.q ?? "";
+      const outsideProject = isWorkstationFileQuery(query);
+      if (outsideProject && !canManageProjects(request)) {
+        throw new RequestError(403, "此入口未启用项目管理，不能浏览项目外的文件", "PROJECT_MANAGEMENT_DISABLED");
+      }
       const controller = new AbortController();
       const cancel = () => controller.abort();
       reply.raw.once("close", cancel);
@@ -1761,7 +1766,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
         const { root, fileReferenceBinding } = identifyFileReferenceDirectory(project.cwd, store.memoryIdentity().workstationUuid,
           project.id);
         try {
-          return { ...await completeProjectFiles(root, request.query.q ?? "", controller.signal), fileReferenceBinding };
+          const candidates = outsideProject ? await completeWorkstationFiles(query, controller.signal)
+            : await completeProjectFiles(root, query, controller.signal);
+          return { ...candidates, fileReferenceBinding };
         } finally {
           if (!controller.signal.aborted) {
             const current = identifyFileReferenceDirectory(projectForFileReferences(project.id, fileReferenceBinding).cwd,

@@ -1248,7 +1248,7 @@ for (const width of [320, 390, 768, 1280]) {
     await expect(options).toBeFocused();
 
     const add = page.getByRole("button", { name: "添加输入", exact: true });
-    const reference = page.getByRole("menuitem", { name: "引用项目文件", exact: true });
+    const reference = page.getByRole("menuitem", { name: "引用文件", exact: true });
     await add.focus();
     await add.press("Enter");
     await expect(reference).toBeVisible();
@@ -1260,9 +1260,9 @@ for (const width of [320, 390, 768, 1280]) {
 
     await add.click();
     await reference.click();
-    const candidates = page.getByRole("listbox", { name: "项目文件候选" });
+    const candidates = page.getByRole("listbox", { name: "文件候选" });
     try {
-      await expect(page.getByText("正在读取项目文件…", { exact: true })).toBeVisible();
+      await expect(page.getByText("正在读取文件…", { exact: true })).toBeVisible();
       await stable();
     } finally {
       pendingFiles.resolve();

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, type Page } from "@playwright/test";
 import { composerSettingsMediaType, instructionPartLimit, instructionPartsMediaType, projectFileReferenceLimit } from "../../src/instruction-parts.ts";
@@ -103,12 +104,50 @@ test("限制不同引用文件的数量，允许重复引用和替换选区内�
     selection.addRange(range);
   });
   await page.getByRole("button", { name: "添加输入", exact: true }).click();
-  await page.getByRole("menuitem", { name: "引用项目文件", exact: true }).click();
-  await page.getByRole("combobox", { name: "搜索项目文件" }).fill(excess);
+  await page.getByRole("menuitem", { name: "引用文件", exact: true }).click();
+  await page.getByRole("combobox", { name: "搜索文件" }).fill(excess);
   await option(excess).click();
   await expect(token(paths[0])).toHaveCount(0);
   await expect(token(excess)).toHaveCount(1);
   await expect(fileToken(page)).toHaveCount(projectFileReferenceLimit + 1);
+});
+
+test("项目外文件可逐级浏览，选中后以绝对路径文字派发", async ({ page, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  const root = await realpath(await mkdtemp(join(tmpdir(), "windrose-outside-")));
+  try {
+    const file = join(root, "资料 1", "报告.pdf");
+    await mkdir(dirname(file));
+    await writeFile(file, "浏览器夹具正文");
+    expect(file.startsWith(dirname(databasePath) + "/")).toBe(false);
+    const option = (name: string) => page.getByRole("option", { name, exact: true });
+    await page.goto(`${origin}/?new`);
+
+    await input(page).fill(`检查 @${root}/`);
+    await option(`${dirname(file)}/`).click();
+    await option(file).click();
+    await expect(input(page)).toHaveText(`检查 \`${file}\``);
+    await expect(fileToken(page)).toHaveCount(0);
+
+    await input(page).fill("");
+    await page.getByRole("button", { name: "添加输入", exact: true }).click();
+    await page.getByRole("menuitem", { name: "引用文件", exact: true }).click();
+    await page.getByRole("combobox", { name: "搜索文件" }).fill(`${root}/`);
+    await option(`${dirname(file)}/`).click();
+    await option(file).click();
+    await expect(input(page)).toHaveText(`\`${file}\``);
+
+    const submission = page.waitForResponse(response => response.request().method() === "POST" && isBoundRequest(response.url(), "/api/tasks"));
+    await send(page).click();
+    const response = await submission;
+    expect(response.status()).toBe(201);
+    const { taskId } = await response.json();
+    const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+    expect(detail.assignments[0].instruction).toBe(`\`${file}\``);
+    expect(detail.assignments[0].instructionParts).toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test("重复引用导致片段超限时即时提示，删减到上限后可提交", async ({ page, workstation }) => {

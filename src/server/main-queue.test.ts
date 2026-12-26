@@ -613,7 +613,7 @@ test("项目文件补全限于当前目录，支持精确路径并排除链接�
       entries: [{ path: "docs/操作 指南.md", kind: "file" }], truncated: false,
       fileReferenceBinding: root.fileReferenceBinding,
     });
-    for (const invalid of ["../outside/", "./../outside/", "shortcut/", "/etc/", ".git/", "docs\\"]) {
+    for (const invalid of ["../outside/", "./../outside/", "shortcut/", ".git/", "docs\\"]) {
       assert.equal((await list(invalid)).status, 400, invalid);
     }
     assert.equal((await service.request("/api/projects/test/files", undefined, undefined,

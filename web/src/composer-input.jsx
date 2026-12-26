@@ -250,7 +250,11 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     return input.replace(start, end, value, binding);
   }
 
-  function insertProjectFile(input, path, start, end, prefix = "", suffix = "") {
+  function insertFile(input, path, start, end, prefix = "", suffix = "") {
+    // Quoting keeps spaces readable and a leading path from being taken for a slash command.
+    if (path.startsWith("/")) {
+      return replaceText(input, prefix + (path.includes("`") ? JSON.stringify(path) : `\`${path}\``) + suffix, start, end);
+    }
     if (!canReferenceProjectFiles) return replaceText(input, prefix + path + suffix, start, end);
     const binding = response?.fileReferenceBinding;
     if (!binding) {
@@ -296,12 +300,12 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       if (drafts.current.get(draftKey)?.revision !== mention.revision) return closeFileSearch(false);
       const prefix = instruction[start - 1] && !/[\s(（\[「“：:，,、。]/u.test(instruction[start - 1]) ? " " : "";
       const suffix = instruction[end] && !/[\s)）\]」”：:，,、。]/u.test(instruction[end]) ? " " : "";
-      if (insertProjectFile(input, entry.path, start, end, prefix, suffix)) closeFileSearch(false);
+      if (insertFile(input, entry.path, start, end, prefix, suffix)) closeFileSearch(false);
       return;
     }
     if (instruction.slice(start, end) !== `@${mention.query}`) return;
     if (entry.kind === "directory") replaceText(input, `@${entry.path.replace(/\/$/u, "")}/`, start, end);
-    else if (insertProjectFile(input, entry.path, start, end)) updateMention(null);
+    else if (insertFile(input, entry.path, start, end)) updateMention(null);
   }
 
   function startFileSearch() {
@@ -331,7 +335,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
       return;
     }
     if (file.size > textFileByteLimit) {
-      setError("文本文件不能超过 32 KiB。可以粘贴所需片段，或将文件放入项目后用 @ 引用。");
+      setError("文本文件不能超过 32 KiB。可以粘贴所需片段。工作机上的文件可用 @ 引用，项目外的从 @/ 或 @~/ 开始。");
       return;
     }
     setError("");
@@ -399,7 +403,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
     const mimeType = file.type || (/\.png$/iu.test(file.name) ? "image/png"
       : /\.jpe?g$/iu.test(file.name) ? "image/jpeg" : "");
     if (mimeType !== "image/png" && mimeType !== "image/jpeg") {
-      setError("支持 PNG/JPEG 截图和 TXT/LOG/MD/CSV 文本文件。项目内其他文件可用 @ 引用。");
+      setError("支持 PNG/JPEG 截图和 TXT/LOG/MD/CSV 文本文件。工作机上的其他文件可用 @ 引用，项目外的从 @/ 或 @~/ 开始。");
       return;
     }
     if (file.size > inputImageByteLimit) {
@@ -574,9 +578,10 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
           acceptFiles(files);
         }} placeholder={placeholder} />
     </div>
-    {mention && <ComposerPopover anchor={editorAnchor} id={filePanelId} kind="files" label="引用项目文件"
+    {mention && <ComposerPopover anchor={editorAnchor} id={filePanelId} kind="files" label="引用文件"
       className="composer-file-picker" initialFocus={mention.picker ? searchInput : undefined} onClose={closeFileSearch}>
-      {mention.picker && <div className="composer-file-search"><input ref={searchInput} type="text" role="combobox" aria-label="搜索项目文件"
+      {mention.picker && <div className="composer-file-search"><input ref={searchInput} type="text" role="combobox" aria-label="搜索文件"
+        placeholder="搜索项目文件，或输入 / 或 ~/"
         aria-expanded="true" aria-autocomplete="list" aria-controls={listId}
         aria-activedescendant={selected ? `${listId}-${selectedIndex}` : undefined}
         autoComplete="off" maxLength={fileQueryLimit} value={mention.query} onChange={event => {
@@ -585,7 +590,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
         }} onKeyDown={handleSearchKey} />
         <button type="button" className="quiet" onClick={() => closeFileSearch(true)}>关闭</button>
       </div>}
-      <ul id={listId} role="listbox" aria-label="项目文件候选">
+      <ul id={listId} role="listbox" aria-label="文件候选">
         {entries.map((entry, index) => <li key={entry.path} id={`${listId}-${index}`} role="option"
           aria-selected={index === selectedIndex} ref={index === selectedIndex ? selectedOption : undefined}
           onMouseDown={event => event.preventDefault()} onClick={() => pickEntry(entry)}>
@@ -593,7 +598,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
         </li>)}
       </ul>
       {!projectId ? <p role="status">请先选择项目。</p>
-        : !response ? <p role="status">正在读取项目文件…</p>
+        : !response ? <p role="status">正在读取文件…</p>
           : response.error ? <p role="alert">{response.error}</p>
             : !entries.length && <p role="status">没有匹配的路径。</p>}
       {entries.length > 0 && !canReferenceProjectFiles && <p>当前工作机仅支持插入路径文字。</p>}
@@ -656,7 +661,7 @@ export function ComposerInput({ api, draftKey, draftRestoreGenerations, drafts, 
           {!textOnly && <DropdownMenuItem closeOnClick={false} onClick={() => {
             movingToFileSearch.current = true;
             startFileSearch();
-          }}><FolderOpen aria-hidden="true" />引用项目文件</DropdownMenuItem>}
+          }}><FolderOpen aria-hidden="true" />引用文件</DropdownMenuItem>}
           {!textOnly && <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(screenshotMimeTypes)}><Image aria-hidden="true" />附加截图</DropdownMenuItem>}
           <DropdownMenuItem closeOnClick={false} onClick={() => openFilePicker(textFileExtensions)}><FileText aria-hidden="true" />导入文本到指令</DropdownMenuItem>
         </DropdownMenuContent>

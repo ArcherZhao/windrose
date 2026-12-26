@@ -348,6 +348,9 @@ test("真实远端 TLS 入口默认关闭项目管理，目标明确开启后只
       assert.equal((await request(projectManagement, undefined, undefined,
         { ...authenticated, "sec-fetch-site": "cross-site" })).status, 403);
       assert.equal((await request(projectRegistrations, { cwd: managedDirectory }, "missing-origin", authenticated)).status, 403);
+      const outside = await request(`/api/projects/test/files?q=${encodeURIComponent(managedDirectory)}`, undefined, undefined, authenticated);
+      assert.equal(outside.status, enabled ? 200 : 403);
+      assert.equal((await request("/api/projects/test/files?q=", undefined, undefined, authenticated)).status, 200);
       if (!enabled) {
         const denied = await request(projectManagement, undefined, undefined, forged);
         assert.equal(denied.status, 403);
