@@ -14,6 +14,7 @@ import { assignmentLocatePath, boundWorkstationPath, commandReceiptPath, expecte
 import { assignmentContextPath, assignmentModes, assignmentPath, contextPreviewPath, memoryMutationPaths,
   memoryReadPaths, newContextPath } from "./routes/memory.ts";
 
+import { paMutationPaths, paReadPaths } from "./routes/pa.ts";
 import { assignmentVerdictPath, manualReviewPath } from "./routes/review.ts";
 
 type FileConnection = { origin: string; credentialsFile: string };
@@ -46,7 +47,7 @@ const workspaceRoutes = {
     "/api/tasks/:id/assignments/:assignmentId/material",
     "/api/tasks/:id/assignments/:assignmentId/process-parts",
     "/api/tasks/:id/results/:resultId/material-candidates", artifactListPath, artifactContentPath,
-    assignmentContextPath, assignmentLocatePath, ...memoryReadPaths],
+    assignmentContextPath, assignmentLocatePath, ...memoryReadPaths, ...paReadPaths],
   POST: ["/api/tools/:id/preferences", "/api/task-history/search", ...dispatchRoutes, ...dispatchRoutes.map(boundWorkstationPath),
     taskLifecyclePath, boundWorkstationPath(taskLifecyclePath), taskTitlePath, boundWorkstationPath(taskTitlePath),
     sessionMovePath, boundWorkstationPath(sessionMovePath), taskMergePath, boundWorkstationPath(taskMergePath),
@@ -57,7 +58,7 @@ const workspaceRoutes = {
     "/api/assignments/:id/steer", boundWorkstationPath("/api/assignments/:id/steer"),
     "/api/assignments/:id/elicitations/:requestId", boundWorkstationPath("/api/assignments/:id/elicitations/:requestId"),
     approvalSubscriptionPath, "/api/push/subscriptions/revoke", "/api/project-management/projects",
-    "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths],
+    "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths, ...paMutationPaths],
 } as const;
 
 export const deviceWorkstationRoutes = [

@@ -62,7 +62,7 @@ function AttentionItem({ item, mandate, events, data, taskHref, onFollowTask, wr
   </li>;
 }
 
-function OrganizeProposal({ proposal, data, client, projectNames, taskHref, onFollowTask, onDecided, onError, disabled }) {
+function OrganizeProposal({ proposal, data, api, projectNames, taskHref, onFollowTask, onDecided, onError, disabled }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const mounted = useRef(true);
@@ -80,7 +80,7 @@ function OrganizeProposal({ proposal, data, client, projectNames, taskHref, onFo
     setBusy(true);
     setError("");
     try {
-      const result = await decideOrganize(client.api, proposal.id, decision, proposal.version);
+      const result = await decideOrganize(api, proposal.id, decision, proposal.version);
       onDecided(proposal, result);
     } catch (failure) {
       if (mounted.current) {
@@ -110,7 +110,7 @@ function OrganizeProposal({ proposal, data, client, projectNames, taskHref, onFo
   </li>;
 }
 
-function NeedsYou({ data, client, projectNames, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid,
+function NeedsYou({ data, api, projectNames, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid,
   taskHref, onFollowTask, onOrganizeDecided, onOrganizeError }) {
   const mandates = data.mandates ?? [];
   const { drafts, groups, checks, organize, count } = needsYou(data);
@@ -146,7 +146,7 @@ function NeedsYou({ data, client, projectNames, onFocus, write, onPrepare, prepa
           </div>}
         </li>;
       })}
-      {organize.map(proposal => <OrganizeProposal key={proposal.id} {...{ proposal, data, client, projectNames, taskHref, onFollowTask,
+      {organize.map(proposal => <OrganizeProposal key={proposal.id} {...{ proposal, data, api, projectNames, taskHref, onFollowTask,
         disabled }} onDecided={onOrganizeDecided} onError={onOrganizeError} />)}
       {checks.map(item => <li key={item.assignmentId} className="pa-rail-item" data-phase="attention">
         <form className="pa-deleted-check" onSubmit={event => {
@@ -169,7 +169,7 @@ function NeedsYou({ data, client, projectNames, onFocus, write, onPrepare, prepa
   </section>;
 }
 
-function AddExisting({ mandate, client, write, disabled }) {
+function AddExisting({ mandate, api, write, disabled }) {
   const taskIds = [...new Set((mandate.links ?? []).map(link => link.taskId))];
   const [open, setOpen] = useState(false);
   const [options, setOptions] = useState([]);
@@ -180,11 +180,11 @@ function AddExisting({ mandate, client, write, disabled }) {
   useEffect(() => {
     if (!open) return;
     const abort = new AbortController();
-    Promise.all(taskIds.map(id => client.api(`/api/tasks/${encodeURIComponent(id)}?view=compact&bodies=none`, { signal: abort.signal })
+    Promise.all(taskIds.map(id => api(`/api/tasks/${encodeURIComponent(id)}?view=compact&bodies=none`, { signal: abort.signal })
       .then(task => (task.assignments ?? []).map(item => ({ taskId: id, id: item.assignmentId, state: item.state, tool: item.toolId })))
       .catch(() => []))).then(lists => { if (!abort.signal.aborted) setOptions(lists.flat()); });
     return () => abort.abort();
-  }, [open, client, taskIds.join(",")]);
+  }, [open, api, taskIds.join(",")]);
   if (mandate.status !== "active" || !taskIds.length) return null;
   const linked = new Set((mandate.links ?? []).filter(link => link.active !== 0 && link.active !== false).map(link => link.assignmentId));
   const eligible = options.filter(item => !linked.has(item.id));
@@ -217,7 +217,7 @@ function AddExisting({ mandate, client, write, disabled }) {
   </form>;
 }
 
-function MandateDetail({ mandate, data, client, taskHref, onFollowTask, write, onStatus, statusItems, disabled }) {
+function MandateDetail({ mandate, data, api, taskHref, onFollowTask, write, onStatus, statusItems, disabled }) {
   const control = action => write(mandatePath(mandate.id, "control"), { action, revision: mandate.revision });
   const grantEvent = mandate.inputGrant ?? (data.events ?? []).find(event => event.mandateId === mandate.id && event.type === "input" &&
     event.grantId && event.grantVersion != null && event.status !== "revoked");
@@ -249,7 +249,7 @@ function MandateDetail({ mandate, data, client, taskHref, onFollowTask, write, o
       {mandate.status === "paused" && <button type="button" className="quiet" disabled={disabled} onClick={() => void control("resume")}>恢复跟进</button>}
       {mandate.status !== "cancelled" && <button type="button" className="quiet" disabled={disabled} onClick={() => void control("cancel")}>取消委托</button>}
     </div>
-    <AddExisting key={mandate.revision} {...{ mandate, client, write, disabled }} />
+    <AddExisting key={mandate.revision} {...{ mandate, api, write, disabled }} />
     {grantEvent && <details className="pa-danger">
       <summary>撤回授权并清除正文</summary>
       <p>清除本委托的 PA 对话正文，并撤回同一授权下的引用。已被转述到闲聊里的内容不会随之清除。原任务和已保存的记忆保留。已发送给模型的内容无法收回，执行中的任务不会停止。</p>
@@ -259,7 +259,7 @@ function MandateDetail({ mandate, data, client, taskHref, onFollowTask, write, o
   </div>;
 }
 
-export function Rail({ data, focusId, onFocus, client, projectNames, taskHref, onFollowTask, write, post, onPrepare, preparing,
+export function Rail({ data, focusId, onFocus, api, projectNames, taskHref, onFollowTask, write, post, onPrepare, preparing,
   onStatus, statusFor, onOrganizeDecided, onOrganizeError, disabled, recoveryDisabled, workstationUuid }) {
   const [showEnded, setShowEnded] = useState(false);
   const mandates = data.mandates ?? [];
@@ -271,11 +271,11 @@ export function Rail({ data, focusId, onFocus, client, projectNames, taskHref, o
       <span>{m.title}</span>
       <small className="pa-phase" data-phase={m.status === "paused" ? "stopped" : m.phase}>{mandatePhaseLabel(m)}</small>
     </button>
-    {focusId === m.id && <MandateDetail mandate={m} {...{ data, client, taskHref, onFollowTask, write, onStatus, disabled }}
+    {focusId === m.id && <MandateDetail mandate={m} {...{ data, api, taskHref, onFollowTask, write, onStatus, disabled }}
       statusItems={statusFor(m.id)} />}
   </li>;
   return <>
-    <NeedsYou {...{ data, client, projectNames, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid,
+    <NeedsYou {...{ data, api, projectNames, onFocus, write, onPrepare, preparing, disabled, recoveryDisabled, post, workstationUuid,
       taskHref, onFollowTask, onOrganizeDecided, onOrganizeError }} />
     <section className="pa-rail-section" aria-label="在跟进">
       <h3>在跟进 <span className="pa-count">{following.length}</span></h3>

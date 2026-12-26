@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { chmod, link, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -411,6 +411,34 @@ test("本机通知代理只接受原目标绑定和本机来源，原样转发�
   const share = await fetch(`${service.host}/pwa/share-target`, { method: "POST", body: new FormData() });
   assert.equal(share.status, 405);
   assert.equal(received.length, 3);
+});
+
+test("本机远端代理转发 PA 读取和决策，保留目标身份并排除设备提醒", async t => {
+  const forwarded: { path?: string; workstation?: string | string[]; origin?: string; key?: string | string[] }[] = [];
+  const gateway = await gatewayFixture(t, (request, response) => {
+    forwarded.push({ path: request.url, workstation: request.headers["x-windrose-expected-workstation"],
+      origin: request.headers.origin, key: request.headers["idempotency-key"] });
+    gatewayJson(response, 200, { ok: true });
+  });
+  const { config } = await relayWorkspace(t, gateway);
+  const service = await launch(config);
+  t.after(() => service.close());
+  const { headers } = await readWorkspaceBinding(service.host);
+  const workstation = randomUUID();
+  const bound = { ...headers, "x-windrose-expected-workstation": workstation };
+  const prefix = "/w/pc/api/pa";
+  const events = prefix + "/events?window=1";
+  const decision = prefix + "/actions/draft/decision";
+  assert.equal((await service.request(events, undefined, undefined, { ...bound, "X-Windrose-Target-Binding": "old" })).status, 409);
+  assert.equal((await service.request(events, undefined, undefined, bound)).status, 200);
+  assert.equal((await service.request(decision, {}, "wrong", { ...bound, origin: gateway })).status, 403);
+  const local = { ...bound, origin: service.host };
+  assert.equal((await service.request(decision, { decision: "confirm" }, "confirm", local)).status, 200);
+  assert.equal((await service.request(prefix + "/attention/device", {}, "push", local)).status, 404);
+  assert.deepEqual(forwarded, [
+    { path: events, workstation, origin: undefined, key: undefined },
+    { path: decision, workstation, origin: gateway, key: "confirm" },
+  ]);
 });
 
 test("本机远端代理用原绑定和同源请求转发项目管理", async t => {

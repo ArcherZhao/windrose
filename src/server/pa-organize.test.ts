@@ -342,7 +342,7 @@ async function service(t: TestContext) {
   return { host, post, materials, responder };
 }
 
-test("整理接口：仅本机、按项目运行；确认与手动移动结果一致、重放同一回执；合并建议归档来源", async t => {
+test("整理接口：按项目运行；确认与手动移动结果一致、重放同一回执；合并建议归档来源", async t => {
   const { host, post, materials, responder } = await service(t);
   const settledTask = async (taskId: string, count: number) => {
     for (let attempt = 0; attempt < 80; attempt++) {

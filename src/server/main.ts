@@ -1573,17 +1573,21 @@ export function createApp(inputConfig: ServiceConfig, options: {
     openReader: options.openReader, timeoutMs: Math.min(14_000, config.timeoutMs),
   });
 
-  function requireLocalPa(request: FastifyRequest) {
-    if (remoteRequests.has(request.raw)) throw new RequestError(404,"未找到入口");
+  function requirePaAccess(request: FastifyRequest) {
+    const remote = remoteRequests.get(request.raw);
+    if (remote && !paConfig.enabled) throw new RequestError(404, "未找到入口");
     requireTrustedRead(request);
-    if (request.headers.origin && request.headers.origin !== "http://" + request.headers.host) {
-      throw new RequestError(403,"请求来源不受信任");
+    const origin = remote?.endpoint.origin ?? `http://${request.headers.host}`;
+    if (request.headers.origin && request.headers.origin !== origin) {
+      throw new RequestError(403, "请求来源不受信任");
     }
+    return !remote;
   }
-  registerPaRoutes(app, pa, requireLocalPa, organizer);
-  registerPaOrganizeRoutes(app, organizer, requireLocalPa);
+  registerPaRoutes(app, pa, requirePaAccess, organizer);
+  registerPaOrganizeRoutes(app, organizer, requirePaAccess);
   app.post("/api/pa/attention/device", async request => {
-    requireLocalPa(request);
+    if (!isLocalRequest(request)) throw new RequestError(404, "未找到入口");
+    requirePaAccess(request);
     const { id, enabled, subscription } = body(request);
     if (typeof enabled !== "boolean" || !subscription || typeof subscription !== "object" || Array.isArray(subscription))
       throw new RequestError(400, "请提供当前浏览器的推送订阅和提醒选择");
@@ -1621,11 +1625,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
       return [{ id: project.id, tools: new Map(cachedEntries) }];
     });
     return {
-      ...(!remoteRequests.has(request.raw) && isLocalRequest(request)
-        ? paConfig.enabled ? { personalAgent: { ...pa.info(),
-            ...(organizer.projectIds().length ? { organizeProjectIds: organizer.projectIds() } : {}) } }
-          : store.deletedPaChecks().length ? { personalAgent: { enabled: false, recoveryOnly: true } } : {}
-        : {}),
+      ...(paConfig.enabled ? { personalAgent: { ...pa.info(),
+        ...(organizer.projectIds().length ? { organizeProjectIds: organizer.projectIds() } : {}) } }
+        : isLocalRequest(request) && store.deletedPaChecks().length ? { personalAgent: { enabled: false, recoveryOnly: true } } : {}),
       ...(assistant ? { assistant: { id: assistant.id, kind: assistant.kind, name: assistant.name,
         ...projectAvailability(assistant, projects.platform) } } : {}),
       ...(projects.assistantConflict ? { assistantConflict: true } : {}),

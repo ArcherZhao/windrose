@@ -20,6 +20,7 @@ import { CollaborationRail, useCollaborationVisible } from "./collaboration.jsx"
 import { SessionTabs } from "./session-tabs.jsx";
 import { SessionMoveDialog } from "./session-move-dialog.jsx";
 import { OrganizeBanner, OrganizeDialog, organizeSummary } from "./pa-organize.jsx";
+import { createPaApi, paAccess } from "./pa/access.js";
 import { sourceMoved, taskSegments, taskTurns, turnsGone } from "./session-move.js";
 import { TaskDrawer, useTaskReading } from "./task-reading.jsx";
 import { createBodyReader } from "./task-body-reader.js";
@@ -1766,9 +1767,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   }
 
   const canCompileContext = contextCapability(bootstrap);
-  const canOpenPersonalAgent = !workstation.instanceId && (bootstrap?.personalAgent?.enabled === true || bootstrap?.personalAgent?.recoveryOnly === true);
-  const organizeProjectIds = !workstation.instanceId && Array.isArray(bootstrap?.personalAgent?.organizeProjectIds)
-    ? bootstrap.personalAgent.organizeProjectIds : [];
+  const { canOpen: canOpenPersonalAgent, organizeProjectIds } = paAccess(bootstrap, workstation);
+  const paApi = useMemo(() => createPaApi(api, bootstrap?.workstationUuid), [api, bootstrap?.workstationUuid]);
   const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
   const inboxCount = bootstrap?.memory?.inboxCount;
   const memoryAccess = {
@@ -2371,7 +2371,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     <>
       <PwaTitlebar target={targetLabel} connection={connection.label} />
       <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} personalAgentPage={personalAgentPage} taskId={taskId}
-        onOpenPersonalAgent={canOpenPersonalAgent ? openPersonalAgent : undefined}
+        onOpenPersonalAgent={canOpenPersonalAgent && (visible || !workstation.instanceId) ? openPersonalAgent : undefined}
         onOpenMemory={canOpenMemory ? openMemory : undefined} inboxCount={inboxCount}
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection} pinnedSummaries={visible ? pinnedSummaries : undefined}
@@ -2382,7 +2382,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         onArchiveTask={taskLifecycleAvailable ? (entry, onConfirmed) => void changeTaskLifecycle(entry, "archive", onConfirmed) : undefined}
         onDeleteTask={taskLifecycleAvailable ? entry => void deleteTask(entry) : undefined}
         onMergeTask={sessionMoveAvailable ? openMerge : undefined}
-        organizeProjectIds={organizeProjectIds} onOrganizeProject={setOrganizeProject}
+        organizeProjectIds={organizeProjectIds} onOrganizeProject={projectId => setOrganizeProject({ projectId, binding })}
         onRenameTask={bootstrap?.capabilities?.taskTitleEditing === true
           ? (entry, title, expectedTitle) => renameTask(entry.taskId, title, expectedTitle) : undefined}
         archiveBusy={disableForms}
@@ -2465,7 +2465,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
             </div>}
             {reading.missing && <div className="notice" role="status">原派发或结果已不可用，已停留在本任务。</div>}
             {visible && task && !accessLost && organizeProjectIds.includes(task.projectId) &&
-              <OrganizeBanner api={api} taskId={task.taskId} version={task.version} refresh={organizeRefresh}
+              <OrganizeBanner key={binding} api={paApi} taskId={task.taskId} version={task.version} refresh={organizeRefresh}
                 taskHref={taskLink} onFollowTask={(event, id) => followTaskLink(event, id)} onMoved={applyOrganizeReceipt} />}
             {visible && selectedApproval && (approvalScope.status === "invalid" || approvalScope.status === "ended" || currentTaskError?.missing) &&
               <div className="notice task-approval-reminder" role="status">
@@ -2479,7 +2479,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
           <div className={`conversation${toolsPage || memoryPage || personalAgentPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
             {personalAgentPage ? visible && (canOpenPersonalAgent && PersonalAgent ? <PersonalAgent
-              key={bootstrap.workstationUuid} client={client} workstationUuid={bootstrap.workstationUuid}
+              key={binding} client={client} api={paApi} workstationUuid={bootstrap.workstationUuid}
               targetLabel={targetLabel} tools={tools} tasks={bootstrap.tasks ?? []} projectNames={projectNames}
               onFollowTask={followTaskLink} taskHref={taskLink} onOrganizeMoved={applyOrganizeReceipt}
               organizeRefresh={organizeRefresh} disabled={accessLost || Boolean(connectionError)} />
@@ -2569,8 +2569,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         historyQueue={historyQueue} workstationKey={workstation.storageKey("")} workstationUuid={bootstrap?.workstationUuid} localRelay={Boolean(workstation.targetBinding)}
         title={historyTitle} projects={projects} projectNames={projectNames} toolNames={toolNames} statusNames={statusNames} taskHref={taskLink}
         onNavigate={(event, id, anchor) => followTaskLink(event, id, false, anchor)} />
-      {organizeProject && visible && !accessLost && <OrganizeDialog api={api} projectId={organizeProject}
-        projectName={projectNames.get(organizeProject) ?? organizeProject} taskHref={taskLink}
+      {organizeProject?.binding === binding && organizeProjectIds.includes(organizeProject.projectId) && visible && !accessLost &&
+        <OrganizeDialog api={paApi} projectId={organizeProject.projectId}
+        projectName={projectNames.get(organizeProject.projectId) ?? organizeProject.projectId} taskHref={taskLink}
         onFollowTask={(event, id) => followTaskLink(event, id)} onMoved={applyOrganizeReceipt}
         onClose={() => { setOrganizeProject(null); setOrganizeRefresh(value => value + 1); }} />}
       {moveDialog?.openedOn === taskId && visible && bootstrap && !accessLost && <SessionMoveDialog mode={moveDialog.mode}

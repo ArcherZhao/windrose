@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createApp, type ServiceConfig } from "./main.ts";
+import { remoteRequests, reservePort, tlsFixture } from "./main.test-fixture.ts";
 
 const instruction = "检查构建";
 const evidence = "模拟 ACP 报告：构建成功，未验证部署";
@@ -139,11 +140,12 @@ async function fixture(
   };
   let app: ReturnType<typeof createApp> | undefined;
   let host = "";
+  let remoteOptions: { remoteTls: Awaited<ReturnType<typeof tlsFixture>>; proxySecret: string } | undefined;
   const restart = async (enabled: boolean, model = "test", followUp = false) => {
     if (app) await app.close();
     app = undefined;
     config.personalAgent = { ...config.personalAgent, enabled, model, followUp };
-    app = createApp(config, { assistantCwd: join(root, "assistant") });
+    app = createApp(config, { assistantCwd: join(root, "assistant"), ...remoteOptions });
     host = await app.listen({ host: "127.0.0.1", port: 0 });
   };
   t.after(async () => {
@@ -205,8 +207,65 @@ async function fixture(
     const { recipient } = await request("/api/pa/events");
     return request("/api/pa/standing", { recipient, requestId: randomUUID(), projectIds, allowTasks });
   }
-  return { request, restart, wire, counts, requests, wait, root, standing };
+  async function startRemote() {
+    const remoteTls = await tlsFixture(root);
+    const port = await reservePort();
+    config.publicOrigin = "https://windrose.example.test";
+    config.remotePort = port.port;
+    const proxySecret = randomUUID();
+    remoteOptions = { remoteTls, proxySecret };
+    await port.close();
+    await restart(true);
+    const call = remoteRequests(port.port, remoteTls.cert);
+    const headers = { origin: config.publicOrigin, "x-windrose-proxy-secret": proxySecret };
+    return { call, headers };
+  }
+  return { request, restart, wire, counts, requests, wait, root, standing, startRemote };
 }
+
+test("远程 PA 复用工作机认证、来源与身份校验，派发必须确认当前草稿", async t => {
+  const f = await fixture(t);
+  const { call, headers } = await f.startRemote();
+  const events = "/api/pa/events";
+  const bootstrap = await (await call("/api/bootstrap", undefined, undefined, headers)).json();
+  assert.equal(bootstrap.personalAgent?.ready, true);
+  assert.equal(bootstrap.capabilities.localExecutionConfirmation, false);
+  assert.equal(bootstrap.toolApprovals, undefined);
+  const bound = { ...headers, "x-windrose-expected-workstation": bootstrap.workstationUuid };
+  const read = async (path = events) => {
+    const response = await call(path, undefined, undefined, bound);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const state = await read();
+  assert.equal(state.deletedPaChecks, undefined);
+  assert.equal((await read(events + "?window=1")).deletedPaChecks, undefined);
+  assert.equal((await call(events)).status, 401);
+  assert.equal((await call(events, undefined, undefined, { ...bound, "sec-fetch-site": "cross-site" })).status, 403);
+  assert.equal((await call(events, undefined, undefined, { ...bound, origin: "https://other.invalid" })).status, 403);
+  const input = { recipient: state.recipient, requestId: randomUUID(), mode: "auto", text: instruction };
+  const post = (path: string, body: object, extra = {}) => call(path, body, randomUUID(), { ...bound, ...extra });
+  assert.equal((await post("/api/pa/inputs", input, { "x-windrose-proxy-secret": "wrong" })).status, 401);
+  assert.equal((await post("/api/pa/inputs", input, { origin: "https://other.invalid" })).status, 403);
+  assert.equal((await post("/api/pa/inputs", input, { "x-windrose-expected-workstation": randomUUID() })).status, 409);
+  assert.equal((await read()).events.length, 0);
+  assert.equal((await post("/api/pa/standing", { recipient: state.recipient, requestId: randomUUID(),
+    projectIds: ["one"], allowTasks: false })).status, 200);
+  assert.equal((await post("/api/pa/inputs", input)).status, 200);
+  const draft = await f.wait(async () => (await read()).actions.find((a: any) => a.status === "pending"), "未生成草稿");
+  const decision = { recipient: state.recipient, requestId: randomUUID(), revision: draft.revision,
+    digest: draft.digest, decision: "confirm" };
+  const path = `/api/pa/actions/${draft.id}/decision`;
+  assert.equal((await post(path, { ...decision, digest: "0".repeat(64) })).status, 409);
+  assert.deepEqual(f.counts(), { tasks: 0, assignments: 0 });
+  assert.equal((await post(path, { ...decision, requestId: randomUUID() })).status, 200);
+  assert.deepEqual(f.counts(), { tasks: 1, assignments: 1 });
+  assert.equal((await read("/api/pa/organize/proposals?projectId=one")).proposals.length, 0);
+  assert.equal((await post("/api/pa/organize/run", { projectId: "one" })).status, 403);
+  await f.restart(false);
+  assert.equal((await (await call("/api/bootstrap", undefined, undefined, headers)).json()).personalAgent, undefined);
+  assert.equal((await call(events, undefined, undefined, bound)).status, 404);
+});
 
 test("PA 历史按创建顺序分页，空闲轮询不重传正文，旧行更新和删除可同步，重启重建快照", async (t) => {
   const f = await fixture(t);

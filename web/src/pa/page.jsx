@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { createPortal } from "react-dom";
 import Settings2 from "lucide-react/icons/settings-2";
 import X from "lucide-react/icons/x";
-import { expectedWorkstationHeader } from "../memory-client.js";
 import { InlineNotice } from "../components/ui/inline-notice.jsx";
 import { statusNames } from "../task-status.js";
 import { Composer } from "./composer.jsx";
@@ -29,7 +28,7 @@ function readFlag(key) {
   try { return localStorage.getItem(key) === "1"; } catch { return false; }
 }
 
-export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tasks = [], projectNames, taskHref, onFollowTask,
+export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools, tasks = [], projectNames, taskHref, onFollowTask,
   onOrganizeMoved, organizeRefresh = 0, disabled = false }) {
   const [data, setData] = useState(null);
   const [readError, setReadError] = useState("");
@@ -81,14 +80,14 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     setLoadingOlder(false);
     setData(null);
     if (disabled) return;
-    return client.pollWhileVisible(async (read, signal) => {
+    return client.pollWhileVisible(async (_, signal) => {
       const epoch = readEpoch.current;
       const params = new URLSearchParams({ window: "1" });
       if (current?.snapshot) {
         params.set("snapshot", current.snapshot);
         if (olderRequest.current) params.set("older", "1");
       }
-      const result = await settle(read("/api/pa/events?" + params).then(response => mergeEvents(current, response)));
+      const result = await settle(api("/api/pa/events?" + params, { signal }).then(response => mergeEvents(current, response)));
       if (signal.aborted || epoch !== readEpoch.current || inFlight.current) return 2500;
       if (olderRequest.current) {
         olderRequest.current = false;
@@ -123,7 +122,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       }
       return 2500;
     }, wake);
-  }, [client, disabled, workstationUuid]);
+  }, [client, api, disabled, workstationUuid]);
 
   function loadOlder() {
     if (!data?.hasOlder || loadingOlder || busy) return;
@@ -134,6 +133,7 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
   }
 
   async function post(command, onSuccess) {
+    if (command.recovery && client.workstation.instanceId) return;
     if (disabled || inFlight.current || (!command.recovery && command.body.recipient !== activeRecipient.current)) return;
     const release = client.beginWrite();
     if (!release) { setWriteError("请等待当前提交结束。"); return; }
@@ -143,9 +143,9 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
     setHint("");
     setReceipt(null);
     setBusy(true);
-    const result = await settle(client.api(command.path, {
+    const result = await settle(api(command.path, {
       method: "POST", headers: { "Content-Type": "application/json",
-        ...(command.recovery ? { [expectedWorkstationHeader]: workstationUuid, "Idempotency-Key": command.recovery } : {}),
+        ...(command.recovery ? { "Idempotency-Key": command.recovery } : {}),
       }, body: JSON.stringify(command.body),
     }));
     if (mounted.current) {
@@ -419,10 +419,10 @@ export function PersonalAgent({ client, workstationUuid, targetLabel, tools, tas
       const rail = <aside className={railOpen ? "pa-rail is-open" : "pa-rail"} aria-label="跟进">
       <button type="button" className="quiet pa-rail-close" onClick={() => setRailOpen(false)} aria-label="关闭跟进栏">
         <X size={16} aria-hidden="true" /></button>
-      <Rail {...{ data, focusId, client, projectNames, taskHref, onFollowTask, write, post, workstationUuid, onOrganizeDecided, onOrganizeError }}
+      <Rail {...{ data, focusId, api, projectNames, taskHref, onFollowTask, write, post, workstationUuid, onOrganizeDecided, onOrganizeError }}
         onFocus={focusMandate} onPrepare={prepareRetest} preparing={Boolean(retest)} onStatus={mandateStatus}
         statusFor={id => statusByMandate[id]} disabled={readOnly}
-        recoveryDisabled={disabled || busy || Boolean(uncertain)} />
+        recoveryDisabled={Boolean(client.workstation.instanceId) || disabled || busy || Boolean(uncertain)} />
     </aside>;
       return narrow ? createPortal(<div className="pa-drawer-host">{rail}
         {railOpen && <div className="pa-scrim" onClick={() => setRailOpen(false)} />}</div>, document.body) : rail;
