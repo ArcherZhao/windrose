@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { toolLaunchIdentity } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
+import { inspectDirectoryBinding, readDirectoryVolume } from "../tools/directory-binding.ts";
 import { isAllowedDispatchMode, type DispatchSettings } from "../tools/session-settings.ts";
 import type { SessionWorkspaceBinding } from "../tools/tool-workspace.ts";
 import { projectDirectoryBinding, type RegisteredProject } from "./project-management.ts";
@@ -60,7 +61,10 @@ export function createPaExecutionSnapshot(input: SnapshotInput): PaExecutionSnap
   // potentially writing until a tool and version have verified enforcement.
   if (strictReadOnly) throw new ToolFailure("尚无已验证的严格只读执行能力。请手动选择合适的执行工具。");
   const primary = projectDirectoryBinding(project.cwd);
-  if (!primary || (project.directoryIdentity && primary.identity !== project.directoryIdentity)) {
+  if (!primary || (project.directoryIdentity && primary.identity !== project.directoryIdentity) ||
+      (project.source === "managed" && project.volumeUuid && inspectDirectoryBinding(
+        { cwd: project.cwd, identity: project.directoryIdentity!, volumeUuid: project.volumeUuid },
+        { ...primary, volumeUuid: readDirectoryVolume(primary.cwd, process.platform) }, process.platform) !== "match")) {
     throw new ToolFailure(paExecutionChanged);
   }
   const additional = (project.additionalDirectories ?? []).map(path => {
@@ -68,7 +72,14 @@ export function createPaExecutionSnapshot(input: SnapshotInput): PaExecutionSnap
     if (!binding) throw new ToolFailure(paExecutionChanged);
     return binding;
   });
-  if (project.additionalDirectoryBindings && JSON.stringify(project.additionalDirectoryBindings) !== JSON.stringify(additional)) {
+  if (project.additionalDirectoryBindings && (project.additionalDirectoryBindings.length !== additional.length ||
+      project.additionalDirectoryBindings.some((previous, index) => {
+        const current = additional[index]!;
+        const state = inspectDirectoryBinding(previous, {
+          ...current, volumeUuid: readDirectoryVolume(current.cwd, process.platform),
+        }, process.platform);
+        return previous.cwd !== current.cwd || (state !== "match" && state !== "recover");
+      }))) {
     throw new ToolFailure(paExecutionChanged);
   }
   const toolFingerprint = createHash("sha256").update(JSON.stringify([

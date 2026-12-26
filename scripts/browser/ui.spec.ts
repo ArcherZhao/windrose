@@ -622,6 +622,45 @@ test("保存项目和名称失败时提示留在各自表单", async ({ page, wo
   await expect(rename.getByRole("textbox", { name: "新名称" })).toHaveValue("新项目名");
 });
 
+test("普通项目同卷设备号变化免确认，异卷须确认主目录", async ({ page, workstation, request }) => {
+  test.skip(process.platform !== "darwin", "仅 macOS 支持卷身份核验");
+  const { databasePath, origin } = workstation;
+  const root = await realpath(dirname(databasePath));
+  const cwd = join(root, "managed");
+  const extra = join(root, "shared");
+  await Promise.all([mkdir(cwd), mkdir(extra)]);
+  const created = await request.post(`${origin}/api/project-management/projects`, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() },
+    data: { cwd, name: "卷核验项目", additionalDirectories: [extra] },
+  });
+  expect(created.status()).toBe(201);
+  const { projectId } = await created.json();
+  using db = new DatabaseSync(databasePath);
+  const read = () => db.prepare("SELECT directory_identity,volume_uuid,additional_directories FROM project_registrations WHERE id=?").get(projectId)!;
+  const original = read();
+  test.skip(!original.volume_uuid, "当前文件系统未提供卷 UUID");
+  const stale = String(original.directory_identity).replace(/^\d+/, device => String(BigInt(device) + 1n));
+  db.prepare("UPDATE project_registrations SET directory_identity=? WHERE id=?").run(stale, projectId);
+  const open = async () => {
+    await page.goto(`${origin}/?new`);
+    await page.getByRole("button", { name: "项目管理", exact: true }).click();
+  };
+  const row = page.locator(".project-list > li").filter({ hasText: "卷核验项目" });
+  const confirm = row.getByRole("button", { name: "确认原目录" });
+  await open();
+  await expect(row).toBeVisible();
+  await expect(confirm).toHaveCount(0);
+  expect(read().directory_identity).toBe(stale);
+  db.prepare("UPDATE project_registrations SET directory_identity=?,volume_uuid=? WHERE id=?")
+    .run(original.directory_identity, randomUUID().replaceAll("-", ""), projectId);
+  await open();
+  await expect(row.getByText(/项目主目录所在卷已变化/)).toBeVisible();
+  page.once("dialog", prompt => prompt.accept());
+  await confirm.click();
+  await expect(confirm).toHaveCount(0);
+  expect(read()).toEqual(original);
+});
+
 test("在项目管理中登记、编辑和清空额外目录", async ({ page, workstation }) => {
   const root = await realpath(dirname(workstation.databasePath));
   const [cwd, shared, docs] = ["managed", "shared with spaces", "docs"].map(name => join(root, name));

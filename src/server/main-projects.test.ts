@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { createApp, loadConfig } from "./main.ts";
 import { Store } from "./store.ts";
 import { assistantProjectId } from "./assistant-workspace.ts";
+import { directoryVolumeUuid } from "../tools/volume-uuid.ts";
 import { type ToolOptions } from "../tools/adapter.ts";
 import { fixture, launch, projectManagement, projectRegistrations, readState, tools } from "./main.test-fixture.ts";
 
@@ -90,8 +91,14 @@ test("项目额外目录持久化，新建和历史续聊发送当前完整目�
     await readState(first, task.taskId, 0, "succeeded");
   } finally { await first.close(); }
 
+  using db = new DatabaseSync(config.databasePath);
+  const registration = db.prepare("SELECT directory_identity,volume_uuid,additional_directories FROM project_registrations WHERE id=?");
+  const beforeRestart = registration.get(projectId!)!;
+  db.prepare(`UPDATE project_registrations SET volume_uuid=NULL,
+    additional_directories=json_remove(additional_directories, '$[0].volumeUuid') WHERE id=?`).run(projectId!);
   const second = await launch(config);
   try {
+    assert.deepEqual(registration.get(projectId!), beforeRestart);
     const origin = { origin: second.host };
     const catalog = await (await second.request(projectManagement)).json();
     assert.equal(catalog.additionalDirectoriesSupported, true);
@@ -100,11 +107,39 @@ test("项目额外目录持久化，新建和历史续聊发送当前完整目�
       [[root, [docs]], [cwd, [shared]]]);
     const editPath = `${projectRegistrations}/${projectId!}`;
     assert.equal((await second.request(editPath, { additionalDirectories: [docs, shared] }, "multi-edit", origin)).status, 200);
+    // Simulate a remount after editing. The first resume must send both directories
+    // to the adapter without rewriting the binding in a read-only list request.
+    const original = registration.get(projectId!)!;
+    const uuid = directoryVolumeUuid(cwd);
+    if (uuid && (await stat(cwd, { bigint: true })).birthtimeNs > 0n) {
+      assert.equal(original.volume_uuid, uuid);
+      const extras = JSON.parse(String(original.additional_directories));
+      const stale = (identity: string) => identity.replace(/^\d+/, device => String(BigInt(device) + 1n));
+      for (const binding of extras) {
+        assert.equal(binding.volumeUuid, uuid);
+        binding.identity = stale(binding.identity);
+      }
+      const primary = stale(String(original.directory_identity));
+      db.prepare("UPDATE project_registrations SET directory_identity=?, additional_directories=? WHERE id=?")
+        .run(primary, JSON.stringify(extras), projectId!);
+      const observe = t.mock.method(realpathSync, "native");
+      try {
+        const projects = (await (await second.request(projectManagement)).json()).projects;
+        const project = projects.find(item => item.id === projectId);
+        assert.equal(project.directoryUnavailable, undefined);
+        assert.equal(project.directoryConfirmationToken, undefined);
+        assert.equal(project.volumeUuid, undefined);
+        assert.deepEqual(project.additionalDirectories, [docs, shared]);
+        assert.equal(observe.mock.calls.filter(call => [docs, shared].includes(call.arguments[0])).length, 0);
+      } finally { observe.mock.restore(); }
+      assert.equal(registration.get(projectId!)!.directory_identity, primary);
+    }
     const response = await second.request(`/api/tasks/${task!.taskId}/assignments`, {
       toolId: "one", resumeFromAssignmentId: task!.assignmentId, instruction: "继续",
     }, "multi-resume");
     assert.equal(response.status, 201);
     await readState(second, task!.taskId, 1, "succeeded");
+    assert.deepEqual(registration.get(projectId!), original);
     assert.deepEqual(await sessionRequests(), [
       { method: "session/new", processCwd: cwd, params: { cwd, mcpServers: [], additionalDirectories: [shared] } },
       { method: "session/resume", processCwd: cwd, params: { cwd, mcpServers: [], sessionId: "local", additionalDirectories: [docs, shared] } },
@@ -859,7 +894,8 @@ for (const platform of ["darwin", "linux"] as const) test(
     assert.equal(created.status, 201);
     const { projectId } = await created.json();
     const path = projectRegistrations + "/" + projectId;
-    const updateBinding = db.prepare("UPDATE project_registrations SET directory_identity = ? WHERE id = ?");
+    // No prior volume evidence: a device change must still go through manual confirmation.
+    const updateBinding = db.prepare("UPDATE project_registrations SET directory_identity = ?, volume_uuid = NULL WHERE id = ?");
     updateBinding.run(oldBinding(metadata.dev + 1n), projectId);
     const readProject = async (path: string) => (await (await service.request(path)).json()).projects
       .find((project: { id: string }) => project.id === projectId);

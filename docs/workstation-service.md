@@ -76,9 +76,9 @@ Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `
 
 网页登记同时记录目录的文件系统身份。原路径换成另一目录时，保留旧任务，拒绝对旧项目派发。归档旧项目后可将新目录登记为新项目。早期未保存身份的网页项目由有项目管理权限的操作者核对目录后确认。确认前仍可读取历史。
 
-macOS 上，网页登记的真实路径、inode 和非零创建时间一致，仅设备号变化时，可在项目管理中确认原目录。操作会核对新旧绑定与目录占用，保留项目 ID 和归档状态。整卷复制或还原也可能保留这些字段，确认前须由操作者核对原目录。
+macOS 上，个人助理、网页登记项目的主目录和每个额外目录分别记录卷 UUID。旧库仅在原目录身份完全匹配时补录。启动时限时补录未归档项目的额外目录，超时保留原记录，准备会话时再核验。真实路径、inode、非零创建时间和卷 UUID 一致，仅设备号变化时可自动恢复。助理和主目录在启动或派发时更新，额外目录在准备会话时核验。项目列表不回写绑定，也不逐个探测额外目录。已冻结的审稿目录仍按原快照核验。配置文件项目沿用原规则。
 
-内置个人助理在 macOS 首次绑定、人工确认或启动时记录目录所在卷 UUID。旧库补录要求原目录身份完全匹配。仅设备号变化时，原路径、inode、非零创建时间与已登记卷 UUID 均匹配，且目录未与普通项目、记忆或私有路径冲突，启动或派发时自动更新绑定。查询只显示核验结果。设备号变化且无法核实原卷，或已明确读到不同的卷 UUID 时，须在「项目管理」核对并确认原目录。目录身份完全一致且卷 UUID 暂时不可读时仍可使用。确认令牌绑定原目录、候选目录及双方卷 UUID（含缺失状态）。提交时重新核验，任一项变化均拒绝并要求重新核对。其他目录身份变化仍需恢复原目录。整卷复制或还原可能保留卷 UUID。
+设备号变化且无法核实原卷，或已明确读到不同的卷 UUID 时，须核对原目录。主目录和个人助理在「项目管理」点击「确认原目录」，操作会复查目录占用并保留项目 ID 和归档状态。额外目录需移除失配路径并保存，核对后重新添加。目录身份完全一致且卷 UUID 暂时不可读时仍可使用。确认令牌绑定原目录、候选目录及双方卷 UUID（含缺失状态）。提交时重新核验，任一项变化均拒绝并要求重新核对。其他目录身份变化仍需恢复原目录。整卷复制或还原可能保留卷 UUID。
 
 同一真实目录的配置项目与网页项目同时启用时，启动报告冲突。多个有效的网页登记同时启用时，派发和恢复检查同目录冲突，项目管理仍可归档重复登记。配置中的 `previousCwd` 保留给迁移，目录发现会跳过这些旧路径。
 
@@ -88,7 +88,7 @@ macOS 上，网页登记的真实路径、inode 和非零创建时间一致，�
 
 | 接口 | 受理及响应 |
 |---|---|
-| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。读取列表时直接返回额外目录登记。可确认的旧项目附 `directoryConfirmationToken`。个人助理仅在可确认时单独返回顶层 `assistantDirectory`，不加入 `projects`。macOS 上仅设备号失配且可确认时，附 `directoryDeviceChanged: true`。助理设备号不变但卷 UUID 变化时，附 `directoryVolumeChanged: true`。主目录无法使用时返回 `directoryUnavailable`。 |
+| GET /api/project-management | 返回当前工作机的项目、目录、来源和归档状态。顶层 `projectDeletionSupported` 表示支持删除。存在额外目录时附 `additionalDirectories`，顶层 `additionalDirectoriesSupported` 表示项目管理支持该字段。读取列表时直接返回额外目录登记。可确认的旧项目附 `directoryConfirmationToken`。个人助理仅在可确认时单独返回顶层 `assistantDirectory`，不加入 `projects`。macOS 上仅设备号失配且可确认时，附 `directoryDeviceChanged: true`。助理或项目主目录设备号不变但卷 UUID 变化时，附 `directoryVolumeChanged: true`。主目录无法使用时返回 `directoryUnavailable`。 |
 | POST /api/project-management/projects | 提供绝对路径 `cwd`，可附 `name` 和绝对路径数组 `additionalDirectories`。成功返回 `projectId`。 |
 | POST /api/project-management/projects/{id} | 提供 `name` 改名、`archived` 指定归档状态、`delete: true` 删除已归档的网页登记项目、`confirmDirectory` 确认旧项目目录，或用 `additionalDirectories` 替换网页登记项目的额外目录列表。内置个人助理仅接受 `confirmDirectory`，值为本次核对的 `directoryConfirmationToken`。传空数组可清空列表。成功返回 `projectId`。 |
 | POST /api/project-management/discover | 提供 toolId，返回工具会话中可用的目录候选和截断状态。 |

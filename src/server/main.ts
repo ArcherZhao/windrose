@@ -3138,6 +3138,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
+  app.addHook("onReady", async () => projects.initializeAdditionalBindings());
   app.addHook("onListen", async () => {
     if (closing) return;
     if (configuredRemote && !options.resumePairing) {

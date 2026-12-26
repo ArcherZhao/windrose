@@ -145,21 +145,23 @@ type SegmentRow = {
 export type OrganizeCandidate = ReturnType<Store["organizeCandidates"]>[number];
 type ImageSummary = { name: string; mimeType: InputImageMimeType; byteLength: number };
 export type ToolPreferences = Pick<DispatchSettings, "modelId" | "reasoningEffort"> & { timeoutMs?: number };
-export type ProjectDirectoryBinding = { cwd: string; identity: string };
+export type ProjectDirectoryBinding = import("../tools/directory-binding.ts").DirectoryBinding;
 export type ReviewWorkspace = { primary: ProjectDirectoryBinding; additional: ProjectDirectoryBinding[] };
 export type ProjectRegistration = {
   id: string; name: string | null; cwd: string | null; archived: number; directoryIdentity: string | null;
   deleted?: true;
+  volumeUuid?: string;
   additionalDirectoryBindings?: ProjectDirectoryBinding[];
 };
 type ProjectRegistrationRow = Pick<ProjectRegistration, "id" | "name" | "cwd" | "archived"> & {
-  directory_identity: string | null; additional_directories?: string | null; deleted?: number;
+  directory_identity: string | null; volume_uuid?: string | null; additional_directories?: string | null; deleted?: number;
 };
 
-function projectRegistrationFromRow({ id, name, cwd, archived, directory_identity, additional_directories, deleted }: ProjectRegistrationRow): ProjectRegistration {
+function projectRegistrationFromRow({ id, name, cwd, archived, directory_identity, volume_uuid, additional_directories, deleted }: ProjectRegistrationRow): ProjectRegistration {
   return {
     id, name, cwd, archived, directoryIdentity: directory_identity,
     ...(deleted ? { deleted: true } : {}),
+    ...(volume_uuid ? { volumeUuid: volume_uuid } : {}),
     ...(additional_directories ? { additionalDirectoryBindings: JSON.parse(additional_directories) as ProjectDirectoryBinding[] } : {}),
   };
 }
@@ -553,7 +555,7 @@ export class Store {
     return true;
   }
 
-  bindAssistantWorkspace(binding: ProjectDirectoryBinding & { volumeUuid?: string }) {
+  bindAssistantWorkspace(binding: ProjectDirectoryBinding) {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.bindAssistantWorkspace(binding));
     this.db.prepare(`UPDATE assistant_workspace SET cwd = ?, directory_identity = ?, volume_uuid = ?
       WHERE singleton = 1 AND cwd IS NULL AND directory_identity IS NULL`).run(binding.cwd, binding.identity, binding.volumeUuid ?? null);
@@ -590,20 +592,25 @@ export class Store {
     this.db.prepare("UPDATE project_registrations SET deleted = 1 WHERE id = ?").run(id);
   }
 
-  addProjectRegistration(id: string, name: string, cwd: string, directoryIdentity: string, directories: ProjectDirectoryBinding[] = []) {
-    this.db.prepare(`INSERT INTO project_registrations (id, name, cwd, directory_identity, additional_directories)
-      VALUES (?, ?, ?, ?, ?)`).run(id, name, cwd, directoryIdentity, directories.length ? JSON.stringify(directories) : null);
+  addProjectRegistration(id: string, name: string, cwd: string, directoryIdentity: string,
+    directories: ProjectDirectoryBinding[] = [], volumeUuid?: string) {
+    this.db.prepare(`INSERT INTO project_registrations (id, name, cwd, directory_identity, additional_directories, volume_uuid)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(id, name, cwd, directoryIdentity, directories.length ? JSON.stringify(directories) : null,
+      volumeUuid ?? null);
   }
 
-  setProjectAdditionalDirectories(id: string, directories: ProjectDirectoryBinding[]) {
-    this.db.prepare("UPDATE project_registrations SET additional_directories = ? WHERE id = ? AND cwd IS NOT NULL")
-      .run(directories.length ? JSON.stringify(directories) : null, id);
+  replaceProjectAdditionalDirectories(id: string, previous: ProjectDirectoryBinding[], next: ProjectDirectoryBinding[]) {
+    const result = this.db.prepare(`UPDATE project_registrations SET additional_directories = ?
+      WHERE id = ? AND deleted = 0 AND cwd IS NOT NULL AND additional_directories IS ?`)
+      .run(next.length ? JSON.stringify(next) : null, id, previous.length ? JSON.stringify(previous) : null);
+    return result.changes === 1;
   }
 
-  confirmProjectDirectory(id: string, directoryIdentity: string, previousIdentity: string | null) {
-    const result = this.db.prepare(
-      "UPDATE project_registrations SET directory_identity = ? WHERE id = ? AND deleted = 0 AND directory_identity IS ?",
-    ).run(directoryIdentity, id, previousIdentity);
+  confirmProjectDirectory(id: string, directoryIdentity: string, previousIdentity: string | null,
+    volume?: { previous?: string; current?: string }) {
+    const result = this.db.prepare(`UPDATE project_registrations SET directory_identity = ?, volume_uuid = ?
+      WHERE id = ? AND deleted = 0 AND cwd IS NOT NULL AND directory_identity IS ? AND volume_uuid IS ?`)
+      .run(directoryIdentity, volume?.current ?? null, id, previousIdentity, volume?.previous ?? null);
     return result.changes === 1;
   }
 

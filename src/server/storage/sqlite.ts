@@ -12,6 +12,7 @@ const createProjectRegistrations = `
     archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0, 1)),
     deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
     directory_identity TEXT,
+    volume_uuid TEXT,
     additional_directories TEXT,
     CHECK (cwd IS NULL OR name IS NOT NULL)
   );
@@ -493,6 +494,9 @@ export function initializeSchema(db: DatabaseSync) {
         DROP TABLE old_project_registrations;
       `);
     } else {
+      if (!registrations.some(column => column.name === "volume_uuid")) {
+        db.exec("ALTER TABLE project_registrations ADD COLUMN volume_uuid TEXT");
+      }
       if (!registrations.some(column => column.name === "additional_directories")) {
         db.exec("ALTER TABLE project_registrations ADD COLUMN additional_directories TEXT");
       }

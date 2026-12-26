@@ -338,7 +338,10 @@ test("macOS 同卷设备变化可在启动和派发时恢复，读取不写库",
   const restarted = new ProjectCatalog([], openStore(), "darwin", settings);
   assert.equal(store.assistantWorkspace()?.identity, original.directoryIdentity);
   change();
+  const observe = t.mock.method(realpathSync, "native");
   assert.deepEqual(restarted.assistant(), original);
+  assert.equal(observe.mock.calls.filter(call => call.arguments[0] === options.cwd).length, 1);
+  observe.mock.restore();
   assert.deepEqual(restarted.requireActive(assistantProjectId), original);
   assert.equal(store.assistantWorkspace()?.identity, stale);
   assert.deepEqual(restarted.activateForDispatch(assistantProjectId), original);

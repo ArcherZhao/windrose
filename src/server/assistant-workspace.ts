@@ -2,8 +2,8 @@ import { lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { assistantProjectId } from "../assistant-id.ts";
 import { localProjectIdentity } from "../memory/project-key.ts";
-import { directoryVolumeUuid } from "../tools/volume-uuid.ts";
-import { directoryIdentity, identifyProjectDirectory, onlyDirectoryDeviceChanged, registeredDirectoryIdentity, type DirectoryReader } from "../tools/working-directory.ts";
+import { inspectDirectoryBinding, readDirectoryVolume, type DirectoryBinding } from "../tools/directory-binding.ts";
+import { directoryIdentity, identifyProjectDirectory, registeredDirectoryIdentity, type DirectoryReader } from "../tools/working-directory.ts";
 import type { RegisteredProject } from "./project-management.ts";
 import { RequestError } from "./request-error.ts";
 import type { Store } from "./store.ts";
@@ -11,11 +11,9 @@ import type { Store } from "./store.ts";
 export { assistantProjectId } from "../assistant-id.ts";
 export type AssistantWorkspaceOptions = {
   cwd: string; memoryRoot: string; privatePaths: string[];
-  readVolumeUuid?: typeof directoryVolumeUuid;
+  readVolumeUuid?: (cwd: string) => string | undefined;
 };
-export type AssistantDirectoryCandidate = {
-  cwd: string; identity: string; previousVolumeUuid?: string; volumeUuid?: string;
-};
+export type AssistantDirectoryCandidate = DirectoryBinding & { previousVolumeUuid?: string };
 
 export function hasReservedProjectMemory(options: AssistantWorkspaceOptions, store: Store) {
   // Refuse to claim an ID already present in the ordinary project namespace.
@@ -86,9 +84,10 @@ export class AssistantWorkspace {
     this.platform = platform;
   }
 
-  private pathIssue(projects: RegisteredProject[], binding: ReturnType<Store["assistantWorkspace"]>, read?: DirectoryReader) {
+  private pathIssue(projects: RegisteredProject[], binding: ReturnType<Store["assistantWorkspace"]>,
+    read?: DirectoryReader, observedCwd?: string) {
     try {
-      const cwd = canonicalPath(this.options.cwd);
+      const cwd = observedCwd ?? canonicalPath(this.options.cwd);
       const overlaps = (path: string) => {
         const canonical = canonicalPath(path);
         return containsPath(cwd, canonical) || containsPath(canonical, cwd);
@@ -105,16 +104,9 @@ export class AssistantWorkspace {
     }
   }
 
-  private deviceChange(row: ReturnType<Store["assistantWorkspace"]>, directory: ReturnType<DirectoryReader>) {
-    if (!row?.cwd || !row.identity || !directory) return;
-    const candidate = { cwd: directory.cwd, identity: registeredDirectoryIdentity(directory) };
-    if (onlyDirectoryDeviceChanged({ cwd: row.cwd, identity: row.identity }, candidate, this.platform)) return candidate;
-  }
-
-  private volumeUuid(binding: { cwd: string; identity: string }) {
-    if (this.platform !== "darwin") return;
-    const uuid = (this.options.readVolumeUuid ?? directoryVolumeUuid)(binding.cwd);
-    if (!uuid || !/^[a-f0-9]{32}$/.test(uuid) || uuid === "0".repeat(32)) return;
+  private volumeUuid(binding: DirectoryBinding) {
+    const uuid = readDirectoryVolume(binding.cwd, this.platform, this.options.readVolumeUuid);
+    if (!uuid) return;
     const current = identifyProjectDirectory(this.options.cwd);
     if (current?.cwd === binding.cwd && registeredDirectoryIdentity(current) === binding.identity) return uuid;
   }
@@ -128,10 +120,13 @@ export class AssistantWorkspace {
     if (!directory || directory.cwd !== row.cwd || !directory.directoryGeneration) return;
     const identity = registeredDirectoryIdentity(directory);
     if (identity === row.identity && row.volumeUuid) return;
-    if (identity !== row.identity && (!row.volumeUuid || !this.deviceChange(row, directory))) return;
-    if (this.pathIssue(projects, { ...row, identity }, read)) return;
+    if (identity !== row.identity && !row.volumeUuid) return;
     const uuid = this.volumeUuid({ cwd: row.cwd, identity });
-    if (!uuid || (row.volumeUuid && row.volumeUuid !== uuid)) return;
+    if (!uuid) return;
+    const state = inspectDirectoryBinding({ cwd: row.cwd, identity: row.identity, volumeUuid: row.volumeUuid },
+      { cwd: row.cwd, identity, volumeUuid: uuid }, this.platform);
+    if (state !== "match" && state !== "recover") return;
+    if (this.pathIssue(projects, { ...row, identity }, read, directory.cwd)) return;
     if (!this.store.confirmAssistantDirectory(row.cwd, identity, row.identity, { previous: row.volumeUuid, current: uuid })) {
       const current = this.store.assistantWorkspace();
       if (current?.cwd !== row.cwd || current.identity !== identity || current.volumeUuid !== uuid) {
@@ -150,16 +145,17 @@ export class AssistantWorkspace {
 
   private inspectBinding(row: ReturnType<Store["assistantWorkspace"]>, directory: ReturnType<DirectoryReader>) {
     if (!row?.cwd || !row.identity) return {};
-    const changed = this.deviceChange(row, directory);
-    const identity = directory && registeredDirectoryIdentity(directory);
-    if (!changed && (row.cwd !== directory?.cwd || row.identity !== identity)) {
+    if (!directory || row.cwd !== directory.cwd) {
       return { issue: "个人助理目录不可用或已变化，请恢复原目录" };
     }
-    if (!changed && (!row.volumeUuid || this.platform !== "darwin")) return {};
-    const binding = changed ?? { cwd: row.cwd, identity: row.identity };
-    const volumeUuid = this.volumeUuid(binding);
-    if (row.volumeUuid && row.volumeUuid === volumeUuid) return {};
-    if (!changed && !volumeUuid) return {};
+    const binding = { cwd: directory.cwd, identity: registeredDirectoryIdentity(directory) };
+    const changed = row.identity !== binding.identity;
+    const volumeUuid = changed || row.volumeUuid
+      ? readDirectoryVolume(binding.cwd, this.platform, this.options.readVolumeUuid) : undefined;
+    const state = inspectDirectoryBinding({ cwd: row.cwd, identity: row.identity, volumeUuid: row.volumeUuid },
+      { ...binding, volumeUuid }, this.platform);
+    if (state === "reject") return { issue: "个人助理目录不可用或已变化，请恢复原目录" };
+    if (state !== "confirm") return {};
     const candidate: AssistantDirectoryCandidate = { ...binding, previousVolumeUuid: row.volumeUuid, volumeUuid };
     const reason = changed ? "设备号已变化" : "所在卷已变化";
     return { candidate, issue: `个人助理目录${reason}，请在项目管理中核对并确认原目录` };
@@ -170,7 +166,7 @@ export class AssistantWorkspace {
     const row = this.store.assistantWorkspace();
     if (!row?.cwd || !row.identity) return;
     const { candidate, issue } = this.inspectBinding(row, read(this.options.cwd));
-    if (!candidate || this.pathIssue(projects, { ...row, identity: candidate.identity }, read)) return;
+    if (!candidate || this.pathIssue(projects, { ...row, identity: candidate.identity }, read, candidate.cwd)) return;
     return {
       id: assistantProjectId, name: "个人助理", source: "assistant" as const, cwd: row.cwd,
       directoryIdentity: row.identity, assistantDirectoryCandidate: candidate,
@@ -184,7 +180,7 @@ export class AssistantWorkspace {
     const identity = directory && registeredDirectoryIdentity(directory);
     const { candidate, issue: bindingIssue } = this.inspectBinding(row, directory);
     const binding = row && candidate ? { ...row, identity: candidate.identity } : row;
-    const conflict = !bindingIssue || candidate ? this.pathIssue(projects, binding, read) : undefined;
+    const conflict = !bindingIssue || candidate ? this.pathIssue(projects, binding, read, directory?.cwd) : undefined;
     let issue = conflict ?? bindingIssue;
     if (!issue && !directory) {
       try {
@@ -213,7 +209,7 @@ export class AssistantWorkspace {
       throw new RequestError(400, "个人助理目录无法创建，请在工作机核对目录", "ASSISTANT_DIRECTORY_UNAVAILABLE");
     }
     const directory = identifyProjectDirectory(this.options.cwd);
-    const issue = this.pathIssue(projects, this.store.assistantWorkspace());
+    const issue = this.pathIssue(projects, this.store.assistantWorkspace(), undefined, directory?.cwd);
     if (!directory || issue) throw new RequestError(400, issue ?? "个人助理目录不可用", "ASSISTANT_DIRECTORY_UNAVAILABLE");
     const binding = { cwd: directory.cwd, identity: registeredDirectoryIdentity(directory) };
     const row = this.store.bindAssistantWorkspace({ ...binding, volumeUuid: this.volumeUuid(binding) });

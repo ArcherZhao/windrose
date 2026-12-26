@@ -6,6 +6,13 @@ function directoryPaths(value) {
   return value.split(/\r?\n/).filter(line => line.trim());
 }
 
+function confirmationHint(project) {
+  const directory = project.source === "assistant" ? "个人助理目录" : "项目主目录";
+  if (project.directoryVolumeChanged) return `${directory}所在卷已变化。请在工作机核对原目录，再确认绑定。`;
+  if (project.directoryDeviceChanged) return `文件系统设备号已变化。请在工作机核对这里仍是原来的${directory}，再确认绑定。`;
+  return "再次派发前，请确认这里仍是原项目目录。";
+}
+
 function AdditionalDirectoriesInput({ value, onChange, disabled }) {
   return <label>额外目录
     <textarea value={value} onChange={event => onChange(event.target.value)} rows={3}
@@ -292,13 +299,7 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                   {project.additionalDirectories?.length > 0 && <ul className="project-additional-directories" aria-label="额外目录">
                     {project.additionalDirectories.map(path => <li key={path}><code>{path}</code></li>)}
                   </ul>}
-                  {project.directoryConfirmationToken && <p className="muted">{project.directoryVolumeChanged
-                    ? "个人助理目录所在卷已变化。请在工作机核对原目录，再确认绑定。"
-                    : project.directoryDeviceChanged
-                    ? project.source === "assistant"
-                      ? "文件系统设备号已变化。请在工作机核对这里仍是个人助理的原目录，再确认绑定。"
-                      : "文件系统设备号已变化。请核对这里仍是原项目目录，再确认绑定。"
-                    : "再次派发前，请确认这里仍是原项目目录。"}</p>}
+                  {project.directoryConfirmationToken && <p className="muted">{confirmationHint(project)}</p>}
                   {project.directoryUnavailable && !project.directoryConfirmationToken &&
                     <p className="muted">原目录已移动、不可访问或被替换。</p>}
                   {archivedOnly && project.source === "config" && <p className="muted">由工作机配置管理。</p>}
@@ -309,7 +310,7 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                       const directory = project.source === "assistant" ? "目录" : "项目目录";
                       if (!window.confirm(`确认 ${project.cwd} 仍是「${project.name}」原来的${directory}？`)) return;
                       const feedback = project.source === "assistant" ? "已确认个人助理目录。"
-                        : project.directoryDeviceChanged && project.additionalDirectories?.length
+                        : project.additionalDirectories?.length
                         ? "已确认项目主目录。若派发提示额外目录不可用，请在完整项目管理中点击「编辑额外目录」，移除失配路径并保存，核对后重新添加。"
                         : "已确认项目目录。";
                       void save(project.id, { confirmDirectory: project.directoryConfirmationToken }, `确认${directory}`, feedback);
