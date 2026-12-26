@@ -8,7 +8,7 @@ import { directoryIdentity, directoryIdentityAsync, identifyProjectDirectory, id
 import { RequestError } from "./request-error.ts";
 import type { ProjectDirectoryBinding, ProjectRegistration, Store } from "./store.ts";
 import { AssistantWorkspace, assistantDirectoryMatcher, assistantProjectId, conflictsWithAssistantDirectory,
-  hasReservedProjectMemory, type AssistantWorkspaceOptions } from "./assistant-workspace.ts";
+  hasReservedProjectMemory, type AssistantDirectoryCandidate, type AssistantWorkspaceOptions } from "./assistant-workspace.ts";
 
 export type Project = {
   id: string; name: string; cwd: string; additionalDirectories?: string[];
@@ -19,7 +19,7 @@ export type RegisteredProject = Project & {
   archived?: true; source: "config" | "managed" | "assistant"; directoryIdentity?: string;
   additionalDirectoryBindings?: ProjectDirectoryBinding[];
   assistantUnavailableReason?: string;
-  assistantDirectoryCandidate?: ProjectDirectoryBinding;
+  assistantDirectoryCandidate?: AssistantDirectoryCandidate;
 };
 type WorkspaceCheck = (active: RegisteredProject, readBinding: (path: string) => ProjectDirectoryBinding | undefined) => void;
 type ObservedDirectory = NonNullable<ReturnType<typeof identifyProjectDirectory>>;
@@ -107,6 +107,10 @@ function canConfirmDirectory(project: RegisteredProject, directory: ObservedDire
 function directoryConfirmationToken(project: RegisteredProject, { cwd, identity }: ProjectDirectoryBinding) {
   const input = project.directoryIdentity ?
     [project.id, project.cwd, project.directoryIdentity, cwd, identity] : [project.id, project.cwd, identity];
+  if (project.assistantDirectoryCandidate) {
+    const { previousVolumeUuid, volumeUuid } = project.assistantDirectoryCandidate;
+    input.push(previousVolumeUuid ?? "", volumeUuid ?? "");
+  }
   return createHash("sha256").update(JSON.stringify(input)).digest("hex");
 }
 
@@ -116,7 +120,8 @@ export function projectDirectoryPresentation(project: RegisteredProject, platfor
   if (project.source === "assistant") {
     const candidate = project.assistantDirectoryCandidate;
     return { cwd: project.cwd, ...(project.assistantUnavailableReason ? { directoryUnavailable: true as const } : {}),
-      ...(candidate ? { directoryDeviceChanged: true as const,
+      ...(candidate ? { ...(candidate.identity !== project.directoryIdentity ? { directoryDeviceChanged: true as const } :
+        { directoryVolumeChanged: true as const }),
         directoryConfirmationToken: directoryConfirmationToken(project, candidate) } : {}) };
   }
   const directory = observeManagedDirectory(project, read);
@@ -261,10 +266,12 @@ export class ProjectCatalog {
     }
     if (existing?.cwd) {
       this.assistantDirectory = assistant?.cwd ?? existing.cwd;
-      const matches = assistantDirectoryMatcher(this.assistantDirectory, existing, directoryReader());
+      const read = directoryReader();
+      const matches = assistantDirectoryMatcher(this.assistantDirectory, existing, read);
       if (projects.some(project => conflictsWithAssistantDirectory(project, matches))) {
         throw new Error("普通项目目录与内置个人助理冲突");
       }
+      this.assistantWorkspace?.reconcileVolume(projects, read);
     } else if (this.assistantWorkspace) {
       this.assistantDirectory = assistant?.cwd;
     }
@@ -300,6 +307,15 @@ export class ProjectCatalog {
 
   requireActive(id: string, allowPreviousId = false) {
     return this.activeProject(id, allowPreviousId).project;
+  }
+
+  activateForDispatch(id: string) {
+    if (id === assistantProjectId && this.assistantWorkspace) {
+      const projects = this.list();
+      this.assistantWorkspace.reconcileVolume(projects, directoryReader());
+      return this.assistantWorkspace.requireActive(projects);
+    }
+    return this.requireActive(id);
   }
 
   toolOptionsTarget(id: string) {
@@ -497,7 +513,7 @@ export class ProjectCatalog {
       }
       const candidate = project.assistantDirectoryCandidate;
       if (!candidate || !project.directoryIdentity || directoryConfirmationToken(project, candidate) !== change.confirmDirectory ||
-          !this.store.confirmAssistantDirectory(project.cwd, candidate.identity, project.directoryIdentity)) {
+          !this.assistantWorkspace.confirmDirectory(candidate, project.directoryIdentity)) {
         throw new RequestError(409, "个人助理目录已变化，请刷新项目列表后核对目录", "PROJECT_DIRECTORY_CONFIRMATION_STALE");
       }
       return id;

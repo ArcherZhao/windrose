@@ -971,7 +971,7 @@ export function createDispatchRuntime({
       reviewing = reviewWorkspace !== undefined;
       reviewDirectories = reviewWorkspace?.additional.map(({ cwd }) => cwd);
       const task = store.task(assignment.taskId);
-      const project = projects.requireActive(task.projectId);
+      const project = projects.activateForDispatch(task.projectId);
       const session = store.assignmentSession(assignmentId);
       const pa = store.paAssignment(assignmentId);
       const tool = config.tools.find(tool => tool.id === assignment.toolId);

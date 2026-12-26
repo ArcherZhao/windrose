@@ -165,7 +165,7 @@ export function initializeSchema(db: DatabaseSync) {
     ${createProjectRegistrations}
     CREATE TABLE IF NOT EXISTS assistant_workspace (
       singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-      cwd TEXT, directory_identity TEXT,
+      cwd TEXT, directory_identity TEXT, volume_uuid TEXT,
       project_id TEXT NOT NULL,
       CHECK ((cwd IS NULL) = (directory_identity IS NULL))
     );
@@ -182,6 +182,9 @@ export function initializeSchema(db: DatabaseSync) {
   `);
   writeTransaction(db, () => {
     initializeMemoryWrites(db);
+    if (!db.prepare("PRAGMA table_info(assistant_workspace)").all().some(column => column.name === "volume_uuid")) {
+      db.exec("ALTER TABLE assistant_workspace ADD COLUMN volume_uuid TEXT");
+    }
     const checkpoints = db.prepare("PRAGMA table_info(assignment_execution_checkpoints)").all();
     if (!checkpoints.some(column => column.name === "execution_token")) {
       db.exec("ALTER TABLE assignment_execution_checkpoints ADD COLUMN execution_token TEXT");

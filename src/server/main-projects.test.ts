@@ -800,7 +800,20 @@ test("项目管理仅为待确认的助理目录提供确认入口，确认后�
   if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
   using db = new DatabaseSync(config.databasePath);
   const stale = `${dev + 1n}:${ino}:${birthtimeNs}`;
-  db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(stale);
+  const binding = db.prepare("SELECT directory_identity,volume_uuid FROM assistant_workspace");
+  const original = binding.get()!;
+  if (original.volume_uuid) {
+    db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(stale);
+    assert.equal((await management()).assistantDirectory, undefined);
+    const active = (await (await service.request("/api/bootstrap")).json()).assistant;
+    assert.equal(active.directoryUnavailable, undefined);
+    assert.equal(binding.get()?.directory_identity, stale);
+    const automatic = await dispatch("same-volume");
+    assert.equal(automatic.status, 201);
+    await readState(service, (await automatic.json()).taskId, 0, "succeeded");
+    assert.deepEqual(binding.get(), original);
+  }
+  db.prepare("UPDATE assistant_workspace SET directory_identity = ?, volume_uuid = NULL").run(stale);
   const view = await management();
   assert.deepEqual(view.projects.map((project: { id: string }) => project.id), ["test"]);
   assert.equal(view.assistantDirectory.id, assistantProjectId);

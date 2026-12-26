@@ -8,6 +8,7 @@ import { getProjectIdentity } from "../memory/project-key.ts";
 import { assistantProjectId } from "./assistant-workspace.ts";
 import { ProjectCatalog, projectAvailability, projectDirectoryBinding, projectDirectoryPresentation, type Project } from "./project-management.ts";
 import { Store } from "./store.ts";
+import { DatabaseSync } from "node:sqlite";
 
 async function fixture(t: TestContext) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "windrose-assistant-")));
@@ -24,7 +25,7 @@ async function fixture(t: TestContext) {
     return store;
   };
   const catalog = (store: Store, config: Project[] = []) => new ProjectCatalog(config, store, process.platform, options);
-  return { root, options, openStore, catalog };
+  return { root, database, options, openStore, catalog };
 }
 
 test("无项目时助理惰性创建固定工作目录并持久化身份，重启可复用", async t => {
@@ -42,7 +43,9 @@ test("无项目时助理惰性创建固定工作目录并持久化身份，重�
   const active = projects.requireActive(assistantProjectId);
   const binding = projectDirectoryBinding(options.cwd)!;
   assert.equal(active.cwd, binding.cwd);
-  assert.deepEqual(store.assistantWorkspace(), { ...binding, projectId: assistantProjectId });
+  const { volumeUuid, ...saved } = store.assistantWorkspace()!;
+  assert.deepEqual(saved, { ...binding, projectId: assistantProjectId });
+  if (volumeUuid) assert.match(volumeUuid, /^[a-f0-9]{32}$/);
   await assert.rejects(stat(join(options.cwd, ".git")), { code: "ENOENT" });
   const second = await projects.additionalDirectoriesForSession(assistantProjectId);
   assert.deepEqual(second.directories, []);
@@ -315,7 +318,103 @@ test("任务历史会话来源须已交付且匹配目标、工具与会话范�
   assert.equal(lookup(), false);
 });
 
-test("macOS 设备号变化时启动和运行期均需人工确认，过期凭据不能改写绑定", async t => {
+test("macOS 同卷设备变化可在启动和派发时恢复，读取不写库", async t => {
+  const { database, options, openStore } = await fixture(t);
+  const store = openStore();
+  const volumeUuid = "a".repeat(32);
+  const settings = { ...options, readVolumeUuid: () => volumeUuid };
+  const initial = new ProjectCatalog([], store, "darwin", settings);
+  const original = initial.requireActive(assistantProjectId);
+  assert.equal(store.assistantWorkspace()?.volumeUuid, volumeUuid);
+  const { dev, ino, birthtimeNs } = await stat(original.cwd, { bigint: true });
+  if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
+  using db = new DatabaseSync(database);
+  const stale = `${dev + 1n}:${ino}:${birthtimeNs}`;
+  const change = () => db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(stale);
+  db.exec("ALTER TABLE assistant_workspace DROP COLUMN volume_uuid");
+  new ProjectCatalog([], openStore(), "darwin", settings);
+  assert.equal(store.assistantWorkspace()?.volumeUuid, volumeUuid);
+  change();
+  const restarted = new ProjectCatalog([], openStore(), "darwin", settings);
+  assert.equal(store.assistantWorkspace()?.identity, original.directoryIdentity);
+  change();
+  assert.deepEqual(restarted.assistant(), original);
+  assert.deepEqual(restarted.requireActive(assistantProjectId), original);
+  assert.equal(store.assistantWorkspace()?.identity, stale);
+  assert.deepEqual(restarted.activateForDispatch(assistantProjectId), original);
+  assert.equal(store.assistantWorkspace()?.identity, original.directoryIdentity);
+  change();
+  for (const uuid of [undefined, "b".repeat(32)]) {
+    const other = new ProjectCatalog([], openStore(), "darwin", { ...options, readVolumeUuid: () => uuid });
+    assert.equal(projectAvailability(other.assistant()!).needsDirectoryConfirmation, true);
+    assert.throws(() => other.activateForDispatch(assistantProjectId), /确认原目录/);
+    assert.equal(store.assistantWorkspace()?.identity, stale);
+  }
+  const different = new ProjectCatalog([], openStore(), "darwin", { ...options, readVolumeUuid: () => "b".repeat(32) });
+  const token = projectDirectoryPresentation(different.assistant()!, "darwin").directoryConfirmationToken!;
+  different.update(assistantProjectId, { confirmDirectory: token });
+  assert.equal(store.assistantWorkspace()?.volumeUuid, "b".repeat(32));
+});
+
+test("macOS 人工确认绑定新旧卷，卷变化或证据缺失时旧令牌失效", async t => {
+  const { database, options, openStore } = await fixture(t);
+  const store = openStore();
+  const originalVolume = "a".repeat(32);
+  let volume: string | undefined = originalVolume;
+  const settings = { ...options, readVolumeUuid: () => volume };
+  const catalog = new ProjectCatalog([], store, "darwin", settings);
+  const original = catalog.requireActive(assistantProjectId);
+  const { dev, ino, birthtimeNs } = await stat(original.cwd, { bigint: true });
+  if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
+  using db = new DatabaseSync(database);
+  const stale = `${dev + 1n}:${ino}:${birthtimeNs}`;
+  const token = () => {
+    const presentation = projectDirectoryPresentation(catalog.assistant()!, "darwin");
+    assert.ok(presentation.directoryConfirmationToken);
+    return { confirmDirectory: presentation.directoryConfirmationToken };
+  };
+  const rejectStale = (change: ReturnType<typeof token>) => {
+    const before = store.assistantWorkspace();
+    assert.throws(() => catalog.update(assistantProjectId, change), (error: any) => error.status === 409);
+    assert.deepEqual(store.assistantWorkspace(), before);
+  };
+  volume = "b".repeat(32);
+  const sameDevice = catalog.assistant()!;
+  assert.equal(projectAvailability(sameDevice).needsDirectoryConfirmation, true);
+  assert.equal(projectDirectoryPresentation(sameDevice, "darwin").directoryDeviceChanged, undefined);
+  assert.throws(() => catalog.activateForDispatch(assistantProjectId), /卷.*确认原目录/);
+  const sameDeviceToken = token();
+  volume = undefined;
+  assert.deepEqual(catalog.requireActive(assistantProjectId), original);
+  rejectStale(sameDeviceToken);
+  volume = "b".repeat(32);
+  db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(stale);
+  const forB = token();
+  volume = "c".repeat(32);
+  rejectStale(forB);
+  const forC = token();
+  volume = undefined;
+  rejectStale(forC);
+  const unreadable = token();
+  volume = "c".repeat(32);
+  rejectStale(unreadable);
+  db.prepare("UPDATE assistant_workspace SET volume_uuid = ?").run("d".repeat(32));
+  rejectStale(forC);
+  const before = store.assistantWorkspace();
+  const approval = token();
+  let probes = 0;
+  const changing = new ProjectCatalog([], openStore(), "darwin", {
+    ...options, readVolumeUuid: () => ++probes === 1 ? volume : "e".repeat(32),
+  });
+  probes = 0;
+  assert.throws(() => changing.update(assistantProjectId, approval), (error: any) => error.status === 409);
+  assert.deepEqual(store.assistantWorkspace(), before);
+  catalog.update(assistantProjectId, token());
+  assert.equal(store.assistantWorkspace()?.volumeUuid, volume);
+  assert.equal(store.assistantWorkspace()?.identity, original.directoryIdentity);
+});
+
+test("macOS 无原卷证据时启动和运行期均需人工确认，过期凭据不能改写绑定", async t => {
   const { root, options, openStore } = await fixture(t);
   const store = openStore();
   const ordinary = { id: "ordinary", name: "ordinary", cwd: join(root, "ordinary") };
@@ -327,7 +426,8 @@ test("macOS 设备号变化时启动和运行期均需人工确认，过期凭�
   const identity = (device: bigint) => `${device}:${ino}:${birthtimeNs}`;
   const stale = identity(dev + 1n);
   const newer = identity(dev + 2n);
-  assert.equal(store.confirmAssistantDirectory(original.cwd, stale, original.directoryIdentity!), true);
+  assert.equal(store.confirmAssistantDirectory(original.cwd, stale, original.directoryIdentity!,
+    { previous: store.assistantWorkspace()?.volumeUuid }), true);
   const pending = (catalog: ProjectCatalog) => {
     const project = catalog.assistant()!;
     assert.equal(projectAvailability(project).directoryUnavailable, true);
@@ -379,7 +479,7 @@ test("macOS 设备号变化时启动和运行期均需人工确认，过期凭�
 test("助理目录仅创建时间或 inode 变化、非 macOS 设备号变化均不能确认", async t => {
   const { options, openStore } = await fixture(t);
   const store = openStore();
-  const original = new ProjectCatalog([], store, "darwin", options).requireActive(assistantProjectId);
+  const original = new ProjectCatalog([], store, "darwin", { ...options, readVolumeUuid: () => undefined }).requireActive(assistantProjectId);
   const { dev, ino, birthtimeNs } = await stat(original.cwd, { bigint: true });
   if (!birthtimeNs) return t.skip("文件系统未提供目录创建时间");
   for (const [platform, identity] of [

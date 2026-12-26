@@ -292,7 +292,9 @@ export function ProjectManager({ request, mutations, tools = [], workstationName
                   {project.additionalDirectories?.length > 0 && <ul className="project-additional-directories" aria-label="额外目录">
                     {project.additionalDirectories.map(path => <li key={path}><code>{path}</code></li>)}
                   </ul>}
-                  {project.directoryConfirmationToken && <p className="muted">{project.directoryDeviceChanged
+                  {project.directoryConfirmationToken && <p className="muted">{project.directoryVolumeChanged
+                    ? "个人助理目录所在卷已变化。请在工作机核对原目录，再确认绑定。"
+                    : project.directoryDeviceChanged
                     ? project.source === "assistant"
                       ? "文件系统设备号已变化。请在工作机核对这里仍是个人助理的原目录，再确认绑定。"
                       : "文件系统设备号已变化。请核对这里仍是原项目目录，再确认绑定。"

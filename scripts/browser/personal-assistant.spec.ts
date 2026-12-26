@@ -10,6 +10,45 @@ const assistantId = "@windrose-assistant";
 const assistantOnly = test.extend({ assistantEnabled: true, noProjects: true });
 const withProject = test.extend({ assistantEnabled: true });
 
+assistantOnly("助理目录同卷设备号变化时可直接派发，异卷时提示核对", async ({ page, workstation, request }) => {
+  test.skip(process.platform !== "darwin", "仅 macOS 支持卷身份核验");
+  const { origin, databasePath } = workstation;
+  await page.goto(`${origin}/?new`);
+  const dispatch = async (instruction: string) => {
+    await input(page).fill(instruction);
+    const response = page.waitForResponse(res => res.status() === 201 && isBoundRequest(res.url(), "/api/tasks"));
+    await send(page).click();
+    const { taskId } = await (await response).json();
+    await expect.poll(async () => (await taskAssignments(origin, request, taskId))[0].state).toBe("succeeded");
+  };
+  await dispatch("首次绑定");
+  using db = new DatabaseSync(databasePath);
+  const binding = db.prepare("SELECT directory_identity,volume_uuid FROM assistant_workspace");
+  const original = binding.get()!;
+  test.skip(!original.volume_uuid, "当前文件系统未提供卷 UUID");
+  const { dev, ino, birthtimeNs } = await stat(join(dirname(databasePath), "assistant"), { bigint: true });
+  const stale = `${dev + 1n}:${ino}:${birthtimeNs}`;
+  db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(stale);
+  await page.goto(`${origin}/?new`);
+  await input(page).fill("同卷派发");
+  await expect(send(page)).toBeEnabled();
+  expect(binding.get()?.directory_identity).toBe(stale);
+  await dispatch("同卷派发");
+  expect(binding.get()).toEqual(original);
+  db.prepare("UPDATE assistant_workspace SET volume_uuid = ?").run("a".repeat(32));
+  await page.goto(`${origin}/?new`);
+  await input(page).fill("异卷派发");
+  await expect(send(page)).toBeDisabled();
+  await expect(page.getByText(/个人助理目录所在卷已变化/)).toBeVisible();
+  await page.getByRole("button", { name: "项目管理", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "项目管理", exact: true });
+  await expect(dialog.getByText(/个人助理目录所在卷已变化/)).toBeVisible();
+  page.once("dialog", prompt => prompt.accept());
+  await dialog.getByRole("button", { name: "确认原目录" }).click();
+  await expect(dialog.getByRole("button", { name: "确认原目录" })).toHaveCount(0);
+  expect(binding.get()).toEqual(original);
+});
+
 assistantOnly("助理目录设备号变化后须在项目管理中人工确认才能派发", async ({ page, workstation, request }) => {
   test.skip(process.platform !== "darwin", "仅 macOS 支持确认设备号变化");
   const { origin, databasePath } = workstation;
@@ -24,7 +63,7 @@ assistantOnly("助理目录设备号变化后须在项目管理中人工确认�
   const { dev, ino, birthtimeNs } = await stat(cwd, { bigint: true });
   const db = new DatabaseSync(databasePath);
   try {
-    db.prepare("UPDATE assistant_workspace SET directory_identity = ?").run(`${dev + 1n}:${ino}:${birthtimeNs}`);
+    db.prepare("UPDATE assistant_workspace SET directory_identity = ?, volume_uuid = NULL").run(`${dev + 1n}:${ino}:${birthtimeNs}`);
   } finally { db.close(); }
   await page.goto(`${origin}/?new`);
   await input(page).fill("保留草稿");

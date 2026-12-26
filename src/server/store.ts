@@ -535,11 +535,13 @@ export class Store {
   }
 
   assistantWorkspace() {
-    const row = this.db.prepare(`SELECT cwd, directory_identity AS identity, project_id AS projectId
+    const row = this.db.prepare(`SELECT cwd, directory_identity AS identity, project_id AS projectId, volume_uuid AS volumeUuid
       FROM assistant_workspace WHERE singleton = 1`).get() as {
-      cwd: string | null; identity: string | null; projectId: string;
+      cwd: string | null; identity: string | null; projectId: string; volumeUuid: string | null;
     } | undefined;
-    return row && { ...row };
+    if (!row) return;
+    const { volumeUuid, ...binding } = row;
+    return { ...binding, ...(volumeUuid ? { volumeUuid } : {}) };
   }
 
   initializeAssistantWorkspace(projectId: string) {
@@ -551,20 +553,21 @@ export class Store {
     return true;
   }
 
-  bindAssistantWorkspace(binding: ProjectDirectoryBinding) {
+  bindAssistantWorkspace(binding: ProjectDirectoryBinding & { volumeUuid?: string }) {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.bindAssistantWorkspace(binding));
-    this.db.prepare(`UPDATE assistant_workspace SET cwd = ?, directory_identity = ?
-      WHERE singleton = 1 AND cwd IS NULL AND directory_identity IS NULL`).run(binding.cwd, binding.identity);
+    this.db.prepare(`UPDATE assistant_workspace SET cwd = ?, directory_identity = ?, volume_uuid = ?
+      WHERE singleton = 1 AND cwd IS NULL AND directory_identity IS NULL`).run(binding.cwd, binding.identity, binding.volumeUuid ?? null);
     return this.assistantWorkspace();
   }
 
-  confirmAssistantDirectory(cwd: string, directoryIdentity: string, previousIdentity: string) {
+  confirmAssistantDirectory(cwd: string, directoryIdentity: string, previousIdentity: string,
+    volume?: { previous?: string; current?: string }) {
     if (!this.db.isTransaction) {
-      return writeTransaction(this.db, () => this.confirmAssistantDirectory(cwd, directoryIdentity, previousIdentity));
+      return writeTransaction(this.db, () => this.confirmAssistantDirectory(cwd, directoryIdentity, previousIdentity, volume));
     }
-    const result = this.db.prepare(`UPDATE assistant_workspace SET directory_identity = ?
-      WHERE singleton = 1 AND project_id = ? AND cwd = ? AND directory_identity = ?`)
-      .run(directoryIdentity, assistantProjectId, cwd, previousIdentity);
+    const result = this.db.prepare(`UPDATE assistant_workspace SET directory_identity = ?, volume_uuid = ?
+      WHERE singleton = 1 AND project_id = ? AND cwd = ? AND directory_identity = ? AND volume_uuid IS ?`)
+      .run(directoryIdentity, volume?.current ?? null, assistantProjectId, cwd, previousIdentity, volume?.previous ?? null);
     return result.changes === 1;
   }
 
