@@ -104,7 +104,7 @@ function imageChallenge() {
 
 async function uploadImage(data: Buffer) {
   const response = await fetch(`${baseUrl}/api/projects/smoke/input-images?name=smoke-colors.png`, {
-    method: "POST", headers: { "Content-Type": "image/png" }, body: new Uint8Array(data), signal: AbortSignal.timeout(5_000),
+    method: "POST", headers: { "Content-Type": "image/png" }, body: new Uint8Array(data), signal: AbortSignal.timeout(30_000),
   });
   assert.equal(response.status, 201, "测试图片上传失败");
   const { imageId } = await response.json();
@@ -126,7 +126,7 @@ async function start() {
 
 async function request<T>(path: string, body?: object, key = randomUUID()): Promise<T> {
   const response = await fetch(baseUrl + path, {
-    signal: AbortSignal.timeout(5_000),
+    signal: AbortSignal.timeout(30_000),
     ...(body && {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": key },

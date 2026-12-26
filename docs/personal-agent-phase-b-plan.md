@@ -150,7 +150,7 @@
 ### 第三批验收记录
 
 - B05、B06：[巡检批次](../src/server/pa-attention.test.ts) 和 [工作机集成](../src/server/pa-settlement.test.ts) 验证持续停滞合并、忽略、恢复后再提醒、旧库升级和投递前复核。批次与提醒同事务保存，提交后才向已选设备排队，内存待发最长保留 60 秒。已有的旧提醒不补推。
-- B07、B08：[本机与远程入口](../src/server/main.test.ts) 验证普通订阅不会自动获得 PA 提醒、远程不能开启及换钥重置。[发送服务](../src/server/push-service.test.ts) 使用受控传输验证超时不重复发送、固定载荷和取消待发。
+- B07、B08：[本机与远程入口](../src/server/main-sessions.test.ts) 验证普通订阅不会自动获得 PA 提醒、远程不能开启及换钥重置。[发送服务](../src/server/push-service.test.ts) 使用受控传输验证超时不重复发送、固定载荷和取消待发。
 - [通知面板](../scripts/browser/pa-notifications.spec.ts) 与 [Service Worker](../web/pwa-runtime.test.mjs) 验证当前设备选择、旧版能力检查、固定文案及点击定位。按 [README](../README.md) 在本机工作台的「工作机通知」中单独开启或关闭。远程手机页面不能自行开启。
 - 自动化使用临时数据库、本机 HTTP、测试 HTTPS 入口和模拟推送。未向真实设备外发，真实浏览器后台送达率及操作系统通知行为需另行实测。
 

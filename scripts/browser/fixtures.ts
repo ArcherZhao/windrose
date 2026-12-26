@@ -2,10 +2,9 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as base } from "@playwright/test";
-import { build } from "vite";
 import { effectiveMemoryConfig, readMemoryConfig } from "../../src/memory/config.ts";
 import { corruptMemoryIndexBaseWithWal } from "../../src/memory/index-db.test-fixture.ts";
 import { openMemoryIndex } from "../../src/memory/index-db.ts";
@@ -110,13 +109,9 @@ export const test = base.extend<{
   noProjects: [false, { option: true }],
   autoDismissDuplicates: [false, { option: true }],
   browserBuild: [async ({}, use) => {
-    const directory = await mkdtemp(join(tmpdir(), "windrose-browser-build-"));
-    try {
-      await build({ root: resolve("web"), base: "./", logLevel: "error", build: { outDir: directory } });
-      await use(directory);
-    } finally {
-      await rm(directory, { recursive: true, force: true });
-    }
+    const directory = process.env.WINDROSE_BROWSER_BUILD;
+    if (!directory) throw new Error("浏览器测试缺少前端构建，请通过 Playwright 配置启动");
+    await use(directory);
   }, { scope: "worker" }],
   workstation: async ({ browserBuild, workstationMode, autoDismissDuplicates, assistantEnabled, noProjects }, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-db-"));
@@ -182,6 +177,35 @@ export const test = base.extend<{
             await writeFile(join(directory, "review-write.txt"), "审稿期间发生的写入");
           }
           return { text: "## 结论\n\n**CONCERNS** 需要核验。\n\n## 修订建议\n\n补充边界测试。" };
+        }
+        if (options.prompt === "长标题工具活动") {
+          options.onReady?.();
+          for (let index = 0; index < 3; index++) {
+            options.onVisibleText?.(`第 ${index + 1} 步。`, `step-${index}`);
+            options.onActivity?.({ id: `long-${index}`, kind: "execute", status: "completed", at: new Date().toISOString(),
+              title: "pnpm test --test-timeout=120000 src/server/main.test.ts src/server/store-follow-up.test.ts" });
+          }
+          return { text: "长标题活动已交付。" };
+        }
+        if (options.prompt === "连续长命令" || options.prompt === "连续长命令执行中") {
+          options.onReady?.();
+          options.onPromptSent?.();
+          for (let index = 0; index < 3; index++) {
+            options.onActivity?.({ id: `command-${index}`, kind: "execute", status: "completed", at: new Date().toISOString(),
+              title: `node --test ${"src/server/a-very-long-test-file-name.test.ts ".repeat(12)}` });
+          }
+          if (options.prompt === "连续长命令执行中") await sessionDelivery.promise;
+          return { text: "长命令已交付。" };
+        }
+        if (options.prompt === "连续活动开头") {
+          options.onReady?.();
+          const at = new Date().toISOString();
+          options.onActivity?.({ id: "lead-0", kind: "read", status: "completed", at, title: "README.md" });
+          options.onThought?.("先看说明。");
+          options.onActivity?.({ id: "lead-1", kind: "read", status: "completed", at, title: "package.json" });
+          // Text that differs from the result keeps the activity group nested in the process disclosure.
+          options.onVisibleText?.("过程中的说明。");
+          return { text: "连续活动已交付。" };
         }
         if (options.prompt === activityOnlyPrompt || options.prompt === activityAfterTextPrompt) {
           options.onReady?.();

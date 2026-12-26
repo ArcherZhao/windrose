@@ -11,7 +11,7 @@
     "remote": "node scripts/remote.ts",
     "build": "vite build web --base ./ --outDir ../dist --emptyOutDir",
     "test": "node --test --test-timeout=120000",
-    "test:browser": "playwright test --workers=1",
+    "test:browser": "playwright test",
     "memory:eval": "node scripts/memory-eval.ts",
     "memory:init": "node scripts/memory-init.ts",
     "memory:migrate-legacy": "node scripts/memory-migrate-legacy.ts",

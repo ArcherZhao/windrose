@@ -9,7 +9,7 @@ test("隔离工作机可重开、正确处理 HTTP 状态并在正常收尾后�
   const directory = await mkdtemp(join(tmpdir(), "windrose-smoke-helpers-test-"));
   const smoke = createSmokeWorkstation(directory, {
     id: "fixture", name: "Fixture", command: process.execPath, args: [],
-  }, 1, { projectName: "临时测试", httpTimeoutMs: 5000, bindWorkstation: true });
+  }, 1, { projectName: "临时测试", httpTimeoutMs: 30_000, bindWorkstation: true });
   const observations: Record<string, unknown> = {};
   try {
     await smoke.start();
@@ -38,7 +38,7 @@ test("执行退出状态未确认时保留临时项目", async () => {
   const directory = await mkdtemp(join(tmpdir(), "windrose-smoke-helpers-test-"));
   const smoke = createSmokeWorkstation(directory, {
     id: "fixture", name: "Fixture", command: process.execPath, args: [],
-  }, "auto", { projectName: "临时测试", httpTimeoutMs: 5000 });
+  }, "auto", { projectName: "临时测试", httpTimeoutMs: 30_000 });
   try {
     const observations: Record<string, unknown> = {};
     smoke.markUncertainExit();

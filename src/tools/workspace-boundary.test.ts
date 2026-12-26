@@ -12,7 +12,7 @@ test("项目工具启动、协议连接及原生请求只能通过受检入口",
   const raw: string[] = [];
   for (const area of ["server", "tools"]) {
     for (const name of readdirSync(join(root, area), { recursive: true, encoding: "utf8" })) {
-      if (!name.endsWith(".ts") || name.includes(".test.")) continue;
+      if (!name.endsWith(".ts") || /\.test[.-]/.test(name)) continue;
       const file = area + "/" + name.replaceAll("\\", "/");
       const source = readFileSync(join(root, file), "utf8");
       if (!/child_process|tool-workspace|acp-v[12]|agentclientprotocol|\.stdin|\.agent\b/.test(source)) continue;

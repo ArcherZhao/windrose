@@ -146,7 +146,7 @@ type ToolAuthOperationView = {
     - 在途探测写回缓存前校验 `startedEpoch === currentEpoch`，延迟返回的旧探测结果直接丢弃，不得反写新账号缓存。
 - **派发认证失败同步更新观测（[`dispatch-runtime.ts`](../src/server/dispatch-runtime.ts)）**：
   - 单轮执行中记录 `observedAuthUnauthenticated` 与 `observedQuotaInRun`。
-  - 当派发因「需要身份认证」失败且本轮未收到 `unauthenticated` 通知时，向 `onToolAccountStatus` 上报 `{ auth: { state: "unauthenticated", accounts: [] } }` 并传 `preserveQuota: observedQuotaInRun`——仅在同轮未上报新额度池时清空旧缓存额度，既解决中途 token 失效后卡片仍挂旧额度余量的问题，又完整保留 [`main.test.ts`](../src/server/main.test.ts#L8520-L8560) 既有断言。
+  - 当派发因「需要身份认证」失败且本轮未收到 `unauthenticated` 通知时，向 `onToolAccountStatus` 上报 `{ auth: { state: "unauthenticated", accounts: [] } }` 并传 `preserveQuota: observedQuotaInRun`——仅在同轮未上报新额度池时清空旧缓存额度，既解决中途 token 失效后卡片仍挂旧额度余量的问题，又完整保留 [`main-sessions.test.ts`](../src/server/main-sessions.test.ts) 既有断言。
 
 ## 4. 安全边界、配置与 HTTP API
 

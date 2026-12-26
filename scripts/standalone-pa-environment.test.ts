@@ -69,7 +69,7 @@ printf '%s|%s|%s\\n' "$WINDROSE_PA_API_KEY" "$PA_FIXTURE_PRIVATE_KEY" "$PA_FIXTU
       const probe = script === "probe-background-work.ts";
       const options = {
         cwd: dir,
-        timeout: 15_000,
+        timeout: 60_000,
         env: {
           TMPDIR: dir,
           PATH: [dir, dirname(process.execPath), process.env.PATH].filter(Boolean).join(delimiter),

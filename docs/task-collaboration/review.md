@@ -86,7 +86,7 @@ V2 的审批、修订和阅读验收累计第四轮实质问题，触发 `REVIEW
 
 | 复现与影响 | 本轮修订 | 验证依据 |
 | --- | --- | --- |
-| P2。单个客户端保存新理由后，旧详情仍可发起修订。拒绝换稿后 SQLite 中的新理由已被覆盖为空 | [工作机写入](../../src/server/store.ts)在原写事务中跳过同值修订更新。回执保留理由、标签和时间，并记录本次审稿 ID | [HTTP 与幂等重放](../../src/server/main.test.ts)、[不同审稿重复修订](../../src/server/store-review.test.ts)、[旧详情重复提交与 SQLite 回读](../../scripts/browser/revision.spec.ts) |
+| P2。单个客户端保存新理由后，旧详情仍可发起修订。拒绝换稿后 SQLite 中的新理由已被覆盖为空 | [工作机写入](../../src/server/store.ts)在原写事务中跳过同值修订更新。回执保留理由、标签和时间，并记录本次审稿 ID | [HTTP 与幂等重放](../../src/server/main-sessions.test.ts)、[不同审稿重复修订](../../src/server/store-review.test.ts)、[旧详情重复提交与 SQLite 回读](../../scripts/browser/revision.spec.ts) |
 | P3。理由已写入但响应丢失，自动或手动查回后旧编辑仍显示 | [命令提交与查回](../../web/src/workstation-commands.js)共用[草稿结算](../../web/src/review-reason-drafts.js)。同一页面内按命令键记录审稿和原草稿对象，核对任务、裁决对象、裁决值与版本后清理 | [断线与查回](../../scripts/browser/revision.spec.ts)核对只发送一次保存请求。另测[重输相同文字、同对象不同审稿、结束核对及回执目标不符](../../web/src/review-reason-drafts.test.js) |
 | P3。改判途中回看原派发，返回时旧裁决编辑仍处于激活状态 | [工作台](../../web/src/workstation-page.jsx)按当前任务隔离存储，[派发卡](../../web/src/conversation-assignment.jsx)和[裁决组件](../../web/src/review-controls.jsx)复用该存储。改判成功后收起对应旧编辑，保留草稿。导航和派发草稿替换仍受原访问限制 | [跨分支延迟回执](../../scripts/browser/revision.spec.ts)核对无换稿弹窗，原指令保留，切回原裁决值可恢复理由 |
 
@@ -98,7 +98,7 @@ React 编译器覆盖 243 个函数，零跳过。Vite 生产构建通过，仍�
 
 用户授权继续核对并修订本次独立审稿确认的三项问题。沿用第四轮 `REVIEW_CIRCUIT_OPEN`，不重置轮数。上一轮只保护了重复修订，遗漏了首次采纳或驳回后即可编辑理由、详情仍停在未裁决状态的窗口。现有[裁决接口](../independent-review-plan.md)已区分裁决和理由编辑，沿用原写事务和任务级草稿，无需新增协议、存储或等待详情刷新。
 
-- **P2，已保存理由被覆盖。** 单个客户端在有异议的审稿中采纳原实现，或驳回审稿意见，保存理由后再次点击同一裁决。冻结首次裁决前的详情时，两条路径的重复 POST 均带空理由和空标签，修复前回执的理由均变成 `null`，用户没有主动清空理由。[工作机](../../src/server/store.ts)现在仅在裁决值变化时更新冲突行。[浏览器回归](../../scripts/browser/revision.spec.ts)验证两次重复提交的回执及 SQLite 中的理由、标签、时间保持不变。[HTTP 回归](../../src/server/main.test.ts)另核对旧的非空标签和理由不能覆盖新值，`reasonOnly` 仍可修改和清空。
+- **P2，已保存理由被覆盖。** 单个客户端在有异议的审稿中采纳原实现，或驳回审稿意见，保存理由后再次点击同一裁决。冻结首次裁决前的详情时，两条路径的重复 POST 均带空理由和空标签，修复前回执的理由均变成 `null`，用户没有主动清空理由。[工作机](../../src/server/store.ts)现在仅在裁决值变化时更新冲突行。[浏览器回归](../../scripts/browser/revision.spec.ts)验证两次重复提交的回执及 SQLite 中的理由、标签、时间保持不变。[HTTP 回归](../../src/server/main-sessions.test.ts)另核对旧的非空标签和理由不能覆盖新值，`reasonOnly` 仍可修改和清空。
 - **P3，另一标签页先查回成功。** [双标签页回归](../../scripts/browser/revision.spec.ts)让工作机先写入，再暂缓提交页收到响应。第二页查回真实回执并移除共享记录后，提交页原先在保存和改判两条路径均残留旧编辑。[提交页](../../web/src/workstation-page.jsx)将无对应记录的关联清理推迟到本页写入结束。保存成功清除原版本，改判成功收起编辑，切回原值可恢复未保存理由。
 - **P3，改写被误标为引用。** [来源行](../../web/src/collaboration.jsx)统一标“审稿来源”，仅完整引用标“引用审稿原文”，改写标“从该审稿发起”。回流箭头直接读取[是否已加入原会话](../../web/src/collaboration.js)。[浏览器回归](../../scripts/browser/collaboration.spec.ts)拦截详情，核对两类文案及箭头。
 
