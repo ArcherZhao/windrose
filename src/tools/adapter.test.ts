@@ -813,6 +813,50 @@ for (const scanDelay of [100, 5000]) test(`进程扫描失败或超时(${scanDel
   assert.ok(result.scans <= 4, JSON.stringify(result));
 });
 
+test("进程清单短暂读取失败或变慢后恢复时，只读探测仍能确认退出", {
+  skip: !supportsManagedProcessIdentity(),
+  timeout: 12_000,
+}, async () => {
+  const probe = async (nativeIdentity: boolean) => {
+    const script = `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      import { promisify } from "node:util";
+      const exec = childProcess.execFile;
+      let failedFinal = false;
+      // Inventories during a signal grace period get at most 500ms. The first one given the
+      // remaining budget has no signal left to wait for, so only a retry survives its failure.
+      // The fallback waits for a single slow inventory.
+      const execFile = (file, args, options, cb) => {
+        if (file !== "/bin/ps") return exec(file, args, options, cb);
+        if (${nativeIdentity}) {
+          if (failedFinal) return exec(file, args, options, cb);
+          failedFinal = options.timeout > 500;
+          return exec("/usr/bin/false", [], options, cb);
+        }
+        return exec("/bin/sh", ["-c", 'sleep 1.5; exec /bin/ps "$@"', "sh", ...args], options, cb);
+      };
+      execFile[promisify.custom] = (file, args, options) => new Promise((resolve, reject) =>
+        execFile(file, args, options, (error, stdout, stderr) => error ? reject(error) : resolve({ stdout, stderr })));
+      childProcess.execFile = execFile;
+      syncBuiltinESMExports();
+      const { standaloneWorkspace } = await import(${JSON.stringify(new URL("./tool-workspace.ts", import.meta.url).href)});
+      const { readToolHandshake } = await import(${JSON.stringify(new URL("./adapter.ts", import.meta.url).href)});
+      if (!${nativeIdentity}) Object.defineProperty(process.versions, "node", { value: "25.0.0" });
+      const agent = \`require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+        const { id, method } = JSON.parse(line);
+        if (method === "initialize") console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: {} } }));
+      });\`;
+      const { protocolVersion } = await readToolHandshake({ acpVersion: 1, command: process.execPath, args: ["-e", agent] },
+        { cwd: process.cwd(), workspace: standaloneWorkspace(process.cwd()), timeoutMs: 4000 });
+      console.log(protocolVersion);
+    `;
+    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], { timeout: 10_000 });
+    return stdout.trim();
+  };
+  assert.deepEqual(await Promise.all([probe(true), probe(false)]), ["1", "1"]);
+});
+
 test("原组长身份仍存活时可清理已重挂且无标记的同组进程", async () => {
   assert.deepEqual(await runTool(fakeTool("orphaned"), options), { text: "Hello world" });
 });

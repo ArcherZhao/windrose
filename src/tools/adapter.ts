@@ -314,7 +314,7 @@ const execFileAsync = promisify(execFile);
 
 async function detachedDescendants(pid: number): Promise<number[]> {
   const { stdout } = await execFileAsync("/bin/ps", ["-axo", "pid=,ppid=,pgid="], {
-    timeout: 1_000,
+    timeout: stopCleanupBudgetMs,
     maxBuffer: 1024 * 1024,
     env: processProbeEnvironment(),
   });
@@ -427,6 +427,9 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
   // a short slice of the budget; saved identities remain eligible for direct signals.
   try { await scan(Math.min(deadline, performance.now() + stopGraceMs)); }
   finally { close(); }
+  // One slow or failed inventory is not evidence of a surviving process. Retry it once within
+  // the budget. An explicit stop is settled by recovery instead, which keeps checking.
+  let retried = false;
   while (performance.now() < deadline) {
     const nextAt = await signalTargets();
     const until = Math.min(deadline, nextAt ?? deadline);
@@ -435,7 +438,10 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
     // An expired per-process grace period takes precedence over a new inventory.
     if (performance.now() >= until) continue;
     if (await scan(until)) return;
-    if (!snapshot && nextAt === undefined) break;
+    if (!snapshot && nextAt === undefined) {
+      if (stopRequested || retried) break;
+      retried = true;
+    }
   }
 
   const known = execution.observedProcesses;
