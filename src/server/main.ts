@@ -56,6 +56,7 @@ import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredent
   registerRemoteWorkstations } from "./remote-workstations.ts";
 import { isRemotePrivateFile } from "./remote-private-files.ts";
 import { createArtifactReader, inside, registerArtifactRoutes, type ArtifactPrivacy } from "./artifacts.ts";
+import { isProjectChangesFailure, registerProjectChangeRoutes } from "./project-changes.ts";
 import { registerSessionReaders } from "./routes/session-read.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
 import { requireCurrentPairingBinding } from "../../scripts/remote-pairing.ts";
@@ -435,8 +436,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
   // Artifacts also exclude database copies and config backups next to the live files.
   const privateDatabaseDirectories = [...new Set([databasePath, config.databasePath].filter(path => path !== ":memory:"))]
     .map(path => ({ directory: dirname(resolve(path)), prefix: basename(path) }));
-  const isPrivateArtifact: ArtifactPrivacy = async (realPath, info, roots, hardLinks) => {
-    if (await isPrivateWorkstationFile(realPath, info, hardLinks)) return true;
+  // This part needs only the path, so it also covers deleted files.
+  async function isPrivateLocation(realPath: string, roots: string[]) {
     for (const { directory, prefix } of privateDatabaseDirectories) {
       const real = await realpath(directory).catch(() => undefined);
       if (!real || !inside(real, realPath)) continue;
@@ -451,7 +452,9 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (name.startsWith(basename(configFile)) || /^(?:windrose|tessera)\.local\.json/iu.test(name)) return true;
     }
     return false;
-  };
+  }
+  const isPrivateArtifact: ArtifactPrivacy = async (realPath, info, roots, hardLinks) =>
+    await isPrivateWorkstationFile(realPath, info, hardLinks) || isPrivateLocation(realPath, roots);
 
   const configuredRemote = remoteEndpoint(config, options.proxySecret);
   const app = Fastify({
@@ -1300,7 +1303,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     const status = error instanceof RequestError ? error.status : isBusy(error) || isIndexBusy(error) ? 503 : error.statusCode ?? 500;
     const publicError = error instanceof RequestError &&
-      (error.errorCode === "MEMORY_INDEX_UNAVAILABLE" || isLocalWorkstationRoute(route) && error.errorCode);
+      (error.errorCode === "MEMORY_INDEX_UNAVAILABLE" || isProjectChangesFailure(error.errorCode) || isLocalWorkstationRoute(route) && error.errorCode);
     if (status >= 500 && !publicError) app.log.error(error);
     return reply.code(status).send({
       error: status >= 500 && !publicError ? "工作机服务处理失败" : error.message,
@@ -1563,6 +1566,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
   registerArtifactRoutes(app, {
     reader: createArtifactReader({ store, projects, artifactRoots: config.artifactRoots, isPrivate: isPrivateArtifact }),
     requireTrustedRead,
+  });
+  registerProjectChangeRoutes(app, {
+    projects, requireTrustedRead, canReadOutsideProject: canManageProjects,
+    isPrivateFile: isPrivateWorkstationFile, isPrivateLocation,
   });
 
   const readers = registerSessionReaders(app, {
