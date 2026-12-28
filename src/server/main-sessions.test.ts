@@ -1211,9 +1211,8 @@ test("ACP v2 优雅停止等待请求级取消期间，总览和审批接口均�
   config.publicOrigin = "https://windrose.example.test";
   config.remotePort = remote.port;
   config.remoteToolApprovals = true;
-  config.codexGracefulStop = true;
   const gate = join(config.projects[0].cwd, "cancel-gate");
-  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, acpVersion: 2,
+  config.tools = [{ id: "codex", gracefulStop: true, name: "Codex", command: process.execPath, acpVersion: 2,
     args: ["--input-type=module", "-e", `
     import { createInterface } from "node:readline";
     import { existsSync } from "node:fs";
@@ -1286,8 +1285,7 @@ test("ACP v2 优雅停止等待请求级取消期间，总览和审批接口均�
 test("ACP v2 插入前优雅停止不保存拒绝回执，执行错误保留插入证据和失败阶段", async t => {
   const config = await fixture(t);
   config.timeoutMs = 5000;
-  config.codexGracefulStop = true;
-  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, acpVersion: "auto",
+  config.tools = [{ id: "codex", gracefulStop: true, name: "Codex", command: process.execPath, acpVersion: "auto",
     args: ["--input-type=module", "-e", `
     import { createInterface } from "node:readline";
     const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
@@ -1535,8 +1533,7 @@ for await (const line of createInterface({input: process.stdin})) {
 async function featureService(t: TestContext, version: number, graceful = false) {
   const config = await fixture(t);
   config.timeoutMs = 10_000;
-  config.codexGracefulStop = graceful;
-  config.tools = [{id: "codex", name: "fixture", command: process.execPath,
+  config.tools = [{ id: "codex", gracefulStop: graceful, name: "fixture", command: process.execPath,
     args: ["--input-type=module", "-e", sessionFeatureFixture, String(version)], acpVersion: "auto" }];
   const service = await launch(config);
   t.after(service.close);

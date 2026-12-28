@@ -27,6 +27,8 @@ export type Tool = ToolCommand & {
   previousLaunchPaths?: PreviousLaunchPaths;
   /** Permission mode applied to non-review dispatches that do not choose one. */
   defaultMode?: string;
+  /** Cancel through the protocol before stopping the process. Codex, and Claude on ACP v2. */
+  gracefulStop?: boolean;
 };
 
 function readDefaultMode(value: unknown, toolId: string) {
@@ -37,6 +39,13 @@ function readDefaultMode(value: unknown, toolId: string) {
   const mode = text(value, "tool.defaultMode", settingLimit);
   if (!allowed.includes(mode)) throw new Error(`tool.defaultMode 含不允许的模式：${mode}`);
   return { defaultMode: mode };
+}
+
+function readGracefulStop(value: unknown, toolId: string) {
+  if (value === undefined) return {};
+  if (toolId !== "codex" && toolId !== "claude") throw new Error("tool.gracefulStop 只能用于 codex 和 claude");
+  if (typeof value !== "boolean") throw new Error("tool.gracefulStop 必须是布尔值");
+  return { gracefulStop: value };
 }
 
 export const defaultBackgroundWorkTimeoutMs = 3_600_000;
@@ -80,8 +89,6 @@ export type ServiceConfig = {
   artifactRoots?: string[];
   allowPersistentToolApprovals?: boolean;
   approvalPushNotifications?: boolean;
-  codexGracefulStop?: boolean;
-  claudeGracefulStop?: boolean;
   memory?: Partial<Omit<MemoryConfig, "dreaming">> & { dreaming?: Partial<MemoryConfig["dreaming"]> };
   personalAgent?: Partial<Omit<import("../pa/config.ts").PaConfig, "organize">> & { organize?: Partial<import("../pa/config.ts").PaConfig["organize"]> };
   review?: ReviewConfig;
@@ -193,8 +200,13 @@ export function loadConfig(filename: string): ServiceConfig {
   if (raw.remoteProjectManagement !== undefined && typeof raw.remoteProjectManagement !== "boolean") {
     throw new Error("remoteProjectManagement 必须是布尔值");
   }
-  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "localToolAuth", "allowPersistentToolApprovals", "approvalPushNotifications", "codexGracefulStop", "claudeGracefulStop"] as const) {
+  for (const option of ["remoteSessionRead", "remoteToolApprovals", "localToolApprovals", "localToolAuth", "allowPersistentToolApprovals", "approvalPushNotifications"] as const) {
     if (raw[option] !== undefined && typeof raw[option] !== "boolean") throw new Error(`${option} 必须是布尔值`);
+  }
+  for (const id of ["codex", "claude"]) {
+    if (Object.hasOwn(raw, `${id}GracefulStop`)) {
+      throw new Error(`${id}GracefulStop 已移除，请改为在 tools[] 的 ${id} 条目中设置 gracefulStop`);
+    }
   }
   const database = text(raw.databasePath, "databasePath");
   const projects = raw.projects.map(project => ({
@@ -232,6 +244,7 @@ export function loadConfig(filename: string): ServiceConfig {
       env: tool.env,
       previousLaunchPaths: readPreviousLaunchPaths(tool.previousLaunchPaths, [command, ...tool.args]),
       ...readDefaultMode(tool.defaultMode, id),
+      ...readGracefulStop(tool.gracefulStop, id),
     };
   });
   const projectIds = projects.flatMap(project => project.previousId ? [project.id, project.previousId] : [project.id]);

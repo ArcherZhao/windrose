@@ -6,8 +6,6 @@
   "backgroundWorkTimeoutMs": 3600000,
   "remoteProjectManagement": false,
   "taskEvents": false,
-  "codexGracefulStop": false,
-  "claudeGracefulStop": false,
   "remoteToolApprovals": false,
   "localToolApprovals": false,
   "localToolAuth": false,
@@ -59,7 +57,8 @@
       "acpVersion": "auto",
       "name": "Codex",
       "command": "./adapters/codex/node_modules/.bin/codex-acp",
-      "args": []
+      "args": [],
+      "gracefulStop": false
     },
     {
       "id": "hermes",
@@ -83,7 +82,8 @@
       "id": "claude",
       "name": "Claude Agent",
       "command": "./adapters/claude/node_modules/.bin/claude-agent-acp",
-      "args": []
+      "args": [],
+      "gracefulStop": false
     }
   ]
 }

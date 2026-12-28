@@ -768,7 +768,7 @@ export function createDispatchRuntime({
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
   onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds, validatePaAssignment,
 }: {
-  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "codexGracefulStop" | "claudeGracefulStop" | "allowPersistentToolApprovals" | "memory" | "personalAgent">;
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "allowPersistentToolApprovals" | "memory" | "personalAgent">;
   store: Store;
   projects: ProjectCatalog;
   push: ReturnType<typeof createPushService>;
@@ -1033,8 +1033,7 @@ export function createDispatchRuntime({
         }
         return current;
       };
-      if (execute === runTool && (tool.id === "codex" && config.codexGracefulStop === true ||
-          tool.id === "claude" && config.claudeGracefulStop === true && tool.acpVersion !== 1)) {
+      if (execute === runTool && tool.gracefulStop === true && (tool.id === "codex" || tool.id === "claude" && tool.acpVersion !== 1)) {
         current.gracefulStopController = new AbortController();
       }
       const scopes = sessionScopes(project, tool);
