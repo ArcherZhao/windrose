@@ -246,7 +246,7 @@ export async function sendPendingCommand({
       return;
     }
     if (fresh && (reviewAction || titleChange || taskMove) && originStillOpen(origin)) mutationError = { message: text };
-    else setMessage(text, { pendingKey: recent || automatic ? command.key : undefined });
+    else setMessage(text, { pendingKey: dispatch || automatic ? command.key : undefined });
   };
   let checkingReceipt = automatic || checkOnly || command.materialTextMissing || (command.externalDigest && !command.input);
   let foundOriginalReceipt = false;
@@ -858,7 +858,7 @@ export async function submitCommand({
       }
     }
     if (cancelTaskId) command.cancelTaskId = cancelTaskId;
-    savePending(command, { retainInTab: isRecentCommand(command) });
+    savePending(command, { retainInTab: isDispatchCommand(command) });
     onPending?.(command);
     return await send(command, false, origin, { fresh: true });
   } catch {

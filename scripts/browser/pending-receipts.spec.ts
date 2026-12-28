@@ -224,6 +224,51 @@ test("另一标签页已受理续聊时，首发页复查迟到的降级回执",
   }
 });
 
+test("另一标签页先查到新任务回执时，首发页清空草稿并提示已受理", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const instruction = "回执由另一标签页查到";
+  let key = "";
+  let posts = 0;
+  const releaseLookup = Promise.withResolvers<void>();
+  await page.route("**/api/tasks", async route => {
+    posts++;
+    key = route.request().headers()["idempotency-key"];
+    expect((await route.fetch()).status()).toBe(201);
+    await route.abort("connectionreset");
+  });
+  // Hold the first tab's own lookup until the other tab has settled the shared record.
+  await page.route(url => Boolean(key) && isBoundRequest(url, `/api/commands/${key}`), async route => {
+    await releaseLookup.promise;
+    await route.continue();
+  });
+
+  const other = await page.context().newPage();
+  try {
+    await other.goto(`${origin}/?new`);
+    await expect(input(other)).toBeVisible();
+    await page.goto(`${origin}/?new`);
+    await submit(page, instruction);
+    await expect.poll(() => key).not.toBe("");
+    await other.bringToFront();
+    await expect.poll(() => other.evaluate(key => localStorage.getItem(`windrose.pending.${key}`), key)).toBeNull();
+    releaseLookup.resolve();
+
+    await page.bringToFront();
+    await expect(page.getByText("已查到原回执，工作机已受理。")).toBeVisible();
+    await expect(page.getByText("未收到派发回执")).toHaveCount(0);
+    await expect(input(page)).toHaveText("");
+    await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
+    const { tasks } = await (await request.get(`${origin}/api/bootstrap`)).json();
+    await expect(page.getByRole("link", { name: "查看已受理任务" })).toHaveAttribute("href", `/?task=${tasks[0].taskId}`);
+    expect(tasks).toHaveLength(1);
+    expect(posts).toBe(1);
+  } finally {
+    releaseLookup.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+    await other.close();
+  }
+});
+
 test("刷新后同字节截图仍匹配原请求，同名不同字节可发新请求", async ({ page, workstation }) => {
   const { origin } = workstation;
   const posts: { key: string; imageId: string }[] = [];

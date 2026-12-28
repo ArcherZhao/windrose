@@ -80,7 +80,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
   const draftJournal = createDraftJournal(workstation);
   const dispatchDraftJournal = createDraftJournal(workstation, { structured: true });
   const { hasStored: hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult } = store;
-  let submittedRecent = null;
+  let submittedDispatch = null;
   const submittedExternalDrafts = new Map();
   let writing = false;
   let writeEpoch = 0;
@@ -95,33 +95,33 @@ export function createWorkspaceClient(workstation, allDrafts) {
   function pendingCommands() {
     const commands = store.list();
     // A receipt in another tab does not reconcile the draft in this tab.
-    if (submittedRecent && !commands.some(command => command.key === submittedRecent.key)) {
-      commands.push(submittedRecent);
+    if (submittedDispatch && !commands.some(command => command.key === submittedDispatch.key)) {
+      commands.push(submittedDispatch);
     }
     return commands;
   }
 
   function findPending(key) {
-    return store.get(key) ?? (submittedRecent?.key === key ? submittedRecent : undefined);
+    return store.get(key) ?? (submittedDispatch?.key === key ? submittedDispatch : undefined);
   }
 
   function savePending(command, { retainInTab = false } = {}) {
     store.save(command, { keepMaterialText: keepTextDrafts() });
-    if (retainInTab) submittedRecent = command;
+    if (retainInTab) submittedDispatch = command;
     if (command.externalDigest && command.draft) submittedExternalDrafts.set(command.key, command.draft);
     events.dispatchEvent(new Event("pending"));
   }
 
   function removePending(key) {
     store.remove(key);
-    if (submittedRecent?.key === key) submittedRecent = null;
+    if (submittedDispatch?.key === key) submittedDispatch = null;
     submittedExternalDrafts.delete(key);
     events.dispatchEvent(new Event("pending"));
   }
 
   function markReceiptMissing(key) {
     store.markReceiptMissing(key);
-    if (submittedRecent?.key === key) submittedRecent = { ...submittedRecent, receiptMissing: true };
+    if (submittedDispatch?.key === key) submittedDispatch = { ...submittedDispatch, receiptMissing: true };
     events.dispatchEvent(new Event("pending"));
   }
 
@@ -138,10 +138,10 @@ export function createWorkspaceClient(workstation, allDrafts) {
 
   function setRecovery(key, field, value) {
     store.setRecovery(key, field, value);
-    if (submittedRecent?.key === key) {
-      submittedRecent = { ...submittedRecent };
-      if (value === undefined) delete submittedRecent[field];
-      else submittedRecent[field] = value;
+    if (submittedDispatch?.key === key) {
+      submittedDispatch = { ...submittedDispatch };
+      if (value === undefined) delete submittedDispatch[field];
+      else submittedDispatch[field] = value;
     }
     events.dispatchEvent(new Event("pending"));
   }

@@ -1426,6 +1426,7 @@ test("工作机已提交但回执丢失时，自动核对只读取原回执", as
   expect(await (await lookup).json()).toEqual(receipt);
   await expect(page).toHaveURL(`${origin}/?new`);
   await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
+  await expect(page.getByText("未收到派发回执")).toHaveCount(0);
   await page.getByRole("link", { name: "查看已受理任务" }).click();
   await expect(page).toHaveURL(`${origin}/?task=${receipt?.taskId}`);
   await expect(page.getByRole("heading", { name: "服务已受理但浏览器丢失回执" })).toBeVisible();
