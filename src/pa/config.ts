@@ -9,7 +9,9 @@ export const PA_DEFAULT_MAX_OUTPUT_TOKENS = 2048;
 export const PA_MAX_OUTPUT_TOKENS = 65_536;
 /** Input context per model request. Every PA byte limit derives from it, see paContextBudget. */
 export const PA_DEFAULT_MAX_CONTEXT_TOKENS = 131_072;
-export const PA_MIN_CONTEXT_TOKENS = 5_120;
+/** Below this, one tool result cannot hold the 24 references a summary may cite.
+ * Enforced when reading the config file; tests may construct smaller budgets. */
+export const PA_MIN_CONTEXT_TOKENS = 16_384;
 export const PA_MAX_CONTEXT_TOKENS = 1_000_000;
 export const PA_DEFAULT_TURN_BUDGET_MS = 90_000;
 export const PA_MAX_TURN_BUDGET_MS = 1_800_000;
@@ -48,7 +50,7 @@ export function paLimits(config: Partial<PaLimits>): PaLimits {
     requestTimeoutMs: bound(config.requestTimeoutMs, PA_DEFAULT_REQUEST_TIMEOUT_MS, PA_MAX_REQUEST_TIMEOUT_MS),
     maxSteps: bound(config.maxSteps, PA_DEFAULT_MAX_STEPS, PA_MAX_STEPS),
     maxOutputTokens: bound(config.maxOutputTokens, PA_DEFAULT_MAX_OUTPUT_TOKENS, PA_MAX_OUTPUT_TOKENS),
-    maxContextTokens: bound(config.maxContextTokens, PA_DEFAULT_MAX_CONTEXT_TOKENS, PA_MAX_CONTEXT_TOKENS, PA_MIN_CONTEXT_TOKENS),
+    maxContextTokens: bound(config.maxContextTokens, PA_DEFAULT_MAX_CONTEXT_TOKENS, PA_MAX_CONTEXT_TOKENS),
   };
 }
 
@@ -105,7 +107,8 @@ export function readPaConfig(
   }
   const reasoningEffort = readReasoningEffort(input.reasoningEffort);
   // Falling back to the default would overflow the small model this is lowered for.
-  if (input.maxContextTokens !== undefined && input.maxContextTokens !== paLimits(input).maxContextTokens) {
+  if (input.maxContextTokens !== undefined &&
+      !bound(input.maxContextTokens, 0, PA_MAX_CONTEXT_TOKENS, PA_MIN_CONTEXT_TOKENS)) {
     throw new Error(`personalAgent.maxContextTokens 必须是 ${PA_MIN_CONTEXT_TOKENS} 到 ${PA_MAX_CONTEXT_TOKENS} 之间的整数`);
   }
   // Provider rules mirror memory.dreaming: "openai" defaults to the official

@@ -2,7 +2,8 @@ import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { runPaTurn, type PaTurnOptions } from "./runtime.ts";
-import { boundPaToolResult } from "./context.ts";
+import { PA_MIN_CONTEXT_TOKENS } from "./config.ts";
+import { boundPaToolResult, paContextBudget } from "./context.ts";
 
 type Call = { id: string; name: string; arguments: string };
 const call = (id: string, name: string, args: unknown): Call => ({ id, name, arguments: JSON.stringify(args) });
@@ -592,4 +593,13 @@ test("输入和工具结果上限随 maxContextTokens 变化，最小档位仍�
       assert(size <= resultBytes && size > resultBytes / 2, String(size));
     }, [1, 2].flatMap(() => [() => events([call("one", "getTask", { taskId: "t" })]), () => events()]));
   }
+});
+
+test("配置允许的最小档位能装下带 24 条引用的摘要选段", () => {
+  const budget = paContextBudget({ maxContextTokens: PA_MIN_CONTEXT_TOKENS });
+  const references = Array.from({ length: 24 }, (_, index) => String(index).padStart(64, "a"));
+  const result = boundPaToolResult({ reference: "summary:" + "e".repeat(101), version: "v".repeat(64), section: "summary",
+    cursor: "0", text: "长".repeat(budget.pageChars), references, originalSources: references }, budget.toolResultBytes);
+  assert.equal(result.budgetExhausted, false);
+  assert.ok(JSON.parse(result.text).text.length > 0);
 });
