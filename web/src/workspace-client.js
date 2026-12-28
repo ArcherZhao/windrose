@@ -303,6 +303,11 @@ export function createWorkspaceClient(workstation, allDrafts) {
     }
   }
 
+  // Unlike readArtifact, a 503 is reported at once with its error code.
+  function readQueued(path, signal) {
+    return artifactSlot(() => api(path, { signal }), signal);
+  }
+
   function pollWhileVisible(refresh, wakeRef) {
     const controller = new AbortController();
     let timer;
@@ -352,7 +357,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
   }
 
   return {
-    workstation, api, readArtifact, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
+    workstation, api, readArtifact, readQueued, pollWhileVisible, getPollAfter: () => pollAfter, taskStatuses: taskStatusStore(workstation),
     readSidebarTasks: (path, options) => api(path, options, workstation.instanceId, { shareCooldown: false }),
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
     cancelledQueueReturns,

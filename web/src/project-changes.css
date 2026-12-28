@@ -1,0 +1,39 @@
+/* A diff needs more room than the other detail panes. */
+.workspace-shell:has(> .project-changes) { grid-template-columns: var(--sidebar-width) minmax(0,1fr) clamp(420px, 40vw, 760px); }
+:root[data-sidebar-collapsed] .workspace-shell:has(> .project-changes) { grid-template-columns: minmax(0,1fr) clamp(420px, 40vw, 760px); }
+.project-changes-body { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; font-size: var(--font-sm); }
+.project-changes-body p { margin: 0; }
+.change-toolbar { display: flex; gap: 8px; }
+.change-toolbar select { flex: 1; min-width: 0; }
+.change-bases { display: flex; flex-wrap: wrap; gap: 6px; }
+.change-bases button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
+.change-files { display: grid; grid-template-columns: minmax(0,1fr); margin: 0; padding: 0; list-style: none; }
+.change-files > li { min-width: 0; border-top: 1px solid var(--line); }
+.change-file {
+  width: 100%;
+  justify-content: flex-start;
+  padding-inline: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-weight: 400;
+  text-align: start;
+}
+.change-path { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.change-status { flex: none; width: 1.5em; color: var(--muted); text-align: center; }
+.change-status[data-status=A], .change-counts > :first-child { color: var(--success); }
+.change-status:is([data-status=D],[data-status=U]), .change-counts > :last-child { color: var(--danger); }
+.change-counts { flex: none; font-variant-numeric: tabular-nums; }
+.change-lines { margin-bottom: 8px; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+.change-lines > div { width: max-content; min-width: 100%; }
+.change-line { display: grid; grid-template-columns: 4ch 4ch 2ch auto; font: var(--font-xs)/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.change-line code { padding: 0 8px 0 0; background: none; color: inherit; font: inherit; white-space: pre; }
+.change-number { color: var(--muted); text-align: end; user-select: none; }
+.change-sign { text-align: center; user-select: none; }
+.change-line[data-type=add] { background: color-mix(in srgb, var(--success) 14%, transparent); }
+.change-line[data-type=remove] { background: color-mix(in srgb, var(--danger) 14%, transparent); }
+.change-line:is([data-type=hunk],[data-type=note]) { color: var(--muted); }
+.change-line[data-type=hunk] { background: var(--sidebar); }
+@media (max-width: 760px) {
+  .change-file, .change-toolbar > *, .change-bases button { min-height: var(--touch-target); }
+}

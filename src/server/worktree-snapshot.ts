@@ -17,8 +17,8 @@ export const gitReadBudget = { timeMs: 3000 };
 const lockfiles = new Set(["pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
   "bun.lock", "bun.lockb", "Cargo.lock", "uv.lock", "poetry.lock", "composer.lock", "Gemfile.lock"]);
 
-type GitOutput = { bytes: Buffer; truncated: boolean; succeeded: boolean; exitCode?: number };
-type Worktree = { root: string; prefix: string; filters: string[]; externalFilters: Set<string>; head: string | null; deadline?: number };
+type GitOutput = { bytes: Buffer; truncated: boolean; succeeded: boolean; timedOut?: boolean; exitCode?: number };
+export type Worktree = { root: string; prefix: string; filters: string[]; externalFilters: Set<string>; head: string | null; deadline?: number };
 type ChangedPath = { status: string; path: string };
 export type PrivatePathCheck = (filename: string, metadata?: Stats, memoryHardLinks?: Map<number, Set<number>>) => Promise<boolean>;
 export type ReviewEvidence = {
@@ -34,9 +34,9 @@ export type ReviewEvidence = {
 type RootFingerprint = { hash: string; paths: Record<string, string> };
 export type WorktreeFingerprint = RootFingerprint & { roots?: ReadonlyMap<string, RootFingerprint> };
 
-function git(cwd: string, args: string[], limit: number, config: string[] = [], deadline = Infinity): Promise<GitOutput> {
+export function git(cwd: string, args: string[], limit: number, config: string[] = [], deadline = Infinity): Promise<GitOutput> {
   const timeout = Math.min(gitReadBudget.timeMs, deadline - Date.now());
-  if (timeout <= 0) return Promise.resolve({ bytes: Buffer.alloc(0), truncated: false, succeeded: false });
+  if (timeout <= 0) return Promise.resolve({ bytes: Buffer.alloc(0), truncated: false, succeeded: false, timedOut: true });
   const env = Object.fromEntries(Object.entries(filterPrivateEnvironment()).filter(([key]) => !key.startsWith("GIT_")));
   return new Promise(resolveOutput => {
     const child = spawn("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
@@ -69,26 +69,32 @@ function git(cwd: string, args: string[], limit: number, config: string[] = [], 
     });
     child.on("close", code => {
       clearTimeout(timer);
-      resolveOutput({ bytes: Buffer.concat(chunks, size), truncated, succeeded: !timedOut && code === 0,
+      resolveOutput({ bytes: Buffer.concat(chunks, size), truncated, succeeded: !timedOut && code === 0, timedOut,
         exitCode: timedOut || truncated ? undefined : code ?? undefined });
     });
   });
 }
 
 async function readWorktree(cwd: string, deadline?: number): Promise<Worktree | null> {
+  const tree = await openWorktree(cwd, deadline);
+  return "root" in tree ? tree : null;
+}
+
+/** Opens the Git worktree containing `cwd`, or tells a timeout from any other failure. */
+export async function openWorktree(cwd: string, deadline?: number): Promise<Worktree | { timedOut: boolean }> {
   const root = await realpath(cwd);
   const top = await git(root, ["rev-parse", "--show-toplevel"], metadataLimit, [], deadline);
-  if (!top.succeeded) return null;
+  if (!top.succeeded) return { timedOut: top.timedOut === true };
   const repo = await realpath(top.bytes.toString("utf8").replace(/\r?\n$/u, ""));
   const subtree = relative(repo, root);
-  if (subtree === ".." || subtree.startsWith(`..${sep}`) || isAbsolute(subtree)) return null;
+  if (subtree === ".." || subtree.startsWith(`..${sep}`) || isAbsolute(subtree)) return { timedOut: false };
   const prefix = subtree ? subtree.split(sep).join("/") + "/" : "";
   const [revision, configured] = await Promise.all([
     git(root, ["rev-parse", "--verify", "HEAD"], 128, [], deadline),
     git(root, ["config", "-z", "--get-regexp", "^filter\\..*\\.(clean|process|required)$"], metadataLimit, [], deadline),
   ]);
   // git config exits 1 when there are no matching keys.
-  if (!configured.succeeded && configured.exitCode !== 1) return null;
+  if (!configured.succeeded && configured.exitCode !== 1) return { timedOut: configured.timedOut === true };
   // Diff and status may run worktree clean filters. Disable configured executable filters.
   const filters: string[] = [];
   const externalFilters = new Set<string>();
@@ -117,10 +123,10 @@ async function readStatus({ root, prefix, filters, deadline }: Worktree) {
   return { changes, truncated: result.truncated };
 }
 
-const readOnlyDiffOptions = ["--relative", "--no-ext-diff", "--no-textconv", "--no-renames",
+export const readOnlyDiffOptions = ["--relative", "--no-ext-diff", "--no-textconv", "--no-renames",
   "--ignore-submodules=dirty", "--submodule=short"];
 
-function exactGitPath(path: string) {
+export function exactGitPath(path: string) {
   // Escaping the first character forces Git's glob matcher to match the whole path.
   // A plain literal pathspec also selects descendant files when a file becomes a directory.
   return ":(glob)" + path.replace(/^[^/]|[*?[\]\\]/gu, "\\$&");
@@ -132,9 +138,16 @@ function lockfile(path: string) {
 
 async function externalFilterPaths(tree: Worktree, changes: ChangedPath[]) {
   const paths = changes.filter(({ status }) => status !== "??").map(({ path }) => path);
+  const filtered = await readFilteredPaths(tree, paths);
+  // Without an answer, a review treats every path as unverified.
+  return filtered instanceof Set ? filtered : new Set(paths);
+}
+
+/** Finds the paths with an external filter, or tells a timeout from any other failure. */
+export async function readFilteredPaths(tree: Worktree, paths: string[]): Promise<Set<string> | { timedOut: boolean }> {
   if (!tree.externalFilters.size || !paths.length) return new Set<string>();
   const attributes = await git(tree.root, ["check-attr", "-z", "filter", "--", ...paths], metadataLimit, tree.filters, tree.deadline);
-  if (!attributes.succeeded) return new Set(paths);
+  if (!attributes.succeeded) return { timedOut: attributes.timedOut === true };
   const fields = attributes.bytes.toString("utf8").split("\0");
   return new Set(paths.filter((_, index) => tree.externalFilters.has(fields[index * 3 + 2])));
 }
@@ -186,7 +199,7 @@ async function safeFilename(root: string, path: string) {
   return await realpath(parent) === parent ? filename : null;
 }
 
-function projectRelativePath(root: string, path: string) {
+export function projectRelativePath(root: string, path: string) {
   const local = relative(root, resolve(root, path));
   if (!local || local === ".." || local.startsWith(`..${sep}`) || isAbsolute(local)) return null;
   return local.split(sep).join("/");
@@ -270,7 +283,7 @@ async function reviewWorkspace(projectCwd: string, additionalDirectories: readon
   };
 }
 
-async function untrackedPrefix(root: string, path: string, limit: number) {
+export async function untrackedPrefix(root: string, path: string, limit: number, prefixLimit = filePrefixLimit) {
   try {
     const filename = await safeFilename(root, path);
     if (!filename || !(await lstat(filename)).isFile()) return null;
@@ -278,7 +291,7 @@ async function untrackedPrefix(root: string, path: string, limit: number) {
     try {
       const stat = await file.stat();
       if (!stat.isFile()) return null;
-      const bytes = Buffer.alloc(Math.min(limit, filePrefixLimit, stat.size));
+      const bytes = Buffer.alloc(Math.min(limit, prefixLimit, stat.size));
       const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
       const prefix = bytes.subarray(0, bytesRead);
       if (prefix.includes(0)) return null;

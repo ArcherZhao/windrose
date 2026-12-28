@@ -82,7 +82,7 @@ export function requests(host: string) {
     } : { headers });
 }
 
-export function remoteRequests(port: number, cert: Buffer, servername = tlsTestName) {
+export function remoteRequests(port: number, cert: Buffer, servername = tlsTestName, timeoutMs = 4000) {
   return (path: string, input?: object, key?: string, headers: Record<string, string> = {}) => {
     const body = input && JSON.stringify(input);
     return new Promise<Response>((resolve, reject) => {
@@ -92,7 +92,7 @@ export function remoteRequests(port: number, cert: Buffer, servername = tlsTestN
         headers: body ? {
           "Content-Type": "application/json", "Idempotency-Key": key!, "Content-Length": Buffer.byteLength(body), ...headers,
         } : headers,
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(timeoutMs),
       }, response => {
         const chunks: Buffer[] = [];
         response.on("data", chunk => chunks.push(chunk));

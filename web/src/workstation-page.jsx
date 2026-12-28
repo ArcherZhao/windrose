@@ -1,7 +1,7 @@
 import { readForkPoints } from "./session-read.jsx";
 import { dispatchTargets, projectDraftKey, sameTargetKind } from "./dispatch-targets.js";
 import { ExternalHandoffDialog } from "./external-handoff.jsx";
-import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import ArrowDown from "lucide-react/icons/arrow-down";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import Monitor from "lucide-react/icons/monitor";
@@ -57,6 +57,7 @@ import {
   restorePendingDispatchCommand, copyWorkspaceText, sendPendingCommand, submitCommand,
 } from "./workstation-commands.js";
 
+const ProjectChanges = lazy(() => import("./project-changes.jsx"));
 const emptyAvailableToolIds = new Set();
 const emptyToolNames = new Map();
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
@@ -594,6 +595,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const { selectedId, layer, main: mainRef, rail: railRef } = reading;
   const readingEntries = projection.entriesFor(selectedId);
   const evidenceAssignment = layer?.kind === "evidence" ? layer.id : null;
+  // Opening a layer records the reading position, which needs the lazily loaded conversation.
+  const canShowChanges = Boolean(workstationContent && task && project && project.kind !== "assistant");
+  const showChanges = visible && !accessLost && canShowChanges && layer?.kind === "changes";
   const clearTaskReads = useCallback(() => {
     // Invalidate outstanding detail reads before the effect stops polling.
     taskDetailRevision.current++;
@@ -1888,7 +1892,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const historyTitle = historyLabel(workstation);
   const drawerOpen = layer?.kind === "graph";
   // A live reminder can disappear while the user is in the drawer. Only navigation ends that visit.
-  const showGraph = visible && !evidenceAssignment && projection.nodes.length > 0 &&
+  const showGraph = visible && !evidenceAssignment && !showChanges && projection.nodes.length > 0 &&
     (drawerOpen || graphVisible && reading.wide && !reading.collapsed);
   const pendingReviewIds = useMemo(() => new Set(pending.filter(command => !canRestoreCommand(command))
     .map(command => command.input?.revisionOfReviewId).filter(Boolean)), [pending]);
@@ -1897,8 +1901,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const graphProps = { projection, selectedId, feedbackStore, taskId, draftReviewId, pendingReviewIds, onNavigate: onNavigateNode };
 
   useLayoutEffect(() => {
-    if (evidenceAssignment) evidenceHeading.current?.focus({ preventScroll: true });
-  }, [evidenceAssignment]);
+    if (evidenceAssignment || showChanges) evidenceHeading.current?.focus({ preventScroll: true });
+  }, [evidenceAssignment, showChanges]);
 
   const recentSessionKey = resumableSessionIndex >= 0 ? sessionKey(task.assignments[resumableSessionIndex]) : null;
   const openEvidence = useBodyEntry(index, assignmentsById.get(evidenceAssignment));
@@ -2338,14 +2342,25 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     }} />;
   }
 
-  const evidence = visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={event => {
-        if (event.defaultPrevented || event.nativeEvent.isComposing ||
-          event.target.closest("input,textarea,[contenteditable=true]") ||
-          !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
-        event.preventDefault();
-        event.stopPropagation();
-        closeEvidence();
-      }}>
+  function closeEvidenceByKey(event) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing ||
+      event.target.closest("input,textarea,[contenteditable=true]") ||
+      !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeEvidence();
+  }
+
+  const changes = showChanges && <aside className="workspace-evidence project-changes" aria-label="改动" onKeyDown={closeEvidenceByKey}>
+    <div className="evidence-header">
+      <h2 ref={evidenceHeading} tabIndex={-1}>改动</h2>
+      <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
+    </div>
+    <Suspense fallback={<p className="muted" role="status">正在读取改动…</p>}>
+      <ProjectChanges key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")} />
+    </Suspense>
+  </aside>;
+  const evidence = visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={closeEvidenceByKey}>
         <div className="evidence-header">
           <div><h2 ref={evidenceHeading} tabIndex={-1}>交付核对</h2><p className="muted">{openEvidence.label}</p></div>
           <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
@@ -2356,7 +2371,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           api={api} taskId={taskId} assignmentId={openEvidence.item.assignmentId} state={openEvidence.item.state} access={memoryAccess} />}
         {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
       </aside>;
-  const detail = evidence || (showGraph && <aside ref={railRef} className="task-graph" aria-label="协作图">
+  const detail = changes || evidence || (showGraph && <aside ref={railRef} className="task-graph" aria-label="协作图">
     <CollaborationRail {...graphProps} onClose={() => {
       if (drawerOpen) history.back();
       else {
@@ -2439,6 +2454,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {taskLifecycleAvailable && task?.lifecycle === "active" && !currentSummary &&
                 <button type="button" className="quiet" disabled={disableForms || task.canArchive === false}
                   onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>}
+              {canShowChanges && <button id="task-changes-toggle" type="button" className="quiet" aria-expanded={showChanges}
+                onClick={event => showChanges ? closeEvidence() : reading.showLayer("changes", event.currentTarget)}>改动</button>}
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
@@ -2545,7 +2562,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         disabled={disableForms || taskArchived || projectDispatchUnavailable} canQuoteText={showComposer}
         onQuote={quoteResultSelection} onExternal={hasOtherWorkstations ? selected => { if (selected.range) setExternalSource({ resultId: selected.resultId, range: selected.range }); } : undefined} onCopy={text => void copyText(text, "已复制选段。")} />}
       {detail && (reading.wide && !drawerOpen ? detail :
-        <TaskDrawer label={evidence ? "交付核对" : "协作图"} onClose={() => history.back()}>{detail}</TaskDrawer>)}
+        <TaskDrawer label={changes ? "改动" : evidence ? "交付核对" : "协作图"} onClose={() => history.back()}>{detail}</TaskDrawer>)}
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
         focusProjectId={projectManagerOpen.projectId}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}
