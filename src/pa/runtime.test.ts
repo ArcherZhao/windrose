@@ -44,7 +44,7 @@ async function withEndpoint(run: (options: PaTurnOptions, requests: any[]) => Pr
   try {
     const { port } = server.address() as { port: number };
     await run({
-      config: { provider: "openai-compatible", baseUrl: `http://127.0.0.1:${port}/v1`, model: "local" },
+      config: { provider: "openai-compatible", baseUrl: `http://127.0.0.1:${port}/v1`, model: "local", maxContextTokens: 5_120 },
       apiKey: "test-private-key",
       text: "查询进度",
       context: {},
@@ -378,7 +378,7 @@ test("乱序查询结果按原调用 ID 顺序回填，中文结果裁剪且保�
     const tools = requests[1].messages.filter((m: any) => m.role === "tool");
     assert.deepEqual(tools.map((m: any) => m.tool_call_id), ["one", "two"]);
     for (const [i, item] of tools.entries()) {
-      assert(Buffer.byteLength(item.content) <= 4096);
+      assert(Buffer.byteLength(item.content) <= 1280);
       assert(!item.content.includes("\ufffd"));
       assert.equal(JSON.parse(item.content).reference, "ref-" + (i === 0 ? "slow" : "fast"));
       assert.equal(JSON.parse(item.content).truncated, true);
@@ -446,7 +446,7 @@ test("派发执行前再次授权，取消后的模型迟到不执行，端点�
 });
 
 test("超长的引用不截断、不伪造，返回明确预算不足", () => {
-  const result = boundPaToolResult({ summary: "大正文".repeat(5000), reference: "r".repeat(5000) });
+  const result = boundPaToolResult({ summary: "大正文".repeat(5000), reference: "r".repeat(5000) }, 4096);
   assert.equal(result.budgetExhausted, true);
   assert.deepEqual(JSON.parse(result.text), { status: "budget_exhausted" });
 });
@@ -505,14 +505,14 @@ test("部分查询失败显示具体调用及已返回引用，末尾提案不�
 });
 
 test("Pi 出站选段按裁剪后的游标连续回读 UTF8 与 JSON 转义字符", async () => {
-  const body = "\u0000".repeat(640) + "定位😀原文" + "文".repeat(30);
+  const body = "\u0000".repeat(150) + "定位😀原文" + "文".repeat(30);
   let delivered = "";
   let requestsSeen: any[] = [];
   await withEndpoint(async (options, requests) => {
     requestsSeen = requests;
     options.query = (_name, args) => {
       const start = Number(args.cursor);
-      const end = Math.min(start + 650, body.length);
+      const end = Math.min(start + 160, body.length);
       return {
         reference: "a".repeat(64), section: "first", cursor: String(start), version: "v".repeat(64),
         source: { taskId: "t".repeat(36), assignmentId: "a".repeat(36), resultId: "r".repeat(36) },
@@ -527,7 +527,7 @@ test("Pi 出站选段按裁剪后的游标连续回读 UTF8 与 JSON 转义字�
     () => events([call("first", "readResultSection", { reference: "a".repeat(64), section: "first", cursor: "0" })]),
     () => {
       const first = JSON.parse(requestsSeen[1].messages.at(-1).content);
-      assert(first.text.length < 650);
+      assert(first.text.length < 160);
       assert.equal(first.nextCursor, String(first.text.length));
       delivered += first.text;
       return events([call("next", "readResultSection", { reference: "a".repeat(64), section: "first", cursor: first.nextCursor })]);
@@ -572,4 +572,24 @@ test("重复相同查询即使调用 ID 不同也在无进展时终止", async (
     () => events([call("first", "listTasks", {})]),
     () => events([call("second", "listTasks", {})]),
   ]);
+});
+
+test("输入和工具结果上限随 maxContextTokens 变化，最小档位仍能完成查询", async () => {
+  for (const [maxContextTokens, resultBytes] of [[5_120, 1_280], [10_240, 2_560]]) {
+    await withEndpoint(async (options, requests) => {
+      options.config.maxContextTokens = maxContextTokens;
+      options.context = {};
+      options.query = () => ({ reference: "r", summary: "x".repeat(20_000) });
+      options.text = "x".repeat(maxContextTokens);
+      await assert.rejects(runPaTurn(options), /超出上下文预算/);
+      assert.equal(requests.length, 0);
+      options.text = "x".repeat(maxContextTokens - 200);
+      assert.equal((await runPaTurn(options)).toolCount, 1);
+      options.text = "查询";
+      await runPaTurn(options);
+      for (const request of requests) assert.equal(request.max_completion_tokens ?? request.max_tokens, 2048);
+      const size = Buffer.byteLength(requests[3].messages.at(-1).content);
+      assert(size <= resultBytes && size > resultBytes / 2, String(size));
+    }, [1, 2].flatMap(() => [() => events([call("one", "getTask", { taskId: "t" })]), () => events()]));
+  }
 });

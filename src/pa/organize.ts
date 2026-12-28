@@ -1,5 +1,5 @@
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import { jsonBytes } from "./context.ts";
+import { jsonBytes, paContextBudget } from "./context.ts";
 import { makePaModel, makePaStream, type PaModelConfig } from "./model.ts";
 
 /** One task of the organize batch, as read by the host. Segment keys are the move API's session keys. */
@@ -23,8 +23,11 @@ export type OrganizeBatch = {
   sessionCount: number;
 };
 
-/** Leave room for the system prompt and protocol overhead inside the 48KB PA request budget. */
-export const ORGANIZE_MATERIAL_BYTES = 36 * 1024;
+/** Background scans stay small on large models, and leave room for the system
+ * prompt and protocol overhead inside the request budget on small ones. */
+export function organizeMaterialBytes(config: Pick<PaModelConfig, "maxContextTokens">): number {
+  return Math.min(36 * 1024, Math.floor(paContextBudget(config).requestBytes * 3 / 4));
+}
 const sessionsPerTask = 12;
 const suggestionLimit = 3;
 const reasonLimit = 200;
@@ -46,7 +49,7 @@ const sessionLabel = (segment: OrganizeTask["segments"][number]) =>
   `${segment.toolId} · ${segment.firstInstruction.replace(/\s+/g, " ").trim().slice(0, 60)}`;
 
 /** Batch-local references keep native session IDs out of the request and confine output to this batch. */
-export function buildOrganizeBatch(candidates: readonly OrganizeTask[]): OrganizeBatch {
+export function buildOrganizeBatch(candidates: readonly OrganizeTask[], materialBytes: number): OrganizeBatch {
   const tasks = new Map<string, OrganizeTask>();
   const sessions = new Map<string, { taskRef: string; key: string; label: string }>();
   const entries: { ref: string; entry: Record<string, unknown>; sessions: string[] }[] = [];
@@ -74,7 +77,7 @@ export function buildOrganizeBatch(candidates: readonly OrganizeTask[]): Organiz
     entries.push({ ref, entry, sessions: ids });
   });
   // Candidates arrive newest first. Drop the oldest tasks until the material fits.
-  while (entries.length && jsonBytes({ tasks: entries.map(item => item.entry) }) > ORGANIZE_MATERIAL_BYTES) {
+  while (entries.length && jsonBytes({ tasks: entries.map(item => item.entry) }) > materialBytes) {
     const dropped = entries.pop()!;
     tasks.delete(dropped.ref);
     for (const id of dropped.sessions) sessions.delete(id);

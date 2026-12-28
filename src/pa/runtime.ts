@@ -1,7 +1,7 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { paLimits, paTurnBudgetMs } from "./config.ts";
-import { boundPaToolResult, buildPaInput, PA_SYSTEM_PROMPT, PA_TOOL_RESULTS_BYTES, jsonBytes } from "./context.ts";
+import { boundPaToolResult, buildPaInput, PA_SYSTEM_PROMPT, paContextBudget, jsonBytes } from "./context.ts";
 import { makePaModel, makePaStream, paRequestByteLimit, paThinkingLevel, type PaModelConfig } from "./model.ts";
 import { isPaProposal, makePaTools, validatePaToolArgs } from "./tools.ts";
 
@@ -63,13 +63,14 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
   const toolLimit = nonnegativeLimit(options.toolLimit, 8);
   const maxTurnMs = paTurnBudgetMs(options.config);
   const timeout = Math.min(maxTurnMs, (options.deadlineAt ?? Date.now() + maxTurnMs) - Date.now());
+  const budget = paContextBudget(options.config);
   const requestByteLimit = paRequestByteLimit(options.config);
   if (timeout <= 0 || requestLimit <= 0) throw new Error("PA 唤醒预算已耗尽");
   const signal = AbortSignal.any([AbortSignal.timeout(timeout), ...(options.signal ? [options.signal] : [])]);
-  const input = buildPaInput(options.text, options.context);
+  const input = buildPaInput(options.text, options.context, budget.initialInputBytes);
   let requestCount = 0;
   let toolCount = 0;
-  let remainingBytes = PA_TOOL_RESULTS_BYTES;
+  let remainingBytes = budget.toolResultsBytes;
   let failReason: string | undefined;
   const fail = (reason: string) => { failReason ??= reason; };
   let proposal = false;
@@ -162,7 +163,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
       const value = isPaProposal(name) ? options.propose(name, args) : await options.query(name, args);
       if (isPaProposal(name)) proposal = true;
       checkActive();
-      const bounded = boundPaToolResult(value, Math.min(remainingBytes, batch.resultBudget));
+      const bounded = boundPaToolResult(value, Math.min(budget.toolResultBytes, remainingBytes, batch.resultBudget));
       remainingBytes -= bounded.bytes;
       batch.resultBudget -= bounded.bytes;
       if (bounded.budgetExhausted && !proposal) return errorResult("PA 查询结果超出剩余上下文预算");

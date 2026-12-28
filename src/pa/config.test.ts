@@ -86,3 +86,11 @@ test("personalAgent 支持 reasoningEffort 与提高后的超时、输出和步�
   assert.equal(overLimit.maxOutputTokens, 2048);
   assert.equal(overLimit.maxSteps, 4);
 });
+
+test("personalAgent.maxContextTokens 默认 128K，超出范围时报错而不是放大到默认值", () => {
+  assert.equal(readPaConfig({}).maxContextTokens, 131_072);
+  assert.equal(readPaConfig({ maxContextTokens: 5_120 }).maxContextTokens, 5_120);
+  for (const value of [5_119, 1_000_001, 5_120.5, "5120", null]) {
+    assert.throws(() => readPaConfig({ maxContextTokens: value as never }), /maxContextTokens 必须是/);
+  }
+});

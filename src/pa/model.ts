@@ -9,7 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { paLimits, type PaReasoningEffort } from "./config.ts";
-import { PA_REQUEST_BYTES } from "./context.ts";
+import { paContextBudget } from "./context.ts";
 
 export interface PaModelConfig {
   provider?: string;
@@ -19,19 +19,21 @@ export interface PaModelConfig {
   requestTimeoutMs?: number;
   maxSteps?: number;
   maxOutputTokens?: number;
+  maxContextTokens?: number;
 }
 
 export type PaModel = Model<"openai-completions"> | Model<"openai-responses">;
 
 /** Extra wire headroom when multi-turn reasoning carries encrypted/thinking replay items. */
-export const PA_REASONING_REQUEST_BYTES = 256 * 1024;
+const REASONING_REPLAY_BYTES = 208 * 1024;
 
 export function paThinkingLevel(effort?: PaReasoningEffort): ModelThinkingLevel {
   return !effort || effort === "none" ? "off" : effort;
 }
 
-export function paRequestByteLimit(config: Pick<PaModelConfig, "reasoningEffort">): number {
-  return paThinkingLevel(config.reasoningEffort) !== "off" ? PA_REASONING_REQUEST_BYTES : PA_REQUEST_BYTES;
+export function paRequestByteLimit(config: Pick<PaModelConfig, "reasoningEffort" | "maxContextTokens">): number {
+  return paContextBudget(config).requestBytes +
+    (paThinkingLevel(config.reasoningEffort) !== "off" ? REASONING_REPLAY_BYTES : 0);
 }
 
 const RESPONSES_MIN_OUTPUT_TOKENS = 16;
@@ -91,7 +93,9 @@ export function makePaModel(config: PaModelConfig): PaModel {
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text"] as ("text" | "image")[],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: maxTokens + 32768,
+    // Zero stops Pi from shrinking max_tokens by its own input estimate and
+    // fixed 4096-token margin. The request byte limit already bounds the input.
+    contextWindow: 0,
     maxTokens,
   };
   if (useResponses) {

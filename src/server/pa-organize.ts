@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { PaConfig } from "../pa/config.ts";
-import { buildOrganizeBatch, OrganizeOutputError, requestOrganize, validateOrganize, type OrganizeSuggestion,
+import { buildOrganizeBatch, organizeMaterialBytes, OrganizeOutputError, requestOrganize, validateOrganize, type OrganizeSuggestion,
   type OrganizeTask } from "../pa/organize.ts";
 import { digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
@@ -137,7 +137,7 @@ export class PaOrganizer {
           record();
           return { status: "unchanged" as const, created: 0 };
         }
-        const batch = buildOrganizeBatch(candidates);
+        const batch = buildOrganizeBatch(candidates, organizeMaterialBytes(this.config));
         if (!batch.sessionCount) {
           record();
           return { status: "empty" as const, created: 0 };

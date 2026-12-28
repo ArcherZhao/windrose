@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { runPaTurn } from "../pa/runtime.ts";
-import { boundPaToolResult, buildPaInput, jsonBytes } from "../pa/context.ts";
+import { boundPaToolResult, buildPaInput, jsonBytes, paContextBudget } from "../pa/context.ts";
 import type { PersonalAgent } from "./pa-service.ts";
 import { check, digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
@@ -8,8 +8,7 @@ import { delivery, resultPage } from "./pa-results.ts";
 import { actionDigest, assertActionEvidence, currentAcceptanceAction, readTaskStatusEvidence, readTaskStatusReference, summaryVersion, type PaActionEvidence, type PaEvidenceDependency } from "./pa-evidence.ts";
 import { RequestError } from "./request-error.ts";
 
-/** Byte budget for earlier unbound exchanges within the 16 KiB initial input. */
-const CHAT_HISTORY_BYTES = 10 * 1024;
+const CHAT_HISTORY_MESSAGES = 100;
 
 type Row = Record<string, any>;
 type Args = Record<string, unknown>;
@@ -29,6 +28,7 @@ function page<T extends { id: string }>(rows: T[], limit: number) {
  * actual read, request, proposal and final decision. */
 export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
   const config = { ...pa.config };
+  const budget = paContextBudget(config);
   const configVersion = digest(config);
   const apiKey = process.env[config.apiKeyEnv];
   const data = JSON.parse(e.data);
@@ -339,7 +339,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     const start = Number(cursor);
     check(section === "summary" && typeof body === "string" && /^\d+$/.test(cursor) &&
       Number.isSafeInteger(start) && start <= body.length && !/[\uDC00-\uDFFF]/.test(body[start] ?? ""), "PA 摘要选段不可用");
-    let end = Math.min(start + 650, body.length);
+    let end = Math.min(start + budget.pageChars, body.length);
     if (end < body.length && /[\uD800-\uDBFF]/.test(body[end - 1])) end--;
     return { reference: value.reference, version: value.version, section, cursor: String(start),
       text: body.slice(start, end), references: value.references, originalSources: value.originalSources,
@@ -355,7 +355,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       const { source, version, reference, assignmentId, state, projectId } = value.statusValue;
       return { source, reference, version, section: "status", assignmentId, state, projectId, historical: true };
     }
-    return value.value ? resultPage(value.value, section, cursor) : summaryPage(value, section, cursor);
+    return value.value ? resultPage(value.value, budget.pageChars, section, cursor) : summaryPage(value, section, cursor);
   };
 
   const exposeSummary = (row: Row, length = 1000, onRetained?: Array<() => void>) => {
@@ -688,7 +688,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
           status: "current_confirmed", sourceKind: "explicit_manual_link_goal", mandateRevision: revision, goalRevision,
           confirmedRevision: revision, confirmedInstruction: linked.acceptance,
         };
-        if (jsonBytes(goal) > 6 * 1024) return unavailable("已确认要求超出当前核对预算");
+        if (jsonBytes(goal) > budget.goalBytes) return unavailable("已确认要求超出当前核对预算");
         return { sourceGrant: grantId, goal };
       }
       if (linked.acceptanceActionId && linked.acceptanceRevision !== goalRevision)
@@ -718,7 +718,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
         };
         // Preserve necessary constraints intact, or explicitly mark their
         // absence. Truncating an instruction could hide a negative constraint.
-        if (jsonBytes(goal) > 6 * 1024) return unavailable("已确认要求超出当前核对预算");
+        if (jsonBytes(goal) > budget.goalBytes) return unavailable("已确认要求超出当前核对预算");
         return { sourceGrant: origin.inputGrant as string, goal };
       } catch {
         return unavailable("无法解析已确认目标");
@@ -744,7 +744,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     // Stage optional provenance until the same input budget used by Pi keeps it.
     const finalizeContext = () => {
       if (!result.clarification && (retainedHistory.length || retainedCandidates.length)) {
-        const wire = JSON.parse(buildPaInput(e.text, result)).authorizedContext;
+        const wire = JSON.parse(buildPaInput(e.text, result, budget.initialInputBytes)).authorizedContext;
         if (wire.history !== undefined) retainedHistory.forEach(record => record());
         if (wire.candidates !== undefined) retainedCandidates.forEach(record => record());
       }
@@ -821,30 +821,27 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     // Read at claim time. Unbound inputs are claimed one at a time (see
     // claim()), so a message sent while PA was still answering the previous
     // one is claimed after that answer and sees it.
-    const chatHistory: unknown[] = mandate || notice || data.retestTarget ? [] : pa.all(
-      `SELECT id FROM pa_events WHERE mandateId IS NULL AND type IN ('input','answer') AND status='done'
-        AND id<>? ORDER BY rowid DESC LIMIT 20`, e.id,
-    ).reverse().map(row => row.id);
+    const chatHistory: Row[] = mandate || notice || data.retestTarget ? [] : pa.all(
+      `SELECT * FROM pa_events WHERE mandateId IS NULL AND type IN ('input','answer') AND status='done'
+        AND id<>? ORDER BY rowid DESC LIMIT ${CHAT_HISTORY_MESSAGES}`, e.id,
+    );
     if (chatHistory.length) {
       // Earlier unbound exchanges of the single conversation, as context only.
       // They are not recorded as sources, so revoking one never cascades into
       // later messages; it just leaves the context of the next turn. Entries
       // are passed verbatim. When they exceed the budget, the oldest whole
       // entries are dropped and the model is told so; nothing is rewritten.
-      const usable = (row: Row | undefined) => {
-        if (!row || row.status !== "done" || !pa.valid(row.scope)) return false;
+      const usable = (row: Row) => {
+        if (!pa.valid(row.scope)) return false;
         const grant = pa.get("SELECT active,recipient FROM pa_grants WHERE id=?", row.grantId);
         return grant?.active === 1 && grant.recipient === pa.recipient;
       };
-      const rows = chatHistory.flatMap(id => {
-        const row = typeof id === "string" ? pa.get("SELECT * FROM pa_events WHERE id=?", id) : undefined;
-        return row && usable(row) ? [row] : [];
-      });
+      const rows = chatHistory.filter(usable);
       const kept: Row[] = [];
       let bytes = 0;
-      for (const row of [...rows].reverse()) {
+      for (const row of rows) {
         const size = jsonBytes({ type: row.type, text: row.text, createdAt: row.createdAt });
-        if (bytes + size > CHAT_HISTORY_BYTES) break;
+        if (bytes + size > budget.chatHistoryBytes) break;
         bytes += size;
         kept.unshift(row);
       }
@@ -856,8 +853,8 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     if (notice) {
       const value = readDelivery(getLink(data.taskId, data.assignmentId));
       const { content, ...header } = value;
-      const pages = value.sections.map(section => resultPage(value, section));
-      result.evidence = [header, ...pages].map(item => JSON.parse(boundPaToolResult(item).text));
+      const pages = value.sections.map(section => resultPage(value, budget.pageChars, section));
+      result.evidence = [header, ...pages].map(item => JSON.parse(boundPaToolResult(item, budget.toolResultBytes).text));
       result.acceptanceGoal = acceptanceGoal();
       result.hasReadableEvidence = value.sessionReleased && value.background !== "unknown" &&
         value.background !== "pending" && Object.values(content).some(text => typeof text === "string" && text.trim());
@@ -873,7 +870,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       // buildPaInput can normally shed optional evidence to fit its initial
       // request budget. For acceptance evidence is mandatory: never silently
       // drop it and then ask the model to judge the confirmed goal.
-      if (jsonBytes({ userInput: e.text, authorizedContext: result }) > 16 * 1024) {
+      if (jsonBytes({ userInput: e.text, authorizedContext: result }) > budget.initialInputBytes) {
         result.hasReadableEvidence = false;
         result.evidenceUnavailableReason = "验收目标和证据超出当前上下文预算";
       }

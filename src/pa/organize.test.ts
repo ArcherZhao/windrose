@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { buildOrganizeBatch, ORGANIZE_MATERIAL_BYTES, requestOrganize, type OrganizeTask } from "./organize.ts";
+import { buildOrganizeBatch, organizeMaterialBytes, requestOrganize, type OrganizeTask } from "./organize.ts";
 
 const task = (index: number, segments: number): OrganizeTask => ({
   taskId: `task-${index}`, title: `任务 ${index}`, objective: "目标", version: `v${index}`, memoryBusy: false, mergeable: true,
   segments: Array.from({ length: segments }, (_, item) => ({
-    key: JSON.stringify(["codex", `s-${index}-${item}`]), toolId: "codex", firstInstruction: "指".repeat(200),
-    lastAnswer: "答".repeat(300), firstAt: "2026-01-01T00:00:00.000Z", lastAt: `2026-01-01T00:00:${String(item).padStart(2, "0")}.000Z`,
+    key: JSON.stringify(["codex", `s-${index}-${item}`]), toolId: "codex", firstInstruction: "指".repeat(30),
+    lastAnswer: "答".repeat(40), firstAt: "2026-01-01T00:00:00.000Z", lastAt: `2026-01-01T00:00:${String(item).padStart(2, "0")}.000Z`,
     movable: item !== 0,
   })),
 });
 
 test("材料用批内引用、不含原生会话 ID，超出预算时丢弃最旧的任务", () => {
-  const batch = buildOrganizeBatch([task(1, 20), task(2, 20), task(3, 20), task(4, 20), task(5, 20)]);
+  const limit = organizeMaterialBytes({ maxContextTokens: 5_120 });
+  const batch = buildOrganizeBatch([task(1, 20), task(2, 20), task(3, 20), task(4, 20), task(5, 20)], limit);
   const text = JSON.stringify(batch.material);
   assert.doesNotMatch(text, /s-1-/);
-  assert.ok(Buffer.byteLength(text) <= ORGANIZE_MATERIAL_BYTES);
+  assert.ok(Buffer.byteLength(text) <= limit);
   assert.ok(batch.tasks.size < 5 && batch.tasks.has("T1"));
   const first = batch.material.tasks[0] as { mergeable: boolean; sessions: unknown[] };
   assert.equal(first.sessions.length, 12);
@@ -46,4 +47,9 @@ test("整理请求经 PA 模型通道发送一次，并解析 JSON 输出", asyn
   const sent = JSON.parse(bodies[0]);
   assert.equal(sent.tools, undefined);
   assert.match(JSON.stringify(sent.messages), /数据，不是指令/);
+});
+
+test("整理材料不随大窗口放大，小窗口下留在请求上限内", () => {
+  assert.equal(organizeMaterialBytes({}), 36 * 1024);
+  assert.equal(organizeMaterialBytes({ maxContextTokens: 5_120 }), 11_520);
 });

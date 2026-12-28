@@ -59,7 +59,7 @@ async function fixture(t: TestContext, reply: (pa: PersonalAgent, request: any, 
   pa = new PersonalAgent({ store, projects, requireTool: () => tool, approvalEnabled: () => false, schedule() {},
     config: { tools: [tool], timeoutMs: 1000 } } as unknown as PaHost, {
     enabled: true, followUp: false, provider: "openai-compatible", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1`,
-    model: "local", apiKeyEnv: key, requestTimeoutMs: 1000, maxSteps: 4, maxOutputTokens: 2048,
+    model: "local", apiKeyEnv: key, requestTimeoutMs: 1000, maxSteps: 4, maxOutputTokens: 2048, maxContextTokens: 5_120,
   });
   t.after(async () => {
     await pa.close();
@@ -1031,21 +1031,21 @@ test("多派发任务列表与待办列表分页在真实 Pi 请求中无跳项"
       return page.nextCursor ? [call("page" + count, tool, { limit: 8, cursor: page.nextCursor })] : "查询结束";
     });
     const ids: string[] = [];
-    for (let index = 0; index < 9; index++) {
+    for (let index = 0; index < 5; index++) {
       const task = f.store.createTask("p", "codex", "事项" + index);
       ids.push(task.taskId);
-      for (let assignment = 1; assignment < 8; assignment++)
+      for (let assignment = 1; assignment < 3; assignment++)
         f.store.enqueue(task.taskId, "codex", "补测", null);
     }
     f.submit("question");
     await f.run();
     assert(pages.length >= 2);
-    assert(pages[0].items.length < 8);
+    assert(pages[0].items.length < ids.length);
     assert.deepEqual(pages.flatMap(page => page.items.map((item: any) => item.id)), ids.sort());
     for (const page of pages) {
       if (page.nextCursor) assert.equal(page.nextCursor, page.items.at(-1).id);
-      for (const item of page.items) assert.equal(item.assignments.length, 8);
-      assert(Buffer.byteLength(JSON.stringify(page)) <= 4096);
+      for (const item of page.items) assert.equal(item.assignments.length, 3);
+      assert(Buffer.byteLength(JSON.stringify(page)) <= 1280);
     }
   });
 });
@@ -1129,9 +1129,9 @@ test("明确引用的用户输入末尾限制完整送到模型", async t => {
 
 test("明确引用输入与本次要求合计超预算时拒绝请求，尾部约束不静默裁剪", async t => {
   const f = await fixture(t, () => "已读取");
-  const original = f.submit("question", { text: "甲".repeat(3500) + "不得修改配置", projectIds: [], allowTasks: false });
+  const original = f.submit("question", { text: "甲".repeat(1000) + "不得修改配置", projectIds: [], allowTasks: false });
   await f.run();
-  const next = f.submit("question", { text: "乙".repeat(2500), referenceInputId: original.inputId,
+  const next = f.submit("question", { text: "乙".repeat(700), referenceInputId: original.inputId,
     projectIds: [], allowTasks: false });
   await assert.rejects(f.run(), /当前输入及必要约束超出上下文预算/);
   assert.equal(f.requests.length, 1);
@@ -1450,6 +1450,8 @@ test("V2.5 任务状态在模型调用及确认前变化时仍可生成、重预
 
 test("V2.4.2 A30 大列表状态来源可核对且跨代不向模型注入完整引用列表", async t => {
   const f = await fixture(t, (_pa, _wire, count) => count === 1 ? [call("tasks", "listTasks", { limit: 8 })] : "状态查询回答");
+  // One page must carry more than 24 status references.
+  f.pa.config.maxContextTokens = 12_288;
   for (let n = 0; n < 8; n++) {
     const task = f.store.createTask("p", "codex", "任务" + n);
     for (let i = 0; i < 8; i++) f.store.enqueue(task.taskId, "codex", "轮次" + i, null);
@@ -1495,7 +1497,7 @@ test("V2.5 初始预算裁剪历史时只给行动绑定实际发送的报告", 
     const f = await fixture(t, (_pa, _wire, count) => {
       if (count === 1) return [fullDraft];
       if (count === 2) return [call("result", "getResult", { taskId: linked.taskId, assignmentId: linked.assignmentId })];
-      if (count === 3) return "原始报告".repeat(250);
+      if (count === 3) return "原始报告".repeat(50);
       return [draft];
     });
     ({ linked } = await confirmedFixture(f));
@@ -1503,7 +1505,7 @@ test("V2.5 初始预算裁剪历史时只给行动绑定实际发送的报告", 
     const m = () => f.pa.get("SELECT * FROM pa_mandates")!;
     f.submit("bound", { mandateId: m().id, revision: m().revision });
     await f.run();
-    f.submit("bound", { mandateId: m().id, revision: m().revision, text: trimHistory ? "x".repeat(13900) : "补测" });
+    f.submit("bound", { mandateId: m().id, revision: m().revision, text: trimHistory ? "x".repeat(2636) : "补测" });
     await f.run();
 
     const context = JSON.parse(f.requests[3].messages.at(-1).content[0].text).authorizedContext;
@@ -1792,7 +1794,7 @@ test("读过项目材料的答复原样带入后续闲聊；缩小范围后对�
 
 test("对话历史超出预算时整条丢弃最早的消息，不改写正文", async t => {
   const f = await fixture(t, () => "ok");
-  const long = (tag: string) => tag + "长".repeat(1500);
+  const long = (tag: string) => tag + "长".repeat(450);
   for (const tag of ["OLD_A", "OLD_B", "OLD_C"]) {
     f.submit("question", { text: long(tag), projectIds: [], allowTasks: false });
     await f.run();
@@ -1859,14 +1861,45 @@ test("取消排队的派发显示已停止；撤回后的委托显示已停止",
 test("当前消息很长时只丢弃最早的历史，不整段删除", async t => {
   const f = await fixture(t, () => "ok");
   for (const tag of ["OLD_A", "OLD_B", "OLD_C"]) {
-    f.submit("question", { text: tag + "长".repeat(1500), projectIds: [], allowTasks: false });
+    f.submit("question", { text: tag + "长".repeat(450), projectIds: [], allowTasks: false });
     await f.run();
   }
-  f.submit("question", { text: "现".repeat(3000), projectIds: [], allowTasks: false });
+  f.submit("question", { text: "现".repeat(900), projectIds: [], allowTasks: false });
   await f.run();
   const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
   assert.ok(Array.isArray(context.conversation) && context.conversation.length > 0);
   assert.equal(context.conversation.at(-1).text, "ok");
   assert.ok(context.earlierConversationOmitted >= 2);
   assert.equal(context.conversationTruncated, undefined);
+});
+
+test("调高 maxContextTokens 后保留更多闲聊历史", async t => {
+  const f = await fixture(t, () => "ok");
+  for (const tag of ["OLD_A", "OLD_B", "OLD_C"]) {
+    f.submit("question", { text: tag + "长".repeat(450), projectIds: [], allowTasks: false });
+    await f.run();
+  }
+  const conversation = async () => {
+    f.submit("question", { text: "现在", projectIds: [], allowTasks: false });
+    await f.run();
+    return JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
+  };
+  assert.ok((await conversation()).earlierConversationOmitted >= 1);
+  f.pa.config.maxContextTokens = 10_240;
+  const context = await conversation();
+  assert.equal(context.earlierConversationOmitted, undefined);
+  assert.ok(context.conversation[0].text.startsWith("OLD_A"));
+});
+
+test("闲聊历史按大小裁剪，不再止于 20 条", async t => {
+  const f = await fixture(t, () => "ok");
+  for (let index = 0; index < 12; index++) {
+    f.submit("question", { text: "短消息" + index, projectIds: [], allowTasks: false });
+    await f.run();
+  }
+  f.submit("question", { text: "现在", projectIds: [], allowTasks: false });
+  await f.run();
+  const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
+  assert.equal(context.conversation.length, 24);
+  assert.equal(context.conversation[0].text, "短消息0");
 });

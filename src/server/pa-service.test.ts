@@ -132,7 +132,7 @@ test("结算后仅提取同派发可核验父会话，反馈重复不重发，�
   scanSettled(pa);
   scanSettled(pa);
   assert.equal(pa.all("SELECT * FROM pa_events WHERE sourceKey IS NOT NULL").length, 1);
-  assert.equal(resultPage(delivery(pa, grantId, a.scope), "followup").text, "测试失败");
+  assert.equal(resultPage(delivery(pa, grantId, a.scope), 650, "followup").text, "测试失败");
   pa.run("UPDATE assignment_sessions SET session_id=NULL");
   assert.equal(delivery(pa, grantId, a.scope).content.followup, undefined);
   // Deleting the task keeps the conversation; later reads explain it is gone.
@@ -249,8 +249,8 @@ test("仅首次答复授权保留后台异常和报告存在标记，不读取�
     assert.equal(result.stopped, outcome === "stopped");
     assert.equal(result.followupRestricted, true);
     assert.deepEqual(result.sections, ["first"]);
-    assert.doesNotMatch(JSON.stringify(resultPage(result)), /HIDDEN_REPORT/);
-    assert.throws(() => resultPage(result, "followup"));
+    assert.doesNotMatch(JSON.stringify(resultPage(result, 650)), /HIDDEN_REPORT/);
+    assert.throws(() => resultPage(result, 650, "followup"));
   }
 });
 

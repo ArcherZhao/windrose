@@ -207,11 +207,11 @@ test("A30 证据读取保留游标且不允许从 UTF-16 代理项中间开始",
   const { assignmentId, grantId } = a.confirm() as { assignmentId: string; grantId: string };
   delivered(store, assignmentId, "甲".repeat(649) + "😀" + "余");
   const record = delivery(pa, grantId, a.scope);
-  const first = resultPage(record);
+  const first = resultPage(record, 650);
   assert.equal(first.cursor, "0");
   assert.equal(first.nextCursor, "649");
-  assert.equal(resultPage(record, "first", first.nextCursor).text, "😀余");
-  assert.throws(() => resultPage(record, "first", "650"), /不能分割字符/);
+  assert.equal(resultPage(record, 650, "first", first.nextCursor).text, "😀余");
+  assert.throws(() => resultPage(record, 650, "first", "650"), /不能分割字符/);
 });
 
 test("V2.4 已有核对回执的升级恢复区分人工停止与遗留后台保留", t => {

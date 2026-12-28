@@ -1,7 +1,25 @@
-export const PA_TOOL_RESULT_BYTES = 4 * 1024;
-export const PA_TOOL_RESULTS_BYTES = 16 * 1024;
-export const PA_REQUEST_BYTES = 48 * 1024;
-const PA_INITIAL_INPUT_BYTES = 16 * 1024;
+import { paLimits } from "./config.ts";
+
+/** Byte limits derived from the configured token budget. Three bytes per token
+ * fits Chinese text (one character) and is conservative for English. */
+export function paContextBudget(config: { maxContextTokens?: number }) {
+  const tokens = paLimits(config).maxContextTokens;
+  const toolResultBytes = Math.min(16 * 1024, Math.floor(tokens / 4));
+  return {
+    requestBytes: tokens * 3,
+    /** User input plus all host-provided context of the first request. */
+    initialInputBytes: tokens,
+    /** Earlier unbound exchanges, within the initial input. */
+    chatHistoryBytes: Math.floor(tokens * 5 / 8),
+    /** One confirmed goal, within the initial input. */
+    goalBytes: Math.floor(tokens * 3 / 8),
+    /** All tool results of one turn. */
+    toolResultsBytes: tokens,
+    toolResultBytes,
+    /** Characters per result page, leaving room for references in the result. */
+    pageChars: Math.floor(toolResultBytes / 4),
+  };
+}
 
 export const PA_SYSTEM_PROMPT = [
   "你是 Windrose 的个人 Agent。用中文回答用户，简明汇报已知进展、缺失证据和待决定事项。",
@@ -28,7 +46,7 @@ function utf8Prefix(text: string, limit: number): string {
   return bytes.subarray(0, end).toString("utf8");
 }
 
-export function buildPaInput(text: string, context: Record<string, unknown>): string {
+export function buildPaInput(text: string, context: Record<string, unknown>, limit: number): string {
   const data = { ...structuredClone(context) };
   if (Array.isArray(data.candidates) && data.candidates.length > 8) {
     data.candidates = data.candidates.slice(0, 8);
@@ -41,7 +59,7 @@ export function buildPaInput(text: string, context: Record<string, unknown>): st
   if (Array.isArray(data.conversation)) {
     const conversation = data.conversation as unknown[];
     let dropped = 0;
-    while (conversation.length && jsonBytes(payload) > PA_INITIAL_INPUT_BYTES) {
+    while (conversation.length && jsonBytes(payload) > limit) {
       conversation.shift();
       dropped++;
     }
@@ -52,13 +70,13 @@ export function buildPaInput(text: string, context: Record<string, unknown>): st
   // requirements), instructions, constraints and current mandate intact.
   // Drop lower-priority material first; the host can request a narrower scope.
   for (const key of ["evidence", "history", "candidates"] as const) {
-    if (jsonBytes(payload) <= PA_INITIAL_INPUT_BYTES) break;
+    if (jsonBytes(payload) <= limit) break;
     if (data[key] !== undefined) {
       delete data[key];
       data[key + "Truncated"] = true;
     }
   }
-  if (jsonBytes(payload) > PA_INITIAL_INPUT_BYTES) {
+  if (jsonBytes(payload) > limit) {
     throw new Error("PA 当前输入及必要约束超出上下文预算，请缩小范围");
   }
   return JSON.stringify(payload);
@@ -70,10 +88,10 @@ const referenceFields = [
 ] as const;
 
 /** Enforce the model-facing result bound before adding a tool result to the transcript. */
-export function boundPaToolResult(value: unknown, remainingBytes = PA_TOOL_RESULT_BYTES): {
+export function boundPaToolResult(value: unknown, maxBytes: number): {
   text: string; bytes: number; budgetExhausted: boolean;
 } {
-  const limit = Math.max(0, Math.min(PA_TOOL_RESULT_BYTES, remainingBytes));
+  const limit = Math.max(0, maxBytes);
   const encoded = JSON.stringify(value);
   if (typeof encoded !== "string") throw new Error("PA 工具未返回有效 JSON");
   const directBytes = Buffer.byteLength(encoded);

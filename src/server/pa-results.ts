@@ -98,7 +98,7 @@ export function delivery(records: PaRecords, grant: string, scope: string) {
   };
 }
 
-export function resultPage(record: ReturnType<typeof delivery>, section = "first", cursor = "0") {
+export function resultPage(record: ReturnType<typeof delivery>, maxChars: number, section = "first", cursor = "0") {
   check(section === "first" || section === "followup", "无效区段");
   const { content, ...header } = record;
   const body = content[section];
@@ -109,7 +109,7 @@ export function resultPage(record: ReturnType<typeof delivery>, section = "first
   );
   check(!(start > 0 && start < body.length && /[\uD800-\uDBFF]/.test(body[start - 1]) &&
     /[\uDC00-\uDFFF]/.test(body[start])), "选段起点不能分割字符");
-  let end = Math.min(start + 650, body.length);
+  let end = Math.min(start + maxChars, body.length);
   if (end < body.length && /[\uD800-\uDBFF]/.test(body[end - 1])) end--;
   return {
     ...header,
