@@ -179,7 +179,7 @@ test("旧库升级后可创建、归档、恢复和删除任务，保留命令�
   }
 });
 
-test("侧栏摘要读取超出最近任务的指定 ID，并遵循任务生命周期与读取边界", async t => {
+test("侧栏列出全部活跃任务，摘要读取指定 ID，并遵循任务生命周期与读取边界", async t => {
   const config = await fixture(t);
   const finish = Promise.withResolvers<void>();
   const service = await launch(config, { execute: async (_tool, options) => {
@@ -223,8 +223,8 @@ test("侧栏摘要读取超出最近任务的指定 ID，并遵循任务生命�
       newer.forEach((id, index) => insert.run(id, `新任务 ${index}`, new Date().toISOString()));
     }
     const recent = (await (await service.request("/api/bootstrap")).json()).tasks;
-    assert.equal(recent.length, 50);
-    assert.ok(recent.every((entry: { taskId: string }) => entry.taskId !== taskId));
+    assert.equal(recent.length, 51);
+    assert.equal(recent.at(-1).taskId, taskId);
     assert.deepEqual(await reader([missing, taskId, taskId]), {
       tasks: [tasks[0]], archivedTaskIds: [], deletedTaskIds: [], taskRevisions: { [taskId]: runningRevision },
     });

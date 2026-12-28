@@ -7,6 +7,7 @@ const batchSize = 50;
 const refreshDelay = 12000;
 
 function fromOverview(item) {
+  if (item.assignmentId === undefined) return item;
   return {
     ...item,
     latestAssignmentId: item.assignmentId,

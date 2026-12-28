@@ -259,11 +259,21 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   border-radius: var(--radius-xs);
   opacity: .8;
 }
+.group-heading[data-reorderable] { cursor: grab; }
+.task-group[data-dragging] { opacity: .5; }
+.task-group[data-drop="before"] { box-shadow: 0 -2px var(--accent); }
+.task-group[data-drop="after"] { box-shadow: 0 2px var(--accent); }
 .group-heading-name, .group-heading small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The workstation name gives way first; the switcher above already shows it. */
 .group-heading small { flex: 1 1 0; }
+.group-show-all.quiet { width: 100%; padding: 4px 8px; border-color: transparent; font-size: var(--font-sm); justify-content: flex-start; }
 .group-heading .group-new-task { flex: none; width: 34px; margin-left: auto; padding: 2px; }
 .group-heading .group-new-task.quiet { border-color: transparent; }
+.group-heading-menu.quiet { display: grid; flex: none; place-items: center; width: 26px; min-height: 22px; margin-left: auto; padding: 0; border-color: transparent; }
+.group-new-task + .group-heading-menu.quiet { margin-left: -6px; }
+@media (min-width: 761px) and (hover: hover) and (pointer: fine) {
+  .group-heading:not(:hover) .group-heading-menu:not(:focus-visible, [data-popup-open]) { opacity: 0; }
+}
 .sidebar-pinned-tasks > .group-heading::before { content: none; }
 .sidebar-scroll nav > .muted { margin: 8px 8px; }
 .sidebar-workstation { margin-bottom: 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
@@ -1418,7 +1428,7 @@ select:where(:not([multiple], [size])):dir(rtl) {
   select, .handoff-materials summary, .pwa-notifications > summary { min-height: var(--touch-target); }
   .task-link { min-height: 44px; }
   .quiet, .sidebar-actions > :is(a, button) { min-height: var(--touch-target); }
-  .sidebar-icon-button.quiet, .group-heading .group-new-task { width: var(--touch-target); }
+  .sidebar-icon-button.quiet, .group-heading .group-new-task, .group-heading-menu.quiet { width: var(--touch-target); min-height: var(--touch-target); }
   .sidebar-manage-item { min-height: 52px; }
   .sidebar-disclosure { min-height: var(--touch-target); }
   .sidebar-actions kbd { display: none; }

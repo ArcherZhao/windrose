@@ -1741,6 +1741,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return { ...snapshot, sections, projects: overviewProjects, tools: overviewTools,
       workstationUuid: store.memoryIdentity().workstationUuid, capabilities: { taskLifecycle: true, taskTitleEditing: true, sessionMove: true },
       projectManagement: canManageProjects(request),
+      // The sidebar lists every active task by its last message; a section page needs only its own rows.
+      ...(query.section ? {} : { tasks: store.recentTasks() }),
       ...(pendingApprovals === undefined ? {} : { pendingApprovals }) };
   });
 

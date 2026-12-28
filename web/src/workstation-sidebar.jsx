@@ -14,6 +14,9 @@ import "./remote-pairing.css";
 import { CancelQueued, StatusBadge } from "./task-controls.jsx";
 import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
 import { ProjectGroupHeading } from "./project-group-heading.jsx";
+import { SidebarProjectGroups } from "./sidebar-project-groups.jsx";
+import { dispatchTargets } from "./dispatch-targets.js";
+import { ProjectTaskRows } from "./project-task-rows.jsx";
 import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { queuedSessionBlocker } from "./workspace-overview.js";
@@ -249,16 +252,17 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
             {taskSearch ? "没有匹配的任务" : "暂无任务"}
           </p>}
           <PinnedSidebarTasks ids={taskPins.ids} rows={pinnedRows} />
-          {[...groups].map(([id, rows]) => <section className="task-group" key={id}>
-            <ProjectGroupHeading newTask={() => onNewTask(id, id === assistant?.id ? "assistant" : undefined)}
+          <SidebarProjectGroups scope={workstationKey} projectIds={dispatchTargets(bootstrap).map(project => project.id)}
+            groups={groups}>{(id, rows, reorder) => <>
+            <ProjectGroupHeading reorder={reorder} newTask={() => onNewTask(id, id === assistant?.id ? "assistant" : undefined)}
               manage={onManageProjects && id !== assistant?.id ? () => onManageProjects(id) : undefined}
               organize={onOrganizeProject && organizeProjectIds.includes(id) ? () => onOrganizeProject(id) : undefined}>
               <span className="group-heading-name" title={projectNames.get(id) ?? id}>{projectNames.get(id) ?? id}</span> <small>· {targetLabel}</small>
               {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${projectNames.get(id) ?? id}新建任务`}
                 onClick={() => onNewTask(id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
             </ProjectGroupHeading>
-            {rows}
-          </section>)}
+            <ProjectTaskRows id={`${workstationKey}${id}`} rows={rows} />
+          </>}</SidebarProjectGroups>
         </nav>}
       </div>
       {cancellationFeedback}

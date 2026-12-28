@@ -39,7 +39,7 @@ async function load(browser, variant, mobile, count) {
   await page.goto("https://workbench.test/");
   try {
     await page.waitForFunction(() => window.bench.ready());
-    await page.waitForFunction(n => document.querySelectorAll(".overview-side-tasks .task-link").length === n, count);
+    await page.waitForFunction(() => window.bench.showAll());
     await page.evaluate(() => window.bench.check());
     assert.equal(await page.locator(".overview-task .task-list-row-menu").count(), count);
   } catch (e) {

@@ -19,6 +19,18 @@ function wakeSidebarReads(page: Page) {
   return page.evaluate(() => window.dispatchEvent(new Event("online")));
 }
 
+// Simulates a main list that does not carry the task, so only its pinned summary can show it.
+async function omitFromMainList(page: Page, path: "/api/overview" | "/api/bootstrap", taskId: string) {
+  await page.route("**" + path, async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    const without = items => items.filter(item => item.taskId !== taskId);
+    if (json.tasks) json.tasks = without(json.tasks);
+    for (const section of Object.values<{ items: unknown[] }>(json.sections ?? {})) section.items = without(section.items);
+    await route.fulfill({ response, json }).catch(() => {});
+  });
+}
+
 function sidebarResponse(page: Page, path: string) {
   return page.waitForResponse(response => new URL(response.url()).pathname === path);
 }
@@ -370,9 +382,9 @@ test("桌面侧栏悬停显示置顶和归档图标，置顶跨页面和刷新�
   await expect(pin).toBeFocused();
 });
 
-test("置顶任务掉出两个最近列表后仍可打开，归档后可恢复并可永久清理", async ({ page, request, workstation }) => {
+test("较旧的置顶任务在总览和任务页仍可打开，归档后可恢复并可永久清理", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const title = "掉出最近列表的置顶任务";
+  const title = "较旧的置顶任务";
   const taskId = await createDeliveredTask(origin, request, title);
   await page.goto(origin);
   const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
@@ -396,13 +408,12 @@ test("置顶任务掉出两个最近列表后仍可打开，归档后可恢复�
 
   for (let i = 31; i <= 50; i++) await createDeliveredTask(origin, request, `新任务 ${i}`);
   const bootstrap = await (await request.get(origin + "/api/bootstrap")).json();
-  expect(bootstrap.tasks).toHaveLength(50);
-  expect(bootstrap.tasks).not.toContainEqual(expect.objectContaining({ taskId }));
+  expect(bootstrap.tasks).toHaveLength(51);
   await page.reload();
   await expect(link).toBeVisible();
   await expect(row).toHaveCount(1);
-  const detailArchive = page.getByRole("main").getByRole("button", { name: "归档", exact: true });
-  await respondToArchivePrompt(page, detailArchive, false);
+  await row.hover();
+  await respondToArchivePrompt(page, row.getByRole("button", { name: "归档", exact: true }), false);
   expect((await (await request.get(`${origin}/api/tasks/${taskId}`)).json()).lifecycle).toBe("active");
   await row.hover();
   await respondToArchivePrompt(page, row.getByRole("button", { name: "归档", exact: true }));
@@ -649,7 +660,7 @@ test("摘要暂时 503 保留已验证的出窗置顶，恢复后识别其他入
   const { origin } = workstation;
   const title = "摘要故障期间仍可见的旧任务";
   const taskId = await createDeliveredTask(origin, request, title);
-  for (let i = 1; i <= 30; i++) await createDeliveredTask(origin, request, `排在前面的新任务 ${i}`);
+  await omitFromMainList(page, "/api/overview", taskId);
   await seedSidebarPins(page, [taskId]);
   await page.goto(origin);
   const pinned = page.getByRole("region", { name: "置顶任务" });
@@ -748,7 +759,6 @@ test("旧的已交付摘要不能覆盖新主快照的运行状态和归档资�
   const { origin } = workstation;
   const title = "在出窗前开始新一轮的置顶任务";
   const taskId = await createDeliveredTask(origin, request, title);
-  for (let index = 1; index <= 49; index++) await createDeliveredTask(origin, request, `近期任务 ${index}`);
   await seedSidebarPins(page, [taskId]);
   const initial = sidebarResponse(page, "/api/tasks/sidebar");
   await page.goto(origin + "/?new");
@@ -783,13 +793,14 @@ test("旧的已交付摘要不能覆盖新主快照的运行状态和归档资�
 
     const newer = await request.post(origin + "/api/tasks", {
       headers: { "Idempotency-Key": randomUUID() },
-      data: { projectId, toolId, instruction: "把旧置顶挤出最近任务" },
+      data: { projectId, toolId, instruction: "主列表缺少旧置顶时的新任务" },
     });
     expect(newer.status()).toBe(201);
+    await omitFromMainList(page, "/api/bootstrap", taskId);
     const outside = sidebarResponse(page, "/api/bootstrap");
     await wakeSidebarReads(page);
     expect((await (await outside).json()).tasks).not.toContainEqual(expect.objectContaining({ taskId }));
-    await expect(sidebar.getByText("把旧置顶挤出最近任务", { exact: true })).toBeVisible();
+    await expect(sidebar.getByText("主列表缺少旧置顶时的新任务", { exact: true })).toBeVisible();
     await expect(row.getByText("执行中", { exact: true })).toHaveCount(1);
     await expect(archive).toBeDisabled();
     const outdated = sidebarResponse(page, "/api/tasks/sidebar");
@@ -926,7 +937,8 @@ test("总览暂时离线保留已确认的出窗置顶，明确失权时清除�
   const { origin } = workstation;
   const title = "总览重连前已确认的出窗置顶";
   const taskId = await createDeliveredTask(origin, request, title);
-  for (let index = 1; index <= 30; index++) await createDeliveredTask(origin, request, `最近交付 ${index}`);
+  await createDeliveredTask(origin, request, "最近交付");
+  await omitFromMainList(page, "/api/overview", taskId);
   await seedSidebarPins(page, [taskId]);
   await page.goto(origin);
   const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
@@ -937,7 +949,7 @@ test("总览暂时离线保留已确认的出窗置顶，明确失权时清除�
   let primaryStatus = 503;
   let summaryDown = true;
   const unavailable = { status: 503, json: { error: "暂时不可达" } };
-  await page.route("**/api/overview", route => primaryStatus ? route.fulfill({ ...unavailable, status: primaryStatus }) : route.continue());
+  await page.route("**/api/overview", route => primaryStatus ? route.fulfill({ ...unavailable, status: primaryStatus }) : route.fallback());
   await page.route("**/api/tasks/sidebar?*", route => summaryDown ? route.fulfill(unavailable) : route.continue());
 
   await wakeSidebarReads(page);
@@ -947,7 +959,7 @@ test("总览暂时离线保留已确认的出窗置顶，明确失权时清除�
   await wakeSidebarReads(page);
   await expect(page.getByRole("button", { name: "本机工作台 在线" })).toBeVisible();
   await failed;
-  await expect(sidebar.getByText("最近交付 30", { exact: true })).toBeVisible();
+  await expect(sidebar.getByText("最近交付", { exact: true })).toBeVisible();
   await expect(row).toBeVisible();
   await row.hover();
   await expect(archive).toBeDisabled();
@@ -966,7 +978,7 @@ test("总览暂时离线保留已确认的出窗置顶，明确失权时清除�
     new URL(response.url()).pathname === "/api/tasks/sidebar" && response.status() === 503);
   await wakeSidebarReads(page);
   await failedAfterDenial;
-  await expect(sidebar.getByText("最近交付 30", { exact: true })).toBeVisible();
+  await expect(sidebar.getByText("最近交付", { exact: true })).toBeVisible();
   await expect(row).toHaveCount(0);
 });
 

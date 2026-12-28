@@ -20,6 +20,12 @@ export function install({ count, mobile }) {
       snapshotAt: time(revision), snapshotRevision: String(contentVersion), queuedCount: 0, needsCheckCount: 0,
       tools: [{ id: "agent", name: "Agent" }], projects: [{ id: "project", name: "Project" }],
       sections: { attention: section([]), active: section(rows[m].slice(0, 30)), delivered: section(rows[m].slice(30)) },
+      tasks: rows[m].map(row => ({
+        taskId: row.taskId, projectId: row.projectId, title: row.title ?? null, objective: row.objective,
+        createdAt: row.updatedAt, taskRevision: row.taskRevision, canArchive: row.canArchive,
+        latestAssignmentId: row.assignmentId, latestToolId: row.toolId, latestState: row.state,
+        latestCancelledAt: null, latestFinishedAt: row.canArchive ? row.updatedAt : null,
+      })),
     });
   }
   const bodies = ids.map((_, i) => snapshot(i));
@@ -120,6 +126,11 @@ export function install({ count, mobile }) {
   window.bench = {
     prepare, check, input, action,
     ready: () => timers.length === ids.length,
+    // Current builds fold long projects; measure every sidebar row, as the archived builds do.
+    showAll() {
+      for (const button of document.querySelectorAll('.group-show-all[aria-expanded="false"]')) button.click();
+      return document.querySelectorAll(".overview-side-tasks .task-link").length === count;
+    },
     async refresh() {
       next();
       for (let i = 0; i < 5; i++) await frame();

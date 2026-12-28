@@ -38,8 +38,7 @@ test("首页摘要和阻塞入口独立于历史列表，状态查询不返回�
     const queued = [];
     for (let index = 0; index < 50; index++) queued.push(await post("🙂".repeat(170), "pending-" + index));
     const home = await (await service.request("/api/bootstrap")).json();
-    assert.deepEqual(home.tasks.map((task: { taskId: string }) => task.taskId), queued.reverse().map(task => task.taskId));
-    assert.ok(!home.tasks.some((task: { taskId: string }) => task.taskId === blocked.taskId));
+    assert.deepEqual(home.tasks.map((task: { taskId: string }) => task.taskId), [...queued.reverse(), blocked, first].map(task => task.taskId));
     assert.equal(home.tasks[0].objective, "🙂".repeat(160));
     assert.equal(home.tasks[0].latestToolId, "one");
     assert.equal(home.tasks[0].latestState, "queued");
@@ -189,13 +188,14 @@ test("多机总览按相关派发展示旧任务，保留真实队列位置和�
   t.after(() => service.close());
   const path = "/api/overview";
   const bootstrap = await (await service.request("/api/bootstrap")).json();
-  assert.ok(!bootstrap.tasks.some((entry: { taskId: string }) => entry.taskId === "blocker"));
+  assert.ok(bootstrap.tasks.some((entry: { taskId: string }) => entry.taskId === "blocker"));
 
   const response = await service.request(path);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   const overview = await response.json();
   assert.equal(overview.queuedCount, 60);
+  assert.deepEqual(overview.tasks, bootstrap.tasks);
   assert.equal(overview.workstationUuid, bootstrap.workstationUuid);
   assert.equal(overview.capabilities.taskLifecycle, true);
   assert.equal(overview.capabilities.sessionMove, true);

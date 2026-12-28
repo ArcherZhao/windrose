@@ -22,12 +22,24 @@ const SidebarFilterContext = createContext(null);
 
 export function SidebarFilterProvider({ children }) {
   const [filter, setFilter] = useState("");
-  const value = React.useMemo(() => ({ filter, setFilter }), [filter]);
+  // Kept above both sidebars, so opening a task from the overview does not fold its project again.
+  const [expandedProjects, setExpandedProjects] = useState(() => new Set());
+  const value = React.useMemo(() => ({ filter, setFilter, expandedProjects, setExpandedProjects }), [filter, expandedProjects]);
   return <SidebarFilterContext.Provider value={value}>{children}</SidebarFilterContext.Provider>;
 }
 
 export function useSidebarTaskSearch() {
   return useContext(SidebarFilterContext).filter.trim().toLocaleLowerCase();
+}
+
+export function useExpandedProject(id) {
+  const { expandedProjects, setExpandedProjects } = useContext(SidebarFilterContext);
+  return [expandedProjects.has(id), expanded => setExpandedProjects(previous => {
+    const next = new Set(previous);
+    if (expanded) next.add(id);
+    else next.delete(id);
+    return next;
+  })];
 }
 
 export function SidebarTaskFilter() {

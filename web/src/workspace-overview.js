@@ -174,6 +174,12 @@ export function overviewAccessLost(error) {
     || ["TARGET_BINDING_CHANGED", "ECS_AUTH_REQUIRED"].includes(error.errorCode);
 }
 
+export function validateOverview(data) {
+  validateOverviewPage(data, overviewSections.map(([key]) => key));
+  if (!Array.isArray(data.tasks)) throw new Error("工作机未返回有效的任务总览。");
+  return data;
+}
+
 export function validateOverviewPage(data, sections) {
   if (!data || typeof data.snapshotAt !== "string" || !Number.isSafeInteger(data.queuedCount)
     || sections.some(key => !Array.isArray(data.sections?.[key]?.items)

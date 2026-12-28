@@ -229,12 +229,11 @@ async function readRecentDeliveries(read, signal, setItems) {
 }
 
 // Below the new-task card: a few recent deliveries the user may want to build on.
-// The overview's delivered section is ordered by delivery time on the server, so a
-// task older than the sidebar's 50-task window still shows when it delivered last.
+// The overview's delivered section is ordered by delivery time on the server.
 function RecentDeliveries({ poll, tasks, occupants, projectNames, taskLink, onNavigate }) {
   const [items, setItems] = useState(null);
-  // Read again at once when a local delivery changes or a run leaves the queue (it may
-  // belong to a task outside the sidebar's window); otherwise recheck while visible.
+  // Read again at once when a local delivery changes or a run leaves the queue;
+  // otherwise recheck while visible.
   const signature = [
     ...(tasks ?? []).filter(entry => entry.latestState === "succeeded").map(entry => `${entry.taskId}:${entry.latestFinishedAt ?? ""}`),
     ...(occupants ?? []).map(entry => entry.assignmentId),

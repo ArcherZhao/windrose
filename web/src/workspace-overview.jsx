@@ -5,7 +5,7 @@ import Search from "lucide-react/icons/search";
 import { dateRange } from "./task-history.jsx";
 import {
   appendUniqueTasks, createOverviewReadQueue, mergedSearchPage, readOverviewPages,
-  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverviewPage, reuseOverviewDisplaySnapshot,
+  overviewAccessLost, overviewRows, overviewSections, overviewStatusNames, queuedSessionBlocker, searchHitAnchor, validateOverview, reuseOverviewDisplaySnapshot,
 } from "./workspace-overview.js";
 import { TaskListRow } from "./task-list-row.jsx";
 import { overviewRowMenu } from "./overview-sidebar.jsx";
@@ -147,11 +147,11 @@ function createOverviewPoller({
       const sections = Object.fromEntries(Object.entries(data.sections).map(([section, page]) => [
         section, Array.isArray(page?.items) ? { ...page, items: stampSidebarTasks(page.items, order) } : page,
       ]));
-      return { ...data, sections };
+      return { ...data, sections, ...(Array.isArray(data.tasks) && { tasks: stampSidebarTasks(data.tasks, order) }) };
     }, controller.signal);
     try {
       const observedAt = performance.now();
-      const first = validateOverviewPage(await read("/api/overview"), allSections);
+      const first = validateOverview(await read("/api/overview"));
       if (needsRefresh(key, first, startedWith)) {
         worker.wake = true;
         return;

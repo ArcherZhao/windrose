@@ -1,5 +1,8 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, realpath } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { expect, type Locator, type Request } from "@playwright/test";
-import { projectId, test } from "./fixtures.ts";
+import { projectId, test, toolId } from "./fixtures.ts";
 import { addRound, createDeliveredTask, input, isBoundRequest, openWorkstationPanel, submit, taskAssignments } from "./helpers.ts";
 
 test("点击编辑任务标题，失焦保存并保留原始目标", async ({ page, request, workstation }) => {
@@ -312,13 +315,212 @@ test("选机页收起侧栏后可在原页展开，焦点在两个按钮间移�
   }
 });
 
-test("新任务页的最近交付按交付时间排序，超出侧栏 50 条窗口的老任务也能排在最前", async ({ page, request, workstation }) => {
+test("侧栏项目内按最后消息排序，超过 10 条折叠，展开状态跨总览与任务页保留", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const oldest = await createDeliveredTask(origin, request, "顺序 01");
+  for (let index = 2; index <= 12; index++) {
+    await createDeliveredTask(origin, request, `顺序 ${String(index).padStart(2, "0")}`);
+  }
+  await page.goto(origin);
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  const titles = sidebar.locator(".task-list-row .task-link-title");
+  const descending = (from: number) => Array.from({ length: from }, (_, index) => `顺序 ${String(from - index).padStart(2, "0")}`);
+  await expect(titles).toHaveText(descending(12).slice(0, 10));
+
+  await sidebar.getByPlaceholder("筛选最近任务").fill("顺序");
+  await expect(titles).toHaveCount(12);
+  await sidebar.getByPlaceholder("筛选最近任务").clear();
+  await expect(titles).toHaveCount(10);
+
+  await sidebar.getByRole("button", { name: "展开全部 12 条" }).click();
+  await expect(titles).toHaveText(descending(12));
+  await titles.last().click();
+  await expect(page).toHaveURL(new RegExp(`[?]task=${oldest}`));
+  await expect(titles).toHaveText(descending(12));
+  await addRound(origin, request, oldest, { instruction: "老任务的新消息" });
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(titles).toHaveText(["顺序 01", ...descending(12).slice(0, 11)]);
+  await sidebar.getByRole("button", { name: "收起", exact: true }).click();
+  await expect(titles).toHaveText(["顺序 01", ...descending(12).slice(0, 9)]);
+});
+
+test("直接打开折叠范围外的任务时，侧栏仍显示并高亮它，可直接归档", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const oldest = await createDeliveredTask(origin, request, "顺序 01");
+  for (let index = 2; index <= 12; index++) {
+    await createDeliveredTask(origin, request, `顺序 ${String(index).padStart(2, "0")}`);
+  }
+  await page.goto(`${origin}/?task=${oldest}`);
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  const rows = sidebar.locator(".task-list-row");
+  await expect(rows).toHaveCount(11);
+  await expect(sidebar.getByRole("button", { name: "展开全部 12 条" })).toBeVisible();
+  const current = rows.last();
+  await expect(current).toContainText("顺序 01");
+  await expect(current.getByRole("link")).toHaveAttribute("aria-current", "page");
+  await current.hover();
+  page.once("dialog", dialog => dialog.accept());
+  await current.getByRole("button", { name: "归档", exact: true }).click();
+  await expect(rows.filter({ hasText: "顺序 01" })).toHaveCount(0);
+  await expect.poll(async () => (await (await request.get(`${origin}/api/tasks/${oldest}`)).json()).lifecycle).toBe("archived");
+});
+
+test("侧栏项目顺序固定，可用菜单或拖动调整，刷新和跨页面后保留", async ({ page, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  const directory = await realpath(dirname(databasePath));
+  const ids = [projectId];
+  for (const name of ["乙项目", "丙项目"]) {
+    const cwd = join(directory, name);
+    await mkdir(cwd);
+    const created = await request.post(`${origin}/api/project-management/projects`, {
+      headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { name, cwd },
+    });
+    expect(created.status()).toBe(201);
+    ids.push((await created.json()).projectId);
+  }
+  // 最新消息在最后登记的项目里，也不改变默认的登记顺序。
+  for (const id of ids) {
+    const task = await request.post(`${origin}/api/tasks`, {
+      headers: { "Idempotency-Key": randomUUID() }, data: { projectId: id, toolId, instruction: `任务 ${id}` },
+    });
+    expect(task.status()).toBe(201);
+  }
+  await page.goto(origin);
+  const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+  const names = sidebar.locator(".group-heading-name");
+  const heading = (name: string) => sidebar.locator(".group-heading", { hasText: name });
+  await expect(names).toHaveText(["浏览器测试项目", "乙项目", "丙项目"]);
+
+  await heading("丙项目").click({ button: "right" });
+  await expect(page.getByRole("menuitem", { name: "下移项目" })).toHaveAttribute("aria-disabled", "true");
+  await page.getByRole("menuitem", { name: "上移项目" }).click();
+  await expect(names).toHaveText(["浏览器测试项目", "丙项目", "乙项目"]);
+
+  await heading("浏览器测试项目").dragTo(heading("乙项目"));
+  await expect(names).toHaveText(["丙项目", "乙项目", "浏览器测试项目"]);
+  await heading("乙项目").dragTo(heading("丙项目"));
+  await expect(names).toHaveText(["乙项目", "丙项目", "浏览器测试项目"]);
+  await expect(sidebar.locator("[data-dragging], [data-drop]")).toHaveCount(0);
+
+  // 键盘从「⋯」按钮调整，移动后焦点仍在原项目上。
+  const more = heading("浏览器测试项目").getByRole("button", { name: "项目操作" });
+  await more.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menuitem", { name: "下移项目" })).toHaveAttribute("aria-disabled", "true");
+  await page.getByRole("menuitem", { name: "上移项目" }).press("Enter");
+  await expect(names).toHaveText(["乙项目", "浏览器测试项目", "丙项目"]);
+  await expect(more).toBeFocused();
+  await heading("浏览器测试项目").dragTo(heading("丙项目"));
+  await expect(names).toHaveText(["乙项目", "丙项目", "浏览器测试项目"]);
+
+  // 其他标签页实时同步；往返缓存恢复和首次数据返回前错过的改动会重读。
+  const other = await page.context().newPage();
+  const otherNames = other.getByRole("complementary", { name: "任务侧栏" }).locator(".group-heading-name");
+  const overviewHeld = Promise.withResolvers<void>();
+  const releaseOverview = Promise.withResolvers<void>();
+  await other.route("**/api/overview", async route => {
+    overviewHeld.resolve();
+    await releaseOverview.promise;
+    await route.continue();
+  });
+  await other.goto(origin);
+  await overviewHeld.promise;
+  await heading("丙项目").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "上移项目" }).click();
+  await expect(names).toHaveText(["丙项目", "乙项目", "浏览器测试项目"]);
+  releaseOverview.resolve();
+  await expect(otherNames).toHaveText(["丙项目", "乙项目", "浏览器测试项目"]);
+  await heading("丙项目").click({ button: "right" });
+  await page.getByRole("menuitem", { name: "下移项目" }).click();
+  await expect(otherNames).toHaveText(["乙项目", "丙项目", "浏览器测试项目"]);
+  await other.close();
+  await page.evaluate(order => {
+    const key = Object.keys(localStorage).find(name => name.startsWith("windrose.sidebar-project-order.v1."))!;
+    const saved = localStorage.getItem(key)!;
+    localStorage.setItem(key, JSON.stringify(order));
+    window.dispatchEvent(new Event("pageshow"));
+    localStorage.setItem(key, saved);
+  }, [...ids].reverse());
+  await expect(names).toHaveText(["丙项目", "乙项目", "浏览器测试项目"]);
+
+  await page.reload();
+  await expect(names).toHaveText(["乙项目", "丙项目", "浏览器测试项目"]);
+  await sidebar.locator(".task-list-row").first().getByRole("link").click();
+  await expect(page).toHaveURL(/[?]task=/);
+  await expect(names).toHaveText(["乙项目", "丙项目", "浏览器测试项目"]);
+});
+
+test("项目顺序写入失败时在本页跨页面保留并提示，触屏长按可调整", async ({ browser, request, workstation }) => {
+  const { origin, databasePath } = workstation;
+  const cwd = join(await realpath(dirname(databasePath)), "乙项目");
+  await mkdir(cwd);
+  const created = await request.post(`${origin}/api/project-management/projects`, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { name: "乙项目", cwd },
+  });
+  expect(created.status()).toBe(201);
+  for (const id of [projectId, (await created.json()).projectId]) {
+    const task = await request.post(`${origin}/api/tasks`, {
+      headers: { "Idempotency-Key": randomUUID() }, data: { projectId: id, toolId, instruction: "任务" },
+    });
+    expect(task.status()).toBe(201);
+  }
+  const context = await browser.newContext({ hasTouch: true, viewport: { width: 1280, height: 800 } });
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      const setItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key.startsWith("windrose.sidebar-project-order.")) throw new DOMException("Simulated quota", "QuotaExceededError");
+        return setItem.call(this, key, value);
+      };
+    });
+    await page.goto(origin);
+    const sidebar = page.getByRole("complementary", { name: "任务侧栏" });
+    const names = sidebar.locator(".group-heading-name");
+    await expect(names).toHaveText(["浏览器测试项目", "乙项目"]);
+    const box = (await names.last().boundingBox())!;
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: box.x + 5, y: box.y + 5 }] });
+    const up = page.getByRole("menuitem", { name: "上移项目" });
+    await expect(up).toBeVisible();
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await up.tap();
+    await expect(names).toHaveText(["乙项目", "浏览器测试项目"]);
+    await expect(page.locator(".toast-title", { hasText: "项目顺序暂存在此页面，刷新后可能丢失。" })).toBeVisible();
+    await sidebar.locator(".task-list-row").first().getByRole("link").click();
+    await expect(page).toHaveURL(/[?]task=/);
+    await expect(names).toHaveText(["乙项目", "浏览器测试项目"]);
+
+    // 另一标签页能正常写入，它保存的不同顺序不能冲掉本页暂存的顺序。
+    await page.evaluate(() => {
+      const orders: string[] = [];
+      Object.assign(window, { receivedOrders: orders });
+      window.addEventListener("storage", event => {
+        if (event.key?.startsWith("windrose.sidebar-project-order.")) orders.push(event.newValue!);
+      });
+    });
+    const other = await context.newPage();
+    await other.goto(origin);
+    const otherSidebar = other.getByRole("complementary", { name: "任务侧栏" });
+    const otherNames = otherSidebar.locator(".group-heading-name");
+    await expect(otherNames).toHaveText(["浏览器测试项目", "乙项目"]);
+    for (const [action, order] of [["下移项目", ["乙项目", "浏览器测试项目"]], ["上移项目", ["浏览器测试项目", "乙项目"]]] as const) {
+      await otherSidebar.locator(".group-heading", { hasText: "浏览器测试项目" }).click({ button: "right" });
+      await other.getByRole("menuitem", { name: action }).click();
+      await expect(otherNames).toHaveText([...order]);
+    }
+    await expect.poll(() => page.evaluate(() => (window as unknown as { receivedOrders: string[] }).receivedOrders.length)).toBe(2);
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(names).toHaveText(["乙项目", "浏览器测试项目"]);
+  } finally {
+    await context.close();
+  }
+});
+
+test("新任务页的最近交付按交付时间排序，老任务完成新一轮后排在最前", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const oldest = await createDeliveredTask(origin, request, "最早创建的任务");
-  // 50 newer tasks push the oldest one out of the sidebar's creation-ordered window.
-  for (let index = 1; index <= 50; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
-  const home = await (await request.get(`${origin}/api/bootstrap`)).json();
-  expect(home.tasks.some((task: { taskId: string }) => task.taskId === oldest)).toBe(false);
+  for (let index = 1; index <= 5; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
   await addRound(origin, request, oldest, { instruction: "最早任务的新一轮" });
   await page.goto(`${origin}/?new`);
   const items = page.getByRole("region", { name: "最近交付" }).getByRole("listitem");
@@ -326,18 +528,18 @@ test("新任务页的最近交付按交付时间排序，超出侧栏 50 条窗�
   await expect(items.first()).toContainText("最早创建的任务");
 });
 
-test("新任务页打开期间，侧栏窗口外的老任务完成新一轮后会出现在最近交付", async ({ page, request, workstation }) => {
+test("新任务页打开期间，老任务完成新一轮后会出现在最近交付", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const oldest = await createDeliveredTask(origin, request, "窗口外的老任务");
-  for (let index = 1; index <= 50; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
+  const oldest = await createDeliveredTask(origin, request, "先创建的老任务");
+  for (let index = 1; index <= 5; index++) await createDeliveredTask(origin, request, `较新的任务 ${index}`);
   await page.clock.install();
   await page.goto(`${origin}/?new`);
   const items = page.getByRole("region", { name: "最近交付" }).getByRole("listitem");
-  await expect(items.first()).toContainText("较新的任务 50");
+  await expect(items.first()).toContainText("较新的任务 5");
   await addRound(origin, request, oldest, { instruction: "老任务的新一轮" });
   // The new round may start and finish between two bootstrap reads, so the periodic check catches it.
   await page.clock.runFor(31_000);
-  await expect(items.first()).toContainText("窗口外的老任务");
+  await expect(items.first()).toContainText("先创建的老任务");
 });
 
 test("折叠队列使用最新计数，暂时失联时保留，访问失效后清除", async ({ page, workstation }) => {

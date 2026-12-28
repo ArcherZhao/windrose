@@ -4,10 +4,22 @@ import React from "react";
 import { TaskListRow } from "./task-list-row.jsx";
 import { PinnedSidebarTasks } from "./sidebar-task-pins.jsx";
 import { ProjectGroupHeading } from "./project-group-heading.jsx";
+import { SidebarProjectGroups } from "./sidebar-project-groups.jsx";
+import { ProjectTaskRows } from "./project-task-rows.jsx";
 import { mergeSidebarRows } from "./sidebar-task-order.js";
 import { followLink, matchesSidebarTask, taskDisplayTitle, TaskStatusIndicator, useSidebarTaskSearch } from "./workspace-navigation.jsx";
 
-export const sidebarRecentTasks = snapshot => ["attention", "active", "delivered"].flatMap(section => snapshot.sections[section]?.items ?? []);
+// The task list decides which tasks show and their order. A task that is also in a section
+// keeps that richer row, which knows its result and queue position.
+export function sidebarRecentTasks(snapshot) {
+  const sectionItems = new Map();
+  for (const section of ["attention", "active", "delivered"]) {
+    for (const item of snapshot.sections[section]?.items ?? []) {
+      if (!sectionItems.has(item.taskId)) sectionItems.set(item.taskId, item);
+    }
+  }
+  return snapshot.tasks.map(task => sectionItems.get(task.taskId) ?? task);
+}
 
 function OverviewSidebarRow({
   workstation, item, statusPending, title, taskTitle, anchor, href, pinId, pinned, archiveUuid, archiveBusy, archiveOpen,
@@ -97,14 +109,15 @@ export function OverviewTaskNavigation({ workstations, snapshots, displaySnapsho
     if (!projects.size) return null;
     return { hasTasks: [...projects.values()].some(project => project.rows.length > 0), content: <section key={workstation.key} className="sidebar-machine-group">
       <h2 className="sidebar-machine-heading">{workstation.name}</h2>
-      {[...projects].map(([id, project]) => <section key={id} className="task-group">
-        <ProjectGroupHeading as="h3"
+      <SidebarProjectGroups scope={workstation.key} projectIds={projectList.map(project => project.id)}
+        groups={projects}>{(id, project, reorder) => <>
+        <ProjectGroupHeading as="h3" reorder={reorder}
           newTask={onNewTask && (() => onNewTask(workstation.key, id, id === assistant?.id ? "assistant" : undefined))}><span className="group-heading-name" title={project.name}>{project.name}</span>
           {assistant && <button type="button" className="quiet group-new-task" aria-label={`在${workstation.name}的${project.name}新建任务`}
             onClick={() => onNewTask?.(workstation.key, id, id === assistant.id ? "assistant" : undefined)}><Plus size={14} aria-hidden="true" /></button>}
         </ProjectGroupHeading>
-        {project.rows}
-      </section>)}
+        <ProjectTaskRows id={`${workstation.key}${id}`} rows={project.rows} />
+      </>}</SidebarProjectGroups>
     </section> };
   });
   return <nav className="overview-side-tasks" aria-label="按工作机和项目查看任务">

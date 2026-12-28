@@ -6,7 +6,7 @@
 
 | 接口 | 受理及响应 |
 |---|---|
-| GET /api/bootstrap | 返回项目、工具及可用性、最近任务摘要与工作机队列。`queue.occupants` 列出启动中和执行中的派发。`queue.needsCheckCount` 与 `queue.needsCheck` 返回待核对总数和首批记录。`queue.head` 列出等待队首，受待核对派发阻塞时返回阻塞来源。 |
+| GET /api/bootstrap | 返回项目、工具及可用性、全部未归档任务的摘要（按最后消息时间倒序）与工作机队列。`queue.occupants` 列出启动中和执行中的派发。`queue.needsCheckCount` 与 `queue.needsCheck` 返回待核对总数和首批记录。`queue.head` 列出等待队首，受待核对派发阻塞时返回阻塞来源。 |
 | GET /api/queue/needs-check | 使用上一批的 `nextCursor` 获取下一批待核对派发。 |
 | GET /api/queue/session | 按 `toolId`、`sessionId` 查询指定会话的占用状态。 |
 | GET /api/sessions | 需提供 projectId 和 toolId，可附 cursor。返回当前项目目录中该工具列出的会话，含 sessionId、可用的标题和更新时间，以及可选的 nextCursor。 |

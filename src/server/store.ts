@@ -705,6 +705,14 @@ export class Store {
   }
 
   private sidebarTaskRows(taskIds?: readonly string[]) {
+    // A task's last message is its newest reply, or the newest instruction still waiting for one.
+    // Leaving the queue is not a message, so the start time only stands in for a missing send time.
+    // Cancelled queue entries left the conversation.
+    const order = taskIds ? "t.rowid DESC" : `coalesce((
+        SELECT max(coalesce(lm.finished_at, la.client_submitted_at, la.started_at))
+        FROM assignments la LEFT JOIN assignment_metrics lm ON lm.assignment_id = la.id
+        WHERE la.task_id = t.id AND la.cancelled_at IS NULL
+      ), t.created_at) DESC, t.rowid DESC`;
     const scope = taskIds ? `t.id IN (${taskIds.map(() => "?").join(", ")})` : "t.lifecycle = 'active'";
     return this.db.prepare(`
       SELECT t.id AS taskId, t.lifecycle, t.project_id AS projectId, t.title, substr(t.objective, 1, 160) AS objective,
@@ -717,7 +725,7 @@ export class Store {
       LEFT JOIN assignments a ON t.lifecycle = 'active' AND a.rowid = ${taskStatusAssignment}
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE ${scope}
-      ORDER BY t.rowid DESC ${taskIds ? "" : "LIMIT 50"}
+      ORDER BY ${order}
     `).all(...(taskIds ?? [])) as (Task & {
       title: string | null; lifecycle: TaskLifecycle; taskRevision: number; latestAssignmentId: string | null; latestToolId: string | null; latestState: string | null;
       latestCancelledAt: string | null; latestFinishedAt: string | null; canArchive: number;

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { runInNewContext } from "node:vm";
 import test from "node:test";
+import { validateOverview } from "../../web/src/workspace-overview.js";
 import { install } from "./page.mjs";
 
 test("a one-row poll rejects stale or missing sidebar status even with the correct title and card", async () => {
@@ -15,7 +16,7 @@ test("a one-row poll rejects stale or missing sidebar status even with the corre
   });
 
   async function poll() {
-    const { sections } = await (await window.fetch("/w/machine0/api/overview")).json();
+    const { sections } = validateOverview(await (await window.fetch("/w/machine0/api/overview")).json());
     const items = [...sections.active.items, ...sections.delivered.items];
     cards = items.map(item => ({
       querySelector: selector => selector === ".overview-task-state"
