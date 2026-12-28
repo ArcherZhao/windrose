@@ -135,7 +135,9 @@ test("手机触屏的回复操作、代码按钮、右键菜单和总览筛选�
 });
 
 test("手机触屏的过程折叠标题不小于 38px，点标题边缘不会误开相邻折叠", async ({ page, request, workstation }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+  // Tall enough to never scroll: expanding at the bottom otherwise follows the new content,
+  // which moves the titles between measuring them and tapping.
+  await page.setViewportSize({ width: 390, height: 1400 });
   const taskId = await createDeliveredTask(workstation.origin, request, "连续活动开头");
   await page.goto(`${workstation.origin}/?task=${taskId}`);
   const process = page.locator(".message-process");
@@ -159,6 +161,7 @@ test("手机触屏的过程折叠标题不小于 38px，点标题边缘不会误
   await tapEdge(thought, "top");
   await expect(thought).toHaveJSProperty("open", true);
   await expect(group).toHaveJSProperty("open", true);
+  expect(await page.getByRole("region", { name: "任务内容" }).evaluate(element => element.scrollHeight - element.clientHeight)).toBe(0);
   for (const details of [process, group, thought]) await expectTouchTargets(details.locator("> summary"));
 });
 

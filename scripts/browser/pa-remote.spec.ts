@@ -43,5 +43,8 @@ for (const relay of [false, true]) {
     await expect(settings).toBeHidden();
     expect(paRequests.some(path => path.endsWith("/pa/events"))).toBeTruthy();
     expect(paRequests.every(path => path.startsWith(prefix + "/api/"))).toBeTruthy();
+    // The PA page keeps polling. Finish its routed requests before the workstation closes.
+    await page.goto("about:blank");
+    await page.unrouteAll({ behavior: "wait" });
   });
 }
