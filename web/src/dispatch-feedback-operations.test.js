@@ -435,3 +435,50 @@ test("暂缺详情保留未决操作，确认删除仅清除该任务，迟到�
   assert.equal(store.updateOperation(key, current, () => ({ unknown: true }), "request"), false);
   assert.deepEqual([...store.getPendingOperations().keys()], [otherKey]);
 });
+
+test("补充回执只保存原请求键，刷新恢复并按工作机隔离", t => {
+  const prefix = "windrose.append.owner.";
+  if (!globalThis.sessionStorage) return t.skip("需要 Node sessionStorage");
+  t.after(() => {
+    for (const slot of Object.keys(sessionStorage)) if (slot.startsWith(prefix)) sessionStorage.removeItem(slot);
+  });
+  const { snapshot, store, scope } = fixture();
+  const actual = { ...scope, workstationUuid: "receipt-test-original" };
+  const other = { ...scope, workstationUuid: "receipt-test-other" };
+  const info = { taskId, assignmentId, kind: "steer" };
+  store.setScope("original", actual);
+  const key = crypto.randomUUID();
+  store.updateOperation(store.operationKey(info), info, () => ({ attempt: key, text: "保密的补充正文" }));
+  assert.equal(store.saveAppendReceipt(info, key), true);
+  assert.deepEqual(Object.entries(sessionStorage).filter(([slot]) => slot.startsWith(prefix)).map(([, value]) => value), [key]);
+
+  const reopened = createFeedbackOperations(() => snapshot);
+  reopened.setScope("other", other);
+  assert.equal(reopened.getOperations().size, 0);
+  reopened.setScope("original", actual);
+  assert.equal(reopened.getOperations().get(reopened.operationKey(info)).attempt, key);
+  assert.equal(reopened.getOperations().get(reopened.operationKey(info)).text, undefined);
+  reopened.forgetAppendReceipt(info, crypto.randomUUID());
+  assert.ok(Object.keys(sessionStorage).some(slot => slot.startsWith(prefix)));
+  reopened.setScope("logged-out", { ...actual, workstationUuid: undefined, active: false, accessLost: true });
+  assert.equal(reopened.getOperations().size, 0);
+  assert.equal(Object.keys(sessionStorage).some(slot => slot.startsWith(prefix)), false);
+});
+
+test("补充等待期间拒绝父通知，通知在途期间拒绝补充", () => {
+  const { store, feedback, snapshot } = fixture();
+  const child = { ...feedback.subagents[0], state: "idle", canNotifyParent: true };
+  snapshot.set(assignmentId, { ...feedback, subagents: [child] });
+  const append = { taskId, assignmentId, kind: "steer" };
+  const notify = { taskId, assignmentId, kind: "notify", childKey: child.childKey, generation: child.generation };
+  assert.equal(store.operationAllowed(append), true);
+  assert.equal(store.operationAllowed(notify), true);
+  store.updateOperation(store.operationKey(append), append, () => ({ phase: "checking" }));
+  assert.equal(store.operationAllowed(notify), false);
+  store.updateOperation(store.operationKey(append), append, () => ({ phase: "ready" }));
+  assert.equal(store.operationAllowed(notify), true);
+  store.updateOperation(store.operationKey(notify), notify, () => ({ outcome: "sending" }));
+  assert.equal(store.operationAllowed(append), false);
+  store.updateOperation(store.operationKey(notify), notify, () => ({ outcome: "injected" }));
+  assert.equal(store.operationAllowed(append), true);
+});

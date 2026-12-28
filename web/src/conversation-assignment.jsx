@@ -14,6 +14,7 @@ import { MessageFooter } from "./components/ui/message.tsx";
 import {
   DispatchApproval, DispatchElicitation, SubagentTree, FollowupWork, DispatchFailureStage, DispatchStage, DispatchSteer, StopExecution,
 } from "./dispatch-feedback.jsx";
+import { isFollowup } from "./dispatch-feedback-state.js";
 import { DispatchMessages } from "./dispatch-messages.jsx";
 import { FrozenMaterialHistory } from "./handoff-materials.jsx";
 import { AssignmentMoreMenu } from "./handoff-preview.jsx";
@@ -329,7 +330,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         <SubagentTree store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} api={api} workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
         <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          running={showLive} api={api} onUpdate={onApprovalUpdate} />
+          running={showLive} settled={!executionActive} api={api} onUpdate={onApprovalUpdate} />
         {item.externalHandoff && <details className="handoff-history"><summary>跨机交接来源 · {item.externalHandoff.source.label}</summary>
           <pre className="handoff-text">{formatExternalHandoffPrompt("", item.externalHandoff)}</pre>
           <button type="button" className="quiet" onClick={() => onOpenExternalSource?.(item.externalHandoff.source)}>打开原任务</button>
@@ -343,6 +344,9 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         <FollowupWork store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} background={item.processFeedback?.background} api={api}
           workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
+        {succeeded && !item.review && (item.processFeedback?.appendUncertain ||
+          item.processFeedback?.subagents?.some(child => isFollowup(child) && (child.text || child.activities?.length))) &&
+          <p className="muted">后续工作或结果未明的补充未计入本轮交付，文件差异可能包含后续修改。</p>}
         {result && <ResultArtifacts taskId={taskId} resultId={result.resultId} version={followupVersion(item.processFeedback)} />}
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}

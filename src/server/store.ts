@@ -15,7 +15,6 @@ import { observeProcessGroup, type ManagedProcess } from "../tools/managed-execu
 import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
-import type { SessionWorkspaceBinding } from "../tools/tool-workspace.ts";
 import { hasProcessContent, type ProcessFeedback, type ProcessPart } from "./dispatch-runtime.ts";
 import type { PaExecutionSnapshot } from "./pa-execution.ts";
 import type { InputImageMimeType } from "./input-image.ts";
@@ -57,7 +56,6 @@ type ResumeTarget = {
   forkCursorId?: string;
   scope: string;
   previousScopes?: readonly string[];
-  steerWorkspace?: SessionWorkspaceBinding;
 };
 type AssignmentSession = {
   requestedSessionId: string | null;
@@ -136,6 +134,7 @@ function validMessageBoundaries(text: string, boundaries?: MessageBoundary[]) {
   return end === text.length;
 }
 type Receipt = { status: number; body: Record<string, unknown> };
+type AppendOutcome = "accepted" | "rejected" | "unknown";
 type SegmentRow = {
   id: string; toolId: string; active: number; instruction: string; reviewSourceId: string | null;
   forkRootId: string | null; sessionId: string | null; paLinked: number;
@@ -315,6 +314,37 @@ export class Store {
       throw new RequestError(409, "请求标识已用于记忆写入", "MEMORY_COMMAND_RESERVED");
     }
     return prior;
+  }
+
+  beginAppend(actor: string, requestId: string, target: string, input: object, taskId: string, assignmentId: string): Receipt {
+    return this.command(actor, requestId, target, input, () => {
+      this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, process_feedback)
+        VALUES (?, '{"appendUncertain":true}')
+        ON CONFLICT(assignment_id) DO UPDATE SET
+          process_feedback = json_set(coalesce(assignment_metrics.process_feedback, '{}'), '$.appendUncertain', json('true'))`)
+        .run(assignmentId);
+      return { status: 202, body: { outcome: "pending", taskId, assignmentId } };
+    });
+  }
+
+  finishAppend(actor: string, requestId: string, outcome: AppendOutcome): Receipt {
+    return writeTransaction(this.db, () => {
+      const prior = this.receipt(actor, requestId);
+      if (!prior) throw new Error("未登记补充指令回执");
+      const { assignmentId, taskId } = prior.body;
+      if (prior.status !== 202 || prior.body.outcome !== "pending") return prior;
+      if (typeof assignmentId !== "string" || typeof taskId !== "string") throw new Error("补充指令回执缺少派发信息");
+      const receipt = { status: 200, body: { outcome, taskId, assignmentId } };
+      this.db.prepare("UPDATE command_receipts SET status = ?, body = ? WHERE actor = ? AND request_id = ?")
+        .run(receipt.status, JSON.stringify(receipt.body), actor, requestId);
+      // An insertion confirmation may arrive before we can tell which turn handled it.
+      if (outcome === "rejected") {
+        this.db.prepare(`UPDATE assignment_metrics
+          SET process_feedback = nullif(json_remove(process_feedback, '$.appendUncertain'), '{}')
+          WHERE assignment_id = ?`).run(assignmentId);
+      }
+      return receipt;
+    });
   }
 
   memoryWriteDatabase() { return this.db; }
@@ -1422,19 +1452,24 @@ export class Store {
     this.writableTask(taskId);
     const row = this.db.prepare(`SELECT a.id AS sourceAssignmentId, a.tool_id AS toolId, a.state,
       a.instruction AS sourceInstruction, t.id AS taskId, t.project_id AS projectId, t.objective,
-      r.id AS sourceResultId, r.text, m.delivery_evidence AS deliveryEvidence, ar.assignment_id AS reviewId
+      r.id AS sourceResultId, r.text, m.delivery_evidence AS deliveryEvidence,
+      m.process_feedback AS processFeedback, ar.assignment_id AS reviewId
       FROM assignments a JOIN tasks t ON t.id = a.task_id
       LEFT JOIN results r ON r.assignment_id = a.id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
       WHERE t.id = ? AND a.id = ?`).get(taskId, sourceAssignmentId) as
-      (ReviewSource & { state: string; deliveryEvidence: string | null; reviewId: string | null }) | undefined;
+      (ReviewSource & { state: string; deliveryEvidence: string | null; processFeedback: string | null; reviewId: string | null }) | undefined;
     if (!row) throw new RequestError(404, "找不到派发");
-    const { state, reviewId, deliveryEvidence, ...source } = row;
+    const { state, reviewId, deliveryEvidence, processFeedback, ...source } = row;
     if (state !== "succeeded" || !source.sourceResultId || reviewId) {
       throw new RequestError(409, "仅可对已成功交付的普通派发发起独立审稿");
     }
-    return { ...source, deliveryEvidence: deliveryEvidence ? JSON.parse(deliveryEvidence) as DeliveryEvidence : undefined,
+    const feedback = processFeedback ? JSON.parse(processFeedback) as ProcessFeedback : undefined;
+    const hasUnreviewedFollowup = feedback?.appendUncertain === true ||
+      Boolean(feedback?.subagents?.some(child => typeof child.sessionId === "string" &&
+        child.sessionId === child.parentId && (child.text || child.activities?.length)));
+    return { ...source, hasUnreviewedFollowup, deliveryEvidence: deliveryEvidence ? JSON.parse(deliveryEvidence) as DeliveryEvidence : undefined,
       diffCandidates: this.materialCandidates(taskId, source.sourceResultId) };
   }
 
@@ -1873,12 +1908,11 @@ export class Store {
     if (resume && requestedSessionId) {
       this.db.prepare(`
         INSERT INTO assignment_sessions (assignment_id, scope, requested_session_id, resume_from_assignment_id,
-          fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id, fork_memory_cutoff, steer_workspace)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          fork_from_assignment_id, fork_delivered_from_assignment_id, fork_cursor_id, fork_memory_cutoff)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       `).run(assignmentId, resolvedForkRootId ? forkSessionScope(resume.scope) : resume.scope,
         requestedSessionId, resolvedForkRootId ? null : resume.resumeFromAssignmentId, resolvedForkRootId,
-        forkDeliveredFromId, forkCursorId, memoryCutoff ? JSON.stringify(memoryCutoff) : null,
-        resume.steerWorkspace ? JSON.stringify(resume.steerWorkspace) : null);
+        forkDeliveredFromId, forkCursorId, memoryCutoff ? JSON.stringify(memoryCutoff) : null);
     }
     const { modelId, reasoningEffort, timeoutMs, composerSettings } = this.resolveAssignmentSettings(projectId, toolId, settings,
       { resume: Boolean(resume), review: Boolean(options?.review), defaultTimeoutMs });
@@ -2690,7 +2724,7 @@ export class Store {
     });
   }
 
-  saveProcessFeedback(id: string, processFeedback: ProcessFeedback) {
+  saveProcessFeedback(id: string, processFeedback: ProcessFeedback | undefined) {
     const { feedbackJson, partsJson } = splitProcessFeedback(processFeedback);
     this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, process_feedback, process_parts) VALUES (?, ?, ?)
       ON CONFLICT(assignment_id) DO UPDATE SET
@@ -2757,6 +2791,8 @@ export class Store {
 
   recover() {
     writeTransaction(this.db, () => {
+      this.db.prepare(`UPDATE command_receipts SET status = 200, body = json_set(body, '$.outcome', 'unknown')
+        WHERE status = 202 AND json_extract(body, '$.outcome') = 'pending'`).run();
       const unlaunched = this.db.prepare(`
         UPDATE assignments SET state = CASE WHEN EXISTS (
           SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1

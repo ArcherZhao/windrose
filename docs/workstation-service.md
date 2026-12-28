@@ -21,6 +21,7 @@
 | POST /api/sessions/read | projectId、toolId、sessionId 打开只读跟看，之后用 readerId 和 revision 续读。返回 replace 或 append 及已过滤的消息。附 taskId 和 assignmentId 时只补查指定轮次的 forkPoints，读完自动关闭。 |
 | POST /api/sessions/read/close | 传 readerId，释放本次跟看的只读连接，返回 204。 |
 | POST /api/assignments/{id}/subagents/{childKey}/cancel | 传 generation、幂等键和工作机绑定。202 表示受理，最终以子工作状态为准。 |
+| POST /api/assignments/{id}/steer | 运行中补充纯文本 instruction，使用独立幂等键。202 表示 pending。按原工作机 GET /api/commands/{requestId} 查询 outcome，终态为 accepted、rejected 或 unknown。仅 rejected 可重新提交。 |
 | POST /api/assignments/{id}/subagents/{childKey}/notify-parent | 只传 generation，使用工作机绑定和独立幂等键。父轮必须仍可接收纠偏。响应 outcome 为 injected、failed、unavailable 或 unknown，不创建下一轮派发。 |
 | GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
 | POST /api/task-history/search | 按工作机检索并分页。默认查询未归档任务。传入 `lifecycle: "archived"` 查询归档任务，可用空关键字浏览。 |
@@ -60,7 +61,7 @@
 
 ### 会话操作与跨机交接
 
-Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `canNotifyParent` 表示可以手动通知父轮。仅对本次工作机发起、同一代次且已确认的取消开放。绑定原连接，复用 `_session/steering`，与普通纠偏串行。工作机根据子级登记顺序和短标题生成通知。父轮已结束、未确认取消、代次变化或工具不支持时拒绝。明确未送达后可手动重试，结果未知时不重复注入。历史记录不提供操作。
+Codex 通过 ACP v2 或 v1 报告直接子级已取消后，活动快照中的 `canNotifyParent` 表示可以手动通知父轮。仅对本次工作机发起、同一代次且已确认的取消开放。绑定原连接，复用 `_session/steering`，与手动补充互斥。冲突时直接返回 409，不排队。v1 仍可通知，但不支持手动补充。工作机根据子级登记顺序和短标题生成通知。父轮已结束、未确认取消、代次变化或工具不支持时拒绝。明确未送达后可手动重试，结果未知时不重复注入。历史记录不提供操作。
 
 任务详情的 `forkPoints` 包含可定位的历史位置。使用 `canFork` 为真的点及原派发 ID 发起分叉。`forkDeliveredFromAssignmentId` 用于追溯实际来源，分叉操作的幂等根仍用于故障恢复。历史补查须能核对项目、会话与锚点，不保证恢复工具已经省略的位置。
 

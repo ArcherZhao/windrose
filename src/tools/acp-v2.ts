@@ -8,6 +8,14 @@ import type { Agent } from "./acp-protocol.ts";
 type RecordValue = Record<string, unknown>;
 type V2State = "idle" | "running" | "requires_action" | "unknown";
 
+const supportsClaudeAppend = (name: unknown, version: unknown) =>
+  name === "@agentclientprotocol/claude-agent-acp" && version === "0.119.2";
+
+export const supportsNativeAppend = (name: unknown, version: unknown) =>
+  isSupportedCodex(name, version) || supportsClaudeAppend(name, version);
+
+export type NativeAppendResult = { outcome: "accepted" | "rejected" | "unknown" };
+
 export type V2Hooks = {
   timeoutMs: number;
   assignmentId?: string;
@@ -16,6 +24,10 @@ export type V2Hooks = {
   onPromptState?(state: string): void;
   onTimeout?(): void;
   onCanSteer?(enabled: boolean): void;
+  beforeAppendWrite?(): void;
+  onAppendPending?(pending: boolean): void;
+  onAppendResolved?(key: string, attributed: boolean): void;
+  onSessionUpdate?(id: string, update: RecordValue): void;
   onPermission(params: unknown, signal: AbortSignal): Promise<unknown>;
   onForm(params: unknown, signal: AbortSignal): Promise<unknown>;
   onAuthStatusUpdate?(status: AcpAuthStatus): void;
@@ -79,6 +91,7 @@ export function v2Capabilities(caps: acp.AgentCapabilities | undefined): AgentCa
 
 type SessionObservation = {
   state: V2State;
+  activity: number;
   observed: boolean;
   calls: Set<string>;
   terminals: Set<string>;
@@ -94,7 +107,7 @@ type SessionObservation = {
 
 function makeSession(): SessionObservation {
   return {
-    state: "idle", observed: false, calls: new Set(), terminals: new Set(),
+    state: "idle", activity: 0, observed: false, calls: new Set(), terminals: new Set(),
     toolCalls: new Map(), terminalReferences: new Map(), oldCalls: new Set(), oldTerminals: new Set(),
     commandCalls: new Set(), userMessages: new Set(), usage: {},
   };
@@ -189,8 +202,18 @@ type Turn = {
   interruptedState: boolean;
   done: boolean;
   pendingInteractions: number;
+  appendUnknown?: true;
   deadline?: NodeJS.Timeout;
   waitKind?: string;
+};
+
+type PendingAppend = {
+  key: string;
+  echoes: Map<string, number>;
+  result: PromiseWithResolvers<NativeAppendResult>;
+  requestId?: acp.JsonRpcId;
+  wireResponse?: "error" | "other";
+  messageId?: string;
 };
 
 function validErrorResponse(message: RecordValue) {
@@ -202,6 +225,9 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
   let active: Turn | undefined;
   let caps: acp.AgentCapabilities | undefined;
   let codex = false;
+  let claude = false;
+  let pendingAppend: PendingAppend | undefined;
+  let connectionClosed = false;
   let promptRequestId: unknown;
   let promptWireError: boolean | undefined;
   const sessions = new Map<string, SessionObservation>();
@@ -225,7 +251,28 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       getSession(turn.id).state === "running";
   }
 
-  const canSteer = () => hooks.onCanSteer?.(acceptsSteering(active));
+  const canSteer = () => hooks.onCanSteer?.(!connectionClosed && acceptsSteering(active) && !pendingAppend && !active.appendUnknown);
+
+  function finishAppend(append: PendingAppend, outcome: NativeAppendResult["outcome"], attributed = false) {
+    if (pendingAppend !== append) return;
+    if (outcome === "unknown" && active) active.appendUnknown = true;
+    pendingAppend = undefined;
+    append.result.resolve({ outcome });
+    hooks.onAppendResolved?.(append.key, attributed);
+    hooks.onAppendPending?.(false);
+    canSteer();
+  }
+
+  function checkAppend(observation: SessionObservation) {
+    const append = pendingAppend;
+    if (!append?.messageId) return;
+    const activity = append.echoes.get(append.messageId);
+    if (activity !== undefined && observation.activity >= activity) finishAppend(append, "accepted", true);
+  }
+
+  function abandonAppend() {
+    if (pendingAppend) finishAppend(pendingAppend, pendingAppend.messageId ? "accepted" : "unknown");
+  }
 
   function enqueue(turn: Turn, message: TurnMessage) {
     turn.queue.push(message);
@@ -371,11 +418,13 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       const { sessionId, update } = ctx.params;
       const raw = update as RecordValue;
       const observation = getSession(sessionId);
-      const turn = active?.id === sessionId && active.submitted && !active.done ? active : undefined;
+      const root = active?.id === sessionId && active.submitted ? active : undefined;
+      const turn = root && !root.done ? root : undefined;
       if (raw.sessionUpdate === "state_update") {
         const previous = observation.state;
         observation.observed = true;
         observation.state = raw.state === "idle" || raw.state === "running" || raw.state === "requires_action" ? raw.state : "unknown";
+        if (running(observation.state) && !running(previous)) observation.activity++;
         if (!turn && Array.isArray(raw.background)) for (const item of raw.background) {
           if (!record(item)) continue;
           if (item.type === "tool_call" && stringId(item.toolCallId)) observation.calls.add(item.toolCallId);
@@ -396,19 +445,29 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
               hooks.onParentTerminalObserved();
             }
           }
+        }
+        hooks.onSessionUpdate?.(sessionId, raw);
+        if (root) checkAppend(observation);
+        if (turn) {
           hooks.onPromptState?.(observation.state);
           canSteer();
           checkTurn(turn);
         }
         return;
       }
+      hooks.onSessionUpdate?.(sessionId, raw);
       if (raw.sessionUpdate === "user_message" || raw.sessionUpdate === "user_message_chunk") {
         if (stringId(raw.messageId)) {
-          if (!observation.userMessages.has(raw.messageId) && turn && !turn.terminal) {
-            turn.earlyEchoes.add(raw.messageId);
+          if (!observation.userMessages.has(raw.messageId)) {
+            if (turn && !turn.terminal) turn.earlyEchoes.add(raw.messageId);
+            // An echo observed while idle belongs to the following activity, if it starts.
+            if (root && pendingAppend?.requestId !== undefined) {
+              pendingAppend.echoes.set(raw.messageId, observation.activity + Number(!running(observation.state)));
+            }
           }
           observation.userMessages.add(raw.messageId);
         }
+        if (root) checkAppend(observation);
         if (turn) {
           checkTurn(turn);
           canSteer();
@@ -443,8 +502,15 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       enqueue(turn, { kind: "session_update", update: mapped });
     });
 
+  let readerController: TransformStreamDefaultController<acp.AnyMessage>;
   const readable = stream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>({
+    start(controller) { readerController = controller; },
     transform(message, controller) {
+      const append = pendingAppend;
+      if (append?.requestId !== undefined && append.wireResponse === undefined && record(message) &&
+          message.id === append.requestId && !("method" in message)) {
+        append.wireResponse = validErrorResponse(message) ? "error" : "other";
+      }
       if (promptRequestId !== undefined && record(message) && message.id === promptRequestId && !("method" in message) &&
           promptWireError === undefined) promptWireError = validErrorResponse(message);
       controller.enqueue(message);
@@ -453,8 +519,22 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
   const writable = new WritableStream<acp.AnyMessage>({
     async write(message) {
       if ("method" in message && "id" in message && message.method === acp.methods.agent.session.prompt) {
-        promptRequestId = message.id;
-        promptWireError = undefined;
+        const append = pendingAppend;
+        const params = message.params as RecordValue | undefined;
+        if (append && params?.idempotencyKey === append.key) {
+          try {
+            if (!acceptsSteering(active) || connectionClosed) throw new ToolFailure("当前轮次不接受补充指令");
+            hooks.beforeAppendWrite?.();
+            append.requestId = message.id;
+          } catch {
+            // Resolve the SDK's matching request locally without closing the transport.
+            readerController.enqueue({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "指令未发送" } });
+            return;
+          }
+        } else {
+          promptRequestId = message.id;
+          promptWireError = undefined;
+        }
       }
       const writer = stream.writable.getWriter();
       try { await writer.write(message); }
@@ -465,6 +545,8 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
   });
   const connection = app.connect({ readable, writable });
   void connection.closed.then(() => {
+    connectionClosed = true;
+    abandonAppend();
     if (active) settle(active, new ToolFailure("ACP 连接已关闭，执行结果未知", true));
   });
 
@@ -487,6 +569,7 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
         });
         caps = initialized.capabilities;
         codex = isSupportedCodex(initialized.info.name, initialized.info.version);
+        claude = supportsClaudeAppend(initialized.info.name, initialized.info.version);
         return { protocolVersion: 2, agentInfo: initialized.info,
           agentCapabilities: v2Capabilities(caps), authMethods: initialized.authMethods ?? [], _meta: initialized._meta };
       }
@@ -548,7 +631,7 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       }
       case "_session/steering": {
         const turn = active;
-        if (!acceptsSteering(turn) || params.sessionId !== turn.id) {
+        if (!acceptsSteering(turn) || pendingAppend || turn.appendUnknown || params.sessionId !== turn.id) {
           return { outcome: "failed", message: "当前轮次不接受纠偏" };
         }
         return agent.request("_session/steering", params, opts);
@@ -617,6 +700,39 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
     };
   }
 
+  function append(sessionId: string, text: string, key: string): Promise<NativeAppendResult> {
+    const turn = active;
+    if (connectionClosed || !acceptsSteering(turn) || pendingAppend || turn.appendUnknown || sessionId !== turn.id ||
+        caps?.session == null || !(codex || claude) || key === hooks.assignmentId) return Promise.resolve({ outcome: "rejected" });
+    const attempt: PendingAppend = { key, echoes: new Map(), result: Promise.withResolvers<NativeAppendResult>() };
+    pendingAppend = attempt;
+    hooks.onAppendPending?.(true);
+    canSteer();
+    void connection.agent.request(acp.methods.agent.session.prompt, {
+      sessionId, prompt: [{ type: "text", text }], idempotencyKey: key,
+    }).then(response => {
+      if (pendingAppend !== attempt) return;
+      if (!stringId(response.messageId)) {
+        finishAppend(attempt, "unknown");
+        return;
+      }
+      attempt.messageId = response.messageId;
+      attempt.result.resolve({ outcome: "accepted" });
+      checkAppend(getSession(sessionId));
+    }, error => {
+      if (pendingAppend !== attempt) return;
+      if (attempt.requestId === undefined) finishAppend(attempt, "rejected");
+      else if (attempt.wireResponse !== undefined) {
+        const agentError = attempt.wireResponse === "error" && error instanceof acp.RequestError ? error : undefined;
+        const lifecycle = record(agentError?.data) ? agentError.data.lifecycle : undefined;
+        const discarded = claude && agentError?.code === -32603 && (lifecycle === "discarded" || lifecycle === "refused");
+        finishAppend(attempt, discarded && attempt.echoes.size === 0 ? "rejected" : "unknown");
+      }
+      // Without a matching response, settle uncertainty when the connection closes.
+    });
+    return attempt.result.promise;
+  }
+
   const facade = {
     request, attachSession,
     notify: async (method: string, params: acp.CancelSessionNotification) => {
@@ -624,5 +740,12 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       return connection.agent.notify(acp.methods.agent.session.cancel, params);
     },
   };
-  return { agent: facade as unknown as Agent, closed: connection.closed, close: () => connection.close() };
+  return {
+    agent: facade as unknown as Agent, append, closed: connection.closed,
+    close() {
+      connectionClosed = true;
+      connection.close();
+      abandonAppend();
+    },
+  };
 }

@@ -268,7 +268,7 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [source, ...branches] } }));
   await page.route(`**/api/assignments/${third.assignmentId}/steer`,route=>{
     steerPosts++;
-    return route.fulfill({status:503,json:{error:"中途纠偏结果未知",errorCode:"STEER_OUTCOME_UNKNOWN"}});
+    return route.fulfill({status:200,json:{outcome:"unknown",taskId,assignmentId:third.assignmentId}});
   });
   await page.setViewportSize({width:1440,height:900});
   await page.goto(`${origin}/?task=${taskId}#assignment-${source.assignmentId}`);
@@ -277,9 +277,9 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await expect(cards).toHaveCount(2);
   await node.click();
   const card=page.locator(`#assignment-${third.assignmentId}`);
-  await card.getByLabel("中途纠偏内容").fill("核对第三分支结果");
-  await card.getByRole("button",{name:"发送纠偏"}).click();
-  await expect(card).toContainText("纠偏结果未知");
+  await card.getByLabel("补充指令内容").fill("核对第三分支结果");
+  await card.getByRole("button",{name:"发送补充"}).click();
+  await expect(card).toContainText("补充结果未知");
   expect(steerPosts).toBe(1);
   await page.goBack();
   await expect(page.getByLabel("待审批提醒")).toContainText("1 项待核对");
@@ -288,8 +288,8 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await expect(branch).toContainText("1 项待核对");
   await expect(node).toContainText("1 项待核对");
   await branch.click();
-  await expect(card).toContainText("纠偏结果未知");
-  await expect(card.getByRole("button",{name:"发送纠偏"})).toBeDisabled();
+  await expect(card).toContainText("补充结果未知");
+  await expect(card.getByRole("button",{name:"发送补充"})).toBeDisabled();
   expect(steerPosts).toBe(1);
 });
 
@@ -325,7 +325,7 @@ test("单会话提问变化不关闭或重新打开移动协作图，退出后�
   const toggle = page.locator("#task-graph-toggle");
   const dialog = page.getByRole("dialog", { name: "协作图" });
   const card = page.locator("#assignment-" + assignmentId);
-  const steer = card.getByLabel("中途纠偏内容");
+  const steer = card.getByLabel("补充指令内容");
   await toggle.click();
   await expect(dialog).toContainText("1 项待回答");
   const close = dialog.getByRole("button", { name: "收起协作图" });

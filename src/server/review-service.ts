@@ -65,7 +65,7 @@ export function createReviewService({ config, store, projects, getMemory, requir
       review?.diffByteLimit, isPrivatePath, additional?.directories);
     const goal = source.sourceInstruction === source.objective ? source.objective :
       `任务目标\n${source.objective}\n\n本轮派发指令\n${source.sourceInstruction}`;
-    const prompt = buildReviewPrompt(selected.toolId, goal, evidence, focus);
+    const prompt = buildReviewPrompt(selected.toolId, goal, evidence, focus, source.hasUnreviewedFollowup);
     const input = { project, toolId: selected.toolId, mode: "review" as const, prompt, query: [goal, focus].filter(Boolean).join("\n"),
       taskId: source.taskId, reviewChangedPaths: evidence.changedFiles, context };
     let compiled: CompiledContext | undefined;

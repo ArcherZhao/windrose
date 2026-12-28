@@ -10,7 +10,7 @@ import type { AcpAuthStatus, AcpQuotaStatus } from "../tools/acp-status.ts";
 import {
   runTool, ToolAbortError, UnconfirmedExitError,
   type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary,
-  type SessionNoticeSummary, type SubagentSnapshot, type SteerResult, type ToolActivity, type ToolFailureStage, type ToolStage,
+  type SessionNoticeSummary, type SubagentSnapshot, type ToolActivity, type ToolFailureStage, type ToolStage,
 } from "../tools/adapter.ts";
 import type { SessionWorkspaceBinding, ToolWorkspace } from "../tools/tool-workspace.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
@@ -58,7 +58,7 @@ export type PartsPatch = { base: number; length: number; upserts: { index: numbe
 export type BackgroundOutcome = { outcome: "timeout" | "stopped"; limitMs?: number };
 export type ProcessFeedback = { parts?: ProcessPart[]; hasProcess?: boolean; partsVersion?: string;
   subagents?: SubagentSnapshot[]; truncated?: true; activitiesTruncated?: true;
-  steersTruncated?: true; background?: BackgroundOutcome };
+  steersTruncated?: true; appendUncertain?: true; background?: BackgroundOutcome };
 
 type Interaction<T> = T & { childKey?: string; projectId: string; toolId: string; objective: string };
 type ParentNotification = {
@@ -95,7 +95,8 @@ export type LiveDispatch = {
   workspace?: ToolWorkspace;
   turnHandle?: ActiveTurnHandle;
   steerInFlight?: Promise<unknown>;
-  steerOutcomes?: Map<string, { digest: string; result: SteerResult; liveAppended?: true }>;
+  appendUncertain?: true;
+  submitAppend?: (actor: string, requestId: string, target: string, instruction: string) => ReturnType<Store["beginAppend"]>;
   approvals?: Map<string, Interaction<ReturnType<typeof createDispatchApproval>>>;
   elicitations?: Map<string, Interaction<ReturnType<typeof createDispatchElicitation>>>;
   subagents?: SubagentSnapshot[];
@@ -640,7 +641,7 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
   const hasProcessParts = activitiesTruncated || steersTruncated || parts.some(part => part.type !== "text");
   const matchesResult = deliveredText?.startsWith(preview);
   const hasUndeliveredText = deliveredText === undefined ? truncated || parts.length > 0 : !matchesResult;
-  if (!hasProcessParts && !hasUndeliveredText && !subagents?.length && !background) return;
+  if (!hasProcessParts && !hasUndeliveredText && !subagents?.length && !background && !live.appendUncertain) return;
   // Keep activity/thought/notice positions without storing a second copy of the result prefix.
   let offset = 0;
   const processParts = matchesResult ? parts.map<ProcessPart>(part => {
@@ -651,6 +652,7 @@ function completedProcessFeedback(live: LiveDispatch, deliveredText?: string): P
   }) : parts;
   return {
     parts: processParts,
+    ...(live.appendUncertain ? { appendUncertain: true } : {}),
     ...(subagents?.length ? { subagents: archivedChildren(subagents, true).map(child => {
       const notification = notificationFor(live, child);
       return notification ? { ...child, ...notificationProjection(notification, true) } : child;
@@ -685,7 +687,7 @@ function notificationProjection(notification: ParentNotification | undefined, ar
 export function canNotifyParent(live: LiveDispatch, child: SubagentSnapshot) {
   const handle = live.turnHandle;
   const prior = notificationFor(live, child);
-  return Boolean(handle?.codexParentNotification && handle.steeringSupported &&
+  return Boolean(handle?.codexParentNotification && handle.steeringSupported && !live.appendUncertain &&
     !live.parentEnded && !live.parentDelivered && !live.stopRequested && live.stopController &&
     !live.stopController.signal.aborted && !live.gracefulStopController?.signal.aborted &&
     !child.parentKey && child.sessionId !== handle.sessionId && child.parentId === handle.sessionId &&
@@ -694,13 +696,23 @@ export function canNotifyParent(live: LiveDispatch, child: SubagentSnapshot) {
     (!prior || prior.outcome === "failed" || prior.outcome === "unavailable"));
 }
 
-// Serialize manual steer and cancellation notices on the same native connection.
+// Duplicate parent notifications can join. Manual appends never queue behind a notification.
+function canAppend(current: LiveDispatch) {
+  return current.acpVersion === 2 && current.turnHandle?.append && !current.appendUncertain &&
+    !current.stopRequested && !current.parentEnded && !current.steerInFlight &&
+    !current.stopController?.signal.aborted && !current.gracefulStopController?.signal.aborted &&
+    ![...current.parentNotifications?.values() ?? []].some(item => item.outcome === "unknown");
+}
+
 export async function acquireSteering(live: LiveDispatch) {
   const previous = live.steerInFlight ?? Promise.resolve();
   const { promise, resolve } = Promise.withResolvers<void>();
   live.steerInFlight = promise;
   await previous;
-  return resolve;
+  return () => {
+    if (live.steerInFlight === promise) live.steerInFlight = undefined;
+    resolve();
+  };
 }
 
 // All changes to the child projection, including controls, share the dispatch
@@ -713,7 +725,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, includeA
   syncPartTracking(current);
   const { assignmentId, stage, startedAt, revision, partsRevision, truncated, parts, activity, telemetry,
     stopRequested, activitiesTruncated, steersTruncated, acpVersion, promptStatus, promptAcceptedAt, promptState } = current;
-  const canSteer = Boolean(current.turnHandle?.steeringSupported && !stopRequested && !current.parentEnded);
+  const canSteer = Boolean(canAppend(current));
   const childLabel = (childKey?: string) => childKey
     ? { childKey, childTitle: current.subagents?.find(child => child.childKey === childKey)?.title }
     : {};
@@ -878,6 +890,44 @@ export function createDispatchRuntime({
       void feedbackWrites.catch(stopAfterStorageFailure);
       return feedbackWrites;
     }
+    // Acknowledgement and attribution can arrive in either order. Only one
+    // request can be unaccounted for on this connection.
+    let append: { key: string; attributed?: boolean; accepted?: boolean } | undefined;
+    let appendWrite: Promise<void> | undefined;
+    function updateAppend() {
+      if (append?.accepted && append.attributed) current.appendUncertain = undefined;
+      reportChildren();
+      if (current.parentDelivered) void queueFeedbackWrite();
+    }
+    current.submitAppend = (actor, requestId, target, instruction) => {
+      const handle = current.turnHandle;
+      if (!accepting || !canAppend(current) || !handle?.append || !current.workspace) {
+        throw new RequestError(409, "当前轮次暂不接受补充指令", "STEERING_UNSUPPORTED");
+      }
+      try { current.workspace.check(); }
+      catch { throw new RequestError(409, "项目目录已变更，未发送补充指令", "STEER_FAILED"); }
+      const key = createHash("sha256").update(JSON.stringify([actor, assignmentId, requestId])).digest("hex");
+      const receipt = store.beginAppend(actor, requestId, target, { instruction }, current.taskId, assignmentId);
+      const entry: NonNullable<typeof append> = { key };
+      append = entry;
+      current.appendUncertain = true;
+      // No await between eligibility, durable reservation and the transport call.
+      const send = handle.append;
+      appendWrite = (async () => {
+        let outcome: "accepted" | "rejected" | "unknown";
+        try { outcome = (await send(instruction, key)).outcome; }
+        catch { outcome = "unknown"; }
+        await retryBusy(() => store.finishAppend(actor, requestId, outcome));
+        if (outcome === "accepted") {
+          appendLiveSteer(current, instruction);
+          entry.accepted = true;
+        } else if (outcome === "rejected") current.appendUncertain = undefined;
+        updateAppend();
+      })();
+      void appendWrite.catch(stopAfterStorageFailure);
+      reportChildren();
+      return receipt;
+    };
     // Only terminal child transitions are durable. Live deltas travel on the existing task stream.
     function saveChildren(children: SubagentSnapshot[]) {
       if (!accepting) return;
@@ -1296,6 +1346,11 @@ export function createDispatchRuntime({
           reportChange();
           return elicitation.promise;
         } : undefined,
+        onAppendResolved: (key, attributed) => {
+          if (append?.key !== key) return;
+          append.attributed = attributed;
+          if (append.accepted) updateAppend();
+        },
         onTurnHandle: !reviewing ? handle => {
           if (!accepting) {
             current.turnHandle = undefined;
@@ -1398,6 +1453,7 @@ export function createDispatchRuntime({
         },
       });
     } catch (error) {
+      await appendWrite;
       await parentWrite;
       await feedbackWrites;
       if (current.parentDelivered) {
@@ -1459,6 +1515,7 @@ export function createDispatchRuntime({
         return;
       }
     }
+    await appendWrite;
     await feedbackWrites;
     if (current.parentDelivered) return finishParent(lingering);
     finishInteractions();
@@ -1466,9 +1523,11 @@ export function createDispatchRuntime({
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     const outcome = await reviewOutcome(result.text);
     await retryBusy(() => {
+      const feedback = completedProcessFeedback(current, result.text);
+      if (append && !feedback) store.saveProcessFeedback(assignmentId, undefined);
       store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
         collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
-        config.memory?.enabled !== false, outcome, completedProcessFeedback(current, result.text), lingering, result.cursor, result.forkPoints);
+        config.memory?.enabled !== false, outcome, feedback, lingering, result.cursor, result.forkPoints);
       live.delete(assignmentId);
     });
     notifyTaskEvent(assignment.taskId, current);
@@ -1480,7 +1539,9 @@ export function createDispatchRuntime({
       finishInteractions();
       await feedbackWrites;
       await retryBusy(() => {
-        store.finishDeliveredExecution(assignmentId, completedProcessFeedback(current, current.deliveredText), remaining);
+        const feedback = completedProcessFeedback(current, current.deliveredText);
+        if (append && !feedback) store.saveProcessFeedback(assignmentId, undefined);
+        store.finishDeliveredExecution(assignmentId, feedback, remaining);
         live.delete(assignmentId);
       });
       notifyTaskEvent(assignment.taskId, current);

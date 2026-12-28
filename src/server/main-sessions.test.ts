@@ -800,170 +800,104 @@ test("握手进行期间到达的运行期 quota/status_update 不被后返回�
   assert.equal(taskStatus.accountAlerts?.codex?.quotaExhausted, true);
 });
 
-test("Phase 2：运行中 Steer 严格按 outcome 分流，处理 injected、promptRequired 串行补发、停止竞态与结果未知", async t => {
-  const config = await fixture(t);
-  config.tools = [{ id: "codex", name: "Codex", command: process.execPath, args: [] }];
-  const firstRelease = Promise.withResolvers<void>();
-  const steerStarted = Promise.withResolvers<void>();
-  let mode: "injected" | "promptRequired" | "promptRequiredDuringStop" | "unknown" = "injected";
-  const prompts: string[] = [];
-  let injectedSteerCalls = 0;
-  let unknownSteerCalls = 0;
-  const steerGate = Promise.withResolvers<void>();
-  const service = await launch(config, {
-    execute: async (_tool, opts) => {
-      prompts.push(opts.prompt);
-      opts.workspace.bindSession(opts.workspace.cwd, []);
-      if (prompts.length === 1) {
-        opts.onSession?.("steer-s1");
-        opts.onReady?.();
-        opts.onTurnHandle?.({
-          sessionId: "steer-s1",
-          steeringSupported: true,
-          async steer(text) {
-            if (mode === "injected") {
-              injectedSteerCalls++;
-              return { outcome: "injected" };
-            }
-            if (mode === "promptRequired") return { outcome: "promptRequired", reason: "noRunningTurn" };
-            if (mode === "promptRequiredDuringStop") {
-              steerStarted.resolve();
-              await steerGate.promise;
-              return { outcome: "promptRequired", reason: "noRunningTurn" };
-            }
-            unknownSteerCalls++;
-            await delay(30);
-            return { outcome: "unknown", message: "timeout" };
-          },
-        });
-        await Promise.race([firstRelease.promise, delay(5000, undefined, { signal: opts.signal, ref: false })]);
-        opts.onTurnHandle?.(undefined);
-        if (opts.signal?.aborted) throw new ToolAbortError("工具执行已中止");
-        return { text: "turn-1", sessionId: "steer-s1" };
-      }
-      return { text: `follow:${opts.prompt}`, sessionId: "steer-s1" };
-    },
-  });
-  t.after(() => service.close());
-
-  const created = await (await service.request("/api/tasks", {
-    projectId: "test", toolId: "codex", instruction: "初始任务",
-  }, "steer-task-1")).json();
-  await readState(service, created.taskId, 0, "running");
-
-  // 1. injected (including Claude deferred injected during pending approval): 200, recorded in live parts, NO new assignment.
-  const injected = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "改成用 vitest" }, "steer-inj-1");
-  assert.equal(injected.status, 200);
-  assert.equal((await injected.json()).outcome, "injected");
-  // Idempotent replay does not re-send.
-  const replay = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "改成用 vitest" }, "steer-inj-1");
-  assert.equal(replay.status, 200);
-  assert.equal((await (await service.request(`/api/tasks/${created.taskId}`)).json()).assignments.length, 1);
-
-  // 1b. Long injected steer records truncation flag on data-steer.
-  const longText = "x".repeat(2500);
-  const injectedLong = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: longText }, "steer-inj-long");
-  assert.equal(injectedLong.status, 200);
-
-  // 1c. SQLite write lock causes receipt save failure (503) AFTER handle.steer succeeded -> retry with same key MUST NOT call handle.steer twice!
-  const beforeLockCalls = injectedSteerCalls;
-  const locker = new DatabaseSync(config.databasePath);
-  locker.exec("BEGIN IMMEDIATE");
-  let lockAttemptStatus = 0;
-  try {
-    const lockedRes = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "锁冲突重试一次" }, "steer-lock-1");
-    lockAttemptStatus = lockedRes.status;
-  } finally {
-    locker.exec("ROLLBACK");
-    locker.close();
-  }
-  assert.equal(lockAttemptStatus, 503);
-  assert.equal(injectedSteerCalls, beforeLockCalls + 1);
-  // 65 subsequent persisted steers MUST NOT evict the unpersisted steer-lock-1 outcome!
-  for (let i = 0; i < 65; i++) {
-    const ok = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: `正常纠偏-${i}` }, `steer-ok-${i}`);
-    assert.equal(ok.status, 200);
-  }
-  assert.equal(injectedSteerCalls, beforeLockCalls + 1 + 65);
-  const afterLockRes = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "锁冲突重试一次" }, "steer-lock-1");
-  assert.equal(afterLockRes.status, 200);
-  assert.equal((await afterLockRes.json()).outcome, "injected");
-  assert.equal(injectedSteerCalls, beforeLockCalls + 1 + 65);
-
-  // 2. unknown outcome: 503 STEER_OUTCOME_UNKNOWN, NO fallback queued, AND concurrent/retried same key MUST NOT execute steer twice!
-  mode = "unknown";
-  const [unknownA, unknownB] = await Promise.all([
-    service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "未知结果" }, "steer-unk-1"),
-    service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "未知结果" }, "steer-unk-1"),
-  ]);
-  assert.equal(unknownA.status, 503);
-  assert.equal(unknownB.status, 503);
-  assert.equal((await unknownA.json()).errorCode, "STEER_OUTCOME_UNKNOWN");
-  assert.equal((await unknownB.json()).errorCode, "STEER_OUTCOME_UNKNOWN");
-  assert.equal(unknownSteerCalls, 1);
-  const unknownRetry = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "未知结果" }, "steer-unk-1");
-  assert.equal(unknownRetry.status, 503);
-  assert.equal(unknownSteerCalls, 1);
-  assert.equal((await (await service.request(`/api/tasks/${created.taskId}`)).json()).assignments.length, 1);
-
-  // 3. promptRequired: queues follow-up that waits for turn 1 to finish before running on steer-s1.
-  mode = "promptRequired";
-  const queuedRes = await service.request(`/api/assignments/${created.assignmentId}/steer`, { instruction: "下一轮再做" }, "steer-q-1");
-  assert.equal(queuedRes.status, 202);
-  const queuedBody = await queuedRes.json();
-  assert.equal(queuedBody.outcome, "queued");
-  // Still queued while turn 1 is running!
-  await delay(50);
-  const whileRunning = await (await service.request(`/api/tasks/${created.taskId}`)).json();
-  assert.equal(whileRunning.assignments[1].state, "queued");
-  // Release turn 1 -> turn 2 runs serially on the same session.
-  firstRelease.resolve();
-  const secondSettled = await readState(service, created.taskId, 1, "succeeded");
-  assert.equal(secondSettled.result.text, "follow:下一轮再做");
-  const detailAfter = await (await service.request(`/api/tasks/${created.taskId}`)).json();
-  assert.equal(detailAfter.assignments[0].processFeedback?.hasProcess, true);
-  const steerParts = (await (await service.request(`/api/tasks/${created.taskId}/assignments/${created.assignmentId}/process-parts`)).json()).parts;
-  assert.ok(steerParts.some((p: { type: string; data?: { text?: string } }) =>
-    p.type === "data-steer" && p.data?.text === "改成用 vitest"));
-  assert.ok(steerParts.some((p: { type: string; data?: { text?: string; truncated?: boolean } }) =>
-    p.type === "data-steer" && p.data?.text?.length === 2000 && p.data?.truncated === true));
-
-  // 4. Stop race: stop requested while _session/steering is in flight returning promptRequired MUST NOT enqueue a fallback!
-  const stopRelease = Promise.withResolvers<void>();
-  const service2 = await launch(await fixture(t), {
-    execute: async (_tool, opts) => {
-      opts.onSession?.("steer-s2");
+for (const outcome of ["accepted", "unknown", "rejected"] as const) {
+  test(`原生补充 ${outcome}：先登记、并发防重、回执恢复与最终快照`, async t => {
+    const config = await fixture(t);
+    const gate = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    let calls = 0;
+    const service = await launch(config, { execute: async (_, opts) => {
+      opts.onProtocol?.(2);
+      opts.onSession?.("native");
       opts.onReady?.();
       opts.onTurnHandle?.({
-        sessionId: "steer-s2",
-        steeringSupported: true,
-        async steer() {
-          steerStarted.resolve();
-          await steerGate.promise;
-          return { outcome: "promptRequired", reason: "noRunningTurn" };
+        sessionId: "native", steeringSupported: false,
+        async steer() { throw Error("不应使用扩展"); },
+        async append(_, key) {
+          calls++;
+          await gate.promise;
+          opts.onAppendResolved?.(key, outcome === "accepted");
+          return { outcome };
         },
       });
-      await Promise.race([stopRelease.promise, delay(5000, undefined, { signal: opts.signal, ref: false })]);
+      ready.resolve();
+      await finish.promise;
       opts.onTurnHandle?.(undefined);
-      throw new ToolAbortError("工具执行已中止");
-    },
+      return { text: "主答复", sessionId: "native" };
+    } });
+    t.after(async () => { gate.resolve(); finish.resolve(); await service.close(); });
+    const { taskId, assignmentId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "主任务",
+    }, "create")).json();
+    await ready.promise;
+    const url = `/api/assignments/${assignmentId}/steer`;
+    const data = { instruction: "只执行一次" };
+    const post = () => service.request(url, data, "b");
+    assert.equal((await service.request(url, { instruction: "/compact" }, "cmd")).status, 400);
+    const first = await post();
+    assert.equal(first.status, 202);
+    assert.deepEqual(await first.json(), { taskId, assignmentId, outcome: "pending" });
+    assert.equal((await post()).status, 202);
+    assert.equal((await service.request(url, {instruction: "冲突"}, "b")).status, 409);
+    assert.equal((await service.request(url, data, "c")).status, 409);
+    gate.resolve();
+    const expected = { taskId, assignmentId, outcome };
+    assert.deepEqual(await (await service.request("/api/commands/b")).json(), expected);
+    if (outcome === "unknown") assert.equal((await service.request(url, data, "d")).status, 409);
+    finish.resolve();
+    const final = await readState(service, taskId, 0, "succeeded");
+    assert.equal(final.processFeedback?.appendUncertain, outcome === "unknown" ? true : undefined);
+    assert.equal(final.result.text, "主答复");
+    if (outcome === "rejected") assert.ok(!final.processFeedback);
+    if (outcome === "accepted") {
+      const { parts } = await (await service.request(`/api/tasks/${taskId}/assignments/${assignmentId}/process-parts`)).json();
+      assert.deepEqual(parts.filter(p => p.type === "data-steer").map(p => p.data.text), [data.instruction]);
+    }
+    assert.deepEqual(await (await post()).json(), expected);
+    assert.equal(calls, 1);
+    assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.length, 1);
   });
-  t.after(() => service2.close());
-  const task2 = await (await service2.request("/api/tasks", {
-    projectId: "test", toolId: "one", instruction: "将被停止",
-  }, "steer-stop-task")).json();
-  await readState(service2, task2.taskId, 0, "running");
-  mode = "promptRequiredDuringStop";
-  const steerPromise = service2.request(`/api/assignments/${task2.assignmentId}/steer`, { instruction: "不要复活" }, "steer-stop-1");
-  await steerStarted.promise;
-  const stopRes = await service2.request(`/api/assignments/${task2.assignmentId}/stop`, {}, "stop-it");
-  assert.equal(stopRes.status, 202);
-  steerGate.resolve();
-  const racedSteer = await steerPromise;
-  assert.equal(racedSteer.status, 409);
-  assert.equal((await racedSteer.json()).errorCode, "ASSIGNMENT_STOPPING");
-  await readState(service2, task2.taskId, 0, "interrupted");
-  assert.equal((await (await service2.request(`/api/tasks/${task2.taskId}`)).json()).assignments.length, 1);
+}
+
+test("停止不提前结算已写出的补充，迟到确认只写入原派发", async t => {
+  const config = await fixture(t);
+  const ready = Promise.withResolvers<void>();
+  const stopped = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const service = await launch(config, { execute: async (_, opts) => {
+    opts.onProtocol?.(2);
+    opts.onReady?.();
+    opts.onTurnHandle?.({
+      sessionId: "native", steeringSupported: false,
+      async steer() { throw Error("不应使用扩展"); },
+      async append(_, key) {
+        await gate.promise;
+        opts.onAppendResolved?.(key, true);
+        return { outcome: "accepted" };
+      },
+    });
+    opts.signal!.addEventListener("abort", () => stopped.resolve(), { once: true });
+    ready.resolve();
+    await stopped.promise;
+    await gate.promise;
+    throw new ToolAbortError("已停止");
+  } });
+  t.after(async () => { gate.resolve(); stopped.resolve(); await service.close(); });
+  const { taskId, assignmentId } = await (await service.request("/api/tasks", {
+    projectId: "test", toolId: "one", instruction: "主任务",
+  }, "create")).json();
+  await ready.promise;
+  const url = `/api/assignments/${assignmentId}`;
+  assert.equal((await service.request(url + "/steer", { instruction: "补充" }, "append")).status, 202);
+  assert.equal((await service.request(url + "/stop", {}, "stop")).status, 202);
+  await stopped.promise;
+  assert.equal((await (await service.request("/api/commands/append")).json()).outcome, "pending");
+  assert.equal((await service.request(url + "/steer", { instruction: "新补充" }, "second")).status, 409);
+  gate.resolve();
+  await readState(service, taskId, 0, "interrupted");
+  assert.equal((await (await service.request("/api/commands/append")).json()).outcome, "accepted");
+  assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.length, 1);
 });
 
 test("Phase 2：审批绑定具体 optionId 拦截越权选项，且表单 elicitation 校验并回传内容", async t => {

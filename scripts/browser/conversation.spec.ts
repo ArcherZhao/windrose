@@ -1252,8 +1252,8 @@ for (const replyAfterEnd of [true, false]) {
       steerReceived.resolve();
       await steerGate.promise;
       await route.fulfill({
-        status: 503,
-        json: { outcome: "unknown", error: "中途纠偏结果未知", errorCode: "STEER_OUTCOME_UNKNOWN" },
+        status: 200,
+        json: { outcome: "unknown", taskId, assignmentId },
       });
     });
 
@@ -1268,16 +1268,16 @@ for (const replyAfterEnd of [true, false]) {
 
     await page.goto(`${origin}/?task=${taskId}`);
     const turn = page.locator(`#assignment-${assignmentId}`);
-    const steerInput = turn.getByLabel("中途纠偏内容");
+    const steerInput = turn.getByLabel("补充指令内容");
     await expect(steerInput).toBeVisible();
     await steerInput.fill("改成只修改接口层");
-    await turn.getByRole("button", { name: "发送纠偏" }).click();
+    await turn.getByRole("button", { name: "发送补充" }).click();
     await steerReceived.promise;
     const reminder = page.getByLabel("待审批提醒");
     const alert = turn.getByRole("alert");
     if (!replyAfterEnd) {
       steerGate.resolve();
-      await expect(alert).toContainText("纠偏结果未知，已停止自动重发");
+      await expect(alert).toContainText("补充结果未知，请先查看会话");
       await expect(reminder).toContainText("1 项待核对");
     }
 
@@ -1285,12 +1285,12 @@ for (const replyAfterEnd of [true, false]) {
     await events.push(doneSnapshot());
     await expect(steerInput).toHaveCount(0);
     if (replyAfterEnd) {
-      await expect(turn).toContainText("正在确认纠偏结果");
+      await expect(turn).toContainText("正在确认补充结果");
       steerGate.resolve();
     }
 
-    const result = turn.getByLabel("运行中纠偏结果");
-    await expect(result.getByRole("alert")).toContainText("纠偏结果未知，已停止自动重发");
+    const result = turn.getByLabel("补充结果");
+    await expect(result.getByRole("alert")).toContainText("补充结果未知，请先查看会话");
     await expect(result).toContainText("改成只修改接口层");
     await expect(reminder).toContainText("1 项待核对");
     await result.getByRole("button", { name: "结束本次核对" }).click();

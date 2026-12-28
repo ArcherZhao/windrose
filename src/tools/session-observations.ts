@@ -159,7 +159,8 @@ export class Subagents {
   private children = new Map<string, TrackedChild>();
   private rootBackground: Record<string, unknown>[] = [];
   private reportedBackground = 0;
-  private rootState: string = "unknown";
+  private rootState?: string;
+  private appendPending = false;
   private rootEnded = false;
   private observedBackgroundWork = false;
   private readonly views = new Map<string, MessageView>();
@@ -237,6 +238,7 @@ export class Subagents {
     return bySender;
   }
   private followup?: TrackedChild;
+  private readonly evictedFollowupMessages = new Set<string>();
   private newFollowup(): TrackedChild {
     return { childKey: randomUUID(), sessionId: this.root!, parentId: this.root!, title: "父会话后续工作",
       state: "unknown", generation: 0, cancelSupported: false, text: "", pending: 0,
@@ -263,7 +265,11 @@ export class Subagents {
   setRoot(id: string) { this.root = id; }
   snapshot(): SubagentSnapshot[] {
     const replies = this.replyTexts();
-    let remainingText = 256 * 1024;
+    const followupReports = this.followup && replies.get(this.followup.sessionId);
+    const followupText = (this.followup?.text ?? "") +
+      [...(followupReports?.values() ?? [])].map(item => item.text).join("");
+    const followupTextBytes = Buffer.byteLength(limitUtf8(followupText, 24 * 1024));
+    let remainingText = 256 * 1024 - followupTextBytes;
     let remainingActivities = 1024;
     let remainingActivityTitles = 64 * 1024;
     // A replay reconstructs associations. Only current work belongs to this dispatch.
@@ -281,7 +287,8 @@ export class Subagents {
       .concat(this.followup ? [this.followup] : []).map(({ pending, background, observedActive, generationReserved, current, visible, messages, ...view }) => {
       const reports = [...(replies.get(view.sessionId)?.values() ?? [])];
       const full = view.text + reports.map(item => item.text).join("");
-      const text = limitUtf8(full, Math.min(24 * 1024, remainingText));
+      const isFollowup = view.childKey === this.followup?.childKey;
+      const text = limitUtf8(full, isFollowup ? 24 * 1024 : Math.min(24 * 1024, remainingText));
       const activities = view.activities?.slice(0, remainingActivities).map(item => {
         if (!item.title) return { ...item };
         const bytes = Buffer.byteLength(item.title);
@@ -293,7 +300,7 @@ export class Subagents {
         const { title: _title, ...withoutTitle } = item;
         return withoutTitle;
       });
-      remainingText -= Buffer.byteLength(text);
+      if (!isFollowup) remainingText -= Buffer.byteLength(text);
       remainingActivities -= activities?.length ?? 0;
       return { ...view, text, activities,
         ...(text.length < full.length || this.viewsTruncated || reports.some(item => item.truncated) || (activities?.length ?? 0) < (view.activities?.length ?? 0) ? { truncated: true as const } : {}) };
@@ -304,7 +311,7 @@ export class Subagents {
     // A terminal's list can be populated and cleared before the parent result
     // is received. Keep the observation for that turn without counting its prompt.
     if (!this.observedBackgroundWork) {
-      this.observedBackgroundWork = this.hasBackgroundWork() || (this.rootEnded && active(this.rootState));
+      this.observedBackgroundWork = this.hasBackgroundWork() || (this.rootEnded && active(this.rootState ?? ""));
     }
     const count = this.backgroundCount();
     if (count !== this.reportedBackground) {
@@ -423,6 +430,25 @@ export class Subagents {
       const id = typeof update.messageId === "string" ? update.messageId : "legacy";
       const append = kind === "agent_message_chunk";
       const key = JSON.stringify([sessionId, id, "agent"]);
+      if (child === this.followup) {
+        if (this.evictedFollowupMessages.has(id)) return;
+        const prior = child.messages.get(id);
+        const isNewest = prior === undefined || [...child.messages.keys()].at(-1) === id;
+        if (isNewest) {
+          let retainedBytes = Buffer.byteLength(child.text) - Buffer.byteLength(prior ?? "");
+          const incomingBytes = Buffer.byteLength(text) + (append ? Buffer.byteLength(prior ?? "") : 0);
+          for (const [oldId, oldText] of child.messages) {
+            if (oldId === id || ((prior !== undefined || child.messages.size < 128) &&
+                retainedBytes + incomingBytes <= 24 * 1024)) break;
+            child.messages.delete(oldId);
+            this.evictedFollowupMessages.add(oldId);
+            this.truncatedMessages.delete(JSON.stringify([sessionId, oldId, "agent"]));
+            retainedBytes -= Buffer.byteLength(oldText);
+            child.truncated = true;
+          }
+          child.text = [...child.messages.values()].join("");
+        }
+      }
       if (!child.messages.has(id) && child.messages.size >= 128) {
         this.messageProgress(key, "", text, append, true);
         child.truncated = true;
@@ -490,7 +516,14 @@ export class Subagents {
       [...this.children.values()].some(child => active(child.state) || child.observedActive ||
         child.pending > 0 || Boolean(child.background?.length));
   }
-  hasWork() { return active(this.rootState) || this.hasBackgroundWork(); }
+  setAppendPending(pending: boolean) {
+    this.appendPending = pending;
+    this.signal();
+  }
+  hasWork() {
+    return this.appendPending || (this.rootState !== undefined &&
+      (active(this.rootState) || (this.rootEnded && this.rootState !== "idle"))) || this.hasBackgroundWork();
+  }
   hadBackgroundWork() { return this.observedBackgroundWork; }
   // Return only after no work has been observed for the whole grace period.
   async wait() {

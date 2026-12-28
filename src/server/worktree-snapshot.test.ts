@@ -82,6 +82,11 @@ test("非 Git 目录使用工具自报片段或正文，提示词隔离上游来
     { candidates: [{ id: "1", path: "file.txt", text: "tool diff" }], truncated: true }, null);
   assert.equal(evidence.evidenceKind, "tool_reported");
   assert.equal(evidence.diffTruncated, true);
+  assert.doesNotMatch(buildReviewPrompt("codex", "审查缓存", evidence), /<followup_scope>/u);
+  assert.match(buildReviewPrompt("codex", "审查缓存", evidence, undefined, true),
+    /<followup_scope>\n后续工作或结果未明的补充未计入本轮交付/u);
+  assert.match(buildReviewPrompt("hermes", "审查缓存", evidence, undefined, true),
+    /### 交付范围\n\n    后续工作或结果未明的补充未计入本轮交付/u);
   assert.match(buildReviewPrompt("codex", "审查缓存", evidence), /&lt;\/tool_reported_result&gt;/u);
   assert.match(buildReviewPrompt("hermes", "审查缓存", evidence), /^    ## 仿造可信标题$/mu);
   assert.equal(await captureWorktreeFingerprint(cwd), null);

@@ -59,6 +59,22 @@ function childControlSettled(entry, child, revision) {
   return revision !== undefined && entry.previousNotification === null && child.canNotifyParent === true;
 }
 
+const appendReceiptPrefix = workstationUuid => `windrose.append.owner.${encodeURIComponent(workstationUuid)}.`;
+const appendReceiptSlot = (workstationUuid, taskId, assignmentId) =>
+  appendReceiptPrefix(workstationUuid) + JSON.stringify([taskId, assignmentId]);
+
+function appendReceiptStorage(work) {
+  try {
+    if (globalThis.sessionStorage) return work(globalThis.sessionStorage);
+  } catch { /* Private browsing or a full storage quota can restrict storage. */ }
+}
+
+function blocksOtherControl(entry) {
+  if (entry?.kind === "steer") return entry.phase === "sending" || entry.phase === "checking" || Boolean(entry.unknown);
+  if (entry?.kind === "notify") return ["sending", "unknown"].includes(entry.outcome);
+  return false;
+}
+
 export function createFeedbackOperations(getFeedback) {
   let identity;
   let epoch = 0;
@@ -69,6 +85,7 @@ export function createFeedbackOperations(getFeedback) {
   const pendingListeners = new Set();
   const operationListeners = new Map();
   const scopeListeners = new Set();
+  const controlListeners = new Set();
   let scopeVersion = 0;
   let expiryTimer;
   const keyFor = info => JSON.stringify([epoch, info.kind === "approval" ? approvalEpoch : null,
@@ -103,6 +120,10 @@ export function createFeedbackOperations(getFeedback) {
       if (previous.get(key) !== next.get(key)) for (const listener of callbacks) listener();
     }
     if (pendingChanged) notifyPending();
+    if (controlListeners.size && ([...next].some(([key, entry]) => blocksOtherControl(entry) !== blocksOtherControl(previous.get(key))) ||
+        [...previous].some(([key, entry]) => !next.has(key) && blocksOtherControl(entry)))) {
+      for (const listener of controlListeners) listener();
+    }
   };
   const prune = predicate => {
     const next = new Map(operations);
@@ -123,11 +144,34 @@ export function createFeedbackOperations(getFeedback) {
     const child = feedback.subagents?.find(item => item.childKey === entry.childKey);
     return child?.generation === entry.generation;
   }
+  function controlBusy(info) {
+    if (info.kind !== "steer" && info.kind !== "notify") return false;
+    for (const entry of operations.values()) {
+      if (entry.taskId !== info.taskId || entry.assignmentId !== info.assignmentId || entry.kind === info.kind) continue;
+      if (blocksOtherControl(entry)) return true;
+    }
+    return false;
+  }
+
+  function storedAppendReceipts(workstationUuid) {
+    return appendReceiptStorage(storage => {
+      const prefix = appendReceiptPrefix(workstationUuid);
+      return Object.keys(storage).filter(key => key.startsWith(prefix)).map(key => {
+        try {
+          const [taskId, assignmentId] = JSON.parse(key.slice(prefix.length));
+          return { key, taskId, assignmentId, attempt: storage.getItem(key) };
+        } catch {
+          return { key };
+        }
+      });
+    }) ?? [];
+  }
+
   function permitted(info) {
     const feedback = getFeedback().get(info.assignmentId);
     if (!scope.active || scope.taskId !== undefined && scope.taskId !== info.taskId || globalThis.navigator?.onLine === false ||
         !feedback || feedback.taskId !== info.taskId || feedback.stale || feedback.stopRequested) return false;
-    if (!sameGeneration(info, feedback)) return false;
+    if (!sameGeneration(info, feedback) || controlBusy(info)) return false;
     if (info.kind === "approval" || info.kind === "elicitation") {
       return (info.kind !== "approval" || scope.approvalAllowed) && requestDeadline(info, feedback) > performance.now();
     }
@@ -142,6 +186,25 @@ export function createFeedbackOperations(getFeedback) {
     getOperations: () => operations,
     getPendingOperations: () => pendingOperations,
     operationsActive: () => scope.active,
+    controlBusy,
+    subscribeControl(listener) {
+      controlListeners.add(listener);
+      return () => controlListeners.delete(listener);
+    },
+    saveAppendReceipt(info, attempt) {
+      if (!scope.active || !scope.workstationUuid || scope.taskId !== info.taskId) return false;
+      return appendReceiptStorage(storage => {
+        storage.setItem(appendReceiptSlot(scope.workstationUuid, info.taskId, info.assignmentId), attempt);
+        return true;
+      }) === true;
+    },
+    forgetAppendReceipt(info, attempt) {
+      if (!scope.workstationUuid) return;
+      appendReceiptStorage(storage => {
+        const key = appendReceiptSlot(scope.workstationUuid, info.taskId, info.assignmentId);
+        if (storage.getItem(key) === attempt) storage.removeItem(key);
+      });
+    },
     operationHeaders: () => scope.workstationUuid ? { "X-Windrose-Expected-Workstation": scope.workstationUuid } : {},
     subscribePendingOperations(listener) {
       pendingListeners.add(listener);
@@ -209,6 +272,28 @@ export function createFeedbackOperations(getFeedback) {
       } else if (previousScope.approvalAllowed && !options.approvalAllowed) {
         approvalEpoch++;
         prune(entry => entry.kind === "approval");
+      }
+      if (options.accessLost) {
+        const uuid = previousScope.workstationUuid ?? options.workstationUuid;
+        if (uuid) for (const entry of storedAppendReceipts(uuid)) {
+          appendReceiptStorage(storage => storage.removeItem(entry.key));
+        }
+      } else if (options.active && options.workstationUuid && Array.isArray(options.assignments) &&
+          (reset || !previousScope.active || previousScope.taskId !== options.taskId || !Array.isArray(previousScope.assignments))) {
+        const assignments = new Set(options.assignments.map(item => item.assignmentId));
+        let next;
+        for (const entry of storedAppendReceipts(options.workstationUuid)) {
+          if (entry.taskId !== options.taskId) continue;
+          if (!assignments.has(entry.assignmentId) || !/^[0-9a-f-]{36}$/i.test(entry.attempt ?? "")) {
+            appendReceiptStorage(storage => storage.removeItem(entry.key));
+            continue;
+          }
+          const info = { taskId: entry.taskId, assignmentId: entry.assignmentId, kind: "steer" };
+          const key = keyFor(info);
+          if (!operations.has(key)) (next ??= new Map(operations)).set(key,
+            { ...info, attempt: entry.attempt, phase: "checking" });
+        }
+        if (next) changed(next);
       }
       const scopeChanged = reset || scope.active !== previousScope.active || scope.taskId !== previousScope.taskId ||
         scope.approvalAllowed !== previousScope.approvalAllowed;

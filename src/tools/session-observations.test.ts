@@ -899,3 +899,104 @@ for await(const line of createInterface({input:process.stdin})) {
   assert.deepEqual(telemetry?.tokens, { totalTokens: 180, inputTokens: 150, outputTokens: 30, cachedReadTokens: 120, thoughtTokens: 5 });
   assert.equal(telemetry?.tokenScope, "turn");
 });
+
+test("后续回复在历史消息、字节和子会话预算饱和后仍可见", () => {
+  const tracker = new Subagents(() => {});
+  tracker.setRoot("root");
+  const message = (sessionId: string, messageId: string, text: string, chunk = false) => tracker.observe(sessionId, {
+    sessionUpdate: chunk ? "agent_message_chunk" : "agent_message", messageId,
+    content: { type: "text", text },
+  });
+  for (let index = 0; index < 12; index++) {
+    const id = `child${index}`;
+    tracker.observe("root", { sessionUpdate: "subagent_update", sessionId: id, state: { state: "idle" } });
+    message(id, "text", "子".repeat(9_000));
+  }
+  tracker.parentEnded();
+  for (let index = 0; index < 128; index++) message("root", `old${index}`, "old");
+  message("root", "new", "补".repeat(9_000));
+  message("root", "old0", "过时的修订");
+  message("root", "old127", "过时的分片", true);
+  const snapshot = tracker.snapshot();
+  const followup = snapshot.at(-1)!;
+  assert.equal(followup.text, "补".repeat(8_192));
+  assert.equal(followup.truncated, true);
+  assert.ok(snapshot.reduce((sum, child) => sum + Buffer.byteLength(child.text), 0) <= 256 * 1024);
+});
+
+const appendScript = String.raw`
+import { createInterface } from "node:readline";
+const mode = process.argv[1];
+const send = value => console.log(JSON.stringify({ jsonrpc: "2.0", ...value }));
+const update = update => send({ method: "session/update", params: { sessionId: "parent", update } });
+const state = (state, stopReason, background) => update({ sessionUpdate: "state_update", state, stopReason, background });
+const chunk = (messageId, text) => update({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } });
+const echo = messageId => update({ sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: messageId } });
+let main;
+for await (const line of createInterface({ input: process.stdin })) {
+  const { method, id, params } = JSON.parse(line);
+  if (method === "initialize") send({ id, result: { protocolVersion: 2,
+    info: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, capabilities: { session: {} } } });
+  else if (method === "session/new") { state("idle"); send({ id, result: { sessionId: "parent" } }); }
+  else if (method === "session/prompt" && !main) {
+    main = id;
+    state("running");
+    echo("a");
+    send({ id, result: { messageId: "a" } });
+  } else if (method === "session/prompt") {
+    if (params.idempotencyKey !== "append-key") throw Error("unexpected key");
+    chunk("parent", "parent reply");
+    state("idle", "end_turn");
+    if (mode === "stop") continue;
+    await new Promise(resolve => setTimeout(resolve, 60));
+    echo("b");
+    state("running");
+    send({ id, result: { messageId: "b" } });
+    chunk("child", "append reply");
+    state("idle", "end_turn", [{ type: "tool_call", toolCallId: "delayed" }]);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    chunk("tail", " after background");
+    state("idle", undefined, []);
+  } else if (method === "session/cancel") state("idle", "cancelled", []);
+}
+`;
+
+for (const mode of ["finish", "stop"] as const) {
+  test(`ACP v2 附加动作跨独立前台轮及后台收尾 ${mode}`, async () => {
+    const stop = new AbortController();
+    const ready = Promise.withResolvers<import("./adapter.ts").ActiveTurnHandle>();
+    const main = Promise.withResolvers<string>();
+    const counts: number[] = [];
+    const resolved: boolean[] = [];
+    let promptSends = 0;
+    let snapshots: import("./adapter.ts").SubagentSnapshot[] = [];
+    const settlement = runTool({ acpVersion: 2, command: process.execPath,
+      args: ["--input-type=module", "-e", appendScript, mode] }, {
+      cwd: tmpdir(), workspace: standaloneWorkspace(tmpdir()), timeoutMs: 3000, prompt: "question",
+      unlimitedExecution: true, backgroundGraceMs: 10, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(4000)]),
+      onSubagents: value => { snapshots = value; },
+      onBackgroundWork: value => counts.push(value),
+      onParentDelivered: value => { main.resolve(value.text); },
+      onPromptSent: () => { promptSends++; },
+      onTurnHandle: handle => { if (handle?.append) ready.resolve(handle); },
+      onAppendResolved: (key, attributed) => { assert.equal(key, "append-key"); resolved.push(attributed); },
+    });
+    const completed = settlement.then(value => value.text, error => error);
+    const turn = await ready.promise;
+    const append = turn.append!("more", "append-key");
+    assert.equal(await main.promise, "parent reply");
+    if (mode === "stop") {
+      stop.abort();
+      assert.equal((await append).outcome, "unknown");
+      assert.ok(await completed instanceof Error);
+      assert.deepEqual(resolved, [false]);
+    } else {
+      assert.equal((await append).outcome, "accepted");
+      assert.equal(await completed, "parent reply");
+      assert.deepEqual(resolved, [true]);
+      assert.deepEqual(counts, [1, 0]);
+      assert.equal(snapshots.at(-1)?.text, "append reply after background");
+    }
+    assert.equal(promptSends, 1);
+  });
+}

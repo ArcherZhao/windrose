@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { discoverToolDirectories, listToolSessions, readToolHandshake, readToolSettings, runTool, ToolAbortError,
+import { discoverToolDirectories, listToolSessions, openSessionReader, readToolHandshake, readToolSettings, runTool, ToolAbortError,
   type ToolCommand } from "./adapter.ts";
 import { projectWorkspace, standaloneWorkspace } from "./tool-workspace.ts";
 import { readManagedProcess, supportsManagedProcessIdentity } from "./managed-execution.ts";
@@ -38,11 +38,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (version === 1) reply({ protocolVersion: 1, agentCapabilities: {},
         ...(mode === "dual" ? { _meta: { steering: { supported: true } } } : {}) });
       else reply({ protocolVersion: 2, info: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
-        capabilities: { session: { options: {} } } });
+        capabilities: { session: { options: {} } },
+        ...(mode === "raw-reader" ? { _meta: { sessionRead: { supported: true } } } : {}) });
       break;
     case "session/list":
       reply(params.cursor === "" ? { sessions: [{ sessionId: "s", cwd: process.cwd() }] } :
         { sessions: [], nextCursor: "" });
+      break;
+    case "_session/read":
+      update({ sessionUpdate: "agent_message_chunk", messageId: "first",
+        content: { type: "text", text: "保留扩展" }, adapterField: { sequence: 1 } });
+      update({ sessionUpdate: "agent_message_chunk", messageId: "second",
+        content: { type: "text", text: 42 } });
+      reply({ cursorId: "complete" });
       break;
     case "session/options": reply({ configOptions: [] }); break;
     case "session/new": reply({ sessionId: "s" }); break;
@@ -231,6 +239,24 @@ test("省略版本时五个入口均优先 v2，列表、发现和恢复保留�
   assert.equal(pids.length, 6);
   assert.deepEqual(calls("initialize").map(p => p.protocolVersion), [2, 2, 2, 2, 2, 2]);
   assert.deepEqual(decodeSessionCursor(encodeSessionCursor({ stage: "aliases", token: "" })), { stage: "aliases", token: "" });
+});
+
+test("v2 只读历史按原始顺序保留扩展字段和 SDK 不接受的通知", async t => {
+  const { tool, options, calls } = fixture(t, "raw-reader", 2);
+  const reader = await openSessionReader(tool, { ...options, sessionId: "s" });
+  try {
+    assert.equal(reader.protocolVersion, 2);
+    assert.deepEqual(await reader.read(), {
+      cursorId: "complete",
+      events: [
+        { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", messageId: "first",
+          content: { type: "text", text: "保留扩展" }, adapterField: { sequence: 1 } } },
+        { sessionId: "s", update: { sessionUpdate: "agent_message_chunk", messageId: "second",
+          content: { type: "text", text: 42 } } },
+      ],
+    });
+    assert.equal(calls("_session/read").length, 1);
+  } finally { await reader.close(); }
 });
 
 test("同一工具单独锁 1 不影响下一次默认协商，Claude v2 不开放扩展纠偏", async t => {

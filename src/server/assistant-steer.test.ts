@@ -5,65 +5,101 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { eventSnapshot } from "./main.test-fixture.ts";
 import { assistantProjectId } from "../assistant-id.ts";
 import { createApp, type ServiceConfig } from "./main.ts";
 
 // Keep the ordinary turn active while the test changes its directory and sends
 // corrections through the actual service and ACP adapter.
 const agent = String.raw`
-  import { appendFileSync, existsSync } from "node:fs";
+  import { appendFileSync, existsSync, writeFileSync } from "node:fs";
   import { createInterface } from "node:readline";
   import { setTimeout as delay } from "node:timers/promises";
-  const [wire, release, supportsAdditional] = process.argv.slice(1);
-  let sessionId;
+  const [wire, release, mode] = process.argv.slice(1);
+  let sessionId, count = 0;
   const send = fields => console.log(JSON.stringify({ jsonrpc: "2.0", ...fields }));
+  const update = update => send({ method: "session/update", params: { sessionId, update } });
+  const state = (state, stopReason, background) => update({ sessionUpdate: "state_update", state, stopReason, background });
+  const message = (messageId, text) => update({ sessionUpdate: "agent_message", messageId, content: [{ type:"text", text }] });
   for await (const line of createInterface({ input: process.stdin })) {
     const { id, method, params } = JSON.parse(line);
     if (id === undefined) continue;
     const reply = result => send({ id, result });
     if (method === "initialize") {
-      if (existsSync(release + ".hold-init")) {
-        appendFileSync(wire, JSON.stringify({ method, params }) + "\n");
-        while (!existsSync(release + ".init")) await delay(10);
-      }
-      reply({ protocolVersion: 1, agentInfo: { name: "fixture", version: "1.0.0" },
-        agentCapabilities: { sessionCapabilities: { resume: {}, list: {},
-          ...(supportsAdditional === "yes" ? { additionalDirectories: {} } : {}) } },
-        _meta: { steering: { supported: true } } });
-    } else if (method === "session/list") {
-      reply({ sessions: [{ sessionId: process.cwd(), cwd: process.cwd() }] });
+      reply({ protocolVersion: 2, info: mode.startsWith("codex-")
+        ? { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }
+        : { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
+        capabilities: { session: { additionalDirectories: {} } } });
     } else if (method === "session/new") {
       sessionId = params.cwd;
       reply({ sessionId });
+    } else if (method === "session/list") {
+      reply({ sessions: [{ sessionId: process.cwd(), cwd: process.cwd() }] });
     } else if (method === "session/resume") {
-      appendFileSync(wire, JSON.stringify({ method, params }) + "\n");
       sessionId = params.sessionId;
+      appendFileSync(wire, JSON.stringify({ method, params }) + "\n");
+      state("idle");
       reply({});
     } else if (method === "session/prompt") {
-      appendFileSync(wire, JSON.stringify({ method, params }) + "\n");
-      send({ method: "session/update", params: { sessionId, update: {
-        sessionUpdate: "agent_message_chunk", content: { type: "text", text: "执行中" },
-      } } });
-      if (params.prompt[0].text === "准备助理") {
-        reply({ stopReason: "end_turn" });
+      const messageId = "user-" + ++count;
+      const echo = () => update({ sessionUpdate: "user_message", messageId, content: params.prompt });
+      if (params.prompt[0].text === "验证同会话续聊") {
+        echo();
+        reply({ messageId });
+        state("running");
+        message("c", "续聊答复");
+        state("idle", "end_turn");
+      } else if (count === 1) {
+        echo();
+        reply({ messageId });
+        state("running");
+        message("a", "主答复");
+        if (params.prompt[0].text === "准备助理") state("idle", "end_turn");
+        else if (mode === "ordinary") {
+          const timer = setInterval(() => {
+            if (!existsSync(release)) return;
+            clearInterval(timer);
+            state("idle", "end_turn");
+          }, 20);
+        }
+      } else if (mode === "codex-next-unrecorded") {
+        const background = [{ type: "tool_call", toolCallId: "work" }];
+        state("idle", "end_turn", background);
+        state("running", undefined, background);
+        send({ id, error: { code: -32603, message: "new turn failed before recording" } });
+        state("idle", "error", background);
+        while (!existsSync(release)) await delay(20);
+        writeFileSync(release + ".completed", "");
+        message("background", "后台完成");
+        state("idle", undefined, []);
+      } else if (mode.startsWith("codex-")) {
+        const idleFirst = mode !== "codex-before";
+        if (idleFirst) state("idle", "end_turn");
+        if (mode === "codex-malformed") reply({});
+        else send({ id, error: { code: -32603, message: "unrecorded" } });
+        if (!idleFirst) state("idle", "end_turn");
+        // Leave the transport open. The host must settle without waiting for EOF.
+      } else if (mode === "cross") {
+        state("idle", "end_turn");
+        // Deliver the main answer before echoing the pending append.
+        await delay(300);
+        echo();
+        state("running");
+        message("b", "后续答复");
+        state("idle", "end_turn");
+        await delay(50);
+        reply({ messageId });
       } else {
-        const timer = setInterval(() => {
-          if (!existsSync(release)) return;
-          clearInterval(timer);
-          reply({ stopReason: "end_turn" });
-        }, 20);
+        reply({ messageId });
+        echo();
       }
-    } else if (method === "_session/steering") {
       appendFileSync(wire, JSON.stringify({ method, params }) + "\n");
-      if (params.prompt[0].text.includes("自动续排")) {
-        while (!existsSync(release + ".steer")) await delay(10);
-        reply({ outcome: "promptRequired" });
-      } else reply({ outcome: "injected" });
-    }
+    } else if (method === "_session/steering") throw Error("manual append used extension");
+    else reply({});
   }
 `;
 
-async function fixture(t: TestContext, { supportsAdditional = true, configureAdditional = true } = {}) {
+async function fixture(t: TestContext, mode = "ordinary") {
   const root = await realpath(await mkdtemp(join(tmpdir(), "windrose-assistant-steer-")));
   const assistant = join(root, "assistant");
   const ordinary = join(root, "ordinary");
@@ -73,27 +109,19 @@ async function fixture(t: TestContext, { supportsAdditional = true, configureAdd
   await mkdir(ordinary);
   await mkdir(additional);
   const config: ServiceConfig = {
-    port: 0, timeoutMs: 5000, databasePath: join(root, "main.sqlite"), pushNotifications: false,
-    projects: [{ id: "ordinary", name: "普通项目", cwd: ordinary, additionalDirectories: configureAdditional ? [additional] : [] }],
+    port: 0, timeoutMs: 15000, databasePath: join(root, "main.sqlite"), pushNotifications: false,
+    projects: [{ id: "ordinary", name: "普通项目", cwd: ordinary, additionalDirectories: [additional] }],
     memory: { enabled: false },
-    tools: [{ id: "one", name: "one", acpVersion: 1, command: process.execPath,
-      args: ["--input-type=module", "-e", agent, wire, release, supportsAdditional ? "yes" : "no"] }],
+    tools: [{ id: "one", name: "one", acpVersion: 2, command: process.execPath,
+      args: ["--input-type=module", "-e", agent, wire, release, mode] }],
   };
-  let app = createApp(config, { assistantCwd: assistant });
+  const app = createApp(config, { assistantCwd: assistant });
   t.after(async () => {
     await writeFile(release, "");
-    await writeFile(release + ".steer", "");
-    await writeFile(release + ".init", "");
     await app.close();
     await rm(root, { recursive: true, force: true });
   });
-  let host = await app.listen({ host: "127.0.0.1", port: 0 });
-  async function restart(additionalDirectories?: string[]) {
-    await app.close();
-    if (additionalDirectories) config.projects[0].additionalDirectories = additionalDirectories;
-    app = createApp(config, { assistantCwd: assistant });
-    host = await app.listen({ host: "127.0.0.1", port: 0 });
-  }
+  const host = await app.listen({ host: "127.0.0.1", port: 0 });
   const post = (url: string, body: object, key = randomUUID()) => fetch(host + url, {
     method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key },
     body: JSON.stringify(body),
@@ -105,10 +133,10 @@ async function fixture(t: TestContext, { supportsAdditional = true, configureAdd
   };
   const requests = async () => (await readFile(wire, "utf8").catch(() => "")).split("\n")
     .filter(Boolean).map(line => JSON.parse(line));
-  const steers = async () => (await requests()).filter(request => request.method === "_session/steering")
+  const steers = async () => (await requests()).filter(request => request.method === "session/prompt").slice(2)
     .map(request => request.params.prompt[0].text);
   async function until(predicate: () => Promise<boolean>, message: string) {
-    for (let attempt = 0; attempt < 300; attempt++) {
+    for (let attempt = 0; attempt < 900; attempt++) {
       if (await predicate()) return;
       await delay(20);
     }
@@ -126,18 +154,25 @@ async function fixture(t: TestContext, { supportsAdditional = true, configureAdd
   const steerPath = `/api/assignments/${task.assignmentId}/steer`;
   await until(async () => (await requests()).some(request => request.method === "session/prompt" &&
     request.params.sessionId === ordinary), "普通任务未启动");
-  return { assistant, ordinary, additional, release, post, assignments, requests, steers, until, task, steerPath, restart };
+  const get = async (path: string) => (await fetch(host + path)).json();
+  const receiptFor = async (key: string) => {
+    const path = "/api/commands/" + key;
+    await until(async () => (await get(path)).outcome !== "pending", "未结算补充");
+    return get(path);
+  };
+  await until(async () => (await eventSnapshot(host, task.taskId)).liveAssignments[0]?.canSteer, "补充入口未开启");
+  return { assistant, ordinary, additional, release, post, assignments, requests, steers, until, task, steerPath, receiptFor, get };
 }
 
 for (const path of ["primary", "additional"] as const) {
   test(`普通项目${path === "primary" ? "主目录" : "附加目录"}在执行中换向助理后拒绝新纠偏，保留已受理回执`, async t => {
-    const { assistant, ordinary, additional, release, post, assignments, steers, until, task, steerPath } = await fixture(t);
+    const { assistant, ordinary, additional, release, post, assignments, steers, until, task, steerPath, receiptFor } = await fixture(t);
     const initial = { instruction: "正常纠偏" };
     const key = randomUUID();
     const accepted = await post(steerPath, initial, key);
-    assert.equal(accepted.status, 200);
-    const receipt = await accepted.json();
-    assert.equal(receipt.outcome, "injected");
+    assert.equal(accepted.status, 202);
+    const receipt = await receiptFor(key);
+    assert.equal(receipt.outcome, "accepted");
     assert.deepEqual(await steers(), [initial.instruction]);
 
     const replaced = path === "primary" ? ordinary : additional;
@@ -161,147 +196,86 @@ for (const path of ["primary", "additional"] as const) {
 
     await unlink(replaced);
     await rename(saved, replaced);
-    const restored = await post(steerPath, { instruction: "恢复后正常纠偏" });
-    assert.equal(restored.status, 200, await restored.text());
+    const restoreKey = randomUUID();
+    const restored = await post(steerPath, { instruction: "恢复后正常纠偏" }, restoreKey);
+    assert.equal(restored.status, 202, await restored.text());
+    assert.equal((await receiptFor(restoreKey)).outcome, "accepted");
     assert.deepEqual(await steers(), [initial.instruction, "恢复后正常纠偏"]);
     await writeFile(release, "");
     await until(async () => (await assignments(task.taskId))[0]?.state === "succeeded", "普通任务未完成");
   });
 }
 
-for (const path of ["primary", "additional"] as const) {
-  test(`普通项目${path === "primary" ? "主目录" : "附加目录"}在纠偏等待期间被替换时禁止自动续排`, async t => {
-    const { ordinary, additional, release, post, assignments, steers, until, task, steerPath } = await fixture(t);
-    const replaced = path === "primary" ? ordinary : additional;
-    const saved = replaced + ".saved";
-    const instruction = { instruction: "等待自动续排" };
+test("ACP v2 主轮先结束，补充回执晚于后续轮结束，答复和指令均只保存一次", async t => {
+  const { task, steerPath, post, receiptFor, until, assignments, requests, get } = await fixture(t, "cross");
+  const key = randomUUID();
+  const res = await post(steerPath, { instruction: "继续处理" }, key);
+  assert.equal(res.status, 202);
+  assert.equal((await receiptFor(key)).outcome, "accepted");
+  await until(async () => (await assignments(task.taskId))[0].state === "succeeded", "会话未正常收尾");
+  const rows = await assignments(task.taskId);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].result.text, "主答复");
+  assert.equal(rows[0].processFeedback.appendUncertain, undefined);
+  assert.deepEqual(rows[0].processFeedback.subagents.map(child => child.text), ["后续答复"]);
+  const { parts } = await get(`/api/tasks/${task.taskId}/assignments/${task.assignmentId}/process-parts`);
+  assert.deepEqual(parts.filter(part => part.type === "data-steer").map(part => part.data.text), ["继续处理"]);
+  const calls = (await requests()).slice(1);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].params.sessionId, calls[1].params.sessionId);
+  assert.notEqual(calls[0].params.idempotencyKey, calls[1].params.idempotencyKey);
+});
+
+for (const mode of ["codex-before", "codex-after", "codex-malformed"]) {
+  test(`补充终结响应不明确时释放会话，主答复不记为后台超时：${mode}`, async t => {
+    const { task, steerPath, post, receiptFor, until, assignments, steers } = await fixture(t, mode);
     const key = randomUUID();
-    const pending = post(steerPath, instruction, key);
-    await until(async () => (await steers()).includes(instruction.instruction), "工具尚未收到纠偏");
-    await rename(replaced, saved);
-    await mkdir(replaced);
-    await writeFile(release + ".steer", "");
-    const rejected = await pending;
-    assert.equal(rejected.status, 409, await rejected.text());
-    assert.equal((await assignments(task.taskId)).length, 1, "禁止因纠偏创建续聊派发");
-
-    const retry = await post(steerPath, instruction, key);
-    assert.equal(retry.status, 409, await retry.text());
-    assert.deepEqual(await steers(), [instruction.instruction], "重复请求不得重发纠偏");
-    assert.equal((await assignments(task.taskId)).length, 1);
-
-    await rm(replaced, { recursive: true });
-    await rename(saved, replaced);
-    const normal = { instruction: "正常自动续排" };
-    const normalKey = randomUUID();
-    const queued = await post(steerPath, normal, normalKey);
-    assert.equal(queued.status, 202);
-    const receipt = await queued.json();
-    assert.equal(receipt.outcome, "queued");
-    assert.equal((await assignments(task.taskId)).length, 2);
-    await rename(replaced, saved);
-    await mkdir(replaced);
-    const replay = await post(steerPath, normal, normalKey);
-    assert.equal(replay.status, 202);
-    assert.deepEqual(await replay.json(), receipt);
-    assert.deepEqual(await steers(), [instruction.instruction, normal.instruction]);
-    assert.equal((await assignments(task.taskId)).length, 2);
-    await rm(replaced, { recursive: true });
-    await rename(saved, replaced);
-    await writeFile(release, "");
-    await until(async () => (await assignments(task.taskId))[1]?.state === "succeeded", "正常续排未完成");
+    const input = { instruction: "不要重发" };
+    assert.equal((await post(steerPath, input, key)).status, 202);
+    const receipt = await receiptFor(key);
+    assert.equal(receipt.outcome, "unknown");
+    await until(async () => (await assignments(task.taskId))[0].state === "succeeded", "补充未释放会话");
+    const [row] = await assignments(task.taskId);
+    assert.equal(row.result.text, "主答复");
+    assert.equal(row.processFeedback.appendUncertain, true);
+    assert.equal(row.processFeedback.background, undefined);
+    assert.deepEqual(await (await post(steerPath, input, key)).json(), receipt);
+    assert.deepEqual(await steers(), [input.instruction]);
   });
 }
 
-for (const path of ["primary", "additional"] as const) {
-  for (const restartService of [false, true]) {
-    test(`自动续排${restartService ? "重启后" : ""}不得进入排队期间重建的${path === "primary" ? "主目录" : "附加目录"}`, async t => {
-      const { ordinary, additional, release, post, assignments, requests, until, task, steerPath, restart } = await fixture(t);
-      const instruction = { instruction: "正常自动续排" };
-      const key = randomUUID();
-      await writeFile(release + ".steer", "");
-      const queued = await post(steerPath, instruction, key);
-      assert.equal(queued.status, 202);
-      const receipt = await queued.json();
-      assert.deepEqual((await assignments(task.taskId)).map(item => item.state), ["running", "queued"]);
 
-      const replaced = path === "primary" ? ordinary : additional;
-      await rename(replaced, replaced + ".saved");
-      await mkdir(replaced);
-      if (restartService) await restart();
-      await writeFile(release, "");
-      await until(async () => !["queued", "starting", "running"].includes((await assignments(task.taskId))[1]?.state), "续排未进入终态");
-      const result = (await assignments(task.taskId))[1];
-      assert.equal(result.state, "failed");
-      assert.match(result.error, /目录/);
-      const sent = await requests();
-      assert.equal(sent.filter(request => request.method === "session/resume").length, 0);
-      assert.equal(sent.filter(request => request.method === "session/prompt").length, 2,
-        "只允许准备助理和原普通任务的正文");
-      const replay = await post(steerPath, instruction, key);
-      assert.equal(replay.status, 202);
-      assert.deepEqual(await replay.json(), receipt);
-      assert.equal((await assignments(task.taskId)).length, 2);
-    });
-  }
-}
-
-test("自动续排重启后原目录未变化时继续执行", async t => {
-  const { release, post, assignments, requests, until, task, steerPath, restart } = await fixture(t);
-  const instruction = { instruction: "正常自动续排" };
-  await writeFile(release + ".steer", "");
-  const queued = await post(steerPath, instruction);
-  assert.equal(queued.status, 202);
-  await restart();
+test("Codex 补充另起一轮但未记录即失败，后台工作结束后同会话可续聊", async t => {
+  const { task, ordinary, release, steerPath, post, receiptFor, until, assignments, requests } =
+    await fixture(t, "codex-next-unrecorded");
+  const key = randomUUID();
+  const input = { instruction: "未记录的补充" };
+  assert.equal((await post(steerPath, input, key)).status, 202);
+  const receipt = await receiptFor(key);
+  assert.equal(receipt.outcome, "unknown");
+  await until(async () => Boolean((await assignments(task.taskId))[0].result), "主答复未交付");
+  // Hold past the normal 5 second grace period. A live background
+  // operation must keep the session occupied.
+  await delay(5200);
+  assert.equal((await assignments(task.taskId))[0].state, "running");
+  assert.equal((await requests()).filter(entry => entry.method === "session/resume").length, 0);
   await writeFile(release, "");
-  await until(async () => (await assignments(task.taskId))[1]?.state === "succeeded", "续排未完成");
-  assert.equal((await requests()).filter(request => request.method === "session/resume").length, 1);
-});
-
-test("自动续排握手期间附加目录被重建时拒绝恢复会话", async t => {
-  const { additional, release, post, assignments, requests, until, task, steerPath } = await fixture(t);
-  await writeFile(release + ".steer", "");
-  const queued = await post(steerPath, { instruction: "正常自动续排" });
-  assert.equal(queued.status, 202);
-  await writeFile(release + ".hold-init", "");
-  await writeFile(release, "");
-  await until(async () => (await requests()).some(request => request.method === "initialize"), "未进入续排握手");
-  await rename(additional, additional + ".saved");
-  await mkdir(additional);
-  await writeFile(release + ".init", "");
-  await until(async () => (await assignments(task.taskId))[1]?.state === "failed", "续排未失败");
-  assert.match((await assignments(task.taskId))[1].error, /目录/);
-  const sent = await requests();
-  assert.equal(sent.filter(request => request.method === "session/resume").length, 0);
-  assert.equal(sent.filter(request => request.method === "session/prompt").length, 2);
-});
-
-test("自动续排不得获得原会话未授权的新附加目录", async t => {
-  const { additional, release, post, assignments, requests, until, task, steerPath, restart } =
-    await fixture(t, { configureAdditional: false });
-  await writeFile(release + ".steer", "");
-  const queued = await post(steerPath, { instruction: "正常自动续排" });
-  assert.equal(queued.status, 202);
-  await restart([additional]);
-  await writeFile(release, "");
-  await until(async () => (await assignments(task.taskId))[1]?.state === "failed", "续排未拒绝新授权");
-  assert.match((await assignments(task.taskId))[1].error, /目录/);
-  const sent = await requests();
-  assert.equal(sent.filter(request => request.method === "session/resume").length, 0);
-  assert.equal(sent.filter(request => request.method === "session/prompt").length, 2);
-});
-
-test("不支持附加目录的工具自动续排只绑定实际使用的主目录", async t => {
-  const { additional, release, post, assignments, requests, until, task, steerPath } =
-    await fixture(t, { supportsAdditional: false });
-  await writeFile(release + ".steer", "");
-  const queued = await post(steerPath, { instruction: "正常自动续排" });
-  assert.equal(queued.status, 202);
-  await rename(additional, additional + ".saved");
-  await mkdir(additional);
-  await writeFile(release, "");
-  await until(async () => (await assignments(task.taskId))[1]?.state === "succeeded", "续排未完成");
-  const resumed = (await requests()).filter(request => request.method === "session/resume");
-  assert.equal(resumed.length, 1);
-  assert.equal(resumed[0].params.additionalDirectories, undefined);
+  await until(async () => (await assignments(task.taskId))[0].state === "succeeded", "后台结束后会话未释放");
+  const continuation = await post(`/api/tasks/${task.taskId}/assignments`, {
+    toolId: "one", instruction: "验证同会话续聊", resumeFromAssignmentId: task.assignmentId,
+  });
+  assert.equal(continuation.status, 201, await continuation.text());
+  await until(async () => (await assignments(task.taskId))[1]?.state === "succeeded", "同会话未续聊");
+  const [first, next] = await assignments(task.taskId);
+  assert.equal(first.state, "succeeded");
+  assert.equal(first.result.text, "主答复");
+  assert.equal(first.processFeedback.appendUncertain, true);
+  assert.equal(first.processFeedback.background, undefined);
+  assert.ok(first.processFeedback.subagents.some(child => child.text === "后台完成"));
+  assert.equal(next.result.text, "续聊答复");
+  assert.equal(await readFile(release + ".completed", "utf8"), "");
+  assert.deepEqual(await (await post(steerPath, input, key)).json(), receipt);
+  assert.deepEqual((await requests()).filter(entry => entry.method === "session/resume").map(entry => entry.params.sessionId), [ordinary]);
+  assert.deepEqual((await requests()).filter(entry => entry.method === "session/prompt").slice(2)
+    .map(entry => entry.params.prompt[0].text), [input.instruction, "验证同会话续聊"]);
 });

@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock,
   type InitializeResponse, type NewSessionRequest } from "@agentclientprotocol/sdk";
 import { guardAgent, handshakeObserver, type GuardedAgent as Agent } from "./acp-protocol.ts";
-import { connectV2 } from "./acp-v2.ts";
+import { connectV2, supportsNativeAppend, type NativeAppendResult } from "./acp-v2.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
 import { connectV1 } from "./acp-v1.ts";
 import { asRecord, SessionCursors, Subagents, type SessionForkPoint, type SubagentSnapshot, type SessionUpdateEvent } from "./session-observations.ts";
@@ -150,6 +150,7 @@ export type ActiveTurnHandle = {
   sessionId: string;
   steeringSupported: boolean;
   codexParentNotification?: boolean;
+  append?(prompt: string, key: string): Promise<NativeAppendResult>;
   steer(prompt: string, signal?: AbortSignal): Promise<SteerResult>;
 };
 
@@ -183,6 +184,7 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   isApprovalAvailable?(): boolean;
   onElicitation?(elicitation: ToolElicitation, signal: AbortSignal, childKey?: string): Promise<ElicitationDecision>;
   onTurnHandle?(handle: ActiveTurnHandle | undefined): void;
+  onAppendResolved?(key: string, attributed: boolean): void;
   onCursor?(cursor: SessionCursorUpdate): void;
   collectForkPoints?: boolean;
   onForkPoints?(points: SessionForkPoint[]): void;
@@ -222,6 +224,7 @@ type Execution = {
   cancelChild?(sessionId: string): void;
   canSteer?: boolean;
   onCanSteer?: (enabled: boolean) => void;
+  appendNative?(sessionId: string, prompt: string, key: string): Promise<NativeAppendResult>;
   rejected?: { code: number; message: string };
   phase: string;
   finishing: boolean;
@@ -247,6 +250,7 @@ type Execution = {
   authMethodList?: AcpAuthMethod[];
   canLogout?: boolean;
   steeringSupported?: boolean;
+  nativeAppendSupported?: boolean;
   hermesDatabase?: string;
   codexDatabase?: string;
   unconfirmedLegacyModel?: boolean;
@@ -460,7 +464,7 @@ type AgentClientCapabilities = Record<string, unknown>;
 type AgentOptions = ProcessOptions & Pick<ToolOptions,
   "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
   "assignmentId" | "onProtocol" | "beforePromptWrite" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
-  "onPromptTerminal" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
+  "onPromptTerminal" | "onAppendResolved" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
   clientCapabilities?: AgentClientCapabilities;
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
   onQuotaStatusUpdate?: (status: AcpQuotaStatus) => void;
@@ -767,19 +771,22 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       Readable.toWeb(processHandle.stdout),
     );
     const onPromptSent = options.onPromptSent;
-    const readable = handshake || options.onRawUpdate
+    let wroteMainPrompt = false;
+    // History replay must capture wire notifications before SDK validation consumes fields or events.
+    const readRawUpdate = protocolVersion === 1 || options.consumeRawSessionUpdates ? options.onRawUpdate : undefined;
+    const readable = handshake || readRawUpdate
       ? stream.readable.pipeThrough(new TransformStream<AnyMessage, AnyMessage>({
         transform(message, controller) {
           handshake?.incoming(message);
-          if (options.onRawUpdate && !("id" in message) && "method" in message && message.method === methods.client.session.update) {
+          if (readRawUpdate && !("id" in message) && "method" in message && message.method === methods.client.session.update) {
             const params = (message as { params?: { sessionId?: unknown; update?: unknown } }).params;
             const update = params?.update as Record<string, unknown> | undefined;
             if (typeof params?.sessionId === "string" && asRecord(update)) {
-              options.onRawUpdate?.(params.sessionId, update);
+              readRawUpdate(params.sessionId, update);
               if (options.consumeRawSessionUpdates) return;
               for (const ended of subagents?.cancelledSessionIds() ?? []) execution.cancelChild?.(ended);
             }
-            if (protocolVersion === 1 && options.onRawUpdate && typeof params?.sessionId === "string" &&
+            if (protocolVersion === 1 && typeof params?.sessionId === "string" &&
                 (update?.sessionUpdate === "subagent_update" || update?.sessionUpdate === "cursor_update" || update?.sessionUpdate === "state_update")) return;
           }
           controller.enqueue(message);
@@ -789,7 +796,8 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     const writable = onPromptSent || options.beforePromptWrite || handshake ? new WritableStream<AnyMessage>({
       async write(message) {
         handshake?.outgoing(message);
-        const isTurnPrompt = promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
+        const isTurnPrompt = !wroteMainPrompt && promptSessionId !== undefined && "method" in message && message.method === methods.agent.session.prompt;
+        if (isTurnPrompt) wroteMainPrompt = true;
         const writer = stream.writable.getWriter();
         try {
           // The SDK queues transport writes. Revalidate after that wait, at
@@ -816,8 +824,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       abort: reason => stream.writable.abort(reason),
     }) : stream.writable;
     const transport = { readable, writable };
-    const rawConnection = protocolVersion === 1 ? connectV1(transport, options, permission, form) :
-      connectV2(transport, {
+    const v2Connection = protocolVersion === 2 ? connectV2(transport, {
         timeoutMs: options.timeoutMs, assignmentId: options.assignmentId,
         // The v2 wait timer rejects its turn. Use the same stop and recovery path as the process deadline.
         onTimeout: () => { if (!execution.finishing) execution.timedOut = true; },
@@ -841,12 +848,26 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
           execution.canSteer = enabled;
           execution.onCanSteer?.(enabled);
         },
+        beforeAppendWrite: () => {
+          if (signal?.aborted || gracefulStopSignal?.aborted || execution.finishing || execution.turnEnded || execution.cancelSent) {
+            throw new ToolAbortError("工具执行已中止");
+          }
+          workspace.check();
+        },
+        onAppendPending: pending => subagents?.setAppendPending(pending),
+        onAppendResolved: options.onAppendResolved,
+        onSessionUpdate: readRawUpdate ? undefined : (sessionId, update) => {
+          options.onRawUpdate?.(sessionId, update);
+          for (const ended of subagents?.cancelledSessionIds() ?? []) execution.cancelChild?.(ended);
+        },
         isChildInteraction: id => Boolean(subagents?.isActive(id) && !execution.finishing),
         onParentTerminalObserved: options.onParentTerminalObserved,
         onAuthStatusUpdate: options.onAuthStatusUpdate,
         onQuotaStatusUpdate: options.onQuotaStatusUpdate,
         onSessionMetadataUpdate: options.onSessionMetadataUpdate,
-      });
+      }) : undefined;
+    execution.appendNative = v2Connection?.append;
+    const rawConnection = v2Connection ?? connectV1(transport, options, permission, form);
     connection = { agent: guardAgent(rawConnection.agent, workspace), closed: rawConnection.closed,
       close: () => rawConnection.close() };
     const { agent } = connection;
@@ -883,6 +904,8 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     execution.sessionReadSupported = asRecord(initialized._meta) && asRecord(initialized._meta.sessionRead) && initialized._meta.sessionRead.supported === true;
     execution.steeringSupported = initMeta?.steering?.supported === true &&
       (protocolVersion === 1 || isSupportedCodex(execution.agentName, execution.agentVersion));
+    execution.nativeAppendSupported = protocolVersion === 2 && Boolean(initialized.agentCapabilities?.sessionCapabilities) &&
+      supportsNativeAppend(execution.agentName, execution.agentVersion);
     if (execution.agentName === "hermes-agent") {
       execution.hermesDatabase = hermesSessionDatabase(environment, tool.args);
     }
@@ -1398,6 +1421,7 @@ export type ToolHandshakeResult = {
   authStatus?: true;
   quotaStatus?: true;
   steering?: true;
+  nativeAppend?: true;
   imagePrompt: boolean;
   auth?: AcpAuthStatus;
   quota?: AcpQuotaStatus;
@@ -1522,6 +1546,7 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
       ...(hasAuthStatus ? { authStatus: true as const } : {}),
       ...(hasQuotaStatus ? { quotaStatus: true as const } : {}),
       ...(execution.steeringSupported ? { steering: true as const } : {}),
+      ...(execution.nativeAppendSupported ? { nativeAppend: true as const } : {}),
       imagePrompt: Boolean(capabilities.promptCapabilities?.image),
       ...(auth ? { auth } : {}),
       ...(quota ? { quota } : {}),
@@ -1811,6 +1836,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
   let activeSessionId: string | undefined;
   let finishingRun = false;
   let deliveredParent = false;
+  let parentTerminalObserved = false;
   const collectForkPoints = Boolean(options.collectForkPoints || options.onForkPoints);
   const forkPoints = collectForkPoints || options.onCursor ? new SessionCursors() : undefined;
   const subagents = options.onSubagents ? new Subagents(
@@ -1843,7 +1869,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       }
       return;
     }
-    if (!deliveredParent && sessionId === activeSessionId && forkPoints) {
+    if (!deliveredParent && !parentTerminalObserved && sessionId === activeSessionId && forkPoints) {
       forkPoints.observe(update, Boolean(options.onCursor && !collectForkPoints));
       if (update.sessionUpdate === "cursor_update" && typeof update.cursorId === "string" &&
           Object.hasOwn(update, "capabilities") &&
@@ -1872,7 +1898,10 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     clientCapabilities,
     subagents,
     ...(subagents || forkPoints ? { onRawUpdate } : {}),
-    ...(subagents ? { onParentTerminalObserved: () => subagents.parentEnded() } : {}),
+    ...(subagents ? { onParentTerminalObserved: () => {
+      parentTerminalObserved = true;
+      subagents.parentEnded();
+    } } : {}),
     ...(options.onSessionInfo || options.onAvailableCommands ? {
       onSessionMetadataUpdate: (sessionId: string, update: Record<string, unknown>) => {
         if (activeSessionId === undefined) {
@@ -2117,10 +2146,18 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     const latestActivity = !v2 && (options.onActivity || options.onExecutionProgress)
       ? trackToolActivity(options.onActivitiesTruncated, options.onExecutionProgress) : undefined;
     const pendingSteers = new Set<Promise<SteerResult>>();
+    const canAppend = Boolean(execution.nativeAppendSupported && execution.appendNative && subagents && options.onParentDelivered);
     const turnHandle: ActiveTurnHandle = {
       sessionId: session.sessionId,
       steeringSupported: Boolean(execution.steeringSupported),
       codexParentNotification: isSupportedCodex(execution.agentName, execution.agentVersion),
+      ...(canAppend ? { append: (instruction: string, key: string) => {
+        if (!execution.canSteer || finishingRun || execution.finishing || execution.turnEnded ||
+            execution.cancelSent || options.signal?.aborted || options.gracefulStopSignal?.aborted) {
+          return Promise.resolve({ outcome: "rejected" } as const);
+        }
+        return execution.appendNative!(session.sessionId, instruction, key);
+      } } : {}),
       steer(steerPrompt: string, steerSignal?: AbortSignal): Promise<SteerResult> {
         if (!execution.steeringSupported) return Promise.resolve({ outcome: "promptRequired", reason: "unsupported" });
         if ((v2 && !execution.canSteer) || finishingRun || execution.finishing || execution.turnEnded || execution.cancelSent || options.signal?.aborted) {
@@ -2167,7 +2204,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       },
     };
     if (v2) {
-      execution.onCanSteer = enabled => options.onTurnHandle?.(enabled && execution.steeringSupported ? turnHandle : undefined);
+      execution.onCanSteer = enabled => options.onTurnHandle?.(enabled && (canAppend || execution.steeringSupported) ? turnHandle : undefined);
     } else options.onTurnHandle?.(turnHandle);
     const startedAt = performance.now();
     const boundaries: MessageBoundary[] = [];

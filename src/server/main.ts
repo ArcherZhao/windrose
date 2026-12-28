@@ -66,7 +66,7 @@ import { readOverviewQuery } from "./storage/workspace-queries.ts";
 import { HistoryReader } from "./task-history-reader.ts";
 import { readHistoryQuery } from "./task-history.ts";
 import { createTaskEventStreams } from "./task-event-stream.ts";
-import { acquireSteering, appendLiveSteer, buildPartsPatch, canNotifyParent, createDispatchRuntime, dispatchProgress, liveSnapshot,
+import { acquireSteering, buildPartsPatch, canNotifyParent, createDispatchRuntime, dispatchProgress, liveSnapshot,
   snapshotPartRevisions, stoppedFeedback, type LiveDispatch } from "./dispatch-runtime.ts";
 import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
@@ -935,7 +935,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         imagePrompt: result.imagePrompt, sessionFork: result.sessionFork, sessionResume: result.sessionResume,
         sessionList: result.sessionList, additionalDirectories: result.additionalDirectories,
         sessionOptions: result.sessionOptions, authStatus: result.authStatus, quotaStatus: result.quotaStatus,
-        steering: result.steering,
+        steering: result.nativeAppend,
         ...(result.authMethodList ? { authMethodList: result.authMethodList } : {}),
         ...(result.canLogout !== undefined ? { canLogout: result.canLogout } : {}),
         ...(result.authCapability ? { authCapability: result.authCapability } : {}),
@@ -956,8 +956,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
           ...(result.sessionOptions ? [{ label: "会话选项预检", value: "支持" }] : []),
           ...(result.authStatus ? [{ label: "ACP 认证状态", value: "支持" }] : []),
           ...(result.quotaStatus ? [{ label: "ACP 额度查询", value: "支持" }] : []),
-          ...(result.steering ? [{ label: "运行中纠偏", value: "支持" }] : result.protocolVersion === 2
-            ? [{ label: "运行中纠偏", value: "当前 ACP v2 未启用扩展纠偏" }] : []),
+          { label: "运行中补充", value: result.nativeAppend ? "支持" :
+            result.protocolVersion === 1 ? "ACP v1 不支持手动补充" : "当前适配器未开放原生补充" },
           { label: "图像输入", value: result.imagePrompt ? "支持" : "未声明" },
         ] },
       };
@@ -2989,6 +2989,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (prior) return reply.code(prior.status).send(prior.body);
       const current = live.get(id);
       if (!current) throw new RequestError(409, "父会话当前轮已结束");
+      if (current.appendUncertain) throw new RequestError(409, "补充指令尚未确认，当前不可通知");
       const initial = current.parentNotifications?.get(childKey);
       // An overlapping click joins the original attempt even if it is rejected
       // while waiting for the shared steer lock. Only a later click can retry.
@@ -2998,7 +2999,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         const replay = store.commandReplay(actor, key, target, payload);
         if (replay) return reply.code(replay.status).send(replay.body);
         const child = current.subagents?.find(item => item.childKey === childKey);
-        if (!child || child.generation !== generation || current.steerOutcomes?.has(key)) {
+        if (!child || child.generation !== generation) {
           throw new RequestError(409, "子 Agent 工作已变化或请求标识冲突");
         }
         const cached = current.parentNotifications?.get(childKey);
@@ -3018,6 +3019,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
         return reply.code(receipt.status).send(receipt.body);
       } finally {
         release();
+        current.revision++;
+        notifyTaskEvent(current.taskId);
       }
     });
   }
@@ -3039,118 +3042,11 @@ export function createApp(inputConfig: ServiceConfig, options: {
 
       const current = live.get(id);
       if (!current) throw new RequestError(409, "当前派发已不在执行中，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
-      if (!current.steerOutcomes?.has(requestId)) {
-        if (current.stopRequested) throw new RequestError(409, "当前执行已请求停止，禁止中途纠偏或自动续排", "ASSIGNMENT_STOPPING");
-        if (!current.turnHandle?.steeringSupported) {
-          throw new RequestError(409, "当前工具连接不支持运行中纠偏", "STEERING_UNSUPPORTED");
-        }
-      }
-
-      const release = await acquireSteering(current);
-      try {
-        const racedReplay = store.commandReplay(actor, requestId, target, normalized);
-        if (racedReplay) return reply.code(racedReplay.status).send(racedReplay.body);
-        const digest = JSON.stringify(normalized);
-        const cachedOutcome = current.steerOutcomes?.get(requestId);
-        if (cachedOutcome && cachedOutcome.digest !== digest) {
-          throw new RequestError(409, "同一幂等键不能用于不同的纠偏指令", "IDEMPOTENCY_KEY_CONFLICT");
-        }
-        let steerResult = cachedOutcome?.result;
-        let handle = current.turnHandle;
-        if (!steerResult) {
-          if (current.stopRequested) {
-            throw new RequestError(409, "当前执行已请求停止，禁止中途纠偏或自动续排", "ASSIGNMENT_STOPPING");
-          }
-          if (!handle || !handle.steeringSupported) {
-            throw new RequestError(409, "当前轮次已结束，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
-          }
-          steerResult = await handle.steer(instruction);
-          current.steerOutcomes ??= new Map();
-          if (current.steerOutcomes.size >= 64) {
-            const oldestKey = current.steerOutcomes.keys().next().value;
-            if (oldestKey !== undefined) current.steerOutcomes.delete(oldestKey);
-          }
-          current.steerOutcomes.set(requestId, { digest, result: steerResult });
-        }
-        const trackedOutcome = current.steerOutcomes?.get(requestId);
-        if (steerResult.outcome === "injected") {
-          if (trackedOutcome && !trackedOutcome.liveAppended) {
-            appendLiveSteer(current, instruction);
-            trackedOutcome.liveAppended = true;
-          }
-          const receipt = write(request, target, normalized, () => ({
-            status: 200,
-            body: { outcome: "injected", taskId: current.taskId, assignmentId: id },
-          }));
-          current.steerOutcomes?.delete(requestId);
-          return reply.code(receipt.status).send(receipt.body);
-        }
-        if (steerResult.outcome === "promptRequired") {
-          const receipt = write(request, target, normalized, () => {
-            if (current.stopRequested) {
-              throw new RequestError(409, "原执行已停止，已取消自动排队续发", "ASSIGNMENT_STOPPING");
-            }
-            // A promptRequired outcome is kept for idempotent retries even when
-            // this transaction fails. Every enqueue must recheck the original
-            // turn's workspace, rather than bind the replacement directory.
-            let steerWorkspace;
-            try {
-              if (!current.workspace) throw new ToolFailure("原执行目录上下文缺失，请重新发起任务");
-              steerWorkspace = current.workspace.captureSessionBinding();
-            } catch (error) {
-              if (!(error instanceof ToolFailure || error instanceof RequestError)) throw error;
-              throw new RequestError(409, error.message, "STEER_FAILED");
-            }
-            const task = store.writableTask(current.taskId);
-            const project = projects.requireActive(task.projectId);
-            const tool = requireTool(current.toolId);
-            const scopes = sessionScopes(project, tool);
-            const sessionId = current.session?.id ?? handle?.sessionId;
-            if (!sessionId) {
-              throw new RequestError(409, "当前轮次已结束，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
-            }
-            const queued = store.enqueue(current.taskId, tool.id, instruction, null, {
-              sessionId, resumeFromAssignmentId: null, ...scopes, steerWorkspace,
-            }, undefined, config.timeoutMs);
-            return {
-              status: 202,
-              body: {
-                outcome: "queued",
-                reason: steerResult.reason ?? "promptRequired",
-                taskId: current.taskId,
-                assignmentId: queued.assignmentId,
-                sourceAssignmentId: id,
-              },
-            };
-          });
-          current.steerOutcomes?.delete(requestId);
-          return reply.code(receipt.status).send(receipt.body);
-        }
-        if (steerResult.outcome === "failed") {
-          const receipt = write(request, target, normalized, () => ({
-            status: 409,
-            body: {
-              outcome: "failed",
-              error: steerResult.message ?? "工具未能应用该条中途纠偏",
-              errorCode: "STEER_FAILED",
-            },
-          }));
-          current.steerOutcomes?.delete(requestId);
-          return reply.code(receipt.status).send(receipt.body);
-        }
-        const receipt = write(request, target, normalized, () => ({
-          status: 503,
-          body: {
-            outcome: "unknown",
-            error: steerResult.message ?? "中途纠偏结果未知，已停止自动重发",
-            errorCode: "STEER_OUTCOME_UNKNOWN",
-          },
-        }));
-        current.steerOutcomes?.delete(requestId);
-        return reply.code(receipt.status).send(receipt.body);
-      } finally {
-        release();
-      }
+      if (closing || current.stopRequested) throw new RequestError(409, "当前执行已请求停止", "ASSIGNMENT_STOPPING");
+      if (instruction.trimStart().startsWith("/")) throw new RequestError(400, "补充指令不支持斜杠命令");
+      if (!current.submitAppend) throw new RequestError(409, "当前派发不支持补充指令");
+      const receipt = current.submitAppend(actor, requestId, target, instruction);
+      return reply.code(receipt.status).send(receipt.body);
     });
   }
 

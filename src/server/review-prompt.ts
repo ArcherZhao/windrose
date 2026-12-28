@@ -18,12 +18,16 @@ function markdownData(value: string) {
   return value.split(/\r\n|\n|\r/u).map(line => "    " + line).join("\n");
 }
 
-export function buildReviewPrompt(toolId: string, goal: string, evidence: ReviewEvidence, instruction?: string) {
+export function buildReviewPrompt(toolId: string, goal: string, evidence: ReviewEvidence, instruction?: string, hasUnreviewedFollowup = false) {
   const codex = toolId === "codex";
   const section = (tag: string, label: string, body: string) => codex
     ? `<${tag}>\n${xml(body)}\n</${tag}>`
     : `### ${label}\n\n${markdownData(body)}`;
   const target = [section("task_goal", "原始任务目标", goal)];
+  if (hasUnreviewedFollowup) {
+    target.push(section("followup_scope", "交付范围",
+      "后续工作或结果未明的补充未计入本轮交付，文件差异可能包含后续修改。"));
+  }
   if (instruction) target.push(section("review_focus", "用户指定的审稿重点", instruction));
   if (evidence.evidenceKind === "git") {
     target.push(section("git_evidence", "工作机采集的 Git 证据", [

@@ -70,7 +70,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     steers++;
     await steerResponse.promise;
-    return route.fulfill({ status: 503, json: { error: "中途纠偏结果未知", errorCode: "STEER_OUTCOME_UNKNOWN" } });
+    return route.fulfill({ json: { outcome: "unknown", taskId, assignmentId } });
   });
   await page.route("**/api/commands/*", route => route.abort());
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -108,9 +108,9 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   expect(attempts[0].body).toEqual({ decision: "allow" });
   revision++;
   await events.push(liveSnapshot());
-  const steerInput = card.getByLabel("中途纠偏内容");
+  const steerInput = card.getByLabel("补充指令内容");
   await steerInput.fill("请缩小验证范围");
-  await card.getByRole("button", { name: "发送纠偏" }).click();
+  await card.getByRole("button", { name: "发送补充" }).click();
   await card.getByRole("button", { name: "提交回复" }).click();
   try {
     await expect.poll(() => [answers.length, steers]).toEqual([1, 1]);
@@ -126,8 +126,8 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   await expect(reminder).toContainText("1 项待审批");
   await expect(firstApproval.getByRole("button", { name: "仅本次允许" })).toBeEnabled();
   await expect(steerInput).toHaveValue("请缩小验证范围");
-  await expect(card.getByRole("button", { name: "发送纠偏" })).toBeDisabled();
-  await expect(card).toContainText("纠偏结果未知");
+  await expect(card.getByRole("button", { name: "发送补充" })).toBeDisabled();
+  await expect(card).toContainText("补充结果未知");
   expect(steers).toBe(1);
   await card.getByRole("button", { name: "重试原回复" }).click();
   await expect.poll(() => answers.length).toBe(2);
@@ -136,7 +136,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
-test("纠偏仅在明确拒绝后允许重新发送，损坏成功回执保留原文待核对", async ({ page, request, workstation }) => {
+test("补充明确拒绝后可以再提交，刷新仅用原键查询回执", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "需要中途纠偏的会话");
   const otherId = await addRound(origin, request, taskId, { toolId: "alternate", instruction: "独立会话" });
@@ -144,7 +144,9 @@ test("纠偏仅在明确拒绝后允许重新发送，损坏成功回执保留�
   const assignmentId = detail.assignments[0].assignmentId;
   const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
   const attempts: { key: string; body: unknown }[] = [];
-  const rejected = "工具未能应用该条中途纠偏";
+  const rejected = "补充指令未插入，可以重新提交。";
+  const receiptKeys: string[] = [];
+  let confirmed = false;
   const startedAt = new Date().toISOString();
   await mockTaskEvents(page, taskId, () => ({
     version: detail.version,
@@ -160,15 +162,19 @@ test("纠偏仅在明确拒绝后允许重新发送，损坏成功回执保留�
   await page.route(`**/api/assignments/${assignmentId}/steer`, route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
-    if (attempts.length === 1) return route.fulfill({ status: 409, json: { error: rejected, errorCode: "STEER_FAILED" } });
-    const status = [200, 202, 409][attempts.length - 2];
-    return route.fulfill({ status, contentType: "application/json", body: '{"outcome":' });
+    if (attempts.length === 1) return route.fulfill({ json: { taskId, assignmentId, outcome: "rejected" } });
+    return route.fulfill({ status: 202, contentType: "application/json", body: '{"outcome":' });
+  });
+  await page.route("**/api/commands/*", route => {
+    expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
+    receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
+    return route.fulfill({ json: { taskId, assignmentId, outcome: confirmed ? "accepted" : "pending" } });
   });
   await page.goto(`${origin}/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
   const reminder = page.getByLabel("待审批提醒");
-  const field = card.getByLabel("中途纠偏内容");
-  const send = card.getByRole("button", { name: "发送纠偏" });
+  const field = card.getByLabel("补充指令内容");
+  const send = card.getByRole("button", { name: "发送补充" });
   await field.fill("先明确失败");
   await send.click();
   await expect(card).toContainText(rejected);
@@ -176,28 +182,26 @@ test("纠偏仅在明确拒绝后允许重新发送，损坏成功回执保留�
   await expect(send).toBeEnabled();
   await expect(reminder).toHaveCount(0);
 
-  for (const [index, status] of [200, 202, 409].entries()) {
-    const instruction = `核对 HTTP ${status} 的未完整回执`;
-    await field.fill(instruction);
-    await send.click();
-    await expect(reminder).toContainText("1 项待核对");
-    await expect(field).toHaveValue(instruction);
-    await expect(send).toBeDisabled();
-    await page.locator(`#collaboration-node-${otherId}`).click();
-    await expect(card).toHaveCount(0);
-    await expect(reminder).toContainText("1 项待核对");
-    await page.locator(`#collaboration-node-${assignmentId}`).click();
-    await expect(field).toHaveValue(instruction);
-    await expect(send).toBeDisabled();
-    await expect(card).toContainText("纠偏结果未知");
-    expect(attempts).toHaveLength(index + 2);
-    expect(attempts.at(-1)?.body).toEqual({ instruction });
-    await card.getByRole("button", { name: "结束本次核对" }).click();
-    await expect(reminder).toHaveCount(0);
-    await expect(field).toBeEnabled();
-    await expect(field).toHaveValue("");
-  }
-  expect(new Set(attempts.map(item => item.key)).size).toBe(4);
+  await field.fill("核对原回执");
+  await send.click();
+  await expect(card).toContainText("正在确认补充结果");
+  await expect.poll(() => receiptKeys.length).toBeGreaterThan(0);
+  await expect(send).toBeDisabled();
+  const key = attempts[1].key;
+  const storage = () => page.evaluate(() => Object.entries(sessionStorage).filter(([slot]) => slot.startsWith("windrose.append.")));
+  await expect.poll(async () => (await storage()).map(([, saved]) => saved)).toEqual([key]);
+
+  const queryCount = receiptKeys.length;
+  await page.reload();
+  await expect(card).toContainText("正在确认补充结果");
+  await expect(field).toHaveValue("");
+  await expect.poll(() => receiptKeys.length).toBeGreaterThan(queryCount);
+  confirmed = true;
+  await expect(card).toContainText("已加入会话，可能在下一轮处理。");
+  await expect.poll(storage).toEqual([]);
+  expect(new Set(receiptKeys)).toEqual(new Set([key]));
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1].body).toEqual({ instruction: "核对原回执" });
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 

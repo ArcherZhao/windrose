@@ -23,12 +23,12 @@ function fixture(t: { after(fn: () => void): void }, hooks: Partial<V2Hooks> = {
     params: { sessionId: "s", update } });
   const state = (state: string, stopReason?: string, background?: unknown) =>
     update({ sessionUpdate: "state_update", state, ...(stopReason ? { stopReason } : {}), ...(background ? { background } : {}) });
-  const start = async () => {
+  const start = async (tool = "@agentclientprotocol/codex-acp", version = "2.18.0") => {
     const request = connection.agent.request("initialize", { protocolVersion: 1 });
     const message = await next();
     assert.equal(message.method, "initialize");
     assert.equal((message.params as Record<string, unknown>).protocolVersion, 2);
-    await reply(message.id, { protocolVersion: 2, info: { name: "@agentclientprotocol/codex-acp", version: "2.18.0" }, capabilities: { session: {} } });
+    await reply(message.id, { protocolVersion: 2, info: { name: tool, version }, capabilities: { session: {} } });
     return request;
   };
   const resume = async () => {
@@ -37,7 +37,7 @@ function fixture(t: { after(fn: () => void): void }, hooks: Partial<V2Hooks> = {
     return { request, message };
   };
   const echo = (messageId = "user") => update({ sessionUpdate: "user_message_chunk", messageId, content: { type: "text", text: "test" } });
-  return { ...connection, start, resume, next, nextResult, send, reply, update, state, echo };
+  return { ...connection, start, resume, next, nextResult, send, reply, update, state, echo, endInput: () => writer.close() };
 }
 
 test("v2 duplicate old idle does not settle prompt, accepts response after real terminal", async t => {
@@ -634,4 +634,253 @@ test("v2 空选项与审批 patch 终态均不进入人工交互", async t => {
   assert.equal((await pending).stopReason, "end_turn");
   assert.deepEqual([empty, ended], Array.from({ length: 2 }, () => ({ outcome: { outcome: "cancelled" } })));
   assert.equal(approvals, 0);
+});
+
+
+test("v2 原生追加独立等待跨轮回显，主指令和补充回执不串线", async t => {
+  const pending: boolean[] = [];
+  const attributed: [string, boolean][] = [];
+  const accepted: string[] = [];
+  const ready = Promise.withResolvers<void>();
+  const f = fixture(t, {
+    onAppendPending: value => pending.push(value),
+    onAppendResolved: (key, value) => attributed.push([key, value]),
+    onCanSteer: value => { if (value) ready.resolve(); },
+    onParentTerminalObserved() {},
+    onPromptAccepted: value => { accepted.push(value); },
+  });
+  await f.start();
+  using session = f.agent.attachSession({ sessionId: "s" });
+  const main = session.prompt([{ type: "text", text: "A" }]);
+  const a = await f.next();
+  await f.reply(a.id, { messageId: "a" });
+  await f.echo("a");
+  await f.state("running");
+  await ready.promise;
+  const extra = f.append("s", "B", "append-b");
+  const b = await f.next();
+  assert.equal(b.method, "session/prompt");
+  assert.deepEqual(b.params, { sessionId: "s", prompt: [{ type: "text", text: "B" }], idempotencyKey: "append-b" });
+  assert.deepEqual(await f.append("s", "重复", "other"), { outcome: "rejected" });
+  assert.deepEqual(await f.agent.request("_session/steering", { sessionId: "s", prompt: [{ type: "text", text: "通知" }] }),
+    { outcome: "failed", message: "当前轮次不接受纠偏" });
+  await f.state("idle", "end_turn");
+  assert.equal((await main).stopReason, "end_turn");
+  assert.deepEqual(pending, [true]);
+  await f.echo("b");
+  await f.state("running");
+  await f.echo("b");
+  await f.state("idle", "end_turn");
+  assert.deepEqual(pending, [true]);
+  await f.reply(b.id, { messageId: "b" });
+  assert.deepEqual(await extra, { outcome: "accepted" });
+  assert.deepEqual(accepted, ["a"]);
+  assert.deepEqual(pending, [true, false]);
+  assert.deepEqual(attributed, [["append-b", true]]);
+  assert.equal((await session.nextUpdate()).kind, "stop");
+});
+
+test("v2 原生追加先确认插入时保持占用，断连后立即结算未归属", async t => {
+  const pending: boolean[] = [];
+  const attributed: boolean[] = [];
+  const ready = Promise.withResolvers<void>();
+  const f = fixture(t, {
+    onAppendPending: value => pending.push(value),
+    onAppendResolved: (_key, value) => attributed.push(value),
+    onCanSteer: value => { if (value) ready.resolve(); },
+  });
+  await f.start();
+  using session = f.agent.attachSession({ sessionId: "s" });
+  const main = session.prompt([{ type: "text", text: "A" }]);
+  const a = await f.next();
+  await f.reply(a.id, { messageId: "a" });
+  await f.echo("a");
+  await f.state("running");
+  await ready.promise;
+  const extra = f.append("s", "B", "append-b");
+  const b = await f.next();
+  await f.reply(b.id, { messageId: "b" });
+  assert.deepEqual(await extra, { outcome: "accepted" });
+  assert.deepEqual(pending, [true]);
+  await f.state("idle", "end_turn");
+  assert.equal((await main).stopReason, "end_turn");
+  f.close();
+  assert.deepEqual(pending, [true, false]);
+  assert.deepEqual(attributed, [false]);
+});
+
+for (const [name, version, code, data, outcome] of [
+  ["@agentclientprotocol/codex-acp", "2.18.0", -32603, undefined, "unknown"],
+  ["@agentclientprotocol/claude-agent-acp", "0.119.2", -32603, { lifecycle: "discarded" }, "rejected"],
+  ["@agentclientprotocol/claude-agent-acp", "0.119.2", -32603, { lifecycle: "refused" }, "rejected"],
+  ["@agentclientprotocol/claude-agent-acp", "0.119.2", -32800, undefined, "unknown"],
+] as const) {
+  test(`v2 原生追加按终结响应和结构化证据分类 ${name.split("/")[1]} ${code} ${data?.lifecycle ?? "-"} ${outcome}`, async t => {
+    const pending: boolean[] = [];
+    const ready = Promise.withResolvers<void>();
+    let canSteer = false;
+    const f = fixture(t, {
+      onAppendPending: value => pending.push(value),
+      onCanSteer: value => { canSteer = value; if (value) ready.resolve(); },
+      onPromptRejected() { assert.fail("补充失败不可当作主指令被拒绝"); },
+    });
+    await f.start(name, version);
+    using session = f.agent.attachSession({ sessionId: "s" });
+    const main = session.prompt([{ type: "text", text: "A" }]);
+    const a = await f.next();
+    await f.reply(a.id, { messageId: "a" });
+    await f.echo("a");
+    await f.state("running");
+    await ready.promise;
+    const extra = f.append("s", "B", "append-b");
+    const b = await f.next();
+    await f.send({ jsonrpc: "2.0", id: b.id, error: { code, message: "same error", data } });
+    assert.deepEqual(await extra, { outcome });
+    assert.deepEqual(pending, [true, false]);
+    assert.equal(canSteer, outcome === "rejected");
+    if (outcome === "rejected") {
+      const retry = f.append("s", "B after confirmed rejection", "retry-b");
+      const retryWire = await f.next();
+      assert.notEqual(retryWire.id, b.id);
+      assert.equal((retryWire.params as Record<string, unknown>).idempotencyKey, "retry-b");
+      await f.echo("retry");
+      await f.reply(retryWire.id, { messageId: "retry" });
+      assert.deepEqual(await retry, { outcome: "accepted" });
+    }
+    await f.state("idle", "end_turn");
+    assert.equal((await main).stopReason, "end_turn");
+  });
+}
+
+for (const [label, fields] of [
+  ["缺少消息 ID", { result: {} }],
+  ["消息 ID 类型错误", { result: { messageId: 42 } }],
+  ["消息 ID 为空", { result: { messageId: "" } }],
+  ["响应缺少结果和错误", {}],
+] as const) {
+  test(`v2 原生追加收到异常回执后立即解除等待：${label}`, { timeout: 1000 }, async t => {
+    const pending: boolean[] = [];
+    const resolved: [string, boolean][] = [];
+    const ready = Promise.withResolvers<void>();
+    const f = fixture(t, {
+      onAppendPending: value => pending.push(value),
+      onAppendResolved: (key, attributed) => resolved.push([key, attributed]),
+      onCanSteer: value => { if (value) ready.resolve(); },
+      onPromptRejected() { assert.fail("补充失败不可当作主指令被拒绝"); },
+    });
+    await f.start();
+    using session = f.agent.attachSession({ sessionId: "s" });
+    const main = session.prompt([{ type: "text", text: "A" }]);
+    const a = await f.next();
+    await f.reply(a.id, { messageId: "a" });
+    await f.echo("a");
+    await f.state("running");
+    await ready.promise;
+    const extra = f.append("s", "B", "append-b");
+    const b = await f.next();
+    await f.state("idle", "end_turn");
+    assert.equal((await main).stopReason, "end_turn");
+    assert.deepEqual(pending, [true]);
+    await f.send({ jsonrpc: "2.0", id: b.id, ...fields } as acp.AnyMessage);
+    assert.deepEqual(await extra, { outcome: "unknown" });
+    assert.deepEqual(pending, [true, false]);
+    assert.deepEqual(resolved, [["append-b", false]]);
+  });
+}
+
+test("v2 原生追加未收到回执时保留占用，传输结束后结算未知", async t => {
+  const pending: boolean[] = [];
+  const ready = Promise.withResolvers<void>();
+  const f = fixture(t, {
+    onAppendPending: value => pending.push(value),
+    onCanSteer: value => { if (value) ready.resolve(); },
+  });
+  await f.start();
+  using session = f.agent.attachSession({ sessionId: "s" });
+  const main = session.prompt([{ type: "text", text: "A" }]);
+  const a = await f.next();
+  await f.reply(a.id, { messageId: "a" });
+  await f.echo("a");
+  await f.state("running");
+  await ready.promise;
+  const extra = f.append("s", "B", "append-b");
+  await f.next();
+  await f.state("idle", "end_turn");
+  assert.equal((await main).stopReason, "end_turn");
+  assert.deepEqual(pending, [true]);
+  await f.endInput();
+  assert.deepEqual(await extra, { outcome: "unknown" });
+  assert.deepEqual(pending, [true, false]);
+});
+
+test("v2 原生追加写出前目录检查失败，保持主轮连接", async t => {
+  const ready = Promise.withResolvers<void>();
+  const f = fixture(t, {
+    onCanSteer: value => { if (value) ready.resolve(); },
+    beforeAppendWrite() { throw Error("workspace changed"); },
+  });
+  await f.start();
+  using session = f.agent.attachSession({ sessionId: "s" });
+  const main = session.prompt([{ type: "text", text: "A" }]);
+  const a = await f.next();
+  await f.reply(a.id, { messageId: "a" });
+  await f.echo("a");
+  await f.state("running");
+  await ready.promise;
+  const extra = f.append("s", "B", "append-b");
+  const sent = await Promise.race([f.next(), extra.then(() => undefined)]);
+  assert.equal(sent, undefined);
+  assert.deepEqual(await extra, { outcome: "rejected" });
+  await f.state("idle", "end_turn");
+  assert.equal((await main).stopReason, "end_turn");
+});
+
+test("v2 在途追加可在子任务审批中结算，审批结束前禁止新追加", { timeout: 3000 }, async t => {
+  const ready = Promise.withResolvers<void>();
+  const requested = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const child = { sessionUpdate: "subagent_update", sessionId: "child", capabilities: { cancel: {} },
+    state: { state: "running", background: [{ type: "terminal", terminalId: "t" }] } };
+  const events: unknown[] = [];
+  const f = fixture(t, {
+    onCanSteer: enabled => { if (enabled) ready.resolve(); },
+    onSessionUpdate: (id, update) => {
+      if (id === "s" && update.sessionUpdate === "subagent_update") events.push(update);
+    },
+    isChildInteraction: id => id === "child",
+    onPermission: async () => {
+      requested.resolve();
+      await release.promise;
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    },
+  });
+  await f.start();
+  using session = f.agent.attachSession({ sessionId: "s" });
+  const main = session.prompt([{ type: "text", text: "A" }]);
+  await f.reply((await f.next()).id, { messageId: "a" });
+  await f.echo("a");
+  await f.state("running");
+  await ready.promise;
+  const inflight = f.append("s", "B", "before-approval");
+  const b = await f.next();
+  await f.update(child);
+  await f.send({ jsonrpc: "2.0", id: 55, method: "session/request_permission",
+    params: { sessionId: "child", title: "request", subject: { type: "tool_call", toolCall: {
+      toolCallId: "call", rawInput: { command: "ls", cwd: "/tmp" }, kind: "execute", status: "pending" } },
+      options: [{ name: "allow", optionId: "allow_once", kind: "allow_once" }] } });
+  await requested.promise;
+  assert.deepEqual(events, [child]);
+  await f.echo("b");
+  await f.reply(b.id, { messageId: "b" });
+  assert.deepEqual(await inflight, { outcome: "accepted" });
+  assert.deepEqual(await f.append("s", "B", "busy"), { outcome: "rejected" });
+  release.resolve();
+  assert.deepEqual(await f.nextResult(), { outcome: { outcome: "selected", optionId: "allow_once" } });
+  const extra = f.append("s", "B", "after-approval");
+  const c = await f.next();
+  await f.echo("c");
+  await f.reply(c.id, { messageId: "c" });
+  assert.deepEqual(await extra, { outcome: "accepted" });
+  await f.state("idle", "end_turn");
+  assert.equal((await main).stopReason, "end_turn");
 });

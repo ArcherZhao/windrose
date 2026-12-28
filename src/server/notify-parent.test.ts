@@ -98,6 +98,9 @@ for (const version of [1, 2] as const) {
       messages.push(text); started.resolve(); await gate.promise;
       return { outcome: "injected" };
     });
+    if (version === 1) {
+      assert.equal((await s.post(s.root + "/steer", { instruction: "v1 手动补充" }, "manual-v1")).status, 409);
+    }
     assert.equal((await s.notify("early")).status, 409);
     s.opts.onSubagents!([s.confirmed]);
     assert.equal((await s.notify("not-my-cancel")).status, 409);
@@ -161,30 +164,35 @@ test("明确未注入允许手动再试，promptRequired 不排队，失联后�
   assert.equal((await s.finish()).processFeedback.subagents[0].parentNotification, "unknown");
 });
 
-test("普通纠偏与通知串行，排到通知时子已换轮或父已结束则拒绝", async t => {
+test("v2 补充与通知双向互斥，拒绝排队到下一轮", async t => {
+  const gate = Promise.withResolvers<void>();
+  const notify = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let calls = 0;
-  const s = await fixture(t, 1, async () => {
-    calls++;
+  const s = await fixture(t, 2, async () => {
     started.resolve();
-    await release.promise;
-    return {outcome:"injected"};
+    await notify.promise;
+    return { outcome: "injected" };
   });
+  t.after(() => { gate.resolve(); notify.resolve(); });
   await s.cancel();
   s.opts.onSubagents!([s.confirmed]);
-  const ordinary = s.post(s.root + "/steer", {instruction:"normal"}, "normal");
+  s.opts.onTurnHandle!({ ...s.handle, async append(_, key) {
+    await gate.promise;
+    s.opts.onAppendResolved?.(key, true);
+    return { outcome: "accepted" };
+  } });
+  const append = (key: string) => s.post(s.root + "/steer", {instruction:"normal"}, key);
+  assert.equal((await append("normal")).status, 202);
+  assert.equal((await s.notify("busy")).status, 409);
+  assert.equal((await s.status()).canNotifyParent, undefined);
+  gate.resolve();
+  const notification = s.notify("send");
   await started.promise;
-  const notification = s.notify("queued");
-  await delay(30);
-  s.opts.onSubagents!([{...s.child, generation:2}]);
-  release.resolve();
-  assert.equal((await ordinary).status, 200);
-  assert.equal((await notification).status, 409);
-  s.opts.onSubagents!([s.confirmed]);
+  assert.equal((await append("concurrent")).status, 409);
+  notify.resolve();
+  assert.equal((await notification).status, 200);
   s.opts.onPromptTerminal!("end_turn");
-  assert.equal((await s.notify("after-parent")).status, 409);
-  assert.equal(calls, 1);
+  assert.equal((await append("after-parent")).status, 409);
   await s.finish();
 });
 
