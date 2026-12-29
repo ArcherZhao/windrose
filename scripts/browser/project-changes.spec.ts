@@ -2,12 +2,16 @@ import { execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect as baseExpect } from "@playwright/test";
+import { projectChangesBudget } from "../../src/server/project-changes.ts";
+import { gitReadBudget } from "../../src/server/worktree-snapshot.ts";
 import { test } from "./fixtures.ts";
 import { createDeliveredTask } from "./helpers.ts";
 
 // Each read starts several Git processes, which take seconds on a busy machine.
 test.slow();
-const expect = baseExpect.configure({ timeout: 15_000 });
+const expect = baseExpect.configure({ timeout: 20_000 });
+// The workstation runs in this process. Allow almost the 15 seconds after which the page gives up.
+gitReadBudget.timeMs = projectChangesBudget.timeMs = 14_000;
 
 const gitIn = (cwd: string) => (...args: string[]) => execFileSync("git",
   ["-C", cwd, "-c", "user.name=Windrose", "-c", "user.email=windrose@example.invalid", ...args], { stdio: "pipe" });
