@@ -6,7 +6,7 @@ import { expect } from "@playwright/test";
 import { createApp, type ServiceConfig } from "../../src/server/main.ts";
 import { Store } from "../../src/server/store.ts";
 import { test } from "./fixtures.ts";
-import { isBoundRequest } from "./helpers.ts";
+import { input, isBoundRequest } from "./helpers.ts";
 
 const mainAnswer = "纯文本主答复";
 const latestAnswer = "追加产生的最新回复";
@@ -125,11 +125,11 @@ historyTest("跨轮追加修改文件与超长回复刷新后可核对和审稿"
   const { taskId, assignmentId } = await created.json();
   await page.goto(origin + `/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
-  await card.getByLabel("补充指令内容").fill("修改文件并回复处理结果");
-  await card.getByRole("button", { name: "发送补充" }).click();
+  await input(page).fill("修改文件并回复处理结果");
+  await page.getByRole("button", { name: "发送补充" }).click();
   const review = card.getByRole("button", { name: "审稿", exact: true });
   await expect(card.getByText(latestAnswer, { exact: false })).toBeVisible();
-  await expect(card.getByRole("button", { name: "发送补充" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "发送补充" })).toHaveCount(0);
   const duringFollowup = await request.post(origin + "/api/assignments/" + assignmentId + "/steer", {
     headers: { "Idempotency-Key": "late-append" }, data: { instruction: "不应开启下一轮" },
   });
@@ -165,9 +165,9 @@ historyTest("明确未插入后刷新，纯文本交付没有残留的过程或�
   const { taskId, assignmentId } = await created.json();
   await page.goto(origin + `/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
-  await card.getByLabel("补充指令内容").fill("丢弃此补充");
-  await card.getByRole("button", { name: "发送补充" }).click();
-  await expect(card.getByText("补充指令未插入，可以重新提交。", { exact: true })).toBeVisible();
+  await input(page).fill("丢弃此补充");
+  await page.getByRole("button", { name: "发送补充" }).click();
+  await expect(page.getByText("补充指令未插入，可以重新提交。", { exact: true })).toBeVisible();
   await expect(card.getByRole("button", { name: "审稿", exact: true })).toBeEnabled({ timeout: 12000 });
   await page.reload();
   await expect(card.getByText(mainAnswer, { exact: true })).toBeVisible();

@@ -329,8 +329,6 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           running={executionActive} api={api} onUpdate={onApprovalUpdate} />
         <SubagentTree store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} api={api} workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />
-        <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
-          running={showLive} settled={!executionActive} api={api} onUpdate={onApprovalUpdate} />
         {item.externalHandoff && <details className="handoff-history"><summary>跨机交接来源 · {item.externalHandoff.source.label}</summary>
           <pre className="handoff-text">{formatExternalHandoffPrompt("", item.externalHandoff)}</pre>
           <button type="button" className="quiet" onClick={() => onOpenExternalSource?.(item.externalHandoff.source)}>打开原任务</button>
@@ -341,6 +339,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         {item.review ? <details className="review-original" id={`review-body-${item.assignmentId}`} open={reviewOpen}>
           <summary>审稿原文</summary>{messages}
         </details> : messages}
+        <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+          settled={!executionActive} api={api} onUpdate={onApprovalUpdate} />
         <FollowupWork store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} background={item.processFeedback?.background} api={api}
           workstationUuid={workstationUuid} onUpdate={onApprovalUpdate} />

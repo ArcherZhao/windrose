@@ -810,6 +810,18 @@ export function DispatchElicitation({ store, taskId, assignmentId, running, api,
 
 }
 
+// Why a running turn that takes supplements cannot take one right now.
+export function steerPause(feedback, steer) {
+  if (steer.sending) return "正在确认上一条补充";
+  if (steer.operation.value.unknown) return "上一条补充结果未知，请先查看会话";
+  if (!feedback || feedback.stale) return "实时连接已中断，暂不能补充";
+  if (feedback.stopRequested) return "本轮正在停止，不能补充";
+  if (steer.peerBusy) return "正在通知父会话，暂不能补充";
+  if (feedbackRequests(feedback, "approval").length || feedback.approvalPending) return "等待审批，暂不能补充";
+  if (feedbackRequests(feedback, "elicitation").length) return "等待回答提问，暂不能补充";
+  return "当前暂不能补充";
+}
+
 const appendOutcomes = {
   accepted: { tone: "status", message: "已加入会话，可能在下一轮处理。" },
   rejected: { tone: "alert", message: "补充指令未插入，可以重新提交。" },
@@ -821,20 +833,49 @@ function appendReceiptOutcome(result, taskId, assignmentId) {
       (result.outcome === "pending" || Object.hasOwn(appendOutcomes, result.outcome))) return result.outcome;
 }
 
-export function DispatchSteer({ store, taskId, assignmentId, running, settled, api, onUpdate }) {
-  const live = useDispatchFeedback(store, taskId, assignmentId);
+// Requests stay outside the hooks: the React compiler skips functions with branches inside try/catch.
+async function postSteer(api, headers, taskId, assignmentId, instruction, key) {
+  try {
+    const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
+      method: "POST", headers: { ...headers, "Content-Type": "application/json", "Idempotency-Key": key },
+      body: JSON.stringify({ instruction }), signal: AbortSignal.timeout(20000),
+    });
+    return { outcome: appendReceiptOutcome(receipt, taskId, assignmentId), message: receipt?.message };
+  } catch (error) {
+    return controlRejected(error) ? { outcome: "rejected", message: error.message } : {};
+  }
+}
+
+async function readSteerReceipt(api, headers, taskId, assignmentId, key, signal) {
+  try {
+    const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, {
+      headers, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    });
+    return { outcome: appendReceiptOutcome(receipt, taskId, assignmentId), message: receipt?.message };
+  } catch {
+    return {};
+  }
+}
+
+// Everything that can open or close the steer entry of one turn.
+function subscribeSteerAllowed(store, assignmentId, listener) {
+  const unsubscribe = [store.subscribe(assignmentId, listener), store.subscribeOperationScope(listener), store.subscribeControl(listener)];
+  return () => { for (const stop of unsubscribe) stop(); };
+}
+
+// The composer sends a steer and the turn card follows its receipt; both share this one operation.
+export function useSteer(store, taskId, assignmentId, api, onUpdate) {
   const info = { taskId, assignmentId, kind: "steer" };
   const operation = useOperation(store, info, { text: "", phase: "ready", statusMessage: "", statusTone: "status" });
   const peerBusy = useSyncExternalStore(store.subscribeControl, () => store.controlBusy(info));
-  const { text = "", phase, attempt, statusMessage, statusTone = "status", unknown, storageUnavailable } = operation.value;
-  const checking = phase === "checking";
-  const sending = phase === "sending" || checking;
-  const canSteer = Boolean(running && operation.allowed());
-  const active = store.operationsActive();
+  // Read through a subscription: a plain call during render would be cached by the compiler.
+  const permitted = useSyncExternalStore(listener => subscribeSteerAllowed(store, assignmentId, listener),
+    () => Boolean(store.operationAllowed(info)));
+  const { phase, unknown } = operation.value;
 
   function finish(key, outcome, message) {
     const { tone, message: defaultMessage } = appendOutcomes[outcome];
-    if (operation.update({ phase: "ready", attempt: undefined, unknown: outcome === "unknown",
+    if (operation.update({ phase: "ready", attempt: undefined, unknown: outcome === "unknown", rejected: outcome === "rejected",
       ...(outcome === "accepted" ? { text: "" } : {}), storageUnavailable: false,
       statusTone: tone, statusMessage: message || defaultMessage }, key)) {
       store.forgetAppendReceipt(info, key);
@@ -842,25 +883,40 @@ export function DispatchSteer({ store, taskId, assignmentId, running, settled, a
     }
   }
 
+  // Returns whether the instruction was taken over; its outcome arrives through the operation.
+  function send(instruction, draftKey) {
+    const current = operation.get();
+    if (!instruction || current.attempt || current.unknown || !operation.allowed()) return false;
+    const key = crypto.randomUUID();
+    if (!operation.update({ text: instruction, draftKey, attempt: key, phase: "sending", rejected: false, statusMessage: "", statusTone: "status" })) return false;
+    if (!store.saveAppendReceipt(info, key)) operation.update({ storageUnavailable: true }, key);
+    void post(instruction, key);
+    return true;
+  }
+
+  async function post(instruction, key) {
+    const { outcome, message } = await postSteer(api, store.operationHeaders(), taskId, assignmentId, instruction, key);
+    if (outcome && outcome !== "pending") finish(key, outcome, message);
+    else operation.update({ phase: "checking", unknown: outcome === undefined }, key);
+  }
+
+  const sending = phase === "sending" || phase === "checking";
+  return { operation, finish, send, sending, peerBusy, allowed: !sending && !unknown && permitted };
+}
+
+export function DispatchSteer({ store, taskId, assignmentId, settled, api, onUpdate }) {
+  const { operation, finish, sending } = useSteer(store, taskId, assignmentId, api, onUpdate);
+  const { text, phase, attempt, statusMessage, statusTone = "status", unknown, storageUnavailable } = operation.value;
+  const checking = phase === "checking";
+  const active = useSyncExternalStore(store.subscribeOperationScope, store.operationsActive);
+
   const checkReceipt = useEffectEvent(async (key, signal) => {
-    try {
-      const receipt = await api(`/api/commands/${encodeURIComponent(key)}`, {
-        headers: store.operationHeaders(), signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
-      });
-      if (signal.aborted) return;
-      const outcome = appendReceiptOutcome(receipt, taskId, assignmentId);
-      if (outcome === "pending" && !settled) {
-        if (operation.get().unknown) operation.update({ unknown: false }, key);
-        return;
-      }
-      if (outcome && outcome !== "pending") {
-        finish(key, outcome, receipt.message);
-        return;
-      }
-    } catch {
-      if (signal.aborted) return;
-    }
-    if (settled) finish(key, "unknown");
+    const { outcome, message } = await readSteerReceipt(api, store.operationHeaders(), taskId, assignmentId, key, signal);
+    if (signal.aborted) return;
+    if (outcome === "pending" && !settled) {
+      if (operation.get().unknown) operation.update({ unknown: false }, key);
+    } else if (outcome && outcome !== "pending") finish(key, outcome, message);
+    else if (settled) finish(key, "unknown");
     else operation.update({ unknown: true }, key);
   });
 
@@ -876,55 +932,15 @@ export function DispatchSteer({ store, taskId, assignmentId, running, settled, a
     return () => { controller.abort(); clearTimeout(timer); };
   }, [active, attempt, checking, settled, operation.key]);
 
-  if (!running && !sending && !statusMessage && !text) return null;
-  if (!canSteer && !(peerBusy && live?.acpVersion === 2) && !sending && !statusMessage && !text) return null;
-
-  async function sendSteer(event) {
-    event.preventDefault();
-    const current = operation.get();
-    const instruction = current.text?.trim();
-    if (!instruction || current.attempt || current.unknown || !operation.allowed()) return;
-    const key = crypto.randomUUID();
-    if (!operation.update({ attempt: key, phase: "sending", statusMessage: "", statusTone: "status" })) return;
-    if (!store.saveAppendReceipt(info, key)) operation.update({ storageUnavailable: true }, key);
-    try {
-      const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
-        method: "POST", headers: { ...store.operationHeaders(), "Content-Type": "application/json", "Idempotency-Key": key },
-        body: JSON.stringify({ instruction }), signal: AbortSignal.timeout(20000),
-      });
-      const outcome = appendReceiptOutcome(receipt, taskId, assignmentId);
-      if (outcome && outcome !== "pending") finish(key, outcome, receipt.message);
-      else operation.update({ phase: "checking", unknown: outcome === undefined }, key);
-    } catch (error) {
-      if (controlRejected(error)) finish(key, "rejected", error.message);
-      else operation.update({ phase: "checking", unknown: true }, key);
-    }
-  }
-
   const status = sending ? "正在确认补充结果…" : statusMessage;
-  const dismiss = unknown && settled && !sending && <button type="button" className="quiet"
-    onClick={() => operation.update({ unknown: false, text: "", statusMessage: "" })}>结束本次核对</button>;
-  const feedback = <>
+  if (!status && !text) return null;
+  return <div className="dispatch-steer" aria-label="补充结果" role="group" id={`feedback-check-${assignmentId}`} tabIndex={-1}>
+    {text && <p className="dispatch-steer-text">{text}</p>}
     {status && <p className="muted" role={sending ? "status" : statusTone}>{status}</p>}
     {storageUnavailable && sending && <p className="muted">刷新后无法继续查询本次回执。</p>}
-    {dismiss}
-  </>;
-  if (!canSteer && (!running || !peerBusy && !sending && !unknown)) {
-    if (!status && !text) return null;
-    return <div className="dispatch-steer" aria-label="补充结果" id={`feedback-check-${assignmentId}`} tabIndex={-1}>
-      {feedback}
-      {text && <p className="muted">{text}</p>}
-    </div>;
-  }
-
-  return <form className="dispatch-steer" aria-label="补充指令" onSubmit={event => void sendSteer(event)} id={`feedback-check-${assignmentId}`} tabIndex={-1}>
-    <input type="text" value={text} disabled={!canSteer || sending || unknown} placeholder="补充指令可能在下一轮处理"
-      aria-label="补充指令内容" onChange={event => operation.update({ text: event.target.value })} />
-    <button type="submit" className="quiet" disabled={!canSteer || sending || unknown || !text.trim()}>
-      发送补充
-    </button>
-    {feedback}
-  </form>;
+    {unknown && settled && !sending && <button type="button" className="quiet"
+      onClick={() => operation.update({ unknown: false, text: "", statusMessage: "" })}>结束本次核对</button>}
+  </div>;
 }
 
 const failureStageLabels = {

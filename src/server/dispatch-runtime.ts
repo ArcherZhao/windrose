@@ -96,6 +96,8 @@ export type LiveDispatch = {
   turnHandle?: ActiveTurnHandle;
   steerInFlight?: Promise<unknown>;
   appendUncertain?: true;
+  // Set once this turn has accepted supplements, so a pause is told apart from a tool that never does.
+  appendSupported?: true;
   submitAppend?: (actor: string, requestId: string, target: string, instruction: string) => ReturnType<Store["beginAppend"]>;
   approvals?: Map<string, Interaction<ReturnType<typeof createDispatchApproval>>>;
   elicitations?: Map<string, Interaction<ReturnType<typeof createDispatchElicitation>>>;
@@ -748,6 +750,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, includeA
     ...(telemetry ? { telemetry } : {}),
     ...(stopRequested ? { stopRequested } : {}),
     ...(canSteer ? { canSteer: true } : {}),
+    ...(current.appendSupported && !current.parentEnded ? { steerSupported: true } : {}),
     ...(acpVersion ? { acpVersion } : {}),
     ...(promptStatus ? { promptStatus } : {}),
     ...(promptAcceptedAt ? { promptAcceptedAt } : {}),
@@ -1351,6 +1354,11 @@ export function createDispatchRuntime({
           append.attributed = attributed;
           if (append.accepted) updateAppend();
         },
+        onAppendSupported: !reviewing ? () => {
+          if (!accepting) return;
+          current.appendSupported = true;
+          reportChange();
+        } : undefined,
         onTurnHandle: !reviewing ? handle => {
           if (!accepting) {
             current.turnHandle = undefined;

@@ -597,6 +597,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const graphVisible = useCollaborationVisible(projection, feedbackStore, taskId);
   const { selectedId, main: mainRef, rail: railRef } = reading;
   const readingEntries = projection.entriesFor(selectedId);
+  // The turn still running in the session being read; the composer can add instructions to it.
+  const runningEntry = readingEntries.findLast(({ item }) => !item.review && !item.result && liveStates.has(item.state));
   const readingGroup = projection.groupFor(selectedId)?.key;
   // Opening the drawer records the reading position, which needs the lazily loaded conversation.
   const panelReady = Boolean(workstationContent && task);
@@ -2162,6 +2164,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         resumeAssignment={id => chooseSource({ assignmentId: id })}
         onExistingSessionTarget={updateExistingSessionTarget}
         recentChanged={recentChanged} waitingForRecent={waitingForRecent}
+        runningEntry={runningEntry} onSteerUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
         removeHandoff={removeHandoff} chooseHandoffTool={chooseHandoffTool}
         handoffToolId={taskRecovery ? taskRecovery.handoffToolId : transientSource?.handoffToolId}
         continueRecent={() => {

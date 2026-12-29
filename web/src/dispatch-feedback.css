@@ -11,3 +11,15 @@
 
 /* Work the root session did after delivery reads like the answer body. */
 .followup-work { margin-block: 12px; }
+
+/* A supplement in flight reads like the user's own message. */
+.dispatch-steer { display: grid; justify-items: end; gap: 4px; }
+.dispatch-steer-text {
+  max-inline-size: min(82%, 610px);
+  margin: 0;
+  padding: 8px 12px;
+  background: var(--raised);
+  border-radius: var(--radius-xl) var(--radius-xl) var(--radius-xs) var(--radius-xl);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
