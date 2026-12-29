@@ -129,6 +129,21 @@ test("lists answer artifacts with statuses and serves previewable content", asyn
   assert.equal(refreshed.artifacts.find((item: { source: string }) => item.source === "docs/x.md").changedAfterResult, true);
 });
 
+test("an archived project's Markdown artifacts stay readable without a project path", async t => {
+  const service = await fixture(t, () => "说明见 `docs/x.md`。");
+  assert.equal((await service.list()).artifacts[0].projectPath, "docs/x.md");
+  const { origin } = new URL(service.base);
+  const archived = await fetch(`${origin}/api/project-management/projects/test`, {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: origin, "Idempotency-Key": crypto.randomUUID() },
+    body: JSON.stringify({ archived: true }),
+  });
+  assert.equal(archived.status, 200);
+  assert.equal((await fetch(`${origin}/api/projects/test/document?path=docs%2Fx.md`)).status, 400);
+  const [artifact] = (await service.list()).artifacts;
+  assert.deepEqual([artifact.status, artifact.projectPath], ["ok", undefined]);
+  assert.equal(await (await service.content("docs/x.md")).text(), "# 标题\n");
+});
+
 test("unknown results and cross-site reads are rejected", async t => {
   const service = await fixture(t, ({ tmp }) => `![a](${tmp}/shot.png)`);
   assert.equal((await fetch(service.base.replace(/results\/[^/]+/u, "results/missing"))).status, 404);

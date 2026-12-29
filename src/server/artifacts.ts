@@ -16,7 +16,7 @@ export type ArtifactStatus = "ok" | "missing" | "outside" | "unresolved" | "unsu
 export type ArtifactEntry = {
   source: string; name: string; kind: ArtifactKind; status: ArtifactStatus;
   size?: number; modifiedAt?: string; changedAfterResult?: boolean;
-  /** Set for a file in the project directory, which the document reader can open. */
+  /** Set for a file that the document reader can open: in the directory of a project that is in use. */
   projectPath?: string;
 };
 type HardLinks = Map<number, Set<number>>;
@@ -113,7 +113,7 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
     for (const text of followupTexts(result.processFeedback)) add(text, false);
     const candidates = [...merged.values()];
     return { candidates: candidates.slice(0, artifactListLimit), truncated: candidates.length > artifactListLimit,
-      roots, cwd, finishedAt: result.finishedAt ? Date.parse(result.finishedAt) : undefined };
+      roots, cwd, projectId: result.projectId, finishedAt: result.finishedAt ? Date.parse(result.finishedAt) : undefined };
   }
 
   // Text check first, so a path outside every root never reaches the filesystem.
@@ -134,9 +134,20 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
     return realRoots.some(root => inside(root, real)) ? { status: "ok" as const, real, realRoots } : { status: "outside" as const };
   }
 
+  // The document route accepts only projects in use. Results of an archived project stay readable as artifacts.
+  function isActive(projectId: string) {
+    try {
+      projects.requireActive(projectId);
+      return true;
+    } catch (error) {
+      if (error instanceof RequestError) return false;
+      throw error;
+    }
+  }
+
   async function list(taskId: string, resultId: string) {
-    const { candidates, truncated, roots, cwd, finishedAt } = await load(taskId, resultId);
-    const projectRoot = cwd && roots.find(root => root.written === resolve(cwd))?.real;
+    const { candidates, truncated, roots, cwd, projectId, finishedAt } = await load(taskId, resultId);
+    const projectRoot = cwd && isActive(projectId) && roots.find(root => root.written === resolve(cwd))?.real;
     const hardLinks: HardLinks = new Map();
     const artifacts: ArtifactEntry[] = [];
     for (const candidate of candidates) {

@@ -12,7 +12,7 @@ const minConversation = 480;
  * Which view the right panel shows. A wide page docks the panel and keeps its state here.
  * A narrow page shows it in a drawer whose only history entry says that it is open.
  */
-export function useSidePanel({ reading, scope, visible, graph, projectTabs, isExtraValid }) {
+export function useSidePanel({ reading, scope, visible, graph, projectTabs, group }) {
   const [states, setStates] = useState(() => new Map());
   const [scrolls] = useState(() => new Map());
   // Closing the graph anywhere stops it from opening by itself until it is opened again.
@@ -22,7 +22,10 @@ export function useSidePanel({ reading, scope, visible, graph, projectTabs, isEx
   const focusRequest = useRef(null);
   const [, requestFocus] = useState(0);
   const saved = states.get(scope) ?? emptyPanel;
-  const state = saved.extra && !isExtraValid(saved.extra) ? closeExtra(saved) : saved;
+  // The delivery evidence belongs to one session. Without a group the task is still loading.
+  const expired = saved.extra?.kind === "evidence" && saved.extra.group !== group;
+  const state = expired ? closeExtra(saved) : saved;
+  if (expired && group) setStates(new Map(states).set(scope, state));
   const drawer = reading.layer?.kind === "panel";
   // A live reminder can disappear while its graph is in the drawer. Only the user leaves that view.
   const graphTab = graph.exists && (graph.visible || drawer && state.tab === "graph");
@@ -66,7 +69,11 @@ export function useSidePanel({ reading, scope, visible, graph, projectTabs, isEx
     tab, tabs, drawer, toggleRef, scrollKey: name => `${scope}\n${name}`, scrolls,
     extra: state.extra ?? null,
     toggle: element => tab ? hide(closePanel(state)) : show(openPanel(state, currentTab(state, tabs)), element),
-    select: name => { update({ ...state, tab: name }); focus("tab"); },
+    select(name) {
+      // Choosing a tab keeps a docked panel open after the graph that opened it is gone.
+      update(drawer ? { ...state, tab: name } : openPanel(state, name));
+      focus("tab");
+    },
     openExtra: (extra, element) => show(openExtra(state, extra, tab), element),
     closeExtra() {
       const next = closeExtra(state);

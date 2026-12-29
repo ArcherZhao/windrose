@@ -603,7 +603,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const panel = useSidePanel({ reading, scope, visible: visible && !accessLost && panelReady,
     graph: { exists: projection.nodes.length > 0, visible: graphVisible },
     projectTabs: project && project.kind !== "assistant" ? ["changes", "files"] : [],
-    isExtraValid: extra => extra.kind !== "evidence" || extra.group === readingGroup });
+    group: readingGroup });
   const evidenceAssignment = panel.tab === "extra" && panel.extra.kind === "evidence" ? panel.extra.id : null;
   const clearTaskReads = useCallback(() => {
     // Invalidate outstanding detail reads before the effect stops polling.

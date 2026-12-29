@@ -3,7 +3,7 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect, type Page, type APIRequestContext } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { createDeliveredTask } from "./helpers.ts";
+import { createDeliveredTask, mockTaskEvents } from "./helpers.ts";
 
 /** Two sessions, the second continuing from the first, so that the task has a collaboration graph. */
 async function openTask(page: Page, request: APIRequestContext, origin: string, width: number) {
@@ -69,6 +69,39 @@ test("交付核对作为临时标签打开，关闭后回到原标签，切换�
   await page.getByRole("tab", { name: "会话 1" }).click();
   await expect(panel.getByRole("tab", { name: "交付核对" })).toHaveCount(0);
   await expect(panel.getByRole("tab", { name: "diff" })).toHaveAttribute("aria-selected", "true");
+  await page.getByRole("tab", { name: "会话 2" }).click();
+  await expect(page.getByRole("tab", { name: "会话 2" })).toHaveAttribute("aria-selected", "true");
+  await expect(panel.getByRole("tab", { name: "diff" })).toHaveAttribute("aria-selected", "true");
+  await expect(panel.getByRole("tab", { name: "交付核对" })).toHaveCount(0);
+});
+
+for (const chosen of [true, false]) test(chosen
+  ? "提问自动打开的宽屏侧栏，选过标签后不随提问消失而关闭"
+  : "提问自动打开的宽屏侧栏，未操作时随提问消失而关闭", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "宽屏单会话提问");
+  const url = `${origin}/api/tasks/${taskId}`;
+  const detail = await (await request.get(url)).json();
+  const assignment = { ...detail.assignments[0], state: "running", result: null, finishedAt: null };
+  const snapshot = (revision: number, asking: boolean) => ({
+    version: detail.version, resumeRevision: detail.resumeRevision, active: true,
+    liveAssignments: [{ assignmentId: assignment.assignmentId, revision, startedAt: assignment.startedAt,
+      serverTime: new Date().toISOString(), stage: "running", canSteer: true, parts: [], truncated: false,
+      elicitations: asking ? [{ requestId: randomUUID(), expiresAt: new Date(Date.now() + 120_000).toISOString(),
+        message: "请核对", fields: [] }] : [] }],
+  });
+  const events = await mockTaskEvents(page, taskId, () => snapshot(1, true));
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [assignment] } }));
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const panel = page.locator("#side-panel");
+  await expect(panel).toContainText("1 项待回答");
+  if (chosen) await panel.getByRole("tab", { name: "目录" }).click();
+  await events.push(snapshot(2, false));
+  if (chosen) {
+    await expect(panel.getByRole("tab", { name: "协作图" })).toHaveCount(0);
+    await expect(panel.getByRole("tab", { name: "目录" })).toHaveAttribute("aria-selected", "true");
+  } else await expect(panel).toHaveCount(0);
 });
 
 test("手机抽屉切换多个标签后，返回一次回到对话", async ({ page, request, workstation }) => {
