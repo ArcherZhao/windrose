@@ -242,8 +242,26 @@ test("最新一轮失败、输入框隐藏时，点标签只切阅读，不唤�
 
 test("方向键只移动焦点，回车才切换；正文读取中的方向键不放弃定位", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const { taskId, a2, b1 } = await sessionsTask(page, request, origin);
+  const { taskId, url, detail, a2, b1, assignments } = await sessionsTask(page, request, origin);
+  const bodies = Promise.withResolvers<void>();
+  const { instruction, result, ...unread } = a2;
+  await page.route(url + "?**", async route => {
+    if (new URL(route.request().url()).searchParams.get("view") !== "bodies") return route.fulfill({ json: { ...detail, view: "compact",
+      assignments: assignments.map(item => item === a2
+        ? { ...unread, bodiesLoaded: false, result: { ...result, text: undefined } } : { ...item, bodiesLoaded: true }) } });
+    await bodies.promise;
+    return route.fulfill({ json: { version: detail.version, bodies: [{ assignmentId: a2.assignmentId, instruction, result }] } });
+  });
   await page.goto(`${origin}/?task=${taskId}#assignment-${a2.assignmentId}`);
+  const card = page.locator(`#assignment-${a2.assignmentId}`);
+  await expect(card).toHaveAttribute("data-body-pending");
+  await tab(page, "会话 1").focus();
+  await page.keyboard.press("ArrowRight");
+  await expect(tab(page, "会话 2")).toBeFocused();
+  bodies.resolve();
+  // Locating the turn finishes by moving the focus to it.
+  await expect(card).toBeFocused();
+
   await tab(page, "会话 1").focus();
   await page.keyboard.press("ArrowRight");
   await expect(tab(page, "会话 2")).toBeFocused();
