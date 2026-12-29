@@ -80,21 +80,6 @@ test("结构化模式的参数校验错误与单次输入错误分别处理", as
   assert.equal(fetch.mock.callCount(), 2);
 });
 
-test("提案生成调用使用独立 Schema", async t => {
-  const fetch = t.mock.method(globalThis, "fetch", async (_url: URL, options: RequestInit) => {
-    const { response_format: format } = JSON.parse(String(options.body));
-    assert.equal(format.type, "json_schema");
-    assert.equal(format.json_schema.strict, true);
-    const proposal = format.json_schema.schema.properties.proposals.items;
-    assert.equal(proposal.properties.projectKey.type, "string");
-    assert.equal(proposal.properties.evidenceRefs.type, "array");
-    assert.deepEqual(proposal.properties.kind.enum, ["decision", "pitfall", "fact", "preference"]);
-    return Response.json({choices: [{index: 0, message: {content: JSON.stringify(answer)}, finish_reason: "stop"}]});
-  });
-  assert.deepEqual(await runner.requestDream({ ...config, structuredOutput: "json_schema", enabled: true, idleMinutes: 5 }, [], t.signal), answer);
-  assert.equal(fetch.mock.callCount(), 1);
-});
-
 test("严格结构化模式拒绝缺少 Schema、非对象及附加解释的输出", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ choices: [
     { index: 0, message: { content: "[]" }, finish_reason: "stop" },

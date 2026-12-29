@@ -21,10 +21,6 @@ export function cjkTerms(text: string) {
   return words;
 }
 
-export function ftsQuery(terms: string[]) {
-  return [...new Set(terms)].slice(0, 192).map(term => `"${term.replaceAll('"', '""')}"`).join(" OR ");
-}
-
 export function estimateTokens(text: string) {
   let nonAscii = 0;
   let ascii = 0;

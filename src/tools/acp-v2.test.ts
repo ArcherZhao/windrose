@@ -884,3 +884,46 @@ test("v2 在途追加可在子任务审批中结算，审批结束前禁止新�
   await f.state("idle", "end_turn");
   assert.equal((await main).stopReason, "end_turn");
 });
+
+test("已挂载记忆服务时，带 _meta 的只读记忆调用可以送审，其他带 _meta 的请求仍取消", async t => {
+  for (const memoryMcp of [true, false]) {
+    const seen: string[] = [];
+    const f = fixture(t, { memoryMcp, onPermission: async params => {
+      seen.push((params as { toolCall: { toolCallId: string } }).toolCall.toolCallId);
+      return { outcome: { outcome: "selected", optionId: "allow_once" } };
+    } });
+    await f.start();
+    const opened = await f.resume();
+    await f.state("idle");
+    await f.reply(opened.message.id, {});
+    await opened.request;
+    using session = f.agent.attachSession({ sessionId: "s" });
+    const pending = session.prompt([{ type: "text", text: "test" }]);
+    await f.reply((await f.next()).id, { messageId: "user" });
+    await f.echo();
+    await f.state("running");
+    await f.update({ sessionUpdate: "tool_call_update", toolCallId: "linked", kind: "execute", status: "in_progress",
+      rawInput: { server: "windrose-memory", tool: "memory_read", arguments: { path: "gotchas.md" } } });
+    await f.update({ sessionUpdate: "tool_call_update", toolCallId: "foreign", kind: "execute", status: "in_progress",
+      rawInput: { server: "other", tool: "memory_read", arguments: {} } });
+    const approval = { _meta: { is_mcp_tool_approval: true } };
+    const requests: [object, object, boolean][] = [
+      [{ toolCallId: "linked", kind: "execute", status: "pending" }, approval, true],
+      [{ toolCallId: "unlinked", kind: "execute", status: "pending", rawInput: { serverName: "windrose-memory", description: "Allow?" } }, approval, true],
+      [{ toolCallId: "claude", kind: "read", name: "mcp__windrose-memory__memory_search", rawInput: { query: "x" }, _meta: { claudeCode: {} } }, {}, true],
+      [{ toolCallId: "foreign", kind: "execute", status: "pending" }, approval, false],
+      [{ toolCallId: "write", kind: "other", name: "mcp__windrose-memory__memory_write", _meta: { claudeCode: {} } }, {}, false],
+      [{ toolCallId: "spoofed", kind: "other", name: "mcp__other__call", rawInput: { server: "windrose-memory", tool: "memory_read" } }, approval, false],
+      [{ toolCallId: "command", kind: "execute", rawInput: { serverName: "windrose-memory", command: "pwd" } }, approval, false],
+    ];
+    for (const [i, [toolCall, extra, allowed]] of requests.entries()) {
+      await f.send({ jsonrpc: "2.0", id: 70 + i, method: "session/request_permission", params: { sessionId: "s", title: "MCP",
+        subject: { type: "tool_call", toolCall }, options: [{ name: "Allow", kind: "allow_once", optionId: "allow_once" }], ...extra } });
+      assert.deepEqual(await f.nextResult(), { outcome: memoryMcp && allowed
+        ? { outcome: "selected", optionId: "allow_once" } : { outcome: "cancelled" } }, JSON.stringify(toolCall));
+    }
+    assert.deepEqual(seen, memoryMcp ? ["linked", "unlinked", "claude"] : []);
+    await f.state("idle", "end_turn");
+    await pending;
+  }
+});

@@ -249,20 +249,16 @@ assistantOnly("同一入口的工作机身份变化不复用助理草稿", async
 const assistantMemory = test.extend({ assistantEnabled: true, noProjects: true, workstationMode: "memory" });
 assistantMemory("记忆中心和工具中心接受助理目标，项目管理仍无普通项目", async ({ page, workstation, request }) => {
   const { origin } = workstation;
-  const { projectKey } = await (await request.get(`${origin}/api/memory/items?projectId=${assistantId}&kind=assistant`)).json();
+  const { projectKey } = await (await request.get(`${origin}/api/memory/files?projectId=${assistantId}`)).json();
   await page.goto(`${origin}/?memory`);
+  await page.getByRole("button", { name: "记忆文件" }).click();
   await page.getByRole("combobox", { name: "记忆范围" }).selectOption(assistantId);
-  await page.getByRole("button", { name: "新建文件" }).click();
-  const path = `projects/${projectKey}/facts/preference.md`;
-  await page.getByRole("textbox", { name: "文件路径" }).fill(path);
-  await page.getByRole("textbox", { name: "文件正文" }).fill(
-    `---\nid: trip-preference\nkind: preference\nscope: project:${projectKey}\nstatus: active\ntrust: user_explicit\ntitle: 旅行预算\n---\n旅行预算使用人民币\n`);
-  const save = page.waitForResponse(response => response.request().method() === "POST" &&
-    new URL(response.url()).pathname === "/api/memory/items");
-  await page.getByRole("button", { name: "保存记忆文件" }).click();
-  const written = await save;
-  expect(written.status()).toBe(201);
-  expect(written.request().postDataJSON()).toMatchObject({ path, projectKey });
+  await page.getByRole("button", { name: "gotchas.md" }).click();
+  await page.getByRole("textbox", { name: "gotchas.md" }).fill("- 旅行预算使用人民币\n");
+  const save = page.waitForRequest(value => value.method() === "POST" && new URL(value.url()).pathname === "/api/memory/file");
+  await page.getByRole("button", { name: "保存", exact: true }).click();
+  expect((await save).postDataJSON()).toMatchObject({ path: `projects/${projectKey}/gotchas.md`, projectId: assistantId });
+  await expect(page.getByText("已保存。")).toBeVisible();
   await page.getByRole("link", { name: "工具", exact: true }).click();
   await expect(page.getByRole("combobox", { name: "项目", exact: true })).toHaveValue(assistantId);
   await page.getByRole("button", { name: "项目管理" }).click();

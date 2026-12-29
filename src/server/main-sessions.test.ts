@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createECDH, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { link, mkdir, writeFile } from "node:fs/promises";
+import { link, mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
@@ -128,10 +128,6 @@ test("手动独立审稿受理，审稿执行时原会话仍可续聊，冻结�
       { verdict: kind, reasonTags: [], note: null, updatedAt: (await clear.json()).updatedAt });
   }
   assert.deepEqual(await (await post(reviewPath, reviewOptions, "manual-review")).json(), { taskId, assignmentId: reviewId });
-  const unmounted = await post(`${detailPath}/assignments/${assignmentId}/review`,
-    { context: { pinIds: ["explicit-rubric"] } }, "review-disabled-pin");
-  assert.equal(unmounted.status, 422);
-  assert.equal((await unmounted.json()).errorCode, "CONTEXT_PIN_INVALID");
 });
 
 test("审稿修订归因核对原派发、冻结引用范围、重放及紧凑读取", async t => {
@@ -335,7 +331,7 @@ test("远端代理转发绑定的审稿和裁决并保留幂等键", async t => 
   assert.deepEqual(forwarded.slice(-3).map(item => item.path.split("/").at(-1)), ["review", "review", "verdict"]);
 });
 
-test("手动审稿校验固定记忆，取证排除工作机凭据及其文件别名", async t => {
+test("手动审稿带上铁律，取证排除工作机凭据及其文件别名", async t => {
   const config = await fixture(t);
   const cwd = join(config.projects[0].cwd, "project");
   await mkdir(cwd);
@@ -363,9 +359,6 @@ test("手动审稿校验固定记忆，取证排除工作机凭据及其文件�
   const { taskId, assignmentId } = await result.json();
   await readState(service, taskId, 0, "succeeded");
   const path = `/api/tasks/${taskId}/assignments/${assignmentId}/review`;
-  const invalid = await service.request(path, { context: { pinIds: ["missing-memory"] } }, "private-review", binding);
-  assert.equal(invalid.status, 422);
-  assert.equal((await invalid.json()).errorCode, "CONTEXT_PIN_INVALID");
   const valid = await service.request(path, {}, "private-review", binding);
   assert.equal(valid.status, 201);
   const reviewId = (await valid.json()).assignmentId;
@@ -1046,10 +1039,7 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
   const root = join(dirname(config.databasePath), "memory");
   config.memory = { enabled: true, readOnly: true, root };
   await mkdir(join(root, "system"), { recursive: true });
-  await mkdir(join(root, "intentions"), { recursive: true });
   await writeFile(join(root, "system", "USER.md"), "关于 alpha 协议的关键约束 ALPHA_TOKEN_111\n");
-  await writeFile(join(root, "intentions", "active.yaml"),
-    "- id: beta-rule\n  intent: 关于 beta 模块的关键约束 BETA_TOKEN_222\n  scope: global\n  status: active\n  trigger: {type: project_open}\n");
   config.tools = [{ id: "claude", name: "Claude", command: process.execPath, args: [] }];
   const prompts: string[] = [];
   const forkCursors: (string | undefined)[] = [];
@@ -1095,30 +1085,25 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
   });
   t.after(() => service.close());
 
-  const items = (await (await service.request("/api/memory/items")).json()).items as { id: string; path: string }[];
-  const alphaId = items.find(item => item.path === "system/USER.md")?.id;
-  const betaId = items.find(item => item.id === "beta-rule")?.id;
-  assert.ok(alphaId && betaId);
-
   // Start an independent parallel task BEFORE Turn 1 (lower assignments.rowid), then let it finish AFTER Turn 2 (higher results.rowid)!
   const parallel = await (await service.request("/api/tasks", {
     projectId: "test", toolId: "claude", instruction: "并行干扰任务",
   }, "cf-parallel")).json();
   await readState(service, parallel.taskId, 0, "running");
 
-  // Turn 1: injects ONLY alphaId (exclude betaId), records cursor after:t1.
+  // Turn 1: only alpha exists, records cursor after:t1.
   const t1 = await (await service.request("/api/tasks/context", {
-    projectId: "test", toolId: "claude", instruction: "第一轮只看 alpha",
-    context: { pinIds: [alphaId], excludeIds: [betaId] },
+    projectId: "test", toolId: "claude", instruction: "第一轮只看 alpha", context: {},
   }, "cf-t1")).json();
   await readState(service, t1.taskId, 0, "succeeded");
   assert.ok(prompts[0].includes("ALPHA_TOKEN_111"));
   assert.ok(!prompts[0].includes("BETA_TOKEN_222"));
 
-  // Turn 2 on parent-s: injects betaId AFTER after:t1.
+  // Turn 2 on parent-s: mounts beta AFTER after:t1.
+  await writeFile(join(root, "system", "observed-preferences.md"), "- 关于 beta 模块的关键约束 BETA_TOKEN_222\n");
   const t2 = await (await service.request(`/api/tasks/${t1.taskId}/assignments/context`, {
     toolId: "claude", instruction: "第二轮引入 beta", resumeFromAssignmentId: t1.assignmentId,
-    context: { pinIds: [betaId] },
+    context: {},
   }, "cf-t2")).json();
   await readState(service, t1.taskId, 1, "succeeded");
   assert.ok(prompts[1].includes("BETA_TOKEN_222"));
@@ -1133,11 +1118,11 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
   assert.equal(detail.assignments[0].canCursorFork, true);
   assert.equal(handshakeCalls, 0);
 
-  // Fork 1 from Turn 1's earlier cursor (after:t1) asking for betaId -> MUST inject BETA_TOKEN_222 (NOT treat Turn 2's beta as seen),
-  // while alphaId from Turn 1 IS inherited and deduplicated!
+  // Fork 1 from Turn 1's earlier cursor (after:t1) -> MUST inject BETA_TOKEN_222 (NOT treat Turn 2's beta as seen),
+  // while alpha from Turn 1 IS inherited and deduplicated!
   const forked = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
     toolId: "claude", instruction: "从第一轮分叉后处理 beta",
-    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: { pinIds: [alphaId, betaId] },
+    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: {},
   }, "cf-fork")).json();
   assert.ok(forked.assignmentId);
   await readState(service, t1.taskId, 2, "succeeded");
@@ -1145,15 +1130,17 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
   assert.ok(prompts[2].includes("BETA_TOKEN_222"), "首次定点分叉不得将游标后轮次的记忆B误判为已见过");
   assert.ok(!prompts[2].includes("ALPHA_TOKEN_111"), "首次定点分叉应正确继承游标前轮次的记忆A");
 
-  // Fork 2 from Turn 1 WITHOUT betaId, then resume branch asking for betaId -> STILL injects BETA_TOKEN_222!
+  // Fork 2 starts while beta is absent, so the branch follow-up must still inject BETA_TOKEN_222.
+  await rm(join(root, "system", "observed-preferences.md"));
   const forked2 = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
     toolId: "claude", instruction: "先整理一下目录结构",
-    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: { excludeIds: [betaId] },
+    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: {},
   }, "cf-fork-2")).json();
   await readState(service, t1.taskId, 3, "succeeded");
+  await writeFile(join(root, "system", "observed-preferences.md"), "- 关于 beta 模块的关键约束 BETA_TOKEN_222\n");
   const branchFollowUp = await (await service.request(`/api/tasks/${t1.taskId}/assignments/context`, {
     toolId: "claude", instruction: "现在检查 beta 模块约束",
-    resumeFromAssignmentId: forked2.assignmentId, context: { pinIds: [betaId] },
+    resumeFromAssignmentId: forked2.assignmentId, context: {},
   }, "cf-fork-2-next")).json();
   await readState(service, t1.taskId, 4, "succeeded");
   assert.ok(prompts[4].includes("BETA_TOKEN_222"), "新分支后续轮次也不得把父会话游标后的记忆B误判为已继承");
@@ -1163,12 +1150,12 @@ test("Phase 2：基于 cursor_update 的定点分叉按游标对应历史轮次�
   failNextCursorFork = true;
   const failedFork = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
     toolId: "claude", instruction: "失败后重试定点分叉",
-    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: { pinIds: [alphaId, betaId] },
+    forkFromAssignmentId: t1.assignmentId, cursorId: "after:t1", context: {},
   }, "cf-fork-fail")).json();
   await readState(service, t1.taskId, 5, "failed");
   const retriedFork = await (await service.request(`/api/tasks/${t1.taskId}/assignments/fork/context`, {
     toolId: "claude", instruction: "重试定点分叉处理 beta",
-    forkFromAssignmentId: failedFork.assignmentId, context: { pinIds: [alphaId, betaId] },
+    forkFromAssignmentId: failedFork.assignmentId, context: {},
   }, "cf-fork-retry")).json();
   assert.ok(retriedFork.assignmentId);
   await readState(service, t1.taskId, 6, "succeeded");

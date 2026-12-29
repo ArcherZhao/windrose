@@ -33,8 +33,8 @@ function freezeFor(text: string, observe?: (history?: ContextHistory[]) => void)
       manifest: {
         mode: draft.mode, enabled: true, included: text ? [{ id: text, title: text, scope: "global", layer: "L1",
           trust: "user_explicit", evidenceRefs: [], tokens: 1, etag: text }] : [],
-        warnings: [], filtered: { lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [], excluded: [] },
-        memoryTokenBudget: 100, memoryTokens: 1, protectedBytes: 0, staticTokens: 0,
+        warnings: [],
+        memoryTokenBudget: 100, memoryTokens: 1, protectedBytes: 0,
       } };
   };
 }

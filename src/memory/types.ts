@@ -8,27 +8,7 @@ export type ProjectMetadata =
   | { kind: "local"; workstationUuid: string; projectId: string };
 export type ProjectIdentity = { key: string; metadata: ProjectMetadata; legacyKeys?: string[] };
 
-export type MemoryTrust = "user_explicit" | "local_code" | "tool_output" | "external_web";
-export type MemoryStatus = "active" | "superseded" | "archived";
-export type MemoryKind = "iron_rule" | "decision" | "pitfall" | "fact" | "preference" | "skill" | "intention"
-  | "glossary" | "conventions" | "repo_agents" | "task_state";
 export type MemoryScope = "global" | `project:${string}`;
-export type IntentionTrigger = { type: "project_open" | "file_touch" | "keyword" | "after_date"; value?: string };
-
-export type MemoryItem = {
-  id: string; title: string; kind: MemoryKind; scope: MemoryScope; status: MemoryStatus;
-  validFrom: string | null; validUntil: string | null; supersededBy: string | null;
-  confidence: number; trust: MemoryTrust; evidenceRefs: string[];
-  paths: string[]; entities: string[]; tags: string[];
-  path: string; etag: string; content: string; body: string;
-  admittedBy?: "auto_review";
-  admittedModel?: string;
-  fingerprint?: string;
-  staticName?: string;
-  maxTokens?: number;
-  triggers?: { keywords: string[]; paths: string[]; tools: string[] };
-  intentionTrigger?: IntentionTrigger;
-};
 
 type AssignmentObservation = { assignmentId: string; toolId: string; evidenceRef: string };
 type AttemptObservation = AssignmentObservation & { summary: string; error: string | null };
@@ -43,7 +23,6 @@ export type TaskWorkingState = {
 
 export type MemoryTask = {
   task: { taskId: string; projectId: string; objective: string; createdAt: string };
-  revision: number;
   assignments: {
     assignmentId: string; toolId: string; state: string; instruction: string;
     error: string | null; cancelledAt: string | null; resolution: string | null;
@@ -55,32 +34,26 @@ export type MemoryTask = {
 
 export type MemorySource = {
   memoryIdentity(): MemoryIdentity;
-  memoryTaskRevisions(): { taskId: string; revision: number }[];
-  memoryTaskRevision(taskId: string): number | null;
   memoryTask(taskId: string): MemoryTask | null | undefined;
 };
 
 export type ContextMode = "new" | "handoff" | "resume" | "fork" | "review";
-export type ContextOptions = { enabled?: boolean; pinIds?: string[]; excludeIds?: string[]; previewDigest?: string };
+export type ContextOptions = { enabled?: boolean; previewDigest?: string };
 export type ContextItem = {
-  id: string; title: string; scope: MemoryScope; layer: "L1" | "L2" | "L3";
-  trust: MemoryTrust; evidenceRefs: string[]; tokens: number; etag?: string; status?: MemoryStatus; reason?: string;
-  admittedBy?: "auto_review";
-  path?: string; pinned?: boolean; static?: boolean; fingerprint?: string;
-};
-export type ContextFiltered = {
-  lowRelevance: ContextItem[]; untrusted: ContextItem[]; budgetExceeded: ContextItem[];
-  ineffective: ContextItem[]; excluded: ContextItem[];
+  id: string; title: string; scope: MemoryScope; tokens: number;
+  etag?: string; path?: string; evidenceRefs?: string[]; truncated?: boolean;
 };
 export type ContextManifest = {
-  mode: ContextMode; enabled: boolean; included: ContextItem[]; filtered: ContextFiltered; warnings: string[];
-  memoryTokenBudget: number; memoryTokens: number; protectedBytes: number; staticTokens: number;
+  mode: ContextMode; enabled: boolean; included: ContextItem[]; warnings: string[];
+  memoryTokenBudget: number; memoryTokens: number; protectedBytes: number;
+  /** The read-only memory server is offered to this session when the tool supports it. */
+  memoryMcp?: boolean;
 };
-export type ContextHistory = { included: Pick<ContextItem, "id" | "etag" | "fingerprint">[]; uncertain?: boolean };
+/** Ordered from the oldest ancestor session to the latest turn. */
+export type ContextHistory = { included: Pick<ContextItem, "id" | "etag">[]; uncertain?: boolean };
 export type CompileContextInput = {
-  project: MemoryProject; toolId: string; mode: ContextMode; prompt: string; query: string; taskId?: string;
-  hasMaterial?: boolean; context?: ContextOptions; history?: ContextHistory[]; deferIndexWrites?: boolean;
-  reviewChangedPaths?: string[];
+  project: MemoryProject; toolId: string; mode: ContextMode; prompt: string; taskId?: string;
+  hasMaterial?: boolean; context?: ContextOptions; history?: ContextHistory[];
 };
 export type CompiledContext = {
   compiledPrompt: string; previewDigest: string; manifest: ContextManifest; projectProof?: ProjectIdentity;

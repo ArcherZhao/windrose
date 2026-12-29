@@ -14,8 +14,7 @@ const compiled: CompiledContext = {
   compiledPrompt: "冻结审稿正文与证据", previewDigest: "review-digest",
   manifest: {
     mode: "review", enabled: false, included: [], warnings: [],
-    filtered: { lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [], excluded: [] },
-    memoryTokenBudget: 0, memoryTokens: 0, protectedBytes: 0, staticTokens: 0,
+    memoryTokenBudget: 0, memoryTokens: 0, protectedBytes: 0,
   },
 };
 const draft = {

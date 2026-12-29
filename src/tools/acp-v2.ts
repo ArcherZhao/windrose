@@ -1,6 +1,7 @@
 import * as acp from "@agentclientprotocol/sdk/experimental/v2/unstable";
 import type { AgentCapabilities, ContentBlock as LegacyContentBlock } from "@agentclientprotocol/sdk";
 import { normalizeAuthStatus, normalizeQuotaStatus, type AcpAuthStatus, type AcpQuotaStatus } from "./acp-status.ts";
+import { isMemoryMcpCall } from "../memory/mcp-mount.ts";
 import { ToolFailure } from "./tool-failure.ts";
 import { isCodexCommandInput, isSupportedCodex } from "./approval.ts";
 
@@ -19,6 +20,8 @@ export type NativeAppendResult = { outcome: "accepted" | "rejected" | "unknown" 
 export type V2Hooks = {
   timeoutMs: number;
   assignmentId?: string;
+  /** This session was given the read-only memory server. */
+  memoryMcp?: boolean;
   onPromptAccepted?(messageId: string): void | Promise<void>;
   onPromptRejected?(code: number, message: string): void | Promise<void>;
   onPromptState?(state: string): void;
@@ -84,6 +87,7 @@ export function v2Capabilities(caps: acp.AgentCapabilities | undefined): AgentCa
       },
       promptCapabilities: { image: session.prompt?.image != null },
     } : {}),
+    ...(session?.mcp?.stdio != null ? { mcpCapabilities: { stdio: true } } : {}),
     ...(caps?.auth?.status != null ? { auth: { status: {} } } : {}),
     ...(caps?.quota != null ? { quota: {} } : {}),
   } as AgentCapabilities;
@@ -326,22 +330,26 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       const child = record(params) && hooks.isChildInteraction?.(params.sessionId);
       const root = acceptsInteraction(turn) && record(params) && params.sessionId === turn.id;
       if (!record(params) || !allowed(params, ["sessionId", "title", "description", "subject", "options", "_meta"]) ||
-          !noMeta(params._meta) || (!child && !root) || !stringId(params.sessionId) ||
+          (!child && !root) || !stringId(params.sessionId) ||
           ctx.signal.aborted || !record(params.subject) || params.subject.type !== "tool_call" ||
-          !allowed(params.subject, ["type", "toolCall", "_meta"]) || !noMeta(params.subject._meta) ||
+          !allowed(params.subject, ["type", "toolCall", "_meta"]) ||
           !record(params.subject.toolCall) || !Array.isArray(params.options) || params.options.length === 0 ||
-          !params.options.every(option => record(option) && allowed(option, ["name", "kind", "optionId", "_meta"]) && noMeta(option._meta)) ||
+          !params.options.every(option => record(option) && allowed(option, ["name", "kind", "optionId", "_meta"])) ||
           !stringId(params.title) || (params.description != null && typeof params.description !== "string")) return cancelled;
       const patch = params.subject.toolCall;
       if (!allowed(patch, ["toolCallId", "title", "name", "kind", "status", "rawInput", "rawOutput", "content", "locations", "capabilities", "_meta"]) ||
-          !noMeta(patch._meta) || !stringId(patch.toolCallId)) return cancelled;
+          !stringId(patch.toolCallId)) return cancelled;
       const observation = getSession(params.sessionId);
       const toolCallId = patch.toolCallId;
+      // Unknown metadata may change what an approval means. Tools always attach some to MCP calls, so the mounted
+      // read-only memory server is recognized by name instead.
+      const memoryRead = hooks.memoryMcp === true && isMemoryMcpCall({ ...observation.toolCalls.get(toolCallId), ...patch });
+      if (!memoryRead && ![params, params.subject, patch, ...params.options].every(item => noMeta(item._meta))) return cancelled;
       if (oldUpdate(observation, patch) || finishedToolCall(observation, toolCallId)) return cancelled;
       const previousStatus = observation.toolCalls.get(toolCallId)?.status;
       const call = updateToolCall(observation, patch);
       if (!call || oldUpdate(observation, patch) || finishedToolCall(observation, toolCallId) ||
-          !noMeta(call._meta) || !noMeta(call.capabilities)) return cancelled;
+          (!memoryRead && !noMeta(call._meta)) || !noMeta(call.capabilities)) return cancelled;
       const { capabilities: _, _meta: __, rawOutput: ___, ...view } = call;
       if (call.content === false) return cancelled;
       // Once seen as a command, a tool call must continue to satisfy command

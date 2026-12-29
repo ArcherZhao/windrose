@@ -544,18 +544,6 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
 .sidebar-manage-item[aria-current="page"] { color: var(--text); background: var(--accent-soft); }
 .sidebar-manage-item[aria-current="page"] svg { color: var(--accent); }
 .sidebar-manage-label { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sidebar-manage-item .memory-badge {
-  position: absolute;
-  inset: 4px 6px auto auto;
-  min-width: 16px;
-  margin: 0;
-  padding-inline: 4px;
-  border-radius: var(--radius-full);
-  color: var(--accent-ink);
-  background: var(--accent-solid);
-  font-size: 10px;
-  line-height: 16px;
-}
 .sidebar-footer {
   min-height: 40px;
   padding: 4px 6px 4px 12px;

@@ -270,7 +270,7 @@ function selectDispatch({
 function buildDispatchRequest({
   projectAvailable, toolAvailable, missingSource, missingRecentSession, unsupportedSession, materialBlocked, canReferenceProjectFiles,
   workstationUuid, projectId, selection, taskObjective, taskResumeVersion, resultText, sourceRange, materialText,
-  collectDiffs, automaticResume, composerSettings, canCompileContext, enabled, pinIds, excludeIds,
+  collectDiffs, automaticResume, composerSettings, canCompileContext, enabled,
 }, { instruction, instructionParts, fileReferenceBinding }, settings) {
   const validReference = canReferenceProjectFiles && fileReferenceBinding?.workstationUuid === workstationUuid &&
     fileReferenceBinding.projectId === projectId;
@@ -295,7 +295,7 @@ function buildDispatchRequest({
   const sessionOptions = Object.fromEntries(Object.entries(settings?.sessionOptions ?? {}).filter(([, value]) => value));
   if (Object.keys(sessionOptions).length) fields.sessionOptions = sessionOptions;
   if (composerSettings) fields.composerSettings = true;
-  if (canCompileContext) fields.context = { enabled, pinIds, excludeIds };
+  if (canCompileContext) fields.context = { enabled };
   return { target, fields };
 }
 
@@ -1198,7 +1198,7 @@ export function DispatchForm({
   const reviewKey = memoryAccess.workstation.storageKey(`context.review.${draftKey}`);
   const activeOverrides = contextOverrides?.scope === contextScope ? contextOverrides : null;
   const contextOptions = activeOverrides?.options ?? recovered?.input.context ?? { enabled: true };
-  const { enabled, pinIds, excludeIds } = contextOptions;
+  const { enabled } = contextOptions;
   const draftContent = useDraftValue(drafts, draftKey, draft => isPendingInstruction ? draft : undefined);
   const draftInstruction = useDraftValue(drafts, draftKey, draft => canCompileContext ? draft?.instruction ?? "" : "");
   const draftInstructionParts = useDraftValue(drafts, draftKey, draft => draft?.instructionParts);
@@ -1238,7 +1238,7 @@ export function DispatchForm({
     projectAvailable, toolAvailable, missingSource, missingRecentSession, unsupportedSession, materialBlocked, canReferenceProjectFiles,
     workstationUuid, projectId, taskObjective: task?.objective, taskResumeVersion: task?.resumeVersion,
     resultText: selectedResult?.text, sourceRange: selectionRange, materialText: material.formatted,
-    collectDiffs, automaticResume, composerSettings, canCompileContext, enabled, pinIds, excludeIds,
+    collectDiffs, automaticResume, composerSettings, canCompileContext, enabled,
   };
   const contextRequest = useContextRequest(selectionFields, requestOptions, draftInstruction, draftInstructionParts,
     fileReferenceBinding, previewSessionId, previewModel);

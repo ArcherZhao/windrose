@@ -12,9 +12,9 @@ import { captureReviewEvidence, type PrivatePathCheck } from "./worktree-snapsho
 type ReviewSource = ReturnType<Store["reviewSource"]>;
 type Options = Omit<ReviewSelection, "toolId"> & { toolId?: string };
 
-export function createReviewService({ config, store, projects, getMemory, requireTool, toolAvailable, isPrivatePath,
+export function createReviewService({ config, store, projects, memory, requireTool, toolAvailable, isPrivatePath,
   supportsAdditionalDirectories, onMemoryError }: {
-  config: ServiceConfig; store: Store; projects: ProjectCatalog; getMemory: (requireIndex?: boolean) => MemoryService | undefined;
+  config: ServiceConfig; store: Store; projects: ProjectCatalog; memory?: MemoryService;
   requireTool: (toolId: string) => Tool; toolAvailable: (tool: Tool) => boolean;
   supportsAdditionalDirectories: (tool: Tool, project: Project) => Promise<boolean>;
   isPrivatePath: PrivatePathCheck; onMemoryError: (error: unknown) => void;
@@ -49,8 +49,6 @@ export function createReviewService({ config, store, projects, getMemory, requir
 
   async function prepare(source: ReviewSource, selected: ReviewSelection,
     focus?: string, context?: ContextOptions) {
-    // Reject explicit context while the index is unavailable, before collecting review evidence.
-    if (context) getMemory(true);
     const project = projects.requireActive(source.projectId);
     const tool = requireTool(selected.toolId);
     const directorySettings = projectDirectorySettings(project);
@@ -66,28 +64,21 @@ export function createReviewService({ config, store, projects, getMemory, requir
     const goal = source.sourceInstruction === source.objective ? source.objective :
       `任务目标\n${source.objective}\n\n本轮派发指令\n${source.sourceInstruction}`;
     const prompt = buildReviewPrompt(selected.toolId, goal, evidence, focus, source.hasUnreviewedFollowup);
-    const input = { project, toolId: selected.toolId, mode: "review" as const, prompt, query: [goal, focus].filter(Boolean).join("\n"),
-      taskId: source.taskId, reviewChangedPaths: evidence.changedFiles, context };
+    const input = { project, toolId: selected.toolId, mode: "review" as const, prompt, taskId: source.taskId, context };
     let compiled: CompiledContext | undefined;
-    const memory = getMemory(context !== undefined);
     if (memory) {
       try { compiled = memory.compile(input); }
       catch (error) {
-        if (error instanceof RequestError &&
-            ["CONTEXT_PIN_INVALID", "CONTEXT_PREVIEW_STALE"].includes(error.errorCode ?? "")) throw error;
+        if (error instanceof RequestError && error.errorCode === "CONTEXT_PREVIEW_STALE") throw error;
         onMemoryError(error);
       }
-    }
-    if (context?.pinIds?.some(id => !compiled?.manifest.included.some(item => item.id === id))) {
-      throw new RequestError(422, "无法挂载手动审稿指定的固定记忆", "CONTEXT_PIN_INVALID");
     }
     compiled ??= {
       compiledPrompt: prompt,
       previewDigest: createHash("sha256").update(prompt).digest("hex"),
       manifest: {
         mode: "review", enabled: false, included: [],
-        filtered: { lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [], excluded: [] },
-        warnings: [], memoryTokenBudget: 0, memoryTokens: 0, protectedBytes: Buffer.byteLength(prompt), staticTokens: 0,
+        warnings: [], memoryTokenBudget: 0, memoryTokens: 0, protectedBytes: Buffer.byteLength(prompt),
       },
     };
     if (context?.previewDigest && context.previewDigest !== compiled.previewDigest) {

@@ -1,13 +1,15 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.ts";
 import { ProjectCatalog } from "./project-management.ts";
 import { PersonalAgent } from "./pa-service.ts";
 import type { PaHost } from "./pa-dispatch.ts";
+import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
+import { MemoryService } from "../memory/service.ts";
 import { runClaim } from "./pa-turn.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
 import { scanSettled } from "./pa-results.ts";
@@ -390,7 +392,10 @@ test("B08 主动跟进只接受显式开启，关闭时原样保留模型答复"
   const { linked } = await confirmedFixture(f);
   f.store.succeed(linked.assignmentId, "检查报告");
   writeTransaction(f.pa.db, () => scanSettled(f.pa));
+  // Acceptance must neither read memory nor offer its tools.
+  Object.assign(f.pa.host, { memory: {}, memoryWritable: true });
   await f.run();
+  assert(!f.requests[1].tools.some((tool: any) => tool.function.name.startsWith("memory")));
   const answer = f.pa.get("SELECT * FROM pa_events WHERE type='answer'")!;
   assert.equal(answer.text, "[需核对]\n原始答复");
   assert.equal(Object.hasOwn(JSON.parse(answer.data), "followUpNeeded"), false);
@@ -1902,4 +1907,38 @@ test("闲聊历史按大小裁剪，不再止于 20 条", async t => {
   const context = JSON.parse(f.requests.at(-1).messages.at(-1).content[0].text).authorizedContext;
   assert.equal(context.conversation.length, 24);
   assert.equal(context.conversation[0].text, "短消息0");
+});
+
+test("启用记忆后注入规则并可记住和回读，关闭任务授权时看不到项目记忆", async t => {
+  const f = await fixture(t, (_pa, _wire, count) => count === 1 ? [call("note", "memoryNote", { scope: "preference", action: "remember", content: "回答要简短" })]
+    : count === 2 ? [call("a", "memoryRead", { path: "observed-preferences.md" }), call("b", "memoryRead", { path: "gotchas.md", projectId: "p" }),
+      call("c", "memoryRead", { path: "topics/none.md", projectId: "p" })] : "记住了");
+  const root = join(mkdtempSync(join(tmpdir(), "windrose-pa-turn-memory-")), "memory");
+  t.after(() => rmSync(join(root, ".."), { recursive: true, force: true }));
+  mkdirSync(join(root, "system"), { recursive: true });
+  writeFileSync(join(root, "system", "USER.md"), "- 不要过度设计\n");
+  const memory = new MemoryService(effectiveMemoryConfig(readMemoryConfig({ root }, root), ":memory:"), f.store);
+  Object.assign(f.pa.host, { memory, memoryWritable: true });
+  const project = f.pa.host.projects.requireActive("p");
+  memory.saveFile({ path: memory.pathFor("gotchas.md", project), content: "# 暗坑\n\n- 端口会冲突\n", expectedEtag: null, actor: "user" }, project);
+  const results = (request: any) => request.messages.filter((m: any) => m.role === "tool").map((m: any) => JSON.parse(m.content));
+  const input = (request: any) => JSON.stringify(request.messages);
+  const { inputId } = f.submit("question");
+  await f.run();
+  assert.equal(f.pa.get("SELECT status FROM pa_events WHERE id=?", inputId)?.status, "done");
+  assert.match(input(f.requests[0]), /不要过度设计/);
+  assert.match(input(f.requests[0]), /端口会冲突/);
+  const [saved, observed, gotchas, missing] = results(f.requests[2]);
+  assert.equal(saved.saved, true);
+  assert.match(observed.text, /回答要简短/);
+  assert.match(gotchas.text, /端口会冲突/);
+  assert.deepEqual(missing, { found: false });
+
+  f.requests.length = 0;
+  Object.assign(f.pa.host, { memoryWritable: false });
+  f.submit("question", { allowTasks: false });
+  await assert.rejects(f.run(), /PA/);
+  assert(!f.requests[0].tools.some((tool: any) => tool.function.name === "memoryNote"));
+  assert.match(input(f.requests[0]), /不要过度设计/);
+  assert(!input(f.requests[0]).includes("端口会冲突"));
 });

@@ -2,9 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { assistantProjectId } from "../assistant-id.ts";
 import type { CompiledContext, ContextHistory, ContextManifest, ContextMode, MemoryIdentity, MemoryTask,
-  ProjectIdentity, ProjectMetadata } from "../memory/types.ts";
-import { tasteScanLimit, type TasteTask, type TasteTurn } from "../memory/trajectory-types.ts";
-import { hasMemoryWriteIntent, requestDigest } from "../memory/write-intent.ts";
+  ProjectIdentity } from "../memory/types.ts";
+import type { TasteTurn } from "../memory/trajectory-taste.ts";
+import { requestDigest } from "./command-digest.ts";
 import { formatHandoffPrompt, handoffMaterialByteLimit, handoffMaterialText, handoffPromptByteLimit,
   handoffSourceText, isValidSourceRange, formatExternalHandoffPrompt, normalizeExternalHandoff, type ExternalHandoff, type SourceRange } from "../handoff.ts";
 import type { FileReferenceInput } from "../project-file-references.ts";
@@ -310,9 +310,6 @@ export class Store {
   commandReplay(actor: string, requestId: string, target: string, input: object) {
     const prior = this.receipt(actor, requestId);
     if (prior && prior.digest !== requestDigest(target, input)) throw new RequestError(409, "请求标识已用于不同操作");
-    if (!prior && hasMemoryWriteIntent(this.db, actor, requestId)) {
-      throw new RequestError(409, "请求标识已用于记忆写入", "MEMORY_COMMAND_RESERVED");
-    }
     return prior;
   }
 
@@ -354,18 +351,6 @@ export class Store {
       FROM workstation_identity WHERE singleton = 1`).get() as MemoryIdentity;
   }
 
-  memoryTaskRevisions() {
-    return this.db.prepare(`SELECT t.id AS taskId, coalesce(v.revision, 0) AS revision
-      FROM tasks t LEFT JOIN task_revisions v ON v.task_id = t.id
-      WHERE t.lifecycle <> 'deleted'`).all() as { taskId: string; revision: number }[];
-  }
-
-  memoryTaskRevision(taskId: string) {
-    const row = this.db.prepare(`SELECT coalesce(v.revision, 0) AS revision FROM tasks t
-      LEFT JOIN task_revisions v ON v.task_id = t.id WHERE t.id = ? AND t.lifecycle <> 'deleted'`).get(taskId);
-    return row ? Number(row.revision) : null;
-  }
-
   memoryTask(taskId: string): MemoryTask | null {
     const ownTransaction = !this.db.isTransaction;
     if (ownTransaction) this.db.exec("BEGIN");
@@ -390,8 +375,7 @@ export class Store {
         (Omit<MemoryTask["assignments"][number], "deliveryEvidence" | "projectIdentity"> & {
           deliveryEvidence: string | null; projectIdentity: string | null;
         })[];
-      const revision = this.memoryTaskRevision(taskId)!;
-      return { task, revision, assignments: rows.map(({ sourceWorkstationUuid, deliveryEvidence, projectIdentity, ...row }) => ({
+      return { task, assignments: rows.map(({ sourceWorkstationUuid, deliveryEvidence, projectIdentity, ...row }) => ({
         ...row, ...(sourceWorkstationUuid ? { sourceWorkstationUuid } : {}),
         deliveryEvidence: deliveryEvidence ? JSON.parse(deliveryEvidence) as DeliveryEvidence : null,
         ...(projectIdentity ? { projectIdentity: JSON.parse(projectIdentity) as ProjectIdentity } : {}),
@@ -401,138 +385,97 @@ export class Store {
     }
   }
 
-  memoryTrajectoryCandidates(cutoff: string, allowedIds: string[]) {
-    if (!allowedIds.length) return [];
-    return this.db.prepare(`SELECT t.id AS taskId, t.project_id AS projectId, coalesce(tr.revision, 0) AS revision
-      FROM tasks t JOIN assignments a ON t.id = a.task_id
-      LEFT JOIN task_revisions tr ON tr.task_id = t.id
-      LEFT JOIN memory_dream_trajectories progress ON progress.task_id = t.id
-      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
+  /** The task an assignment currently belongs to, after any session moves. */
+  assignmentTaskId(assignmentId: string) {
+    const row = this.db.prepare(`SELECT a.task_id AS taskId FROM assignments a JOIN tasks t ON t.id = a.task_id
+      WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(assignmentId);
+    return row ? String(row.taskId) : undefined;
+  }
+
+  memoryCursor(projectKey: string) {
+    return this.db.prepare(`SELECT last_result_rowid AS lastResult, last_verdict_at AS lastVerdictAt
+      FROM memory_consolidate_cursor WHERE project_key = ?`).get(projectKey) as { lastResult: number; lastVerdictAt: string } | undefined
+      ?? { lastResult: 0, lastVerdictAt: "" };
+  }
+
+  advanceMemoryCursor(projectKey: string, lastResult: number, lastVerdictAt: string) {
+    this.db.prepare(`INSERT INTO memory_consolidate_cursor VALUES (?, ?, ?, ?)
+      ON CONFLICT(project_key) DO UPDATE SET last_result_rowid = excluded.last_result_rowid,
+        last_verdict_at = excluded.last_verdict_at, updated_at = excluded.updated_at`)
+      .run(projectKey, lastResult, lastVerdictAt, new Date().toISOString());
+  }
+
+  /** Project keys with results or verdicts past their cursor, least recently consolidated first. */
+  memoryPendingProjects() {
+    return this.db.prepare(`SELECT p.project_key AS projectKey FROM result_memory_projects p JOIN results r ON r.id = p.result_id
+      LEFT JOIN memory_consolidate_cursor c ON c.project_key = p.project_key
+      LEFT JOIN assignment_verdicts v ON v.assignment_id = r.assignment_id
+      WHERE r.rowid > coalesce((SELECT max(last_result_rowid) FROM workstation_evidence_origins), 0)
+        AND (r.rowid > coalesce(c.last_result_rowid, 0) OR v.updated_at > coalesce(c.last_verdict_at, ''))
+      GROUP BY p.project_key ORDER BY coalesce(c.updated_at, ''), min(r.rowid)`).all().map(row => String(row.projectKey));
+  }
+
+  /** Results completed after the cursor, and verdicts not yet read on results already consumed. */
+  memorySignals(projectKey: string, lastResult: number, lastVerdictAt: string, limit: number) {
+    const select = `SELECT r.rowid AS revision, r.id AS resultId, a.id AS assignmentId, a.rowid AS assignmentRowid,
+        a.task_id AS taskId, t.project_id AS projectId, t.title, t.objective, t.lifecycle, a.state,
+        substr(r.text, 1, 3000) AS text, p.project_metadata AS metadata, ar.parsed_verdict AS reviewVerdict,
+        ar.assignment_id IS NOT NULL AS isReview, v.verdict, v.reason_tags AS reasonTags, v.note, v.updated_at AS verdictAt
+      FROM result_memory_projects p JOIN results r ON r.id = p.result_id JOIN assignments a ON a.id = r.assignment_id
+      JOIN tasks t ON t.id = a.task_id LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
       LEFT JOIN assignment_verdicts v ON v.assignment_id = a.id
-      WHERE t.lifecycle <> 'deleted' AND t.project_id IN (SELECT value FROM json_each(?))
-        AND progress.batch IS NULL AND coalesce(progress.processed_revision, -1) < coalesce(tr.revision, 0)
-        AND (progress.next_retry_at IS NULL OR progress.next_retry_at <= ?)
-        AND (progress.status IS NOT 'failed' OR coalesce(tr.revision, 0) > coalesce(progress.attempt_revision, -1))
-      GROUP BY t.id
-      HAVING max(a.state IN ('queued','starting','running','needs_check')) = 0
-        AND max(max(coalesce(m.finished_at, a.cancelled_at, a.started_at, t.created_at),
-          coalesce(v.updated_at, ''))) <= ?
-        AND max(a.rowid) > coalesce((SELECT max(last_assignment_rowid) FROM workstation_evidence_origins), 0)
-      ORDER BY max(max(coalesce(m.finished_at, a.cancelled_at, a.started_at, t.created_at),
-        coalesce(v.updated_at, ''))) DESC, t.id LIMIT ?`).all(JSON.stringify(allowedIds), Date.now(), cutoff, tasteScanLimit) as
-        { taskId: string; revision: number; projectId: string }[];
+      WHERE p.project_key = ? AND r.rowid > coalesce((SELECT max(last_result_rowid) FROM workstation_evidence_origins), 0)`;
+    type Row = {
+      revision: number; resultId: string; assignmentId: string; assignmentRowid: number; taskId: string; projectId: string;
+      title: string | null; objective: string; lifecycle: string; state: string; text: string; metadata: string;
+      reviewVerdict: string | null; isReview: number; verdict: string | null; reasonTags: string | null; note: string | null;
+      verdictAt: string | null;
+    };
+    return {
+      results: this.db.prepare(`${select} AND r.rowid > ? ORDER BY r.rowid LIMIT ?`).all(projectKey, lastResult, limit) as unknown as Row[],
+      verdicts: this.db.prepare(`${select} AND r.rowid <= ? AND v.updated_at > ? ORDER BY v.updated_at LIMIT ?`)
+        .all(projectKey, lastResult, lastVerdictAt, limit) as unknown as Row[],
+    };
   }
 
-  memoryTaskTrajectory(taskId: string, currentProject: (projectId: string) => ProjectIdentity | undefined): TasteTask | undefined {
-    const ownTransaction = !this.db.isTransaction;
-    if (ownTransaction) this.db.exec("BEGIN");
-    try {
-      const task = this.db.prepare(`SELECT project_id AS projectId FROM tasks WHERE id = ? AND lifecycle <> 'deleted'`)
-        .get(taskId) as { projectId: string } | undefined;
-      if (!task) return;
-      const project = currentProject(task.projectId);
-      if (!project) return;
-      const revision = this.memoryTaskRevision(taskId)!;
-      const rows = this.db.prepare(`SELECT a.id, a.rowid, a.instruction, a.source_result_id AS sourceResultId,
-          s.resume_from_assignment_id AS resumeFromId,
-          ar.source_assignment_id AS reviewSourceId, ar.source_result_id AS reviewResultId, ar.parsed_verdict AS parsedVerdict,
-          v.verdict, v.reason_tags AS reasonTags, v.note, m.delivery_evidence AS deliveryEvidence,
-          CASE WHEN r.rowid > origins.result_boundary AND a.state = 'succeeded' THEN r.id END AS resultId,
-          CASE WHEN r.rowid > origins.result_boundary AND a.state = 'succeeded'
-            THEN substr(r.text, 1, CASE WHEN ar.assignment_id IS NULL THEN 1500 ELSE 64000 END)
-          END AS resultText,
-          rp.project_key AS resultKey, rp.project_metadata AS resultMetadata,
-          CASE WHEN p.assignment_id IS NOT NULL THEN p.project_identity
-            WHEN rp.result_id IS NOT NULL AND r.rowid > origins.result_boundary
-              THEN json_object('key', rp.project_key, 'metadata', json(rp.project_metadata))
-            WHEN c.prompt_attempted_at IS NOT NULL AND a.state <> 'succeeded' THEN c.project_identity
-          END AS projectIdentity
-        FROM assignments a
-        CROSS JOIN (SELECT coalesce(max(last_assignment_rowid), 0) AS assignment_boundary,
-          coalesce(max(last_result_rowid), 0) AS result_boundary FROM workstation_evidence_origins) origins
-        LEFT JOIN assignment_contexts c ON c.assignment_id = a.id
-        LEFT JOIN assignment_memory_projects p ON p.assignment_id = a.id
-        LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-        LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
-        LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
-        LEFT JOIN assignment_verdicts v ON v.assignment_id = a.id
-        LEFT JOIN results r ON r.assignment_id = a.id
-        LEFT JOIN result_memory_projects rp ON rp.result_id = r.id
-        WHERE a.task_id = ? AND a.rowid > origins.assignment_boundary AND a.cancelled_at IS NULL
-          AND a.state IN ('succeeded', 'failed', 'interrupted') AND a.prompt_rejected_code IS NULL
-          AND (a.state = 'succeeded' OR a.prompt_sent_at IS NOT NULL OR a.prompt_accepted_at IS NOT NULL
-            OR c.delivered_at IS NOT NULL)
-        ORDER BY a.rowid`).all(taskId) as unknown as {
-          id: string; rowid: number; instruction: string; sourceResultId: string | null; resumeFromId: string | null;
-          reviewSourceId: string | null; reviewResultId: string | null; parsedVerdict: string | null;
-          verdict: string | null; reasonTags: string | null; note: string | null; deliveryEvidence: string | null;
-          resultId: string | null; resultText: string | null; resultKey: string | null; resultMetadata: string | null;
-          projectIdentity: string | null;
-        }[];
-      const verified = rows.filter(row => row.projectIdentity &&
-        sameMemoryProjectIdentity(JSON.parse(row.projectIdentity) as ProjectIdentity, project));
-      const byId = new Map(verified.map(row => [row.id, row]));
-      const results = new Set(verified.flatMap(row => row.resultId && row.resultKey && row.resultMetadata &&
-        sameMemoryProjectIdentity({ key: row.resultKey, metadata: JSON.parse(row.resultMetadata) as ProjectMetadata }, project)
-        ? [row.resultId] : []));
-      const validReview = (row: typeof rows[number]) => !!row.reviewSourceId && !!row.reviewResultId &&
-        byId.get(row.reviewSourceId)?.resultId === row.reviewResultId && results.has(row.reviewResultId);
-      const invalidSource = (row: typeof rows[number]) => !!((row.sourceResultId && !results.has(row.sourceResultId)) ||
-        (row.resumeFromId && !byId.has(row.resumeFromId)) || (row.reviewSourceId && !validReview(row)));
-      // Links point backward in the task. Drop unusable source results before later turns can cite them.
-      for (const row of verified) {
-        if (row.resultId && invalidSource(row)) results.delete(row.resultId);
-      }
-      const reviewed = new Set(verified.filter(row => validReview(row) && row.resultId &&
-        results.has(row.resultId)).map(row => row.reviewSourceId));
-      const turns: TasteTurn[] = verified.map(row => {
-        const reviewValid = validReview(row);
-        // Retain an invalid review's classification, but not its cross-boundary source or content.
-        const sourceInvalid = invalidSource(row);
-        const resultValid = !!row.resultId && results.has(row.resultId) && !sourceInvalid;
-        const verdictValid = row.reviewSourceId ? reviewValid : reviewed.has(row.id);
-        return {
-          id: row.id, rowid: row.rowid, instruction: sourceInvalid ? "" : row.instruction,
-          files: resultValid && row.deliveryEvidence ? (JSON.parse(row.deliveryEvidence) as DeliveryEvidence).files ?? [] : [],
-          ...(resultValid ? { resultId: row.resultId!, resultText: row.resultText ?? "" } : {}),
-          ...(!sourceInvalid && row.sourceResultId ? { sourceResultId: row.sourceResultId } : {}),
-          ...(!sourceInvalid && row.resumeFromId ? { resumeFromId: row.resumeFromId } : {}),
-          ...(row.reviewSourceId ? { review: { sourceId: reviewValid ? row.reviewSourceId : "",
-            ...(reviewValid && row.parsedVerdict ? { parsedVerdict: row.parsedVerdict } : {}) } } : {}),
-          ...(row.verdict && verdictValid && !sourceInvalid ? { verdict: { verdict: row.verdict,
-            reasonTags: row.reasonTags ? JSON.parse(row.reasonTags) as string[] : [],
-            ...(row.note ? { note: row.note } : {}) } } : {}),
-        };
-      });
-      return { taskId, revision, projectId: task.projectId, project, turns };
-    } finally {
-      if (ownTransaction) this.db.exec("ROLLBACK");
-    }
-  }
-
-  memoryDeliveryEvidence(afterRevision: number) {
-    const rows = this.db.prepare(`SELECT r.rowid AS revision, r.id AS resultId, t.project_id AS projectId,
-        substr(r.text, 1, 6000) AS text, p.project_key AS key, p.project_metadata AS metadata,
-        m.delivery_evidence AS deliveryEvidence
-      FROM results r JOIN assignments a ON a.id = r.assignment_id JOIN tasks t ON t.id = a.task_id
-      JOIN result_memory_projects p ON p.result_id = r.id
-      LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
-      WHERE t.lifecycle <> 'deleted' AND a.state = 'succeeded' AND length(r.text) > 0 AND r.rowid > max(?, coalesce(
-        (SELECT max(last_result_rowid) FROM workstation_evidence_origins), 0)) ORDER BY r.rowid LIMIT 24`)
-      .all(afterRevision) as unknown as {
-        revision: number; resultId: string; projectId: string; text: string; key: string; metadata: string;
-        deliveryEvidence: string | null;
+  /**
+   * Sent turns of a task that belong to `project`, for extracting what the user wrote. Failed, interrupted and cancelled
+   * turns are included because their instructions are often corrections. PA-written instructions are left empty.
+   */
+  memoryTaskTurns(taskId: string, project: ProjectIdentity): (TasteTurn & { answered: boolean; followUp: boolean })[] {
+    const rows = this.db.prepare(`SELECT a.id, a.rowid, a.instruction, a.source_result_id AS sourceResultId,
+        s.resume_from_assignment_id AS resumeFromId, ar.source_assignment_id AS reviewSourceId, ar.parsed_verdict AS parsedVerdict,
+        r.id AS resultId, CASE WHEN ar.assignment_id IS NOT NULL THEN substr(r.text, 1, 64000) END AS resultText,
+        (${paOriginPredicate(this.db, "a")}) AS fromPa,
+        CASE WHEN p.assignment_id IS NOT NULL THEN p.project_identity
+          WHEN rp.result_id IS NOT NULL THEN json_object('key', rp.project_key, 'metadata', json(rp.project_metadata))
+          ELSE c.project_identity END AS projectIdentity
+      FROM assignments a LEFT JOIN assignment_contexts c ON c.assignment_id = a.id
+      LEFT JOIN assignment_memory_projects p ON p.assignment_id = a.id
+      LEFT JOIN assignment_sessions s ON s.assignment_id = a.id
+      LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
+      LEFT JOIN results r ON r.assignment_id = a.id
+      LEFT JOIN result_memory_projects rp ON rp.result_id = r.id
+      WHERE a.task_id = ? AND a.rowid > coalesce((SELECT max(last_assignment_rowid) FROM workstation_evidence_origins), 0)
+        AND a.state IN ('succeeded', 'failed', 'interrupted') AND a.prompt_rejected_code IS NULL
+        AND (a.state = 'succeeded' OR a.prompt_sent_at IS NOT NULL OR a.prompt_accepted_at IS NOT NULL OR c.delivered_at IS NOT NULL)
+      ORDER BY a.rowid`).all(taskId) as unknown as {
+        id: string; rowid: number; instruction: string; sourceResultId: string | null; resumeFromId: string | null;
+        reviewSourceId: string | null; parsedVerdict: string | null; resultId: string | null; resultText: string | null;
+        fromPa: number; projectIdentity: string | null;
       }[];
-    return rows.map(({ key, metadata, deliveryEvidence, ...row }) => {
-      const files = deliveryEvidence === null ? [] : ((JSON.parse(deliveryEvidence) as DeliveryEvidence).files ?? []);
-      return {
-        ...row, files, projectIdentity: { key, metadata: JSON.parse(metadata) as ProjectMetadata },
-      };
-    });
+    const first = rows.find(row => !row.reviewSourceId);
+    return rows.filter(row => row.projectIdentity && sameMemoryProjectIdentity(JSON.parse(row.projectIdentity) as ProjectIdentity, project))
+      .map(row => ({ id: row.id, rowid: row.rowid, instruction: row.fromPa ? "" : row.instruction,
+        answered: row.resultId !== null, followUp: row !== first,
+        ...(row.resultId ? { resultId: row.resultId } : {}), ...(row.resultText ? { resultText: row.resultText } : {}),
+        ...(row.sourceResultId ? { sourceResultId: row.sourceResultId } : {}), ...(row.resumeFromId ? { resumeFromId: row.resumeFromId } : {}),
+        ...(row.reviewSourceId ? { review: { sourceId: row.reviewSourceId, ...(row.parsedVerdict ? { parsedVerdict: row.parsedVerdict } : {}) } } : {}),
+      }));
   }
 
-  memoryResult(resultId: string, options?: { metadataOnly: true }) {
-    return this.db.prepare(`SELECT ${options?.metadataOnly ? "''" : "r.text"} AS text, a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
+  memoryResult(resultId: string) {
+    return this.db.prepare(`SELECT r.text AS text, a.id AS assignmentId, a.task_id AS taskId, t.project_id AS projectId,
         p.project_key AS projectKey, p.project_metadata AS projectMetadata,
         coalesce((SELECT workstation_uuid FROM workstation_evidence_origins WHERE last_result_rowid >= r.rowid
           ORDER BY last_result_rowid, rowid LIMIT 1), (SELECT workstation_uuid FROM workstation_identity)) AS workstationUuid
@@ -553,13 +496,6 @@ export class Store {
       WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(assignmentId) as
       { taskId: string; instruction: string; state: string; error: string | null; resultText: string | null;
         workstationUuid: string } | undefined;
-  }
-
-  /** The task an assignment currently belongs to, after any session moves. */
-  assignmentTaskId(assignmentId: string) {
-    const row = this.db.prepare(`SELECT a.task_id AS taskId FROM assignments a JOIN tasks t ON t.id = a.task_id
-      WHERE a.id = ? AND t.lifecycle <> 'deleted'`).get(assignmentId);
-    return row ? String(row.taskId) : undefined;
   }
 
   projectRegistrations() {
@@ -908,11 +844,6 @@ export class Store {
         throw new RequestError(409, "目标任务已更新，请刷新后再移动", "TASK_VERSION_CHANGED");
       }
     }
-    // A frozen trajectory batch reads these tasks' turns until it settles.
-    if (this.db.prepare(`SELECT 1 FROM memory_dream_trajectories WHERE task_id IN (?, ?) AND batch IS NOT NULL LIMIT 1`)
-      .get(sourceTaskId, "taskId" in target ? target.taskId : sourceTaskId)) {
-      throw new RequestError(409, "记忆正在整理相关任务，请稍后再移动", "TASK_MEMORY_BUSY");
-    }
     const { rows, segmentOf } = this.sessionSegments(sourceTaskId);
     const selected = new Set(sessionKeys === "all" ? segmentOf.values() : sessionKeys);
     const known = new Set(segmentOf.values());
@@ -986,12 +917,11 @@ export class Store {
    */
   organizeCandidates(projectId: string, since: string, limit = 30) {
     const tasks = this.db.prepare(`SELECT t.id AS taskId, t.title, t.objective,
-        max(t.created_at, coalesce(max(a.started_at), ''), coalesce(max(m.finished_at), '')) AS activeAt,
-        EXISTS (SELECT 1 FROM memory_dream_trajectories d WHERE d.task_id = t.id AND d.batch IS NOT NULL) AS memoryBusy
+        max(t.created_at, coalesce(max(a.started_at), ''), coalesce(max(m.finished_at), '')) AS activeAt
       FROM tasks t LEFT JOIN assignments a ON a.task_id = t.id LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE t.project_id = ? AND t.lifecycle = 'active' GROUP BY t.id HAVING activeAt >= ?
       ORDER BY activeAt DESC, t.rowid DESC LIMIT ?`).all(projectId, since, limit) as {
-        taskId: string; title: string | null; objective: string; activeAt: string; memoryBusy: number;
+        taskId: string; title: string | null; objective: string; activeAt: string;
       }[];
     const ownerOf = this.db.prepare("SELECT task_id AS taskId FROM assignments WHERE id = ?");
     return tasks.flatMap(task => {
@@ -1016,10 +946,10 @@ export class Store {
         return { key, toolId: first.toolId, firstInstruction: first.instruction.slice(0, 200), lastAnswer: answered?.answer ?? null,
           firstAt: times[0] ?? null, lastAt: times.at(-1) ?? null,
           ...(forkKey && forkKey !== key ? { forkFromKey: forkKey } : {}), ...(forkTask ? { forkFromTaskId: forkTask } : {}),
-          movable: !task.memoryBusy && !this.moveRejections(rows, members).size };
+          movable: !this.moveRejections(rows, members).size };
       });
       return [{ taskId: task.taskId, title: task.title, objective: task.objective.slice(0, 200), version: this.resumeVersion(task.taskId),
-        memoryBusy: Boolean(task.memoryBusy), mergeable: !task.memoryBusy && rows.length > 0 && !this.moveRejections(rows, rows).size,
+        mergeable: rows.length > 0 && !this.moveRejections(rows, rows).size,
         segments }];
     });
   }
@@ -1975,7 +1905,7 @@ export class Store {
       LEFT JOIN assignment_sessions cutoff_s ON cutoff_s.assignment_id = s.fork_delivered_from_assignment_id
       WHERE t.project_id = ? AND a.tool_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND f.branch_session_id = ?
       ORDER BY a.rowid DESC LIMIT 1`);
-    const history: ContextHistory[] = [];
+    let history: ContextHistory[] = [];
     const visited = new Set<string>();
     let current: string | null = sessionId;
     let assignmentBefore = initialCutoff ? initialCutoff.assignmentBefore : Number.MAX_SAFE_INTEGER;
@@ -1986,9 +1916,9 @@ export class Store {
     while (current && !visited.has(current)) {
       const observed = context.all(resultThrough, resultAssignmentBefore, projectId, toolId, scopes, current,
         assignmentBefore, attemptThrough, attemptBefore, attemptBefore);
-      for (const row of observed) {
-        if (typeof row.included === "string") history.push({ included: JSON.parse(row.included), uncertain: Boolean(row.uncertain) });
-      }
+      // Ancestors are visited after their forks but mounted their context earlier.
+      history = [...observed.flatMap(row => typeof row.included === "string"
+        ? [{ included: JSON.parse(row.included) as ContextHistory["included"], uncertain: Boolean(row.uncertain) }] : []), ...history];
       visited.add(current);
       const parent = ancestor.get(projectId, toolId, scopes, current) as
         { parentId: string | null; forkRowid: number; resultCutoff: number | null;
@@ -2019,15 +1949,16 @@ export class Store {
 
   frozenContextForExecution(assignmentId: string) {
     const row = this.db.prepare(`SELECT compiled_prompt AS compiledPrompt, project_identity AS projectIdentity,
-      json_extract(manifest, '$.mode') AS mode, json_array_length(manifest, '$.included') AS includedCount,
+      json_extract(manifest, '$.mode') AS mode,
+      json_extract(manifest, '$.memoryMcp') AS memoryMcp, json_array_length(manifest, '$.included') AS includedCount,
       CASE WHEN project_identity IS NULL THEN EXISTS (
         SELECT 1 FROM json_each(manifest, '$.included') i WHERE json_extract(i.value, '$.scope') LIKE 'project:%'
       ) ELSE 0 END AS unverifiedProjectMemory
       FROM assignment_contexts WHERE assignment_id = ?`).get(assignmentId) as
       { compiledPrompt: string; projectIdentity: string | null; unverifiedProjectMemory: number;
-        mode: ContextMode; includedCount: number } | undefined;
+        mode: ContextMode; memoryMcp: number | null; includedCount: number } | undefined;
     if (!row) return;
-    return { compiledPrompt: row.compiledPrompt, mode: row.mode, includedCount: row.includedCount,
+    return { compiledPrompt: row.compiledPrompt, mode: row.mode, memoryMcp: row.memoryMcp === 1, includedCount: row.includedCount,
       unverifiedProjectMemory: Boolean(row.unverifiedProjectMemory),
       projectProof: row.projectIdentity ? JSON.parse(row.projectIdentity) as ProjectIdentity : undefined };
   }

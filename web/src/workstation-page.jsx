@@ -1782,12 +1782,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const canCompileContext = contextCapability(bootstrap);
   const { canOpen: canOpenPersonalAgent, organizeProjectIds } = paAccess(bootstrap, workstation);
   const paApi = useMemo(() => createPaApi(api, bootstrap?.workstationUuid), [api, bootstrap?.workstationUuid]);
-  const canOpenMemory = canCompileContext || Boolean(bootstrap?.memory?.indexProblem);
-  const inboxCount = bootstrap?.memory?.inboxCount;
   const memoryAccess = {
     api, workstation, workstationUuid: bootstrap?.workstationUuid,
     writable: bootstrap?.capabilities?.memoryWrites === true,
-    indexProblem: bootstrap?.memory?.indexProblem,
     findWorkstation: async uuid => {
       const candidates = (selectableWorkstations ?? []).filter(entry => entry.key !== workstation.storageKey(""));
       const matches = (await Promise.allSettled(candidates.map(async entry => {
@@ -2401,7 +2398,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       <PwaTitlebar target={targetLabel} connection={connection.label} />
       <WorkstationSidebar open={sidebarOpen} toolsPage={toolsPage} memoryPage={memoryPage} personalAgentPage={personalAgentPage} taskId={taskId}
         onOpenPersonalAgent={canOpenPersonalAgent && (visible || !workstation.instanceId) ? openPersonalAgent : undefined}
-        onOpenMemory={canOpenMemory ? openMemory : undefined} inboxCount={inboxCount}
+        onOpenMemory={canCompileContext ? openMemory : undefined}
         projectNames={projectNames} toolNames={toolNames}
         bootstrap={bootstrap} connection={connection} pinnedSummaries={visible ? pinnedSummaries : undefined}
         sidebarFacts={getSidebarFacts(bootstrap?.workstationUuid)}
@@ -2513,9 +2510,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               onFollowTask={followTaskLink} taskHref={taskLink} onOrganizeMoved={applyOrganizeReceipt}
               organizeRefresh={organizeRefresh} disabled={accessLost || Boolean(connectionError)} />
               : bootstrap && <p className="muted">当前工作机未启用 PA。</p>)
-              : memoryPage ? visible && (canOpenMemory && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))}
-              tasks={bootstrap.tasks ?? []} inboxCount={inboxCount} inboxDecisionRevision={bootstrap.memory?.inboxDecisionRevision}
-              onMemoryChange={() => setQueueReload(value => value + 1)} selectedProposal={new URLSearchParams(location.search).get("proposal")} />
+              : memoryPage ? visible && (canCompileContext && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))} />
               : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
               : toolsPage ? bootstrap && <ToolCenter key={bootstrap.workstationUuid} workstation={workstation} workstationUuid={bootstrap.workstationUuid}
                 toolAuthCapability={bootstrap.capabilities?.toolAuth}

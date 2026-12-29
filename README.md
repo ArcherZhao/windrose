@@ -8,7 +8,7 @@
 
 - 每个新任务单独开会话。回到任务页可继续原会话、分叉或跨工具交接，不能直接选择或跟看外部会话。支持历史读取的工具可为本任务已交付的会话补查分叉点，补查不返回聊天正文。
 - 同机助理任务共享 `~/.windrose/assistant`（开发实例为 `~/.windrose/assistant.dev`）。不同会话可并行，避免同时改写同名文件。归档或删除任务会保留共享文件和已保存的长期记忆。
-- 在「记忆」选择「个人助理」保存偏好。新会话按相关性召回助理记忆和全局规则。普通项目不会自动召回助理专属记忆。助理任务不参与自动交付复盘或轨迹提取。
+- 在「记忆 → 记忆文件」选择「个人助理」可编辑助理专属记忆。助理会话会带上助理记忆索引和全局规则，普通项目不会带上助理专属记忆。助理任务不参与后台整编。
 - 同一系统账户下的多个生产实例会使用同一目录。已授权操作者可接触共享内容，工具权限仍由各工具和审批配置决定。备份时一并保存工作目录、数据库及记忆根。
 - 首次使用自动绑定目录。目录丢失或被替换后暂停助理执行，请恢复原目录。`@windrose-assistant` 是内置 ID，普通项目的 `id` 和 `previousId` 均不得使用。普通项目仍可使用 `windrose-assistant`。
 - macOS 上，助理绑定目录时记录卷 UUID。真实路径、inode、非零创建时间和卷 UUID 一致，仅设备号变化时，启动或派发会自动恢复。旧库在原目录身份完全匹配时补录卷 UUID。设备号变化但无法核实原卷，或明确检测到卷 UUID 变化时，请核对原目录，再到「项目管理」中的「个人助理」点击「确认原目录」。设备号和目录身份均一致时，暂时读不到卷 UUID 仍可使用。整卷复制或还原可能保留这些标识。
@@ -107,21 +107,48 @@ PA 默认关闭。要启用，在工作机 `windrose.local.json` 顶层添加以
 
 ## 记忆与上下文
 
-记忆默认启用，根目录为 `~/.windrose/memory`。运行 `pnpm run memory:init` 生成个人规则模板，加 `-- --project <项目 ID>` 可同时初始化项目公约。已有主库时，先停用使用该库的工作机服务。可以直接编辑这些文件，也可以在工作台侧栏「记忆」中查看和保存。
+记忆默认启用，根目录为 `~/.windrose/memory`，都是普通 Markdown 文件，无需逐条审批。
 
-派发栏的「上下文」可查看本次将发送的原文、固定或剔除记忆。新会话和结果交接可附带自动记忆。原生续聊和分叉仅附带本次明确固定的新增记忆。派发卡片可按持久化记录查看冻结正文和发送状态。`AGENTS.md` 由工具原生读取，只有写入 `memory.injectRepoAgentsMdTools` 的工具才会由 Windrose 额外挂载。
+| 文件 | 内容 | 谁来写 |
+| --- | --- | --- |
+| `system/USER.md` | 个人铁律，每次派发和审稿都会带上 | 仅用户本人 |
+| `system/observed-preferences.md` | 跨项目通用的习惯，最多 40 行 | 后台整编、PA、用户 |
+| `projects/<项目>/active-threads.md` | 正在推进的工作 | 后台整编、PA、用户 |
+| `projects/<项目>/gotchas.md` | 环境和工具的暗坑，以及只适用于本项目的约定 | 后台整编、PA、用户 |
+| `projects/<项目>/topics/*.md` | 按主题维护的取舍、否决路线和现状，最多 30 篇 | 后台整编、PA、用户 |
+| `projects/<项目>/INDEX.md` | 以上项目文件的索引 | 程序生成，不可编辑 |
 
-在 `windrose.local.json` 中设置 `memory.readOnly: true` 可让其他主库读取同一记忆根，`memory.remoteWrites: false` 可从认证远端关闭记忆写入和重建，`memory.enabled: false` 可关闭记忆。Dreaming 默认关闭。启用时在 `memory.dreaming` 中选择模型服务。该凭据仅供工作机调用 Dreaming，工具使用各自的凭据。模型会收到待复盘的有界任务结果，提案在来源工作机审批后才进入项目记忆。
+运行 `pnpm run memory:init` 生成 `USER.md` 模板。已有主库时，先停用使用该库的工作机服务。
 
-派生索引打不开时，工作台仍可使用普通派发，也可以核对已有记忆写入。打开本机「记忆」按提示操作。索引暂时被占用时，释放占用后点击「重试打开索引」。索引损坏时，点击「备份并重建索引」。Windrose 会先核对归属并保存旧索引及日志，再用任务记录和记忆文件重建。任务主库和记忆原文保留。若归属无法确认，可在配置中把 `memory.indexDatabasePath` 指向独立的空路径，再重启生成新索引。旧文件留作核对。
+新会话和结果交接会带上 `USER.md`、观察到的偏好和项目索引。审稿以 `gotchas.md` 代替索引。项目已有记忆时，支持 MCP 的工具还会挂载只读的 `windrose-memory`，Agent 可用 `memory_read` 和 `memory_search` 按需查细节，这两个工具不弹审批。后台归纳的内容会标明仅供参考。派发栏的「上下文」可查看本次将发送的原文，也可以关闭本次记忆。`AGENTS.md` 由工具原生读取，只有写入 `memory.injectRepoAgentsMdTools` 的工具才会由 Windrose 额外挂载。
 
-多机同步时，把记忆根独立建为 Git 仓库并使用私有远端。每台工作机使用独立签出，由操作者提交、拉取和推送。Windrose 将设备本地的 `.windrose-local/` 加入 Git 本地忽略项。任务主库、派生索引和覆盖前备份保存在本机。
+侧栏「记忆」的「近期动态」列出最近 30 次变更及差异，可以撤销，撤销本身也能再撤销。恢复较早的一条会覆盖同一文件之后的更新，按钮上会写明次数。工作机保留最近 100 次变更。
 
-Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身份时，在 `projects[]` 中配置独立的 `memoryKey`，也可为明确需要共享记忆的项目配置相同的值。缺少归属证明的旧目录留在原处。Dreaming 只使用交付时已记录项目身份且仍能匹配当前项目的结果。
+在 PA 对话中可以直接说「记住」或「忘掉」某事。PA 只能读写已授权且允许读取任务的项目记忆，不能修改 `USER.md`。
 
-### Dreaming 模型服务
+在 `windrose.local.json` 中设置 `memory.readOnly: true` 可让其他主库读取同一记忆根，`memory.enabled: false` 可关闭记忆。`memory.remoteWrites: false` 会禁止从认证远端写入记忆，PA 也不再写入，因为它的消息不区分来源。
 
-Windrose 使用 AI SDK 直连 Chat Completions 服务。启用时须指定 `provider`。以下是两份完整的 `memory.dreaming` 配置，选一份替换该对象。示例只授权项目 `example` 生成审核建议和提取轨迹，请替换为实际项目 ID。交付结果复盘独立运行，范围不受该名单限制。
+多机同步时，把记忆根独立建为 Git 仓库并使用私有远端。每台工作机使用独立签出，由操作者提交、拉取和推送。Windrose 将设备本地的 `.windrose-local/` 加入 Git 本地忽略项。任务主库和变更记录保存在本机。
+
+Git 项目以 Git 展开并规范化后的 origin 匹配。无法确认仓库身份时，在 `projects[]` 中配置独立的 `memoryKey`，也可为明确需要共享记忆的项目配置相同的值。
+
+#### 从旧版记忆升级
+
+旧版的待审提案、决策和偏好文件需要迁移一次。**先停止工作机服务并完成迁移，再启动新版。** 先启动新版会让后台整编从头处理全部历史任务，之后再迁移还会覆盖它已整理的文件。
+
+```sh
+pnpm run memory:migrate-v2
+```
+
+迁移会用 `memory.dreaming` 中配置的模型，把旧条目归并为新文件。旧文件先备份到主库旁的 `memory-backups/legacy-v1/`，全部成功后才清理。中途失败时重新运行即可继续。完成后请看一眼 `observed-preferences.md`，核对哪些偏好被归为跨项目通用。
+
+### 后台整编（默认关闭）
+
+在 `memory.dreaming` 中启用后，工作机空闲满 `idleMinutes` 分钟时分批读取新的交付、审稿和纠偏，先根据索引判断哪些文件受影响，再改写这几篇。没有长期价值的内容不会写入。也可以在「记忆 → 状态与维护」点击「立即整编一次」。
+
+**外发范围**　所选模型服务会收到所有未归档普通项目的用户指令、交付摘要、审稿结论、裁决理由，以及相关记忆文件原文。跨项目偏好只依据用户原话更新。启用前请确认所有当前及未来项目都允许发送这些内容。
+
+Windrose 使用 AI SDK 直连 Chat Completions 服务。启用时须指定 `provider`。以下是两份完整的 `memory.dreaming` 配置，选一份替换该对象。
 
 **OpenAI**。设置工作机环境变量 `WINDROSE_DREAM_API_KEY`，确认账号可使用所选模型。使用官方服务时可省略 `baseUrl`，使用自定义地址时必须显式指定 `apiKeyEnv`。
 
@@ -135,14 +162,7 @@ Windrose 使用 AI SDK 直连 Chat Completions 服务。启用时须指定 `prov
   "reasoningEffort": "high",
   "maxOutputTokens": 16384,
   "requestTimeoutMs": 180000,
-  "idleMinutes": 5,
-  "reviewProjectIds": ["example"],
-  "trajectoryTasteEnabled": true,
-  "trajectorySettleMinutes": 30,
-  "autoApproveProjectIds": [],
-  "autoApproveRevised": false,
-  "autoDismissDuplicates": false,
-  "autoApproveDailyLimit": 12
+  "idleMinutes": 5
 }
 ```
 
@@ -157,69 +177,32 @@ Windrose 使用 AI SDK 直连 Chat Completions 服务。启用时须指定 `prov
   "model": "qwen2.5:14b",
   "maxOutputTokens": 8192,
   "requestTimeoutMs": 180000,
-  "idleMinutes": 5,
-  "reviewProjectIds": ["example"],
-  "trajectoryTasteEnabled": true,
-  "trajectorySettleMinutes": 30,
-  "autoApproveProjectIds": [],
-  "autoApproveRevised": false,
-  "autoDismissDuplicates": false,
-  "autoApproveDailyLimit": 12
+  "idleMinutes": 5
 }
 ```
 
-交付提取、轨迹偏好提取和提案审核共用以下设置。
+其余设置如下。
 
-- `structuredOutput` 按工作机选择，与 `provider` 独立。省略或设为 `"text"` 时仅用提示词要求 JSON，不发送 `response_format`。只支持 JSON 模式的服务可选 `"json_object"`。支持严格 JSON Schema 的服务可选 `"json_schema"`，三类请求各自指定字段和类型。所有模式均保留业务校验和证据核验。
-- 服务明确拒绝指定格式或报告约束未生效时，Dreaming 暂停，不会自动改用其他模式。请按该模型实际支持的能力调整 `memory.dreaming.structuredOutput`，再重启工作机。若服务静默忽略参数，客户端无法仅凭一次格式正确的响应确认服务端已启用约束。
+- `structuredOutput` 按工作机选择，与 `provider` 独立。省略或设为 `"text"` 时仅用提示词要求 JSON，不发送 `response_format`。只支持 JSON 模式的服务可选 `"json_object"`。支持严格 JSON Schema 的服务可选 `"json_schema"`。所有模式都会校验返回内容。
+- 服务明确拒绝指定格式或报告约束未生效时，整编暂停，不会自动改用其他模式。请按该模型实际支持的能力调整 `memory.dreaming.structuredOutput`，再重启工作机。若服务静默忽略参数，客户端无法仅凭一次格式正确的响应确认服务端已启用约束。
 - `apiKeyEnv` 是环境变量名，默认 `WINDROSE_DREAM_API_KEY`。该变量和显式指定的凭据变量会从 ACP 工具环境中移除，包括工具自己配置的同名变量。
 - `reasoningEffort` 可省略以使用模型默认值。Windrose 统一接受 `none`、`low`、`medium`、`high`、`xhigh` 五档。所有 OpenAI 模型按同一规则处理。支持所选档位时按原值发送，SDK 已知不支持时会调整档位或省略参数，并输出提示。兼容端点需自行支持所选档位，不确定时省略。指定推理强度后不同时发送温度参数。
 - `maxOutputTokens` 控制单次生成上限，OpenAI 默认 16,384，兼容服务默认 8,192。推理 token 也占用额度。响应体上限为 64 KiB。
 - `requestTimeoutMs` 为单次模型请求超时，允许 1,000 至 1,800,000 毫秒的整数，默认 180,000 毫秒。
 
-遇到缺少 OpenAI 凭据、认证失败或明确的模型配置错误时，Dreaming 暂停后台请求。可在「记忆 → 索引与维护」查看状态。修正配置或启动环境后重启工作机恢复。已有提案仍可人工处理。若服务对交付结果返回无法确认为配置错误的 HTTP 400 或 422，累计拒绝 3 次后仅暂停交付复盘。可在维护页手动重试，或重启工作机恢复。
-
-### 项目偏好提取（默认关闭）
-
-在 `memory.dreaming` 启用 `enabled` 和 `trajectoryTasteEnabled`，并用 `reviewProjectIds` 列出允许发送轨迹的项目 ID。填写 `["*"]` 可授权全部活跃项目，包括以后新增的项目。`*` 为保留值，不能与具体 ID 混用，也不能作为项目 ID。修改配置后重启工作机。空名单不提取轨迹。自动批准仍需在 `autoApproveProjectIds` 中列出具体项目 ID，该字段不接受 `"*"`。填写具体 ID 时，共享记忆目录不会扩大授权范围。首次启用会扫描符合条件的历史任务。任务无活动派发且静默满 `trajectorySettleMinutes`（默认 30，允许 1 至 1440 分钟）后，在工作机空闲时分批处理。
-
-**外发范围**　配置的 Dreaming 模型端点可能收到用户指令片段、关联裁决理由、审稿结论、普通派发交付摘要与相对路径。轨迹提取仅在本地匹配审稿正文，发送审稿关联与结论。每次空闲调度最多初筛 32 个任务，轨迹提取最多请求模型一次。每批最多 12 轮、14,000 字符。选择 `["*"]` 前请确认所有当前及未来项目均允许发送这些内容。轨迹提取仅在本地比对已生效和待审偏好。原有单结果提取独立运行，已批准偏好仍可能作为其他提案的审核对照材料发给模型。
-
-无需点击裁决按钮。轨迹提取只使用跨派发纠偏，跳过轮内直接注入的 Steer。到来源工作机的记忆收件箱核对原指令，手动批准后写入项目偏好。普通派发按相关性召回，独立审稿保留手写偏好静态区。关闭后不再发起新的轨迹请求或提交新写意图，已提交的本地写意图仍会完成恢复，已生成的提案可以继续处理。
+遇到缺少凭据、认证失败或明确的模型配置错误时，整编暂停。可在「记忆 → 状态与维护」查看原因，修正后重启工作机恢复。某个项目连续失败 3 次后会跳过，点击「立即整编一次」可重试。
 
 ### 记忆评测
 
-评测 CLI 以只读连接读取任务主库，可与运行中的工作机并发使用。SQLite 可以创建或使用 `-wal`、`-shm` 边车。评测只读取记忆目录，派生索引放在内存中。
+评测 CLI 以只读连接读取任务主库，可与运行中的工作机并发使用。
 
 ```sh
 pnpm run memory:eval -- stats --days 30
-pnpm run memory:eval -- replay --limit 20 --threshold 0.40
-pnpm run memory:eval -- golden --file ~/.windrose/memory/eval/golden.json
 ```
 
-- `stats` 按任务创建时间选样本，报告平均派发轮次、指令长度、上下文人工干预和 Dreaming 提案采纳率。轨迹偏好按决定时间单列，采纳率只计算人工批准和驳回，当前待审数不受天数限制。错误归因、语义重复和一次性需求误判需在审批前抽样核对。平均派发轮次包含首轮。上下文暴露以尝试发送或确认交付的持久记录为准，证据不足的任务单列。
-- `replay` 用最近的历史指令试跑当前新会话的召回策略，展示动态挂载、Token 开销与未达阈值的候选。无法评估的样本单列，静默率以实际评估的样本为分母。
-- `golden` 读取包含 `cases` 数组的本地 JSON，按题型报告召回率、零泄露率、静默准确率。有用例失败或无法评估时返回非零退出码。每题声明 `id`、`projectId`、`query`，并用 `expectIncluded`、`expectExcluded`、`expectSilent` 中至少一项声明期望。无 Git 项目身份、也未配置 `memoryKey` 的本地项目需要从主库读取工作机身份。
+按任务创建时间选样本，报告平均派发轮次、指令长度、记忆占用、挂载 MCP 的派发数、各来源的记忆变更数及撤销率。上下文暴露以尝试发送或确认交付的持久记录为准，证据不足的任务单列。
 
-手动剔除和成功固定的动态记忆可导出为当前新会话的黄金集素材。导出包含历史指令原文，请保存在本地私有目录。
-
-```sh
-mkdir -p var
-pnpm --silent run memory:eval -- stats --export-overrides > var/eval-overrides.json
-```
-
-使用 `pnpm run memory:migrate-legacy -- list` 盘点旧 Git 项目记忆。清单显示候选项目和现有归属线索，候选需人工核实。项目公约、决策、事实和关系文件可单独选择，项目技能与意图也可以逐条认领。
-
-```sh
-pnpm run memory:migrate-legacy -- preview --source OLD_KEY --project PROJECT_ID --entry decisions/example.md
-pnpm run memory:migrate-legacy -- apply --source OLD_KEY --project PROJECT_ID --entry decisions/example.md --confirm PREVIEW_DIGEST
-```
-
-可重复传入 `--entry` 预览一批条目。技能使用 `skills/<slug>/SKILL.md`，意图使用 `'intentions/active.yaml#<id>'`。先看目标路径、作用域和冲突，再用输出的 `digest` 确认。预览若提示主库有未归并日志，正常停止工作机服务后重新预览。应用也需在同一主库的服务停止后进行。
-
-迁移复制所选条目并保留原件。同一主库中的既有认领会显示在清单里。旧记忆改名时，明确的源 ID 仍沿用原认领。无法证明与历史认领关系的条目需先核对。确认摘要只适用于预览时的记忆根和项目身份。目标文件已有不同内容时，先人工对照合并，或从本批选择中移除该项。影响本批认领的源、目标或项目身份变化后重新预览。
-
-整机迁移保留主库和两项 UUID，旧工作机保持停用。独立克隆使用排空后的主库一致快照，在目的副本首次启动前运行 `pnpm run memory:rekey-workstation -- --database <目的副本路径>`，并使用独立可写记忆签出及新派生索引。回退旧版前，暂停新派发、记忆变更和后台复盘，等在途派发与写意图结清后执行排空查询。 [回退 SQL 与迁移步骤](docs/memory-context-plan.md#74-版本回退规格覆盖在途队列未结算意图与浏览器待确认请求)
+整机迁移保留主库和两项 UUID，旧工作机保持停用。独立克隆使用排空后的主库一致快照，在目的副本首次启动前运行 `pnpm run memory:rekey-workstation -- --database <目的副本路径>`，并使用独立可写记忆签出。
 
 ## 键盘快捷键
 
@@ -310,7 +293,7 @@ PA 设备提醒仅在本机工作台开启。设定 `personalAgent.enabled` 和 
 
 用 Node.js 26.9.0+ 安装依赖并准备 `windrose.local.json` 后，运行 `pnpm dev`，打开 `http://127.0.0.1:5173`。保存前端 CSS 或 React 组件即可看到更新，无需预先构建。修改后端代码或工作机配置后，重启 `pnpm dev`。
 
-开发服务只监听本机。文件数据库与显式配置的派生索引使用 `.dev` 后缀，默认派生索引从实际开发数据库路径生成。可写记忆根同样使用 `.dev` 后缀。只读开发实例可以查看配置的记忆根。
+开发服务只监听本机。文件数据库使用 `.dev` 后缀。可写记忆根同样使用 `.dev` 后缀。只读开发实例可以查看配置的记忆根。
 
 前端提示的选用规则见[界面提示规范](docs/ui-feedback.md)。
 

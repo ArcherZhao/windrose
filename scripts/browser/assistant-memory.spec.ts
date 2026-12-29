@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -67,70 +66,35 @@ async function memoryWorkstation(webRoot: string) {
   }
 }
 
-test("普通项目移除后旧页面搜索不会取得助理记忆键", async ({ page, browserBuild, request }) => {
+test("记忆范围移除后保留原草稿且无法写入，选择助理后写入助理自己的记忆", async ({ page, browserBuild, request }) => {
   const workstation = await memoryWorkstation(browserBuild);
   try {
     const { origin } = workstation;
     await page.goto(origin + "/?memory");
+    await page.getByRole("button", { name: "记忆文件" }).click();
     const scope = page.getByRole("combobox", { name: "记忆范围" });
     await scope.selectOption(oldId);
-    const create = page.getByRole("button", { name: "新建文件" });
-    await expect(create).toBeVisible();
-    const boot = await (await request.get(origin + "/api/bootstrap")).json();
-    const { projectKey: oldKey } = await (await request.get(origin + "/api/memory/items?projectId=" + oldId)).json();
-    // Hold only bootstrap metadata to simulate the normal interval before the next refresh.
-    // The memory request itself reaches the restarted workstation without interception.
-    await page.route("**/api/bootstrap", route => route.fulfill({ json: boot }));
-    await workstation.removeProject();
-    const read = page.waitForResponse(response => {
-      const url = new URL(response.url());
-      return url.pathname === "/api/memory/items" && url.searchParams.get("q") === "旅行预算";
-    });
-    await page.getByRole("searchbox", { name: "查找文件" }).fill("旅行预算");
-    const response = await read;
-    expect(response.ok()).toBe(false);
-    expect(await response.json()).not.toHaveProperty("projectKey");
-    await expect(scope).toHaveValue(oldId);
-    await expect(create).toBeHidden();
-    const current = await (await request.get(origin + "/api/memory/items?kind=assistant&projectId=" + assistantId)).json();
-    expect(current.projectKey).not.toBe(oldKey);
-    await page.unroute("**/api/bootstrap");
-  } finally { await page.close(); await workstation.close(); }
-});
-
-test("记忆范围移除后保留原草稿，明示选择助理才能创建新记忆", async ({ page, browserBuild, request }) => {
-  const workstation = await memoryWorkstation(browserBuild);
-  try {
-    const { origin } = workstation;
-    await page.goto(origin + "/?memory");
-    const scope = page.getByRole("combobox", { name: "记忆范围" });
-    await scope.selectOption(oldId);
-    const create = page.getByRole("button", { name: "新建文件" });
-    await create.click();
-    const filePath = page.getByLabel("文件路径");
-    const content = page.getByLabel("文件正文");
-    const oldPath = await filePath.inputValue();
-    await content.fill("旧项目草稿");
+    const { projectKey: oldKey } = await (await request.get(`${origin}/api/memory/files?projectId=${oldId}`)).json();
+    await page.getByRole("button", { name: "gotchas.md" }).click();
+    const editor = page.getByRole("textbox", { name: "gotchas.md" });
+    await editor.fill("旧项目草稿");
     await workstation.removeProject();
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await expect(scope.locator("option:checked")).toHaveText("原项目不可用");
-    await expect(create).toBeHidden();
-    await expect(filePath).toHaveValue(oldPath);
-    await expect(content).toHaveValue("旧项目草稿");
-    await expect(page.getByRole("button", { name: "保存记忆文件" })).toBeDisabled();
-    page.once("dialog", dialog => dialog.accept());
+    await expect(editor).toHaveValue("旧项目草稿");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.getByRole("alert")).toBeVisible();
+    await expect(editor).toHaveValue("旧项目草稿");
+
     await scope.selectOption(assistantId);
-    await expect(content).toBeHidden();
-    const { projectKey } = await (await request.get(origin + "/api/memory/items?kind=assistant&projectId=" + assistantId)).json();
-    await create.click();
-    await expect(filePath).toHaveValue(`projects/${projectKey}/facts/`);
-    await filePath.fill(`projects/${projectKey}/facts/preference.md`);
-    await content.fill(`---\nid: ${randomUUID()}\nkind: preference\nscope: project:${projectKey}\nstatus: active\ntrust: user_explicit\ntitle: 旅行预算\n---\n旅行预算使用人民币\n`);
-    const saved = page.waitForResponse(response => response.url() === origin + "/api/memory/items" && response.request().method() === "POST");
-    await page.getByRole("button", { name: "保存记忆文件" }).click();
-    expect((await saved).status()).toBe(201);
-    await expect(page.getByRole("button", { name: "preference.md" })).toBeVisible();
-    await page.getByRole("button", { name: "preference.md" }).click();
-    await expect(content).toHaveValue(/旅行预算使用人民币/);
+    await page.getByRole("button", { name: "gotchas.md" }).click();
+    await expect(editor).toHaveValue("");
+    await editor.fill("旅行预算使用人民币");
+    await page.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(page.getByText("已保存。")).toBeVisible();
+    const { projectKey } = await (await request.get(`${origin}/api/memory/files?projectId=${assistantId}`)).json();
+    expect(projectKey).not.toBe(oldKey);
+    const read = `${origin}/api/memory/file?${new URLSearchParams({ projectId: assistantId, path: `projects/${projectKey}/gotchas.md` })}`;
+    expect((await (await request.get(read)).json()).content).toBe("旅行预算使用人民币");
   } finally { await page.close(); await workstation.close(); }
 });

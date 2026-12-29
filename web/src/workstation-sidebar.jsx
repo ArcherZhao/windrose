@@ -129,7 +129,7 @@ function RemoteWorkstations({ directory, load, onSwitch, active }) {
   </details>;
 }
 
-export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentPage, onOpenPersonalAgent, onOpenMemory, inboxCount, taskId, projectNames, toolNames, bootstrap, connection,
+export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentPage, onOpenPersonalAgent, onOpenMemory, taskId, projectNames, toolNames, bootstrap, connection,
   onNavigate, onOpenHistory, onManageProjects, onCancel, cancellingPath, cancelDisabled, cancellationFeedback,
   directory, loadDirectory, onSwitch, localEntry, onOpenOverview, onNewTask, newTaskHref, overviewActive, targetLabel,
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, historyTitle, pending, overviewTasks, queueOpen,
@@ -269,9 +269,8 @@ export function WorkstationSidebar({ open, toolsPage, memoryPage, personalAgentP
       <SidebarManageNav items={[
         { key: "tools", label: "工具", name: "工具", icon: Wrench, href: toolsLink, current: toolsPage,
           onClick: event => onNavigate(event, null, true) },
-        onOpenMemory && { key: "memory", label: "记忆", name: inboxCount > 0 ? `记忆，${inboxCount} 条待审` : "记忆", icon: Brain,
-          href: memoryLink, current: memoryPage, onClick: event => followLink(event, onOpenMemory),
-          badge: inboxCount > 0 && <span className="memory-badge" aria-hidden="true">{inboxCount}</span> },
+        onOpenMemory && { key: "memory", label: "记忆", name: "记忆", icon: Brain,
+          href: memoryLink, current: memoryPage, onClick: event => followLink(event, onOpenMemory) },
         onManageProjects && { key: "projects", label: "项目", name: "项目管理", icon: FolderOpen, dialog: true, onClick: onManageProjects },
         { key: "history", label: "历史", name: historyTitle, icon: History, dialog: true, buttonRef: historyButtonRef,
           disabled: !onOpenHistory, onClick: onOpenHistory },

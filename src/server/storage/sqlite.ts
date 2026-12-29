@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import { initializeMemoryWrites, requestDigest } from "../../memory/write-intent.ts";
+import { requestDigest } from "../command-digest.ts";
 import { activeAssignmentStates } from "../task-history.ts";
 import { occupiedAssignmentStates } from "./dispatch-session-sql.ts";
 
@@ -182,7 +182,22 @@ export function initializeSchema(db: DatabaseSync) {
       WHERE assignment_id IS NULL;
   `);
   writeTransaction(db, () => {
-    initializeMemoryWrites(db);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
+        project_key TEXT PRIMARY KEY,
+        last_result_rowid INTEGER NOT NULL DEFAULT 0,
+        last_verdict_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS memory_changelog (
+        id TEXT PRIMARY KEY,
+        created_at TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        project_key TEXT,
+        summary TEXT NOT NULL,
+        files_json TEXT NOT NULL
+      );
+    `);
     if (!db.prepare("PRAGMA table_info(assistant_workspace)").all().some(column => column.name === "volume_uuid")) {
       db.exec("ALTER TABLE assistant_workspace ADD COLUMN volume_uuid TEXT");
     }

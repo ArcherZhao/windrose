@@ -3,20 +3,17 @@ import { basename, dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { serviceConfigPath } from "../src/config-path.ts";
 import { memoryPath, memoryRootPath, readMemoryFile } from "../src/memory/fs-store.ts";
+import { userRulesTemplate } from "../src/memory/markdown-store.ts";
 import { checkProjectIdentity, getProjectIdentity } from "../src/memory/project-key.ts";
 import { withScaffoldRoot } from "../src/memory/root-owner.ts";
-import { hasMemoryResourceReservation } from "../src/memory/write-intent.ts";
 import { acquireProcessLock } from "../src/process-lock.ts";
 import { ProjectCatalog } from "../src/server/project-management.ts";
 import { loadConfig } from "../src/server/service-config.ts";
 import { Store } from "../src/server/store.ts";
 
-function prepareFile(root: string, path: string, content: string, store?: Store) {
+function prepareFile(root: string, path: string, content: string) {
   const filename = memoryPath(root, path);
   if (readMemoryFile(root, path)) return;
-  if (store && hasMemoryResourceReservation(store.memoryWriteDatabase(), root, [path])) {
-    throw new Error("相关记忆文件已有待处理请求");
-  }
   mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
   try { writeFileSync(filename, content, { flag: "wx", mode: 0o600 }); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !readMemoryFile(root, path)) throw error;
@@ -60,13 +57,12 @@ function run() {
       const checked = identity && checkProjectIdentity(canonical, identity);
       if (checked && !checked.valid) throw new Error(checked.warning ?? "无法确认项目记忆身份");
       if (checked?.warning) console.warn(checked.warning);
-      prepareFile(canonical, "system/USER.md", "# 个人铁律\n\n<!-- 记录每次派发均须遵守的规则。 -->\n", store);
+      prepareFile(canonical, "system/USER.md", userRulesTemplate);
       if (identity) {
         const projectRoot = `projects/${identity.key}`;
-        if (!checked?.exists) prepareFile(canonical, `${projectRoot}/project.meta.json`, JSON.stringify(identity.metadata, null, 2) + "\n", store);
+        if (!checked?.exists) prepareFile(canonical, `${projectRoot}/project.meta.json`, JSON.stringify(identity.metadata, null, 2) + "\n");
         const verified = checkProjectIdentity(canonical, identity);
         if (!verified.exists || !verified.valid) throw new Error(verified.warning ?? "项目记忆元数据未创建");
-        prepareFile(canonical, `${projectRoot}/CONVENTIONS.md`, "# 项目公约\n\n<!-- 记录个人项目约束和常用命令。 -->\n", store);
         console.log(`项目记忆：${identity.key}`);
       }
       console.log(`记忆根：${canonical}`);
