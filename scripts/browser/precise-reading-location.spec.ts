@@ -139,7 +139,7 @@ for (const reopen of [true, false]) test(reopen
   if (reopen) {
     await expect(next).toBeFocused();
     await expect(next).toBeInViewport();
-    await expect.poll(() => graph.evaluate(element => element.scrollTop)).toBeCloseTo(saved, 0);
+    await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBeCloseTo(saved, 0);
   } else {
     await expect(graph).not.toBeVisible();
     await expect(original).toBeFocused();

@@ -73,6 +73,8 @@ export function useSidePanel({ reading, scope, visible, graph, projectTabs, isEx
       if (tab === "extra" && !state.back) hide(next);
       else { update(next); focus("tab"); }
     },
+    // Follows links inside the temporary view; the tab to return to stays the same.
+    replaceExtra: extra => update({ ...state, extra }),
     close: () => hide(closePanel(state)),
   };
 }
@@ -96,31 +98,32 @@ function PanelResize({ mainRef }) {
     onWidth={width => mainRef.current?.parentElement.style.setProperty("--panel-width", `${width}px`)} />;
 }
 
-// Views load their content after mounting, so a saved position may only become reachable later.
+// Views load and lay out their content after mounting. The saved position is applied once they are tall enough, unless the user scrolls first.
 function PanelBody({ scrolls, scrollKey, bodyRef, children }) {
   const element = useRef(null);
-  const settled = useRef(false);
   useLayoutEffect(() => {
     const body = element.current;
     const target = scrolls.get(scrollKey) ?? 0;
-    const settle = () => { settled.current = true; observer.disconnect(); };
+    let restoring = target > 0;
     const restore = () => {
+      if (!restoring) return;
       body.scrollTop = target;
-      if (body.scrollTop >= target - 1) settle();
+      restoring = Math.abs(body.scrollTop - target) >= 1;
     };
+    const stop = () => { restoring = false; };
     const observer = new ResizeObserver(restore);
     observer.observe(body.firstElementChild);
     const events = ["wheel", "pointerdown", "touchstart", "keydown"];
-    events.forEach(name => body.addEventListener(name, settle, { passive: true }));
+    events.forEach(name => body.addEventListener(name, stop, { passive: true }));
     restore();
     return () => {
       observer.disconnect();
-      events.forEach(name => body.removeEventListener(name, settle));
+      events.forEach(name => body.removeEventListener(name, stop));
+      if (!restoring) scrolls.set(scrollKey, body.scrollTop);
     };
   }, []);
   return <div id="side-panel-body" className="side-panel-body" role="tabpanel" aria-labelledby="side-panel-tab-current"
-    ref={node => { element.current = node; if (bodyRef) bodyRef.current = node; }}
-    onScroll={event => { if (settled.current) scrolls.set(scrollKey, event.currentTarget.scrollTop); }}>
+    ref={node => { element.current = node; if (bodyRef) bodyRef.current = node; }}>
     <div>{children}</div>
   </div>;
 }

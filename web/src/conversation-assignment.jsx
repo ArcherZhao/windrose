@@ -148,7 +148,7 @@ function CollapsibleInstruction({ text, query }) {
 
 export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed, bodyRead,
   feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
-  query, onOpenEvidence, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
+  query, onOpenEvidence, onOpenDocument, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, reviewIsAssistant, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
   accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations,
   selectionMenu, onReuseInstruction, taskHref, onOpenTask, onMoveSession }) {
@@ -347,7 +347,8 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         {succeeded && !item.review && (item.processFeedback?.appendUncertain ||
           item.processFeedback?.subagents?.some(child => isFollowup(child) && (child.text || child.activities?.length))) &&
           <p className="muted">后续工作或结果未明的补充未计入本轮交付，文件差异可能包含后续修改。</p>}
-        {result && <ResultArtifacts taskId={taskId} resultId={result.resultId} version={followupVersion(item.processFeedback)} />}
+        {result && <ResultArtifacts taskId={taskId} resultId={result.resultId} version={followupVersion(item.processFeedback)}
+          onOpenDocument={onOpenDocument} />}
         {(item.state === "failed" || item.state === "needs_check") && <DispatchFailureStage stage={item.failureStage} />}
         {item.error && <InlineNotice tone="status">{highlightMatch(item.error, query)}</InlineNotice>}
         {accountAlert && (item.state === "failed" || item.state === "interrupted" || item.state === "needs_check") && (() => {

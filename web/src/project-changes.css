@@ -6,8 +6,11 @@
 .change-bases button[aria-pressed=true] { color: var(--accent); background: var(--accent-soft); }
 .change-files { display: grid; grid-template-columns: minmax(0,1fr); margin: 0; padding: 0; list-style: none; }
 .change-files > li { min-width: 0; border-top: 1px solid var(--line); }
+.change-row { display: flex; align-items: center; }
+.change-row > .quiet { flex: none; min-height: 28px; font-size: var(--font-sm); }
 .change-file {
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   justify-content: flex-start;
   padding-inline: 4px;
   border: 0;
@@ -32,5 +35,5 @@
 .change-line:is([data-type=hunk],[data-type=note]) { color: var(--muted); }
 .change-line[data-type=hunk] { background: var(--sidebar); }
 @media (max-width: 760px) {
-  .change-file, .change-toolbar > *, .change-bases button { min-height: var(--touch-target); }
+  .change-file, .change-row > .quiet, .change-toolbar > *, .change-bases button { min-height: var(--touch-target); }
 }

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { changeRows, changeTotals, rootLabel } from "./project-changes-model.js";
+import { isMarkdownPath } from "./document-links.js";
 import "./project-changes.css";
 
 const rowStep = 1000;
@@ -52,10 +53,10 @@ function FileContent({ read, path, onStale }) {
   return state.content.kind === "notice" ? <p className="muted">{state.content.text}</p> : <Rows content={state.content} />;
 }
 
-function FileChange({ file, open, onToggle, children }) {
+function FileChange({ file, open, onToggle, onRead, children }) {
   const directory = file.path.endsWith("/");
   return <li>
-    <button type="button" className="change-file" aria-expanded={directory ? undefined : open} disabled={directory}
+    <div className="change-row"><button type="button" className="change-file" aria-expanded={directory ? undefined : open} disabled={directory}
       title={directory ? `${file.path}（嵌套的 Git 仓库）` : file.path} onClick={onToggle}>
       <span className="change-status" data-status={file.status} title={file.untracked ? "未跟踪的新文件" : statusNames[file.status]}>
         {file.untracked ? "新" : file.status}</span>
@@ -64,12 +65,21 @@ function FileChange({ file, open, onToggle, children }) {
       {file.binary && <span className="muted">二进制</span>}
       {file.unverified && <span className="muted">无法核验</span>}
     </button>
+    {onRead && <button type="button" className="quiet" aria-label={`阅读 ${file.path}`} onClick={event => onRead(event.currentTarget)}>阅读</button>}
+    </div>
     {open && !directory && children}
   </li>;
 }
 
-function Changes({ data, serial, projectId, read, expanded, onToggle, onBase, onStale }) {
+// The part of a listed directory's path below the project, or null when it lies outside.
+function projectRelative(project, root) {
+  if (root === project) return "";
+  return root.startsWith(project + "/") ? root.slice(project.length + 1) + "/" : null;
+}
+
+function Changes({ data, serial, projectId, read, expanded, onToggle, onBase, onStale, onOpenDocument }) {
   const { root, selected } = data;
+  const inProject = projectRelative(data.roots[0].path, root);
   const totals = useMemo(() => changeTotals(selected.files), [selected]);
   const { base, baseCommit, files, mainLabel } = selected;
   return <>
@@ -83,7 +93,9 @@ function Changes({ data, serial, projectId, read, expanded, onToggle, onBase, on
     {!files.length && base === "head" && selected.ahead && <p>此工作树有已提交的改动。{" "}
       <button type="button" className="quiet" onClick={() => onBase("main")}>查看相对 {mainLabel} 的改动</button></p>}
     <ul className="change-files">{files.map(file => <FileChange key={file.path} file={file} open={expanded.has(file.path)}
-      onToggle={() => onToggle(file.path)}>
+      onToggle={() => onToggle(file.path)}
+      onRead={inProject !== null && file.status !== "D" && isMarkdownPath(file.path)
+        ? trigger => onOpenDocument(inProject + file.path, trigger) : undefined}>
       <FileContent key={serial} read={read} onStale={onStale}
         path={requestPath(projectId, "/file", { root, baseCommit, path: file.path })} />
     </FileChange>)}</ul>
@@ -92,7 +104,7 @@ function Changes({ data, serial, projectId, read, expanded, onToggle, onBase, on
   </>;
 }
 
-export default function ProjectChanges({ read, projectId, scope }) {
+export default function ProjectChanges({ read, projectId, scope, onOpenDocument }) {
   const key = JSON.stringify([scope, projectId]);
   const [choice, setChoice] = useState(() => choices.get(key) ?? {});
   const [serial, setSerial] = useState(0);
@@ -146,7 +158,7 @@ export default function ProjectChanges({ read, projectId, scope }) {
     </>
       : !data ? <p className="muted" role="status">正在读取改动…</p>
       : !data.selected ? <p className="muted">所选目录不是 Git 仓库。</p>
-      : <Changes data={data} serial={state.serial} projectId={projectId} read={read} expanded={expanded} onStale={refresh}
+      : <Changes data={data} serial={state.serial} projectId={projectId} read={read} expanded={expanded} onStale={refresh} onOpenDocument={onOpenDocument}
         onBase={base => choose({ ...choice, base })}
         onToggle={path => setExpanded(current => {
           const next = new Set(current);

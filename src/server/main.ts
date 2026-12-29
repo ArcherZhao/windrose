@@ -56,6 +56,7 @@ import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredent
   registerRemoteWorkstations } from "./remote-workstations.ts";
 import { isRemotePrivateFile } from "./remote-private-files.ts";
 import { createArtifactReader, inside, registerArtifactRoutes, type ArtifactPrivacy } from "./artifacts.ts";
+import { registerProjectDocumentRoutes } from "./project-documents.ts";
 import { isProjectChangesFailure, registerProjectChangeRoutes } from "./project-changes.ts";
 import { registerSessionReaders } from "./routes/session-read.ts";
 import { registerRemotePairing } from "./routes/remote-pairing.ts";
@@ -1567,6 +1568,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     reader: createArtifactReader({ store, projects, artifactRoots: config.artifactRoots, isPrivate: isPrivateArtifact }),
     requireTrustedRead,
   });
+  registerProjectDocumentRoutes(app, { projects, requireTrustedRead, isPrivate: isPrivateArtifact });
   registerProjectChangeRoutes(app, {
     projects, requireTrustedRead, canReadOutsideProject: canManageProjects,
     isPrivateFile: isPrivateWorkstationFile, isPrivateLocation,

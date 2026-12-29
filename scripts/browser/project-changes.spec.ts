@@ -27,6 +27,7 @@ async function repository(databasePath: string) {
   gitIn(inner)("commit", "-qm", "work");
   await writeFile(join(project, "app.js"), "one\n<b>2</b>\n");
   await writeFile(join(project, "fresh.txt"), "fresh\n");
+  await writeFile(join(project, "notes.md"), "# 新文档\n");
   return project;
 }
 
@@ -49,6 +50,11 @@ test("改动面板可展开文件、切换工作树和对比，并记住选择",
   await expect(panel.locator(".change-line[data-type=remove]")).toHaveText("2−two");
   await panel.getByRole("button", { name: /fresh\.txt/u }).click();
   await expect(panel.getByText("fresh", { exact: true })).toBeVisible();
+
+  await panel.getByRole("button", { name: "阅读 notes.md" }).click();
+  await expect(page.getByRole("complementary", { name: "notes.md" }).getByRole("heading", { name: "新文档" })).toBeVisible();
+  await page.getByRole("button", { name: "关闭notes.md" }).click();
+  await expect(panel.locator(".change-line[data-type=add]").first()).toHaveText("2+<b>2</b>");
 
   const picker = panel.getByRole("combobox", { name: "目录" });
   await picker.selectOption({ label: "feature · feature" });

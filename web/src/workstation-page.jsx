@@ -60,6 +60,8 @@ import {
 } from "./workstation-commands.js";
 
 const ProjectChanges = lazy(() => import("./project-changes.jsx"));
+const ProjectDirectory = lazy(() => import("./project-directory.jsx"));
+const DocumentReader = lazy(() => import("./document-reader.jsx"));
 const emptyAvailableToolIds = new Set();
 const emptyToolNames = new Map();
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
@@ -600,7 +602,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const panelReady = Boolean(workstationContent && task);
   const panel = useSidePanel({ reading, scope, visible: visible && !accessLost && panelReady,
     graph: { exists: projection.nodes.length > 0, visible: graphVisible },
-    projectTabs: project && project.kind !== "assistant" ? ["changes"] : [],
+    projectTabs: project && project.kind !== "assistant" ? ["changes", "files"] : [],
     isExtraValid: extra => extra.kind !== "evidence" || extra.group === readingGroup });
   const evidenceAssignment = panel.tab === "extra" && panel.extra.kind === "evidence" ? panel.extra.id : null;
   const clearTaskReads = useCallback(() => {
@@ -2329,16 +2331,55 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       setEvidenceMessage("");
       if (evidenceAssignment === item.assignmentId) panel.closeExtra();
       else panel.openExtra({ kind: "evidence", id: item.assignmentId, group: readingGroup }, trigger);
-    }} />;
+    }}
+    onOpenDocument={openDocument} />;
   }
 
-  const panelLabels = { graph: "协作图", changes: "diff", extra: "交付核对" };
+  // A document in the project is read by its path, so its links work; others are read as an artifact.
+  function documentView({ path, name, url, note, hash }) {
+    const readable = path !== null && project && project.kind !== "assistant";
+    return { kind: "document", path: readable ? path : null, name, url: readable ? undefined : url, note, hash, trail: [] };
+  }
+  function openDocument(target, trigger) {
+    const view = documentView(target);
+    panel.scrolls.delete(panel.scrollKey(documentKey(view)));
+    panel.openExtra(view, trigger);
+  }
+  const openProjectDocument = (path, trigger) => openDocument({ path, name: path }, trigger);
+  const documentKey = view => `document-${view.url ?? view.path}`;
+  const extraDocument = panel.extra?.kind === "document" ? panel.extra : null;
+  function followDocumentLink({ path, hash }) {
+    if (path === extraDocument.path) return panel.replaceExtra({ ...extraDocument, hash });
+    const { trail, ...current } = extraDocument;
+    const next = { ...documentView({ path, name: path, hash }), trail: [...trail, { ...current, hash: undefined }] };
+    panel.scrolls.delete(panel.scrollKey(documentKey(next)));
+    panel.replaceExtra(next);
+  }
+  function readDocument(signal) {
+    const { path, url } = extraDocument;
+    if (url) return client.readArtifact(url, { as: "text", signal });
+    return client.readQueued(`/api/projects/${encodeURIComponent(task.projectId)}/document?${new URLSearchParams({ path })}`, signal)
+      .then(data => data.text);
+  }
+  const copyFilePath = path => void copyText(path, "已复制路径。");
+  const panelLabels = { graph: "协作图", changes: "diff", files: "目录",
+    extra: extraDocument ? extraDocument.name.split("/").at(-1) : "交付核对" };
   const panelContent = {
     graph: () => <CollaborationRail {...graphProps} />,
     changes: () => <div className="side-panel-view"><Suspense fallback={<p className="muted" role="status">正在读取改动…</p>}>
-      <ProjectChanges key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")} />
+      <ProjectChanges key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")}
+        onOpenDocument={openProjectDocument} />
     </Suspense></div>,
-    extra: () => openEvidence && <div className="side-panel-view">
+    files: () => <div className="side-panel-view"><Suspense fallback={<p className="muted" role="status">正在读取目录…</p>}>
+      <ProjectDirectory key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")}
+        onOpen={openProjectDocument} onCopy={copyFilePath} />
+    </Suspense></div>,
+    extra: () => extraDocument ? <Suspense fallback={<p className="muted" role="status">正在读取…</p>}>
+      <DocumentReader load={readDocument} path={extraDocument.path} name={extraDocument.name} note={extraDocument.note}
+        hash={extraDocument.hash} canGoBack={extraDocument.trail.length > 0} onOpen={followDocumentLink} onCopy={copyFilePath}
+        onBack={() => panel.replaceExtra({ ...extraDocument.trail.at(-1), trail: extraDocument.trail.slice(0, -1) })}
+        onAnchored={() => panel.replaceExtra({ ...extraDocument, hash: undefined })} />
+    </Suspense> : openEvidence && <div className="side-panel-view">
       <p className="muted">{openEvidence.label}</p>
       {(openEvidence.item.result || !openEvidence.item.hasContext) && <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
         onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />}
@@ -2348,7 +2389,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     </div>,
   };
   const sidePanel = panel.tab && <SidePanel panel={panel} labels={panelLabels} mainRef={mainRef}
-    viewKey={panel.tab === "extra" ? `evidence-${evidenceAssignment}` : panel.tab}
+    viewKey={panel.tab !== "extra" ? panel.tab : extraDocument ? documentKey(extraDocument) : `evidence-${evidenceAssignment}`}
     bodyRef={panel.tab === "graph" ? railRef : undefined}>{panelContent[panel.tab]()}</SidePanel>;
 
   return (

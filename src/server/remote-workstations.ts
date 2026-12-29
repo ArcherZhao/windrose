@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { isRemoteOrigin, readPrivateLocalFile } from "../remote-config.ts";
 import { artifactContentLimit, artifactContentPath, artifactContentPolicy, artifactContentTypes, artifactListPath } from "./artifact-routes.ts";
+import { projectDirectoryPath, projectDocumentPath } from "./project-document-routes.ts";
 import { projectChangedFilePath, projectChangesPath } from "./project-changes-routes.ts";
 import { inputImageByteLimit } from "./input-image.ts";
 import { RequestError } from "./request-error.ts";
@@ -41,7 +42,7 @@ const dispatchRoutes = ["/api/tasks", newContextPath, manualReviewPath, assignme
 // The relay forwards explicit browser routes, including aliases the receiving workstation must verify.
 const workspaceRoutes = {
   GET: ["/api/bootstrap", "/api/overview", "/api/queue/needs-check", "/api/queue/session",
-    "/api/projects/:id/files", projectChangesPath, projectChangedFilePath, "/api/tools/:id/status",
+    "/api/projects/:id/files", projectChangesPath, projectChangedFilePath, projectDirectoryPath, projectDocumentPath, "/api/tools/:id/status",
     "/api/tasks/:id", "/api/tasks/sidebar", commandReceiptPath, boundWorkstationPath(commandReceiptPath), "/api/sessions",
     "/api/composer-defaults", "/api/tool-options", "/api/push",
     "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",

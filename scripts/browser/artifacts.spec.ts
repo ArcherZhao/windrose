@@ -27,9 +27,9 @@ test("结果卡列出本轮产物，可预览图片、Markdown 和沙箱中的 H
   await expect(artifacts).not.toContainText("x.ts");
 
   await artifacts.getByRole("button", { name: /^notes\.md/u }).click();
-  const preview = page.getByRole("dialog", { name: "notes.md" });
+  const preview = page.getByRole("complementary", { name: "notes.md" });
   await expect(preview.getByRole("heading", { name: "产物说明" })).toBeVisible();
-  await preview.getByRole("button", { name: "关闭" }).click();
+  await preview.getByRole("button", { name: "关闭右侧栏" }).click();
   await expect(preview).toBeHidden();
 
   await artifacts.getByRole("button", { name: /^page\.html/u }).click();

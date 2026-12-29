@@ -80,7 +80,7 @@ function Thumbnail({ artifact, load }) {
   return <span className="result-artifact-thumb" title={error}><ImageIcon aria-hidden="true" /></span>;
 }
 
-function TextPreview({ text }) {
+export function TextPreview({ text }) {
   const lines = text.split(/\r\n|\r|\n/u);
   if (lines.at(-1) === "") lines.pop();
   return <pre className="result-artifact-text">{lines.map((line, index) =>
@@ -169,7 +169,7 @@ function ArtifactRow({ artifact, load, onOpen }) {
     </span>
   </>;
   return <li className="result-artifact" data-status={artifact.status}>
-    {readable ? <button type="button" className="result-artifact-open" title={artifact.source} onClick={() => onOpen(artifact)}>
+    {readable ? <button type="button" className="result-artifact-open" title={artifact.source} onClick={event => onOpen(artifact, event.currentTarget)}>
       {label}
     </button> : <span className="result-artifact-open" title={artifact.source}>{label}</span>}
     <button type="button" className="quiet result-artifact-copy" aria-label={`复制路径 ${artifact.source}`}
@@ -178,7 +178,7 @@ function ArtifactRow({ artifact, load, onOpen }) {
 }
 
 /** Files named in a delivered answer. The list loads once the card scrolls into view. */
-export function ResultArtifacts({ taskId, resultId, version }) {
+export function ResultArtifacts({ taskId, resultId, version, onOpenDocument }) {
   const { readArtifact } = useContext(WorkspaceContext);
   const container = useRef(null);
   const [visible, setVisible] = useState(false);
@@ -206,12 +206,19 @@ export function ResultArtifacts({ taskId, resultId, version }) {
     return () => controller.abort();
   }, [readArtifact, taskId, resultId, version, visible]);
 
+  // Markdown opens beside the conversation; other kinds keep the dialog.
+  function openArtifact(artifact, trigger) {
+    if (artifact.kind !== "markdown" || !onOpenDocument) return setOpen(artifact);
+    onOpenDocument({ path: artifact.projectPath ?? null, name: artifact.projectPath ?? artifact.source,
+      url: artifactPath(taskId, resultId, artifact.source),
+      note: artifact.changedAfterResult ? "本轮之后已修改，显示的是当前内容。" : undefined }, trigger);
+  }
   const artifacts = list?.artifacts ?? [];
   return <div ref={container} className="result-artifacts">
     {list?.error && <p className="muted" role="status">本轮产物读取失败：{list.error}</p>}
     {artifacts.length > 0 && <section aria-label="本轮产物">
       <h3 className="result-artifacts-title">本轮产物 ({artifacts.length}{list.truncated ? "+" : ""})</h3>
-      <ul>{artifacts.map(artifact => <ArtifactRow key={artifact.source} artifact={artifact} load={load} onOpen={setOpen} />)}</ul>
+      <ul>{artifacts.map(artifact => <ArtifactRow key={artifact.source} artifact={artifact} load={load} onOpen={openArtifact} />)}</ul>
       {list.truncated && <p className="muted">答复提到的文件较多，只列出前 {artifacts.length} 项。</p>}
     </section>}
     {open && <ArtifactPreview artifact={open} path={artifactPath(taskId, resultId, open.source)} load={load}

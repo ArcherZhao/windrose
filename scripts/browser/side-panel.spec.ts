@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { expect, type Page, type APIRequestContext } from "@playwright/test";
 import { test } from "./fixtures.ts";
 import { createDeliveredTask } from "./helpers.ts";
@@ -106,4 +108,76 @@ test("拖动或键盘调整右侧栏宽度后保留，并给对话留出空间",
   const width = await handle.getAttribute("aria-valuenow");
   await page.reload();
   await expect(handle).toHaveAttribute("aria-valuenow", width!);
+});
+
+async function documents(databasePath: string) {
+  const project = dirname(databasePath);
+  await mkdir(join(project, "docs", "plans"), { recursive: true });
+  await writeFile(join(project, "docs", "guide.md"), `---\nname: guide\n---\n# 指南\n\n[方案](plans/plan.md#目标) [源码](../src/a.ts) [外部](https://example.com/)\n\n${"段落\n\n".repeat(60)}[末尾方案](plans/plan.md)\n`);
+  await writeFile(join(project, "docs", "plans", "plan.md"), `# 方案\n\n${"背景\n\n".repeat(60)}## 目标\n\n目标正文\n\n[回到指南](../guide.md)\n\n${"细节\n\n".repeat(40)}`);
+  await writeFile(join(project, "docs", "notes.txt"), "notes");
+}
+
+test("从目录打开 Markdown，站内跳转、后退恢复位置，关闭后回到目录", async ({ page, request, workstation }) => {
+  await documents(workstation.databasePath);
+  await openTask(page, request, workstation.origin, 1440);
+  const panel = page.locator("#side-panel");
+  const body = panel.getByRole("tabpanel");
+  await panel.getByRole("tab", { name: "目录" }).click();
+  await panel.getByRole("button", { name: "docs", exact: true }).click();
+  await expect(panel.getByText("notes.txt")).toBeVisible();
+  await expect(panel.getByRole("button", { name: "notes.txt", exact: true })).toHaveCount(0);
+  await expect(panel).not.toContainText(".sqlite");
+  await panel.getByRole("button", { name: "guide.md", exact: true }).click();
+  await expect(panel.getByRole("tab", { name: "guide.md" })).toBeFocused();
+  await expect(body.getByRole("heading", { name: "指南" })).toBeVisible();
+  await expect(body).toContainText("name: guide");
+  await expect(body.getByTitle("不能在这里打开：src/a.ts")).toHaveText("源码");
+
+  const url = page.url();
+  await body.getByRole("link", { name: "方案", exact: true }).click();
+  await expect(panel.getByRole("tab", { name: "plan.md" })).toBeVisible();
+  await expect(body.getByRole("heading", { name: "目标" })).toBeInViewport();
+  await body.getByRole("button", { name: "后退" }).click();
+  await expect(body.getByRole("heading", { name: "指南" })).toBeInViewport();
+
+  await body.getByRole("link", { name: "末尾方案" }).click();
+  await expect(body.getByRole("heading", { name: "方案", exact: true })).toBeInViewport();
+  await body.getByRole("button", { name: "后退" }).click();
+  await expect(body.getByRole("link", { name: "末尾方案" })).toBeInViewport();
+  // Leaving the tab and coming back keeps the document and its position.
+  await panel.getByRole("tab", { name: "diff" }).click();
+  await panel.getByRole("tab", { name: "guide.md" }).click();
+  await expect(body.getByRole("link", { name: "末尾方案" })).toBeInViewport();
+  expect(page.url()).toBe(url);
+
+  await panel.getByRole("button", { name: "关闭guide.md" }).click();
+  await expect(panel.getByRole("tab", { name: "目录" })).toBeFocused();
+  await expect(panel.getByText("notes.txt")).toBeVisible();
+});
+
+test("阅读器可查看源码，刷新后显示新内容，读取失败可重试", async ({ page, request, workstation }) => {
+  await documents(workstation.databasePath);
+  const file = join(dirname(workstation.databasePath), "docs", "guide.md");
+  await openTask(page, request, workstation.origin, 390);
+  await page.locator("#side-panel-toggle").click();
+  const panel = page.locator("#side-panel");
+  await panel.getByRole("tab", { name: "目录" }).click();
+  await panel.getByRole("button", { name: "docs", exact: true }).click();
+  await panel.getByRole("button", { name: "guide.md", exact: true }).click();
+  await panel.getByRole("button", { name: "源码" }).click();
+  await expect(panel.locator("pre")).toContainText("# 指南");
+  await panel.getByRole("button", { name: "源码" }).click();
+  await writeFile(file, "# 新标题\n");
+  await panel.getByRole("button", { name: "刷新" }).click();
+  await expect(panel.getByRole("heading", { name: "新标题" })).toBeVisible();
+  await rm(file);
+  await panel.getByRole("button", { name: "刷新" }).click();
+  await expect(panel.getByRole("alert")).toHaveText("文件或目录已不存在");
+  await writeFile(file, "# 已恢复\n");
+  await panel.getByRole("button", { name: "重试" }).click();
+  await expect(panel.getByRole("heading", { name: "已恢复" })).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  await page.goBack();
+  await expect(panel).toHaveCount(0);
 });

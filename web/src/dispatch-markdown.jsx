@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useId, useMemo, useState } from "react";
 import { Block, defaultComponents, defaultRehypePlugins, parseMarkdownIntoBlocks, Streamdown } from "streamdown";
 
+import { documentAnchors } from "./document-links.js";
 import { markReadingBlocks } from "./reading-position.js";
 
 const rehypePlugins = [
@@ -34,7 +35,22 @@ function scopeFootnotes(prefix) {
   };
 }
 
+const OpenDocument = createContext(null);
+
+function DocumentLink({ link, children }) {
+  const open = useContext(OpenDocument);
+  if (link.unavailable !== undefined) return <span className="document-link-unavailable" title={`不能在这里打开：${link.unavailable}`}>{children}</span>;
+  return <a href="#" title={link.path ?? undefined} onClick={event => {
+    // The page's own click handler and hash describe the conversation.
+    event.preventDefault();
+    event.stopPropagation();
+    open(link);
+  }}>{children}</a>;
+}
+
 function MarkdownLink({ node, href, target, rel, ...props }) {
+  const document = node?.properties.dataDocumentLink;
+  if (document) return <DocumentLink link={JSON.parse(document)}>{props.children}</DocumentLink>;
   if (!node || !isFootnoteLink(node.properties)) {
     return <defaultComponents.a node={node} href={href} target={target} rel={rel} {...props} />;
   }
@@ -91,10 +107,13 @@ function ReadingBlock({ rehypePlugins: plugins, index, content, ...props }) {
   return <Block {...props} content={content} index={index} rehypePlugins={mapped}/>;
 }
 
-export default function DispatchMarkdown({ text, streaming }) {
+/** `project` turns project links into reader links: { prefix, from, onOpen }. */
+export default function DispatchMarkdown({ text, streaming, project }) {
   const id = useId();
+  const { prefix, from, onOpen } = project ?? {};
   const plugins = useMemo(() => [...rehypePlugins, [scopeFootnotes, `markdown-${id}-`],
-    ...(streaming ? [] : [markReadingBlocks, defaultRehypePlugins.harden])], [id, streaming]);
+    ...(prefix ? [[documentAnchors, { prefix, from }]] : []),
+    ...(streaming ? [] : [markReadingBlocks, defaultRehypePlugins.harden])], [id, streaming, prefix, from]);
   const sourceBlocks = useMemo(() => {
     if (!streaming) return null;
     const blocks = parseMarkdownIntoBlocks(text);
@@ -108,8 +127,8 @@ export default function DispatchMarkdown({ text, streaming }) {
       return block;
     });
   }, [text, streaming]);
-  return <SourceBlocks.Provider value={sourceBlocks}>
+  return <OpenDocument.Provider value={onOpen}><SourceBlocks.Provider value={sourceBlocks}>
     <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming}
       BlockComponent={ReadingBlock} components={components} rehypePlugins={plugins} translations={translations} skipHtml>{text}</Streamdown>
-  </SourceBlocks.Provider>;
+  </SourceBlocks.Provider></OpenDocument.Provider>;
 }
