@@ -1900,8 +1900,12 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const showTabs = Boolean(task && projection.groups.length > 1);
   const graphProps = { projection, selectedId, feedbackStore, taskId, draftReviewId, pendingReviewIds, onNavigate: onNavigateNode };
 
+  const returningToGraph = useRef(false);
   useLayoutEffect(() => {
     if (evidenceAssignment || showChanges) evidenceHeading.current?.focus({ preventScroll: true });
+    // Closing a panel restores focus to its own button; here another button closed it.
+    else if (returningToGraph.current) document.getElementById("task-graph-toggle")?.focus({ preventScroll: true });
+    returningToGraph.current = false;
   }, [evidenceAssignment, showChanges]);
 
   const recentSessionKey = resumableSessionIndex >= 0 ? sessionKey(task.assignments[resumableSessionIndex]) : null;
@@ -2454,8 +2458,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {taskLifecycleAvailable && task?.lifecycle === "active" && !currentSummary &&
                 <button type="button" className="quiet" disabled={disableForms || task.canArchive === false}
                   onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>}
-              {canShowChanges && <button id="task-changes-toggle" type="button" className="quiet" aria-expanded={showChanges}
-                onClick={event => showChanges ? closeEvidence() : reading.showLayer("changes", event.currentTarget)}>改动</button>}
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
             </div>
@@ -2465,7 +2467,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 api={api} onUnlocked={() => setReload(value => value + 1)}
                 {...{ workstation, selectableWorkstations }} workstationUuid={bootstrap?.workstationUuid}
                 taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
-            {task && (showTabs || graphVisible || reading.back || selectedAnchor) && <div className="task-reading-actions">
+            {task && (showTabs || graphVisible || canShowChanges || reading.back || selectedAnchor) && <div className="task-reading-actions">
               {showTabs && <SessionTabs projection={projection} feedbackStore={feedbackStore} taskId={taskId}
                 selectedId={selectedId} targetSession={showComposer ? targetSession : undefined}
                 onSelect={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId, pickSession: true })}
@@ -2476,8 +2478,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {(reading.back || selectedAnchor) && <button className="quiet" type="button"
                 onClick={() => reading.back ? history.back() : navigate(taskId)}>{reading.back ? "返回原位置" : "返回本任务"}</button>}
               {graphVisible && <button id="task-graph-toggle" type="button" className="quiet" aria-expanded={showGraph}
-                onClick={event => reading.wide ? reading.setCollapsed(!reading.collapsed) :
-                  reading.showLayer("graph", event.currentTarget)}>协作图</button>}
+                onClick={event => {
+                  if (!reading.wide) return reading.showLayer("graph", event.currentTarget);
+                  // The changes panel covers the graph, so the first click brings the graph back.
+                  if (showChanges) {
+                    returningToGraph.current = true;
+                    closeEvidence();
+                  }
+                  reading.setCollapsed(!showChanges && !reading.collapsed);
+                }}>协作图</button>}
+              {canShowChanges && <button id="task-changes-toggle" type="button" className="quiet" aria-expanded={showChanges}
+                onClick={event => showChanges ? closeEvidence() : reading.showLayer("changes", event.currentTarget)}>diff</button>}
             </div>}
             {reading.missing && <div className="notice" role="status">原派发或结果已不可用，已停留在本任务。</div>}
             {visible && task && !accessLost && organizeProjectIds.includes(task.projectId) &&
