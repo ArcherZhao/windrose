@@ -2,6 +2,7 @@ import React, { createContext, useContext, useId, useMemo, useState } from "reac
 import { Block, defaultComponents, defaultRehypePlugins, parseMarkdownIntoBlocks, Streamdown } from "streamdown";
 
 import { documentAnchors } from "./document-links.js";
+import { diagramPlugins } from "./mermaid-block.jsx";
 import { markReadingBlocks } from "./reading-position.js";
 
 const rehypePlugins = [
@@ -128,7 +129,7 @@ export default function DispatchMarkdown({ text, streaming, project }) {
     });
   }, [text, streaming]);
   return <OpenDocument.Provider value={onOpen}><SourceBlocks.Provider value={sourceBlocks}>
-    <Streamdown mode={streaming ? "streaming" : "static"} isAnimating={streaming}
+    <Streamdown plugins={diagramPlugins} mode={streaming ? "streaming" : "static"} isAnimating={streaming}
       BlockComponent={ReadingBlock} components={components} rehypePlugins={plugins} translations={translations} skipHtml>{text}</Streamdown>
   </SourceBlocks.Provider></OpenDocument.Provider>;
 }

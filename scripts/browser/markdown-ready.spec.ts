@@ -322,3 +322,60 @@ for (const leave of [false, true]) {
     await expect(raw).toHaveCount(0);
   });
 }
+
+test("Mermaid 默认绘图，可查看源码和全屏，错误图保留源码", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "图表展示");
+  const url = `${origin}/api/tasks/${taskId}`;
+  const data = await (await request.get(url)).json();
+  data.assignments[0].result.text = [
+    "```mermaid", "flowchart LR", "A[开始] --> B[结束]", "```", "",
+    "```mermaid", "broken diagram", "```",
+  ].join("\n");
+  await page.route(url + "?**", route => route.fulfill({ json: data }));
+  await page.goto(`${origin}/?task=${taskId}`);
+  const diagram = page.locator(".message-diagram").first();
+  const image = diagram.getByRole("img");
+  await expect(image).toBeVisible({ timeout: 15000 });
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+  await diagram.getByText("查看源码").click();
+  await expect(diagram.locator("pre")).toContainText("flowchart LR");
+  await diagram.getByText("查看图表").click();
+  await diagram.getByText("全屏查看").click();
+  await expect(page.getByRole("dialog").getByRole("img")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  const failed = page.locator(".message-diagram").last();
+  await expect(failed).toContainText("图表渲染失败");
+  await expect(failed.locator("pre")).toContainText("broken diagram");
+});
+
+test("Mermaid 多行和空格标签正常解码，竖图保持原尺寸，图片加载失败回退源码", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "图表尺寸");
+  const url = `${origin}/api/tasks/${taskId}`;
+  const data = await (await request.get(url)).json();
+  const charts = [
+    "flowchart TD\nA --> B --> C --> D --> E --> F",
+    "flowchart LR\nA[第一行<br/>第二行] --> B[结束]",
+    'flowchart LR\nA --> B["x&nbsp;y"]',
+  ];
+  data.assignments[0].result.text = charts.map(chart => ["```mermaid", chart, "```"].join("\n")).join("\n\n");
+  await page.route(url + "?**", route => route.fulfill({ json: data }));
+  await page.goto(`${origin}/?task=${taskId}`);
+  const diagrams = page.locator(".message-diagram");
+  const images = diagrams.locator(":scope > img");
+  await expect(images).toHaveCount(charts.length, { timeout: 15000 });
+  await expect.poll(() => images.evaluateAll(nodes => nodes.map(node => {
+    const img = node as HTMLImageElement;
+    return img.complete && img.naturalWidth > 0;
+  }))).toEqual([true, true, true]);
+  const size = await images.first().evaluate((img: HTMLImageElement) => ({
+    width: img.getBoundingClientRect().width, natural: img.naturalWidth,
+  }));
+  expect(size.width).toBeLessThanOrEqual(size.natural + 1);
+  expect(size.width).toBeLessThan(250);
+  await images.first().evaluate((img: HTMLImageElement) => { img.src = "data:image/svg+xml,invalid"; });
+  await expect(diagrams.first()).toContainText("图表渲染失败");
+  await expect(diagrams.first().locator("pre")).toContainText("A --> B");
+});
