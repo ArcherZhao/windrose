@@ -11,8 +11,8 @@ import { projectChangesBudget } from "./project-changes.ts";
 import { deviceWorkstationRoutes } from "./remote-workstations.ts";
 import { gitReadBudget } from "./worktree-snapshot.ts";
 
-// These tests check what is collected, not the time budget.
-gitReadBudget.timeMs = 30_000;
+// These tests check what is collected, not the time budget. The limit for a single command must not apply here.
+gitReadBudget.timeMs = 0;
 projectChangesBudget.timeMs = 30_000;
 
 const gitIn = (cwd: string) => (...args: string[]) => execFileSync("git",
@@ -259,14 +259,14 @@ test("外部过滤器文件标为无法核验，属性查询超时或失败时�
   try {
     for (const [action, code, budget] of [["exec sleep 20", "PROJECT_CHANGES_TIMEOUT", 3000], ["exit 3", "PROJECT_CHANGES_UNAVAILABLE", 30_000]] as const) {
       await writeFile(join(bin, "git"), `#!/bin/sh\ncase "$*" in *check-attr*) ${action};; esac\nexec "${real}" "$@"\n`, { mode: 0o755 });
-      gitReadBudget.timeMs = budget;
+      projectChangesBudget.timeMs = budget;
       for (const response of [await list(), await read("b.txt")]) {
         assert.deepEqual([response.status, response.data.errorCode], [503, code]);
       }
     }
   } finally {
     process.env.PATH = path;
-    gitReadBudget.timeMs = 30_000;
+    projectChangesBudget.timeMs = 30_000;
   }
 });
 

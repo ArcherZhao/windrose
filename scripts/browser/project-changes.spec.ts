@@ -3,7 +3,6 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect as baseExpect } from "@playwright/test";
 import { projectChangesBudget } from "../../src/server/project-changes.ts";
-import { gitReadBudget } from "../../src/server/worktree-snapshot.ts";
 import { test } from "./fixtures.ts";
 import { createDeliveredTask } from "./helpers.ts";
 
@@ -11,10 +10,10 @@ import { createDeliveredTask } from "./helpers.ts";
 test.slow();
 const expect = baseExpect.configure({ timeout: 20_000 });
 // The workstation runs in this process. Allow almost the 15 seconds after which the page gives up.
-// Other files can run in the same process afterwards, so the limits are put back.
-const limits = [gitReadBudget, projectChangesBudget].map(budget => ({ budget, timeMs: budget.timeMs }));
-test.beforeAll(() => { for (const { budget } of limits) budget.timeMs = 14_000; });
-test.afterAll(() => { for (const { budget, timeMs } of limits) budget.timeMs = timeMs; });
+// Other files can run in the same process afterwards, so the limit is put back.
+const { timeMs } = projectChangesBudget;
+test.beforeAll(() => { projectChangesBudget.timeMs = 14_000; });
+test.afterAll(() => { projectChangesBudget.timeMs = timeMs; });
 
 const gitIn = (cwd: string) => (...args: string[]) => execFileSync("git",
   ["-C", cwd, "-c", "user.name=Windrose", "-c", "user.email=windrose@example.invalid", ...args], { stdio: "pipe" });
