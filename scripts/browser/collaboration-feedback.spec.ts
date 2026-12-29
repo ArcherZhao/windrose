@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
-import { addRound, createDeliveredTask, mockTaskEvents } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, mockTaskEvents } from "./helpers.ts";
 
 test.use({ workstationMode: "handoff" });
 
@@ -108,9 +108,8 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   expect(attempts[0].body).toEqual({ decision: "allow" });
   revision++;
   await events.push(liveSnapshot());
-  const steerInput = card.getByLabel("补充指令内容");
-  await steerInput.fill("请缩小验证范围");
-  await card.getByRole("button", { name: "发送补充" }).click();
+  await input(page).fill("请缩小验证范围");
+  await page.getByRole("button", { name: "发送补充" }).click();
   await card.getByRole("button", { name: "提交回复" }).click();
   try {
     await expect.poll(() => [answers.length, steers]).toEqual([1, 1]);
@@ -125,8 +124,8 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   await expect(reminder).toContainText("2 项待核对");
   await expect(reminder).toContainText("1 项待审批");
   await expect(firstApproval.getByRole("button", { name: "仅本次允许" })).toBeEnabled();
-  await expect(steerInput).toHaveValue("请缩小验证范围");
-  await expect(card.getByRole("button", { name: "发送补充" })).toBeDisabled();
+  await expect(card.getByLabel("补充结果")).toContainText("请缩小验证范围");
+  await expect(page.getByRole("button", { name: "发送补充" })).toBeDisabled();
   await expect(card).toContainText("补充结果未知");
   expect(steers).toBe(1);
   await card.getByRole("button", { name: "重试原回复" }).click();
@@ -173,18 +172,21 @@ test("补充明确拒绝后可以再提交，刷新仅用原键查询回执", as
   await page.goto(`${origin}/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
   const reminder = page.getByLabel("待审批提醒");
-  const field = card.getByLabel("补充指令内容");
-  const send = card.getByRole("button", { name: "发送补充" });
+  const field = input(page);
+  const send = page.getByRole("button", { name: "发送补充" });
   await field.fill("先明确失败");
   await send.click();
-  await expect(card).toContainText(rejected);
-  await expect(field).toHaveValue("先明确失败");
+  await expect(page.locator(".dispatch-form")).toContainText(rejected);
+  await expect(field).toHaveText("先明确失败");
+  await expect(card.getByLabel("补充结果")).toHaveCount(0);
   await expect(send).toBeEnabled();
   await expect(reminder).toHaveCount(0);
 
   await field.fill("核对原回执");
   await send.click();
   await expect(card).toContainText("正在确认补充结果");
+  await expect(card.getByLabel("补充结果")).toContainText("核对原回执");
+  await expect(field).toHaveText("");
   await expect.poll(() => receiptKeys.length).toBeGreaterThan(0);
   await expect(send).toBeDisabled();
   const key = attempts[1].key;
@@ -194,7 +196,7 @@ test("补充明确拒绝后可以再提交，刷新仅用原键查询回执", as
   const queryCount = receiptKeys.length;
   await page.reload();
   await expect(card).toContainText("正在确认补充结果");
-  await expect(field).toHaveValue("");
+  await expect(field).toHaveText("");
   await expect.poll(() => receiptKeys.length).toBeGreaterThan(queryCount);
   confirmed = true;
   await expect(card).toContainText("已加入会话，可能在下一轮处理。");
@@ -464,4 +466,68 @@ for (const { delivered, delayed } of [
     releaseBody.resolve();
     releaseMarkdown.resolve();
   }
+});
+
+test("运行中从底部输入框补充，可改为下一轮派发，确认期间不会误发派发", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "第一轮");
+  const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
+  const [delivered] = detail.assignments;
+  const session = { sessionId: "S", targetSessionId: "S", conversationKey: JSON.stringify([delivered.toolId, "S"]) };
+  const first = { ...delivered, ...session, canResume: true };
+  // The running turn continues the delivered session, so a next dispatch could be queued as well.
+  const running = { ...first, assignmentId: randomUUID(), turn: 2, instruction: "第二轮", state: "running", canResume: false,
+    result: null, finishedAt: null };
+  const startedAt = new Date().toISOString();
+  await mockTaskEvents(page, taskId, () => ({
+    version: detail.version, resumeRevision: detail.resumeRevision, active: true,
+    liveAssignments: [{ assignmentId: running.assignmentId, stage: "running", startedAt, serverTime: new Date().toISOString(),
+      revision: 1, truncated: false, canSteer: true, parts: [] }],
+  }));
+  await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
+    route.fulfill({ json: { ...detail, assignments: [first, running] } }));
+  const gate = Promise.withResolvers<void>();
+  const steers: unknown[] = [];
+  let dispatches = 0;
+  page.on("request", sent => {
+    if (sent.method() === "POST" && new URL(sent.url()).pathname.includes(`/api/tasks/${taskId}/assignments`) &&
+      !sent.url().endsWith("/context/preview")) dispatches++;
+  });
+  await page.route(`**/api/assignments/${running.assignmentId}/steer`, async route => {
+    steers.push(route.request().postDataJSON());
+    await gate.promise;
+    return route.fulfill({ json: { taskId, assignmentId: running.assignmentId, outcome: "rejected" } });
+  });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const form = page.locator(".dispatch-form");
+  const steer = page.getByRole("button", { name: "发送补充" });
+  const next = page.getByRole("button", { name: "发送消息", exact: true });
+  await expect(steer).toBeEnabled();
+
+  await form.getByRole("button", { name: "改为下一轮派发" }).click();
+  await expect(next).toBeVisible();
+  await form.getByRole("button", { name: "改为补充当前轮" }).click();
+  await expect(steer).toBeVisible();
+
+  // Slash commands are not supported inside a running turn.
+  await input(page).fill("/compact");
+  await expect(form).toContainText("补充只支持纯文字");
+  await expect(next).toBeVisible();
+
+  await input(page).fill("只改接口层");
+  await input(page).press("Enter");
+  await expect(input(page)).toHaveText("");
+  await expect(page.locator(`#assignment-${running.assignmentId}`).getByLabel("补充结果")).toContainText("只改接口层");
+  await input(page).fill("再补一句");
+  await expect(steer).toBeDisabled();
+  await input(page).press("Enter");
+  gate.resolve();
+
+  // The rejected text returns in front of what was typed meanwhile.
+  await expect(form.getByRole("alert")).toContainText("补充指令未插入，可以重新提交。");
+  await expect.poll(() => input(page).innerText()).toMatch(/^只改接口层\s+再补一句$/);
+  await expect(steer).toBeEnabled();
+  expect(steers).toEqual([{ instruction: "只改接口层" }]);
+  expect(dispatches).toBe(0);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });

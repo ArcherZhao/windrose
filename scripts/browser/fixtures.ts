@@ -169,7 +169,9 @@ export const test = base.extend<{
         memory,
         ...(workstationMode === "organize" ? { personalAgent: { enabled: true, baseUrl: "http://127.0.0.1:9/v1", model: "fixture",
           apiKeyEnv: organizeKey, organize: { enabled: true, projectIds: [projectId] } } } : {}),
-      }, { ...(workstationMode === "organize" ? { paOrganizeRequest: organizeFixture } : {}), assistantCwd: assistantEnabled ? join(directory, "assistant") : false, ...(forkFixture ? {} : { execute: async (_tool, options) => {
+      }, { ...(workstationMode === "organize" ? { paOrganizeRequest: organizeFixture } : {}), assistantCwd: assistantEnabled ? join(directory, "assistant") : false, ...(forkFixture ? {} : { execute: async (_tool, provided) => {
+        // Like the real adapter, a ready turn enters its running stage right away.
+        const options = { ...provided, onReady() { provided.onReady?.(); provided.onStage?.("running"); } };
         executions++;
         receivedPrompts.push(options.prompt);
         if (reviewFixture && options.prompt.includes("你是独立审稿官。严格只读。")) {

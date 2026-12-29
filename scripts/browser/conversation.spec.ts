@@ -1268,10 +1268,10 @@ for (const replyAfterEnd of [true, false]) {
 
     await page.goto(`${origin}/?task=${taskId}`);
     const turn = page.locator(`#assignment-${assignmentId}`);
-    const steerInput = turn.getByLabel("补充指令内容");
-    await expect(steerInput).toBeVisible();
-    await steerInput.fill("改成只修改接口层");
-    await turn.getByRole("button", { name: "发送补充" }).click();
+    const steer = page.getByRole("button", { name: "发送补充" });
+    await expect(steer).toBeVisible();
+    await input(page).fill("改成只修改接口层");
+    await steer.click();
     await steerReceived.promise;
     const reminder = page.getByLabel("待审批提醒");
     const alert = turn.getByRole("alert");
@@ -1283,7 +1283,7 @@ for (const replyAfterEnd of [true, false]) {
 
     running = false;
     await events.push(doneSnapshot());
-    await expect(steerInput).toHaveCount(0);
+    await expect(steer).toHaveCount(0);
     if (replyAfterEnd) {
       await expect(turn).toContainText("正在确认补充结果");
       steerGate.resolve();

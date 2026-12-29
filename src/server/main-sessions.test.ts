@@ -832,9 +832,11 @@ for (const outcome of ["accepted", "unknown", "rejected"] as const) {
     }, "create")).json();
     await ready.promise;
     const url = `/api/assignments/${assignmentId}/steer`;
-    const data = { instruction: "只执行一次" };
+    // As long as a dispatch may be, since both come from the same input.
+    const data = { instruction: "只执行一次".padEnd(64_000, "长") };
     const post = () => service.request(url, data, "b");
     assert.equal((await service.request(url, { instruction: "/compact" }, "cmd")).status, 400);
+    assert.equal((await service.request(url, { instruction: "长".repeat(64_001) }, "long")).status, 400);
     const first = await post();
     assert.equal(first.status, 202);
     assert.deepEqual(await first.json(), { taskId, assignmentId, outcome: "pending" });
@@ -852,13 +854,52 @@ for (const outcome of ["accepted", "unknown", "rejected"] as const) {
     if (outcome === "rejected") assert.ok(!final.processFeedback);
     if (outcome === "accepted") {
       const { parts } = await (await service.request(`/api/tasks/${taskId}/assignments/${assignmentId}/process-parts`)).json();
-      assert.deepEqual(parts.filter(p => p.type === "data-steer").map(p => p.data.text), [data.instruction]);
+      assert.deepEqual(parts.filter(p => p.type === "data-steer").map(p => p.data.text), [data.instruction.slice(0, 2000)]);
     }
     assert.deepEqual(await (await post()).json(), expected);
     assert.equal(calls, 1);
     assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.length, 1);
   });
 }
+
+test("启动阶段起快照就标明本轮支持补充，暂时收回入口时仍保留，不支持时不标", async t => {
+  for (const version of [2, 1] as const) {
+    const config = await fixture(t);
+    const starting = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<ToolOptions>();
+    const finish = Promise.withResolvers<void>();
+    const handle = { sessionId: "native", steeringSupported: false,
+      steer: async () => ({ outcome: "injected" as const }), append: async () => ({ outcome: "accepted" as const }) };
+    const service = await launch(config, { execute: async (_, opts) => {
+      opts.onProtocol?.(version);
+      if (version === 2) opts.onAppendSupported?.();
+      starting.resolve();
+      await proceed.promise;
+      opts.onReady?.();
+      opts.onTurnHandle?.(handle);
+      ready.resolve(opts);
+      await finish.promise;
+      return { text: "完成", sessionId: "native" };
+    } });
+    t.after(async () => { proceed.resolve(); finish.resolve(); await service.close(); });
+    const { taskId } = await (await service.request("/api/tasks", {
+      projectId: "test", toolId: "one", instruction: "主任务",
+    }, "create")).json();
+    const state = async () => {
+      const { canSteer, steerSupported } = (await eventSnapshot(service, taskId)).liveAssignments[0];
+      return [canSteer, steerSupported];
+    };
+    const supported = version === 2 ? true : undefined;
+    await starting.promise;
+    assert.deepEqual(await state(), [undefined, supported]);
+    proceed.resolve();
+    const opts = await ready.promise;
+    assert.deepEqual(await state(), [supported, supported]);
+    opts.onTurnHandle?.(undefined);
+    assert.deepEqual(await state(), [undefined, supported]);
+  }
+});
 
 test("停止不提前结算已写出的补充，迟到确认只写入原派发", async t => {
   const config = await fixture(t);

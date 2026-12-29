@@ -256,7 +256,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&
     previous.stopRequested === live.stopRequested && previous.activitiesTruncated === live.activitiesTruncated &&
     previous.steersTruncated === live.steersTruncated &&
-    previous.canSteer === live.canSteer && previous.acpVersion === live.acpVersion &&
+    previous.canSteer === live.canSteer && previous.steerSupported === live.steerSupported && previous.acpVersion === live.acpVersion &&
     previous.promptStatus === live.promptStatus && previous.promptState === live.promptState && previous.parentDelivered === live.parentDelivered &&
     previous.backgroundCount === live.backgroundCount && previous.backgroundTimedOut === live.backgroundTimedOut &&
     previous.promptAcceptedAt === live.promptAcceptedAt &&

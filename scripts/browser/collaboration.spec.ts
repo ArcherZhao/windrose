@@ -277,8 +277,8 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await expect(cards).toHaveCount(2);
   await node.click();
   const card=page.locator(`#assignment-${third.assignmentId}`);
-  await card.getByLabel("补充指令内容").fill("核对第三分支结果");
-  await card.getByRole("button",{name:"发送补充"}).click();
+  await input(page).fill("核对第三分支结果");
+  await page.getByRole("button",{name:"发送补充"}).click();
   await expect(card).toContainText("补充结果未知");
   expect(steerPosts).toBe(1);
   await page.goBack();
@@ -289,7 +289,7 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await expect(node).toContainText("1 项待核对");
   await branch.click();
   await expect(card).toContainText("补充结果未知");
-  await expect(card.getByRole("button",{name:"发送补充"})).toBeDisabled();
+  await expect(page.getByRole("button",{name:"发送补充"})).toBeDisabled();
   expect(steerPosts).toBe(1);
 });
 
@@ -325,7 +325,7 @@ test("单会话提问变化不关闭或重新打开移动协作图，退出后�
   const toggle = page.locator("#side-panel-toggle");
   const dialog = page.getByRole("dialog", { name: "协作图" });
   const card = page.locator("#assignment-" + assignmentId);
-  const steer = card.getByLabel("补充指令内容");
+  const steer = input(page);
   await toggle.click();
   await expect(dialog).toContainText("1 项待回答");
   const close = dialog.getByRole("button", { name: "关闭右侧栏" });
@@ -342,7 +342,7 @@ test("单会话提问变化不关闭或重新打开移动协作图，退出后�
   await expect(toggle).toBeVisible();
   await expect(dialog).toHaveCount(0);
   await expect(steer).toBeFocused();
-  await expect(steer).toHaveValue("保留输入位置");
+  await expect(steer).toHaveText("保留输入位置");
   await page.goForward();
   await expect(dialog).toContainText("1 项待回答");
   await page.goBack();

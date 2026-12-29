@@ -3034,7 +3034,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (!uuidPattern.test(id)) throw new RequestError(400, "无效的派发 ID");
       const input = body(request);
       if (Object.keys(input).length !== 1) throw new RequestError(400, "中途纠偏仅接受 instruction 字段");
-      const instruction = text(input.instruction, "instruction", 32_768);
+      const instruction = text(input.instruction, "instruction");
       const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
       const target = `/api/assignments/${id}/steer`;
       const normalized = { instruction };

@@ -4,6 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/main.ts";
+import { input } from "./helpers.ts";
 import type { SubagentSnapshot, ToolOptions } from "../../src/tools/adapter.ts";
 
 // Delay one real HTTP request until the other tab has crossed the turn boundary.
@@ -89,7 +90,7 @@ for (const first of ["append", "notify"]) {
       await card.getByRole("button", { name: "停止此子 Agent 的当前工作" }).click();
       const notify = card.getByRole("button", { name: "通知父会话", exact: true });
       await expect(notify).toBeEnabled();
-      await a.getByLabel("补充指令内容").fill("用户补充");
+      await input(a).fill("用户补充");
       const append = a.getByRole("button", { name: "发送补充" });
       const late = first === "append" ? b : a;
       const path = first === "append" ? "**/notify-parent" : "**/steer";

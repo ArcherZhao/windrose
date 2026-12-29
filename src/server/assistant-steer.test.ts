@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { eventSnapshot } from "./main.test-fixture.ts";
 import { assistantProjectId } from "../assistant-id.ts";
 import { createApp, type ServiceConfig } from "./main.ts";
+import { runTool } from "../tools/adapter.ts";
 
 // Keep the ordinary turn active while the test changes its directory and sends
 // corrections through the actual service and ACP adapter.
@@ -115,7 +116,12 @@ async function fixture(t: TestContext, mode = "ordinary") {
     tools: [{ id: "one", name: "one", acpVersion: 2, command: process.execPath,
       args: ["--input-type=module", "-e", agent, wire, release, mode] }],
   };
-  const app = createApp(config, { assistantCwd: assistant });
+  const startup: string[] = [];
+  const app = createApp(config, { assistantCwd: assistant, execute: (tool, options) => runTool(tool, {
+    ...options,
+    onAppendSupported() { startup.push("append"); options.onAppendSupported?.(); },
+    onStage(stage) { startup.push(stage); options.onStage?.(stage); },
+  }) });
   t.after(async () => {
     await writeFile(release, "");
     await app.close();
@@ -161,6 +167,8 @@ async function fixture(t: TestContext, mode = "ordinary") {
     return get(path);
   };
   await until(async () => (await eventSnapshot(host, task.taskId)).liveAssignments[0]?.canSteer, "补充入口未开启");
+  // Clients wait for startup to end, so support has to be known before the running stage.
+  assert.deepEqual(startup.slice(startup.lastIndexOf("creating_session")).slice(0, 3), ["creating_session", "append", "running"]);
   return { assistant, ordinary, additional, release, post, assignments, requests, steers, until, task, steerPath, receiptFor, get };
 }
 

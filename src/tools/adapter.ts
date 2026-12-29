@@ -183,6 +183,8 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onApproval?(approval: ToolApproval, signal: AbortSignal, childKey?: string): Promise<ApprovalResolution>;
   isApprovalAvailable?(): boolean;
   onElicitation?(elicitation: ToolElicitation, signal: AbortSignal, childKey?: string): Promise<ElicitationDecision>;
+  // Reported before the running stage, so clients know it by the time startup ends.
+  onAppendSupported?(): void;
   onTurnHandle?(handle: ActiveTurnHandle | undefined): void;
   onAppendResolved?(key: string, attributed: boolean): void;
   onCursor?(cursor: SessionCursorUpdate): void;
@@ -2132,6 +2134,8 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     if (telemetry.sessionSettings || telemetry.contextInvalidated) {
       options.onLiveTelemetry?.({ sessionSettings: telemetry.sessionSettings, contextInvalidated: telemetry.contextInvalidated });
     }
+    const canAppend = Boolean(execution.nativeAppendSupported && execution.appendNative && subagents && options.onParentDelivered);
+    if (canAppend) options.onAppendSupported?.();
     options.onReady?.();
     options.onStage?.("running");
     execution.phase = "执行";
@@ -2146,7 +2150,6 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     const latestActivity = !v2 && (options.onActivity || options.onExecutionProgress)
       ? trackToolActivity(options.onActivitiesTruncated, options.onExecutionProgress) : undefined;
     const pendingSteers = new Set<Promise<SteerResult>>();
-    const canAppend = Boolean(execution.nativeAppendSupported && execution.appendNative && subagents && options.onParentDelivered);
     const turnHandle: ActiveTurnHandle = {
       sessionId: session.sessionId,
       steeringSupported: Boolean(execution.steeringSupported),

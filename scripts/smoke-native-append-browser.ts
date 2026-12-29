@@ -54,8 +54,8 @@ try {
   });
   await page.goto(origin + "/?task=" + taskId);
   const card = page.locator("#assignment-" + assignmentId);
-  const input = card.getByLabel("补充指令内容");
-  await expect(input).toBeEnabled({ timeout: 60000 });
+  const input = page.getByRole("textbox", { name: "指令", exact: true });
+  await expect(page.getByRole("button", { name: "发送补充" })).toBeEnabled({ timeout: 60000 });
   await expect
     .poll(
       async () => {
@@ -71,7 +71,7 @@ try {
     "Use shell to run exactly touch " + marker + " in the current directory. Reply only " + marker + ".",
   );
   const response = page.waitForResponse(origin + path);
-  await card.getByRole("button", { name: "发送补充" }).click();
+  await page.getByRole("button", { name: "发送补充" }).click();
   const initial = await response;
   assert.equal(initial.status(), 202);
   assert.equal((await initial.json()).outcome, "pending");
