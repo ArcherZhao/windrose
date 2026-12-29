@@ -328,7 +328,7 @@ try {
           const activeSnapshot = () => page.evaluate(() => {
             const selectedNode = document.querySelector('.collaboration-node[aria-current="location"]');
             const viewport = document.querySelector('.workspace-scroll[aria-label="任务内容"]');
-            const rail = document.querySelector(".task-graph, .collaboration-rail");
+            const rail = document.querySelector(".side-panel-body");
             const focus = document.activeElement;
             return { time:performance.now(), currentId:selectedNode?.id.slice("collaboration-node-".length) ?? null,
               hash:location.hash, focus:focus?.id || focus?.tagName || null,
@@ -370,7 +370,7 @@ try {
                 // A title click may bring the header into view; restore the
                 // actual target position before sampling every first group.
                 if (inputGroup==="title") await page.evaluate(top=>{
-                  const rail=document.querySelector(".task-graph, .collaboration-rail");
+                  const rail=document.querySelector(".side-panel-body");
                   if(rail && top!==null) rail.scrollTop=top;
                 },before.railTop);
                 const restored = await activeSnapshot();

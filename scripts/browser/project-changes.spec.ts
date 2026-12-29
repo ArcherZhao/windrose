@@ -2,12 +2,18 @@ import { execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect as baseExpect } from "@playwright/test";
+import { projectChangesBudget } from "../../src/server/project-changes.ts";
 import { test } from "./fixtures.ts";
 import { createDeliveredTask } from "./helpers.ts";
 
 // Each read starts several Git processes, which take seconds on a busy machine.
 test.slow();
-const expect = baseExpect.configure({ timeout: 15_000 });
+const expect = baseExpect.configure({ timeout: 20_000 });
+// The workstation runs in this process. Allow almost the 15 seconds after which the page gives up.
+// Other files can run in the same process afterwards, so the limit is put back.
+const { timeMs } = projectChangesBudget;
+test.beforeAll(() => { projectChangesBudget.timeMs = 14_000; });
+test.afterAll(() => { projectChangesBudget.timeMs = timeMs; });
 
 const gitIn = (cwd: string) => (...args: string[]) => execFileSync("git",
   ["-C", cwd, "-c", "user.name=Windrose", "-c", "user.email=windrose@example.invalid", ...args], { stdio: "pipe" });
@@ -27,6 +33,7 @@ async function repository(databasePath: string) {
   gitIn(inner)("commit", "-qm", "work");
   await writeFile(join(project, "app.js"), "one\n<b>2</b>\n");
   await writeFile(join(project, "fresh.txt"), "fresh\n");
+  await writeFile(join(project, "notes.md"), "# 新文档\n");
   return project;
 }
 
@@ -36,10 +43,10 @@ test("改动面板可展开文件、切换工作树和对比，并记住选择",
   const taskId = await createDeliveredTask(origin, request, "查看改动");
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`${origin}/?task=${taskId}`);
-  const toggle = page.getByRole("button", { name: "改动", exact: true });
+  const toggle = page.getByRole("button", { name: "右侧栏", exact: true });
   await toggle.click();
-  const panel = page.getByRole("complementary", { name: "改动" });
-  await expect(panel.getByRole("heading", { name: "改动" })).toBeFocused();
+  const panel = page.getByRole("complementary", { name: "diff" });
+  await expect(panel.getByRole("tab", { name: "diff" })).toBeFocused();
   await expect(panel.locator(".change-total")).toContainText("+1 −1（不含未跟踪文件）");
   await expect(panel).not.toContainText(".sqlite");
   expect((await panel.boundingBox())!.width).toBeGreaterThanOrEqual(419);
@@ -50,6 +57,11 @@ test("改动面板可展开文件、切换工作树和对比，并记住选择",
   await panel.getByRole("button", { name: /fresh\.txt/u }).click();
   await expect(panel.getByText("fresh", { exact: true })).toBeVisible();
 
+  await panel.getByRole("button", { name: "阅读 notes.md" }).click();
+  await expect(page.getByRole("complementary", { name: "notes.md" }).getByRole("heading", { name: "新文档" })).toBeVisible();
+  await page.getByRole("button", { name: "关闭notes.md" }).click();
+  await expect(panel.locator(".change-line[data-type=add]").first()).toHaveText("2+<b>2</b>");
+
   const picker = panel.getByRole("combobox", { name: "目录" });
   await picker.selectOption({ label: "feature · feature" });
   await expect(panel.getByRole("button", { name: "相对 trunk", exact: true })).toHaveAttribute("aria-pressed", "true");
@@ -58,7 +70,7 @@ test("改动面板可展开文件、切换工作树和对比，并记住选择",
   await panel.getByRole("button", { name: "未提交", exact: true }).click();
   await expect(panel.getByText("没有未提交的改动。")).toBeVisible();
 
-  await panel.getByRole("button", { name: "关闭", exact: true }).click();
+  await panel.getByRole("button", { name: "关闭右侧栏", exact: true }).click();
   await expect(panel).toBeHidden();
   await expect(toggle).toBeFocused();
   await toggle.click();
@@ -84,12 +96,10 @@ test("读取失败只请求一次并可重试，隐藏的工作树和已删除�
   });
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`${origin}/?task=${taskId}`);
-  const toggle = page.getByRole("button", { name: "改动", exact: true });
+  const toggle = page.getByRole("button", { name: "右侧栏", exact: true });
   await expect(toggle).toBeVisible();
-  // On a phone the button must not take a row of its own from the conversation.
-  await expect(page.locator(".task-reading-actions")).toHaveCount(0);
   await toggle.click();
-  const drawer = page.getByRole("dialog", { name: "改动" });
+  const drawer = page.getByRole("dialog", { name: "diff" });
   await expect(drawer.getByRole("alert")).toHaveText("读取 Git 改动超时，请稍后重试");
   await page.waitForTimeout(2500);
   expect(calls).toBe(1);

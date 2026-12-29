@@ -6,6 +6,7 @@ import ArrowDown from "lucide-react/icons/arrow-down";
 import ChevronLeft from "lucide-react/icons/chevron-left";
 import Monitor from "lucide-react/icons/monitor";
 import PanelLeft from "lucide-react/icons/panel-left";
+import PanelRight from "lucide-react/icons/panel-right";
 import { notifyError, WorkspaceToastAnchor } from "./components/ui/toast.jsx";
 import { ArchivedTasks } from "./archived-tasks.jsx";
 import { appendDraftInstruction, forkPointDraftKey, forkTargetKey, instructionLimit, sameDraftInstruction, setDraft } from "./composer-draft.js";
@@ -22,6 +23,7 @@ import { SessionMoveDialog } from "./session-move-dialog.jsx";
 import { OrganizeBanner, OrganizeDialog, organizeSummary } from "./pa-organize.jsx";
 import { createPaApi, paAccess } from "./pa/access.js";
 import { sourceMoved, taskSegments, taskTurns, turnsGone } from "./session-move.js";
+import { SidePanel, useSidePanel } from "./side-panel.jsx";
 import { TaskDrawer, useTaskReading } from "./task-reading.jsx";
 import { createBodyReader } from "./task-body-reader.js";
 import { TaskMessage, useMessageReads, useBodyResult, useBodyEntry, useNavigationHandler } from "./task-messages.jsx";
@@ -58,6 +60,8 @@ import {
 } from "./workstation-commands.js";
 
 const ProjectChanges = lazy(() => import("./project-changes.jsx"));
+const ProjectDirectory = lazy(() => import("./project-directory.jsx"));
+const DocumentReader = lazy(() => import("./document-reader.jsx"));
 const emptyAvailableToolIds = new Set();
 const emptyToolNames = new Map();
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
@@ -320,7 +324,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [selectedApproval, setSelectedApproval] = useState(approvalFromLocation);
   const pendingApprovalScroll = useRef(selectedApproval);
   const [evidenceMessage, setEvidenceMessage] = useState("");
-  const evidenceHeading = useRef(null);
   const [historyOpen, setHistoryOpen] = useState(historyFromLocation);
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [projectManagerOpen, setProjectManagerOpen] = useState(false);
@@ -592,12 +595,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const projection = useMemo(() => buildCollaboration([...assignmentsById.values()], sessionsByTask, reader, scope, task?.version),
     [assignmentsById, sessionsByTask, reader, scope, task?.version]);
   const graphVisible = useCollaborationVisible(projection, feedbackStore, taskId);
-  const { selectedId, layer, main: mainRef, rail: railRef } = reading;
+  const { selectedId, main: mainRef, rail: railRef } = reading;
   const readingEntries = projection.entriesFor(selectedId);
-  const evidenceAssignment = layer?.kind === "evidence" ? layer.id : null;
-  // Opening a layer records the reading position, which needs the lazily loaded conversation.
-  const canShowChanges = Boolean(workstationContent && task && project && project.kind !== "assistant");
-  const showChanges = visible && !accessLost && canShowChanges && layer?.kind === "changes";
+  const readingGroup = projection.groupFor(selectedId)?.key;
+  // Opening the drawer records the reading position, which needs the lazily loaded conversation.
+  const panelReady = Boolean(workstationContent && task);
+  const panelToggleRef = useRef(null);
+  const panel = useSidePanel({ toggleRef: panelToggleRef, reading, scope, visible: visible && !accessLost && panelReady,
+    graph: { exists: projection.nodes.length > 0, visible: graphVisible },
+    projectTabs: project && project.kind !== "assistant" && !project.archived ? ["changes", "files"] : [],
+    groupOf: id => projection.groupFor(id)?.key, group: readingGroup });
+  const evidenceAssignment = panel.tab === "extra" && panel.extra.kind === "evidence" ? panel.extra.id : null;
   const clearTaskReads = useCallback(() => {
     // Invalidate outstanding detail reads before the effect stops polling.
     taskDetailRevision.current++;
@@ -1890,19 +1898,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const targetLabel = name ?? workstation.instanceId ?? "本机工作台";
   const projectLabel = projectId ? projectNames.get(projectId) ?? projectId : null;
   const historyTitle = historyLabel(workstation);
-  const drawerOpen = layer?.kind === "graph";
-  // A live reminder can disappear while the user is in the drawer. Only navigation ends that visit.
-  const showGraph = visible && !evidenceAssignment && !showChanges && projection.nodes.length > 0 &&
-    (drawerOpen || graphVisible && reading.wide && !reading.collapsed);
   const pendingReviewIds = useMemo(() => new Set(pending.filter(command => !canRestoreCommand(command))
     .map(command => command.input?.revisionOfReviewId).filter(Boolean)), [pending]);
   const onNavigateNode = useNavigationHandler(navigateAssignment);
   const showTabs = Boolean(task && projection.groups.length > 1);
   const graphProps = { projection, selectedId, feedbackStore, taskId, draftReviewId, pendingReviewIds, onNavigate: onNavigateNode };
-
-  useLayoutEffect(() => {
-    if (evidenceAssignment || showChanges) evidenceHeading.current?.focus({ preventScroll: true });
-  }, [evidenceAssignment, showChanges]);
 
   const recentSessionKey = resumableSessionIndex >= 0 ? sessionKey(task.assignments[resumableSessionIndex]) : null;
   const openEvidence = useBodyEntry(index, assignmentsById.get(evidenceAssignment));
@@ -2029,11 +2029,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       const active = document.activeElement;
       if (!active || active === document.body) composerInput.current?.focus({ preventScroll: true });
     });
-  }
-
-  function closeEvidence() {
-    setEvidenceMessage("");
-    history.back();
   }
 
   const [savedFailedDraft, setSavedFailedDraft] = useState(null);
@@ -2334,52 +2329,69 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     query={anchored && searchMatch?.taskId === taskId && searchMatch.anchor === selectedAnchor ? searchMatch.query : ""}
     evidenceOpen={item.assignmentId === evidenceAssignment}
     onOpenEvidence={trigger => {
-      if (evidenceAssignment === item.assignmentId) closeEvidence();
-      else {
-        setEvidenceMessage("");
-        reading.showLayer("evidence", trigger, item.assignmentId);
-      }
-    }} />;
+      setEvidenceMessage("");
+      if (evidenceAssignment === item.assignmentId) panel.closeExtra();
+      else panel.openExtra({ kind: "evidence", id: item.assignmentId }, trigger);
+    }}
+    onOpenDocument={openDocument} />;
   }
 
-  function closeEvidenceByKey(event) {
-    if (event.defaultPrevented || event.nativeEvent.isComposing ||
-      event.target.closest("input,textarea,[contenteditable=true]") ||
-      !matchesShortcut(event, shortcuts.close, { allowExtraModifiers: true })) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeEvidence();
+  // A document in the project is read by its path, so its links work; others are read as an artifact.
+  function documentView({ path, name, url, note, hash }) {
+    const readable = path !== null && project && project.kind !== "assistant";
+    return { kind: "document", path: readable ? path : null, name, url: readable ? undefined : url, note, hash, trail: [] };
   }
-
-  const changes = showChanges && <aside className="workspace-evidence project-changes" aria-label="改动" onKeyDown={closeEvidenceByKey}>
-    <div className="evidence-header">
-      <h2 ref={evidenceHeading} tabIndex={-1}>改动</h2>
-      <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
-    </div>
-    <Suspense fallback={<p className="muted" role="status">正在读取改动…</p>}>
-      <ProjectChanges key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")} />
-    </Suspense>
-  </aside>;
-  const evidence = visible && openEvidence && <aside className="workspace-evidence" aria-label="交付核对" onKeyDown={closeEvidenceByKey}>
-        <div className="evidence-header">
-          <div><h2 ref={evidenceHeading} tabIndex={-1}>交付核对</h2><p className="muted">{openEvidence.label}</p></div>
-          <button className="quiet" type="button" onClick={closeEvidence}>关闭</button>
-        </div>
-        {(openEvidence.item.result || !openEvidence.item.hasContext) && <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
-          onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />}
-        {openEvidence.item.hasContext && !accessLost && <ContextHistory key={openEvidence.item.assignmentId}
-          api={api} taskId={taskId} assignmentId={openEvidence.item.assignmentId} state={openEvidence.item.state} access={memoryAccess} />}
-        {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
-      </aside>;
-  const detail = changes || evidence || (showGraph && <aside ref={railRef} className="task-graph" aria-label="协作图">
-    <CollaborationRail {...graphProps} onClose={() => {
-      if (drawerOpen) history.back();
-      else {
-        reading.setCollapsed(true);
-        document.getElementById("task-graph-toggle")?.focus({ preventScroll: true });
-      }
-    }} />
-  </aside>);
+  function openDocument(target, trigger) {
+    const view = documentView(target);
+    panel.scrolls.delete(panel.scrollKey(documentKey(view)));
+    panel.openExtra(view, trigger);
+  }
+  const openProjectDocument = (path, trigger) => openDocument({ path, name: path }, trigger);
+  const documentKey = view => `document-${view.url ?? view.path}`;
+  const extraDocument = panel.extra?.kind === "document" ? panel.extra : null;
+  function followDocumentLink({ path, hash }) {
+    if (path === extraDocument.path) return panel.replaceExtra({ ...extraDocument, hash });
+    const { trail, ...current } = extraDocument;
+    const next = { ...documentView({ path, name: path, hash }), trail: [...trail, { ...current, hash: undefined }] };
+    panel.scrolls.delete(panel.scrollKey(documentKey(next)));
+    panel.replaceExtra(next);
+  }
+  function readDocument(signal) {
+    const { path, url } = extraDocument;
+    if (url) return client.readArtifact(url, { as: "text", signal });
+    return client.readQueued(`/api/projects/${encodeURIComponent(task.projectId)}/document?${new URLSearchParams({ path })}`, signal)
+      .then(data => data.text);
+  }
+  const copyFilePath = path => void copyText(path, "已复制路径。");
+  const panelLabels = { graph: "协作图", changes: "diff", files: "目录",
+    extra: extraDocument ? extraDocument.name.split("/").at(-1) : "交付核对" };
+  const panelContent = {
+    graph: () => <CollaborationRail {...graphProps} />,
+    changes: () => <div className="side-panel-view"><Suspense fallback={<p className="muted" role="status">正在读取改动…</p>}>
+      <ProjectChanges key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")}
+        onOpenDocument={openProjectDocument} />
+    </Suspense></div>,
+    files: () => <div className="side-panel-view"><Suspense fallback={<p className="muted" role="status">正在读取目录…</p>}>
+      <ProjectDirectory key={task.projectId} read={client.readQueued} projectId={task.projectId} scope={workstation.storageKey("")}
+        onOpen={openProjectDocument} onCopy={copyFilePath} />
+    </Suspense></div>,
+    extra: () => extraDocument ? <Suspense fallback={<p className="muted" role="status">正在读取…</p>}>
+      <DocumentReader load={readDocument} path={extraDocument.path} name={extraDocument.name} note={extraDocument.note}
+        hash={extraDocument.hash} canGoBack={extraDocument.trail.length > 0} onOpen={followDocumentLink} onCopy={copyFilePath}
+        onBack={() => panel.replaceExtra({ ...extraDocument.trail.at(-1), trail: extraDocument.trail.slice(0, -1) })}
+        onAnchored={() => panel.replaceExtra({ ...extraDocument, hash: undefined })} />
+    </Suspense> : openEvidence && <div className="side-panel-view">
+      <p className="muted">{openEvidence.label}</p>
+      {(openEvidence.item.result || !openEvidence.item.hasContext) && <DeliveryEvidence evidence={openEvidence.item.deliveryEvidence}
+        onCopy={(text, message) => copyText(text, message, setEvidenceMessage)} />}
+      {openEvidence.item.hasContext && <ContextHistory key={openEvidence.item.assignmentId}
+        api={api} taskId={taskId} assignmentId={openEvidence.item.assignmentId} state={openEvidence.item.state} access={memoryAccess} />}
+      {evidenceMessage && <p className="muted" role="status">{evidenceMessage}</p>}
+    </div>,
+  };
+  const sidePanel = panel.tab && <SidePanel panel={panel} labels={panelLabels} mainRef={mainRef}
+    viewKey={panel.tab !== "extra" ? panel.tab : extraDocument ? documentKey(extraDocument) : `evidence-${evidenceAssignment}`}
+    bodyRef={panel.tab === "graph" ? railRef : undefined}>{panelContent[panel.tab]()}</SidePanel>;
 
   return (
     <>
@@ -2454,10 +2466,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               {taskLifecycleAvailable && task?.lifecycle === "active" && !currentSummary &&
                 <button type="button" className="quiet" disabled={disableForms || task.canArchive === false}
                   onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>}
-              {canShowChanges && <button id="task-changes-toggle" type="button" className="quiet" aria-expanded={showChanges}
-                onClick={event => showChanges ? closeEvidence() : reading.showLayer("changes", event.currentTarget)}>改动</button>}
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
+              {!accessLost && panel.tabs.length > 0 && <button ref={panelToggleRef} id="side-panel-toggle" type="button" className="quiet"
+                aria-label="右侧栏" title="右侧栏" aria-expanded={Boolean(panel.tab)} aria-controls={panel.tab ? "side-panel" : undefined}
+                onClick={event => panel.toggle(event.currentTarget)}><PanelRight size={16} aria-hidden="true" /></button>}
             </div>
             {visible && task && !connectionBlocked &&
               <TaskApprovalReminder sessions={sessionsByTask} onLocate={navigateAssignment} store={feedbackStore} taskId={taskId} assignments={task.assignments}
@@ -2465,7 +2478,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 api={api} onUnlocked={() => setReload(value => value + 1)}
                 {...{ workstation, selectableWorkstations }} workstationUuid={bootstrap?.workstationUuid}
                 taskHref={(id, requestId) => taskLink(taskId, `assignment-${id}`, requestId, bootstrap?.workstationUuid)} onOpen={openTaskApproval} />}
-            {task && (showTabs || graphVisible || reading.back || selectedAnchor) && <div className="task-reading-actions">
+            {task && (showTabs || reading.back || selectedAnchor) && <div className="task-reading-actions">
               {showTabs && <SessionTabs projection={projection} feedbackStore={feedbackStore} taskId={taskId}
                 selectedId={selectedId} targetSession={showComposer ? targetSession : undefined}
                 onSelect={(group, originId) => navigateAssignment(groupLatest(group).assignmentId, { originId, pickSession: true })}
@@ -2475,9 +2488,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                 onMove={sessionMoveAvailable && !taskArchived ? group => openMove(groupLatest(group).assignmentId) : undefined} />}
               {(reading.back || selectedAnchor) && <button className="quiet" type="button"
                 onClick={() => reading.back ? history.back() : navigate(taskId)}>{reading.back ? "返回原位置" : "返回本任务"}</button>}
-              {graphVisible && <button id="task-graph-toggle" type="button" className="quiet" aria-expanded={showGraph}
-                onClick={event => reading.wide ? reading.setCollapsed(!reading.collapsed) :
-                  reading.showLayer("graph", event.currentTarget)}>协作图</button>}
             </div>}
             {reading.missing && <div className="notice" role="status">原派发或结果已不可用，已停留在本任务。</div>}
             {visible && task && !accessLost && organizeProjectIds.includes(task.projectId) &&
@@ -2561,8 +2571,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         canShow={canShowSelection}
         disabled={disableForms || taskArchived || projectDispatchUnavailable} canQuoteText={showComposer}
         onQuote={quoteResultSelection} onExternal={hasOtherWorkstations ? selected => { if (selected.range) setExternalSource({ resultId: selected.resultId, range: selected.range }); } : undefined} onCopy={text => void copyText(text, "已复制选段。")} />}
-      {detail && (reading.wide && !drawerOpen ? detail :
-        <TaskDrawer label={changes ? "改动" : evidence ? "交付核对" : "协作图"} onClose={() => history.back()}>{detail}</TaskDrawer>)}
+      {sidePanel && (panel.drawer
+        ? <TaskDrawer label={panelLabels[panel.tab]} onClose={() => history.back()}>{sidePanel}</TaskDrawer> : sidePanel)}
       {projectManagerOpen && !accessLost && <ProjectManager request={api} mutations={client.projectMutations} tools={tools}
         focusProjectId={projectManagerOpen.projectId}
         workstationName={targetLabel} onClose={() => setProjectManagerOpen(false)}

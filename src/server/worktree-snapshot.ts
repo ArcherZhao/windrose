@@ -12,7 +12,7 @@ const pathLimit = 256;
 const metadataLimit = 1024 * 1024;
 const filePrefixLimit = 8192;
 const fingerprintByteLimit = 128 * 1024 * 1024;
-/** Per-command and multi-repo wall-clock budget for Git reads. Mutable only so tests on a loaded machine are not cut short. */
+/** Wall-clock budget for a Git command without a deadline, and for a multi-repo read. Mutable only so tests on a loaded machine are not cut short. */
 export const gitReadBudget = { timeMs: 3000 };
 const lockfiles = new Set(["pnpm-lock.yaml", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock",
   "bun.lock", "bun.lockb", "Cargo.lock", "uv.lock", "poetry.lock", "composer.lock", "Gemfile.lock"]);
@@ -34,8 +34,9 @@ export type ReviewEvidence = {
 type RootFingerprint = { hash: string; paths: Record<string, string> };
 export type WorktreeFingerprint = RootFingerprint & { roots?: ReadonlyMap<string, RootFingerprint> };
 
-export function git(cwd: string, args: string[], limit: number, config: string[] = [], deadline = Infinity): Promise<GitOutput> {
-  const timeout = Math.min(gitReadBudget.timeMs, deadline - Date.now());
+export function git(cwd: string, args: string[], limit: number, config: string[] = [],
+  deadline = Date.now() + gitReadBudget.timeMs): Promise<GitOutput> {
+  const timeout = deadline - Date.now();
   if (timeout <= 0) return Promise.resolve({ bytes: Buffer.alloc(0), truncated: false, succeeded: false, timedOut: true });
   const env = Object.fromEntries(Object.entries(filterPrivateEnvironment()).filter(([key]) => !key.startsWith("GIT_")));
   return new Promise(resolveOutput => {

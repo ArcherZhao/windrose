@@ -52,7 +52,7 @@ test("七轮交错只挂载所读会话，交接往返保留材料、发送目�
   await expect(cards).toHaveCount(4);
   await page.goForward();
   await expect(cards).toHaveCount(3);
-  const toggle = page.locator("#task-graph-toggle");
+  const toggle = page.locator("#side-panel-toggle");
   for (const width of [1280, 1024, 768, 390, 320]) {
     await page.setViewportSize({width,height:820});
     await expect(toggle).toHaveAttribute("aria-expanded", width >= 1280 ? "true" : "false");
@@ -154,7 +154,7 @@ test("选段正文仍在途时打开抽屉并定位同会话其他轮，来源�
   const panel = page.locator("#collaboration-material-"+b.assignmentId);
   await panel.locator("summary").click();
   await expect.poll(()=>reads).toBe(1);
-  await page.locator("#task-graph-toggle").click();
+  await page.locator("#side-panel-toggle").click();
   await page.locator("#collaboration-node-"+c.assignmentId).click();
   await expect(page.locator("#assignment-"+c.assignmentId)).toBeFocused();
   delayed.resolve();
@@ -181,7 +181,7 @@ test("发送后打开同地址的协作图，迟到的回执不关闭抽屉", as
   await input(page).fill("丙会话");
   await send(page).click();
   const id = await accepted.promise;
-  await page.locator("#task-graph-toggle").click();
+  await page.locator("#side-panel-toggle").click();
   const drawer = page.getByRole("dialog",{name:"协作图"});
   await expect(drawer).toBeVisible();
   delayed.resolve();
@@ -322,22 +322,21 @@ test("单会话提问变化不关闭或重新打开移动协作图，退出后�
   };
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${origin}/?task=${taskId}`);
-  const toggle = page.locator("#task-graph-toggle");
+  const toggle = page.locator("#side-panel-toggle");
   const dialog = page.getByRole("dialog", { name: "协作图" });
   const card = page.locator("#assignment-" + assignmentId);
   const steer = card.getByLabel("补充指令内容");
   await toggle.click();
   await expect(dialog).toContainText("1 项待回答");
-  const close = dialog.getByRole("button", { name: "收起协作图" });
+  const close = dialog.getByRole("button", { name: "关闭右侧栏" });
   await close.focus();
   await update("");
-  await expect(toggle).toHaveCount(0);
   await expect(dialog).toBeVisible();
   await expect(dialog).not.toContainText("待回答");
   await expect(close).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
-  await expect(card).toBeFocused();
+  await expect(toggle).toBeFocused();
   await steer.fill("保留输入位置");
   await update(randomUUID());
   await expect(toggle).toBeVisible();

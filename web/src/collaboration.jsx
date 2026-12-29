@@ -2,7 +2,6 @@ import React, { memo, useCallback, useEffect, useMemo, useState, useSyncExternal
 import ChevronRight from "lucide-react/icons/chevron-right";
 import { ToolIcon } from "./tool-icon.jsx";
 import ArrowUpLeft from "lucide-react/icons/arrow-up-left";
-import X from "lucide-react/icons/x";
 import { branchSummary, anyOverlap, revisionStatus, sourceExcerpt, stateText, collaborationFeedback, collaborationActionLabel } from "./collaboration.js";
 import { TextPages } from "./handoff-preview.jsx";
 import "./collaboration.css";
@@ -176,7 +175,7 @@ function railSections(projection) {
 }
 
 export function CollaborationRail({ projection, selectedId, onNavigate, feedbackStore, taskId,
-  draftReviewId, pendingReviewIds, onClose }) {
+  draftReviewId, pendingReviewIds }) {
   const feedback = useCollaborationFeedback(projection, feedbackStore, taskId);
   const { root, independent, relatedSessions, unassigned } = useMemo(() => railSections(projection), [projection]);
   const graph = useMemo(() => ({ projection, feedback, draftReviewId, pendingReviewIds, onNavigate }),
@@ -198,7 +197,7 @@ export function CollaborationRail({ projection, selectedId, onNavigate, feedback
       selection={selection.rows.has(node) ? selection : undefined}/>;
   }
   return <div className="collaboration-rail">
-    <header><h2>任务协作</h2>{onClose && <button className="quiet" type="button" aria-label="收起协作图" onClick={onClose}><X size={17}/></button>}</header>
+    <h2>任务协作</h2>
     <p className="collaboration-intro">选择节点，查看对应的对话或记录</p>
     {renderScope(root)}
     {!!independent.length && <div className="collaboration-section"><h3>同任务的独立会话</h3>{independent.map(node=>renderScope(node))}</div>}

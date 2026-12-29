@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect } from "@playwright/test";
-import { echoAnswerPrefix, test } from "./fixtures.ts";
+import { echoAnswerPrefix, projectId, test } from "./fixtures.ts";
 import { createDeliveredTask } from "./helpers.ts";
 
 const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ff" +
@@ -27,9 +28,9 @@ test("结果卡列出本轮产物，可预览图片、Markdown 和沙箱中的 H
   await expect(artifacts).not.toContainText("x.ts");
 
   await artifacts.getByRole("button", { name: /^notes\.md/u }).click();
-  const preview = page.getByRole("dialog", { name: "notes.md" });
+  const preview = page.getByRole("complementary", { name: "notes.md" });
   await expect(preview.getByRole("heading", { name: "产物说明" })).toBeVisible();
-  await preview.getByRole("button", { name: "关闭" }).click();
+  await preview.getByRole("button", { name: "关闭右侧栏" }).click();
   await expect(preview).toBeHidden();
 
   await artifacts.getByRole("button", { name: /^page\.html/u }).click();
@@ -45,4 +46,15 @@ test("结果卡列出本轮产物，可预览图片、Markdown 和沙箱中的 H
 
   await artifacts.getByRole("button", { name: /^shot\.png/u }).click();
   await expect(page.getByRole("dialog", { name: "shot.png" }).getByRole("img", { name: "shot.png" })).toHaveAttribute("src", /^blob:/u);
+
+  const archived = await request.post(`${origin}/api/project-management/projects/${projectId}`, {
+    headers: { Origin: origin, "Idempotency-Key": randomUUID() }, data: { archived: true },
+  });
+  expect(archived.status()).toBe(200);
+  await page.reload();
+  await expect(artifacts).toBeVisible();
+  // An archived project cannot be browsed.
+  await expect(page.locator("#side-panel-toggle")).toHaveCount(0);
+  await artifacts.getByRole("button", { name: /^notes\.md/u }).click();
+  await expect(preview.getByRole("heading", { name: "产物说明" })).toBeVisible();
 });

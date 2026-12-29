@@ -46,7 +46,7 @@ async function installProbe(page: Page, taskId: string) {
         const element = document.querySelector(watch.selector);
         if (!element || !matches(element, watch)) continue;
         const rect = element.getBoundingClientRect();
-        const viewport = element.closest(".workspace-scroll, .task-graph")?.getBoundingClientRect();
+        const viewport = element.closest(".workspace-scroll, .side-panel-body")?.getBoundingClientRect();
         if (rect.width > 0 && rect.height > 0 &&
             rect.bottom > (viewport?.top ?? 0) && rect.top < (viewport?.bottom ?? innerHeight)) {
           event(watch.phase, "visible");

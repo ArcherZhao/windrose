@@ -1,0 +1,20 @@
+.document-reader-bar {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px 4px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--sidebar);
+}
+.document-reader-bar button { flex: none; min-height: 28px; padding-inline: 6px; border: 0; background: none; font-size: var(--font-sm); }
+.document-reader-bar button[aria-pressed=true] { color: var(--accent); }
+.document-reader-path { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); font-size: var(--font-sm); text-overflow: ellipsis; white-space: nowrap; }
+.document-reader :is(h1,h2,h3,h4,h5,h6) { scroll-margin-top: 48px; }
+.document-reader :is(h1,h2,h3,h4,h5,h6):focus { outline: none; }
+.document-link-unavailable { border-bottom: 1px dotted var(--border-strong); color: var(--muted); cursor: help; }
+@media (max-width: 760px) {
+  .document-reader-bar button { min-width: var(--touch-target); min-height: var(--touch-target); }
+}

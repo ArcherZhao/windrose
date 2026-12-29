@@ -4,6 +4,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, extname, isAbsolute, parse, relative, resolve, sep } from "node:path";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { artifactListLimit, artifactSources, type ArtifactKind, type ArtifactSource } from "../artifact-sources.ts";
+import { isProjectFileReferencePath } from "../project-file-references.ts";
 import { projectAvailability, type ProjectCatalog } from "./project-management.ts";
 import { artifactContentLimit, artifactContentPath, artifactContentPolicy, artifactListPath } from "./artifact-routes.ts";
 import { RequestError } from "./request-error.ts";
@@ -15,6 +16,8 @@ export type ArtifactStatus = "ok" | "missing" | "outside" | "unresolved" | "unsu
 export type ArtifactEntry = {
   source: string; name: string; kind: ArtifactKind; status: ArtifactStatus;
   size?: number; modifiedAt?: string; changedAfterResult?: boolean;
+  /** Set for a file that the document reader can open: in the directory of a project that is in use. */
+  projectPath?: string;
 };
 type HardLinks = Map<number, Set<number>>;
 /** Decides privacy for a canonical path; extra workstation rules live with the caller. */
@@ -54,6 +57,33 @@ function followupTexts(json: string | null) {
   }
 }
 
+/** Reads a canonical path whole. Every check uses the opened file, so a replaced path cannot slip past them. */
+export async function readVisibleFile(realPath: string, limit: number, realRoots: string[], isPrivate: ArtifactPrivacy) {
+  let handle;
+  try {
+    handle = await open(realPath, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  } catch {
+    throw new RequestError(404, "文件已不存在或无法打开");
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new RequestError(415, "只能预览普通文件");
+    if (info.size > limit) throw new RequestError(413, "文件超过预览大小上限");
+    if (await isPrivate(realPath, info, realRoots, new Map())) throw new RequestError(403, "文件不在可查看范围");
+    const data = Buffer.alloc(info.size);
+    let offset = 0;
+    while (offset < data.length) {
+      const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset < data.length) throw new RequestError(409, "文件在读取时被修改，请重试");
+    return data;
+  } finally {
+    await handle.close();
+  }
+}
+
 export function createArtifactReader({ store, projects, artifactRoots = [], isPrivate, platform = process.platform }: {
   store: Store; projects: ProjectCatalog; artifactRoots?: string[]; isPrivate: ArtifactPrivacy; platform?: NodeJS.Platform;
 }) {
@@ -83,7 +113,7 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
     for (const text of followupTexts(result.processFeedback)) add(text, false);
     const candidates = [...merged.values()];
     return { candidates: candidates.slice(0, artifactListLimit), truncated: candidates.length > artifactListLimit,
-      roots, finishedAt: result.finishedAt ? Date.parse(result.finishedAt) : undefined };
+      roots, cwd, projectId: result.projectId, finishedAt: result.finishedAt ? Date.parse(result.finishedAt) : undefined };
   }
 
   // Text check first, so a path outside every root never reaches the filesystem.
@@ -104,8 +134,20 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
     return realRoots.some(root => inside(root, real)) ? { status: "ok" as const, real, realRoots } : { status: "outside" as const };
   }
 
+  // The document route accepts only projects in use. Results of an archived project stay readable as artifacts.
+  function isActive(projectId: string) {
+    try {
+      projects.requireActive(projectId);
+      return true;
+    } catch (error) {
+      if (error instanceof RequestError) return false;
+      throw error;
+    }
+  }
+
   async function list(taskId: string, resultId: string) {
-    const { candidates, truncated, roots, finishedAt } = await load(taskId, resultId);
+    const { candidates, truncated, roots, cwd, projectId, finishedAt } = await load(taskId, resultId);
+    const projectRoot = cwd && isActive(projectId) && roots.find(root => root.written === resolve(cwd))?.real;
     const hardLinks: HardLinks = new Map();
     const artifacts: ArtifactEntry[] = [];
     for (const candidate of candidates) {
@@ -120,6 +162,10 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
       if (!info.isFile() || (limit !== undefined && info.size > limit)) { entry.status = "unsupported"; continue; }
       entry.size = info.size;
       entry.modifiedAt = info.mtime.toISOString();
+      if (projectRoot && inside(projectRoot, located.real)) {
+        const path = relative(projectRoot, located.real).split(sep).join("/");
+        if (isProjectFileReferencePath(path)) entry.projectPath = path;
+      }
       if (candidate.fromBody && finishedAt !== undefined) entry.changedAfterResult = info.mtimeMs > finishedAt;
     }
     return { artifacts, truncated };
@@ -133,31 +179,9 @@ export function createArtifactReader({ store, projects, artifactRoots = [], isPr
     const located = await locate(candidate, roots);
     if (located.status === "missing") throw new RequestError(404, "文件已不存在");
     if (located.status !== "ok") throw new RequestError(403, "文件不在可查看范围");
-    let handle;
-    try {
-      handle = await open(located.real, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
-    } catch {
-      throw new RequestError(404, "文件已不存在或无法打开");
-    }
-    try {
-      const info = await handle.stat();
-      const limit = sizeLimit(candidate.kind, candidate.path) ?? 0;
-      if (!info.isFile()) throw new RequestError(415, "只能预览普通文件");
-      if (info.size > limit) throw new RequestError(413, "文件超过预览大小上限");
-      if (await isPrivate(located.real, info, located.realRoots, new Map())) throw new RequestError(403, "文件不在可查看范围");
-      const data = Buffer.alloc(info.size);
-      let offset = 0;
-      while (offset < data.length) {
-        const { bytesRead } = await handle.read(data, offset, data.length - offset, offset);
-        if (bytesRead === 0) break;
-        offset += bytesRead;
-      }
-      if (offset < data.length) throw new RequestError(409, "文件在读取时被修改，请重试");
-      const type = candidate.kind === "image" ? imageTypes.get(extname(candidate.path).toLowerCase())! : "text/plain; charset=utf-8";
-      return { type, data };
-    } finally {
-      await handle.close();
-    }
+    const data = await readVisibleFile(located.real, sizeLimit(candidate.kind, candidate.path) ?? 0, located.realRoots, isPrivate);
+    const type = candidate.kind === "image" ? imageTypes.get(extname(candidate.path).toLowerCase())! : "text/plain; charset=utf-8";
+    return { type, data };
   }
 
   return { list, read };

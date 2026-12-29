@@ -5,6 +5,7 @@ import { browsableProjectFileName, isProjectFileReferencePath } from "../project
 import { RequestError } from "./request-error.ts";
 
 const resultLimit = 30;
+const directoryLimit = 1_000;
 const scanLimit = 2_000;
 const scanTimeMs = 500;
 // Text typed after a mention also reaches the lookup, so an overlong name is only a miss.
@@ -12,7 +13,7 @@ const emptyResultCodes = new Set<string | undefined>(["ENOENT", "ENOTDIR", "ELOO
 type Entry = { path: string; kind: "file" | "directory" };
 
 async function scanDirectory(directory: string, prefix: string, fragment: string, accepts: (path: string) => boolean,
-  start: number, signal: AbortSignal, hiddenRank?: (path: string) => number) {
+  start: number, signal: AbortSignal, rank?: (entry: Entry) => number, limit = resultLimit) {
   const entries: Entry[] = [];
   const handle = await opendir(directory);
   const pattern = fragment.toLowerCase();
@@ -32,8 +33,8 @@ async function scanDirectory(directory: string, prefix: string, fragment: string
     await handle.close();
   }
   signal.throwIfAborted();
-  entries.sort((a, b) => (hiddenRank ? hiddenRank(a.path) - hiddenRank(b.path) : 0) || a.path.localeCompare(b.path));
-  return { entries: entries.slice(0, resultLimit), truncated: !exhausted || entries.length > resultLimit };
+  entries.sort((a, b) => (rank ? rank(a) - rank(b) : 0) || a.path.localeCompare(b.path));
+  return { entries: entries.slice(0, limit), truncated: !exhausted || entries.length > limit };
 }
 
 export function isWorkstationFileQuery(query: unknown): query is string {
@@ -64,13 +65,37 @@ export async function completeWorkstationFiles(query: string, signal: AbortSigna
       }
     }
     // Home directories hold enough dotfiles to fill the result limit, so list them last unless asked for.
-    const hiddenRank = (path: string) => Number(basename(path).startsWith(".") !== fragment.startsWith("."));
+    const hiddenRank = ({ path }: Entry) => Number(basename(path).startsWith(".") !== fragment.startsWith("."));
     return await scanDirectory(directory, directory === "/" ? "/" : directory + "/", fragment, accepts, start, signal, hiddenRank);
   } catch (error) {
     if (signal.aborted) throw error;
     const { code } = error as NodeJS.ErrnoException;
     if (emptyResultCodes.has(code)) return { entries: [], truncated: false };
     if (code === "EACCES" || code === "EPERM") throw new RequestError(400, "工作机无权访问此目录");
+    throw error;
+  }
+}
+
+/** Resolves a path inside the project that passes through no symbolic link. An empty path is the project itself. */
+export async function resolveProjectPath(cwd: string, path: string) {
+  if (path && !isProjectFileReferencePath(path)) throw new RequestError(400, "请输入项目内的相对路径");
+  const root = await realpath(cwd).catch(() => { throw new RequestError(409, "项目目录不可用"); });
+  const target = join(root, path);
+  const real = await realpath(target).catch(() => { throw new RequestError(404, "文件或目录已不存在"); });
+  if (real !== target) throw new RequestError(403, "不能经过符号链接查看文件");
+  return { root, target };
+}
+
+/** Lists one directory of the project, directories first. */
+export async function listProjectDirectory(directory: string, path: string, signal: AbortSignal) {
+  try {
+    return await scanDirectory(directory, path ? path + "/" : "", "", isProjectFileReferencePath, performance.now(), signal,
+      ({ kind }) => Number(kind === "file"), directoryLimit);
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === "ENOTDIR") throw new RequestError(400, "这不是目录");
+    if (code === "ENOENT") throw new RequestError(404, "文件或目录已不存在");
+    if (code === "EACCES" || code === "EPERM") throw new RequestError(400, "无法访问此目录");
     throw error;
   }
 }

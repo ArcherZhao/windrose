@@ -1099,6 +1099,8 @@ test("桌面侧栏在分隔线右侧调宽并放行组合键", async ({ page, wo
   const handleBounds = (await handle.boundingBox())!;
   expect(handleBounds.x).toBe(sidebarBounds.x + sidebarBounds.width);
 
+  // A new task focuses its input once the composer has loaded.
+  await expect(input(page)).toBeFocused();
   await handle.focus();
   for (const key of ["Alt+ArrowLeft", "Control+ArrowLeft", "Meta+ArrowLeft", "Shift+ArrowLeft"]) {
     await page.keyboard.press(key);
