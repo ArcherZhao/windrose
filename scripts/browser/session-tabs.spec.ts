@@ -37,9 +37,8 @@ test("标签切换阅读和发送目标，审稿并入被审会话，后退焦�
   await page.goto(`${origin}/?task=${taskId}#assignment-${review.assignmentId}`);
   await expect(tabs(page).getByRole("tab")).toHaveCount(2);
   await expect(tab(page, "会话 1")).toHaveAttribute("aria-selected", "true");
-  const ids = await page.locator(".conversation-messages article[data-assignment]").evaluateAll(nodes =>
-    nodes.map(node => (node as HTMLElement).dataset.assignment));
-  expect(ids).toEqual([a1.assignmentId, review.assignmentId, a2.assignmentId]);
+  await expect.poll(() => page.locator(".conversation-messages article[data-assignment]").evaluateAll(nodes =>
+    nodes.map(node => (node as HTMLElement).dataset.assignment))).toEqual([a1.assignmentId, review.assignmentId, a2.assignmentId]);
   await expect(page.locator(`#assignment-${review.assignmentId}`)).toHaveAttribute("data-inline-review", "");
   await expect(target(page, "会话 1")).toHaveCount(1);
 
@@ -82,6 +81,8 @@ test("最近会话之后另有派发在等待时，点最近会话显式固定",
   }]);
   await page.goto(`${origin}/?task=${taskId}`);
   // Session 1 holds the latest resumable turn, but a newer dispatch is still waiting.
+  // The composer says so once it has loaded; until then a tab only changes what is read.
+  await expect(page.getByText("等待最近一轮确认会话", { exact: false })).toBeVisible();
   await expect(tabs(page).getByRole("tab")).toHaveCount(3);
   await expect(page.locator(".session-tab-target")).toHaveCount(0);
   await tab(page, "会话 1").click();

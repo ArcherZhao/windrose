@@ -185,6 +185,8 @@ test("选机页沿用新任务页样式，侧栏项目名保持单行", async ({
   });
   expect(rows).toHaveLength(2);
   for (const ratio of rows) expect(ratio).toBeLessThan(2);
+  // Requests still being forwarded would fail once the workstation closes.
+  await page.unrouteAll({ behavior: "wait" });
 });
 
 test("键盘焦点框包住整张新任务输入卡，快捷键帮助的焦点框不被裁切", async ({ page, workstation }) => {
