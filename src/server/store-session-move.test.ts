@@ -23,8 +23,8 @@ function freezeFor(id: string, observe?: (history?: ContextHistory[]) => void): 
       manifest: {
         mode: draft.mode, enabled: true, included: id ? [{ id, title: id, scope: "global", layer: "L1",
           trust: "user_explicit", evidenceRefs: [], tokens: 1, etag: id }] : [],
-        warnings: [], filtered: { lowRelevance: [], untrusted: [], budgetExceeded: [], ineffective: [], excluded: [] },
-        memoryTokenBudget: 100, memoryTokens: 1, protectedBytes: 0, staticTokens: 0,
+        warnings: [],
+        memoryTokenBudget: 100, memoryTokens: 1, protectedBytes: 0,
       } };
   };
 }
@@ -154,10 +154,6 @@ test("进行中、个人助理关联、冻结批次、版本变化、跨项目�
     { message: "这是个人助理委托的会话，暂不支持移动" });
   db.prepare("DELETE FROM pa_task_links").run();
 
-  db.prepare(`INSERT INTO memory_dream_trajectories (task_id, status, batch, updated_at) VALUES (?, 'pending', 'batch', '')`)
-    .run(target.taskId);
-  assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), version()), { errorCode: "TASK_MEMORY_BUSY" });
-  db.prepare("DELETE FROM memory_dream_trajectories").run();
 
   assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), store.resumeVersion(target.taskId)),
     { errorCode: "TASK_VERSION_CHANGED" });

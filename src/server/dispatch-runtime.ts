@@ -780,7 +780,7 @@ export function liveSnapshot(current: LiveDispatch, serverTime: string, includeA
 
 export function createDispatchRuntime({
   config, store, projects, push, execute, log, approvalEnabled,
-  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, isPrivateReviewPath,
+  isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, memoryRoot, isPrivateReviewPath,
   onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds, validatePaAssignment,
 }: {
   config: Pick<ServiceConfig, "tools" | "timeoutMs" | "allowPersistentToolApprovals" | "memory" | "personalAgent">;
@@ -796,6 +796,7 @@ export function createDispatchRuntime({
   stopAfterStorageFailure: (error: unknown) => void;
   onSettled?: (taskId: string, unconfirmed?: boolean) => void;
   memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
+  memoryRoot?: string;
   isPrivateReviewPath?: PrivatePathCheck;
   validatePaAssignment?: (assignmentId: string, actionId: string) => void;
   onToolCommands?: (projectId: string, workspace: ToolWorkspace, toolId: string, commands: AvailableCommandSummary[]) => void;
@@ -1172,6 +1173,7 @@ export function createDispatchRuntime({
         workspace,
         executionToken,
         additionalDirectories: readAdditionalDirectories,
+        ...(memoryRoot && context?.memoryMcp && context.projectProof ? { memoryMcp: { root: memoryRoot, projectKey: context.projectProof.key } } : {}),
         ...(pa ? {
           onConfirmedSessionMode: (mode: string | undefined) => {
             verifyPa();

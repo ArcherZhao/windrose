@@ -4,7 +4,7 @@ import { makePaModel, makePaStream, type PaModelConfig } from "./model.ts";
 
 /** One task of the organize batch, as read by the host. Segment keys are the move API's session keys. */
 export type OrganizeTask = {
-  taskId: string; title: string | null; objective: string; version: string; memoryBusy: boolean; mergeable: boolean;
+  taskId: string; title: string | null; objective: string; version: string; mergeable: boolean;
   segments: {
     key: string; toolId: string; firstInstruction: string; lastAnswer: string | null; firstAt: string | null; lastAt: string | null;
     forkFromKey?: string; forkFromTaskId?: string; movable: boolean;
@@ -102,7 +102,7 @@ export function validateOrganize(response: unknown, batch: OrganizeBatch): Organ
       const from = typeof raw.fromTaskId === "string" ? batch.tasks.get(raw.fromTaskId) : undefined;
       const to = typeof raw.toTaskId === "string" ? batch.tasks.get(raw.toTaskId) : undefined;
       const listedAll = from && [...batch.sessions.values()].filter(item => item.taskRef === raw.fromTaskId).length === from.segments.length;
-      if (!from || !to || from === to || !from.mergeable || !listedAll || to.memoryBusy) continue;
+      if (!from || !to || from === to || !from.mergeable || !listedAll) continue;
       accepted.push({ kind: "merge", fromTaskId: from.taskId, toTaskId: to.taskId, reason,
         taskVersions: { [from.taskId]: from.version, [to.taskId]: to.version } });
       continue;
@@ -120,7 +120,7 @@ export function validateOrganize(response: unknown, batch: OrganizeBatch): Organ
     const taskVersions: Record<string, string> = { [source.taskId]: source.version };
     if (hasKeys(raw.target, ["taskId"])) {
       const destination = typeof raw.target.taskId === "string" ? batch.tasks.get(raw.target.taskId) : undefined;
-      if (!destination || destination === source || destination.memoryBusy) continue;
+      if (!destination || destination === source) continue;
       target = { taskId: destination.taskId };
       taskVersions[destination.taskId] = destination.version;
     } else if (hasKeys(raw.target, ["new"]) && isRecord(raw.target.new) && hasKeys(raw.target.new, [], ["title"])) {

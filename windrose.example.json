@@ -24,7 +24,6 @@
     "readOnly": false,
     "remoteWrites": true,
     "tokenBudget": 8000,
-    "silenceThreshold": 0.35,
     "injectRepoAgentsMdTools": [],
     "dreaming": {
       "enabled": false,
@@ -34,14 +33,7 @@
       "baseUrl": "http://127.0.0.1:11434/v1",
       "model": "qwen2.5:14b",
       "requestTimeoutMs": 180000,
-      "apiKeyEnv": "WINDROSE_DREAM_API_KEY",
-      "reviewProjectIds": [],
-      "trajectoryTasteEnabled": false,
-      "trajectorySettleMinutes": 30,
-      "autoApproveProjectIds": [],
-      "autoApproveRevised": false,
-      "autoDismissDuplicates": false,
-      "autoApproveDailyLimit": 12
+      "apiKeyEnv": "WINDROSE_DREAM_API_KEY"
     }
   },
   "projects": [

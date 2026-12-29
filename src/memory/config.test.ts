@@ -27,18 +27,15 @@ test("结构化输出模式显式选择，非法值在配置加载时拒绝", ()
   }
 });
 
-test("OpenAI Provider 使用官方默认地址和凭据变量，并保留全项目授权", () => {
+test("OpenAI Provider 使用官方默认地址和凭据变量", () => {
   const config = readDreaming({
-    provider: "openai", model: "fixture-model", reviewProjectIds: ["*"], trajectoryTasteEnabled: true,
+    provider: "openai", model: "fixture-model",
   });
   assert.equal(config.provider, "openai");
   assert.equal(config.baseUrl, "https://api.openai.com/v1");
   assert.equal(config.apiKeyEnv, "WINDROSE_DREAM_API_KEY");
   assert.equal(config.model, "fixture-model");
   assert.equal(config.maxOutputTokens, 16384);
-  assert.deepEqual(config.reviewProjectIds, ["*"]);
-  assert.equal(config.trajectoryTasteEnabled, true);
-  assert.deepEqual(config.autoApproveProjectIds, []);
   assert.equal(readDreaming({
     provider: "openai", model: "fixture-model", baseUrl: "https://api.openai.com/v1/",
   }).apiKeyEnv, "WINDROSE_DREAM_API_KEY");
@@ -76,13 +73,9 @@ test("模型输出 token 上限允许显式设置正安全整数", () => {
   }
 });
 
-test("启用 Dreaming 须显式选择 Provider，并禁止混用全项目通配符", () => {
+test("启用 Dreaming 须显式选择 Provider", () => {
   assert.throws(() => readDreaming({ enabled: true }), /provider/);
   assert.equal(readDreaming({ enabled: true, provider: "openai-compatible" }).enabled, true);
-  assert.throws(() => readDreaming({ provider: "openai-compatible", reviewProjectIds: ["*", "a"] }), /reviewProjectIds/);
-  assert.throws(() => readDreaming({ provider: "openai", model: "fixture-model", reviewProjectIds: ["a", "*"] }), /reviewProjectIds/);
-  assert.deepEqual(readDreaming({ reviewProjectIds: ["*"], autoApproveProjectIds: ["a"] }).reviewProjectIds, ["*"]);
-  assert.throws(() => readDreaming({ reviewProjectIds: ["*"], autoApproveProjectIds: ["*"] }), /autoApproveProjectIds/);
 });
 
 test("推理强度默认不指定，超时按毫秒校验", () => {

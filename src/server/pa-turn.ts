@@ -4,6 +4,8 @@ import { boundPaToolResult, buildPaInput, jsonBytes, paContextBudget } from "../
 import type { PersonalAgent } from "./pa-service.ts";
 import { check, digest } from "./storage/pa.ts";
 import { writeTransaction } from "./storage/sqlite.ts";
+import { paMemoryContext, runPaMemoryTool } from "./pa-memory.ts";
+import { isPaMemoryTool } from "../pa/tools.ts";
 import { delivery, resultPage } from "./pa-results.ts";
 import { actionDigest, assertActionEvidence, currentAcceptanceAction, readTaskStatusEvidence, readTaskStatusReference, summaryVersion, type PaActionEvidence, type PaEvidenceDependency } from "./pa-evidence.ts";
 import { RequestError } from "./request-error.ts";
@@ -133,6 +135,15 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       ...(notice ? [data.taskId, data.assignmentId, grantId] : []));
   const projectAllowed = (id: string) => allowedTasks.has(id) && pa.standing().allowTasks &&
     targets().some(target => target.projectId === id);
+
+  // Acceptance judges one result against one goal, so memory stays out of it.
+  const { memory } = pa.host;
+  const memoryAccess = !memory || notice ? undefined : pa.host.memoryWritable ? "write" : "read";
+  // Project memory is distilled from tasks, so it needs the same permission.
+  const memoryProjects = () => {
+    const ids = new Set(targets().map(target => target.projectId).filter(projectAllowed));
+    return pa.host.projects.listDispatchTargets().filter(project => ids.has(project.id));
+  };
 
   // Material that is gone is explained, not silently missing (plan §5.0).
   const taskDeleted = (taskId: unknown) => !!pa.get("SELECT 1 FROM tasks WHERE id=? AND lifecycle='deleted'", taskId);
@@ -378,7 +389,8 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
 
   const validate = (name: string, args: Args) => {
     switch (name) {
-      case "listTargets": case "listTasks": case "listPending": return;
+      case "listTargets": case "listTasks": case "listPending":
+      case "memoryRead": case "memorySearch": case "memoryNote": return;
       case "getTask": taskMetadata(String(args.taskId)); return;
       case "getResult": getLink(args.taskId, args.assignmentId); return;
       case "readResultSection": {
@@ -510,7 +522,13 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       pendingDecision: pending ? { actionId: pending.id } : undefined };
   };
 
-  const query = (name: string, args: Args) => writeTransaction(pa.db, () => {
+  const query = (name: string, args: Args) => {
+    if (!isPaMemoryTool(name)) return queryTasks(name, args);
+    // Memory commits its own files and record together, so it cannot run inside another transaction.
+    guard();
+    return runPaMemoryTool(memory!, name, args, { projects: memoryProjects(), pageChars: budget.pageChars });
+  };
+  const queryTasks = (name: string, args: Args) => writeTransaction(pa.db, () => {
     guard();
     validate(name, args);
     switch (name) {
@@ -738,6 +756,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     const tools = notice || mode === "question" ? [] : pa.tools();
     if (tools.length) remember("tools", digest(tools), () => digest(pa.tools()));
     const result: Row = { mode, targets: targetList, tools };
+    if (memoryAccess) result.memory = paMemoryContext(memory!, memoryProjects());
     if (retestTarget) result.retestTarget = retestTarget;
     const retainedHistory: Array<() => void> = [];
     const retainedCandidates: Array<() => void> = [];
@@ -948,7 +967,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     return;
   }
   const result = await runPaTurn({
-    config, apiKey, signal, text: e.text, context,
+    config, apiKey, signal, text: e.text, context, memory: memoryAccess,
     requestLimit: Math.max(0, config.maxSteps - Number(e.requests ?? 0)),
     toolLimit: Math.max(0, 8 - Number(e.calls ?? 0)), deadlineAt: e.deadline,
     beforeRequest: () => writeTransaction(pa.db, () => {

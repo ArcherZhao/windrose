@@ -5,11 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as base } from "@playwright/test";
-import { effectiveMemoryConfig, readMemoryConfig } from "../../src/memory/config.ts";
-import { corruptMemoryIndexBaseWithWal } from "../../src/memory/index-db.test-fixture.ts";
-import { openMemoryIndex } from "../../src/memory/index-db.ts";
 import { createApp } from "../../src/server/main.ts";
-import { Store } from "../../src/server/store.ts";
 
 export const projectId = "browser";
 export const toolId = "fixture";
@@ -68,7 +64,7 @@ const forkFixtureSource = `
   }
 `;
 
-type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "memory-recovery" | "review" | "organize";
+type WorkstationMode = "default" | "fork" | "timeline" | "default-tool" | "switch-tool" | "diff-candidates" | "handoff" | "memory" | "review" | "organize";
 
 type OrganizeMaterial = { tasks: { id: string; title?: string; sessions: { id: string; firstInstruction: string }[] }[] };
 const organizeKey = "WINDROSE_PA_ORGANIZE_BROWSER_KEY";
@@ -100,20 +96,18 @@ export const test = base.extend<{
   workstationMode: WorkstationMode;
   assistantEnabled: boolean;
   noProjects: boolean;
-  autoDismissDuplicates: boolean;
   workstation: Workstation;
 }, { browserBuild: string }>({
   serviceWorkers: "block",
   workstationMode: ["default", { option: true }],
   assistantEnabled: [false, { option: true }],
   noProjects: [false, { option: true }],
-  autoDismissDuplicates: [false, { option: true }],
   browserBuild: [async ({}, use) => {
     const directory = process.env.WINDROSE_BROWSER_BUILD;
     if (!directory) throw new Error("浏览器测试缺少前端构建，请通过 Playwright 配置启动");
     await use(directory);
   }, { scope: "worker" }],
-  workstation: async ({ browserBuild, workstationMode, autoDismissDuplicates, assistantEnabled, noProjects }, use) => {
+  workstation: async ({ browserBuild, workstationMode, assistantEnabled, noProjects }, use) => {
     const directory = await mkdtemp(join(tmpdir(), "windrose-browser-db-"));
     const databasePath = join(directory, "tasks.sqlite");
     const memoryRoot = join(directory, "memory");
@@ -123,14 +117,7 @@ export const test = base.extend<{
     const timelineFixture = workstationMode === "timeline";
     const defaultToolFixture = workstationMode === "default-tool";
     const switchToolFixture = workstationMode === "switch-tool";
-    const memoryRecovery = workstationMode === "memory-recovery";
-    const memory = {
-      enabled: workstationMode === "memory" || memoryRecovery,
-      root: memoryRoot,
-      ...(autoDismissDuplicates ? { dreaming: {
-        enabled: true, provider: "openai-compatible" as const, reviewProjectIds: [projectId], autoApproveProjectIds: [projectId], autoDismissDuplicates,
-      } } : {}),
-    };
+    const memory = { enabled: workstationMode === "memory", root: memoryRoot };
     let executions = 0;
     let sessionDelivery = Promise.withResolvers<void>();
     let app: ReturnType<typeof createApp> | undefined;
@@ -141,13 +128,6 @@ export const test = base.extend<{
         const system = join(memoryRoot, "system");
         await mkdir(system, { recursive: true });
         await writeFile(join(system, "USER.md"), "# 私人规则\n\n始终保留原始证据。\n");
-      }
-      if (memoryRecovery) {
-        const effective = effectiveMemoryConfig(readMemoryConfig(memory, directory), databasePath);
-        const store = new Store(databasePath);
-        try { openMemoryIndex(effective, store.memoryIdentity()).close(); }
-        finally { store.close(); }
-        corruptMemoryIndexBaseWithWal(effective.indexDatabasePath);
       }
       if (reviewFixture) execFileSync("git", ["init", "--quiet", directory]);
       if (workstationMode === "organize") process.env[organizeKey] = "fixture";

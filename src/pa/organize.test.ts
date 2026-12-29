@@ -4,7 +4,7 @@ import test from "node:test";
 import { buildOrganizeBatch, organizeMaterialBytes, requestOrganize, type OrganizeTask } from "./organize.ts";
 
 const task = (index: number, segments: number): OrganizeTask => ({
-  taskId: `task-${index}`, title: `任务 ${index}`, objective: "目标", version: `v${index}`, memoryBusy: false, mergeable: true,
+  taskId: `task-${index}`, title: `任务 ${index}`, objective: "目标", version: `v${index}`, mergeable: true,
   segments: Array.from({ length: segments }, (_, item) => ({
     key: JSON.stringify(["codex", `s-${index}-${item}`]), toolId: "codex", firstInstruction: "指".repeat(30),
     lastAnswer: "答".repeat(40), firstAt: "2026-01-01T00:00:00.000Z", lastAt: `2026-01-01T00:00:${String(item).padStart(2, "0")}.000Z`,

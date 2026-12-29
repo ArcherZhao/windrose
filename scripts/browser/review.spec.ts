@@ -20,7 +20,7 @@ touchLayoutTest("输入框上方的触屏工具栏在窄屏不溢出并显示状
   const options = targets.getByRole("button", { name: "派发选项", exact: true });
   await expect(targets.getByText("项目", { exact: true })).toHaveCount(0);
   await expect(targets.getByRole("checkbox", { name: "自动审稿", exact: true })).toHaveCount(0);
-  await expect(context).toHaveAccessibleDescription(/上下文 · 静态/);
+  await expect(context).toHaveAccessibleDescription(/上下文 · \d+ 项/);
   await expect(context).toHaveText("");
   for (const width of [280, 320, 390, 560, 700, 900, 1280]) {
     await page.setViewportSize({ width, height: 800 });

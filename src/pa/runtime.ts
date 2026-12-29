@@ -1,9 +1,9 @@
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { paLimits, paTurnBudgetMs } from "./config.ts";
-import { boundPaToolResult, buildPaInput, PA_SYSTEM_PROMPT, paContextBudget, jsonBytes } from "./context.ts";
+import { boundPaToolResult, buildPaInput, PA_MEMORY_PROMPT, PA_SYSTEM_PROMPT, paContextBudget, jsonBytes } from "./context.ts";
 import { makePaModel, makePaStream, paRequestByteLimit, paThinkingLevel, type PaModelConfig } from "./model.ts";
-import { isPaProposal, makePaTools, validatePaToolArgs } from "./tools.ts";
+import { isPaProposal, makePaTools, validatePaToolArgs, type PaMemoryAccess } from "./tools.ts";
 
 type Args = Record<string, unknown>;
 type BatchCall = { name: string; args: Args };
@@ -13,6 +13,7 @@ export interface PaTurnOptions {
   signal?: AbortSignal;
   text: string;
   context: Record<string, unknown>;
+  memory?: PaMemoryAccess;
   requestLimit?: number;
   toolLimit?: number;
   /** Absolute epoch-millisecond deadline for a recovered wake-up. */
@@ -110,7 +111,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
         if (!id?.trim() || ids.has(id) || seenIds.has(id)) throw new Error("PA 工具调用 ID 重复或缺失");
         if (call.argumentsError) throw new Error("PA 工具参数解析失败");
         ids.add(id);
-        batch.calls.push({ id: call.id, name: call.name, args: validatePaToolArgs(call.name, call.arguments) });
+        batch.calls.push({ id: call.id, name: call.name, args: validatePaToolArgs(call.name, call.arguments, options.memory) });
       }
       const proposals = batch.calls.filter(call => isPaProposal(call.name));
       if (proposals.length > 1 || (proposals.length && proposals[0] !== batch.calls.at(-1))) {
@@ -176,10 +177,10 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
     } catch {
       return errorResult(isPaProposal(name) ? "PA 草稿保存失败或结果待核对" : "PA 查询失败");
     }
-  });
+  }, options.memory);
 
   const agent = new Agent({
-    initialState: { model, systemPrompt: PA_SYSTEM_PROMPT, tools, thinkingLevel: paThinkingLevel(options.config.reasoningEffort) },
+    initialState: { model, systemPrompt: options.memory ? `${PA_SYSTEM_PROMPT}\n${PA_MEMORY_PROMPT}` : PA_SYSTEM_PROMPT, tools, thinkingLevel: paThinkingLevel(options.config.reasoningEffort) },
     identity: { attribution: null, client: "windrose-pa" },
     streamFn: makePaStream(model, options.config, options.apiKey, signal, {
       fail,

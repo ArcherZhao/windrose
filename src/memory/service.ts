@@ -1,182 +1,186 @@
-import { setImmediate as nextTurn } from "node:timers/promises";
-import { compileContext } from "./context-compiler.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { RequestError } from "../server/request-error.ts";
+import { commitMemory, listChanges, revertChange, type ChangeActor, type MemoryTarget } from "./changelog.ts";
 import type { EffectiveMemoryConfig } from "./config.ts";
-import { reviewContentKey, sameReviewContent } from "./dream-review.ts";
-import { readMemoryGit } from "./fs-store.ts";
-import { openMemoryIndex } from "./index-db.ts";
-import { MemoryIndexer } from "./indexer.ts";
-import { ineffectiveness, intentionsPath, memoryMarkdownPath, parseIntentions, parseMemoryMarkdown } from "./markdown-store.ts";
-import { getProjectIdentity, matchingProjectMetadata } from "./project-key.ts";
-import type { CompileContextInput, MemoryItem, MemoryProject, MemoryScope, MemorySource, ProjectIdentity, ProjectMetadata } from "./types.ts";
+import { Consolidator, type ConsolidationBatch, type ConsolidationRequest } from "./consolidator.ts";
+import { compileContext } from "./context-compiler.ts";
+import { readMemoryFile, readMemoryGit } from "./fs-store.ts";
+import { listTopics } from "./index-builder.ts";
+import { projectTaskWorkingState, visibleTaskWorkingState } from "./l1-projector.ts";
+import { memoryLocation, memoryPathForName, userRulesPath } from "./markdown-store.ts";
+import { checkProjectIdentity, getProjectIdentity } from "./project-key.ts";
+import { rootOwner } from "./root-owner.ts";
+import { readMemoryDocuments, searchMemory } from "./search.ts";
+import type { CompileContextInput, MemoryProject, MemorySource, ProjectIdentity } from "./types.ts";
+
+const unverifiedProject = "无法确认项目记忆身份，请检查 Git origin 或配置 project.memoryKey";
+const fileByteLimit = 64 * 1024;
 
 export class MemoryService {
-  private readonly index: ReturnType<typeof openMemoryIndex>;
-  private readonly indexer: MemoryIndexer;
-  private readonly pending = new Set<string>();
-  private readonly observedProjects = new Map<string, MemoryProject>();
-  private scheduled?: NodeJS.Immediate;
-  private reconciling = false;
-  private closed = false;
   private readonly config: EffectiveMemoryConfig;
   private readonly source: MemorySource;
-  private readonly options: { privatePaths?: string[]; projects?: () => MemoryProject[]; onError?: (error: unknown) => void };
+  private readonly target: MemoryTarget;
+  private readonly readOnly: boolean;
+  private readonly consolidator?: Consolidator;
 
-  constructor(config: EffectiveMemoryConfig, source: MemorySource, options: {
-    privatePaths?: string[]; projects?: () => MemoryProject[]; onError?: (error: unknown) => void; recover?: boolean;
+  constructor(config: EffectiveMemoryConfig, source: MemorySource & { memoryWriteDatabase(): DatabaseSync }, options: {
+    readOnly?: boolean; isIdle?: () => boolean; onError?: (error: unknown) => void;
+    nextBatch?: (skip: ReadonlySet<string>) => ConsolidationBatch | undefined; request?: ConsolidationRequest;
   } = {}) {
     this.config = config;
     this.source = source;
-    this.options = options;
-    this.index = openMemoryIndex(config, source.memoryIdentity(), options.privatePaths, { recover: options.recover });
+    this.target = { db: source.memoryWriteDatabase(), root: config.root, identity: source.memoryIdentity() };
+    const { nextBatch, isIdle = () => false, onError = () => {}, request } = options;
+    let foreign = false;
     try {
-      this.indexer = new MemoryIndexer(this.index.db, config.root, source);
-    } catch (error) {
-      this.index.close();
-      throw error;
+      const owner = rootOwner(config.root);
+      foreign = Boolean(owner && owner.dbUuid !== this.target.identity.dbUuid);
+    } catch (error) { foreign = true; onError(error); }
+    this.readOnly = config.readOnly || options.readOnly === true || foreign;
+    if (nextBatch && !this.readOnly) {
+      this.consolidator = new Consolidator({ config: config.dreaming, target: this.target, isIdle, onError, nextBatch, request });
     }
   }
 
+  get writable() { return !this.readOnly; }
+
+  start() { this.consolidator?.start(); }
+  noteDispatchActivity() { this.consolidator?.noteDispatchActivity(); }
+  async close() { await this.consolidator?.close(); }
+
   private identity(project: MemoryProject) {
-    this.observedProjects.set(project.id, project);
-    try { return { identity: getProjectIdentity(project, this.source.memoryIdentity().workstationUuid) }; }
-    catch { return { warning: "无法确认项目记忆身份，请检查 Git origin 或配置 project.memoryKey" }; }
+    try { return getProjectIdentity(project, this.target.identity.workstationUuid); } catch { return; }
+  }
+
+  private requireIdentity(project: MemoryProject) {
+    const identity = this.identity(project);
+    if (!identity) throw new RequestError(422, unverifiedProject, "MEMORY_PROJECT_UNVERIFIED");
+    const { valid, warning } = checkProjectIdentity(this.config.root, identity);
+    if (!valid) throw new RequestError(409, warning ?? unverifiedProject, "MEMORY_PROJECT_MISMATCH");
+    return identity;
   }
 
   compile(input: CompileContextInput) {
-    const { identity, warning } = this.identity(input.project);
+    const identity = this.identity(input.project);
     const state = identity && input.context?.enabled !== false && input.taskId ? this.taskState(input.taskId, identity) : null;
-    return compileContext(this.config, this.indexer, identity, input,
-      state?.projectId === input.project.id ? state : null, warning);
+    return compileContext(this.config, identity, input, state?.projectId === input.project.id ? state : null,
+      identity ? undefined : unverifiedProject);
   }
 
-  items(project?: MemoryProject, query = "") {
-    const { identity, warning } = project ? this.identity(project) : {};
-    const { items, warnings } = this.indexer.read(identity);
-    if (warning) warnings.unshift(warning);
-    const filter = query.trim().toLocaleLowerCase();
-    const summaries = items.filter(item => !filter || [item.path, item.title, item.body, item.content]
-      .some(value => value.toLocaleLowerCase().includes(filter)))
-      .map(({ body: _body, content: _content, ...summary }) => summary);
-    return { items: summaries, warnings, ...(identity ? { projectKey: identity.key } : {}) };
+  private taskState(taskId: string, identity?: ProjectIdentity) {
+    const task = this.source.memoryTask(taskId);
+    return task ? visibleTaskWorkingState(projectTaskWorkingState(task, this.target.identity.workstationUuid), identity) : null;
   }
 
-  private reviewRecords(identity: ProjectIdentity) {
-    const now = new Date().toISOString();
-    const { items } = this.indexer.read(identity);
-    return items.filter(item => item.scope === `project:${identity.key}` &&
-      memoryMarkdownPath(item.path)?.kind === "record" && !ineffectiveness(item, now));
+  /** The files a scope can hold. Standard files are listed before they exist so they can be created. */
+  files(project?: MemoryProject) {
+    if (!project) {
+      return { files: ["USER.md", "observed-preferences.md"].map(name => this.fileSummary(memoryPathForName(name)!)) };
+    }
+    const { key } = this.requireIdentity(project);
+    return { projectKey: key, files: ["INDEX.md", "active-threads.md", "gotchas.md", ...listTopics(this.config.root, key).map(topic => topic.name)]
+      .map(name => this.fileSummary(memoryPathForName(name, key)!)) };
   }
 
-  duplicateLookup(identity: ProjectIdentity) {
-    const candidates = new Map(this.reviewRecords(identity).map(item => [reviewContentKey(item), item]));
-    return (proposal: MemoryItem) => candidates.get(reviewContentKey(proposal));
+  private fileSummary(path: string) {
+    const { name, kind } = memoryLocation(path)!;
+    const file = readMemoryFile(this.config.root, path);
+    return { path, name, exists: Boolean(file), editable: this.writable && kind !== "index",
+      title: file && /^#\s+(.+?)\s*$/mu.exec(file.content)?.[1] };
   }
 
-  reviewCandidates(identity: ProjectIdentity, proposal: MemoryItem, relatedOnly = false) {
-    const related = proposal.scope === `project:${identity.key}` ? this.reviewRecords(identity) : [];
-    const duplicate = related.find(item => sameReviewContent(item, proposal));
-    if (duplicate) return [duplicate];
-    if (!related.length) return related;
-    const { lexical, vector } = this.indexer.ranks(related, proposal.body, proposal.scope);
-    const score = (item: MemoryItem) => (lexical.get(item.id) ?? 0) + (vector.get(item.id) ?? 0);
-    const compared = related.sort((left, right) => score(right) - score(left)).slice(0, 4);
-    return relatedOnly ? compared.filter(item => lexical.has(item.id) || (vector.get(item.id) ?? 0) >= 0.18) : compared;
+  readFile(path: string, project?: MemoryProject) {
+    this.checkScope(path, project);
+    const file = readMemoryFile(this.config.root, path);
+    return { path, content: file?.content ?? "", etag: file?.etag ?? null };
   }
 
-  git() {
-    let resolved: Map<string, ProjectMetadata> | undefined;
-    const identities = () => resolved ??= new Map(this.identities(this.options.projects?.() ?? [...this.observedProjects.values()])
-      .map(({ key, metadata }) => [key, metadata]));
-    return readMemoryGit(this.config.root, (path, version, snapshot) => {
-      const { content } = version;
-      function canReadScope(scope: MemoryScope) {
-        if (scope === "global") return true;
-        const key = scope.slice("project:".length);
-        const expected = identities().get(key);
-        if (!expected) return false;
-        const metadataPath = `projects/${key}/project.meta.json`;
-        const metadata = metadataPath === path ? version : snapshot(metadataPath);
-        return metadata !== undefined && matchingProjectMetadata(metadata.content, expected);
-      }
+  private checkScope(path: string, project?: MemoryProject) {
+    const location = memoryLocation(path);
+    if (!location) throw new RequestError(422, "不支持此记忆文件", "MEMORY_PATH_INVALID");
+    const identity = location.projectKey && project ? this.requireIdentity(project) : undefined;
+    if (location.projectKey && location.projectKey !== identity?.key) {
+      throw new RequestError(403, "记忆文件不属于所选项目", "MEMORY_PROJECT_MISMATCH");
+    }
+    return { location, identity };
+  }
 
-      if (path === "l0/external.jsonl") return true;
-      if (path === intentionsPath) return parseIntentions(path, content).every(item => canReadScope(item.scope));
-      const projectFile = /^projects\/([^/]+)\/(project\.meta\.json|relations\.yaml)$/u.exec(path);
-      if (projectFile) return canReadScope(`project:${projectFile[1]}`);
-      if (memoryMarkdownPath(path)) return canReadScope(parseMemoryMarkdown(path, content).scope);
-      if (/^inbox\/[a-z0-9_-]+\.json$/iu.test(path)) {
-        const proposal = JSON.parse(content);
-        return typeof proposal?.path === "string" && typeof proposal.content === "string" &&
-          memoryMarkdownPath(proposal.path)?.kind === "record" &&
-          canReadScope(parseMemoryMarkdown(proposal.path, proposal.content).scope);
-      }
-      return false;
+  private requireWritable() {
+    if (!this.writable) throw new RequestError(403, "记忆根为只读", "MEMORY_READ_ONLY");
+  }
+
+  /** `content: null` deletes the file. */
+  saveFile(input: { path: string; content: string | null; expectedEtag: string | null; actor: ChangeActor; summary?: string },
+    project?: MemoryProject) {
+    this.requireWritable();
+    const { location, identity } = this.checkScope(input.path, project);
+    if (input.content !== null && Buffer.byteLength(input.content) > fileByteLimit) {
+      throw new RequestError(413, "记忆文件不能超过 64 KiB", "MEMORY_FILE_LIMIT");
+    }
+    const change = commitMemory(this.target, { actor: input.actor, project: identity,
+      summary: input.summary ?? `${input.content === null ? "删除" : "编辑"} ${location.name}`,
+      changes: [{ path: input.path, content: input.content, expectedEtag: input.expectedEtag }] });
+    return { ...this.readFile(input.path, project), changeId: change?.id ?? null };
+  }
+
+  userRules() {
+    return readMemoryFile(this.config.root, userRulesPath)?.content ?? "";
+  }
+
+  pathFor(name: string, project?: MemoryProject) {
+    const path = memoryPathForName(name, project && this.requireIdentity(project).key);
+    if (!path) throw new RequestError(422, "不支持此记忆文件", "MEMORY_PATH_INVALID");
+    return path;
+  }
+
+  /** Reads by short name, for the assistant. Returns undefined when the file does not exist. */
+  readNamed(name: string, project?: MemoryProject) {
+    const path = this.pathFor(name, project);
+    const file = readMemoryFile(this.config.root, path);
+    return file && { path, content: file.content, etag: file.etag };
+  }
+
+  search(query: string, projects: MemoryProject[], limit = 5) {
+    const documents = [...readMemoryDocuments(this.config.root).map(document => ({ ...document, projectId: undefined as string | undefined })),
+      ...projects.flatMap(project => {
+        const identity = this.identity(project);
+        if (!identity || !checkProjectIdentity(this.config.root, identity).valid) return [];
+        return readMemoryDocuments(this.config.root, identity.key, false).map(document => ({ ...document, projectId: project.id }));
+      })];
+    return searchMemory(documents, query, limit).map(({ content: _content, ...hit }) => hit);
+  }
+
+  /** Resolves each change to a listed project, so the page can open its files. */
+  changes(projects: MemoryProject[]) {
+    const changes = listChanges(this.target.db);
+    const unresolved = new Set(changes.flatMap(change => change.projectKey ?? []));
+    const known = new Map<string, MemoryProject>();
+    for (const project of projects) {
+      if (!unresolved.size) break;
+      const key = this.identity(project)?.key;
+      if (key && unresolved.delete(key)) known.set(key, project);
+    }
+    return changes.map(change => {
+      const project = change.projectKey ? known.get(change.projectKey) : undefined;
+      return { ...change, projectId: project?.id ?? null };
     });
   }
 
-  taskState(taskId: string, identity?: ProjectIdentity) {
-    this.indexer.projectTask(taskId);
-    return this.indexer.state(taskId, identity);
+  revert(id: string) {
+    this.requireWritable();
+    return { changeId: revertChange(this.target, id)?.id ?? null };
   }
 
-  scheduleTask(taskId: string) {
-    if (this.closed) return;
-    this.pending.add(taskId);
-    if (this.scheduled) return;
-    this.scheduled = setImmediate(() => {
-      this.scheduled = undefined;
-      const pending = [...this.pending];
-      this.pending.clear();
-      for (const id of pending) {
-        try { this.indexer.projectTask(id); } catch (error) { this.options.onError?.(error); }
-      }
-    }).unref();
+  requestRun() {
+    this.requireWritable();
+    if (!this.config.dreaming.enabled || !this.consolidator) throw new RequestError(409, "未启用后台整编", "MEMORY_DREAMING_DISABLED");
+    const paused = this.consolidator.requestRun();
+    if (paused) throw new RequestError(409, paused, "MEMORY_DREAMING_PAUSED");
+    return { accepted: true };
   }
 
-  reconcile() {
-    this.indexer.reconcile();
-    if (this.options.projects) {
-      this.indexer.readProjects(this.identities(this.options.projects()));
-    }
-  }
-
-  async reconcileInBackground() {
-    if (this.closed || this.reconciling) return;
-    this.reconciling = true;
-    try {
-      this.indexer.reconcile();
-      if (!this.options.projects) return;
-      const identities: ProjectIdentity[] = [];
-      for (const project of this.options.projects()) {
-        // A Git project can require several synchronous commands. Let requests run between projects.
-        await nextTurn();
-        if (this.closed) return;
-        const { identity } = this.identity(project);
-        if (identity) identities.push(identity);
-      }
-      this.indexer.readProjects(identities);
-    } finally {
-      this.reconciling = false;
-    }
-  }
-
-  private identities(projects: MemoryProject[]) {
-    return projects.flatMap(project => {
-      const { identity } = this.identity(project);
-      return identity ? [identity] : [];
-    });
-  }
-
-  reindex() {
-    this.index.validate();
-    this.indexer.rebuild(this.identities(this.options.projects?.() ?? [...this.observedProjects.values()]));
-  }
-
-  close() {
-    if (this.closed) return;
-    this.closed = true;
-    if (this.scheduled) clearImmediate(this.scheduled);
-    this.pending.clear();
-    this.index.close();
+  overview() {
+    return { root: this.config.root, consolidator: this.consolidator?.overview() ?? { enabled: false, running: false, lastRunAt: null, stalledProjects: 0 },
+      git: readMemoryGit(this.config.root) };
   }
 }

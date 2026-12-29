@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, sep } from "node:path";
 import { allowedModeValues } from "../tools/session-settings.ts";
+import type { MemoryService } from "../memory/service.ts";
 import { createPaExecutionSnapshot, type PaExecutionSnapshot } from "./pa-execution.ts";
 import { readPaContinuation, assertPaContinuation } from "./pa-continuation.ts";
 import { sessionScopes } from "./dispatch-session.ts";
@@ -18,6 +19,9 @@ export type PaHost = {
   projects: ProjectCatalog;
   requireTool: (id: string) => Tool;
   approvalEnabled: () => boolean;
+  memory?: MemoryService;
+  /** Follows the remote write setting too: a message does not record where it was sent from. */
+  memoryWritable?: boolean;
   schedule: () => void;
   /** Only execution metadata crosses this boundary. null means excluded, undefined means unknown. */
   progress?: (assignmentId: string) => { executionId: string; lastProgressAt: number; waiting: boolean } | null | undefined;

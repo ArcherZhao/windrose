@@ -50,11 +50,10 @@ export function SidebarManageNav({ items }) {
   const visible = items.filter(Boolean);
   if (!visible.length) return null;
   return <nav className="sidebar-manage" aria-label="管理">
-    {visible.map(({ key, label, name, icon: Icon, badge, current, href, onClick, buttonRef, disabled, dialog }) => {
+    {visible.map(({ key, label, name, icon: Icon, current, href, onClick, buttonRef, disabled, dialog }) => {
       const content = <>
         <Icon size={16} aria-hidden="true" />
         <span className="sidebar-manage-label">{label}</span>
-        {badge}
       </>;
       return href
         ? <a key={key} href={href} className="sidebar-manage-item" aria-label={name} aria-current={current ? "page" : undefined}

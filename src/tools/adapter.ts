@@ -11,6 +11,7 @@ import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabi
   type InitializeResponse, type NewSessionRequest } from "@agentclientprotocol/sdk";
 import { guardAgent, handshakeObserver, type GuardedAgent as Agent } from "./acp-protocol.ts";
 import { connectV2, supportsNativeAppend, type NativeAppendResult } from "./acp-v2.ts";
+import { memoryMcpApproval, memoryMcpServer, type MemoryMcp } from "../memory/mcp-mount.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
 import { connectV1 } from "./acp-v1.ts";
 import { asRecord, SessionCursors, Subagents, type SessionForkPoint, type SubagentSnapshot, type SessionUpdateEvent } from "./session-observations.ts";
@@ -97,6 +98,8 @@ export type { ToolActivity } from "./tool-activity.ts";
 type SessionOptions = ProcessOptions & { previousCwd?: string };
 type AdditionalDirectories = { directories: readonly string[]; bindings?: SessionWorkspaceBinding["additional"]; assertCurrent: CheckSessionDirectories };
 type SessionWorkspaceOptions = {
+  /** Offers the read-only memory server to the session. Settings and session probes leave it out. */
+  memoryMcp?: MemoryMcp;
   additionalDirectories?: readonly string[] | (() => Promise<AdditionalDirectories>);
   onSessionWorkspace?: (additionalDirectories: readonly string[], cwd: string) => void;
 };
@@ -656,7 +659,10 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     if (asRecord(context.params) && subagents && (subagents.isChild(context.params.sessionId) || subagents.hasFollowup(context.params.sessionId))) {
       const interaction = childInteraction(context.params, context.signal)!;
       try {
-        if (!subagents.isActive(interaction.id) || !options.onApproval || options.isApprovalAvailable?.() === false || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || execution.finishing) return cancelledApproval;
+        if (!subagents.isActive(interaction.id) || interaction.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || execution.finishing) return cancelledApproval;
+        const memoryRead = options.memoryMcp && memoryMcpApproval(context.params);
+        if (memoryRead) return memoryRead;
+        if (!options.onApproval || options.isApprovalAvailable?.() === false) return cancelledApproval;
         const approval = readPermissionApproval(context.params, interaction.id, execution.agentName, execution.agentVersion,
           options.toolId, options.approvalPolicy, execution.protocolVersion);
         if (!approval) return cancelledApproval;
@@ -665,9 +671,12 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       } finally { interaction.finish(); }
     }
     if (asRecord(context.params) && promptSessionId !== undefined && context.params.sessionId !== promptSessionId && subagents) return cancelledApproval;
-    if (approvalLifetime.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || waitingApproval || context.signal.aborted) {
-      return cancelledApproval;
-    }
+    if (approvalLifetime.signal.aborted || signal?.aborted || gracefulStopSignal?.aborted || context.signal.aborted) return cancelledApproval;
+    // Read-only and requested in parallel, so these neither wait for a person nor take the single approval slot.
+    const memoryRead = options.memoryMcp && asRecord(context.params) && context.params.sessionId === promptSessionId
+      ? memoryMcpApproval(context.params) : undefined;
+    if (memoryRead) return memoryRead;
+    if (waitingApproval) return cancelledApproval;
     const approval = options.onApproval && (options.isApprovalAvailable?.() ?? true) && promptSessionId
       ? readPermissionApproval(context.params, promptSessionId, execution.agentName, execution.agentVersion,
         options.toolId, options.approvalPolicy, execution.protocolVersion)
@@ -827,7 +836,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     }) : stream.writable;
     const transport = { readable, writable };
     const v2Connection = protocolVersion === 2 ? connectV2(transport, {
-        timeoutMs: options.timeoutMs, assignmentId: options.assignmentId,
+        timeoutMs: options.timeoutMs, assignmentId: options.assignmentId, memoryMcp: options.memoryMcp !== undefined,
         // The v2 wait timer rejects its turn. Use the same stop and recovery path as the process deadline.
         onTimeout: () => { if (!execution.finishing) execution.timedOut = true; },
         onPermission: (params, signal) => permission({ params, signal }),
@@ -1072,8 +1081,16 @@ export function listToolSessions(tool: ToolCommand, options: SessionOptions & { 
   });
 }
 
-async function sessionWorkspace(cwd: string, capabilities: AgentCapabilities, options: SessionWorkspaceOptions) {
+async function sessionWorkspace(cwd: string, capabilities: AgentCapabilities, options: SessionWorkspaceOptions, protocolVersion?: number) {
   const params: NewSessionRequest = { cwd, mcpServers: [] };
+  if (options.memoryMcp) {
+    const server = memoryMcpServer(options.memoryMcp);
+    // ACP v1 identifies stdio servers by the absence of a type.
+    if (protocolVersion !== 2) params.mcpServers.push(server);
+    else if ((capabilities.mcpCapabilities as { stdio?: boolean } | undefined)?.stdio) {
+      params.mcpServers.push({ type: "stdio", ...server } as typeof server);
+    }
+  }
   const configured = capabilities.sessionCapabilities?.additionalDirectories ? options.additionalDirectories : undefined;
   if (typeof configured === "function") {
     const { directories, bindings, assertCurrent } = await configured();
@@ -1182,7 +1199,7 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   } else if (resume.requireListed) {
     throw new ToolFailure("工具不支持验证所选会话");
   }
-  const workspace = await sessionWorkspace(cwd, capabilities, options);
+  const workspace = await sessionWorkspace(cwd, capabilities, options, execution.protocolVersion);
   beforeRestore?.();
   beforeSessionRequest(workspace, execution, options);
   const params = {
@@ -1962,7 +1979,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       ({ setup, additionalDirectories } = await resumeToolSession(agent, capabilities, options, execution, cwd, verifyReferences,
         initialConfigOptions));
     } else {
-      const workspace = await sessionWorkspace(cwd, capabilities, options);
+      const workspace = await sessionWorkspace(cwd, capabilities, options, execution.protocolVersion);
       verifyReferences?.();
       beforeSessionRequest(workspace, execution, options);
       const newParams = {

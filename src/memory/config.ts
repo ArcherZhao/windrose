@@ -17,20 +17,13 @@ export type DreamingConfig = {
   structuredOutput: StructuredOutput;
   baseUrl: string; model: string; apiKeyEnv: string; maxOutputTokens: number;
   reasoningEffort?: ReasoningEffort; requestTimeoutMs: number;
-  reviewProjectIds: string[];
-  trajectoryTasteEnabled: boolean;
-  trajectorySettleMinutes: number;
-  autoApproveProjectIds: string[];
-  autoApproveRevised: boolean;
-  autoDismissDuplicates: boolean;
-  autoApproveDailyLimit: number;
 };
 export type MemoryConfig = {
-  enabled: boolean; root: string; indexDatabasePath?: string; readOnly: boolean; remoteWrites: boolean;
-  tokenBudget: number; silenceThreshold: number; injectRepoAgentsMdTools: string[]; dreaming: DreamingConfig;
+  enabled: boolean; root: string; readOnly: boolean; remoteWrites: boolean;
+  tokenBudget: number; injectRepoAgentsMdTools: string[]; dreaming: DreamingConfig;
 };
 export type EffectiveMemoryConfig = MemoryConfig & {
-  databasePath: string; indexDatabasePath: string; backupsPath: string;
+  databasePath: string; backupsPath: string;
 };
 
 function record(value: unknown, label: string): Record<string, unknown> {
@@ -60,18 +53,6 @@ function nonempty(value: unknown, fallback: string, label: string) {
   return value;
 }
 
-function projectIds(value: unknown, label: string): string[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value) || !value.every(id => typeof id === "string" && id && id.trim() === id)) {
-    throw new Error(`${label} 必须是项目 ID 数组`);
-  }
-  return [...new Set(value)];
-}
-
-export function allowsReviewProject(ids: readonly string[] | undefined, projectId: string): boolean {
-  return Boolean(ids?.includes("*") || ids?.includes(projectId));
-}
-
 function configPath(value: string, configDir: string) {
   return resolve(configDir, value === "~" ? homedir() : value.startsWith("~/") ? resolve(homedir(), value.slice(2)) : value);
 }
@@ -81,8 +62,6 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
   const dreaming = record(raw.dreaming, "memory.dreaming");
   const root = configPath(nonempty(raw.root, "~/.windrose/memory", "memory.root"), configDir);
   if (root === dirname(root)) throw new Error("memory.root 不能是文件系统根目录");
-  const index = raw.indexDatabasePath === undefined ? undefined :
-    configPath(nonempty(raw.indexDatabasePath, "", "memory.indexDatabasePath"), configDir);
   const tools = raw.injectRepoAgentsMdTools ?? [];
   if (!Array.isArray(tools) || !tools.every(value => typeof value === "string" && value.trim())) {
     throw new Error("memory.injectRepoAgentsMdTools 必须是工具 ID 数组");
@@ -114,25 +93,12 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
   if (provider === "openai" && dreaming.model === undefined) {
     throw new Error("memory.dreaming.provider 为 openai 时须显式填写 model");
   }
-  const reviewProjectIds = projectIds(dreaming.reviewProjectIds, "memory.dreaming.reviewProjectIds");
-  if (reviewProjectIds.includes("*") && reviewProjectIds.length > 1) {
-    throw new Error("memory.dreaming.reviewProjectIds 的通配符 * 不可与其他项目 ID 混用");
-  }
-  const autoApproveProjectIds = projectIds(dreaming.autoApproveProjectIds, "memory.dreaming.autoApproveProjectIds");
-  if (autoApproveProjectIds.includes("*")) {
-    throw new Error("memory.dreaming.autoApproveProjectIds 必须填写实际项目 ID");
-  }
-  if (autoApproveProjectIds.some(id => !allowsReviewProject(reviewProjectIds, id))) {
-    throw new Error("memory.dreaming.autoApproveProjectIds 必须是 reviewProjectIds 的子集");
-  }
   return {
     enabled: boolean(raw.enabled, true, "memory.enabled"),
     root,
-    ...(index === undefined ? {} : { indexDatabasePath: index }),
     readOnly: boolean(raw.readOnly, false, "memory.readOnly"),
     remoteWrites: boolean(raw.remoteWrites, true, "memory.remoteWrites"),
     tokenBudget: number(raw.tokenBudget, 8_000, 0, 1_000_000, "memory.tokenBudget", true),
-    silenceThreshold: number(raw.silenceThreshold, 0.35, 0, 1, "memory.silenceThreshold"),
     injectRepoAgentsMdTools: [...new Set<string>(tools)],
     dreaming: {
       enabled: dreamEnabled,
@@ -146,24 +112,15 @@ export function readMemoryConfig(input: unknown, configDir: string): MemoryConfi
         Number.MAX_SAFE_INTEGER, "memory.dreaming.maxOutputTokens", true),
       reasoningEffort: readReasoningEffort(dreaming.reasoningEffort),
       requestTimeoutMs: number(dreaming.requestTimeoutMs, 180_000, 1_000, 1_800_000, "memory.dreaming.requestTimeoutMs", true),
-      reviewProjectIds,
-      trajectoryTasteEnabled: boolean(dreaming.trajectoryTasteEnabled, false, "memory.dreaming.trajectoryTasteEnabled"),
-      trajectorySettleMinutes: number(dreaming.trajectorySettleMinutes, 30, 1, 1440, "memory.dreaming.trajectorySettleMinutes", true),
-      autoApproveProjectIds,
-      autoApproveRevised: boolean(dreaming.autoApproveRevised, false, "memory.dreaming.autoApproveRevised"),
-      autoDismissDuplicates: boolean(dreaming.autoDismissDuplicates, false, "memory.dreaming.autoDismissDuplicates"),
-      autoApproveDailyLimit: number(dreaming.autoApproveDailyLimit, 12, 1, 100, "memory.dreaming.autoApproveDailyLimit", true),
     },
   };
 }
 
 export function effectiveMemoryConfig(config: MemoryConfig, databasePath: string, dev = false): EffectiveMemoryConfig {
-  const indexDatabasePath = databasePath === ":memory:" ? ":memory:" : config.indexDatabasePath
-    ? `${config.indexDatabasePath}${dev ? ".dev" : ""}` : `${databasePath}.memory-index.sqlite`;
   const root = config.root + (dev && !config.readOnly ? ".dev" : "");
   const backupsPath = databasePath === ":memory:" ? resolve(root + ".backups") :
     resolve(dirname(databasePath), "memory-backups");
-  return { ...config, root, indexDatabasePath, databasePath, backupsPath };
+  return { ...config, root, databasePath, backupsPath };
 }
 
 export function pathInside(root: string, filename: string) {
@@ -173,5 +130,3 @@ export function pathInside(root: string, filename: string) {
   return isAbsolute(prefix) && isAbsolute(candidate) &&
     suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix);
 }
-
-export const sqliteSidecars = ["", "-wal", "-shm", "-journal"] as const;

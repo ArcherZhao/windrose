@@ -7,7 +7,7 @@ import type { MemoryProject, ProjectIdentity, ProjectMetadata } from "./types.ts
 const sharedKey = /^[a-z0-9._-]{1,64}$/u;
 const slug = /^[a-z0-9-]{1,80}$/u;
 const uuid4 = /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/iu;
-export const projectMetadataByteLimit = 16 * 1024;
+const projectMetadataByteLimit = 16 * 1024;
 
 export function validateMemoryKey(input: unknown) {
   if (input === undefined) return;
@@ -64,19 +64,11 @@ function originIdentity(origin: string) {
   return { canonical: `${url.protocol}//${authority}${rawPath}`, legacy: `${authority}/${oldPath}` };
 }
 
-export function canonicalOrigin(origin: string) {
-  return originIdentity(origin).canonical;
-}
-
 function gitProjectKey(origin: string, effective = false) {
   const safeSlug = origin.toLowerCase().replace(/[^a-z0-9]+/gu, "-")
     .replace(/^-|-$/gu, "").slice(0, 80).replace(/-$/u, "") || "repository";
   const digest = contentHash(effective ? `git-origin-effective-v2\0${origin}` : origin);
   return `git~${safeSlug}~${digest.slice(0, 12)}`;
-}
-
-export function isCurrentGitProjectKey(key: string, canonicalOriginUrl: string) {
-  return key === gitProjectKey(canonicalOriginUrl, true);
 }
 
 export function localProjectIdentity(projectId: string, workstationUuid: string, assistant = false): ProjectIdentity {
@@ -138,11 +130,7 @@ export function matchingProjectMetadata(content: string, expected: ProjectMetada
     Object.entries(expected).every(([key, value]) => fields[key] === value);
 }
 
-// A transient read failure must not advance the trajectory cursor or discard a frozen batch.
-export function checkTrajectoryProject(root: string, identity: ProjectIdentity) {
-  return checkProjectIdentity(root, identity, true).valid;
-}
-
+// With retryUnavailable, a transient read failure throws instead of making the project look foreign.
 export function checkProjectIdentity(root: string, identity: ProjectIdentity, retryUnavailable = false) {
   if (!isProjectKey(identity.key)) throw new Error("记忆项目键无效");
   const path = `projects/${identity.key}`;
