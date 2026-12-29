@@ -75,6 +75,33 @@ test("交付核对作为临时标签打开，关闭后回到原标签，切换�
   await expect(panel.getByRole("tab", { name: "交付核对" })).toHaveCount(0);
 });
 
+test("排队时打开的交付核对，在派发取得会话 ID 后仍打开", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "排队时交付核对");
+  const url = `${origin}/api/tasks/${taskId}`;
+  const detail = await (await request.get(url)).json();
+  const queued = { ...detail.assignments[0], state: "queued", result: null, startedAt: null, finishedAt: null, hasContext: true,
+    sessionId: null, targetSessionId: null, conversationKey: null };
+  let version = "queued";
+  let assignment = queued;
+  const snapshot = () => ({ version, resumeRevision: detail.resumeRevision, active: true, liveAssignments: [] });
+  const events = await mockTaskEvents(page, taskId, snapshot);
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, version, assignments: [assignment] } }));
+  await page.setViewportSize({ width: 1440, height: 800 });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.getByRole("button", { name: "更多", exact: true }).last().click();
+  await page.getByRole("menuitem", { name: "交付核对", exact: true }).click();
+  const evidence = page.locator("#side-panel").getByRole("tab", { name: "交付核对" });
+  await expect(evidence).toBeVisible();
+
+  version = "running";
+  assignment = { ...queued, state: "running", startedAt: new Date().toISOString(), sessionId: "new",
+    conversationKey: JSON.stringify([queued.toolId, "new"]) };
+  await events.push(snapshot());
+  await expect(page.locator(`#assignment-${queued.assignmentId}`)).toContainText("执行中");
+  await expect(evidence).toBeVisible();
+});
+
 for (const chosen of [true, false]) test(chosen
   ? "提问自动打开的宽屏侧栏，选过标签后不随提问消失而关闭"
   : "提问自动打开的宽屏侧栏，未操作时随提问消失而关闭", async ({ page, request, workstation }) => {

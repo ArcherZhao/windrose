@@ -600,10 +600,11 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const readingGroup = projection.groupFor(selectedId)?.key;
   // Opening the drawer records the reading position, which needs the lazily loaded conversation.
   const panelReady = Boolean(workstationContent && task);
-  const panel = useSidePanel({ reading, scope, visible: visible && !accessLost && panelReady,
+  const panelToggleRef = useRef(null);
+  const panel = useSidePanel({ toggleRef: panelToggleRef, reading, scope, visible: visible && !accessLost && panelReady,
     graph: { exists: projection.nodes.length > 0, visible: graphVisible },
-    projectTabs: project && project.kind !== "assistant" ? ["changes", "files"] : [],
-    group: readingGroup });
+    projectTabs: project && project.kind !== "assistant" && !project.archived ? ["changes", "files"] : [],
+    groupOf: id => projection.groupFor(id)?.key, group: readingGroup });
   const evidenceAssignment = panel.tab === "extra" && panel.extra.kind === "evidence" ? panel.extra.id : null;
   const clearTaskReads = useCallback(() => {
     // Invalidate outstanding detail reads before the effect stops polling.
@@ -2330,7 +2331,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     onOpenEvidence={trigger => {
       setEvidenceMessage("");
       if (evidenceAssignment === item.assignmentId) panel.closeExtra();
-      else panel.openExtra({ kind: "evidence", id: item.assignmentId, group: readingGroup }, trigger);
+      else panel.openExtra({ kind: "evidence", id: item.assignmentId }, trigger);
     }}
     onOpenDocument={openDocument} />;
   }
@@ -2467,7 +2468,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
                   onClick={() => void changeTaskLifecycle(task, "archive")}>归档</button>}
               {taskStatus && <StatusBadge state={taskStatus} />}
               {!accessLost && <PwaNotifications workstation={workstation} api={api} compact={Boolean(taskId)} />}
-              {!accessLost && panel.tabs.length > 0 && <button ref={panel.toggleRef} id="side-panel-toggle" type="button" className="quiet"
+              {!accessLost && panel.tabs.length > 0 && <button ref={panelToggleRef} id="side-panel-toggle" type="button" className="quiet"
                 aria-label="右侧栏" title="右侧栏" aria-expanded={Boolean(panel.tab)} aria-controls={panel.tab ? "side-panel" : undefined}
                 onClick={event => panel.toggle(event.currentTarget)}><PanelRight size={16} aria-hidden="true" /></button>}
             </div>

@@ -11,19 +11,20 @@ const minConversation = 480;
 /**
  * Which view the right panel shows. A wide page docks the panel and keeps its state here.
  * A narrow page shows it in a drawer whose only history entry says that it is open.
+ * `toggleRef` belongs to the caller: a ref in the returned object would stop React Compiler there.
  */
-export function useSidePanel({ reading, scope, visible, graph, projectTabs, group }) {
+export function useSidePanel({ reading, scope, visible, graph, projectTabs, groupOf, group, toggleRef }) {
   const [states, setStates] = useState(() => new Map());
   const [scrolls] = useState(() => new Map());
   // Closing the graph anywhere stops it from opening by itself until it is opened again.
   const [automatic, setAutomatic] = useState(true);
   const trigger = useRef(null);
-  const toggleRef = useRef(null);
   const focusRequest = useRef(null);
   const [, requestFocus] = useState(0);
   const saved = states.get(scope) ?? emptyPanel;
-  // The delivery evidence belongs to one session. Without a group the task is still loading.
-  const expired = saved.extra?.kind === "evidence" && saved.extra.group !== group;
+  // The delivery evidence closes when another session is read. Its own group is looked up each time,
+  // since it changes once a new session gets its id. Without a group the task is still loading.
+  const expired = saved.extra?.kind === "evidence" && groupOf(saved.extra.id) !== group;
   const state = expired ? closeExtra(saved) : saved;
   if (expired && group) setStates(new Map(states).set(scope, state));
   const drawer = reading.layer?.kind === "panel";
@@ -66,7 +67,7 @@ export function useSidePanel({ reading, scope, visible, graph, projectTabs, grou
   });
 
   return {
-    tab, tabs, drawer, toggleRef, scrollKey: name => `${scope}\n${name}`, scrolls,
+    tab, tabs, drawer, scrollKey: name => `${scope}\n${name}`, scrolls,
     extra: state.extra ?? null,
     toggle: element => tab ? hide(closePanel(state)) : show(openPanel(state, currentTab(state, tabs)), element),
     select(name) {

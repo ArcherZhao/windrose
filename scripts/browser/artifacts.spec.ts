@@ -52,6 +52,9 @@ test("结果卡列出本轮产物，可预览图片、Markdown 和沙箱中的 H
   });
   expect(archived.status()).toBe(200);
   await page.reload();
+  await expect(artifacts).toBeVisible();
+  // An archived project cannot be browsed.
+  await expect(page.locator("#side-panel-toggle")).toHaveCount(0);
   await artifacts.getByRole("button", { name: /^notes\.md/u }).click();
   await expect(preview.getByRole("heading", { name: "产物说明" })).toBeVisible();
 });
