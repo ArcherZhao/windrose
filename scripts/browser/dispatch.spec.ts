@@ -1736,14 +1736,14 @@ for (const editing of [false, true]) {
       expect(await viewport.evaluate(node => node.scrollTop)).toBe(position);
     } else {
       await expect(approve).toBeInViewport();
-      const open = page.locator("#task-graph-toggle");
+      const open = page.locator("#side-panel-toggle");
       const drawer = page.getByRole("dialog", { name: "协作图" });
       await page.locator(`#assignment-${assignmentId} .instruction`).evaluate(node => node.scrollIntoView());
       await expect(approve).not.toBeInViewport();
       const readingTop = await viewport.evaluate(node => node.scrollTop);
       await open.click();
       await expect(drawer).toBeVisible();
-      await drawer.getByRole("button", { name: "收起协作图" }).click();
+      await drawer.getByRole("button", { name: "关闭右侧栏" }).click();
       await expect(drawer).toHaveCount(0);
       await expect(open).toBeFocused();
       await expect(approve).not.toBeInViewport();

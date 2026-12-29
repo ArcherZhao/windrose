@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { expect as baseExpect } from "@playwright/test";
@@ -37,10 +36,10 @@ test("改动面板可展开文件、切换工作树和对比，并记住选择",
   const taskId = await createDeliveredTask(origin, request, "查看改动");
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`${origin}/?task=${taskId}`);
-  const toggle = page.getByRole("button", { name: "diff", exact: true });
+  const toggle = page.getByRole("button", { name: "右侧栏", exact: true });
   await toggle.click();
-  const panel = page.getByRole("complementary", { name: "改动" });
-  await expect(panel.getByRole("heading", { name: "改动" })).toBeFocused();
+  const panel = page.getByRole("complementary", { name: "diff" });
+  await expect(panel.getByRole("tab", { name: "diff" })).toBeFocused();
   await expect(panel.locator(".change-total")).toContainText("+1 −1（不含未跟踪文件）");
   await expect(panel).not.toContainText(".sqlite");
   expect((await panel.boundingBox())!.width).toBeGreaterThanOrEqual(419);
@@ -59,7 +58,7 @@ test("改动面板可展开文件、切换工作树和对比，并记住选择",
   await panel.getByRole("button", { name: "未提交", exact: true }).click();
   await expect(panel.getByText("没有未提交的改动。")).toBeVisible();
 
-  await panel.getByRole("button", { name: "关闭", exact: true }).click();
+  await panel.getByRole("button", { name: "关闭右侧栏", exact: true }).click();
   await expect(panel).toBeHidden();
   await expect(toggle).toBeFocused();
   await toggle.click();
@@ -85,10 +84,10 @@ test("读取失败只请求一次并可重试，隐藏的工作树和已删除�
   });
   await page.setViewportSize({ width: 390, height: 800 });
   await page.goto(`${origin}/?task=${taskId}`);
-  const toggle = page.getByRole("button", { name: "diff", exact: true });
+  const toggle = page.getByRole("button", { name: "右侧栏", exact: true });
   await expect(toggle).toBeVisible();
   await toggle.click();
-  const drawer = page.getByRole("dialog", { name: "改动" });
+  const drawer = page.getByRole("dialog", { name: "diff" });
   await expect(drawer.getByRole("alert")).toHaveText("读取 Git 改动超时，请稍后重试");
   await page.waitForTimeout(2500);
   expect(calls).toBe(1);
@@ -113,44 +112,4 @@ test("读取失败只请求一次并可重试，隐藏的工作树和已删除�
   await drawer.getByRole("button", { name: "回到项目目录", exact: true }).click();
   await expect(drawer.getByRole("button", { name: /app\.js/u })).toBeVisible();
   await expect(drawer.getByRole("button", { name: "回到项目目录", exact: true })).toHaveCount(0);
-});
-
-test("diff 按钮紧邻协作图且字号一致，宽屏可在两个侧栏间切换", async ({ page, request, workstation }) => {
-  const { origin, databasePath } = workstation;
-  await repository(databasePath);
-  const taskId = await createDeliveredTask(origin, request, "两个侧栏");
-  const url = `${origin}/api/tasks/${taskId}`;
-  const data = await (await request.get(url)).json();
-  const [base] = data.assignments;
-  const assignments = ["A", "B"].map((session, index) => ({ ...base, assignmentId: randomUUID(), turn: index + 1,
-    conversationKey: session, sessionId: session, result: { ...base.result, resultId: randomUUID() } }));
-  Object.assign(assignments[1], { sourceResultId: assignments[0].result.resultId });
-  await page.route(url + "?**", route => route.fulfill({ json: { ...data, assignments } }));
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`${origin}/?task=${taskId}`);
-  const graphToggle = page.locator("#task-graph-toggle");
-  const toggle = page.locator("#task-graph-toggle + #task-changes-toggle");
-  await expect(toggle).toHaveText("diff");
-  const style = (element: Element) => {
-    const { fontSize, fontWeight, height } = getComputedStyle(element);
-    return { fontSize, fontWeight, height, top: element.getBoundingClientRect().top };
-  };
-  expect(await toggle.evaluate(style)).toEqual(await graphToggle.evaluate(style));
-
-  const graph = page.getByRole("complementary", { name: "协作图" });
-  const panel = page.getByRole("complementary", { name: "改动" });
-  await expect(graph).toBeVisible();
-  await toggle.click();
-  await expect(panel.locator(".change-total")).toBeVisible();
-  await expect(graph).toBeHidden();
-  await graphToggle.click();
-  await expect(graph).toBeVisible();
-  await expect(panel).toBeHidden();
-  await expect(graphToggle).toBeFocused();
-  await page.keyboard.press("Enter");
-  await expect(graph).toBeHidden();
-  await toggle.click();
-  await expect(panel).toBeVisible();
-  await graphToggle.click();
-  await expect(graph).toBeVisible();
 });

@@ -439,7 +439,7 @@ timelineTest("并行会话通过 SSE 各自连续阅读，断线重连与刷新�
       button.top === buttons[0].top && button.left >= bar.left && button.right <= bar.right);
   })).toBe(true);
   await expect(page.locator(".parallel-conversations")).toHaveCount(0);
-  const toggle = page.locator("#task-graph-toggle");
+  const toggle = page.locator("#side-panel-toggle");
   await toggle.click();
   const drawer = page.getByRole("dialog", { name: "协作图" });
   await expect(drawer).toBeVisible();

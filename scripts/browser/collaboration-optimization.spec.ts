@@ -145,15 +145,14 @@ test("历史子 Agent 随缺失正文补齐而显示图入口，并可从图定�
     }] } });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  const toggle = page.locator("#task-graph-toggle");
   try {
     await page.goto(`${origin}/?task=${taskId}#assignment-${base.assignmentId}`);
     await expect.poll(() => reads).toBe(1);
-    await expect(toggle).toHaveCount(0);
+    await expect(page.getByRole("complementary", { name: "协作图" })).toHaveCount(0);
   } finally {
     delayed.resolve();
   }
-  await expect(toggle).toBeVisible();
+  await expect(page.getByRole("tab", { name: "协作图" })).toBeVisible();
   await page.locator(`#collaboration-child-${base.assignmentId}-${child.childKey}`).click();
   const subagent = page.locator(`#subagent-${base.assignmentId}-${child.childKey}`);
   await expect(subagent).toContainText(child.title);
@@ -301,7 +300,7 @@ for (const status of [401, 403]) {
     await page.locator("#collaboration-node-" + records[8].assignmentId).click();
     await expect.poll(() => reads.length).toBe(1);
     await expect(page.locator("article[data-assignment]")).toHaveCount(0);
-    await expect(page.locator("#task-graph-toggle")).toHaveCount(0);
+    await expect(page.locator("#side-panel-toggle")).toHaveCount(0);
     await expect(page.getByText("正文结果 40", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "本机历史", exact: true })).toBeDisabled();
     expect(reads).toHaveLength(1);

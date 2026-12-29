@@ -187,7 +187,6 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     if (feedback) setFollowingVisit(null);
     readingAnchor.current = { ...(feedback ?? snapshot(viewport)), taskId, visit };
   }
-  const [collapsed, setCollapsed] = useState(false);
   const [wide, setWide] = useState(false);
   const main = useRef(null);
   const rail = useRef(null);
@@ -456,7 +455,7 @@ export function useTaskReading({ scope, taskId, task, assignmentsById, results, 
     };
   }, [visible, taskId, workstationContent, visit]);
 
-  return { selectedId, position, missing, preserve, wide, main, rail, layer, collapsed, setCollapsed, capture, enter, sync, showLayer,
+  return { selectedId, position, missing, preserve, wide, main, rail, layer, capture, enter, sync, showLayer,
     restoring: Boolean(saved && !missing),
     follow: followingVisit === visit, takenOver: takenOverVisit === visit, visitNumber, expandedBranches: saved?.branches ?? remembered?.branches,
     reset: () => changeVisit({}), back: visit.scope === scope && visit.back, visit };

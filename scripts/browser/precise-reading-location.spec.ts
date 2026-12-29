@@ -121,15 +121,16 @@ for (const reopen of [true, false]) test(reopen
   const graph = page.getByRole("complementary", { name: "协作图" });
   const next = graph.locator(`#collaboration-node-${deeper.assignmentId}`);
   await next.scrollIntoViewIfNeeded();
-  await graph.evaluate(element => { element.scrollTop += 50; });
-  const saved = await graph.evaluate(element => element.scrollTop);
+  const scroller = graph.getByRole("tabpanel");
+  await scroller.evaluate(element => { element.scrollTop += 50; });
+  const saved = await scroller.evaluate(element => element.scrollTop);
   expect(saved).toBeGreaterThan(0);
   await next.click();
   await expect(page.locator(`#assignment-${deeper.assignmentId}`)).toBeVisible();
-  await page.locator("#task-graph-toggle").click();
+  await page.locator("#side-panel-toggle").click();
   await expect(graph).not.toBeVisible();
   if (reopen) {
-    await page.locator("#task-graph-toggle").click();
+    await page.locator("#side-panel-toggle").click();
     await expect(graph).toBeVisible();
   }
   await page.goBack();

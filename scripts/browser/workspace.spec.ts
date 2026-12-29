@@ -854,9 +854,9 @@ memoryTest("900px 收起侧栏后，交付核对面板铺满内容区", async ({
   await page.getByRole("menuitem", { name: "交付核对", exact: true }).click();
   const audit = page.getByRole("complementary", { name: "交付核对" });
   await expect(audit).toBeVisible();
-  await expect(audit.getByRole("heading")).toBeFocused();
+  await expect(audit.getByRole("tab", { name: "交付核对" })).toBeFocused();
   expect((await audit.boundingBox())!.width).toBeGreaterThanOrEqual(899);
-  await audit.getByRole("button", { name: "关闭", exact: true }).click();
+  await audit.getByRole("button", { name: "关闭右侧栏", exact: true }).click();
   await expect(more).toBeFocused();
 });
 

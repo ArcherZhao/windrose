@@ -5,8 +5,9 @@ import "./project-changes.css";
 const rowStep = 1000;
 const statusNames = { A: "新增", M: "修改", D: "删除", T: "类型变化", U: "有冲突" };
 const signs = { add: "+", remove: "−" };
-// Remembers the last directory and comparison per project until the page reloads.
+// Remembers the last directory, comparison and open files per project until the page reloads.
 const choices = new Map();
+const openFiles = new Map();
 
 function requestPath(projectId, suffix, query) {
   const parameters = new URLSearchParams(Object.entries(query).filter(([, value]) => value !== undefined));
@@ -97,7 +98,8 @@ export default function ProjectChanges({ read, projectId, scope }) {
   const [serial, setSerial] = useState(0);
   const [state, setState] = useState({});
   const [message, setMessage] = useState("");
-  const [expanded, setExpanded] = useState(() => new Set());
+  const [expanded, setExpanded] = useState(() => openFiles.get(key) ?? new Set());
+  useEffect(() => { openFiles.set(key, expanded); }, [key, expanded]);
 
   function choose(next) {
     choices.set(key, next);

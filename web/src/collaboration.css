@@ -68,8 +68,7 @@
 }
 
 .collaboration-rail { min-width: 0; padding: 16px 12px; font-size: var(--font-sm); color: var(--text); }
-.collaboration-rail header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 7px; }
-.collaboration-rail h2 { margin: 0; font-size: var(--font-base); font-weight: 650; }
+.collaboration-rail h2 { margin: 0 0 7px; font-size: var(--font-base); font-weight: 650; }
 .collaboration-intro { color: var(--muted); margin: 4px 0 14px; }
 .collaboration-scope { min-width: 0; margin-block: 6px; }
 .collaboration-scope h3 { color: var(--muted); display: flex; gap: 4px; margin: 0 0 8px; flex-wrap: wrap; font-size: var(--font-sm); font-weight: 550; }
@@ -110,7 +109,6 @@
 .collaboration-point:has(> [aria-current])::after { background: var(--accent); border-color: var(--accent); }
 .collaboration-icon { inline-size: 17px; block-size: 17px; display: inline-grid; place-content: center; flex: none; }
 .collaboration-icon > img, .collaboration-icon > span { width: 17px; height: 17px; font-size: 11px; }
-.collaboration-rail header button { min-width: var(--touch-target); min-height: var(--touch-target); }
 .collaboration-node[data-state="done"] small:first-of-type { color: var(--success); }
 .collaboration-branch .collaboration-icon { align-self: flex-start; margin-block-start: 3px; }
 .collaboration-branch-text small:empty { display: none; }

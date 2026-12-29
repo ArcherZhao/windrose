@@ -141,24 +141,24 @@ code, kbd { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
   background: var(--sidebar);
   border-right: 1px solid var(--line);
 }
-.sidebar-resize {
+.resize-handle {
   position: absolute;
   z-index: 1;
-  inset: var(--standalone-top-clearance, 0px) auto 0 var(--sidebar-width);
   width: 10px;
   cursor: col-resize;
   touch-action: none;
 }
-.sidebar-resize::before {
+.sidebar-resize { inset: var(--standalone-top-clearance, 0px) auto 0 var(--sidebar-width); }
+.resize-handle::before {
   content: "";
   position: absolute;
   inset: 0 auto 0 -1px;
   width: 2px;
   pointer-events: none;
 }
-.sidebar-resize:is(:hover, :focus-visible, [data-dragging])::before { background: var(--accent); }
-.sidebar-resize:focus-visible { outline: none; }
-.workspace-shell:has(> .sidebar-resize[data-dragging]) { user-select: none; cursor: col-resize; }
+.resize-handle:is(:hover, :focus-visible, [data-dragging])::before { background: var(--accent); }
+.resize-handle:focus-visible { outline: none; }
+.workspace-shell:has(.resize-handle[data-dragging]) { user-select: none; cursor: col-resize; }
 .sidebar-header {
   min-height: 48px;
   display: flex;
@@ -740,7 +740,7 @@ details[open] > .sidebar-disclosure::before { transform: rotate(45deg); }
 .message-status { display: flex; justify-content: flex-start; }
 .message-status .dispatch-stage { margin-left: 0; }
 .dispatch-messages { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; scroll-margin-top: 12px; }
-.message-result-original > summary, .message-process > summary, .workspace-evidence .memory-history > summary {
+.message-result-original > summary, .message-process > summary, .side-panel .memory-history > summary {
   color: var(--muted); cursor: pointer; font-size: var(--font-sm);
 }
 .message-process > .dispatch-messages { margin-block-start: 4px; }
@@ -1851,16 +1851,6 @@ select:where(:not([multiple], [size])):dir(rtl) {
   color: var(--text);
   resize: vertical;
 }
-.workspace-evidence {
-  min-width: 0;
-  min-height: 0;
-  padding: 14px 16px;
-  overflow: auto;
-  background: var(--sidebar);
-  border-left: 1px solid var(--line);
-}
-.evidence-header { display: flex; justify-content: space-between; align-items: start; gap: 12px; margin-bottom: 14px; }
-.evidence-header h2 { font-size: var(--font-lg); }
 @media (max-width: 760px) {
   .overview-frame { height: 100%; }
   .overview-mobile-nav { display: flex; flex-wrap: wrap; gap: 6px; min-height: 45px; align-items: center; padding-inline: var(--content-gutter); }

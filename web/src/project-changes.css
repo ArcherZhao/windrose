@@ -1,6 +1,3 @@
-/* A diff needs more room than the other detail panes. */
-.workspace-shell:has(> .project-changes) { grid-template-columns: var(--sidebar-width) minmax(0,1fr) clamp(420px, 40vw, 760px); }
-:root[data-sidebar-collapsed] .workspace-shell:has(> .project-changes) { grid-template-columns: minmax(0,1fr) clamp(420px, 40vw, 760px); }
 .project-changes-body { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; font-size: var(--font-sm); }
 .project-changes-body p { margin: 0; }
 .change-toolbar { display: flex; gap: 8px; }
