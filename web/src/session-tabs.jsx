@@ -1,12 +1,15 @@
 import React, { useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Popover } from "@base-ui/react/popover";
 import Send from "lucide-react/icons/send";
+import { popoverSurfaceClassName } from "./components/ui/dropdown-menu.tsx";
 import { ToolIcon } from "./tool-icon.jsx";
 import { copyToClipboard, openContextMenu } from "./context-menu.jsx";
 import { collaborationActionLabel, collaborationFeedback, groupStatus, stateText } from "./collaboration.js";
 
 const relationLabels = { handoff: "交接自", fork: "分叉自", revision: "修订自", review: "审稿自" };
 const hoverDelay = 400;
+// Time to cross the gap between a tab and its detail before the detail closes.
+const leaveDelay = 200;
 const longPress = 500;
 const tabId = key => `session-tab-${key}`;
 const shortText = text => typeof text === "string" ? text.replace(/\s+/g, " ").trim().slice(0, 80) : "";
@@ -109,7 +112,14 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
 
   function open(group, anchor, delay) {
     clearTimeout(timer.current);
-    timer.current = setTimeout(() => setDetail({ key: group.key, anchor }), delay);
+    timer.current = setTimeout(() => setDetail({ key: group.key, anchor, hover: true }), delay);
+  }
+
+  // Also cancels a detail that has not opened yet. One opened by long press or from
+  // the menu stays until it is dismissed.
+  function leave() {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setDetail(current => current?.hover ? null : current), leaveDelay);
   }
 
   function close() {
@@ -173,7 +183,7 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
             aria-description={description || undefined}
             onFocus={() => setFocusKey(group.key)}
             onPointerEnter={event => event.pointerType === "mouse" && open(group, event.currentTarget, hoverDelay)}
-            onPointerLeave={event => event.pointerType === "mouse" && close()}
+            onPointerLeave={event => event.pointerType === "mouse" && leave()}
             onPointerDown={event => {
               pressed.current = false;
               if (event.pointerType !== "touch") return;
@@ -224,7 +234,9 @@ export function SessionTabs({ projection, feedbackStore, taskId, selectedId, tar
     <Popover.Root open={Boolean(detailGroup)} onOpenChange={next => { if (!next) close(); }}>
       <Popover.Portal>
         <Popover.Positioner className="session-tab-detail-positioner" anchor={detail?.anchor} side="bottom" align="start" sideOffset={6}>
-          <Popover.Popup className="session-tab-detail" initialFocus={false} finalFocus={false}>
+          <Popover.Popup className={`session-tab-detail ${popoverSurfaceClassName}`} initialFocus={false} finalFocus={false}
+            onPointerEnter={event => event.pointerType === "mouse" && clearTimeout(timer.current)}
+            onPointerLeave={event => event.pointerType === "mouse" && leave()}>
             {detailGroup && <Details projection={projection} group={detailGroup} status={statuses.get(detailGroup.key)}
               onMove={onMove && (group => { close(); onMove(group); })} />}
           </Popover.Popup>

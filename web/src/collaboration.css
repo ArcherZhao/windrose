@@ -47,12 +47,13 @@
 .session-tab-error { color: var(--danger); font-weight: 800; }
 .session-tabs-continue { flex: none; color: var(--accent); }
 .session-tab-detail-positioner { z-index: 8; }
+/* Surface comes from popoverSurfaceClassName, shared with dropdown menus. */
 .session-tab-detail {
-  display: grid; gap: 2px; max-width: min(320px, calc(100vw - 24px)); padding: 9px 12px; border-radius: 9px;
-  background: var(--text); color: var(--surface); font-size: var(--font-xs); line-height: 1.55; box-shadow: 0 10px 30px rgb(0 0 0 / .2);
+  display: grid; gap: 2px; max-width: min(320px, calc(100vw - 24px)); padding: 9px 12px;
+  font-size: var(--font-xs); line-height: 1.55;
 }
 .session-tab-detail b { font-size: var(--font-sm); }
-.session-tab-detail-muted { opacity: .72; }
+.session-tab-detail-muted { color: var(--muted); }
 .session-tab-detail-action { color: var(--warning); }
 @media (forced-colors: active) {
   .session-tab::after, .session-tab-count, .session-tab-dot { forced-color-adjust: none; border: 1px solid CanvasText; }

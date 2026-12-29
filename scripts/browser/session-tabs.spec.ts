@@ -295,6 +295,52 @@ test("长按标签显示详情且不切换；悬停显示同样的详情", async
   await expect(detail).toContainText("2 轮");
 });
 
+test("悬停详情跟随深浅色主题，鼠标可移入并点击移到任务，移开后关闭", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const { taskId, a1 } = await sessionsTask(page, request, origin);
+  await page.goto(`${origin}/?task=${taskId}#assignment-${a1.assignmentId}`);
+  const detail = page.locator(".session-tab-detail");
+  const lightness = () => detail.evaluate(element => {
+    const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const read = (color: string) => {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = color;
+      context.fillRect(0, 0, 1, 1);
+      const [r, g, b] = context.getImageData(0, 0, 1, 1).data;
+      return (r + g + b) / 3;
+    };
+    const style = getComputedStyle(element);
+    return { background: read(style.backgroundColor), text: read(style.color) };
+  });
+  await tab(page, "会话 1").hover();
+  await expect(detail).toContainText("会话 1");
+  await page.emulateMedia({ colorScheme: "light" });
+  let colors = await lightness();
+  expect(colors.background).toBeGreaterThan(200);
+  expect(colors.text).toBeLessThan(100);
+  await page.emulateMedia({ colorScheme: "dark" });
+  colors = await lightness();
+  expect(colors.background).toBeLessThan(100);
+  expect(colors.text).toBeGreaterThan(150);
+
+  // Cross the gap in small steps, then rest longer than the closing delay.
+  const move = detail.getByRole("button", { name: "移到任务…" });
+  const box = (await move.boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 12 });
+  await page.waitForTimeout(500);
+  await expect(detail).toBeVisible();
+  await page.mouse.move(700, 500);
+  await expect(detail).toHaveCount(0);
+
+  await tab(page, "会话 1").hover();
+  await expect(detail).toBeVisible();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 12 });
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(page.locator("dialog.task-move")).toBeVisible();
+  await expect(detail).toHaveCount(0);
+});
+
 test("被审轮次上方的审稿持续输出时，正文位置不跳动", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 inline-review");
