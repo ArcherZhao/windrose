@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { appendLiveActivity, appendLiveThought, buildPartsPatch, editLiveMessage, hasProcessContent, liveSnapshot,
+import { appendLiveActivity, appendLiveThought, buildPartsPatch, editLiveMessage, liveSnapshot,
   snapshotPartRevisions, type LiveDispatch } from "./dispatch-runtime.ts";
+import { hasProcessContent } from "./process-feedback.ts";
 
 function feedback(overrides: Partial<LiveDispatch> = {}): LiveDispatch {
   return { assignmentId: "assignment", taskId: "task", toolId: "tool", startedAt: "2026-01-01T00:00:00Z",

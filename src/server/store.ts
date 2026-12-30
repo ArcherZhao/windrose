@@ -15,7 +15,7 @@ import { observeProcessGroup, type ManagedProcess } from "../tools/managed-execu
 import type { DispatchSettings } from "../tools/session-settings.ts";
 import type { ToolTelemetry } from "../tools/telemetry.ts";
 import type { ToolFailureStage } from "../tools/tool-failure.ts";
-import { hasProcessContent, type ProcessFeedback, type ProcessPart } from "./dispatch-runtime.ts";
+import { hasProcessContent, type ProcessFeedback, type ProcessPart } from "./process-feedback.ts";
 import type { PaExecutionSnapshot } from "./pa-execution.ts";
 import type { InputImageMimeType } from "./input-image.ts";
 import { PushStore } from "./push-store.ts";

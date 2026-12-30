@@ -9,11 +9,12 @@ import type { Agent } from "./acp-protocol.ts";
 type RecordValue = Record<string, unknown>;
 type V2State = "idle" | "running" | "requires_action" | "unknown";
 
-const supportsClaudeAppend = (name: unknown, version: unknown) =>
+/** The only Claude adapter version verified for native append and protocol cancellation. */
+export const isSupportedClaude = (name: unknown, version: unknown) =>
   name === "@agentclientprotocol/claude-agent-acp" && version === "0.119.2";
 
 export const supportsNativeAppend = (name: unknown, version: unknown) =>
-  isSupportedCodex(name, version) || supportsClaudeAppend(name, version);
+  isSupportedCodex(name, version) || isSupportedClaude(name, version);
 
 export type NativeAppendResult = { outcome: "accepted" | "rejected" | "unknown" };
 
@@ -577,7 +578,7 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
         });
         caps = initialized.capabilities;
         codex = isSupportedCodex(initialized.info.name, initialized.info.version);
-        claude = supportsClaudeAppend(initialized.info.name, initialized.info.version);
+        claude = isSupportedClaude(initialized.info.name, initialized.info.version);
         return { protocolVersion: 2, agentInfo: initialized.info,
           agentCapabilities: v2Capabilities(caps), authMethods: initialized.authMethods ?? [], _meta: initialized._meta };
       }

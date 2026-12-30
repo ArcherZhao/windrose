@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock,
   type InitializeResponse, type NewSessionRequest } from "@agentclientprotocol/sdk";
 import { guardAgent, handshakeObserver, type GuardedAgent as Agent } from "./acp-protocol.ts";
-import { connectV2, supportsNativeAppend, type NativeAppendResult } from "./acp-v2.ts";
+import { connectV2, isSupportedClaude, supportsNativeAppend, type NativeAppendResult } from "./acp-v2.ts";
 import { memoryMcpApproval, memoryMcpServer, type MemoryMcp } from "../memory/mcp-mount.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
 import { connectV1 } from "./acp-v1.ts";
@@ -598,8 +598,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     if (execution.finishing) return;
     if (execution.turnEnded) { rejectStopped(new ToolAbortError("工具执行已中止")); return; }
     const supported = isSupportedCodex(execution.agentName, execution.agentVersion) ||
-      (protocolVersion === 2 && execution.agentName === "@agentclientprotocol/claude-agent-acp" &&
-        execution.agentVersion === "0.119.2");
+      (protocolVersion === 2 && isSupportedClaude(execution.agentName, execution.agentVersion));
     if (!connection || !promptSessionId || !supported) {
       rejectStopped(new ToolAbortError("工具执行已中止"));
       return;
