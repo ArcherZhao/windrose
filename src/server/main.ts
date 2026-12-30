@@ -47,7 +47,7 @@ import { validateElicitationContent, type ElicitationDecision } from "../tools/e
 import { inputImageByteLimit, isInputImageMimeType, readInputImage } from "./input-image.ts";
 import { completeProjectFiles, completeWorkstationFiles, isWorkstationFileQuery } from "./project-files.ts";
 import { projectDirectoriesKey, projectDirectoryBinding, projectDirectorySettings, projectAvailability, ProjectCatalog, type Project } from "./project-management.ts";
-import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
+import { createBrowserPushTransport, createPushService, type PushTransport } from "./push-service.ts";
 import { pwaShareTarget, registerPwa } from "./pwa.ts";
 import { isImageUploadRoute, isLocalWorkstationRoute, isRemoteWorkstationCredentialFile, isRemoteWorkstationCredentialPath,
   registerRemoteWorkstations } from "./remote-workstations.ts";
@@ -72,6 +72,7 @@ import { RequestError } from "./request-error.ts";
 import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
   assignmentLocatePath, sessionMovePath, taskLifecyclePath, taskMergePath, taskTitlePath, text } from "./request-input.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
+import { registerPushRoutes } from "./routes/push.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, type AssignmentRouteMode } from "./routes/memory.ts";
 import { registerReviewRoutes } from "./routes/review.ts";
@@ -1368,24 +1369,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return { status: "ready" };
   });
 
-  app.get("/api/push", { exposeHeadRoute: false }, async request => {
-    const { approvalNotifications, ...status } = push.status();
-    if (isLocalRequest(request) && status.publicKey && paConfig.enabled && paConfig.followUp) {
-      const selected = new Set(store.push.paSubscriptionIds());
-      return { ...status, paNotifications: true, subscriptions: status.subscriptions.map(device =>
-        selected.has(String(device.id)) ? { ...device, paNotifications: true } : device) };
-    }
-    return { ...status, ...(approvalNotifications && canApproveRemotely(request) ? { approvalNotifications } : {}) };
-  });
-  app.post("/api/push/subscriptions", async request => {
-    const subscription = readPushSubscription(body(request));
-    if (subscription.approvalNotifications && !canApproveRemotely(request)) throw new RequestError(403, "此入口未启用审批通知");
-    return push.subscribe(subscription);
-  });
-  app.post("/api/push/subscriptions/revoke", async request => {
-    const id = text(body(request).id, "设备订阅 ID", 36);
-    return push.revoke(id);
-  });
+  registerPushRoutes(app, { push, store: store.push, paConfig, isLocalRequest, canApproveRemotely, requirePaAccess });
 
   registerArtifactRoutes(app, {
     reader: createArtifactReader({ store, projects, artifactRoots: config.artifactRoots, isPrivate: isPrivateArtifact }),
@@ -1417,19 +1401,6 @@ export function createApp(inputConfig: ServiceConfig, options: {
   }
   registerPaRoutes(app, pa, requirePaAccess, organizer);
   registerPaOrganizeRoutes(app, organizer, requirePaAccess);
-  app.post("/api/pa/attention/device", async request => {
-    if (!isLocalRequest(request)) throw new RequestError(404, "未找到入口");
-    requirePaAccess(request);
-    const { id, enabled, subscription } = body(request);
-    if (typeof enabled !== "boolean" || !subscription || typeof subscription !== "object" || Array.isArray(subscription))
-      throw new RequestError(400, "请提供当前浏览器的推送订阅和提醒选择");
-    if (enabled && (!paConfig.enabled || !paConfig.followUp || !push.status().publicKey))
-      throw new RequestError(409, "请先启用 PA 主动跟进和工作机推送");
-    const proof = readPushSubscription(subscription as Record<string, unknown>);
-    if (!store.push.setPaSubscription(text(id, "设备订阅 ID", 36), proof, enabled))
-      throw new RequestError(409, "当前设备的订阅已变化，请刷新并重新确认");
-    return { enabled };
-  });
 
   app.get("/api/bootstrap", async request => {
     const now = Date.now();
