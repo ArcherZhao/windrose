@@ -93,14 +93,14 @@ PA 可用 `readTurn` 回看同一委托中的其他轮次，最后必须调用 `
 
 ```
 decide({
-  verdicts: [{ criterion, status: pass | fail | missing, assignmentId, quote }],
+  verdicts: [{ criterionId, status: pass | fail | missing, assignmentId, quote }],
   next: done | dispatch | ask,
   instruction?, taskId?, question?   // taskId：在委托的哪个任务里补派
 })
 ```
 
 宿主校验后才生效：
-- 每条验收条件都有结论。
+- 验收条件从 1 开始编号，每个编号必须有且只有一条结论。宿主映射回卡片原文，避免模型重复输出长指令。
 - `pass` 必须附原文引用，宿主核对该引用确实出现在所指轮次的答复中。
 - `done` 要求全部为 `pass`。
 - `dispatch` 只能给指令，以及在委托的哪个任务里补派（不填则为最近一轮所在的任务）。项目、工具、模式和会话都由宿主决定，见 §3.5。

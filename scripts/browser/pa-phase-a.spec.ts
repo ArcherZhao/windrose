@@ -187,3 +187,85 @@ assistant("@ 搜索归档任务并选择准确轮次，失败后重试同一输�
   await expect(pa.getByText("模拟模型失败", { exact: true })).toHaveCount(0);
   expect(sent[1]).toMatchObject({ retryId: "task-ref" });
 });
+
+assistant("通知直达委托，编辑确认后显示自动派发，暂停恢复并再次修改", async ({ page, workstation }) => {
+  const state = fixtureState();
+  const id = randomUUID();
+  const card = { goal: "补齐测试", criteria: ["验证原有入口"], projectId, tool: toolId, rounds: 3, targets: [] };
+  const mandate = { id, title: "测试委托", status: "pending", revision: 1, card, used: 0, links: [] as any[] };
+  state.mandates.push(mandate);
+  const writes: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    expect(path).toBe(`/api/pa/mandates/${id}/control`);
+    expect(body.revision).toBe(mandate.revision);
+    writes.push(body);
+    mandate.revision++;
+    if (body.operation === "confirm") {
+      mandate.status = "active";
+      mandate.card = body.card;
+      mandate.used = 1;
+      const result = { assignmentId: randomUUID(), taskId: randomUUID(), roundNumber: 1, instruction: "执行测试\n保留命令输出" };
+      mandate.links.push({ ...result, automatic: true, state: "running" });
+      state.events.push({ id: "auto-round", type: "notice", mandateId: id, status: "done", text: "自动派发", data: result });
+    }
+    if (body.operation === "pause") mandate.status = "paused";
+    if (body.operation === "resume") mandate.status = "active";
+    if (body.operation === "edit") mandate.status = "pending";
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa=&mandate=${id}`);
+  const pa = region(page);
+  const detail = pa.getByRole("article", { name: "委托详情" });
+  await expect(detail.getByRole("heading", { name: "测试委托" })).toBeVisible();
+  await expect(detail.getByText(/最多 3 轮/)).toBeVisible();
+  await detail.getByRole("button", { name: "修改委托" }).click();
+  await detail.getByRole("textbox", { name: "目标", exact: true }).fill("补齐启动测试");
+  await detail.getByLabel("自动派发轮数").fill("2");
+  await detail.getByRole("button", { name: "确认委托" }).click();
+  await expect(detail.getByText("补齐启动测试", { exact: true })).toBeVisible();
+  await expect(detail.getByText("已用 1 轮，剩余 1 轮")).toBeVisible();
+  expect(writes[0]).toMatchObject({ operation: "confirm", card: { ...card, goal: "补齐启动测试", rounds: 2 } });
+  await pa.getByText("第 1/2 轮 · 执行测试").click();
+  await expect(pa.getByText(/保留命令输出/).last()).toBeVisible();
+  await detail.getByRole("button", { name: "暂停", exact: true }).click();
+  await expect(detail.getByText("已暂停")).toBeVisible();
+  await detail.getByRole("button", { name: "恢复", exact: true }).click();
+  await expect(detail.getByText("进行中")).toBeVisible();
+  await detail.getByRole("button", { name: "修改委托" }).click();
+  await expect(detail.getByText("待确认")).toBeVisible();
+  await expect(detail.getByRole("textbox", { name: "目标", exact: true })).toHaveValue("补齐启动测试");
+  expect(writes.map(item => item.operation)).toEqual(["confirm", "pause", "resume", "edit"]);
+});
+
+assistant("用户回答委托问题走确认接口，普通回复只发送消息", async ({ page, workstation }) => {
+  const state = fixtureState();
+  const id = randomUUID();
+  const mandate = { id, title: "待选择", status: "needs_user", revision: 4, used: 1,
+    card: { goal: "验收结果", criteria: ["提供用例输出"], projectId, tool: toolId, rounds: 2, targets: [] },
+    question: "采用选项一还是选项二？", links: [] as any[], verdicts: [] as any[] };
+  state.mandates.push(mandate);
+  const writes: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    writes.push({ path, body });
+    if (body.operation === "answer") {
+      mandate.question = "";
+      mandate.status = "completed";
+      mandate.revision++;
+      mandate.verdicts = [{ criterion: "提供用例输出", status: "pass", quote: "3 tests passed" }];
+    }
+    return {};
+  });
+  await page.goto(`${workstation.origin}/?pa`);
+  await needsYou(page).getByRole("button", { name: /待选择/ }).click();
+  const detail = region(page).getByRole("article", { name: "委托详情" });
+  await detail.getByRole("button", { name: "回复委托" }).click();
+  await box(page).fill("当前结果有哪些？");
+  await box(page).press("Enter");
+  await expect(box(page)).toHaveValue("");
+  expect(writes[0]).toMatchObject({ path: "/api/pa/inputs", body: { mandateId: id, text: "当前结果有哪些？" } });
+  await detail.getByLabel("回答委托问题").fill("选项二");
+  await detail.getByRole("button", { name: "提交回答" }).click();
+  await expect(detail.getByText("已完成")).toBeVisible();
+  await expect(detail.getByText("3 tests passed")).toBeVisible();
+  expect(writes[1]).toMatchObject({ path: `/api/pa/mandates/${id}/control`, body: { operation: "answer", answer: "选项二", revision: 4 } });
+});

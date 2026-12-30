@@ -5,6 +5,7 @@ import { body, text } from "../request-input.ts";
 import { RequestError } from "../request-error.ts";
 
 const actionRoutes = [
+  ["mandates","control"],
   ["actions", "decision"],
   ["actions", "preview"],
 ] as const;

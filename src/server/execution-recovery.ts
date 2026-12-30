@@ -107,7 +107,7 @@ export function createExecutionRecovery(store: Store, onChange: (taskId: string)
           previousAbsent.delete(assignmentId);
           // One failed settlement must not drop the rest of this batch's evidence; confirm again.
           try {
-            if (store.finishCheckedExecution(execution)) onChange(execution.taskId);
+            if (store.finishRecoveredExecution(execution)) onChange(execution.taskId);
             continue;
           } catch {
             unfinished.push(execution);

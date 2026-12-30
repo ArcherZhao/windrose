@@ -9,7 +9,9 @@ type PushTarget = { taskId: string; assignmentId: string };
 type TerminalPushEvent = PushTarget & { eventId: string; type: "succeeded" | "failed" | "needs_check" };
 export type ApprovalPushRequest = PushTarget & { requestId: string; expiresAt: number };
 export type ApprovalPushEvent = ApprovalPushRequest & { eventId: string; type: "approval" };
-export type PushEvent = TerminalPushEvent | ApprovalPushEvent | (PushTarget & { eventId: string; type: "pa_attention" });
+export type PaMandateNoticeState = "needs_user" | "completed";
+export type PaMandatePushEvent = { eventId: string; type: "pa_mandate_needs_user" | "pa_mandate_completed"; mandateId: string };
+export type PushEvent = PaMandatePushEvent | TerminalPushEvent | ApprovalPushEvent | (PushTarget & { eventId: string; type: "pa_attention" });
 type DeliveryDevice = {
   subscriptionId: string;
   endpoint: string;
@@ -17,6 +19,7 @@ type DeliveryDevice = {
   auth: string;
 };
 export type PushDelivery = PushEvent & DeliveryDevice & { attempts: number; expiresAt: number };
+type PaMandatePushDelivery = PaMandatePushEvent & DeliveryDevice & { attempts: number; expiresAt: number };
 type TerminalPushDelivery = TerminalPushEvent & DeliveryDevice & { attempts: number; expiresAt: number };
 
 const subscriptionLimit = 32;
@@ -53,12 +56,25 @@ export class PushStore {
         next_attempt_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (event_id, subscription_id)
       );
+      CREATE TABLE IF NOT EXISTS push_pa_mandate_events (
+        id TEXT PRIMARY KEY, mandate_id TEXT NOT NULL, status TEXT NOT NULL,
+        revision INTEGER NOT NULL, expires_at INTEGER NOT NULL, UNIQUE (mandate_id, revision)
+      );
+      CREATE TABLE IF NOT EXISTS push_pa_mandate_deliveries (
+        event_id TEXT NOT NULL REFERENCES push_pa_mandate_events(id) ON DELETE CASCADE,
+        subscription_id TEXT NOT NULL REFERENCES push_subscriptions(id) ON DELETE CASCADE,
+        grant_id TEXT NOT NULL, next_attempt_at INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (event_id, subscription_id)
+      );
+      CREATE INDEX IF NOT EXISTS push_pa_mandate_deliveries_due ON push_pa_mandate_deliveries(next_attempt_at);
+      CREATE INDEX IF NOT EXISTS push_pa_mandate_deliveries_subscription ON push_pa_mandate_deliveries(subscription_id);
+      CREATE INDEX IF NOT EXISTS push_pa_mandate_events_expiration ON push_pa_mandate_events(expires_at);
       CREATE INDEX IF NOT EXISTS push_events_expiration ON push_events(expires_at);
       CREATE INDEX IF NOT EXISTS push_deliveries_due ON push_deliveries(next_attempt_at);
       CREATE INDEX IF NOT EXISTS push_deliveries_subscription ON push_deliveries(subscription_id);
     `);
     if (enabled) this.setEnabled(true);
-    else if (!preserveEvents) db.exec("DELETE FROM push_events");
+    else if (!preserveEvents) db.exec("DELETE FROM push_events; DELETE FROM push_pa_mandate_events");
   }
 
   setEnabled(enabled: boolean) {
@@ -179,8 +195,25 @@ export class PushStore {
     this.db.prepare("DELETE FROM push_events WHERE assignment_id IN (SELECT id FROM assignments WHERE task_id = ?)").run(taskId);
   }
 
+  // Call in the same transaction that writes the corresponding mandate state.
+  enqueuePaMandateNotice(mandateId: string, status: PaMandateNoticeState, revision: number) {
+    if (!this.enabled) return;
+    const subs = this.db.prepare("SELECT 1 FROM push_pa_subscriptions LIMIT 1").get();
+    if (!subs) return;
+    const id = this.db.prepare(`
+      INSERT INTO push_pa_mandate_events (id,mandate_id,status,revision,expires_at)
+      SELECT lower(hex(randomblob(16))), id, status, revision, ?
+      FROM pa_mandates WHERE id=? AND status=? AND revision=?
+      ON CONFLICT (mandate_id, revision) DO NOTHING RETURNING id
+    `).get(Date.now() + eventTtlMs, mandateId, status, revision)?.id;
+    if (typeof id === "string") this.db.prepare(`
+      INSERT INTO push_pa_mandate_deliveries (event_id,subscription_id,grant_id)
+      SELECT ?,subscription_id,grant_id FROM push_pa_subscriptions
+    `).run(id);
+  }
+
   hasEvents() {
-    return this.db.prepare("SELECT 1 FROM push_events LIMIT 1").get() !== undefined;
+    return this.db.prepare("SELECT 1 FROM push_events UNION ALL SELECT 1 FROM push_pa_mandate_events LIMIT 1").get() !== undefined;
   }
 
   prune(now: number) {
@@ -188,6 +221,8 @@ export class PushStore {
       OR (type = 'needs_check' AND EXISTS (SELECT 1 FROM assignments a
         WHERE a.id = push_events.assignment_id AND a.state <> 'needs_check'))
       OR NOT EXISTS (SELECT 1 FROM push_deliveries WHERE event_id = push_events.id)`).run(now);
+    // Keep completed event identities until expiry, even after the last device finishes.
+    this.db.prepare("DELETE FROM push_pa_mandate_events WHERE expires_at <= ?").run(now);
   }
 
   nextDelivery(now: number): TerminalPushDelivery | undefined {
@@ -202,20 +237,57 @@ export class PushStore {
     `).get(now, now) as TerminalPushDelivery | undefined;
   }
 
+  nextPaMandateDelivery(now: number): PaMandatePushDelivery | undefined {
+    while (true) {
+      const row = this.db.prepare(`
+        SELECT e.id AS eventId, e.mandate_id AS mandateId, e.status, e.revision, e.expires_at AS expiresAt,
+          d.attempts, d.grant_id AS grantId, s.id AS subscriptionId, s.endpoint, s.p256dh, s.auth
+        FROM push_pa_mandate_deliveries d
+        JOIN push_pa_mandate_events e ON e.id=d.event_id
+        JOIN push_subscriptions s ON s.id=d.subscription_id
+        WHERE d.next_attempt_at <= ? AND e.expires_at > ?
+        ORDER BY d.next_attempt_at, e.expires_at, d.event_id, d.subscription_id LIMIT 1
+      `).get(now, now) as (Omit<PaMandatePushDelivery, "type"> & {
+        status: PaMandateNoticeState; revision: number; grantId: string;
+      }) | undefined;
+      if (!row) return;
+      const { status, revision, grantId, ...delivery } = row;
+      const state = this.db.prepare("SELECT status,revision FROM pa_mandates WHERE id=?").get(row.mandateId);
+      if (state?.status === status && state.revision === revision && this.paDevice(grantId)?.subscriptionId === row.subscriptionId) {
+        return { ...delivery, type: status === "completed" ? "pa_mandate_completed" : "pa_mandate_needs_user" };
+      }
+      this.finish(row.eventId, row.subscriptionId, true);
+    }
+  }
+
+  isPaMandateDispatch(assignmentId: string) {
+    // Standalone stores may have no PA tables. PA-created assignments carry the action ID.
+    const action = this.db.prepare("SELECT pa_action_id AS id FROM assignments WHERE id=?").get(assignmentId)?.id;
+    return typeof action === "string" &&
+      !!this.db.prepare("SELECT 1 FROM pa_actions WHERE id=? AND assignmentId=? AND mandateId IS NOT NULL").get(action, assignmentId);
+  }
+
   nextWakeTime(): number | null {
     const row = this.db.prepare(`
-      SELECT min(min(e.expires_at, d.next_attempt_at)) AS wakeTime
-      FROM push_events e JOIN push_deliveries d ON e.id = d.event_id
+      SELECT min(nextAt) AS wakeTime FROM (
+        SELECT min(e.expires_at, d.next_attempt_at) AS nextAt
+        FROM push_events e JOIN push_deliveries d ON e.id=d.event_id
+        UNION ALL
+        SELECT min(e.expires_at, coalesce(d.next_attempt_at,e.expires_at)) AS nextAt
+        FROM push_pa_mandate_events e LEFT JOIN push_pa_mandate_deliveries d ON e.id=d.event_id
+      )
     `).get() as { wakeTime: number | null };
     return row.wakeTime;
   }
 
-  retry(eventId: string, subscriptionId: string, nextAttemptAt: number) {
-    this.db.prepare(`UPDATE push_deliveries SET attempts = attempts + 1, next_attempt_at = ?
+  retry(eventId: string, subscriptionId: string, nextAttemptAt: number, mandate = false) {
+    const table = mandate ? "push_pa_mandate_deliveries" : "push_deliveries";
+    this.db.prepare(`UPDATE ${table} SET attempts = attempts + 1, next_attempt_at = ?
       WHERE event_id = ? AND subscription_id = ?`).run(nextAttemptAt, eventId, subscriptionId);
   }
 
-  finish(eventId: string, subscriptionId: string) {
-    this.db.prepare("DELETE FROM push_deliveries WHERE event_id = ? AND subscription_id = ?").run(eventId, subscriptionId);
+  finish(eventId: string, subscriptionId: string, mandate = false) {
+    const table = mandate ? "push_pa_mandate_deliveries" : "push_deliveries";
+    this.db.prepare(`DELETE FROM ${table} WHERE event_id=? AND subscription_id=?`).run(eventId, subscriptionId);
   }
 }

@@ -199,6 +199,7 @@ type ReviewDraft = {
 export type ForkTarget = { taskId: string } | { new: { title?: string } };
 export type MoveTarget = { taskId: string; expectedTaskVersion: string } | { new: { title?: string } };
 type EnqueueOptions = {
+  automaticPa?:boolean;
   collectDiffs?: boolean; material?: HandoffMaterialSelection; freezeContext?: FreezeContext; newTask?: boolean;
   review?: true; fileReferenceInput?: FileReferenceInput;
   clientSubmittedAt?: string; externalHandoff?: ExternalHandoff;
@@ -1882,6 +1883,7 @@ export class Store {
     return { material, externalHandoff, requestedSessionId, forkRootId, forkDeliveredFromId, forkCursorId, memoryCutoff, compiled, revisionQuoteKind };
   }
 
+  onManualTurn?: (taskId:string)=>void;
   enqueue(taskId: string, toolId: string, instruction: string, sourceResultId: string | null,
     resume?: ResumeTarget, settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string,
     sourceRange?: SourceRange, options?: EnqueueOptions) {
@@ -1934,6 +1936,7 @@ export class Store {
         composerSettings ? 1 : 0,
       );
     }
+    if(!options?.automaticPa)this.onManualTurn?.(destinationId);
     return { taskId: destinationId, assignmentId };
   }
 
@@ -2583,8 +2586,9 @@ export class Store {
     this.db.prepare("UPDATE assignments SET acp_version = ? WHERE id = ? AND state IN ('starting','running')").run(version, id);
   }
 
-  recordPromptAttempt(id: string, projectIdentity?: ProjectIdentity | null, sessionId?: string) {
+  recordPromptAttempt(id: string, projectIdentity?: ProjectIdentity | null, sessionId?: string, verify?:()=>void) {
     writeTransaction(this.db, () => {
+      verify?.();
       if (projectIdentity !== undefined) this.recordAssignmentMemoryProject(id, projectIdentity);
       this.recordExecutionCheckpoint(id, { stage: "running", promptAttempted: true });
       if (sessionId !== undefined) {
@@ -2808,10 +2812,71 @@ export class Store {
     });
   }
 
+  private requeueRecoveredAutomatic(assignmentId: string) {
+    const row = this.db.prepare(`UPDATE assignments SET state='queued', error=NULL, pid=NULL, started_at=NULL,
+      execution_session_id=NULL, acp_version=NULL, resolution=NULL, settlement_kind=NULL
+      WHERE id=? AND state='needs_check' AND settlement_kind='pa_recovering_unsent'
+      RETURNING task_id AS taskId`).get(assignmentId);
+    if (!row) return;
+    this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id=?").run(assignmentId);
+    return { taskId: String(row.taskId), assignmentId };
+  }
+
+  private recoverUnsentAutomatic(assignmentId: string) {
+    const row = this.db.prepare(`
+      SELECT a.task_id AS taskId, p.status AS actionStatus, p.sessionRewound, m.status AS mandateStatus,
+        t.lifecycle, c.stop_requested AS stopRequested
+      FROM assignments a JOIN pa_actions p ON p.id=a.pa_action_id AND p.assignmentId=a.id AND p.taskId=a.task_id
+      JOIN pa_mandates m ON m.id=p.mandateId JOIN tasks t ON t.id=a.task_id
+      JOIN assignment_execution_checkpoints c ON c.assignment_id=a.id
+      WHERE a.id=? AND a.state='needs_check' AND a.settlement_kind='pa_recovering_unsent'
+        AND a.pa_execution_snapshot=p.snapshot AND coalesce(c.prompt_attempted,0)=0
+        AND a.prompt_sent_at IS NULL AND a.prompt_session_id IS NULL AND a.prompt_accepted_at IS NULL
+        AND a.prompt_rejected_code IS NULL AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=a.id)
+    `).get(assignmentId);
+    if (!row) return;
+    if (row.actionStatus === "accepted" && row.mandateStatus === "active" &&
+        row.lifecycle === "active" && !row.stopRequested && !row.sessionRewound) {
+      return this.requeueRecoveredAutomatic(assignmentId);
+    }
+    const cancelled = row.actionStatus === "obsolete" || row.stopRequested === 1;
+    this.db.prepare(`UPDATE assignments SET state=?, error=?, pid=NULL, settlement_kind=NULL
+      WHERE id=?`).run(cancelled ? "interrupted" : "failed",
+        cancelled ? "自动派发已撤销，未发送指令" : "自动派发不再有效，未发送指令", assignmentId);
+    this.finishMetrics(assignmentId, new Date().toISOString());
+    this.db.prepare("DELETE FROM assignment_execution_checkpoints WHERE assignment_id=?").run(assignmentId);
+    this.releaseImage(assignmentId);
+    return { taskId: String(row.taskId), assignmentId };
+  }
+
+  private prepareAutomaticRecovery() {
+    if (this.paMigrationBlocked || !this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='pa_actions'").get()) return;
+    const rows = this.db.prepare(`
+      SELECT a.id, a.state, a.pid, c.execution_token AS token, c.launch_pending AS launchPending,
+        (coalesce(c.prompt_attempted,0)<>0 OR a.prompt_sent_at IS NOT NULL OR
+          a.prompt_session_id IS NOT NULL OR a.prompt_accepted_at IS NOT NULL) AS attempted
+      FROM assignments a JOIN pa_actions p ON p.id=a.pa_action_id AND p.assignmentId=a.id AND p.taskId=a.task_id
+      JOIN assignment_execution_checkpoints c ON c.assignment_id=a.id
+      WHERE p.mandateId IS NOT NULL AND a.state IN ('starting','running')
+        AND a.pa_execution_snapshot=p.snapshot AND a.prompt_rejected_code IS NULL
+        AND NOT EXISTS (SELECT 1 FROM results WHERE assignment_id=a.id)
+    `).all();
+    for (const row of rows) {
+      this.db.prepare("UPDATE assignments SET state='needs_check', settlement_kind=?, error=? WHERE id=?")
+        .run(row.attempted ? "pa_recovering_attempted" : "pa_recovering_unsent",
+          row.token ? "服务中断，工作机正在检查旧执行是否停止" : "服务中断，暂无法确认旧执行是否停止", row.id);
+      // A claim without an execution token has not reached process launch.
+      if (!row.attempted && row.state === "starting" && row.launchPending === 1 && row.token === null && row.pid === null) {
+        this.recoverUnsentAutomatic(String(row.id));
+      }
+    }
+  }
+
   recover() {
     writeTransaction(this.db, () => {
       this.db.prepare(`UPDATE command_receipts SET status = 200, body = json_set(body, '$.outcome', 'unknown')
         WHERE status = 202 AND json_extract(body, '$.outcome') = 'pending'`).run();
+      this.prepareAutomaticRecovery();
       const unlaunched = this.db.prepare(`
         UPDATE assignments SET state = CASE WHEN EXISTS (
           SELECT 1 FROM assignment_execution_checkpoints WHERE assignment_id = assignments.id AND stop_requested = 1
@@ -2873,7 +2938,7 @@ export class Store {
       FROM assignments a JOIN tasks t ON t.id = a.task_id
       LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id
       WHERE a.state = 'needs_check' AND (t.lifecycle <> 'deleted' OR (${this.paOriginPredicate("a")}))
-        AND ${id === undefined ? "c.execution_token IS NOT NULL" : "a.id = ?"}`)
+        AND ${id === undefined ? "c.execution_token IS NOT NULL AND (a.settlement_kind IS NOT 'pa_prompt_unknown' OR c.stop_requested<>0)" : "a.id = ?"}`)
       .all(...(id === undefined ? [] : [id])) as (Omit<CheckedExecution, "rootIdentity" | "observedProcesses"> & {
         rootIdentity: string | null; observedProcesses: string | null;
       })[];
@@ -2907,6 +2972,31 @@ export class Store {
       SELECT id, ?, ? FROM assignments WHERE id = ? AND state = 'needs_check'
       ON CONFLICT(assignment_id) DO NOTHING`).run(new Date().toISOString(), JSON.stringify(observed), assignmentId).changes) return;
     if (!updated.changes) throw new Error("派发的进程核对阶段或执行标识已变化");
+  }
+
+  finishRecoveredExecution(execution: Pick<CheckedExecution, "assignmentId" | "executionToken">) {
+    return writeTransaction(this.db, () => {
+      const { assignmentId, executionToken } = execution;
+      const row = this.db.prepare(`
+        SELECT a.task_id AS taskId, a.settlement_kind AS kind, c.stop_requested AS stopRequested,
+          r.id AS resultId, a.prompt_rejected_code AS rejected
+        FROM assignments a JOIN assignment_execution_checkpoints c ON c.assignment_id=a.id
+        LEFT JOIN results r ON r.assignment_id=a.id
+        WHERE a.id=? AND a.state='needs_check' AND c.execution_token IS ?
+      `).get(assignmentId, executionToken);
+      if (!row) return;
+      if (row.kind === "pa_recovering_unsent" && !this.paMigrationBlocked) {
+        const settled = this.recoverUnsentAutomatic(assignmentId);
+        if (settled) return settled;
+      }
+      if (row.kind === "pa_recovering_attempted" && !row.stopRequested && !row.resultId && row.rejected === null) {
+        // Both process checks passed. The durable write attempt still needs the operator's review.
+        this.db.prepare(`UPDATE assignments SET settlement_kind='pa_prompt_unknown',pid=NULL,error=? WHERE id=?`)
+          .run("旧执行已停止，指令发送结果未知，请核对", assignmentId);
+        return { taskId: String(row.taskId), assignmentId };
+      }
+      return this.finishCheckedExecution(execution);
+    });
   }
 
   finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string, keepRunning = false): { taskId: string; assignmentId: string } | undefined {

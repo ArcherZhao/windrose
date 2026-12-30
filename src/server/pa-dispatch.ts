@@ -22,6 +22,7 @@ export type PaHost = {
   /** Follows the remote write setting too: a message does not record where it was sent from. */
   memoryWritable?: boolean;
   schedule: () => void;
+  wakePush?: () => void;
   /** Only execution metadata crosses this boundary. null means excluded, undefined means unknown. */
   progress?: (
     assignmentId: string,
@@ -78,10 +79,20 @@ export class PaDispatch extends PaRecords {
         : undefined;
     const mode = raw.mode == null ? undefined : text(raw.mode, "mode", 128);
     check(raw.strictReadOnly === undefined || typeof raw.strictReadOnly === "boolean", "只读设置无效", 400);
-    const settings = store.resolveAssignmentSettings(project.id, tool.id, mode ? { sessionOptions: { mode } } : {}, {
-      defaultTimeoutMs: config.timeoutMs,
-      resume: Boolean(continuation),
-    });
+    const settings = store.resolveAssignmentSettings(
+      project.id,
+      tool.id,
+      {
+        ...(mode ? { sessionOptions: { mode } } : {}),
+        ...(mandateId
+          ? { composerSettings: true as const, modelId: raw.modelId, reasoningEffort: raw.reasoningEffort }
+          : {}),
+      },
+      {
+        defaultTimeoutMs: config.timeoutMs,
+        resume: Boolean(continuation),
+      },
+    );
     const payload = {
       ...(mandateId && raw.taskId ? { taskId: raw.taskId, assignmentId: raw.assignmentId } : {}),
       kind,
@@ -89,6 +100,7 @@ export class PaDispatch extends PaRecords {
       tool: tool.id,
       mode,
       instruction: text(raw.instruction, "instruction"),
+      ...(mandateId ? { modelId: raw.modelId, reasoningEffort: raw.reasoningEffort } : {}),
       strictReadOnly: raw.strictReadOnly === true,
     };
     try {
@@ -227,7 +239,7 @@ export class PaDispatch extends PaRecords {
           config.timeoutMs,
           undefined,
           undefined,
-          { clientSubmittedAt: submitted },
+          { clientSubmittedAt: submitted, automaticPa: !!a.mandateId },
         )
       : store.createTask(
           payload.projectId,

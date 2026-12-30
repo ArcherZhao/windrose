@@ -14,6 +14,7 @@ export interface PaTurnOptions {
   text: string;
   context: Record<string, unknown>;
   memory?: PaMemoryAccess;
+  evaluationPrompt?: string;
   toolLimit?: number;
   deadlineAt?: number;
   historyCleared?: () => boolean;
@@ -58,8 +59,10 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
   };
   const budget = paContextBudget(options.config);
   const requestBytes = paRequestByteLimit(options.config);
-  const tools = makePaTools(options.memory);
-  const prompt = options.memory ? PA_SYSTEM_PROMPT + "\n" + PA_MEMORY_PROMPT : PA_SYSTEM_PROMPT;
+  const evaluation = options.evaluationPrompt !== undefined;
+  const tools = makePaTools(options.memory, evaluation);
+  const finalTools = evaluation ? tools.filter(tool => tool.name === "decide") : [];
+  const prompt = options.evaluationPrompt ?? (options.memory ? PA_SYSTEM_PROMPT + "\n" + PA_MEMORY_PROMPT : PA_SYSTEM_PROMPT);
   const messages: Message[] = [{
     role: "user", content: buildPaInput(options.text, options.context, budget.initialInputBytes), timestamp: Date.now(),
   }];
@@ -73,6 +76,8 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
   let failure: string | undefined;
   let closing: string | undefined;
   let previousQueries: string | undefined;
+  let lastDecisionRejection: string | undefined;
+  let decisionRejections = 0;
   const seenIds = new Set<string>();
   const finish = (text: string, proposal = false): PaTurnResult => ({
     text, usage: usageKnown ? usage : null, requestCount, toolCount, proposal, stopReason: proposal ? "proposal" : "stop",
@@ -100,12 +105,13 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
       messages[0] = { role:"user", content:buildPaInput(options.text, {...options.context,conversation:[]},budget.initialInputBytes),timestamp:Date.now() };
     }
     if (requestCount + 1 === limits.maxSteps) closing ??= "模型请求次数即将用完";
-    if (toolCount >= toolLimit) closing ??= "工具调用额度已用完";
+    if (toolCount >= toolLimit - Number(evaluation)) closing ??= "工具调用额度已用完";
     if (remainingBytes <= 0) closing ??= "工具结果字节预算已用完";
     if (requestCount && !timeForTools()) closing ??= "整轮时限即将用完";
-    const systemPrompt = closing ? `${prompt}\n${closing}。用已有信息回答用户，并说明缺少的信息。不要请求工具。` : prompt;
+    const closingInstruction = evaluation ? "只调用 decide，基于已有证据决定。" : "用已有信息回答用户，并说明缺少的信息。不要请求工具。";
+    const systemPrompt = closing ? `${prompt}\n${closing}。${closingInstruction}` : prompt;
     const requestTimer = AbortSignal.timeout(limits.requestTimeoutMs);
-    const response = await (await stream(model, normalizeContext({ systemPrompt, messages, tools: closing ? [] : tools }),
+    const response = await (await stream(model, normalizeContext({ systemPrompt, messages, tools: closing ? finalTools : tools }),
       { signal: requestTimer })).result();
     active();
     if (requestTimer.aborted) throw new Error("PA 单次模型请求超时");
@@ -121,13 +127,24 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
 
     const calls = response.content.filter(block => block.type === "toolCall");
     if (!calls.length && response.stopReason === "stop") {
+      if (evaluation) {
+        if (closing) throw new Error(lastDecisionRejection ?? "PA 验收未提交决定");
+        closing = "上次未调用 decide";
+        continue;
+      }
       const answer = response.content.flatMap(block => block.type === "text" ? [block.text] : []).join("");
       if (answer.trim()) return finish(answer);
       throw new Error("PA 模型未返回可显示的答复");
     }
-    if (closing || !calls.length || response.stopReason !== "toolUse") throw new Error("PA 模型未按要求完成答复");
-    if (calls.length > toolLimit - toolCount || !timeForTools()) {
-      closing = calls.length > toolLimit - toolCount ? "工具批次超出剩余额度" : "整轮时限即将用完";
+    if (closing && (!evaluation || calls.length !== 1 || calls[0].name !== "decide")) {
+      throw new Error(lastDecisionRejection ?? "PA 模型未按要求完成答复");
+    }
+    if (!calls.length || response.stopReason !== "toolUse") throw new Error("PA 模型未按要求完成答复");
+    const hasDecision = evaluation && calls.some(call => call.name === "decide");
+    const exceedsBudget = calls.length > toolLimit - toolCount - Number(evaluation && !hasDecision);
+    if (exceedsBudget || (!closing && !timeForTools() && !hasDecision)) {
+      if (closing) throw new Error(lastDecisionRejection ?? "PA 工具调用额度已用完");
+      closing = exceedsBudget ? "工具批次超出剩余额度" : "整轮时限即将用完";
       options.onToolRejected?.("batch", closing);
       continue;
     }
@@ -138,7 +155,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
       if (!id?.trim() || seenIds.has(id)) throw new Error("PA 工具调用 ID 重复或缺失");
       seenIds.add(id);
     }
-    if (jsonBytes([...messages, response]) + calls.length * 512 > requestBytes - 4096) {
+    if (!closing && jsonBytes([...messages, response]) + calls.length * 512 > requestBytes - 4096) {
       closing = "模型请求接近上下文预算";
       continue;
     }
@@ -146,6 +163,10 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
     const rejected = (call: ToolCall, reason: string) => {
       const name = /^[a-zA-Z0-9_-]{1,64}$/.test(call.name) ? call.name : "无效工具名";
       options.onToolRejected?.(name, reason);
+      if (evaluation && name === "decide") {
+        lastDecisionRejection = `PA 验收决定无效，${reason}`;
+        if (++decisionRejections >= 2 || closing) throw new Error(lastDecisionRejection);
+      }
       return { text: JSON.stringify({ error: reason }), failed: true };
     };
     const proposals = calls.filter(call => isPaProposal(call.name));
@@ -158,14 +179,14 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
         let args: Args;
         try {
           if (call.argumentsError) throw new Error("PA 工具参数解析失败");
-          args = validatePaToolArgs(call.name, call.arguments, options.memory);
+          args = validatePaToolArgs(call.name, call.arguments, options.memory, evaluation);
         } catch (error) {
           return rejected(call, (error as Error).message);
         }
         try {
           if (isPaProposal(call.name)) {
-            if (proposals.length !== 1 || call !== calls.at(-1) || hadRejection) {
-              return rejected(call, "派发草稿需要前置查询成功，且每批只允许一个末尾草稿");
+            if (proposals.length !== 1 || call !== calls.at(-1) || (hadRejection && !evaluation)) {
+              throw new PaToolRejection(evaluation ? "每批只允许一个末尾决定" : "派发草稿需要前置查询成功，且每批只允许一个末尾草稿");
             }
             options.propose(call.name, args);
             return null;
@@ -190,7 +211,7 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
           return rejected(call, error instanceof PaToolRejection ? error.message : "PA 工具执行失败");
         }
       })();
-      if (result === null) return finish("已保存派发草稿，请核对并确认。", true);
+      if (result === null) return finish(evaluation ? "验收决定已核对。" : "已保存派发草稿，请核对并确认。", true);
       hadRejection ||= result.failed;
       messages.push({
         role: "toolResult", toolName: call.name, toolCallId: call.id, content: [{ type: "text", text: result.text }],
@@ -211,5 +232,5 @@ export async function runPaTurn(options: PaTurnOptions): Promise<PaTurnResult> {
     if (previousQueries === signature) closing ??= "连续两批查询相同";
     previousQueries = signature;
   }
-  throw new Error("PA 模型请求预算已耗尽");
+  throw new Error(lastDecisionRejection ?? "PA 模型请求预算已耗尽");
 }

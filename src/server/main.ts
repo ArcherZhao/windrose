@@ -704,6 +704,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const pa = new PersonalAgent({config,store,projects,requireTool,approvalEnabled,log:app.log,
     memory, memoryWritable: Boolean(memory?.writable && memoryConfig.remoteWrites),
     progress: id => dispatchProgress(live.get(id)),
+    wakePush: () => push.wake(),
     queueAttention: (id, resolve) => push.queueAttention(id, resolve),
     schedule: () => schedule()},paConfig);
   const organizer = new PaOrganizer({

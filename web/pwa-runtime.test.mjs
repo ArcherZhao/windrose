@@ -56,6 +56,22 @@ test("B07 PA 通知只显示固定文字，点击定位本机派发", async () =
   handlers.get("notificationclick")[0]({ waitUntil, notification: { data: notifications[0].options.data, close() {} } });
   await done;
   assert.deepEqual(opened, [local + "/?task=" + task + "#assignment-" + assignmentId]);
+  for (const value of [
+    { type: "pa_mandate_needs_user", eventId: "b".repeat(32), mandateId: "bad" },
+    { type: "pa_mandate_needs_user", eventId: "b".repeat(32), mandateId: task, title: "私密标题" },
+    { type: "pa_mandate_completed", eventId: "c".repeat(32), mandateId: task, body: "私密正文" },
+  ]) {
+    handlers.get("push")[0]({ waitUntil, data: { json: () => value } });
+    await done;
+  }
+  assert.deepEqual(notifications.slice(1).map(({ title }) => title), ["委托需要你处理", "委托已完成"]);
+  for (const { options } of notifications.slice(1)) {
+    assert.equal(options.body, undefined);
+    assert.deepEqual({ ...options.data }, { mandateId: task });
+  }
+  handlers.get("notificationclick")[0]({ waitUntil, notification: { data: notifications[1].options.data, close() {} } });
+  await done;
+  assert.equal(opened[1], local + "/?pa=&mandate=" + task);
 });
 
 test("approval notification retains the original request throughout launch", async () => {

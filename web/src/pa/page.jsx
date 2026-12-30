@@ -7,6 +7,7 @@ import { statusNames } from "../task-status.js";
 import { TaskHistory } from "../task-history.jsx";
 import { Composer } from "./composer.jsx";
 import { mergeEvents } from "./events.js";
+import { MandateCard } from "./mandate-card.jsx";
 import { needsYouCount, Rail } from "./rail.jsx";
 import { Settings } from "./settings.jsx";
 import { Timeline, timelineItems } from "./timeline.jsx";
@@ -23,6 +24,10 @@ function subscribeNarrow(callback) {
   return () => narrowQuery?.removeEventListener("change", callback);
 }
 
+function mandateFromLocation() {
+  return new URLSearchParams(location.search).get("mandate");
+}
+
 export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools, tasks = [], projects, projectNames, toolNames, taskHref, onFollowTask,
   historyQueue, workstationKey, localRelay,
   onOrganizeMoved, organizeRefresh = 0, disabled = false }) {
@@ -35,7 +40,8 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
   const [uncertain, setUncertain] = useState(null);
   const [recipientNotice, setRecipientNotice] = useState(false);
   const [text, setText] = useState("");
-  const [focusId, setFocusId] = useState(null);
+  const [focusId, setFocusId] = useState(mandateFromLocation);
+  const [replyId, setReplyId] = useState(null);
   const [quoteId, setQuoteId] = useState(null);
   const [taskRef, setTaskRef] = useState(null);
   const [receipt, setReceipt] = useState(null);
@@ -58,6 +64,16 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
   useEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; taskRequest.current?.abort(); };
+  }, []);
+  useEffect(() => {
+    const events = ["popstate", "windrose-route", "windrose-launch"];
+    const focusRoute = () => {
+      setFocusId(mandateFromLocation());
+      setReplyId(null);
+      setRailOpen(false);
+    };
+    for (const event of events) window.addEventListener(event, focusRoute);
+    return () => { for (const event of events) window.removeEventListener(event, focusRoute); };
   }, []);
   useEffect(() => {
     if (organizeRefresh === lastOrganizeRefresh.current) return;
@@ -94,7 +110,7 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
           if (activeRecipient.current && recipient && recipient !== activeRecipient.current) {
             // Choices made for the previous recipient never carry over.
             setRecipientNotice(true);
-            setQuoteId(null); setTaskRef(null); setUncertain(null); setReceipt(null);
+            setQuoteId(null); setTaskRef(null); setUncertain(null); setReceipt(null); setReplyId(null);
             taskRequest.current?.abort();
             setSelecting(null); setSearchQuery(null);
           }
@@ -171,18 +187,33 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
   const events = data?.events ?? [];
   const readOnly = disabled || !data?.enabled || busy || Boolean(uncertain);
   const focus = mandates.find(m => m.id === focusId);
+  const reply = mandates.find(m => m.id === replyId && !["stopped", "completed"].includes(m.status));
   const quote = events.find(event => event.id === quoteId && event.text && ["done", "consumed"].includes(event.status));
   const missingQuote = Boolean(quoteId && !quote);
-  const items = data ? timelineItems(events, data.actions ?? [], focus?.id) : [];
+  const items = data ? timelineItems(events, data.actions ?? [], focus?.id, mandates) : [];
   const needsYou = data ? needsYouCount(data) : 0;
   const lastItem = items.at(-1)?.key;
+  const mandateRef = useRef(null);
   useEffect(() => {
-    endRef.current?.scrollIntoView({ block: "end" });
+    if (!focusId) endRef.current?.scrollIntoView({ block: "end" });
   }, [lastItem, focusId]);
+  useEffect(() => {
+    if (focusId) mandateRef.current?.scrollIntoView({ block: "start" });
+  }, [focus?.id]);
 
   function focusMandate(id) {
+    if (id !== focusId) setReplyId(null);
     setFocusId(id);
     setRailOpen(false);
+  }
+  function replyToMandate(id) {
+    setReplyId(id);
+    inputRef.current?.focus();
+  }
+  function control(mandate, operation, fields, onSuccess) {
+    return write(`/api/pa/mandates/${encodeURIComponent(mandate.id)}/control`, {
+      revision: mandate.revision, operation, ...fields,
+    }, onSuccess);
   }
   async function pickTask(task) {
     taskRequest.current?.abort();
@@ -222,10 +253,11 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
     void write("/api/pa/inputs", { cancelId: event.id });
   }
   function send() {
-    if (readOnly || !data.ready || !text.trim() || missingQuote || selecting) return;
+    if (readOnly || !data.ready || !text.trim() || missingQuote || selecting || (replyId && !reply)) return;
     void write("/api/pa/inputs", {
       text: text.trim(),
       ...(quote ? { quoteId: quote.id } : {}),
+      ...(reply ? { mandateId: reply.id } : {}),
       ...(taskRef ? { reference: { taskId: taskRef.taskId, assignmentId: taskRef.assignmentId } } : {}),
     }, () => {
       setText(""); setQuoteId(null); setTaskRef(null);
@@ -251,6 +283,8 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
   function onOrganizeError() {
     if (mounted.current) wake.current?.();
   }
+
+  const taskHistory = { request: api, historyQueue, workstationKey, workstationUuid, localRelay, projects, projectNames, toolNames, statusNames, taskHref };
 
   if (!data) return <section className="pa-shell" aria-label="个人助理对话">
     <div className="pa-main">
@@ -280,11 +314,15 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
       </div>}
       {settingsOpen && data.enabled && <Settings data={data} disabled={readOnly}
         onClose={() => setSettingsOpen(false)} onClearChat={() => void clearChat()} />}
-      {focus && <div className="pa-filter">只看：{focus.title}
-        <button type="button" className="quiet" onClick={() => focusMandate(null)}>显示全部</button></div>}
+      {focusId && <div className="pa-filter" ref={mandateRef}>
+        <span>{focus ? "委托" : "委托不可用"}</span>
+        <button type="button" className="quiet" onClick={() => focusMandate(null)}>显示全部</button>
+      </div>}
+      {focus && <MandateCard key={focus.id} mandate={focus} {...{ data, tools, tasks, taskHistory, control, taskHref, onFollowTask }}
+        disabled={readOnly} onReply={() => replyToMandate(focus?.id)} />}
       {data.hasOlder && <button type="button" className="quiet" onClick={loadOlder} disabled={loadingOlder || busy}>
         {loadingOlder ? "正在加载…" : "加载更早的消息"}</button>}
-      <Timeline {...{ data, items, tools, targetLabel, taskHref, onFollowTask, write }} disabled={readOnly}
+      <Timeline {...{ data, items, tools, targetLabel, taskHref, onFollowTask, write }} disabled={readOnly} onFocusMandate={focusMandate}
         onQuote={quoteEvent} onRetry={retry} onCancel={cancel} />
       <div ref={endRef} />
       {data.enabled && <div className="pa-dock">
@@ -302,18 +340,22 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
           <button type="button" className="quiet pa-receipt-close" aria-label="关闭回执" onClick={() => setReceipt(null)}>
             <X size={14} aria-hidden="true" /></button>
         </div>}
+        {replyId && !reply && <div className="pa-hint" role="status">
+          该委托已不可回复。
+          <button type="button" className="pa-link" onClick={() => setReplyId(null)}>移除回复</button>
+        </div>}
         {missingQuote && <div className="pa-hint" role="status">
           引用消息暂不可用。请{data.hasOlder ? "加载更早的消息或" : ""}移除引用后再发送。
           <button type="button" className="pa-link" onClick={() => setQuoteId(null)}>移除引用</button>
         </div>}
         <Composer {...{ inputRef, text, setText, taskRef, tasks, projectNames, busy, selecting }} onPickTask={pickTask}
           onSearchTasks={setSearchQuery} onPickTurn={pickTurn} onCancelSelection={cancelSelection}
-          onClearTask={() => setTaskRef(null)} quote={quote} onClearQuote={() => setQuoteId(null)}
-          sendBlocked={missingQuote || Boolean(selecting)} disabled={readOnly || !data.ready} onSend={send} />
+          onClearTask={() => setTaskRef(null)} reply={reply} onClearReply={() => setReplyId(null)} quote={quote} onClearQuote={() => setQuoteId(null)}
+          sendBlocked={missingQuote || Boolean(selecting) || Boolean(replyId && !reply)} disabled={readOnly || !data.ready} onSend={send} />
       </div>}
     </div>
     {searchQuery !== null && <TaskHistory open initialQuery={searchQuery} onClose={() => setSearchQuery(null)}
-      request={api} {...{ historyQueue, workstationKey, workstationUuid, localRelay, projects, projectNames, toolNames, statusNames, taskHref }}
+      {...taskHistory}
       title="引用任务" onPickTask={pickTask} />}
     {(() => {
       // On narrow screens the rail is a drawer. Portal it so workspace

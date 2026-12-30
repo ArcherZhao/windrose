@@ -1020,6 +1020,7 @@ export function createDispatchRuntime({
       if (!tool) throw new Error("工作机配置中已找不到本次派发所需的工具");
       const { timeoutMs, collectDiffs: requestedDiffs, ...storedSettings } = store.assignmentSettings(assignmentId) ?? {};
       let paPromptAttempted = false;
+      let pendingPaSession:string|undefined;
       let paSessionChanged = false;
       const verifyPa = (active?: typeof project) => {
         if (!pa || paPromptAttempted) return;
@@ -1169,7 +1170,7 @@ export function createDispatchRuntime({
             assertPaSessionMode(pa.snapshot, mode);
           },
           beforePromptWrite: () => {
-            verifyPa();
+            store.recordPromptAttempt(assignmentId,sentMemoryProject?.identity??null,pendingPaSession,()=>verifyPa());
             paPromptAttempted = true;
           },
           onSessionRewound: () => {
@@ -1240,7 +1241,8 @@ export function createDispatchRuntime({
           if (context?.projectProof && !sentMemoryProject) {
             throw new ToolFailure(contextIdentityChanged, false, "configuring_session");
           }
-          store.recordPromptAttempt(assignmentId, sentMemoryProject?.identity ?? null, sessionId);
+          if(pa) pendingPaSession=sessionId;
+          else store.recordPromptAttempt(assignmentId, sentMemoryProject?.identity ?? null, sessionId);
           if (current.acpVersion === 2) {
             current.promptStatus = "pending";
             reportChange();

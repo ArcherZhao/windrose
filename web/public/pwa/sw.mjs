@@ -6,7 +6,8 @@ import {
 const scope = new URL(self.registration.scope);
 const isRoot = scope.pathname === "/";
 const noticeLabels = { succeeded: "派发已完成", failed: "派发失败", needs_check: "派发待核对",
-  approval: "派发等待审批", pa_attention: "有任务长时间未见进展，请核对" };
+  approval: "派发等待审批", pa_attention: "有任务长时间未见进展，请核对",
+  pa_mandate_needs_user: "委托需要你处理", pa_mandate_completed: "委托已完成" };
 const imagePixelLimit = 12_000_000;
 const shareBodyLimit = imageByteLimit + instructionLimit * 4 + 16 * 1024;
 
@@ -137,10 +138,11 @@ async function receiveShare(request) {
 async function showDispatch(event) {
   let data;
   try { data = event.data?.json(); } catch { return; }
-  if (!data || !Object.hasOwn(noticeLabels, data.type) || typeof data.eventId !== "string" ||
-      !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId)) return;
+  if (!data || !Object.hasOwn(noticeLabels, data.type) || typeof data.eventId !== "string") return;
+  const mandate = data.type === "pa_mandate_completed" || data.type === "pa_mandate_needs_user";
+  if (mandate ? !uuidPattern.test(data.mandateId) : !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId)) return;
   const approval = data.type === "approval";
-  if (data.type === "pa_attention" && !/^[a-f0-9]{32}$/.test(data.eventId)) return;
+  if ((mandate || data.type === "pa_attention") && !/^[a-f0-9]{32}$/.test(data.eventId)) return;
   if (approval && (!uuidPattern.test(data.requestId) || !Number.isSafeInteger(data.expiresAt))) return;
   const target = await notificationData(scope.href);
   if (!target || !isWorkbenchPath(target.homePath)) return;
@@ -150,12 +152,15 @@ async function showDispatch(event) {
     icon: "/pwa/icon-192.png",
     ...(approval && !expired ? { body: `请在 ${new Date(data.expiresAt).toLocaleTimeString()} 前处理，审批请求到期自动取消。` } : {}),
     tag: `windrose:${scope.pathname}:${data.eventId}`,
-    data: { taskId: data.taskId, assignmentId: data.assignmentId, ...(approval ? { requestId: data.requestId } : {}) },
+    data: mandate ? { mandateId: data.mandateId }
+      : { taskId: data.taskId, assignmentId: data.assignmentId, ...(approval ? { requestId: data.requestId } : {}) },
   });
 }
 
 async function openDispatch(data) {
-  if (!data || !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId) ||
+  if (!data) return;
+  const mandate = data.mandateId !== undefined;
+  if (mandate ? !uuidPattern.test(data.mandateId) : !uuidPattern.test(data.taskId) || !uuidPattern.test(data.assignmentId) ||
       (data.requestId !== undefined && !uuidPattern.test(data.requestId))) return;
   const target = await notificationData(scope.href);
   if (!target || !isWorkbenchPath(target.homePath)) return;
@@ -164,12 +169,17 @@ async function openDispatch(data) {
     await self.clients.openWindow(new URL("/?pwa-notice=target-changed", scope).href);
     return;
   }
-  url.searchParams.set("task", data.taskId);
-  if (data.requestId) {
-    url.searchParams.set("approval", data.requestId);
-    url.searchParams.set("assignment", data.assignmentId);
+  if (mandate) {
+    url.searchParams.set("pa", "");
+    url.searchParams.set("mandate", data.mandateId);
+  } else {
+    url.searchParams.set("task", data.taskId);
+    if (data.requestId) {
+      url.searchParams.set("approval", data.requestId);
+      url.searchParams.set("assignment", data.assignmentId);
+    }
+    url.hash = `assignment-${data.assignmentId}`;
   }
-  url.hash = `assignment-${data.assignmentId}`;
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const matching = windows.find(client => client.url === url.href);
   if (matching) await matching.focus();

@@ -58,6 +58,7 @@ export function readPaContinuation(records: PaRecords, store: Store,
       a.prompt_sent_at,a.prompt_accepted_at,a.prompt_session_id,a.execution_session_id,
       s.session_id,s.requested_session_id,s.resume_from_assignment_id,s.scope,f.branch_session_id,
       r.id AS resultId,m.failure_stage,c.prompt_attempted,
+      EXISTS (SELECT 1 FROM pa_actions p WHERE p.assignmentId=a.id AND p.mandateId IS NOT NULL AND p.status='obsolete') AS revokedAuto,
       EXISTS (SELECT 1 FROM pa_actions p WHERE p.assignmentId=a.id AND p.sessionRewound=1) AS knownRewind
     FROM assignments a LEFT JOIN assignment_sessions s ON s.assignment_id=a.id
     LEFT JOIN session_forks f ON f.source_assignment_id=s.fork_from_assignment_id
@@ -75,7 +76,7 @@ export function readPaContinuation(records: PaRecords, store: Store,
     if (row.ordinal <= source.ordinal) continue;
     const beforePrompt = !row.resultId && !row.prompt_sent_at && !row.prompt_accepted_at && !row.prompt_session_id &&
       !row.prompt_attempted && (
-        (row.state === "interrupted" && !row.started_at && !!row.cancelled_at) ||
+        (row.state === "interrupted" && (row.revokedAuto || (!row.started_at && !!row.cancelled_at))) ||
         (row.state === "failed" && ["starting", "creating_session", "resuming_session", "configuring_session"].includes(row.failure_stage))
       );
     check(beforePrompt, "已有更新轮次或可能改变会话的派发，请核对并纳入最新一轮");

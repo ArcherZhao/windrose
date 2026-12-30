@@ -99,7 +99,7 @@ async function sendBrowserPush(delivery: PushDelivery, event: PushEvent, identit
   if (!endpoint) return 410;
   const deadline = event.type === "approval" ? approvalCutoff(delivery.expiresAt) : delivery.expiresAt;
   const ttl = Math.max(0, Math.floor((deadline - Date.now()) / 1000));
-  if ((event.type === "approval" || event.type === "pa_attention") && !ttl) return 204;
+  if (!ttl && (event.type === "approval" || event.type === "pa_attention" || "mandateId" in event)) return 204;
   const wns = endpoint.hostname.endsWith(".notify.windows.com");
   const { headers, body } = generateRequestDetails({ endpoint: endpoint.href, keys: {
     p256dh: delivery.p256dh, auth: delivery.auth,
@@ -250,16 +250,26 @@ export function createPushService(store: PushStore, subject: string | undefined,
         } else notice.devices.delete(delivery.subscriptionId);
         continue;
       }
-      const delivery = !terminal || count % 2 === 0 ? nextAttention(now) ?? terminal : terminal;
+      const persistent = hasTerminal && (!terminal || count % 2 === 0)
+        ? store.nextPaMandateDelivery(now) ?? terminal
+        : terminal;
+      const delivery = !persistent || count % 2 === 0 ? nextAttention(now) ?? persistent : persistent;
       if (!delivery) break;
-      const { eventId, type, taskId, assignmentId, subscriptionId } = delivery;
-      const status = await send(delivery, { eventId, type, taskId, assignmentId } as PushEvent, subject, deliverySignal);
+      const { eventId, type, subscriptionId } = delivery;
+      if ("assignmentId" in delivery && type !== "pa_attention" && store.isPaMandateDispatch(delivery.assignmentId)) {
+        store.finish(eventId, subscriptionId);
+        continue;
+      }
+      const mandate = "mandateId" in delivery;
+      const payload = mandate ? { eventId, type: delivery.type, mandateId: delivery.mandateId }
+        : { eventId, type: delivery.type, taskId: delivery.taskId, assignmentId: delivery.assignmentId };
+      const status = await send(delivery, payload as PushEvent, subject, deliverySignal);
       if (deliverySignal.aborted) return null;
       const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
       if (status === 404 || status === 410) revokeDevice(subscriptionId);
       else if (type === "pa_attention") continue;
-      else if (retryAfter) store.retry(eventId, subscriptionId, Date.now() + retryAfter);
-      else store.finish(eventId, subscriptionId);
+      else if (retryAfter) store.retry(eventId, subscriptionId, Date.now() + retryAfter, mandate);
+      else store.finish(eventId, subscriptionId, mandate);
     }
     if (hasTerminal) store.prune(Date.now());
     const next = Math.min(hasTerminal ? store.nextWakeTime() ?? Infinity : Infinity, nextApprovalWake(Date.now()),

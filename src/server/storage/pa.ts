@@ -41,7 +41,7 @@ export function initializePa(db: DatabaseSync) {
     `);
     db.exec(`
       CREATE TABLE IF NOT EXISTS pa_mandates (
-        id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, data TEXT NOT NULL DEFAULT '{}'
       );
       CREATE TABLE IF NOT EXISTS pa_events (
         id TEXT PRIMARY KEY, scope TEXT NOT NULL, mandateId TEXT REFERENCES pa_mandates(id),
@@ -62,6 +62,9 @@ export function initializePa(db: DatabaseSync) {
         PRIMARY KEY(mandateId,assignmentId)
       );
     `);
+    if(!db.prepare("PRAGMA table_info(pa_mandates)").all().some(c=>c.name==="data")) {
+      db.exec("ALTER TABLE pa_mandates ADD COLUMN data TEXT NOT NULL DEFAULT '{}'");
+    }
     if (legacy)
       db.exec(`
       INSERT INTO pa_mandates(id,title,status) SELECT id,title,'stopped' FROM old_mandates;

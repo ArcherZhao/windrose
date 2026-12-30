@@ -15,6 +15,8 @@ import { createApp, type ServiceConfig } from "./main.ts";
 import { createBrowserPushTransport, createPushService, readPushSubscription, type PushTransport } from "./push-service.ts";
 import type { PushEvent } from "./push-store.ts";
 import { Store } from "./store.ts";
+import { initializePa } from "./storage/pa.ts";
+import { writeTransaction } from "./storage/sqlite.ts";
 
 function device(label: string, provider = "https://fcm.googleapis.com/fcm/send/") {
   const key = createECDH("prime256v1");
@@ -546,4 +548,128 @@ test("PA 发送期间新增的终态通知在下一次轮换时投递", async t 
   first.resolve();
   await nextTurn();
   assert.deepEqual(sent, ["pa_attention", "succeeded", "pa_attention", "succeeded"]);
+});
+
+
+test("委托通知同事务生成且按状态版本去重，重启只续投有效未完成记录", async t => {
+  const { databasePath } = await fixture(t);
+  let store = new Store(databasePath);
+  const topic = randomUUID();
+  const browser = device("接收委托通知");
+  const ordinary = device("未开启 PA 通知");
+  let push: ReturnType<typeof createPushService> | undefined;
+  t.after(async () => {
+    await push?.close();
+    store.close();
+  });
+  store.push.subscribe(ordinary);
+  const { id } = store.push.subscribe(browser)!;
+  assert.equal(store.push.setPaSubscription(id, browser, true), true);
+  let db = store.memoryWriteDatabase();
+  initializePa(db);
+  db.prepare("INSERT INTO pa_mandates (id,title,status,revision) VALUES (?,'私密标题','running',1)").run(topic);
+  function change(status: "needs_user" | "completed", revision: number) {
+    db.prepare("UPDATE pa_mandates SET status=?,revision=? WHERE id=?").run(status, revision, topic);
+    store.push.enqueuePaMandateNotice(topic, status, revision);
+  }
+  assert.throws(() => writeTransaction(db, () => {
+    change("needs_user", 2);
+    throw new Error("提交取消");
+  }), /提交取消/);
+  assert.equal(store.push.nextPaMandateDelivery(Date.now()), undefined);
+  writeTransaction(db, () => change("needs_user", 2));
+  writeTransaction(db, () => change("completed", 3));
+  // Repeat the same transition call. It must not recreate its deliveries.
+  writeTransaction(db, () => store.push.enqueuePaMandateNotice(topic, "completed", 3));
+  const awaiting = store.push.nextPaMandateDelivery(Date.now());
+  assert.equal(awaiting?.subscriptionId, id);
+  assert.equal(awaiting?.type, "pa_mandate_completed");
+
+  const sent: PushEvent[] = [];
+  const sendFinished = Promise.withResolvers<void>();
+  push = createPushService(store.push, "https://example.test", async (_delivery, event, _identity, _subject, signal) => {
+    sent.push(event);
+    await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return 201;
+  });
+  push.wake();
+  await until(() => sent.length === 1);
+  // The provider may have delivered, but the service shuts down before recording completion.
+  await push.close();
+  store.close();
+  store = new Store(databasePath);
+  db = store.memoryWriteDatabase();
+  push = createPushService(store.push, "https://example.test", async (_delivery, event) => {
+    sent.push(event);
+    sendFinished.resolve();
+    return 201;
+  });
+  push.wake();
+  await sendFinished.promise;
+  await until(() => !store.push.nextPaMandateDelivery(Date.now()));
+  const event = { eventId: awaiting!.eventId, type: "pa_mandate_completed", mandateId: topic };
+  assert.deepEqual(sent, [event, event]);
+  writeTransaction(db, () => store.push.enqueuePaMandateNotice(topic, "completed", 3));
+  assert.equal(store.push.nextPaMandateDelivery(Date.now()), undefined);
+  assert.equal(db.prepare("SELECT count(*) AS count FROM push_pa_mandate_events").get()?.count, 2);
+});
+
+test("委托通知不会发给撤销后重新授权的设备，过期不会续投", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const db = store.memoryWriteDatabase();
+  initializePa(db);
+  const topic = randomUUID();
+  const browser = device("PA 设备");
+  const { id } = store.push.subscribe(browser)!;
+  store.push.setPaSubscription(id, browser, true);
+  db.prepare("INSERT INTO pa_mandates (id,title,status,revision) VALUES (?,'委托','needs_user',1)").run(topic);
+  writeTransaction(db, () => store.push.enqueuePaMandateNotice(topic, "needs_user", 1));
+  store.push.setPaSubscription(id, browser, false);
+  store.push.setPaSubscription(id, browser, true);
+  assert.equal(store.push.nextPaMandateDelivery(Date.now()), undefined);
+
+  writeTransaction(db, () => {
+    db.prepare("UPDATE pa_mandates SET revision=2 WHERE id=?").run(topic);
+    store.push.enqueuePaMandateNotice(topic, "needs_user", 2);
+  });
+  assert.ok(store.push.nextPaMandateDelivery(Date.now()));
+  t.mock.timers.setTime(Date.now() + 60 * 60 * 1000 + 1);
+  assert.equal(store.push.nextPaMandateDelivery(Date.now()), undefined);
+  store.push.prune(Date.now());
+  assert.equal(store.push.hasEvents(), false);
+});
+
+test("委托自动派发静默，普通派发仍发送终态通知", async t => {
+  const store = new Store(":memory:");
+  const db = store.memoryWriteDatabase();
+  initializePa(db);
+  const sent: PushEvent[] = [];
+  const push = createPushService(store.push, "https://example.test", async (_delivery, event) => {
+    sent.push(event);
+    return 201;
+  });
+  t.after(async () => { await push.close(); store.close(); });
+  store.push.subscribe(device("终态通知设备"));
+  const topic = randomUUID();
+  const actionId = randomUUID();
+  const inputId = randomUUID();
+  const auto = store.createTask("p", "t", "委托派发");
+  db.prepare("INSERT INTO pa_mandates (id,title,status) VALUES (?,'委托','running')").run(topic);
+  db.prepare(`INSERT INTO pa_events (id,scope,mandateId,type,text,data,createdAt,status)
+    VALUES (?,'chat',?,'input','','{}',?,'done')`).run(inputId, topic, new Date().toISOString());
+  db.prepare(`INSERT INTO pa_actions (id,mandateId,inputId,payload,snapshot,digest,status,taskId,assignmentId)
+    VALUES (?,?,?,'{}','{}','','accepted',?,?)`).run(actionId, topic, inputId, auto.taskId, auto.assignmentId);
+  store.claim();
+  db.prepare("UPDATE assignments SET pa_action_id=? WHERE id=?").run(actionId, auto.assignmentId);
+  store.succeed(auto.assignmentId, "委托一轮完成");
+  const ordinary = store.createTask("p", "t", "手动派发");
+  store.claim();
+  store.succeed(ordinary.assignmentId, "手动任务完成");
+  push.wake();
+  await until(() => !store.push.nextDelivery(Date.now()));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].type, "succeeded");
+  assert.equal("assignmentId" in sent[0] && sent[0].assignmentId, ordinary.assignmentId);
 });

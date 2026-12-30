@@ -26,8 +26,9 @@ export async function runClaim(pa: PersonalAgent, event: Row, signal: AbortSigna
     check(pa.config.enabled && event.recipient === pa.recipient && digest(pa.config) === configVersion &&
       process.env[config.apiKeyEnv] === apiKey && !!apiKey?.trim(), "PA 模型接收方已变化");
     check(Date.now() < event.deadline, "PA 整轮请求超时");
-    const row = pa.get("SELECT status,lease,expires FROM pa_events WHERE id=?", event.id);
+    const row = pa.get("SELECT status,lease,expires,scope,mandateId FROM pa_events WHERE id=?", event.id);
     check(row?.status === "running" && row.lease === event.lease && row.expires > Date.now(), "PA 领取已失效");
+    return row;
   };
 
   const { memory } = pa.host;
@@ -40,14 +41,18 @@ export async function runClaim(pa: PersonalAgent, event: Row, signal: AbortSigna
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     dateRange: "日期按工作机当地时间，from 含起点，to 不含终点。上周从上周一到本周一。",
     conversation: pa.all(`SELECT type,text,error FROM pa_events
-      WHERE scope=? AND id<>? AND mandateId IS NULL AND text<>''
+      WHERE scope=? AND id<>? AND mandateId IS ? AND text<>''
         AND ((type='input' AND status IN ('done','failed') AND rowid<(SELECT rowid FROM pa_events WHERE id=?))
           OR (type='answer' AND status='done'))
-      ORDER BY rowid DESC LIMIT 100`, event.scope, event.id, event.id).reverse(),
+      ORDER BY rowid DESC LIMIT 100`, event.scope, event.id, event.mandateId, event.id).reverse(),
     tools: pa.tools(),
   };
   const conversation = context.conversation as Row[];
   while (conversation.length && jsonBytes(conversation) > budget.chatHistoryBytes) conversation.shift();
+  if (event.mandateId) {
+    const { id, title, status, card, used, reason, question } = pa.mandateView(event.mandateId);
+    context.mandate = { id, title, status, card, used, reason, question };
+  }
   if (data.reference) context.reference = data.reference;
   if (data.quoteId) {
     context.quotedMessage = pa.get(`SELECT type,text,error FROM pa_events
@@ -56,8 +61,8 @@ export async function runClaim(pa: PersonalAgent, event: Row, signal: AbortSigna
   if (memory) context.memory = paMemoryContext(memory, memoryProjects());
 
   const complete = (answer: string, usage: unknown) => {
-    guard();
-    pa.event(event.scope, event.mandateId, "answer", answer);
+    const current = guard();
+    pa.event(current.scope, current.mandateId, "answer", answer);
     check(pa.run(`UPDATE pa_events SET status='done',lease=NULL,usage=?,error=NULL
       WHERE id=? AND lease=? AND status='running'`, JSON.stringify(usage), event.id, event.lease).changes === 1,
     "PA 领取已失效");
@@ -95,11 +100,17 @@ export async function runClaim(pa: PersonalAgent, event: Row, signal: AbortSigna
         rejectExpected(error);
       }
     },
-    propose: (_name, args) => writeTransaction(pa.db, () => {
+    propose: (name, args) => writeTransaction(pa.db, () => {
       guard();
       try {
-        const draft = pa.draft(event.id, args);
-        complete("已保存派发草稿，请核对并确认。", null);
+        if (name === "proposeDispatch") {
+          const draft = pa.draft(event.id, args);
+          complete("已保存派发草稿，请核对并确认。", null);
+          return draft;
+        }
+        const watch = name === "watchTask";
+        const draft = pa.proposeMandate(event.id, args, watch);
+        complete(watch ? "已开始跟进任务，任务结束后验收。" : "已保存委托草稿，请核对并确认。", null);
         return draft;
       } catch (error) {
         rejectExpected(error);

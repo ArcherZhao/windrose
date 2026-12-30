@@ -15,7 +15,7 @@ function Chip({ label, onClear }) {
   </span>;
 }
 
-export function Composer({ inputRef, text, setText, quote, onClearQuote, taskRef, onClearTask, tasks,
+export function Composer({ inputRef, text, setText, quote, onClearQuote, reply, onClearReply, taskRef, onClearTask, tasks,
   projectNames, busy, disabled, sendBlocked, onSend, onPickTask, onSearchTasks, selecting, onCancelSelection, onPickTurn }) {
   const [mention, setMention] = useState(null);
   const [active, setActive] = useState(0);
@@ -71,7 +71,8 @@ export function Composer({ inputRef, text, setText, quote, onClearQuote, taskRef
   }
 
   return <form className="pa-composer" onSubmit={event => { event.preventDefault(); onSend(); }}>
-    {(quote || taskRef) && <div className="pa-chips">
+    {(quote || taskRef || reply) && <div className="pa-chips">
+      {reply && <Chip label={`回复：${reply.title}`} onClear={onClearReply} />}
       {quote && <Chip label={`引用：${quote.text.slice(0, 24)}${quote.text.length > 24 ? "…" : ""}`} onClear={onClearQuote} />}
       {taskRef && <Chip label={`@${taskRef.title} · 第 ${taskRef.turn} 轮`} onClear={onClearTask} />}
     </div>}

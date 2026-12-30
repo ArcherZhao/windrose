@@ -239,3 +239,20 @@
   .pa-receipt { padding-right: 48px; }
   .pa-receipt .pa-receipt-close { min-width: var(--touch-target); min-height: var(--touch-target); }
 }
+
+.pa-mandate { scroll-margin: 80px; }
+.pa-mandate h3, .pa-mandate h4, .pa-mandate p { margin: 0; overflow-wrap: anywhere; }
+.pa-mandate-scope, .pa-mandate-criteria { display: grid; gap: 8px; }
+.pa-mandate-criteria ol, .pa-mandate-targets { display: grid; gap: 8px; margin: 0; }
+.pa-mandate-criteria ol li > small { margin-inline-start: 8px; color: var(--muted); }
+.pa-mandate-criteria blockquote { margin: 4px 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--line); }
+.pa-mandate-targets { list-style: none; padding: 0; }
+.pa-mandate-targets li { display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; }
+.pa-mandate-targets small { color: var(--muted); overflow-wrap: anywhere; }
+.pa-mandate .pa-edit label { display: grid; gap: 4px; font-size: var(--font-sm); }
+.pa-mandate-edit select { max-width: 100%; }
+.pa-mandate-target label { min-width: 0; }
+.pa-mandate-edit input[type="number"] { max-width: 110px; }
+.pa-mandate > .pa-edit > button { justify-self: start; }
+.pa-automatic-round { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-md); }
+.pa-automatic-round summary { cursor: pointer; font-size: var(--font-sm); }

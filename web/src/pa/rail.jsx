@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { decideOrganize, organizeExpiredHint, organizeSummary } from "../pa-organize.jsx";
+import { mandatePhase, mandateStatusLabel } from "./mandate-card.jsx";
 
 function focusElement(id) {
   const node = document.getElementById(id);
@@ -11,7 +12,8 @@ function needsYou(data) {
   const drafts = (data.actions ?? []).filter(action => ["pending", "conflict"].includes(action.status));
   const checks = data.deletedPaChecks ?? [];
   const organize = data.enabled ? data.organizeProposals ?? [] : [];
-  return { drafts, checks, organize, count: drafts.length + checks.length + organize.length };
+  const mandates = (data.mandates ?? []).filter(item => ["pending", "needs_user"].includes(item.status));
+  return { drafts, checks, organize, mandates, count: drafts.length + checks.length + organize.length + mandates.length };
 }
 
 export function needsYouCount(data) {
@@ -66,13 +68,22 @@ function OrganizeProposal({ proposal, data, api, projectNames, taskHref, onFollo
   </li>;
 }
 
-function NeedsYou({ data, api, projectNames, onFocus, disabled, recoveryDisabled, post, workstationUuid,
+function MandateRow({ mandate, focusId, onFocus }) {
+  return <li className="pa-rail-item" data-phase={mandatePhase(mandate.status)} aria-current={focusId === mandate.id ? "true" : undefined}>
+    <button type="button" className="pa-rail-row" onClick={() => onFocus(mandate.id)}>
+      <span>{mandate.title}</span><small>{mandateStatusLabel(mandate.status)}</small>
+    </button>
+  </li>;
+}
+
+function NeedsYou({ data, api, projectNames, onFocus, focusId, disabled, recoveryDisabled, post, workstationUuid,
   taskHref, onFollowTask, onOrganizeDecided, onOrganizeError }) {
-  const { drafts, checks, organize, count } = needsYou(data);
+  const { drafts, checks, organize, mandates, count } = needsYou(data);
   if (!count) return null;
   return <section className="pa-rail-section" aria-label="需要你处理">
     <h3>需要你处理 <span className="pa-count">{count}</span></h3>
     <ul>
+      {mandates.map(mandate => <MandateRow key={mandate.id} {...{ mandate, focusId, onFocus }} />)}
       {drafts.map(action => <li key={action.id} className="pa-rail-item" data-phase="attention">
         <button type="button" className="pa-rail-row" onClick={() => { onFocus(null); setTimeout(() => focusElement(`pa-action-${action.id}`)); }}>
           <span>{action.status === "conflict" ? "目录被占用" : "派发待确认"}</span>
@@ -105,26 +116,24 @@ function NeedsYou({ data, api, projectNames, onFocus, disabled, recoveryDisabled
 export function Rail({ data, focusId, onFocus, api, projectNames, taskHref, onFollowTask, post,
   onOrganizeDecided, onOrganizeError, disabled, recoveryDisabled, workstationUuid }) {
   const [showEnded, setShowEnded] = useState(false);
-  const ended = (data.mandates ?? []).filter(m => m.status === "stopped").reverse();
+  const mandates = data.mandates ?? [];
+  const following = mandates.filter(m => ["active", "paused"].includes(m.status)).toReversed();
+  const ended = mandates.filter(m => ["stopped", "completed"].includes(m.status)).toReversed();
+  const endedFocused = ended.some(item => item.id === focusId);
   return <>
-    <NeedsYou {...{ data, api, projectNames, onFocus, disabled, recoveryDisabled, post, workstationUuid,
+    <NeedsYou {...{ data, api, projectNames, onFocus, focusId, disabled, recoveryDisabled, post, workstationUuid,
       taskHref, onFollowTask, onOrganizeDecided, onOrganizeError }} />
+    {following.length > 0 && <section className="pa-rail-section" aria-label="进行中">
+      <h3>进行中 <span className="pa-count">{following.length}</span></h3>
+      <ul>{following.map(mandate => <MandateRow key={mandate.id} {...{ mandate, focusId, onFocus }} />)}</ul>
+    </section>}
     {ended.length > 0 && <section className="pa-rail-section" aria-label="已结束">
-      <button type="button" className="pa-rail-toggle" aria-expanded={showEnded} onClick={() => setShowEnded(value => !value)}>
-        已结束 <span className="pa-count">{ended.length}</span></button>
-      {showEnded && <ul>{ended.map(m => <li key={m.id} className="pa-rail-item" aria-current={focusId === m.id ? "true" : undefined}>
-        <button type="button" className="pa-rail-row" onClick={() => onFocus(focusId === m.id ? null : m.id)}>
-          <span>{m.title}</span><small>已停止</small>
-        </button>
-        {focusId === m.id && <ul className="pa-detail">
-          {(m.links ?? []).map(link => <li key={link.assignmentId}>
-            {link.taskDeleted ? <span className="muted">原任务已删除</span> :
-              <a href={taskHref(link.taskId, `assignment-${link.assignmentId}`)}
-                onClick={event => onFollowTask(event, link.taskId, false, `assignment-${link.assignmentId}`)}>
-                {link.taskTitle || "查看任务"}</a>}
-          </li>)}
-        </ul>}
-      </li>)}</ul>}
+      <button type="button" className="pa-rail-toggle" aria-expanded={showEnded || endedFocused}
+        onClick={() => {
+          if (endedFocused) onFocus(null);
+          setShowEnded(!(showEnded || endedFocused));
+        }}>已结束 <span className="pa-count">{ended.length}</span></button>
+      {(showEnded || endedFocused) && <ul>{ended.map(mandate => <MandateRow key={mandate.id} {...{ mandate, focusId, onFocus }} />)}</ul>}
     </section>}
   </>;
 }

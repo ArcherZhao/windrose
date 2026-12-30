@@ -1,3 +1,4 @@
+import { MandateRunner, manualTurn, mandateView, control, proposeMandate, verifyAutomatic } from "./pa-mandates.ts";
 import { randomUUID } from "node:crypto";
 import { paTurnBudgetMs, type PaConfig } from "../pa/config.ts";
 import { PaDispatch, type PaHost } from "./pa-dispatch.ts";
@@ -18,6 +19,18 @@ type EventSnapshot = {
 };
 
 export class PersonalAgent extends PaDispatch {
+  readonly runner = new MandateRunner();
+  mandateView(id: string) {
+    return mandateView(this, id);
+  }
+  proposeMandate(inputId: string, args: Row, watch = false) {
+    return proposeMandate(this, inputId, args, watch);
+  }
+  override validateAssignment(assignment: string, action: string) {
+    super.validateAssignment(assignment, action);
+    const m = this.get("SELECT mandateId FROM pa_actions WHERE id=?", action);
+    if (m?.mandateId) verifyAutomatic(this, m.mandateId, assignment);
+  }
   config: PaConfig;
   active = new Map<string, { abort: AbortController; work: Promise<void>; background: boolean }>();
   timer?: NodeJS.Timeout;
@@ -29,6 +42,7 @@ export class PersonalAgent extends PaDispatch {
       digest([host.store.memoryIdentity().workstationUuid, "openai-compatible", config.baseUrl, config.model]),
     );
     this.config = config;
+    if (!this.blocked.length) host.store.onManualTurn = (taskId) => manualTurn(this, taskId);
     if (this.blocked.length) host.log?.warn("请处理未结束的 PA 派发后重启迁移：" + this.blocked.join("、"));
   }
   info() {
@@ -65,6 +79,8 @@ export class PersonalAgent extends PaDispatch {
   async close() {
     this.closed = true;
     clearInterval(this.timer);
+    this.runner.current?.abort.abort();
+    await this.runner.current?.work;
 
     for (const turn of this.active.values()) turn.abort.abort();
     await Promise.allSettled([...this.active.values()].map((x) => x.work));
@@ -77,13 +93,10 @@ export class PersonalAgent extends PaDispatch {
     const info = this.info();
     const deletedPaChecks = this.host.store.deletedPaChecks();
     const mandates: Row[] = info.enabled
-      ? this.all("SELECT * FROM pa_mandates ORDER BY rowid").map((m) => ({
-          ...m,
-          links: this.all("SELECT taskId,assignmentId FROM pa_task_links WHERE mandateId=?", m.id),
-        }))
+      ? this.all("SELECT id FROM pa_mandates ORDER BY rowid").map((m) => this.mandateView(m.id))
       : [];
     const actions = info.enabled
-      ? this.all("SELECT * FROM pa_actions WHERE status<>'obsolete' ORDER BY rowid").map((a) => ({
+      ? this.all("SELECT * FROM pa_actions WHERE mandateId IS NULL AND status<>'obsolete' ORDER BY rowid").map((a) => ({
           ...a,
           payload: JSON.parse(a.payload),
           snapshot: JSON.parse(a.snapshot),
@@ -219,6 +232,7 @@ export class PersonalAgent extends PaDispatch {
     return ref;
   }
   mutate(operation: string, id: string, raw: Row): Row {
+    if (operation === "control") return control(this, id, raw);
     if (operation === "clear-chat") {
       const cleared = this.run(`UPDATE pa_events SET text='',data='{}',error=NULL,status='cleared'
         WHERE mandateId IS NULL AND status NOT IN ('pending','running','cleared')
@@ -243,7 +257,7 @@ export class PersonalAgent extends PaDispatch {
         check(
           this.run(
             `UPDATE pa_events SET status='pending',requests=0,calls=0,retries=0,error=NULL,recipient=?
-          WHERE id=? AND type='input' AND status IN ('failed','cancelled') AND mandateId IS NULL`,
+          WHERE id=? AND type='input' AND status IN ('failed','cancelled') AND (mandateId IS NULL OR mandateId IN (SELECT id FROM pa_mandates WHERE status NOT IN ('completed','stopped')))`,
             this.recipient,
             text(raw.retryId, "retryId", 128),
           ).changes,
@@ -256,7 +270,13 @@ export class PersonalAgent extends PaDispatch {
         data.quoteId = text(raw.quoteId, "quoteId", 128);
         check(this.get("SELECT 1 FROM pa_events WHERE id=? AND text<>''", data.quoteId), "引用已清除");
       }
-      return { inputId: this.event("chat", null, "input", text(raw.text, "消息"), data, "pending") };
+      const mandateId = raw.mandateId ? text(raw.mandateId, "委托", 128) : null;
+      if (mandateId)
+        check(
+          this.get("SELECT 1 FROM pa_mandates WHERE id=? AND status NOT IN ('completed','stopped')", mandateId),
+          "委托已结束",
+        );
+      return { inputId: this.event(mandateId ?? "chat", mandateId, "input", text(raw.text, "消息"), data, "pending") };
     }
     check(operation === "preview" || operation === "decision", "未知操作", 400);
     return this.action(id, raw, operation === "preview");
@@ -282,6 +302,7 @@ export class PersonalAgent extends PaDispatch {
         if (!this.get("SELECT 1 FROM pa_events WHERE lease=? AND status='running' AND expires>?", key, Date.now()))
           turn.abort.abort();
       }
+      this.runner.tick(this);
       if (!this.info().ready || this.active.size) return;
       const event = writeTransaction(this.db, () => this.claim());
       if (!event) return;

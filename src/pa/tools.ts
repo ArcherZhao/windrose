@@ -6,13 +6,32 @@ const page = { cursor: text(1024), limit: { type: "integer", minimum: 1, maximum
 const filters = { projectId: text(), tool: text(), state: text(), from: text(), to: text() };
 
 export type PaMemoryAccess = "read" | "write";
-type Field = { type: string; minLength?: number; maxLength?: number; minimum?: number; maximum?: number; enum?: string[] };
+type Field = {
+  type: string;
+  minLength?: number;
+  maxLength?: number;
+  minimum?: number;
+  maximum?: number;
+  enum?: string[];
+  items?: Field;
+  minItems?: number;
+  maxItems?: number;
+  properties?: Record<string, Field>;
+  required?: string[];
+  additionalProperties?: boolean;
+};
+const object = (properties: Record<string, Field>, required: string[]): Field =>
+  ({ type: "object", properties, required, additionalProperties: false });
+const array = (items: Field, minItems: number, maxItems?: number): Field => ({ type: "array", items, minItems, maxItems });
+const taskTarget = object({ taskId: text(), assignmentId: text() }, ["taskId"]);
+const mandateGoal = { goal: text(8192), criteria: array(text(1024), 1, 10) };
+
 const definitions: Record<string, {
   description: string; properties: Record<string, Field>; required?: string[]; proposal?: boolean;
   /** Needs memory access of at least this level. */
   memory?: PaMemoryAccess;
 }> = {
-  listTargets: { description: "分页列出可派发的目标", properties: page },
+  listTargets: { description: "分页列出可派发的目标。首次不传 cursor，后续仅用返回的 nextCursor", properties: page },
   listTasks: { description: "按最近活动分页列出任务，from 和 to 接受 ISO 时间或工作机本地日期", properties: { ...filters, ...page } },
   taskStats: { description: "统计任务数与派发数。from 和 to 接受 ISO 时间或工作机本地日期", properties: { ...filters, ...page, groupBy: choice(["project", "tool", "state", "date"]) } },
   searchTasks: { description: "搜索任务标题、指令与答复，含归档任务", properties: { ...filters, ...page, query: text() }, required: ["query"] },
@@ -40,14 +59,38 @@ const definitions: Record<string, {
     },
     required: ["kind", "projectId", "tool", "instruction"], proposal: true,
   },
-
+  proposeMandate: {
+    description: "起草长期委托，用户一次确认后才能自动派发或补派。新建任务时 targets 传空数组，已有任务逐个指定要续接的轮次。自动派发默认 3 轮，0 轮只跟进",
+    properties: {
+      ...mandateGoal, projectId: text(), tool: text(), mode: text(), modelId: text(), reasoningEffort: text(),
+      rounds: { type: "integer", minimum: 0, maximum: 10 }, targets: array(taskTarget, 0),
+    },
+    required: ["goal", "criteria", "projectId", "tool", "targets"], proposal: true,
+  },
+  watchTask: {
+    description: "只跟进已有任务，结束后按原指令验收，不自动补派",
+    properties: { ...mandateGoal, targets: array(taskTarget, 1) },
+    required: ["goal", "criteria", "targets"], proposal: true,
+  },
+  decide: {
+    description: "提交委托验收。逐条提交给定的验收条件编号 criterionId。pass 须引用对应轮次答复原文。缺少关键信息时 ask。dispatch 必填 instruction 且可选 taskId。ask 必填 question。done 只传 verdicts 和 next",
+    properties: {
+      verdicts: array(object({
+        criterionId: { type: "integer", minimum: 1, maximum: 10 }, status: choice(["pass", "fail", "missing"]), assignmentId: text(), quote: text(4096),
+      }, ["criterionId", "status"]), 1, 10),
+      next: choice(["done", "dispatch", "ask"]), instruction: text(8192), taskId: text(), question: text(4096),
+    },
+    required: ["verdicts", "next"], proposal: true,
+  },
 };
 
 export function isPaMemoryTool(name: string): boolean {
   return Object.hasOwn(definitions, name) && definitions[name].memory !== undefined;
 }
 
-function available(name: string, access?: PaMemoryAccess): boolean {
+function available(name: string, access?: PaMemoryAccess, evaluation = false): boolean {
+  if (evaluation) return name === "readTurn" || name === "decide";
+  if (name === "decide") return false;
   const { memory } = definitions[name];
   return !memory || memory === access || access === "write";
 }
@@ -56,32 +99,51 @@ export function isPaProposal(name: string): boolean {
   return Object.hasOwn(definitions, name) && definitions[name].proposal === true;
 }
 
-/** Validate raw JSON without the library's optional schema coercions. */
-export function validatePaToolArgs(name: string, args: unknown, access?: PaMemoryAccess): Record<string, unknown> {
-  if (!Object.hasOwn(definitions, name) || !available(name, access)) throw new Error("PA 工具名不在允许列表");
-  const definition = definitions[name];
-  const invalid = () => new Error("PA 工具参数无效");
-  if (!args || typeof args !== "object" || Array.isArray(args)) throw invalid();
-  const record = args as Record<string, unknown>;
-  if (definition.required?.some(key => !Object.hasOwn(record, key))) throw invalid();
-  for (const [key, value] of Object.entries(record)) {
-    if (!Object.hasOwn(definition.properties, key)) throw invalid();
-    const field = definition.properties[key];
-    if (field.type === "string") {
-      if (typeof value !== "string" || !value.trim() || value.length > (field.maxLength ?? 256)
-        || (field.enum && !field.enum.includes(value))) throw invalid();
-    } else if (field.type === "integer") {
-      if (typeof value !== "number" || !Number.isInteger(value) || value < field.minimum! || value > field.maximum!) throw invalid();
-    } else if (field.type === "boolean") {
-      if (typeof value !== "boolean") throw invalid();
-    } else throw invalid();
+function validField(value: unknown, field: Field): boolean {
+  switch (field.type) {
+    case "string":
+      return typeof value === "string" && !!value.trim() && value.isWellFormed() &&
+        value.length <= (field.maxLength ?? 256) && (!field.enum || field.enum.includes(value));
+    case "integer":
+      return typeof value === "number" && Number.isInteger(value) && value >= field.minimum! && value <= field.maximum!;
+    case "boolean": return typeof value === "boolean";
+    case "array":
+      return Array.isArray(value) && value.length >= field.minItems! && (field.maxItems === undefined || value.length <= field.maxItems) &&
+        value.every(item => validField(item, field.items!));
+    case "object": {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+      return !field.required?.some(key => !Object.hasOwn(value, key)) && Object.entries(value).every(([key, item]) =>
+        Object.hasOwn(field.properties!, key) && validField(item, field.properties![key]));
+    }
+    default: return false;
   }
-  return record;
+}
+
+function omitEmptyDecisionFields(value: unknown, fields: string[]): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).filter(([key, item]) =>
+    !fields.includes(key) || (item !== null && !(typeof item === "string" && !item.trim()))));
+}
+
+/** Validate raw JSON without the library's optional schema coercions. */
+export function validatePaToolArgs(name: string, args: unknown, access?: PaMemoryAccess, evaluation = false): Record<string, unknown> {
+  if (!Object.hasOwn(definitions, name) || !available(name, access, evaluation)) throw new Error("PA 工具名不在允许列表");
+  const { properties, required } = definitions[name];
+  if (name === "decide") {
+    // Providers may encode omitted optional text fields as null or empty strings.
+    args = omitEmptyDecisionFields(args, ["instruction", "taskId", "question"]);
+    const decision = args as Record<string, unknown> | null;
+    if (Array.isArray(decision?.verdicts)) {
+      args = { ...decision, verdicts: decision.verdicts.map(item => omitEmptyDecisionFields(item, ["assignmentId", "quote"])) };
+    }
+  }
+  if (!validField(args, object(properties, required ?? []))) throw new Error("PA 工具参数无效");
+  return args as Record<string, unknown>;
 }
 
 /** The declared tools for one model request. */
-export function makePaTools(access?: PaMemoryAccess): Tool[] {
-  return Object.entries(definitions).filter(([name]) => available(name, access)).map(([name, definition]) => ({
+export function makePaTools(access?: PaMemoryAccess, evaluation = false): Tool[] {
+  return Object.entries(definitions).filter(([name]) => available(name, access, evaluation)).map(([name, definition]) => ({
     name,
     description: definition.description,
     parameters: {

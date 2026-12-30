@@ -81,7 +81,7 @@ async function pumpHistorySearch({ active, desired, dialog, historyQueue, workst
   }
 }
 
-export function TaskHistory({ open, onClose, request, localRelay, title, projects, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid, onPickTask, initialQuery = "" }) {
+export function TaskHistory({ open, onClose, request, localRelay, title, projects, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid, onPickTask, initialQuery = "", initialProjectId }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const list = useRef(null);
@@ -89,7 +89,7 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
   const active = useRef(null);
   const desired = useRef(null);
   const [keyword, setKeyword] = useState(initialQuery);
-  const [criteria, setCriteria] = useState(() => ({ ...initialSearch, query: initialQuery }));
+  const [criteria, setCriteria] = useState(() => ({ ...initialSearch, query: initialQuery, projectId: initialProjectId }));
   const [days, setDays] = useState("");
   const [cursors, setCursors] = useState([undefined]);
   const [view, setView] = useState({ status: "initial" });

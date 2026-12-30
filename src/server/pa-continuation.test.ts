@@ -338,3 +338,21 @@ for (const elsewhere of [false, true]) {
     });
   }
 }
+
+test("恢复时已撤销且未写出的补派不阻断同会话后续续接",async t=>{
+  const f=fixture(t);
+  const {mandate,taskId,assignmentId}=await f.newRoot();
+  const old=f.confirm(f.continueDraft(mandate,taskId,assignmentId));
+  const claim=f.store.claim(true,(id,action)=>f.pa.validateAssignment(id,action))!;
+  assert.equal(claim.assignmentId,old.assignmentId);
+  f.store.recordExecutionCheckpoint(claim.assignmentId,{executionToken:"pa-test-abandoned"});
+  f.pa.run("UPDATE pa_actions SET status='obsolete' WHERE assignmentId=?",claim.assignmentId);
+  f.reopen();
+  f.store.recover();
+  const oldExecution=f.store.checkedExecutions(claim.assignmentId)[0];
+  if(oldExecution)f.store.finishRecoveredExecution(oldExecution);
+  assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?",claim.assignmentId)?.state,"interrupted");
+  const next=f.confirm(f.continueDraft(mandate,taskId,assignmentId));
+  await f.run();
+  assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?",next.assignmentId)?.state,"succeeded");
+});
