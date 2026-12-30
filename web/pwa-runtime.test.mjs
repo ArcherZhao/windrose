@@ -131,17 +131,3 @@ test("install icons are PNG assets of the advertised dimensions", async () => {
     assert.equal(bytes.readUInt32BE(20), size);
   }
 });
-
-test("an older browser can retire the Worker without notifications support", async () => {
-  const script = await readFile(new URL("./public/pwa/retire-worker.mjs", import.meta.url), "utf8");
-  let handler;
-  let retired = false;
-  runInNewContext(script, { self: {
-    addEventListener(type, callback) { if (type === "activate") handler = callback; },
-    registration: { async unregister() { retired = true; } },
-  } });
-  let result;
-  handler({ waitUntil(promise) { result = promise; } });
-  await result;
-  assert.equal(retired, true);
-});

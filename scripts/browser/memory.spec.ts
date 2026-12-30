@@ -5,6 +5,14 @@ import { expect, type Dialog } from "@playwright/test";
 import { projectId, test } from "./fixtures.ts";
 import { chooseSessionMode, input, isBoundRequest, openPendingNotice, send, sessionToolbar } from "./helpers.ts";
 
+const memoryDisabled = { error: "工作机未启用上下文编译", errorCode: "MEMORY_DISABLED" };
+
+/** The bootstrap of the same workstation after a restart with memory disabled. */
+function withoutMemory(bootstrap) {
+  const { contextCompiler, memoryWrites, ...capabilities } = bootstrap.capabilities;
+  return { ...bootstrap, capabilities };
+}
+
 test.use({ workstationMode: "memory" });
 
 test("收起透视只接收上下文统计，展开后仍提供待确认的完整原文", async ({ page, workstation }) => {
@@ -62,17 +70,12 @@ test("导入 CRLF 交接草稿后仍可确认并发送预览原文", async ({ pa
 test.describe("记忆关闭的工作机仍绑定普通派发", () => {
   test.use({ workstationMode: "default" });
 
-  test("同一旧机重试普通派发沿用原键，迟到的原请求只执行一次", async ({ page, request, workstation }) => {
+  test("重试普通派发沿用原键，迟到的原请求只执行一次", async ({ page, request, workstation }) => {
     const { origin } = workstation;
     let original: { key: string; input: unknown; mediaType: string } | undefined;
     let allowLateRequest = false;
     let receiptReads = 0;
     const retries: string[] = [];
-    await page.route("**/api/bootstrap", async route => {
-      const response = await route.fetch();
-      const { workstationUuid, ...oldBootstrap } = await response.json();
-      await route.fulfill({ response, json: oldBootstrap });
-    });
     await page.route("**/api/tasks", route => {
       if (route.request().method() !== "POST") return route.continue();
       const key = route.request().headers()["idempotency-key"];
@@ -96,7 +99,7 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
       await route.fulfill({ response: receipt });
     });
 
-    const instruction = "同一旧机只执行一次";
+    const instruction = "同一请求只执行一次";
     await page.goto(`${origin}/?new`);
     await input(page).fill(instruction);
     await send(page).click();
@@ -113,58 +116,6 @@ test.describe("记忆关闭的工作机仍绑定普通派发", () => {
     // A bootstrap read still being forwarded must not outlive the server.
     await page.unrouteAll({ behavior: "ignoreErrors" });
   });
-
-  for (const existingRecord of [false, true]) {
-    test(`旧机断线后切到新机，${existingRecord ? "已有缺字段" : "新保存"}请求只核对回执`, async ({ page, workstation }) => {
-      let newWorkstation = false;
-      let requestKey = "";
-      let newSubmissions = 0;
-      await page.route("**/api/bootstrap", async route => {
-        if (newWorkstation) return route.continue();
-        const response = await route.fetch();
-        const { workstationUuid, ...oldBootstrap } = await response.json();
-        await route.fulfill({ response, json: oldBootstrap });
-      });
-      await page.route("**/api/tasks", route => {
-        if (route.request().method() !== "POST") return route.continue();
-        if (newWorkstation) {
-          newSubmissions++;
-          return route.continue();
-        }
-        requestKey = route.request().headers()["idempotency-key"];
-        return route.abort("connectionreset");
-      });
-
-      await page.goto(`${workstation.origin}/?new`);
-      await input(page).fill("原指令只面向旧工作机");
-      await send(page).click();
-      const pending = page.getByRole("region", { name: "待核对提交" });
-      await expect(pending).toBeVisible();
-      const originalIdentity = await page.evaluate(({ requestKey, existingRecord }) => {
-        const key = `windrose.pending.${requestKey}`;
-        const command = JSON.parse(localStorage.getItem(key)!);
-        const identity = command.workstationUuid;
-        if (existingRecord) {
-          delete command.workstationUuid;
-          localStorage.setItem(key, JSON.stringify(command));
-        }
-        return identity;
-      }, { requestKey, existingRecord });
-
-      newWorkstation = true;
-      const lookup = page.waitForResponse(response => new URL(response.url()).pathname.endsWith(`/api/commands/${requestKey}`));
-      await page.reload();
-      expect((await lookup).status()).toBe(404);
-      const recovery = await openPendingNotice(page, "待恢复派发");
-      await expect(recovery).toBeVisible();
-      expect(newSubmissions).toBe(0);
-      expect(workstation.executions).toBe(0);
-      if (!existingRecord) expect(originalIdentity).toBeNull();
-      page.once("dialog", dialog => dialog.accept());
-      await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-      await expect(input(page)).toHaveText("原指令只面向旧工作机");
-    });
-  }
 
   test("正文提交和原回执核对使用同一个 UUID", async ({ page, request, workstation }) => {
     const { origin } = workstation;
@@ -266,18 +217,17 @@ test("确认原文后绑定预览摘要，外部修改提示重确认，交付�
 });
 
 for (const received of [false, true]) {
-  test(`工作机降级后只查询原回执，${received ? "恢复已受理派发" : "保留未入库草稿"}`, async ({ page, workstation }) => {
+  test(`工作机关闭记忆后只查询原回执，${received ? "恢复已受理派发" : "保留未入库草稿"}`, async ({ page, workstation }) => {
     const { origin } = workstation;
-    let downgrade = false;
+    let memoryOff = false;
     let contextPosts = 0;
-    let legacyPosts = 0;
+    let plainPosts = 0;
     let receiptReads = 0;
     let key = "";
     await page.route("**/api/bootstrap", async route => {
-      if (!downgrade) return route.continue();
+      if (!memoryOff) return route.continue();
       const response = await route.fetch();
-      const { capabilities, workstationUuid, memory, ...data } = await response.json();
-      await route.fulfill({ response, json: data });
+      await route.fulfill({ response, json: withoutMemory(await response.json()) });
     });
     await page.route("**/api/tasks/context", async route => {
       key = route.request().headers()["idempotency-key"];
@@ -286,15 +236,15 @@ for (const received of [false, true]) {
       await route.abort("connectionreset");
     });
     await page.route("**/api/tasks", route => {
-      if (route.request().method() === "POST") legacyPosts++;
+      if (route.request().method() === "POST") plainPosts++;
       return route.continue();
     });
     await page.route("**/api/commands/*", route => {
-      if (!downgrade) return route.fulfill({ status: 503 });
+      if (!memoryOff) return route.fulfill({ status: 503 });
       if (route.request().url().endsWith(key)) receiptReads++;
       return route.continue();
     });
-    const instruction = received ? "原上下文已执行" : "工作机降级仍保留原草稿";
+    const instruction = received ? "原上下文已执行" : "关闭记忆仍保留原草稿";
     await page.goto(`${origin}/?new`);
     await input(page).fill(instruction);
     const initialLookup = page.waitForResponse(response => response.url().endsWith(`/api/commands/${key}`) &&
@@ -303,7 +253,7 @@ for (const received of [false, true]) {
     await initialLookup;
     const pending = await openPendingNotice(page, "待核对提交");
     await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
-    downgrade = true;
+    memoryOff = true;
     await page.reload();
     if (received) {
       await page.getByRole("link", { name: "查看已受理任务" }).click();
@@ -312,7 +262,7 @@ for (const received of [false, true]) {
       await expect.poll(() => workstation.executions).toBe(1);
     } else {
       const recovery = await openPendingNotice(page, "待恢复派发");
-      await expect(recovery).toContainText("工作机已降级且原请求未入库");
+      await expect(recovery).toContainText("工作机已关闭记忆且原请求未入库");
       await expect.poll(() => workstation.executions).toBe(0);
       page.once("dialog", dialog => dialog.accept());
       await recovery.getByRole("button", { name: "取回派发草稿" }).click();
@@ -321,17 +271,17 @@ for (const received of [false, true]) {
     }
     expect(receiptReads).toBe(1);
     expect(contextPosts).toBe(1);
-    expect(legacyPosts).toBe(0);
+    expect(plainPosts).toBe(0);
     await page.unrouteAll({ behavior: "wait" });
   });
 }
 
-test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定目标工作机", async ({ page, request, workstation }) => {
+test("上下文入口返回记忆未启用时保留草稿，用户明确恢复后仍绑定目标工作机", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const bootstrap = await (await request.get(`${origin}/api/bootstrap`)).json();
   const { workstationUuid } = bootstrap;
   let targetUuid = workstationUuid;
-  let legacyPosts = 0;
+  let plainPosts = 0;
   let receiptReads = 0;
   await page.route("**/api/bootstrap", route => targetUuid === workstationUuid
     ? route.continue()
@@ -342,22 +292,22 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
     delete headers["x-windrose-expected-workstation"];
     return route.fulfill({ response: await route.fetch({ headers }) });
   });
-  await page.route("**/api/tasks/context", route => route.fulfill({ status: 404, json: { error: "Route not found" } }));
+  await page.route("**/api/tasks/context", route => route.fulfill({ status: 404, json: memoryDisabled }));
   await page.route("**/api/commands/*", route => {
     receiptReads++;
     return route.continue();
   });
   await page.route("**/api/tasks", route => {
-    if (route.request().method() === "POST") legacyPosts++;
+    if (route.request().method() === "POST") plainPosts++;
     return route.continue();
   });
   await page.goto(`${origin}/?new`);
   await input(page).fill("明确切换为普通派发");
   await send(page).click();
   const recovery = await openPendingNotice(page, "待恢复派发");
-  await expect(recovery).toContainText("工作机已降级且原请求未入库");
+  await expect(recovery).toContainText("工作机已关闭记忆且原请求未入库");
   expect(receiptReads).toBe(1);
-  expect(legacyPosts).toBe(0);
+  expect(plainPosts).toBe(0);
   page.once("dialog", dialog => dialog.accept());
   await recovery.getByRole("button", { name: "取回派发草稿" }).click();
   await expect(input(page)).toHaveText("明确切换为普通派发");
@@ -367,7 +317,7 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
   const consent = page.getByRole("button", { name: "确认不带上下文" });
   await expect(consent).toBeVisible();
   await send(page).click();
-  expect(legacyPosts).toBe(0);
+  expect(plainPosts).toBe(0);
   targetUuid = workstationUuid;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(consent).toHaveCount(0);
@@ -376,7 +326,7 @@ test("版本化入口返回 404 时保留草稿，用户明确恢复后仍绑定
   const response = await accepted;
   expect(response.request().postDataJSON()).not.toHaveProperty("context");
   expect(response.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
-  expect(legacyPosts).toBe(1);
+  expect(plainPosts).toBe(1);
   await page.unrouteAll({ behavior: "wait" });
 });
 
@@ -517,21 +467,20 @@ test("整编模型配置错误时提示暂停，刷新后恢复手动触发", as
 });
 
 for (const confirmed of [true, false]) {
-  test(`${confirmed ? "预览确认" : "未确认的记忆开关"}后首次发送前降级，保留原草稿并要求明确同意普通派发`, async ({ page, workstation }) => {
+  test(`${confirmed ? "预览确认" : "未确认的记忆开关"}后首次发送前工作机关闭记忆，保留原草稿并要求明确同意普通派发`, async ({ page, workstation }) => {
     const { origin } = workstation;
-    let downgrade = false;
-    let legacyPosts = 0;
+    let memoryOff = false;
+    let plainPosts = 0;
     await page.route("**/api/bootstrap", async route => {
-      if (!downgrade) return route.continue();
+      if (!memoryOff) return route.continue();
       const response = await route.fetch();
-      const { capabilities, workstationUuid, memory, ...data } = await response.json();
-      await route.fulfill({ response, json: data });
+      await route.fulfill({ response, json: withoutMemory(await response.json()) });
     });
     await page.route("**/api/tasks", route => {
-      if (route.request().method() === "POST") legacyPosts++;
+      if (route.request().method() === "POST") plainPosts++;
       return route.continue();
     });
-    const instruction = "确认后降级，保留本次指令";
+    const instruction = "确认后关闭记忆，保留本次指令";
     await page.goto(`${origin}/?new`);
     await input(page).fill(instruction);
     const capsule = page.getByRole("button", { name: "打开上下文透视" });
@@ -542,25 +491,24 @@ for (const confirmed of [true, false]) {
       await inspector.getByRole("checkbox", { name: "本次装配记忆" }).uncheck();
       await inspector.getByRole("button", { name: "关闭透视" }).click();
     }
-    downgrade = true;
+    memoryOff = true;
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
     await expect(capsule).toHaveCount(0);
     await send(page).click();
     await expect(input(page)).toHaveText(instruction);
-    expect(legacyPosts).toBe(0);
+    expect(plainPosts).toBe(0);
     await page.getByRole("button", { name: "确认不带上下文" }).click();
-    const accepted = page.waitForResponse(response => response.url() === `${origin}/api/tasks` && response.status() === 201);
+    const accepted = page.waitForResponse(response => isBoundRequest(response.url(), "/api/tasks") && response.status() === 201);
     await send(page).click();
     const response = await accepted;
     expect(response.request().postDataJSON()).not.toHaveProperty("context");
-    expect(response.request().headers()["x-windrose-expected-workstation"]).toBeUndefined();
-    expect(legacyPosts).toBe(1);
+    expect(plainPosts).toBe(1);
     await expect(page.locator(".assignment")).toContainText("测试结果 1");
     await page.unrouteAll({ behavior: "wait" });
   });
 }
 
-test("恢复另一标签页的已保存草稿时，降级仍须同意普通派发", async ({ page, request, workstation }) => {
+test("恢复另一标签页的已保存草稿时，关闭记忆后仍须同意普通派发", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const instruction = "另存并确认带上下文的指令";
   await page.goto(`${origin}/?new`);
@@ -570,7 +518,8 @@ test("恢复另一标签页的已保存草稿时，降级仍须同意普通派�
   await input(page).fill(instruction);
   await page.getByRole("button", { name: "打开上下文透视" }).click();
   await page.getByRole("button", { name: "确认本次上下文" }).click();
-  const { capabilities, workstationUuid, memory, ...legacyBootstrap } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const disabledBootstrap = withoutMemory(await (await request.get(`${origin}/api/bootstrap`)).json());
+  const { workstationUuid } = disabledBootstrap;
   await expect.poll(() => page.evaluate(async projectId => new Promise(resolve => {
     const request = indexedDB.open("windrose-text-drafts", 1);
     request.onsuccess = () => {
@@ -581,10 +530,10 @@ test("恢复另一标签页的已保存草稿时，降级仍须同意普通派�
   }), projectId)).toEqual({ workstationUuid });
 
   const next = await page.context().newPage();
-  let legacyPosts = 0;
-  await next.route("**/api/bootstrap", route => route.fulfill({ json: legacyBootstrap }));
+  let plainPosts = 0;
+  await next.route("**/api/bootstrap", route => route.fulfill({ json: disabledBootstrap }));
   await next.route("**/api/tasks", route => {
-    if (route.request().method() === "POST") legacyPosts++;
+    if (route.request().method() === "POST") plainPosts++;
     return route.continue();
   });
   try {
@@ -596,7 +545,7 @@ test("恢复另一标签页的已保存草稿时，降级仍须同意普通派�
     await expect(input(next)).toHaveText(instruction);
     await expect(next.getByRole("button", { name: "确认不带上下文" })).toBeVisible();
     await send(next).click();
-    expect(legacyPosts).toBe(0);
+    expect(plainPosts).toBe(0);
   } finally {
     await next.close();
   }
@@ -607,18 +556,18 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
   ["保留派发设置", false, true],
 ] as const) {
   const scenario = changeSessionMode ? "待取回时显式切换会话方式" : reloadBeforeRecovery ? "刷新后取回" : "直接取回";
-  test(`旧机降级的自动上下文草稿再次确认才发送（${preference}，${scenario}）`, async ({ page, request, workstation }) => {
+  test(`工作机关闭记忆后的自动上下文草稿再次确认才发送（${preference}，${scenario}）`, async ({ page, request, workstation }) => {
     const { origin } = workstation;
-    const { capabilities, workstationUuid, memory, ...legacyBootstrap } = await (await request.get(`${origin}/api/bootstrap`)).json();
-    let downgraded = false;
+    const disabledBootstrap = withoutMemory(await (await request.get(`${origin}/api/bootstrap`)).json());
+    let memoryOff = false;
     let originalKey: string | undefined;
-    const instruction = "自动上下文派发遇到真正旧工作机";
-    await page.route("**/api/bootstrap", route => downgraded
-      ? route.fulfill({ json: legacyBootstrap }) : route.continue());
+    const instruction = "自动上下文派发遇到工作机关闭记忆";
+    await page.route("**/api/bootstrap", route => memoryOff
+      ? route.fulfill({ json: disabledBootstrap }) : route.continue());
     await page.route(url => isBoundRequest(url.href, "/api/tasks/context"), route => {
       originalKey = route.request().headers()["idempotency-key"];
-      downgraded = true;
-      return route.fulfill({ status: 404, json: { error: "Route not found" } });
+      memoryOff = true;
+      return route.fulfill({ status: 404, json: memoryDisabled });
     });
     await page.goto(`${origin}/?new`);
     await page.getByRole("button", { name: "派发选项" }).click();
@@ -653,7 +602,7 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
     }
     async function recoverOriginal() {
       const recovery = await openPendingNotice(page, "待恢复派发");
-      await expect(recovery).toContainText("工作机已降级且原请求未入库");
+      await expect(recovery).toContainText("工作机已关闭记忆且原请求未入库");
       const accept = (dialog: Dialog) => dialog.accept();
       page.on("dialog", accept);
       try {
@@ -667,8 +616,8 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
     const next = await page.context().newPage();
     const ordinaryKeys: string[] = [];
     try {
-      await next.route("**/api/bootstrap", route => route.fulfill({ json: legacyBootstrap }));
-      await next.route(url => url.pathname === "/api/tasks", route => {
+      await next.route("**/api/bootstrap", route => route.fulfill({ json: disabledBootstrap }));
+      await next.route(url => isBoundRequest(url.href, "/api/tasks"), route => {
         if (route.request().method() === "POST") ordinaryKeys.push(route.request().headers()["idempotency-key"]);
         return route.continue();
       });
@@ -693,7 +642,7 @@ for (const [preference, reloadBeforeRecovery, changeSessionMode] of [
       await send(next).click();
       expect(ordinaryKeys).toEqual([]);
       await consent.click();
-      const accepted = next.waitForResponse(response => response.url() === `${origin}/api/tasks` && response.status() === 201);
+      const accepted = next.waitForResponse(response => isBoundRequest(response.url(), "/api/tasks") && response.status() === 201);
       await send(next).click();
       const sent = (await accepted).request();
       expect(sent.postDataJSON()).not.toHaveProperty("context");
@@ -752,17 +701,21 @@ for (const kind of ["记忆编辑", "上下文派发"]) {
   });
 }
 
-test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原身份", async ({ page, workstation }) => {
+test("不带上下文的同意绑定当时 UUID，错机及重试也保留原身份", async ({ page, workstation }) => {
   const { origin } = workstation;
   const priorWorkstation = randomUUID();
-  let downgraded = false;
+  let memoryOff = false;
   let posts = 0;
   let receiptLookups = 0;
   await page.route("**/api/bootstrap", async route => {
-    if (!downgraded) return route.continue();
+    if (!memoryOff) return route.continue();
     const response = await route.fetch();
-    const { capabilities, ...payload } = await response.json();
-    await route.fulfill({ response, json: { ...payload, workstationUuid: priorWorkstation } });
+    await route.fulfill({ response, json: { ...withoutMemory(await response.json()), workstationUuid: priorWorkstation } });
+  });
+  await page.route("**/api/composer-defaults?*", async route => {
+    const headers = route.request().headers();
+    delete headers["x-windrose-expected-workstation"];
+    await route.fulfill({ response: await route.fetch({ headers }) });
   });
   await page.route("**/api/tasks", route => {
     if (route.request().method() !== "POST") return route.continue();
@@ -772,11 +725,11 @@ test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原
   await page.route("**/api/commands/*", route => ++receiptLookups === 1
     ? route.fulfill({ status: 503 }) : route.continue());
   await page.goto(`${origin}/?new`);
-  const instruction = "仍已绑定降级时的工作机";
+  const instruction = "仍已绑定同意时的工作机";
   await input(page).fill(instruction);
   await page.getByRole("button", { name: "打开上下文透视" }).click();
   await page.getByRole("button", { name: "确认本次上下文" }).click();
-  downgraded = true;
+  memoryOff = true;
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await page.getByRole("button", { name: "确认不带上下文" }).click();
   const first = page.waitForRequest(request => isBoundRequest(request.url(), "/api/tasks") && request.method() === "POST");
@@ -796,84 +749,6 @@ test("普通派发的降级同意绑定当时 UUID，错机及重试也保留原
   expect(workstation.executions).toBe(0);
   await page.unrouteAll({ behavior: "wait" });
 });
-
-for (const withScreenshot of [true, false]) {
-  test(`已知工作机切换到旧服务，${withScreenshot ? "截图" : "普通降级"}请求不触达旧写入口`, async ({ page, request, workstation }) => {
-    const { origin } = workstation;
-    const data = await (await request.get(`${origin}/api/bootstrap`)).json();
-    const { capabilities, memory, workstationUuid, ...legacyBootstrap } = data;
-    let oldTarget = false;
-    let contextUnavailable = false;
-    let boundKey: string | undefined;
-    const legacyWrites: string[] = [];
-    const transmittedPaths: string[] = [];
-    await page.route("**/api/bootstrap", route => {
-      if (oldTarget) return route.fulfill({ json: legacyBootstrap });
-      return contextUnavailable ? route.fulfill({ json: { ...legacyBootstrap, workstationUuid } }) : route.continue();
-    });
-    const nativeImagePath = `/api/projects/${projectId}/input-images`;
-    await page.route(url => url.pathname.startsWith("/api/workstations/"), route => {
-      if (!oldTarget) return route.continue();
-      const path = new URL(route.request().url()).pathname;
-      if (route.request().method() === "POST") {
-        transmittedPaths.push(path);
-        boundKey = route.request().headers()["idempotency-key"];
-      }
-      // The old workbench's JSON-only preflight rejects an unknown binary path before route lookup.
-      const status = path.endsWith(nativeImagePath) ? 415 : 404;
-      return route.fulfill({ status, json: { error: status === 415 ? "需要 application/json 请求" : "Route not found" } });
-    });
-    await page.route(url => ["/api/tasks", nativeImagePath].includes(url.pathname), route => {
-      if (oldTarget && route.request().method() === "POST") {
-        legacyWrites.push(new URL(route.request().url()).pathname);
-        return route.fulfill({ status: 201, json: { taskId: "wrong-target", imageId: "wrong-target" } });
-      }
-      return route.continue();
-    });
-    await page.goto(`${origin}/?new`);
-    const instruction = "仅发送给确认的工作机";
-    await input(page).fill(instruction);
-    if (withScreenshot) {
-      await page.locator('input[type="file"]').setInputFiles({ name: "private.png", mimeType: "image/png",
-        buffer: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=", "base64") });
-    } else {
-      await page.getByRole("button", { name: "打开上下文透视" }).click();
-      await page.getByRole("button", { name: "确认本次上下文" }).click();
-      contextUnavailable = true;
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      await page.getByRole("button", { name: "确认不带上下文" }).click();
-    }
-    oldTarget = true;
-    await send(page).click();
-    if (withScreenshot) {
-      await expect(page.getByText(/截图上传失败/)).toBeVisible();
-      await expect(page.getByRole("button", { name: "确认不带上下文" })).toBeVisible();
-    } else {
-      const recovery = await openPendingNotice(page, "待恢复派发");
-      await expect(recovery).toContainText("工作机已降级且原请求未入库");
-      const refreshed = page.waitForResponse(response => response.url() === `${origin}/api/bootstrap`);
-      await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      expect((await (await refreshed).json()).workstationUuid).toBeUndefined();
-      page.once("dialog", dialog => dialog.accept());
-      await recovery.getByRole("button", { name: "取回派发草稿" }).click();
-      await expect(page.getByRole("button", { name: "确认不带上下文" })).toBeVisible();
-    }
-    await expect(input(page)).toHaveText(instruction);
-    expect(transmittedPaths).toEqual([`/api/workstations/${workstationUuid}${withScreenshot ? nativeImagePath : "/api/tasks"}`]);
-    expect(legacyWrites).toEqual([]);
-    expect(workstation.executions).toBe(0);
-    if (!withScreenshot) {
-      expect(boundKey).toBeTruthy();
-      await page.getByRole("button", { name: "确认不带上下文" }).click();
-      const ordinary = page.waitForRequest(value => value.url() === `${origin}/api/tasks` && value.method() === "POST");
-      await send(page).click();
-      const submitted = await ordinary;
-      expect(submitted.headers()["idempotency-key"]).not.toBe(boundKey);
-      expect(submitted.headers()["x-windrose-expected-workstation"]).toBeUndefined();
-    }
-    await page.unrouteAll({ behavior: "wait" });
-  });
-}
 
 test("恢复草稿时丢弃上一草稿的上下文覆盖，并重新预览所选草稿", async ({ page, workstation }) => {
   const { origin } = workstation;

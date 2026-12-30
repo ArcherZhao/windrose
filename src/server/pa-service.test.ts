@@ -161,24 +161,17 @@ test("输入恢复沿用截止时间和已扣预算，修订先作废旧提案",
   assert.equal(current.requests, 1);
 });
 
-test("降级检查拦截已撤权的排队任务，放行普通队列，识别损坏的关联", async (t) => {
+test("已撤权的排队任务不启动，普通队列照常放行", (t) => {
   const { pa, draft, store } = setup(t);
-  const { paDowngradeBlockers } = await import("../../scripts/check-pa-downgrade.ts");
   const a = draft();
   const id = String(a.confirm().body.assignmentId);
   store.createTask("one", "codex", "普通任务");
   pa.command("revoke", a.grantId, { version: 1, recipient: pa.recipient, requestId: randomUUID() });
-  assert.deepEqual(
-    paDowngradeBlockers(pa.db).map((x) => x.assignmentId),
-    [id],
-  );
   assert.equal(
     store.claim(false, (assignment, action) => pa.validateAssignment(assignment, action))?.instruction,
     "普通任务",
   );
-  assert.equal(paDowngradeBlockers(pa.db).length, 0);
-  pa.run("DELETE FROM pa_task_links");
-  assert.equal(paDowngradeBlockers(pa.db).length, 1);
+  assert.notEqual(pa.all("SELECT state FROM assignments WHERE id=?", id)[0].state, "starting");
 });
 
 test("连续插话只允许最新输入做决定，未处理的补充仍保留", (t) => {

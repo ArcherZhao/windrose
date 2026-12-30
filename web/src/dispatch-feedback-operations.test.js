@@ -283,7 +283,7 @@ test("子工作未知取消和父会话通知以同代权威终态核销，忽�
   const cancelKey = store.operationKey(cancel);
   const notifyKey = store.operationKey(notify);
   store.updateOperation(cancelKey, cancel, () => ({ attempt: "cancel-key", phase: "unknown" }));
-  store.updateOperation(notifyKey, notify, () => ({ attempt: "notify-key", outcome: "unknown" }));
+  store.updateOperation(notifyKey, notify, () => ({ attempt: "notify-key", notificationFingerprint: "current", outcome: "unknown" }));
   snapshot.set(assignmentId, { ...feedback, subagents: [{ ...feedback.subagents[0], state: "unknown" }] });
   store.reconcileOperations(snapshot);
   assert.equal(store.getOperations().size, 2);
@@ -295,7 +295,7 @@ test("子工作未知取消和父会话通知以同代权威终态核销，忽�
   assert.equal(store.getOperations().has(cancelKey), false);
   assert.equal(store.getOperations().has(notifyKey), true);
   snapshot.set(assignmentId, { ...feedback, revision: 3, approvals: [], approvalPending: undefined, elicitations: [], subagents:
-    [{ ...feedback.subagents[0], state: "idle", stopReason: "cancelled", parentNotification: "injected" }] });
+    [{ ...feedback.subagents[0], state: "idle", stopReason: "cancelled", parentNotification: "injected", parentNotificationFingerprint: "current" }] });
   store.reconcileOperations(snapshot);
   assert.equal(store.getOperations().size, 0);
   assert.equal(store.updateOperation(cancelKey, cancel, () => ({ phase: "unknown" }), "cancel-key"), false);
@@ -314,7 +314,7 @@ test("通知未知仅由同代本次标记的确定未注入结果结算，旧�
   };
   store.updateOperation(key, notification, () => ({
     attempt: "retry-uuid", notificationFingerprint: "current-fingerprint", revision: 1,
-    previousNotification: "failed", outcome: "unknown",
+    outcome: "unknown",
   }));
   publish({ parentNotificationFingerprint: "old-fingerprint", parentNotification: "failed" }, 2);
   assert.equal(store.getOperations().has(key), true);
@@ -329,34 +329,6 @@ test("通知未知仅由同代本次标记的确定未注入结果结算，旧�
   assert.equal(store.operationAllowed(notification), true);
   assert.equal(store.updateOperation(key, notification, () => ({ outcome: "unknown" }), "retry-uuid"), false);
   assert.ok(!pendingTaskActions(snapshot, taskId, scope.assignments, store.getOperations()).some(action => action.originalKind === "notify"));
-});
-
-test("旧投影首次通知从无记录变为新鲜确定失败可重试，旧结果不解除未知", () => {
-  const { store, feedback, snapshot } = fixture();
-  const notification = { taskId, assignmentId, kind: "notify", childKey: "child", generation: 3 };
-  const key = store.operationKey(notification);
-  const child = { ...feedback.subagents[0], state: "idle", stopReason: "cancelled", canNotifyParent: true };
-  store.updateOperation(key, notification, () => ({
-    attempt: "first", revision: 1, previousNotification: null, outcome: "unknown",
-  }));
-  snapshot.set(assignmentId, { ...feedback, revision: 1, subagents: [{ ...child, parentNotification: "failed" }] });
-  store.reconcileOperations(snapshot);
-  assert.equal(store.getOperations().has(key), true);
-  snapshot.set(assignmentId, { ...feedback, revision: 2, subagents: [{ ...child, parentNotification: "failed", canNotifyParent: false }] });
-  store.reconcileOperations(snapshot);
-  assert.equal(store.getOperations().has(key), true);
-  snapshot.set(assignmentId, { ...feedback, revision: 3, subagents: [{ ...child, parentNotification: "failed" }] });
-  store.reconcileOperations(snapshot);
-  assert.equal(store.getOperations().has(key), false);
-  store.updateOperation(key, notification, () => ({
-    attempt: "retry", revision: 3, previousNotification: "failed", outcome: "unknown",
-  }));
-  snapshot.set(assignmentId, { ...feedback, revision: 4, subagents: [{ ...child, parentNotification: "unavailable" }] });
-  store.reconcileOperations(snapshot);
-  assert.equal(store.getOperations().has(key), true);
-  snapshot.set(assignmentId, { ...feedback, revision: 5, subagents: [{ ...child, generation: 4, parentNotification: "failed" }] });
-  store.reconcileOperations(snapshot);
-  assert.equal(store.getOperations().has(key), false);
 });
 
 test("补读归档子项只结算原任务、同代和原通知尝试", () => {

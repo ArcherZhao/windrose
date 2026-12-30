@@ -11,11 +11,9 @@ test("全部上下文入口保留原派发模式，重放绑定能力和身份",
     assert.equal(isContextCommand(command), true);
     assert.equal(dispatchPath(command), path);
     assert.equal(contextReplay(command, supported), "original");
-    assert.equal(contextReplay(command, {}), "receipt-only");
-    assert.equal(contextReplay(command, { ...supported, workstationUuid: undefined }), "receipt-only");
+    assert.equal(contextReplay(command, { workstationUuid: "same" }), "receipt-only");
     assert.equal(contextReplay(command, { ...supported, workstationUuid: "different" }), "identity-changed");
-    assert.equal(contextReplay({ path: command.path }, supported), "receipt-only");
-    assert.equal(contextReplay({ path }, {}), "original");
+    assert.equal(contextReplay({ ...command, path }, { workstationUuid: "same" }), "original");
   }
 });
 

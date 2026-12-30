@@ -364,16 +364,11 @@ touchReviewTest("手机触屏下审稿裁决占满整行，按钮不低于 38px"
   for (const height of sizes.buttons) expect(height).toBeGreaterThanOrEqual(38);
 });
 
-reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支持时用原请求重新确认", async ({ page, request, workstation }) => {
+reviewTest("查无手动审稿回执后可派发其他任务，再用原请求重试", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  let downgraded = false;
   let reviewStatus: number | undefined;
   const attempts: { key?: string; input: unknown }[] = [];
   const taskId = await createDeliveredTask(origin, request, "原交付");
-  const bootstrap = await (await page.request.get(origin + "/api/bootstrap")).json();
-  await page.route("**/api/bootstrap", route => downgraded
-    ? route.fulfill({ json: { ...bootstrap, capabilities: { ...bootstrap.capabilities, independentReview: false } } })
-    : route.continue());
   await page.route("**/review", async route => {
     attempts.push({ key: route.request().headers()["idempotency-key"], input: route.request().postDataJSON() });
     if (attempts.length > 1) reviewStatus = (await route.fetch()).status();
@@ -403,28 +398,19 @@ reviewTest("旧版查无手动审稿回执后可派发其他任务，恢复支�
   await page.getByRole("textbox", { name: "补充关注点" }).fill("保留关注点");
   await page.getByRole("button", { name: "发起审稿" }).click();
   const pending = await openPendingNotice(page, "待核对提交");
-  await expect(pending.getByRole("button", { name: "核对回执" })).toBeEnabled();
-  downgraded = true;
-  await pending.getByRole("button", { name: "重试原请求" }).click();
-  const recovery = await openPendingNotice(page, "待恢复派发");
-  const retry = recovery.getByRole("button", { name: "重新确认原审稿请求" });
-  await expect(retry).toBeDisabled();
+  await expect(pending).toContainText("暂未找到回执");
+  const retry = pending.getByRole("button", { name: "重试原请求" });
   expect(attempts).toHaveLength(1);
   await page.goto(origin + "/?new");
-  await openPendingNotice(page, "待恢复派发");
   await input(page).fill("继续派发其他任务");
   await expect(send(page)).toBeEnabled();
-  await expect(recovery.getByText("保留关注点")).toBeVisible();
-  await expect(recovery.getByText("保留模型")).toBeVisible();
-  await recovery.locator("summary").click();
   const unrelated = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), "/api/tasks"));
   await send(page).click();
   expect((await unrelated).status()).toBe(201);
   expect(attempts).toHaveLength(1);
-  downgraded = false;
   await page.reload();
-  await openPendingNotice(page, "待恢复派发");
+  await openPendingNotice(page, "待核对提交");
   await expect(retry).toBeEnabled();
   const recovered = page.waitForResponse(response => response.status() === 200 &&
     isBoundRequest(response.url(), `/api/commands/${attempts[0].key}`));

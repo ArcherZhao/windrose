@@ -1180,7 +1180,6 @@ test("只改变续聊资格修订号也会刷新当前任务", async ({ page, re
 });
 
 for (const failure of [
-  { status: 404, json: { error: "旧工作机暂不提供默认续聊" } },
   { status: 409, json: { error: "续聊资格暂时变化", errorCode: "AUTO_RESUME_STALE" } },
   { status: 400, json: { error: "工具暂不可用", errorCode: "DISPATCH_REJECTED" } },
   { status: 503, json: { error: "工作机服务处理失败", errorCode: "AUTO_RESUME_UNVERIFIED" } },
@@ -1246,7 +1245,7 @@ for (const outcome of ["回执丢失", "首发拒绝前收到回执", "首发拒
       await page.route(url => isBoundRequest(url, path), async route => {
         firstKey.resolve(route.request().headers()["idempotency-key"]);
         await releaseFirst.promise;
-        await route.fulfill({ status: 404, json: { error: "旧工作机暂不提供默认续聊" } });
+        await route.fulfill({ status: 409, json: { error: "续聊资格暂时变化", errorCode: "AUTO_RESUME_STALE" } });
       });
       await second.route(url => isBoundRequest(url, path), async route => {
         const response = await route.fetch();

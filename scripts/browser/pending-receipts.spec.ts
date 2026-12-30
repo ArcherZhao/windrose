@@ -167,7 +167,7 @@ test("观察标签页收到缺失回执后，不会复活在另一标签页结�
   }
 });
 
-test("另一标签页已受理续聊时，首发页复查迟到的降级回执", async ({ page, request, workstation }) => {
+test("另一标签页已受理续聊时，首发页复查迟到的缺失回执", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 shared-session");
   const path = `/api/tasks/${taskId}/assignments/recent`;
@@ -178,12 +178,6 @@ test("另一标签页已受理续聊时，首发页复查迟到的降级回执",
   await page.route(url => isBoundRequest(url, path), async route => {
     key = route.request().headers()["idempotency-key"];
     await route.abort("connectionreset");
-  });
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    const data = await response.json();
-    if (key) data.capabilities.composerSettings = false;
-    await route.fulfill({ response, json: data });
   });
   await page.route(url => Boolean(key) && isBoundRequest(url, `/api/commands/${key}`), async route => {
     const response = await route.fetch();
@@ -483,23 +477,25 @@ test("自动收敛已受理的工具设置，并恢复新任务发送", async ({
   }
 });
 
-test("旧工具设置缺工作机标识时，可读取已保存的原回执", async ({ page, request, workstation }) => {
+test("重试时来源结果已不存在，工作机明确拒绝后可取回草稿", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const key = randomUUID();
-  const path = `/api/tools/${toolId}/preferences`;
-  const input = { projectId, timeoutMs: 2500 };
-  const accepted = await request.post(`${origin}${path}`, { headers: { "Idempotency-Key": key }, data: input });
-  expect(accepted.status()).toBe(200);
+  const taskId = await createDeliveredTask(origin, request, "来源缺失测试");
+  const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const path = `/api/tasks/${taskId}/assignments/excerpt`;
   await page.addInitScript(command => {
+    if (sessionStorage.getItem("seeded")) return;
+    sessionStorage.setItem("seeded", "1");
     localStorage.setItem(`windrose.pending.${command.key}`, JSON.stringify(command));
-  }, { key, path, input, label: "保存默认设置" });
-  let writes = 0;
-  page.on("request", request => { if (request.method() === "POST") writes++; });
-  const checked = page.waitForResponse(response => new URL(response.url()).pathname === `/api/commands/${key}`);
-  await page.goto(`${origin}/?new`);
-  expect((await checked).status()).toBe(200);
-  await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
-  expect(writes).toBe(0);
+  }, { key: randomUUID(), workstationUuid, path, label: "交接",
+    input: { toolId, instruction: "交接已删除的结果", sourceResultId: randomUUID(), sourceRange: { start: 0, end: 2 } } });
+  await page.goto(`${origin}/?task=${taskId}`);
+  const pending = await openPendingNotice(page, "待核对提交");
+  await expect(pending).toContainText("暂未找到回执");
+  const rejected = page.waitForResponse(response => response.request().method() === "POST" && isBoundRequest(response.url(), path));
+  await pending.getByRole("button", { name: "重试原请求" }).click();
+  expect((await (await rejected).json()).errorCode).toBe("DISPATCH_REJECTED");
+  await expect(pending).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "待恢复派发" })).toContainText("工作机未受理");
 });
 
 test("旧工作机已更换，原工具设置保留且不锁新任务", async ({ page, workstation }) => {

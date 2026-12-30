@@ -277,9 +277,9 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   await expect(reminder).toContainText("1 项待核对");
   await expect(notify).toHaveCount(0);
 
-  // Older server: the first attempt advances from no outcome to a fresh,
-  // definitive failure. Manual retry is available again.
+  // A definitive failure of this attempt makes manual retry available again.
   child.parentNotification = "failed";
+  child.parentNotificationFingerprint = notificationFingerprints[0];
   child.title = "验证 Agent · 首次失败";
   revision++;
   await events.push(snapshot());
@@ -293,16 +293,7 @@ test("同代子 Agent 取消结果未知以权威结束结算，父通知已送�
   await expect(notify).toHaveCount(0);
   expect(notificationFingerprints).toHaveLength(2);
 
-  // An old failure without a fingerprint, even with a newer unrelated
-  // projection revision, cannot settle the second attempt.
-  child.title = "验证 Agent · 旧结果";
-  revision++;
-  await events.push(snapshot());
-  await expect(card).toContainText(child.title);
-  await expect(reminder).toContainText("1 项待核对");
-  await expect(notify).toHaveCount(0);
-
-  child.parentNotificationFingerprint = notificationFingerprints[0];
+  // The first attempt's failure, even in a newer projection, cannot settle the second attempt.
   child.title = "验证 Agent · 旧标识";
   revision++;
   await events.push(snapshot());

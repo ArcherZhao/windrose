@@ -6,7 +6,7 @@ export const pwaIcons = [
   "icon-192.png", "icon-512.png", "icon-maskable.png", "icon-touch.png",
 ] as const;
 
-export const pwaScripts = ["entry.mjs", "common.mjs", "retire.mjs"] as const;
+export const pwaScripts = ["entry.mjs", "common.mjs"] as const;
 export const pwaShareTarget = "/pwa/share-target";
 
 export function pwaManifest(local: boolean) {
@@ -47,7 +47,6 @@ export function pwaManifest(local: boolean) {
 
 const paths = new Map<string, { source: string; type: string }>([
   ["/sw.js", { source: "sw.mjs", type: "text/javascript; charset=utf-8" }],
-  ["/pwa/retire.html", { source: "retire.html", type: "text/html; charset=utf-8" }],
   ...pwaIcons.map(name => ["/pwa/" + name, { source: name, type: "image/png" }] as const),
   ...pwaScripts.map(name => ["/pwa/" + name, { source: name, type: "text/javascript; charset=utf-8" }] as const),
 ]);

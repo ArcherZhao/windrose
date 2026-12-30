@@ -1,10 +1,8 @@
-const legacyPendingPrefix = "tessera.pending.";
 const retiredCommandPath = /^\/api\/assignments\/[^/]+\/resolve$/;
 export const taskTitlePath = /^\/api\/tasks\/([^/]+)\/title$/;
 
 export function canRestoreCommand(command) {
-  return !command.externalDigest && (["review-action-downgraded", "downgraded", "references-downgraded", "identity-changed", "preview-stale"]
-    .includes(command.contextRecovery) ||
+  return !command.externalDigest && (["context-unavailable", "identity-changed", "preview-stale"].includes(command.contextRecovery) ||
     command.imageRecovery === "unavailable" || command.imageRecovery === "rejected");
 }
 
@@ -21,22 +19,16 @@ export function pendingCommandStore(scope, storage) {
   };
   const manualMaterials = new Map();
   function hasCommand(area, key) {
-    return area.getItem(pendingPrefix + key) !== null ||
-      (!scope.instanceId && area.getItem(legacyPendingPrefix + key) !== null);
+    return area.getItem(pendingPrefix + key) !== null;
   }
-  function prefixForKey(key) {
-    if (typeof key !== "string") return null;
-    if (key.length > pendingPrefix.length && key.startsWith(pendingPrefix)) return pendingPrefix;
-    if (!scope.instanceId && key.length > legacyPendingPrefix.length && key.startsWith(legacyPendingPrefix)) {
-      return legacyPendingPrefix;
-    }
-    return null;
+  function isPendingKey(key) {
+    return typeof key === "string" && key.length > pendingPrefix.length && key.startsWith(pendingPrefix);
   }
 
-  function read(area, key, prefix) {
+  function read(area, key) {
     try {
       const command = JSON.parse(area.getItem(key));
-      if (!scope.matchesTarget(command) || typeof command?.key !== "string" || !command.key || key !== prefix + command.key ||
+      if (!scope.matchesTarget(command) || typeof command?.key !== "string" || !command.key || key !== pendingPrefix + command.key ||
           typeof command.path !== "string" || !command.path.startsWith("/api/") || retiredCommandPath.test(command.path)) return;
       if (area.getItem(receiptMissingPrefix + command.key) !== null) command.receiptMissing = true;
       for (const [field, recoveryPrefix] of Object.entries(recoveryPrefixes)) {
@@ -61,7 +53,7 @@ export function pendingCommandStore(scope, storage) {
       catch { return false; }
     },
     affectsStorageEvent(event) {
-      if (event.key !== null && !prefixForKey(event.key) && !event.key?.startsWith(receiptMissingPrefix) &&
+      if (event.key !== null && !isPendingKey(event.key) && !event.key?.startsWith(receiptMissingPrefix) &&
           !Object.values(recoveryPrefixes).some(prefix => event.key?.startsWith(prefix))) return false;
       try {
         const area = storage ?? globalThis.localStorage;
@@ -74,14 +66,12 @@ export function pendingCommandStore(scope, storage) {
       if (event.key?.startsWith(receiptMissingPrefix) && event.newValue && event.newValue !== "1") {
         return event.key.slice(receiptMissingPrefix.length);
       }
-      const prefix = event.newValue === null && prefixForKey(event.key);
-      return prefix ? event.key.slice(prefix.length) : null;
+      return event.newValue === null && isPendingKey(event.key) ? event.key.slice(pendingPrefix.length) : null;
     },
     get(key) {
       try {
         const area = storage ?? globalThis.localStorage;
-        return read(area, pendingPrefix + key, pendingPrefix) ??
-          (!scope.instanceId ? read(area, legacyPendingPrefix + key, legacyPendingPrefix) : undefined);
+        return read(area, pendingPrefix + key);
       } catch {
         // A blocked storage area is handled when attempting to submit.
       }
@@ -92,12 +82,8 @@ export function pendingCommandStore(scope, storage) {
         const area = storage ?? globalThis.localStorage;
         const keys = Array.from({ length: area.length }, (_, index) => area.key(index));
         for (const key of keys) {
-          const prefix = prefixForKey(key);
-          if (!prefix) continue;
-          const command = read(area, key, prefix);
-          if (command && (prefix === pendingPrefix || !commands.has(command.key))) {
-            commands.set(command.key, command);
-          }
+          const command = isPendingKey(key) && read(area, key);
+          if (command) commands.set(command.key, command);
         }
         for (const key of manualMaterials.keys()) if (!commands.has(key)) manualMaterials.delete(key);
       } catch {
@@ -143,7 +129,6 @@ export function pendingCommandStore(scope, storage) {
     remove(key) {
       manualMaterials.delete(key);
       const area = storage ?? globalThis.localStorage;
-      if (!scope.instanceId) area.removeItem(legacyPendingPrefix + key);
       area.removeItem(pendingPrefix + key);
       area.removeItem(receiptMissingPrefix + key);
       for (const prefix of Object.values(recoveryPrefixes)) area.removeItem(prefix + key);
