@@ -818,7 +818,7 @@ forkTest("已建立分支从真实会话列表复选，同一指令仍只受理�
   expect(writes).toEqual([original.key]);
 });
 
-forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉草稿", async ({ page, request, workstation }) => {
+forkTest("分叉续聊受理不明且来源不再可分叉时可确认取回原分叉草稿", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const { taskId, assignmentId } = await startLockedForkTask(origin, request);
   const forkKeys: string[] = [];
@@ -836,10 +836,9 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   } }));
   await page.route("**/assignments/fork", async route => {
     forkKeys.push(route.request().headers()["idempotency-key"]);
-    if (forkKeys.length === 1) return route.abort("connectionreset");
     if (forkKeys.length > 2) return route.continue();
-    unsupported = true;
-    await route.fulfill({ status: 404, json: { error: "Not Found" } });
+    unsupported = forkKeys.length === 2;
+    await route.abort("connectionreset");
   });
   await page.route("**/assignments", route => {
     if (route.request().method() === "POST") ordinaryPosts++;
@@ -858,7 +857,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
   await expect(pending).toContainText("暂未找到回执");
 
   await pending.getByRole("button", { name: "重试原请求" }).click();
-  await expect(page.getByRole("alert")).toContainText("暂未找到回执");
+  await expect.poll(() => forkKeys.length).toBe(2);
   await expect(pending).toContainText("原指令已保留");
   await expect(page.getByRole("region", { name: "待恢复派发" })).toHaveCount(0);
   expect(forkKeys).toHaveLength(2);
@@ -903,7 +902,7 @@ forkTest("分叉续聊受理不明且工作机降级时可确认取回原分叉�
 });
 
 for (const rejection of [
-  { label: "旧入口", status: 404, json: { error: "Not Found" } },
+  { label: "来源缺失", status: 404, json: { error: "找不到对应的派发记录", errorCode: "DISPATCH_REJECTED" } },
   { label: "并发冲突", status: 409, json: { error: "已有分叉派发在执行", errorCode: "FORK_REJECTED" } },
 ]) forkTest(`分叉续聊遇到${rejection.label}可保留草稿，改用新会话前不会发送普通派发`, async ({ page, request, workstation }) => {
   const { origin } = workstation;
@@ -929,16 +928,16 @@ for (const rejection of [
   await page.goto(`${origin}/?task=${taskId}`);
   const failed = page.locator(`#assignment-${assignmentId}`);
   await failed.getByRole("button", { name: "复制历史并继续", exact: true }).click();
-  await input(page).fill("旧入口拒绝后仍保留这段文字");
+  await input(page).fill("拒绝后仍保留这段文字");
   await page.getByRole("button", { name: "确认分叉并发送", exact: true }).click();
   const pending = await openPendingNotice(page, "待恢复派发");
   await expect(pending).toContainText("工作机未受理");
   await pending.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(input(page)).toHaveText("旧入口拒绝后仍保留这段文字");
+  await expect(input(page)).toHaveText("拒绝后仍保留这段文字");
   await expect(page.getByRole("button", { name: "确认分叉并发送", exact: true })).toBeDisabled();
   expect(ordinaryPosts).toBe(0);
   await page.getByRole("button", { name: "改用新会话", exact: true }).click();
-  await expect(input(page)).toHaveText("旧入口拒绝后仍保留这段文字");
+  await expect(input(page)).toHaveText("拒绝后仍保留这段文字");
   await expect(send(page)).toBeEnabled();
   expect(ordinaryPosts).toBe(0);
 });

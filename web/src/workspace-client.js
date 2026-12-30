@@ -156,13 +156,6 @@ export function createWorkspaceClient(workstation, allDrafts) {
     if (current && !canRestoreCommand(current)) setRecovery(command.key, "contextRecovery", contextRecovery);
   }
 
-  function clearContextRecovery(command) {
-    const current = findPending(command.key);
-    if (current?.contextRecovery !== "review-action-downgraded") return false;
-    setRecovery(command.key, "contextRecovery", undefined);
-    return true;
-  }
-
   let targetBindingError = null;
 
   function getBindingError() {
@@ -362,7 +355,7 @@ export function createWorkspaceClient(workstation, allDrafts) {
     pendingCommands, findPending, savePending, removePending, hasStoredPending, affectsStorageEvent, receiptCheckKey, signalRetryResult,
     cancelledQueueReturns,
     subscribeCancelledQueue: listener => subscribe("cancelled-queue", listener),
-    updatePendingRecovery, markContextRecovery, clearContextRecovery, markReceiptMissing, getBindingError, isLoginError,
+    updatePendingRecovery, markContextRecovery, markReceiptMissing, getBindingError, isLoginError,
     subscribe, beginWrite, getWriting: () => writing, getWriteEpoch: () => writeEpoch,
     subscribeBinding: listener => subscribe("binding", listener),
     subscribeWriting: listener => subscribe("write", listener),

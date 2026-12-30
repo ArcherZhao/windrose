@@ -55,7 +55,7 @@ import { TaskTitleEditor } from "./task-title-editor.jsx";
 import { WorkspaceNotice } from "./workspace-notice.jsx";
 import { activeAnchor, isMissingTask, startBootstrapPolling, startTaskUpdates } from "./workstation-task-reads.js";
 import {
-  isDispatchCommand, canCheckPendingReceipt, referenceRecoveryNeedsContextReview, pendingContextReview,
+  isDispatchCommand, canCheckPendingReceipt, pendingContextReview,
   isRecentCommand, isForkCommand, isMaterialCommand, isExcerptCommand, hasExcerptSource, hasForkSource,
   restorePendingDispatchCommand, copyWorkspaceText, sendPendingCommand, submitCommand,
 } from "./workstation-commands.js";
@@ -148,7 +148,7 @@ function PendingNoticeGroup({ group, count, focusTarget, children }) {
   </section>;
 }
 
-function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhenDisabled, canRetryReview, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
+function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhenDisabled, onSend, onRestorePending, onDiscardPending, onCopyInstruction }) {
   "use memo";
   return pendingGroups.map(group => {
     const records = commands.filter(command => canRestoreCommand(command) === group.recoverable);
@@ -160,27 +160,17 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
       const dispatch = isDispatchCommand(command);
       const receiptOnly = Boolean(command.externalDigest && !command.input);
       const changedMutationTarget = !dispatch && command.contextRecovery === "identity-changed";
-      const reviewActionRecovery = command.contextRecovery === "review-action-downgraded";
       return <div className="pending-row" key={command.key}>
           <div>
             <span>{command.label} · <code>{command.key.slice(0, 8)}</code>
               {command.imageRecovery === "unavailable" && " · 截图待重新附加"}
               {command.imageRecovery === "rejected" && " · 工作机未受理"}
               {command.imageRecovery === "noReceipt" && " · 暂未找到回执"}
-              {command.contextRecovery === "downgraded" && " · 原上下文请求未入库"}
-              {reviewActionRecovery && " · 原请求未入库"}
+              {command.contextRecovery === "context-unavailable" && " · 原上下文请求未入库"}
               {command.contextRecovery === "identity-changed" && " · 工作机身份已变化"}
-              {command.contextRecovery === "references-downgraded" && " · 原文件引用派发未入库"}
               {command.contextRecovery === "preview-stale" && " · 上下文需重新预览"}</span>
-            {command.contextRecovery === "downgraded" &&
-              <p className="muted">工作机已降级且原请求未入库，请确认是否在不带上下文的情况下重新发送。</p>}
-            {reviewActionRecovery && <>
-              <p className="muted">原请求已保留。原工作机恢复支持后可重新确认。</p>
-              {Object.entries({
-                审稿工具: command.input.toolId, 模型: command.input.modelId, 推理强度: command.input.reasoningEffort,
-                关注点: command.input.instruction, 裁决: command.input.verdict, 理由: command.input.note,
-              }).filter(([, value]) => value).map(([label, value]) => <p key={label}>{label} · {value}</p>)}
-            </>}
+            {command.contextRecovery === "context-unavailable" &&
+              <p className="muted">工作机已关闭记忆且原请求未入库，请确认是否在不带上下文的情况下重新发送。</p>}
             {command.contextRecovery === "identity-changed" && <p className="muted">{changedMutationTarget
               ? "原请求已保留。可在恢复原工作机后核对回执，或结束本地核对。"
               : "原请求保留。请在当前工作机重新确认草稿和派发来源。"}</p>}
@@ -201,8 +191,6 @@ function PendingCommands({ commands, focusTarget, disabled, checkingKey, copyWhe
             {!receiptOnly && dispatch && (group.recoverable || (command.receiptMissing && command.input?.revisionOfReviewId &&
               !isExcerptCommand(command) && !isMaterialCommand(command))) && <button className="quiet" disabled={disabled}
               onClick={() => onRestorePending(command)}>取回派发草稿</button>}
-            {reviewActionRecovery && <button className="quiet" disabled={disabled || !canRetryReview?.(command)}
-              onClick={() => onSend(command)}>重新确认原审稿请求</button>}
             {dispatch && !receiptOnly && <button className="quiet" disabled={disabled && !copyWhenDisabled}
               onClick={() => onCopyInstruction(command.input.instruction)}>复制原指令</button>}
             {onDiscardPending &&
@@ -1030,15 +1018,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       }
     }
     draftRestoreGenerations.current.set(key, crypto.randomUUID());
-    const downgraded = command.contextRecovery === "downgraded";
-    const referenceDowngraded = command.contextRecovery === "references-downgraded";
     const contextReview = pendingContextReview(command);
     const stagedDrafts = new Map(existing ? [[key, existing]] : []);
     const restored = setDraft(stagedDrafts, key, { ...content,
       ...(!sameImage ? { image: undefined } : {}),
       ...(contextReview ? { contextReview } : {}),
     });
-    if (downgraded || referenceDowngraded) {
+    if (command.contextRecovery === "context-unavailable") {
       // Replace the saved version of the pending command before removing its recovery record.
       const previousRevision = command.draft?.key === key ? command.draft.persistentRevision : undefined;
       const draftStillCurrent = () => drafts.current.get(key)?.revision === existing?.revision;
@@ -1119,10 +1105,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         toolId: command.input.toolId, sessionMode, sessionId: command.input.sessionId ?? command.targetSessionId, source,
       }) }),
       requireImage: Boolean(command.input.imageId || command.hadImage),
-      legacyContextDispatch: command.contextRecovery === "downgraded",
-      ...(command.contextRecovery === "downgraded" ? { legacyWorkstationUuid: bootstrap?.workstationUuid ?? null } : {}),
-      requiresContextReview: referenceRecoveryNeedsContextReview(command) ||
-        ["preview-stale", "identity-changed"].includes(command.contextRecovery),
+      withoutContext: command.contextRecovery === "context-unavailable",
+      ...(command.contextRecovery === "context-unavailable" ? { withoutContextWorkstationUuid: bootstrap?.workstationUuid ?? null } : {}),
+      requiresContextReview: ["preview-stale", "identity-changed"].includes(command.contextRecovery),
       sessionMode, sessionId: keptSession,
     }));
     if (!id) setRecoveryProject({ id: projectId, kind: command.input.kind });
@@ -1238,7 +1223,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         toolId, sessionMode: "new",
       }) }),
       requireImage: false,
-      legacyContextDispatch: false,
+      withoutContext: false,
       requiresContextReview: false,
       sessionMode: "new",
       sessionId: "",
@@ -2157,7 +2142,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     })}
     <PendingCommands commands={workspacePending} focusTarget={{ anchor: selectedAnchor, focus: focusPendingNotice, revision: focusRevision }}
       disabled={busy || accessLost} checkingKey={checkingReceiptKey} copyWhenDisabled={Boolean(bindingError)} onSend={send}
-      canRetryReview={command => bootstrap?.capabilities?.independentReview === true && bootstrap.workstationUuid === command.workstationUuid}
       onRestorePending={restorePendingDispatch} onDiscardPending={discardPendingRecovery} onCopyInstruction={copyText} />
   </>;
   const composer = showComposer && <div className="composer-dock">

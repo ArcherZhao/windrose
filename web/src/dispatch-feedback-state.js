@@ -250,7 +250,7 @@ export function reconcileDispatchFeedback(previous, taskId, live) {
     live.subagentsRevision === previous.subagentsRevision;
   const subagents = live.subagents === undefined && sameTreeRevision && Array.isArray(previous.subagents)
     ? previous.subagents : live.subagents;
-  // Old servers send full trees. Compare in place without allocating JSON strings.
+  // A new revision or a fresh stream carries the full tree. Compare in place without allocating JSON strings.
   const sameTree = equalValue(previous?.subagents, subagents);
   if (sameAssignment && sameActivity && telemetry === previous.telemetry && !previous.stale && previous.revision === live.revision &&
     previous.stage === live.stage && previous.startedAt === live.startedAt && previous.truncated === live.truncated &&

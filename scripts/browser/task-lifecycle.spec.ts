@@ -10,9 +10,12 @@ const pinStoragePrefix = "windrose.sidebar-task-pin.v2.";
 const deletedPinPrefix = "windrose.sidebar-task-deleted.v1.";
 
 function seedSidebarPins(page: Page, taskIds: string[]) {
-  return page.addInitScript(({ key, taskIds }) => {
-    localStorage.setItem(key, JSON.stringify(taskIds.map(id => `windrose.task-pin.${id}`)));
-  }, { key: legacyPinsKey, taskIds });
+  return page.addInitScript(({ prefix, taskIds }) => {
+    // Init scripts run on every navigation. Seed once so a removed pin stays removed.
+    if (sessionStorage.getItem("seeded-pins")) return;
+    sessionStorage.setItem("seeded-pins", "1");
+    taskIds.forEach((id, index) => localStorage.setItem(`${prefix}windrose.task-pin.${id}`, String(taskIds.length - index)));
+  }, { prefix: pinStoragePrefix, taskIds });
 }
 
 function wakeSidebarReads(page: Page) {
@@ -522,19 +525,27 @@ test("两个同源标签页同时置顶时分别持久化，跨页清除实时�
   }
 });
 
-test("旧格式置顶保持原顺序，取消后刷新不会复活", async ({ page, request, workstation }) => {
+test("旧格式置顶一次性转换并保持原顺序，取消后刷新不会复活", async ({ page, request, workstation }) => {
   const { origin } = workstation;
-  const first = await createDeliveredTask(origin, request, "旧格式第一条");
-  const second = await createDeliveredTask(origin, request, "旧格式第二条");
-  await seedSidebarPins(page, [first, second]);
+  const [first, second, removed, recent] = await Promise.all(["旧格式第一条", "旧格式第二条", "早已取消的置顶", "较新的置顶"]
+    .map(title => createDeliveredTask(origin, request, title)));
+  const pinKey = (id: string) => `${pinStoragePrefix}windrose.task-pin.${id}`;
+  await page.addInitScript(({ key, ids, removedKey, recentKey }) => {
+    if (sessionStorage.getItem("seeded-pins")) return;
+    sessionStorage.setItem("seeded-pins", "1");
+    localStorage.setItem(key, JSON.stringify(ids.map(id => `windrose.task-pin.${id}`)));
+    localStorage.setItem(removedKey, "-");
+    localStorage.setItem(recentKey, String(Date.now()));
+  }, { key: legacyPinsKey, ids: [first, removed, second], removedKey: pinKey(removed), recentKey: pinKey(recent) });
   await page.goto(origin);
   const pinned = page.getByRole("region", { name: "置顶任务" });
-  await expect(pinned.getByRole("link")).toHaveText([/旧格式第一条/, /旧格式第二条/]);
+  await expect(pinned.getByRole("link")).toHaveText([/较新的置顶/, /旧格式第一条/, /旧格式第二条/]);
+  expect(await page.evaluate(keys => keys.map(key => localStorage.getItem(key)), [legacyPinsKey, pinKey(removed)])).toEqual([null, null]);
   const row = pinned.locator(".task-list-row").filter({ hasText: "旧格式第一条" });
   await row.hover();
   await row.getByRole("button", { name: "取消置顶", exact: true }).click();
   await page.reload();
-  await expect(pinned.getByRole("link")).toHaveText(/旧格式第二条/);
+  await expect(pinned.getByRole("link")).toHaveText([/较新的置顶/, /旧格式第二条/]);
 });
 
 test("键盘从任务操作菜单置顶和取消置顶后焦点留在同一任务", async ({ browser, request, workstation }) => {
@@ -652,7 +663,7 @@ test("旧版空摘要和身份不匹配的摘要均保留本地置顶记录", as
   expect((await mismatched).ok()).toBe(true);
   await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   const key = `${pinStoragePrefix}windrose.task-pin.${taskId}`;
-  expect(await page.evaluate(storageKey => localStorage.getItem(storageKey), key)).toBeNull();
+  expect(await page.evaluate(storageKey => localStorage.getItem(storageKey), key)).toBe("1");
   await expect(sidebar.getByText(title, { exact: true })).toBeVisible();
 });
 
@@ -694,7 +705,7 @@ test("摘要暂时 503 保留已验证的出窗置顶，恢复后识别其他入
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
   await expect(pinned).toHaveCount(0);
   const pinKey = `${pinStoragePrefix}windrose.task-pin.${taskId}`;
-  await expect.poll(() => page.evaluate(key => localStorage.getItem(key), pinKey)).toBe("-");
+  await expect.poll(() => page.evaluate(key => localStorage.getItem(key), pinKey)).toBeNull();
 });
 
 test("迟到的旧主快照不能解除归档，更新的恢复版本可以", async ({ page, request, workstation }) => {
@@ -879,7 +890,7 @@ test("永久删除最后一条置顶后，旧主快照也不能让任务混进�
     await wakeSidebarReads(page);
     expect((await (await checked).json()).deletedTaskIds).toContain(taskId);
     const key = `${pinStoragePrefix}windrose.task-pin.${taskId}`;
-    await expect.poll(() => page.evaluate(key => localStorage.getItem(key), key)).toBe("-");
+    await expect.poll(() => page.evaluate(key => localStorage.getItem(key), key)).toBeNull();
     await expect(pinned).toHaveCount(0);
     await expect(sidebar.getByRole("link", { name: new RegExp(title) })).toHaveCount(0);
   } finally {

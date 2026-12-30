@@ -45,18 +45,10 @@ function childControlSettled(entry, child, revision) {
       child.generation > entry.generation) return true;
   if (entry.generation !== child.generation) return false;
   if (entry.kind === "cancel") return childWorkEnded(child);
-  if (child.parentNotification === "injected") {
-    return !child.parentNotificationFingerprint || child.parentNotificationFingerprint === entry.notificationFingerprint;
-  }
-  if (!["failed", "unavailable"].includes(child.parentNotification) ||
-      (revision !== undefined && !(revision > entry.revision))) return false;
-  if (child.parentNotificationFingerprint) {
-    return child.parentNotificationFingerprint === entry.notificationFingerprint;
-  }
-  // Older workstations report no attempt identity. A first notification can
-  // advance from no result to a definite rejection, but after a previous
-  // failure a fresh revision alone could be reporting that earlier attempt.
-  return revision !== undefined && entry.previousNotification === null && child.canNotifyParent === true;
+  // The result settles this control only when it names the same attempt.
+  if (!child.parentNotificationFingerprint || child.parentNotificationFingerprint !== entry.notificationFingerprint) return false;
+  return child.parentNotification === "injected" ||
+    ["failed", "unavailable"].includes(child.parentNotification) && (revision === undefined || revision > entry.revision);
 }
 
 const appendReceiptPrefix = workstationUuid => `windrose.append.owner.${encodeURIComponent(workstationUuid)}.`;

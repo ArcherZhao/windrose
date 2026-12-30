@@ -516,7 +516,7 @@ export function DispatchForm({
   const pointRecovery = pointDraft ? dispatchRecoveries.get(draftKey) : undefined;
   const recovered = pointDraft ? pointRecovery ?? (storedRecovery?.source?.cursorId === dispatchSource.cursorId && storedRecovery.source.forkFromAssignmentId === dispatchSource.forkFromAssignmentId ? storedRecovery : undefined) : dispatchRecoveries.get(draftKey);
   const recoveryKey = pointDraft && recovered && !pointRecovery ? taskKey : draftKey;
-  const canCompileContext = contextCapability && !recovered?.legacyContextDispatch;
+  const canCompileContext = contextCapability && !recovered?.withoutContext;
   const material = useHandoffMaterial(api, task?.taskId, selectedResult, recovered, pointDraft);
   const forkRequested = Boolean(dispatchSource?.forkFromAssignmentId);
   const handoffRecovery = recovered?.handoff === true && !resumeFrom;
@@ -1024,7 +1024,7 @@ export function DispatchForm({
           rememberContextReview(reviewKey, item.contextReview ?? null);
           setConfirmedContext(null);
           setContextOverrides(null);
-          setLegacyContextConsent(null);
+          setWithoutContextConsent(null);
           setStaleContextScope(null);
           const restored = { ...(item.dispatch ? {} : current), ...restoredContent, revision: item.revision,
             dispatch: item.dispatch, contextReview: item.contextReview };
@@ -1136,7 +1136,7 @@ export function DispatchForm({
   const [missingInstruction, setMissingInstruction] = useState(null);
   const [contextRevision, refreshContext] = useState(0);
   const [confirmedContext, setConfirmedContext] = useState(null);
-  const [legacyContextConsent, setLegacyContextConsent] = useState(null);
+  const [withoutContextConsent, setWithoutContextConsent] = useState(null);
   const [staleContextScope, setStaleContextScope] = useState(null);
   const contextScope = JSON.stringify([draftKey, toolId, dispatchSource?.resultId, dispatchSource?.assignmentId,
     dispatchSource?.forkFromAssignmentId, dispatchSource?.cursorId, targetSessionId, recovered?.key, revisionOfReviewId, dispatchSource?.revisionQuoteRange]);
@@ -1202,12 +1202,12 @@ export function DispatchForm({
   const reusableOverrides = review?.overrides === true && activeOverrides &&
     review.workstationUuid === workstationUuid && activeOverrides.workstationUuid === workstationUuid &&
     staleContextScope !== contextScope && !recovered?.requiresContextReview;
-  const consentMatches = legacyContextConsent?.scope === contextScope && legacyContextConsent.workstationUuid === workstationUuid;
-  const recoveredLegacyConsent = recovered?.legacyContextDispatch && Boolean(workstationUuid) &&
-    recovered.legacyWorkstationUuid === workstationUuid;
-  const hasLegacyConsent = consentMatches || recoveredLegacyConsent;
-  const needsLegacyConsent = !canCompileContext && (requiresContextReview || recovered?.legacyContextDispatch) && !hasLegacyConsent;
-  const originalWorkstation = recovered?.legacyContextDispatch ? recovered.legacyWorkstationUuid : review?.workstationUuid;
+  const consentMatches = withoutContextConsent?.scope === contextScope && withoutContextConsent.workstationUuid === workstationUuid;
+  const recoveredConsent = recovered?.withoutContext && Boolean(workstationUuid) &&
+    recovered.withoutContextWorkstationUuid === workstationUuid;
+  const hasConsent = consentMatches || recoveredConsent;
+  const needsConsent = !canCompileContext && (requiresContextReview || recovered?.withoutContext) && !hasConsent;
+  const originalWorkstation = recovered?.withoutContext ? recovered.withoutContextWorkstationUuid : review?.workstationUuid;
   const identityChanged = originalWorkstation && workstationUuid && originalWorkstation !== workstationUuid;
   const needsContextConfirmation = matchingConfirmation ? matchingConfirmation.request !== contextRequest :
     requiresContextReview && !reusableOverrides;
@@ -1256,7 +1256,7 @@ export function DispatchForm({
     if (key !== draftKey) return;
     setContextOverrides(null);
     setConfirmedContext(null);
-    setLegacyContextConsent(null);
+    setWithoutContextConsent(null);
     rememberContextReview(reviewKey, null);
     setStaleContextScope(null);
     setMissingInstruction(null);
@@ -1292,7 +1292,7 @@ export function DispatchForm({
       const draft = drafts.current.get(draftKey);
       // Read the draft again: /compact is written right before it is submitted.
       if (preview || inspectorOpen || busy || identityPreparing || identityError || draft?.image?.file !== imageFile ||
-        needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
+        needsConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
         (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || unsupportedSession || (pickingSession && !verifiedSessionId) || materialBlocked || modelBlocked || referenceBlocked ||
         (draft?.image && (externalDraft || imageCapability === false)) || matchesPendingDraft(draft)) return;
       if (!inputRef.current?.read().instruction.trim()) {
@@ -1325,7 +1325,7 @@ export function DispatchForm({
       setSubmitting(true);
       const submitCurrent = async () => {
         const expectedWorkstationUuid = fields.fileReferenceBinding?.workstationUuid ?? (canCompileContext ? matchingConfirmation?.workstationUuid ?? workstationUuid :
-          consentMatches ? legacyContextConsent.workstationUuid : recoveredLegacyConsent ? recovered.legacyWorkstationUuid : workstationUuid);
+          consentMatches ? withoutContextConsent.workstationUuid : recoveredConsent ? recovered.withoutContextWorkstationUuid : workstationUuid);
         const result = await onSubmit(target, fields, action, {
           key: draftKey, revision: snapshot.revision, image: snapshot.image, projectId,
           contextReview: snapshot.contextReview, dispatchIdentity,
@@ -1493,13 +1493,13 @@ export function DispatchForm({
       {isAssistant && <p className="composer-input-note">同一工作机的助理任务共享文件{contextCapability ? "与记忆" : ""}，并行写入同名文件可能覆盖。</p>}
       {assistantConflict && !task && <p className="notice" role="status">个人助理暂未启用，请在工作机核对保留 ID 和历史记忆目录。</p>}
       <div className="composer-model-status" ref={setModelStatusHost} />
-      {recoveredLegacyConsent && <p role="status" className="muted">已取回原草稿。本次发送不带上下文。</p>}
-      {needsLegacyConsent && <p className="notice" role="status">
+      {recoveredConsent && <p role="status" className="muted">已取回原草稿。本次发送不带上下文。</p>}
+      {needsConsent && <p className="notice" role="status">
         {identityChanged ? "工作机身份已变化，目标工作机无法编译上下文。" : "当前工作机已无法编译上下文。"}草稿仍保留。
         <button type="button" className="quiet" disabled={busy}
-          onClick={() => setLegacyContextConsent({ scope: contextScope, workstationUuid })}>确认不带上下文</button>
+          onClick={() => setWithoutContextConsent({ scope: contextScope, workstationUuid })}>确认不带上下文</button>
       </p>}
-      {!canCompileContext && consentMatches && !recoveredLegacyConsent && <p role="status" className="muted">本次发送不带上下文。</p>}
+      {!canCompileContext && consentMatches && !recoveredConsent && <p role="status" className="muted">本次发送不带上下文。</p>}
       {canCompileContext && needsContextConfirmation &&
         <p role="status" className="muted">{identityChanged ? "工作机身份已变化" : "派发内容或上下文确认已变化"}，发送前请重新确认上下文预览。</p>}
       {canCompileContext && inspectorOpen && <ContextInspector options={contextOptions}
@@ -1507,14 +1507,14 @@ export function DispatchForm({
         onClose={closeInspector} onRefresh={() => refreshContext(value => value + 1)}
         onOptions={options => {
           setContextOverrides({ scope: contextScope, options, workstationUuid });
-          setLegacyContextConsent(null);
+          setWithoutContextConsent(null);
           if (!review) saveContextReview({ workstationUuid, overrides: true });
         }}
         onConfirm={data => {
           const request = serializeContextRequest(readDispatch(formRef.current));
           if (request !== contextResult?.request || data.previewDigest !== contextResult.data?.previewDigest) return;
           saveContextReview({ workstationUuid });
-          setLegacyContextConsent(null);
+          setWithoutContextConsent(null);
           setConfirmedContext({ key: reviewKey, scope: contextScope, workstationUuid, request, previewDigest: data.previewDigest });
           closeInspector();
         }} />}

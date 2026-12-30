@@ -1,10 +1,10 @@
 # 工作机后续功能实现方案
 
-本文记录停止与重启恢复、交接材料留存、跨机搜索与草稿、长任务加载、单次审批、跨机待处理与手机通知的实现范围和验收条件。
+本文记录停止与重启恢复、交接材料留存、跨机搜索与草稿、长任务加载、单次审批、跨机待处理与手机通知的实现范围和验收条件。各项均已实现，正文保留初版设计，版本号、限制和轮询等描述可能已变。现行规则见[工作机接口规格](workstation-service.md)和[会话内审批](in-session-tool-approval.md)，真实环境验收见[路线图](roadmap.md)。
 
 ## 2. 停止与重启恢复
 
-下文保留初版方案。当前工作机的停止、重启恢复和队列放行规则见 [工作机状态与存储](workstation-service.md#工作机状态与存储)。
+当前工作机的停止、重启恢复和队列放行规则见 [工作机状态与存储](workstation-service.md#工作机状态与存储)。
 
 **启用条件。** `tools[]` 中 `codex` 条目的 `gracefulStop` 默认关闭。启用后，已登记且握手版本匹配的 Codex ACP 走协议取消。服务关闭、未进入 ACP 轮次或工具版本不匹配时走强制中止。已尝试发送指令且终态未知时，保留待核对和会话占用。重启后可查看已保存的诊断。 [停止入口](../src/server/main.ts) · [ACP 取消规范](https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation)
 
@@ -29,7 +29,7 @@ Codex 报告的候选随成功结果一同保存到 SQLite，重启后可继续�
 **首版。** 向用户说明新的留存范围，仅保存明确开启收集的 Codex 派发。在成功事务中按 `resultId` 保存候选 ID、片段、截断标记和 `expiresAt`。保留 7 天，每台工作机最多 128 组，每组沿用既有 16 片段及 32 KiB 采集上限。到期或超出组数上限时删除候选组，读取时再校验期限。列表为空时提示「暂无可选差异」。已选候选失效时提示重新选择或手动补充。 [采集上限](../src/tools/delivery-evidence.ts) · [材料格式与字节限制](../src/handoff.ts)
 
 - 沿用 `GET /api/tasks/:id/results/:resultId/material-candidates` 和 `{candidates,truncated}`，有候选时可返回 `expiresAt`。检查来源结果属于当前任务，沿用入口鉴权和 `no-store`。正文仅由候选详情返回。 [候选查询](../src/server/main.ts) · [代理路由](../src/server/remote-workstations.ts)
-- 发送时在现有幂等事务的业务回调内重新校验来源与候选、冻结并入队。原键重放直接返回原回执。新键引用已清理候选时提示重选。固定材料仍限制 32 KiB，完整交接指令限制 128 KiB。兼容范围为已支持固定材料的版本，回退时按工作机规格验收。数据库备份中的候选按备份保留策略管理。 [入队回调](../src/server/main.ts) · [材料限制](../src/handoff.ts) · [固定材料回退规格](workstation-service.md#固定材料版本回退)
+- 发送时在现有幂等事务的业务回调内重新校验来源与候选、冻结并入队。原键重放直接返回原回执。新键引用已清理候选时提示重选。固定材料仍限制 32 KiB，完整交接指令限制 128 KiB。数据库备份中的候选按备份保留策略管理。 [入队回调](../src/server/main.ts) · [材料限制](../src/handoff.ts)
 
 **验收。** 候选在重启后和另一台已认证设备上仍可预览及选用。跨任务、无效 ID、预览后到期、并发清理和容量回收有明确结果。已受理的请求可用旧键找回。原结果和固定材料仍可读取及复用。
 
@@ -70,9 +70,9 @@ Codex 报告的候选随成功结果一同保存到 SQLite，重启后可继续�
 
 审批仅支持锁定版本 Codex ACP 当前轮次的一次命令执行请求。适配器上报的命令文本可能包含多条 shell 命令。未启用审批或请求超出支持范围时，权限请求回复取消。 [适配器回调](../src/tools/adapter.ts) · [审批专项方案](in-session-tool-approval.md) · [锁定版本命令投影](https://github.com/agentclientprotocol/codex-acp/blob/e3a679f193458f8d4825803a4744063e7d4a5e80/src/tool-calls/reporters/CommandReporter.ts#L104-L122)
 
-**首版。** 在当前派发已尝试发出指令、会话 ID 匹配且仍可接收审批时，核对工具登记、握手版本和原始请求结构。要求有唯一可映射的 `allow_once` 选项，适配器上报的命令文本和工作目录完整且有界。额外权限、网络及文件范围、表单交互、初始化和探测走现有拒绝路径。每条派发保留一条活跃请求，其它派发独立，当前请求结束后可接受下一条。 [请求识别和范围](in-session-tool-approval.md#首版范围)
+**首版。** 在当前派发已尝试发出指令、会话 ID 匹配且仍可接收审批时，核对工具登记、握手版本和原始请求结构。要求有唯一可映射的 `allow_once` 选项，适配器上报的命令文本和工作目录完整且有界。额外权限、网络及文件范围、表单交互、初始化和探测走现有拒绝路径。每条派发保留一条活跃请求，其它派发独立，当前请求结束后可接受下一条。 [请求识别和范围](in-session-tool-approval.md#支持范围)
 
-- 锁定 SDK 2.9.1 有自定义请求解析器入口。默认解析器会丢弃部分未知字段和未知内容项，审批分类在保留原始字段的解析边界上完成，未知范围按现有规则取消。锁定 Codex ACP 2.9.0 的包中，明确命令提供 `rawInput.command` 和 `rawInput.cwd`，其它审批有不同形状。 [锁定版本](../package.json) · [现有请求限制](in-session-tool-approval.md#首版范围)
+- 锁定 SDK 2.9.1 有自定义请求解析器入口。默认解析器会丢弃部分未知字段和未知内容项，审批分类在保留原始字段的解析边界上完成，未知范围按现有规则取消。锁定 Codex ACP 2.9.0 的包中，明确命令提供 `rawInput.command` 和 `rawInput.cwd`，其它审批有不同形状。 [锁定版本](../package.json) · [现有请求限制](in-session-tool-approval.md#支持范围)
 - `LiveDispatch` 加可选审批投影，携带服务端随机 `requestId`、命令、目录、到期时间与允许操作，走任务状态轮询和 SSE。更新审批不依赖正文版本，刷新后能看到仍有效的请求。任务页展示「仅本次允许」和「取消请求」。 [审批投影](../src/server/dispatch-runtime.ts) · [任务状态与事件接口](../src/server/main.ts)
 - `POST /api/assignments/:id/approvals/:requestId` 接收允许或取消决定。写入口仅通过满足信任边界的远程入口开放，托管入口放行该路由属于部署验收。事务内校验派发、请求、停止状态、撤回和过期，写回执后同步消费原请求。回执表示工作机受理。原键重放只读取原回执，双断线后可由用户用原键重试同一决定。 [审批专项方案](in-session-tool-approval.md)
 - 每条审批最多等待 5 分钟。用户取消或到期后回 ACP `cancelled`，有界等待原轮终态。允许后回到正常不限时执行。提交整轮停止后，先禁止登记和回应审批，再取消现有请求并发送会话取消。停止期间收到的新许可请求直接回复取消。ACP 撤回、终态、传输断线及服务关闭共用清理。浏览器断线后仍可重连处理活跃请求。 [审批清理](in-session-tool-approval.md#实现) · [ACP 取消规范](https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation)
@@ -96,9 +96,9 @@ Codex 报告的候选随成功结果一同保存到 SQLite，重启后可继续�
 - 审批事件随活跃请求放进有界内存投递队列，按 `requestId + subscriptionId` 去重，共用现有发送器和有限退避。每次投递前核对请求仍有效，并按订阅 ID 重读当前订阅、密钥及设备能力。撤销、换钥或关闭审批通知时丢弃原投递。TTL 按请求剩余有效时间计算并留安全余量。取消、撤回、完成、重启时清理对应事件。推送事件 ID 独立于请求 ID，Topic 符合 32 字符限制。 [订阅撤销与换钥](../src/server/push-store.ts) · [当前重试](../src/server/push-service.ts) · [Web Push TTL](https://www.rfc-editor.org/rfc/rfc8030.html#section-5.2) · [Web Push Topic](https://www.rfc-editor.org/rfc/rfc8030.html#section-5.4)
 - 推送只含 `type`、`eventId`、`taskId`、`assignmentId`、`requestId` 和到期时间，系统通知显示通用标题。原 `requestId` 贯穿通知数据、启动参数白名单和页面校验。已认证页面按原任务、派发和请求精确定位。点开旧请求 A 时，即使同一派发的新请求 B 仍在等待，也应明确标注 A 已结束。系统通知只提供打开任务。 [通知数据与跳转](../web/public/pwa/sw.mjs) · [PWA 启动参数](../web/public/pwa/common.mjs) · [工作台启动参数](../web/src/main.jsx)
 - 本机代理继续校验已有 `targetBinding`。公网入口目前只有实例路径。公网审批通知启用前，由入口确认实例 ID 对工作机稳定且不可复用。若网关允许复用，先增加并核对稳定绑定。鉴权失效时走入口重新登录，恢复后再校验原目标和请求。目标验证失败时提示重新选择。 [现有绑定检查](../web/public/pwa/sw.mjs) · [公网实例作用域](../web/src/workstation-scope.js)
-- 先部署远端入口和新版 Service Worker。设备开启审批通知时，由当前活跃的 Service Worker 回报支持能力，旧订阅默认关闭新类型。回退时先停止新投递并等已在发送的请求结束。保留能够展示审批通知的 Service Worker，等最后一次可能被服务商接收的消息超过最大 TTL，再回退该处理逻辑。 [现有设备注册](../web/src/pwa-controls.jsx) · [Service Worker 激活](../web/public/pwa/entry.mjs) · [WebKit 静默推送限制](https://webkit.org/blog/12945/meet-web-push/#power-and-privacy)
+- 先部署远端入口和新版 Service Worker。设备开启审批通知时，由当前活跃的 Service Worker 回报支持能力，旧订阅默认关闭新类型。 [现有设备注册](../web/src/pwa-controls.jsx) · [Service Worker 激活](../web/public/pwa/entry.mjs) · [WebKit 静默推送限制](https://webkit.org/blog/12945/meet-web-push/#power-and-privacy)
 
-**验收。** 验证两台工作机、同一任务内并行审批、打开已结束的 A 通知时 B 仍在等待，以及鉴权过期和目标重绑。用模拟传输覆盖去重、TTL、退避、订阅撤销和换钥，模拟回退后仍收到在途通知。再在 iOS 主屏幕应用及 Android Chrome 验证锁屏、离线恢复和过期点击。旧机和未开启通知的设备通过总览查看待处理。 [已有模拟传输测试](../src/server/push-service.test.ts) · [WebKit 主屏幕安装](https://webkit.org/blog/13878/)
+**验收。** 验证两台工作机、同一任务内并行审批、打开已结束的 A 通知时 B 仍在等待，以及鉴权过期和目标重绑。用模拟传输覆盖去重、TTL、退避、订阅撤销和换钥。再在 iOS 主屏幕应用及 Android Chrome 验证锁屏、离线恢复和过期点击。旧机和未开启通知的设备通过总览查看待处理。 [已有模拟传输测试](../src/server/push-service.test.ts) · [WebKit 主屏幕安装](https://webkit.org/blog/13878/)
 
 ## 实施顺序与验证
 

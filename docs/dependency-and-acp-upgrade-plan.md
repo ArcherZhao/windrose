@@ -1,5 +1,7 @@
 # Windrose 依赖全量升级与目标版本 ACP 能力分析方案
 
+状态：依赖升级和主要能力已实现，部分工具的实机验收未完成，见 Phase 2 验收记录。版本号为当时的目标，现行版本以 [package.json](../package.json) 和 `adapters/` 为准。运行中补充后来改用 [ACP v2 原生追加](acp-v2-native-steering-plan.md)。
+
 > 核对日期：2026-12-18  
 > 适用仓库：`windrose`（Node.js `>=26.9.0 <27`，`pnpm@10.11.0`）
 
@@ -376,7 +378,7 @@ pnpm --dir adapters/claude install --frozen-lockfile
 ### Phase 3：远期架构储备（契合远程工作台定位，但不挤占当前排期）
 
 - **只读会话跟随（`_session/read`）**：面向“白天在工作机终端/IDE 跑长任务、离开电脑后拿手机看进展”的跨设备场景，Codex `2.16.1` 与 Claude `0.118.1` 均已支持不抢 `thread_active_writer` 写锁的只读增量跟看。
-- **MCP-over-ACP（`mcpServers` `type: "acp"`）**：不做通用第三方 MCP 配置后台，但保留作为标准通道，在未来需要时把 Windrose 自身的 [MemoryService](./memory-context-plan.md)、任务历史或交接检索能力按需暴露给 ACP 工具调用，替代把大段记忆硬拼进 prompt 正文。
+- **MCP-over-ACP（`mcpServers` `type: "acp"`）**：不做通用第三方 MCP 配置后台，但保留作为标准通道，在未来需要时把 Windrose 自身的 [MemoryService](../src/memory/service.ts)、任务历史或交接检索能力按需暴露给 ACP 工具调用，替代把大段记忆硬拼进 prompt 正文。
 - **`systemPrompt` 拆分（独立专题评估）**：因涉及 [dialects.ts](../src/memory/dialects.ts) 静态/delta 上下文、[adapter.ts](../src/tools/adapter.ts) 的 `fileReferencePromptBlocks()` 强校验以及 Codex thread detach + reload 语义，待 MemoryService 与文件引用契约专门演进时再整体评估。
 - **ACP v2 正式迁移**：待 ACP v2 规范冻结（GA）且 `session/inject` 标准落地后再评估从 v1 切换。
 

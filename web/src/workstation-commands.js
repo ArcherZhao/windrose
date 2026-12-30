@@ -4,7 +4,7 @@ import { dismissToast, notifyError, notifyStatus } from "./components/ui/toast.j
 import { forkTargetKey, forkTargetSource, setDraft } from "./composer-draft.js";
 import { isSourceRange, isValidSourceRange } from "../../src/handoff.ts";
 import { composerSettingsMediaType, instructionPartsMediaType } from "../../src/instruction-parts.ts";
-import { contextCapability, contextReplay, dispatchPath, expectedWorkstationHeader, isContextCommand } from "./memory-client.js";
+import { contextReplay, dispatchPath, expectedWorkstationHeader, isContextCommand } from "./memory-client.js";
 import { blocksDispatch, canRestoreCommand, taskTitlePath } from "./pending-commands.js";
 import { keepDispatchDrafts, keepTextDrafts } from "./pwa-drafts.js";
 import { documentUrl } from "./workspace-navigation.jsx";
@@ -34,13 +34,8 @@ export function canCheckPendingReceipt(command) {
     taskMovePath.test(command.path));
 }
 
-export function referenceRecoveryNeedsContextReview(command) {
-  return command.contextRecovery === "references-downgraded" && command.input.context && command.input.context.enabled !== false;
-}
-
 export function pendingContextReview(command) {
-  if (command.contextRecovery === "downgraded" || referenceRecoveryNeedsContextReview(command) ||
-      ["identity-changed", "preview-stale"].includes(command.contextRecovery)) {
+  if (["context-unavailable", "identity-changed", "preview-stale"].includes(command.contextRecovery)) {
     return { workstationUuid: command.workstationUuid ?? null };
   }
 }
@@ -149,8 +144,8 @@ export async function restorePendingDispatchCommand({
     const unconfirmed = !canRestoreCommand(command);
     if (unconfirmed &&
       !window.confirm("原派发可能已受理或执行。取回仅结束本地核对，不会撤销原派发。继续吗？")) return;
-    const contextChanged = command.contextRecovery === "downgraded" || command.contextRecovery === "identity-changed";
-    if (contextChanged && !window.confirm(command.contextRecovery === "downgraded"
+    const contextChanged = command.contextRecovery === "context-unavailable" || command.contextRecovery === "identity-changed";
+    if (contextChanged && !window.confirm(command.contextRecovery === "context-unavailable"
       ? "取回草稿后，可在不带上下文的情况下重新确认发送。继续取回？"
       : "当前工作机身份已变化。取回后请重新确认项目、文件引用、会话和上下文。继续取回？")) return;
     const input = { ...command.input };
@@ -202,7 +197,7 @@ export async function sendPendingCommand({
   setTask, wakeTaskPoll, reviewReasonDrafts,
 }, command, checkOnly = false, origin = dispatchOrigin(), { fresh = false, automatic = false } = {}) {
   const {
-    api, beginWrite, clearContextRecovery, dispatchDraftJournal, draftJournal, draftRestoreGenerations, drafts,
+    api, beginWrite, dispatchDraftJournal, draftJournal, draftRestoreGenerations, drafts,
     findPending, getBindingError, hasStoredPending, isLoginError, markContextRecovery, markReceiptMissing,
     removePending, signalRetryResult, updatePendingRecovery, workstation,
   } = client;
@@ -210,7 +205,7 @@ export async function sendPendingCommand({
   if (getBindingError() || !workstation.matchesTarget(command)) return;
   const dispatch = isDispatchCommand(command);
   const checkingChangedMutation = checkOnly && command.contextRecovery === "identity-changed" && !dispatch;
-  if ((canRestoreCommand(command) && !checkingChangedMutation && command.contextRecovery !== "review-action-downgraded") ||
+  if ((canRestoreCommand(command) && !checkingChangedMutation) ||
       (command.imageRecovery && !checkOnly)) return;
   const titleChange = taskTitlePath.exec(command.path);
   const finishWrite = fresh || automatic || titleChange ? null : beginWrite();
@@ -235,8 +230,6 @@ export async function sendPendingCommand({
   const recent = isRecentCommand(command);
   const preferences = preferencesPath.exec(command.path);
   const boundUuid = command.workstationUuid;
-  const legacyWorkstationCommand = !boundUuid && (preferences || cancellation);
-  let legacyTargetUnverified = false;
   let mutationError;
   const oldStop = cancellation && command.label === "停止旧执行";
   const confirmation = cancellation && command.path.endsWith("/confirm-stopped");
@@ -250,17 +243,9 @@ export async function sendPendingCommand({
   };
   let checkingReceipt = automatic || checkOnly || command.materialTextMissing || (command.externalDigest && !command.input);
   let foundOriginalReceipt = false;
-  let revisionUnavailable = false;
-  let recentRouteMissing = false;
-  let contextRouteMissing = false;
-  let reviewRouteMissing = false;
-  let contextIdentityUnknown = false;
-  let referencesUnavailable = false;
-  let confirmedTarget = false;
-  let verifiedReceiptMissing = false;
+  let contextUnavailable = false;
   let replayed = false;
   const composerDispatch = dispatch && command.input?.composerSettings === true;
-  let composerSettingsUnavailable = false;
   const waitingForImage = fresh && command.input?.imageId ? {
     url: origin.url, visit: origin.visit, message: "截图已上传，正在等待派发受理…",
   } : null;
@@ -272,32 +257,13 @@ export async function sendPendingCommand({
   }
   try {
     let receipt;
-    const receiptPath = `/api/commands/${encodeURIComponent(command.key)}`;
-    const workstationHeader = boundUuid ? { [expectedWorkstationHeader]: boundUuid } : undefined;
-    async function lookupReceipt() {
-      const options = { headers: workstationHeader };
-      try {
-        return await api(boundWorkstationPath(receiptPath, boundUuid), options, targetInstanceId);
-      } catch (error) {
-        verifiedReceiptMissing = Boolean(boundUuid && error.fromApi && error.status === 404 &&
-          error.errorCode === "COMMAND_RECEIPT_MISSING");
-        if (!boundUuid || error.status !== 404 || error.errorCode === "COMMAND_RECEIPT_MISSING") throw error;
-        // An old service can return an existing receipt without understanding the bound route.
-        return api(receiptPath, options, targetInstanceId);
-      }
-    }
-    if (!fresh && (dispatch || reviewAction || boundUuid || (!automatic && legacyWorkstationCommand))) {
+    const workstationHeader = { [expectedWorkstationHeader]: boundUuid };
+    const lookupReceipt = () => api(boundWorkstationPath(`/api/commands/${encodeURIComponent(command.key)}`, boundUuid),
+      { headers: workstationHeader }, targetInstanceId);
+    if (!fresh) {
       const target = automatic ? await readReceiptTarget(targetInstanceId) : await api("/api/bootstrap", undefined, targetInstanceId);
       if (superseded()) return "automatic-stale";
-      confirmedTarget = Boolean(boundUuid && boundUuid === target.workstationUuid);
-      const originalIdentityUnknown = !boundUuid && Boolean(target.workstationUuid);
-      legacyTargetUnverified = Boolean(originalIdentityUnknown && legacyWorkstationCommand);
-      reviewRouteMissing = reviewAction && target.capabilities?.independentReview !== true;
-      const replay = originalIdentityUnknown ? "receipt-only" :
-        reviewRouteMissing && (!target.workstationUuid || target.workstationUuid === boundUuid) ? "receipt-only" :
-        contextCommand ? contextReplay(command, target) :
-        !boundUuid || boundUuid === target.workstationUuid ? "original" :
-        target.workstationUuid ? "identity-changed" : "receipt-only";
+      const replay = contextReplay(command, target);
       if (replay === "identity-changed") {
         markContextRecovery(command, "identity-changed");
         setQueueReload(value => value + 1);
@@ -306,25 +272,11 @@ export async function sendPendingCommand({
         return mutationError;
       }
       if (replay === "receipt-only") {
-        contextRouteMissing = contextCommand || (dispatch && boundUuid === null);
-        contextIdentityUnknown = (dispatch || reviewAction) && (originalIdentityUnknown ||
-          (boundUuid !== null && (!contextCommand || (!boundUuid && contextCapability(target)))));
-        checkingReceipt = true;
-      }
-      if (composerDispatch && target.capabilities?.composerSettings !== true) {
-        composerSettingsUnavailable = true;
-        checkingReceipt = true;
-      }
-      if (command.input?.revisionOfReviewId && target.capabilities?.reviewRevision !== true) {
-        revisionUnavailable = true;
-        checkingReceipt = true;
-      }
-      if (structuredDispatch && target.capabilities?.projectFileReferences !== true) {
-        referencesUnavailable = true;
+        contextUnavailable = true;
         checkingReceipt = true;
       }
     }
-    if (!fresh && !checkingReceipt && (dispatch || reviewAction || boundUuid)) {
+    if (!fresh && !checkingReceipt) {
       try {
         receipt = await lookupReceipt();
         foundOriginalReceipt = true;
@@ -336,10 +288,6 @@ export async function sendPendingCommand({
       replayed = !fresh;
       automaticReceiptChecks.current.delete(command.key);
       if (replayed) receiptTarget.current = null;
-      if (command.contextRecovery === "review-action-downgraded") {
-        // The POST can commit even if the browser loses its response.
-        clearContextRecovery(command);
-      }
       try {
         const writePath = dispatch || reviewAction || lifecycle || titleChange || taskMove ? boundWorkstationPath(command.path, boundUuid) : command.path;
         receipt = await api(writePath, {
@@ -350,32 +298,9 @@ export async function sendPendingCommand({
           body: JSON.stringify(command.input),
         }, targetInstanceId);
       } catch (error) {
-        if (error.fromApi && error.errorCode === "TASK_NOT_FOUND") throw error;
-        if (composerDispatch && error.status === 415) {
-          composerSettingsUnavailable = true;
-        } else if (structuredDispatch && error.status === 415) {
-          referencesUnavailable = true;
-        } else {
-          const routeMissing = error.status === 404 && error.errorCode !== "DISPATCH_REJECTED";
-          recentRouteMissing = recent && routeMissing && error.fromApi;
-          reviewRouteMissing = reviewAction && routeMissing && (!error.fromApi || error.message === "Not Found");
-          contextRouteMissing = contextCommand && routeMissing;
-          if (!reviewRouteMissing) {
-            if (routeMissing && boundUuid && !contextCommand) {
-              const target = await api("/api/bootstrap", undefined, targetInstanceId);
-              if (target.workstationUuid && target.workstationUuid !== boundUuid) {
-                markContextRecovery(command, "identity-changed");
-                setQueueReload(value => value + 1);
-                report("工作机身份已变化。原请求已保留，可取回草稿后在当前工作机重新确认。");
-                return;
-              }
-              contextRouteMissing = !target.workstationUuid;
-            }
-            if (!contextRouteMissing && (fresh || !(excerpt || fork || recent) || error.status !== 404 || !error.fromApi ||
-              error.errorCode === "DISPATCH_REJECTED")) throw error;
-          }
-        }
-        // A downgraded workstation can still return a receipt for an earlier submission.
+        if (!contextCommand || error.errorCode !== "MEMORY_DISABLED") throw error;
+        // Memory was disabled after this request was prepared. An earlier submission may still have a receipt.
+        contextUnavailable = true;
         checkingReceipt = true;
       }
     }
@@ -552,7 +477,7 @@ export async function sendPendingCommand({
     if (superseded()) return "automatic-stale";
     if (error.errorCode === "TARGET_BINDING_CHANGED") {
       report("原请求已保留，可在恢复原连接后核对。");
-    } else if (command.workstationUuid && error.errorCode === "WORKSTATION_IDENTITY_CHANGED") {
+    } else if (error.errorCode === "WORKSTATION_IDENTITY_CHANGED") {
       if (automatic) receiptTarget.current = null;
       markContextRecovery(command, "identity-changed");
       setQueueReload(value => value + 1);
@@ -598,48 +523,26 @@ export async function sendPendingCommand({
     } else if (recent && !checkingReceipt && [400, 404, 409, 422].includes(error.status)) {
       // Another tab may already have submitted this same key.
       const staleRecent = error.fromApi && error.status === 409 && error.errorCode === "AUTO_RESUME_STALE";
-      if ((staleRecent || recentRouteMissing) &&
-        dispatchPath(command) === `/api/tasks/${encodeURIComponent(currentTaskId.current)}/assignments/recent`) {
+      if (staleRecent && dispatchPath(command) === `/api/tasks/${encodeURIComponent(currentTaskId.current)}/assignments/recent`) {
         invalidateTaskDetail();
       }
-      const message = recentRouteMissing ? "当前工作机不支持自动续聊" : error.message;
-      report(`${message}。原请求仍待核对。`);
+      report(`${error.message}。原请求仍待核对。`);
     } else if (checkingReceipt && error.fromApi && error.status === 404 && error.errorCode === "COMMAND_RECEIPT_MISSING") {
-      const missingOnOriginalTarget = verifiedReceiptMissing && confirmedTarget;
       if (command.externalDigest) {
         markReceiptMissing(command.key);
         report("暂未找到跨机交接回执。重新选择相同材料和指令可用原请求重试。");
         return automatic ? "receipt-missing" : undefined;
       }
-      if (missingOnOriginalTarget) {
-        const current = findPending(command.key);
-        const unblock = automatic && current && blocksDispatch(current);
-        if (current && !current.receiptMissing && (unblock || revisionUnavailable)) {
-          markReceiptMissing(command.key);
-        }
-        if (unblock) setDispatchNotice(notice => notice?.pendingKey === command.key ? null : notice);
+      const current = automatic && findPending(command.key);
+      if (current && blocksDispatch(current)) {
+        markReceiptMissing(command.key);
+        setDispatchNotice(notice => notice?.pendingKey === command.key ? null : notice);
       }
-      if (reviewAction && reviewRouteMissing) {
-        markContextRecovery(command, "review-action-downgraded");
-        setReload(value => value + 1);
-        report("工作机当前不支持审稿或裁决，暂未查到原回执。可保留原请求，待恢复支持后重新确认。");
-      } else if (contextIdentityUnknown) {
-        markContextRecovery(command, "identity-changed");
-        setQueueReload(value => value + 1);
-        report("原请求没有可核对的工作机身份，可取回草稿后在当前工作机重新确认。");
-      } else if (contextRouteMissing) {
-        markContextRecovery(command, "downgraded");
+      if (contextUnavailable) {
+        markContextRecovery(command, "context-unavailable");
         setReload(value => value + 1);
         setQueueReload(value => value + 1);
-        report("工作机已降级且原请求未入库，请确认是否在不带上下文的情况下重新发送。");
-      } else if (referencesUnavailable) {
-        markContextRecovery(command, "references-downgraded");
-        setReload(value => value + 1);
-        report("工作机当前不支持结构化文件引用。可取回草稿，将引用转为路径文字后重新提交。");
-      } else if (composerSettingsUnavailable) {
-        updatePendingRecovery(command, "rejected");
-        setReload(value => value + 1);
-        report("工作机当前无法核对会话设置。原请求未入库，可取回草稿并重新提交。");
+        report("工作机已关闭记忆且原请求未入库，请确认是否在不带上下文的情况下重新发送。");
       } else if (command.materialTextMissing) {
         updatePendingRecovery(command, "noReceipt");
         report("工作机暂未找到原回执。可继续核对，或确认原派发可能已受理后取回草稿并重新选材。");
@@ -647,16 +550,10 @@ export async function sendPendingCommand({
         updatePendingRecovery(command, "noReceipt");
         report("工作机暂未找到原回执。可复制原指令并结束核对。");
       } else if (excerpt && hasExcerptSource(command)) {
-        report("工作机暂未找到回执。可升级后重试，或取回交接草稿。");
+        report("工作机暂未找到回执。可用同一请求重试，或取回交接草稿。");
       } else if (fork && hasForkSource(command)) {
         report("工作机暂未找到回执。可继续核对，或确认受理状态未知后取回分叉草稿。");
-      } else if (revisionUnavailable) {
-        report("当前工作机无法记录审稿修订归因，且未找到原回执。可取回草稿并明确移除关联。");
-      } else if (recentRouteMissing) {
-        report("当前工作机不支持自动续聊，且暂未找到原回执。原请求仍待核对。");
-      } else if (legacyTargetUnverified || (automatic && legacyWorkstationCommand)) {
-        report("暂未查到旧请求回执，原工作机身份无法核实。原请求已保留。");
-      } else if (!automatic || !missingOnOriginalTarget) {
+      } else if (!automatic) {
         report("工作机暂未找到回执。可用同一请求重试。");
       }
       return automatic ? "receipt-missing" : mutationError;
@@ -672,12 +569,6 @@ export async function sendPendingCommand({
       updatePendingRecovery(command, "rejected");
       setReload(value => value + 1);
       report(`${error.message}。工作机未受理，可取回原派发草稿。`);
-    } else if (!checkingReceipt && isMaterialCommand(command) && error.status === 404 && error.fromApi && fresh) {
-      updatePendingRecovery(command, "rejected");
-      report("当前工作机或中继不支持固定材料交接。可取回草稿并明确移除材料。");
-    } else if (!checkingReceipt && fork && error.status === 404 && error.fromApi && fresh) {
-      updatePendingRecovery(command, "rejected");
-      report("当前工作机或中继不支持分叉派发。可取回草稿后改用带交接新开。");
     } else if (!checkingReceipt && !dispatch && error.fromApi && [400, 404, 409, 413, 415, 422].includes(error.status)) {
       removePending(command.key);
       if ((lifecycle || titleChange || taskMove) && [404, 409].includes(error.status)) setReload(value => value + 1);
@@ -733,13 +624,14 @@ export async function submitCommand({
     setMessage(pendingProblem);
     return;
   }
-  const contextCommand = isContextCommand({ path, input });
-  const structuredDispatch = Boolean(input.instructionParts);
   const expectedWorkstation = snapshot ? snapshot.expectedWorkstationUuid : bootstrap?.workstationUuid;
-  if ((external || contextCommand || structuredDispatch || reviewAction || lifecycle || titleChange || taskMove) && !expectedWorkstation) {
-    if (reviewAction || titleChange || taskMove) return { message: "暂时无法确认工作机身份，请稍后重试。" };
-    if (lifecycle) notifyError("暂时无法确认工作机身份，请稍后重试。");
-    else setMessage("暂时无法确认工作机身份，请稍后重试。");
+  if (!expectedWorkstation) {
+    const message = "暂时无法确认工作机身份，请稍后重试。";
+    if (reviewAction || titleChange || taskMove) return { message };
+    if (lifecycle) notifyError(message);
+    else if (cancelTaskId) setCancelMessage(message);
+    else if (preferences) reportPreferenceFailure(message, preferences[1], input.projectId, dispatchOrigin(), input.kind);
+    else setMessage(message);
     return;
   }
   const finishWrite = titleChange ? null : beginWrite();
@@ -753,27 +645,6 @@ export async function submitCommand({
     setCancelMessage("");
   }
   try {
-    // A failed capability check has no dispatch receipt. Keep the draft editable
-    // without creating a pending command or uploading an attachment.
-    if (expectedWorkstation === null || input.revisionOfReviewId) {
-      try {
-        const target = await api("/api/bootstrap", undefined, targetInstanceId);
-        if ((target.workstationUuid ?? null) !== expectedWorkstation) {
-          setReload(value => value + 1);
-          setMessage("工作机身份已变化。草稿已保留，请在当前工作机重新确认。");
-          return;
-        }
-        if (input.revisionOfReviewId && target.capabilities?.reviewRevision !== true) {
-          setReload(value => value + 1);
-          setMessage("工作机已停止支持修订归因。尚未发送，请核对草稿。");
-          return;
-        }
-      } catch (error) {
-        if (isLoginError(error)) setNeedsLogin(true);
-        setMessage(`${error.message}。草稿已保留，可在恢复连接后重新确认。`);
-        return;
-      }
-    }
     const draftWrites = [];
     if (!external && snapshot && keepTextDrafts()) {
       draftWrites.push(draftJournal.record(snapshot.key, snapshot.revision, input.instruction, undefined, snapshot.contextReview, input));
@@ -796,14 +667,13 @@ export async function submitCommand({
         const imagePath = `/api/projects/${encodeURIComponent(snapshot.projectId)}/input-images?${query}`;
         const uploaded = await api(boundWorkstationPath(imagePath, expectedWorkstation), {
           method: "POST", headers: { "Content-Type": mimeType,
-            ...(expectedWorkstation ? { [expectedWorkstationHeader]: expectedWorkstation } : {}) }, body: file,
+            [expectedWorkstationHeader]: expectedWorkstation }, body: file,
         }, targetInstanceId);
         if (typeof uploaded.imageId !== "string" || !uploaded.imageId) throw new Error("上传回执缺少图片标识。");
         input = { ...input, imageId: uploaded.imageId };
       } catch (error) {
         if (isLoginError(error)) setNeedsLogin(true);
-        const bindingRejected = expectedWorkstation &&
-          ([404, 415].includes(error.status) || error.errorCode === "WORKSTATION_IDENTITY_CHANGED");
+        const bindingRejected = error.errorCode === "WORKSTATION_IDENTITY_CHANGED";
         let retained = drafts.current.get(snapshot.key);
         if (retained === draft && retained?.revision === snapshot.revision) {
           if (bindingRejected && !retained.contextReview) {
@@ -836,7 +706,7 @@ export async function submitCommand({
     if (original && !window.confirm("原跨机交接仍待核对。使用原请求标识重试？")) return;
     const command = { key: original?.key ?? crypto.randomUUID(), path, input, label,
       ...(externalDigest ? { externalDigest } : {}),
-      ...(expectedWorkstation !== undefined ? { workstationUuid: expectedWorkstation } : {}),
+      workstationUuid: expectedWorkstation,
       ...(targetInstanceId ? { instanceId: targetInstanceId } : {}),
       ...(workstation.targetBinding ? { targetBinding: workstation.targetBinding } : {}),
     };

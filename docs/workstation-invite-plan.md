@@ -1,5 +1,7 @@
 # Windrose 公网网关与一次性邀请方案
 
+状态：工作机侧已实现，加入步骤见 [README](../README.md)。网关代码不在本仓库，其部署状态未在此核对。
+
 最终入口采用 Nginx + Node.js Windrose 网关。网关负责网页登录、持久会话、工作机目录、动态转发和登记 HTTP 入口。现有 SSH 中继和特权登记程序继续管理工作机接入与撤销。公网浏览器沿用现有域名，工作机侧栏可以直接切机派单。加减机器独立提交成员数据，无需重载代理配置或重启网关。
 
 ## 组件职责
@@ -13,7 +15,7 @@
 
 - 网页登录沿用现有管理员邮箱。首次切换前，管理员通过可信运维入口为新网关设置登录密码，由网关的密码管理流程统一生成和验证 `$2b$` bcrypt 哈希。密码通过受保护的交互输入。网关异步验证密码并限制并发和排队深度。登录成功后在网关专属 SQLite 保存会话摘要、账号凭据版本和有效期，浏览器只持有 `Secure`、`HttpOnly`、`SameSite=Lax` 的 `__Host-` Cookie。普通请求按摘要索引查询会话，网关重启后可恢复未失效会话。 [会话 Cookie 属性](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Set-Cookie) · [bcrypt 异步验证](https://github.com/kelektiv/node.bcrypt.js#why-is-async-mode-recommended-over-sync-mode)
 - 会话失效同时作用于新请求和已建立的 SSE。退出撤销当前会话，改密切换账号凭据版本并撤销旧会话，到期按绝对有效期关闭尚在传输的流。网关按会话登记流，失效时主动关闭。重连和其他新 API 请求返回 `401`。页面导航可跳转到当前站点内的登录页。
-- 本机侧栏使用独立设备凭据。工作机生成随机访问令牌，把摘要绑定到登记证明，ECS 只保存摘要。本机后端从私有配置读取原值，浏览器只看到目标和状态。设备授权沿用现有代理的操作约束，覆盖方法、路径和需要检查的请求参数。普通推送订阅可用，启用审批通知只允许满足现有审批条件的网页登录入口。该判断只解析对应操作的有界请求体，图片上传和事件流继续走流式代理。 [现有方法与路径](../src/server/remote-workstations.ts#L35) · [审批通知限制](../src/server/remote-workstations.ts#L208)
+- 本机侧栏使用独立设备凭据。工作机生成随机访问令牌，把摘要绑定到登记证明，ECS 只保存摘要。本机后端从私有配置读取原值，浏览器只看到目标和状态。设备授权沿用现有代理的操作约束，覆盖方法、路径和需要检查的请求参数。普通推送订阅可用，启用审批通知只允许满足现有审批条件的网页登录入口。该判断只解析对应操作的有界请求体，图片上传和事件流继续走流式代理。 [现有方法与路径](../src/server/remote-workstations.ts) · [审批通知限制](../src/server/remote-workstations.ts)
 - 公网工作台沿用同一所有者管理多台可信工作机的模型。`/w/<id>/` 下的页面同属一个浏览器来源，成员权限仍由管理员签发的邀请或运维入口决定。网关不会使用公网会话授权加撤机器。
 
 ## 一次性邀请
@@ -42,7 +44,7 @@
 
 ## 代理验收契约
 
-- 网关从已生效的成员数据取上游 `127.0.0.1:<relayPort>`，使用对应的工作机受信证书校验 TLS 和 `windrose-workstation.internal` 服务名。保留原公网 Host、合法来源校验、目标实例校验和幂等键语义。过滤客户端的代理身份头、入口凭据和逐跳头，只向目标注入该机的代理密钥。工作机响应不能设置门户会话 Cookie、扩大 Service Worker 范围或控制 Nginx 的内部跳转。 [现有工作机校验](../src/server/main.ts#L705) · [Node HTTPS 客户端](https://nodejs.org/api/https.html#httpsrequestoptions-callback)
+- 网关从已生效的成员数据取上游 `127.0.0.1:<relayPort>`，使用对应的工作机受信证书校验 TLS 和 `windrose-workstation.internal` 服务名。保留原公网 Host、合法来源校验、目标实例校验和幂等键语义。过滤客户端的代理身份头、入口凭据和逐跳头，只向目标注入该机的代理密钥。工作机响应不能设置门户会话 Cookie、扩大 Service Worker 范围或控制 Nginx 的内部跳转。 [现有工作机校验](../src/server/main.ts) · [Node HTTPS 客户端](https://nodejs.org/api/https.html#httpsrequestoptions-callback)
 - 保留 `/w/<id>/` 及现有深链、首页、PWA、静态资源缓存和分享语义。复用现有目标绑定、图片上传限额、派单回执和幂等行为。目标离线只影响对应工作机。
 - 两层代理均按流式转发任务事件，处理客户端中断、上游超时及背压。Nginx 对事件流关闭响应缓冲。网关限制每个上游的活跃流和连接队列，预留普通派单请求的连接容量。加机和撤销其他机器时，与现有成员的连接继续运行。 [Nginx 响应缓冲](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_buffering)
 

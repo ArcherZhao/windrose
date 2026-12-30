@@ -758,37 +758,11 @@ reviewTest("保存的审稿归因随派发设置恢复，能力降级后必须�
   expect(response.request().postDataJSON()).not.toHaveProperty("revisionOfReviewId");
 });
 
-reviewTest("修订发送前降级时直接保留草稿，未投递不产生待核对命令", async ({ page, request, workstation }) => {
-  const { origin } = workstation;
-  const { taskId, reviewId } = await createReviewedTask(origin, request);
-  await page.goto(`${origin}/?task=${taskId}#assignment-${reviewId}`);
-  page.on("dialog", dialog => dialog.accept());
-  await page.getByRole("button", { name: "带意见回原会话修订" }).click();
-  const remove = page.getByRole("button", { name: "移除审稿关联" });
-  await expect(remove).toBeVisible();
-  const bootstrap = await (await request.get(`${origin}/api/bootstrap`)).json();
-  await page.route("**/api/bootstrap", route => route.fulfill({
-    json: { ...bootstrap, capabilities: { ...bootstrap.capabilities, reviewRevision: false } },
-  }));
-  const send = page.getByRole("button", { name: "发送消息", exact: true });
-  await send.click();
-  await expect(page.getByText("当前工作机无法记录审稿修订归因。请明确移除关联后发送。")).toBeVisible();
-  await expect(input(page)).toHaveText(/补充边界测试/);
-  await expect(page.getByRole("region", { name: "待核对提交" })).toHaveCount(0);
-  expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
-  await remove.click();
-  await expect(send).toBeEnabled();
-});
-
 for (const handoff of [false, true]) {
-  reviewTest(`降级后取回回执未知的${handoff ? "整段交接" : "续聊"}修订必须先确认`, async ({ page, request, workstation }) => {
+  reviewTest(`取回回执未知的${handoff ? "整段交接" : "续聊"}修订必须先确认`, async ({ page, request, workstation }) => {
     const { origin } = workstation;
     const { taskId, original, reviewId, workstationUuid } = await createReviewedTask(origin, request);
     const [, review] = await taskAssignments(origin, request, taskId);
-    const bootstrap = await (await request.get(`${origin}/api/bootstrap`)).json();
-    await page.route("**/api/bootstrap", route => route.fulfill({
-      json: { ...bootstrap, capabilities: { ...bootstrap.capabilities, reviewRevision: false } },
-    }));
     const path = `/api/tasks/${taskId}/assignments`;
     const key = randomUUID();
     const instruction = "保留未决修订";
@@ -813,8 +787,7 @@ for (const handoff of [false, true]) {
     await restore.click();
     await expect(pending).toHaveCount(0);
     await expect(input(page)).toHaveText(instruction);
-    await expect(page.locator("#dispatch .send-button")).toBeDisabled();
-    await page.getByRole("button", { name: "移除审稿关联" }).click();
+    await expect(page.getByRole("button", { name: "移除审稿关联" })).toBeVisible();
     await expect(page.locator("#dispatch .send-button")).toBeEnabled();
     expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
   });

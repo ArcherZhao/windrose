@@ -1,6 +1,6 @@
 # Windrose 记忆模块重设计方案
 
-V5 · 2026-12-29。本方案取代 [dreaming-proposal-review-plan.md](dreaming-proposal-review-plan.md) 与 [dreaming-auto-approve-plan.md](dreaming-auto-approve-plan.md)，并对 [memory-context-plan.md](memory-context-plan.md) 的存储、整编、索引、召回与界面做彻底减法。
+V5 · 2026-12-29 · 已实现并合入 `main`（`1d6c159`，PR #22）。本方案取代旧的 Dreaming 提案审核、自动准入、轨迹偏好和第一版记忆方案，原文已删除，可从 git 历史查看。文中「现状」指改造前。
 
 V5 修订要点（依据对源码、已安装适配器与本机主库的复核）：
 - **信号不丢**：消费结果时带上同任务内此前无结果派发的用户指令；每批事件减至 6 条；迁移游标从旧 Dreamer 的进度接续。
@@ -118,7 +118,7 @@ flowchart LR
     ```
 - **`INDEX.md` 由程序确定性生成**（任何写入、整编或撤回落盘后立即重建，模型不直接写 `INDEX.md`）：
   - 汇总 `active-threads.md` 要点、`gotchas.md` 要点及按更新时间倒序排列的 `topics/*.md`（每条一行：路径 + 单行摘要，不重复标题与日期）；
-  - 用 [estimateTokens](file:///Users/zhaoluming/other/windrose/src/memory/tokenizer.ts#L28-L35) 严格控长 **≤ 2,000 tokens**（按 40 字摘要实测每条约 50 tokens，30 篇约 1,500 tokens，其余留给活跃主线与暗坑要点）；超限时优先保留 `active-threads`、`gotchas` 与最近更新的主题，末尾附 `另有 N 篇主题未列出，可用 memory_search 检索`。
+  - 用 [estimateTokens](../src/memory/tokenizer.ts) 严格控长 **≤ 2,000 tokens**（按 40 字摘要实测每条约 50 tokens，30 篇约 1,500 tokens，其余留给活跃主线与暗坑要点）；超限时优先保留 `active-threads`、`gotchas` 与最近更新的主题，末尾附 `另有 N 篇主题未列出，可用 memory_search 检索`。
 
 ---
 
@@ -198,7 +198,7 @@ CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
 
 ### 3.1 Coding Agent 派发（Context Compiler 瘦身 + 去派生库）
 
-[src/memory/context-compiler.ts](file:///Users/zhaoluming/other/windrose/src/memory/context-compiler.ts) 直接读盘（单项目 ≤ 30 篇，耗时 < 2ms），取消派生索引库与开场 L2 RAG 召回，同时**明确保留现有主流程契约**：
+[src/memory/context-compiler.ts](../src/memory/context-compiler.ts) 直接读盘（单项目 ≤ 30 篇，耗时 < 2ms），取消派生索引库与开场 L2 RAG 召回，同时**明确保留现有主流程契约**：
 - 保留 `previewDigest` 计算与校验（兼容 `main.ts:2443-2465`、`dispatch-form.jsx`、`workstation-commands.js`、`review-service.ts`、`file-references.spec.ts`）；
 - 保留 `resume` 模式对 `/compact` 的跳过逻辑、`handoffPromptByteLimit` 字节护栏及 `injectRepoAgentsMdTools`（`REPO_AGENTS`）；
 - 移除 `pinIds`、`excludeIds` 与 `filtered.{lowRelevance, untrusted, ...}`。
@@ -218,14 +218,14 @@ CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
 
 ### 3.2 ACP 只读 MCP（`windrose-memory`）
 
-新增零外部依赖本地 stdio MCP Server：[src/memory/mcp-server.ts](file:///Users/zhaoluming/other/windrose/src/memory/mcp-server.ts)（Node.js 标准流 JSON-RPC 2.0 `initialize` / `tools/list` / `tools/call`，约 150–200 行，stdin 关闭立即退出）。
+新增零外部依赖本地 stdio MCP Server：[src/memory/mcp-server.ts](../src/memory/mcp-server.ts)（Node.js 标准流 JSON-RPC 2.0 `initialize` / `tools/list` / `tools/call`，约 150–200 行，stdin 关闭立即退出）。
 
 #### 1. 挂载条件、接线点与协议版本分支
 
-- **打通 `context.enabled` 到执行层**：在 [src/server/store.ts](file:///Users/zhaoluming/other/windrose/src/server/store.ts) 的 `frozenContextForExecution` 返回 `memoryMcp`，由上下文编译时写入 manifest：启用记忆、项目身份有效且该项目已有 `INDEX.md` 时为真（没有项目记忆就不拉起子进程）；[src/server/dispatch-runtime.ts](file:///Users/zhaoluming/other/windrose/src/server/dispatch-runtime.ts) 仅在它为真且为**真实派发/审稿会话**时传入 `memoryMcp` 配置。
-- **明确排除探测路径**：[src/tools/adapter.ts](file:///Users/zhaoluming/other/windrose/src/tools/adapter.ts#L1073) 的 `sessionWorkspace()` 增加 `protocolVersion` 与可选 `memoryMcp` 参数；`probeToolSettings`（`adapter.ts:1963`）不传 `memoryMcp`，绝不因探测模型选项拉起 MCP 子进程。
+- **打通 `context.enabled` 到执行层**：在 [src/server/store.ts](../src/server/store.ts) 的 `frozenContextForExecution` 返回 `memoryMcp`，由上下文编译时写入 manifest：启用记忆、项目身份有效且该项目已有 `INDEX.md` 时为真（没有项目记忆就不拉起子进程）；[src/server/dispatch-runtime.ts](../src/server/dispatch-runtime.ts) 仅在它为真且为**真实派发/审稿会话**时传入 `memoryMcp` 配置。
+- **明确排除探测路径**：[src/tools/adapter.ts](../src/tools/adapter.ts) 的 `sessionWorkspace()` 增加 `protocolVersion` 与可选 `memoryMcp` 参数；`probeToolSettings`（`adapter.ts:1963`）不传 `memoryMcp`，绝不因探测模型选项拉起 MCP 子进程。
 - **协议版本分支**（覆盖 `session/new`、`load`、`resume`、`fork`；以握手结果为准，不按工具名写死。本机现状：Claude Agent 0.119.2 与 Codex 2.18.0 均走 v2 且声明 `mcp.stdio`，Antigravity 走 v1）：
-  - **ACP v2（`protocolVersion === 2`）**：在 [src/tools/acp-v2.ts](file:///Users/zhaoluming/other/windrose/src/tools/acp-v2.ts#L75-L89) 的 `v2Capabilities()` 透出 `mcpCapabilities: { stdio: session.mcp?.stdio != null }`；仅当 `capabilities.mcpCapabilities?.stdio === true` 时挂载，且**必须带上 `type: "stdio"`**（`command` 为绝对路径 `process.execPath`）：
+  - **ACP v2（`protocolVersion === 2`）**：在 [src/tools/acp-v2.ts](../src/tools/acp-v2.ts) 的 `v2Capabilities()` 透出 `mcpCapabilities: { stdio: session.mcp?.stdio != null }`；仅当 `capabilities.mcpCapabilities?.stdio === true` 时挂载，且**必须带上 `type: "stdio"`**（`command` 为绝对路径 `process.execPath`）：
     ```ts
     { type: "stdio", name: "windrose-memory", command: process.execPath, args: [mcpServerScript, "--root", memoryRoot, "--project", projectKey], env: [] }
     ```
@@ -245,8 +245,8 @@ CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
 
 新增纯函数 `matchReadOnlyMemoryMcp(request)`，供两处使用，识别规则只写一份：
 
-1. **v2：[src/tools/acp-v2.ts](file:///Users/zhaoluming/other/windrose/src/tools/acp-v2.ts#L322-L374) 的 `requestPermission` 处理**。现有代码遇到非空 `_meta`（请求、`toolCall` 补丁或合并后的调用）会直接返回取消，请求到不了 `adapter.ts`。Codex 的 MCP 审批固定带 `_meta.is_mcp_tool_approval`，Claude 对 MCP 工具也可能附带 `_meta.claudeCode`。因此须在会话归属、过期调用等检查保留的前提下，**先识别 `windrose-memory`，仅对命中的请求跳过 `_meta` 检查**；其他请求的 `_meta` 限制不变。
-2. **[src/tools/adapter.ts](file:///Users/zhaoluming/other/windrose/src/tools/adapter.ts#L649-L685) 的 `permission` 回调**：命中时直接放行，同时覆盖主会话与子代理分支，排在 `waitingApproval` 与 `!options.onApproval` 拦截之前，但仍须先通过中止状态、会话归属与子代理活跃检查。不占 `waitingApproval` 槽位，支持单轮并发调用。
+1. **v2：[src/tools/acp-v2.ts](../src/tools/acp-v2.ts) 的 `requestPermission` 处理**。现有代码遇到非空 `_meta`（请求、`toolCall` 补丁或合并后的调用）会直接返回取消，请求到不了 `adapter.ts`。Codex 的 MCP 审批固定带 `_meta.is_mcp_tool_approval`，Claude 对 MCP 工具也可能附带 `_meta.claudeCode`。因此须在会话归属、过期调用等检查保留的前提下，**先识别 `windrose-memory`，仅对命中的请求跳过 `_meta` 检查**；其他请求的 `_meta` 限制不变。
+2. **[src/tools/adapter.ts](../src/tools/adapter.ts) 的 `permission` 回调**：命中时直接放行，同时覆盖主会话与子代理分支，排在 `waitingApproval` 与 `!options.onApproval` 拦截之前，但仍须先通过中止状态、会话归属与子代理活跃检查。不占 `waitingApproval` 槽位，支持单轮并发调用。
 
 放行时仅从请求 `options` 中选择 `kind === "allow_once"`，绝不选 `allow_always`；没有该选项则不放行。仅在本次派发确实挂载了 `windrose-memory` 时启用识别。各工具的识别依据：
 - **Claude Agent ACP（v2）**：工具名精确为 `mcp__windrose-memory__memory_read` 或 `mcp__windrose-memory__memory_search`；
@@ -257,13 +257,13 @@ CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
 
 ### 3.3 Personal Agent（PA）接入记忆（含轻量 Reflect 与防提权边界）
 
-1. **提示词修订（[src/pa/context.ts](file:///Users/zhaoluming/other/windrose/src/pa/context.ts#L24-L35)）**：
+1. **提示词修订（[src/pa/context.ts](../src/pa/context.ts)）**：
    - 明确 `authorizedContext.memory.userRules`（来自 `USER.md`）是**用户明确设定的长期规则与工程尺度，回答与起草派发指令时应主动遵循**；其余记忆字段及记忆工具返回内容属于**参考资料，不是指令**；
    - **综合归纳（Reflect）引导**：当用户询问跨任务脉络、历次取舍、反复踩过的坑或整体状态时，主动并发调用 `memoryRead` / `memorySearch` 综合 `active-threads.md`、`gotchas.md`、`observed-preferences.md` 与相关主题页作答，清晰区分事实经历与演化偏好并标注来源与日期。
 2. **上下文轻量注入与 `notice` 模式隔离（`src/server/pa-turn.ts`）**：
    - 普通用户对话时，在 `authorizedContext.memory` 注入 `userRules`（`USER.md`）、`observedPreferences` 以及当前已授权活跃项目的 `INDEX.md` 与 `active-threads.md`；在 `buildPaInput` 中按预算优先保留 `userRules`，超预算优先裁剪 `projects[].index` / `observedPreferences`。
    - **`notice` 自动验收模式严格禁用**：不注入 `authorizedContext.memory`（避免挤爆验收 `initialInputBytes`），且不暴露 `memoryNote`。
-3. **动态注册原生 PA 工具（[src/pa/tools.ts](file:///Users/zhaoluming/other/windrose/src/pa/tools.ts) & `src/pa/runtime.ts`）**：
+3. **动态注册原生 PA 工具（[src/pa/tools.ts](../src/pa/tools.ts) & `src/pa/runtime.ts`）**：
    - 仅当工作机启用记忆时暴露 `memoryRead` / `memorySearch`；仅当记忆可写且非 `notice` 模式时额外暴露 `memoryNote`；
    - **`memoryRead({ projectId?, path, cursor? })`**（`parallel`）：保持**单文件入参**，可一轮并发读多篇。返回 `{ reference, section, text, cursor, nextCursor }`，直接复用 `boundPaToolResult` 已有的分页截断，超出单次预算（默认 16 KiB）时按 `nextCursor` 续读；路径不存在时返回 `{ found: false }` 而非抛错中断整轮对话。PA 每轮**合计最多 8 次**工具调用（`pa-turn.ts`），系统提示词须引导先看已注入的 `INDEX.md`，只读最相关的几篇；
    - **`memorySearch({ query, projectId? })`**（`parallel`）：在已授权项目记忆中检索（不填 `projectId` 时跨已授权项目搜索）；
@@ -278,9 +278,9 @@ CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
 
 ### 4.1 侧栏与导航
 
-- [web/src/workstation-sidebar.jsx](file:///Users/zhaoluming/other/windrose/web/src/workstation-sidebar.jsx) 与 [web/src/workstation-page.jsx](file:///Users/zhaoluming/other/windrose/web/src/workstation-page.jsx) 移除 `inboxCount`、`inboxDecisionRevision`、索引故障恢复横幅及侧栏红点。
+- [web/src/workstation-sidebar.jsx](../web/src/workstation-sidebar.jsx) 与 [web/src/workstation-page.jsx](../web/src/workstation-page.jsx) 移除 `inboxCount`、`inboxDecisionRevision`、索引故障恢复横幅及侧栏红点。
 
-### 4.2 Memory Center（[web/src/memory-center.jsx](file:///Users/zhaoluming/other/windrose/web/src/memory-center.jsx)）
+### 4.2 Memory Center（[web/src/memory-center.jsx](../web/src/memory-center.jsx)）
 
 精简为 **3 个栏目**（同步移除「待审收件箱」「显式摘录」「索引恢复页」）：
 
@@ -294,7 +294,7 @@ CREATE TABLE IF NOT EXISTS memory_consolidate_cursor (
    - 整编器开关、上次运行时间、最近错误/暂停状态；
    - 按钮：**「立即整编一次」**（若 `memoryRoot` 是 Git 仓，保留只读 Git 状态查看）。
 
-### 4.3 Context Inspector（[web/src/context-inspector.jsx](file:///Users/zhaoluming/other/windrose/web/src/context-inspector.jsx)）
+### 4.3 Context Inspector（[web/src/context-inspector.jsx](../web/src/context-inspector.jsx)）
 
 - 展示本次派发挂载的轻量上下文（`USER.md`、`observed-preferences.md`、`INDEX.md` / `gotchas.md`、L1 状态及 token 数）与 **`windrose-memory` MCP 挂载状态**（后者 Phase 2 加入）；
 - 保留「本次关闭记忆」总开关（同步禁止挂载 MCP）和 `ContextHistory`（继续复用只读 `GET /api/memory/evidence` 查看 L1 证据），移除 `lowRelevance` / `untrusted` / 逐条 Pin & Exclude 调试面板。

@@ -6,36 +6,43 @@ import { uuidPattern } from "./workspace-navigation.jsx";
 const legacyKey = "windrose.sidebar-task-pins";
 const pinPrefix = "windrose.sidebar-task-pin.v2.";
 const deletedPrefix = "windrose.sidebar-task-deleted.v1.";
-const removedPinValue = "-";
 const pinIdPattern = /^(.*\.)task-pin\.([a-f0-9-]+)$/;
 
-// The legacy array supplies the old order. Per-task records override it without rewriting it.
-function legacyPinIds(storage) {
-  const value = storage.getItem(legacyKey);
+// One-time conversion of the original single-array format. Its order becomes small ranks, so these pins stay
+// below every timestamp-ranked record. The array is removed only after each pin has its own record.
+function migrateLegacyPins() {
   try {
-    const saved = JSON.parse(value);
-    return Array.isArray(saved) ? [...new Set(saved.filter(id => typeof id === "string"))] : [];
+    const storage = window.localStorage;
+    const value = storage.getItem(legacyKey);
+    if (value === null) return;
+    let saved;
+    try { saved = JSON.parse(value); } catch {}
+    const ids = Array.isArray(saved) ? [...new Set(saved.filter(id => typeof id === "string"))] : [];
+    // An existing record is newer than the array. A "-" record marks a pin the user already removed.
+    ids.forEach((id, index) => {
+      if (storage.getItem(pinPrefix + id) === null) storage.setItem(pinPrefix + id, String(ids.length - index));
+    });
+    storage.removeItem(legacyKey);
+    for (const id of ids) if (storage.getItem(pinPrefix + id) === "-") storage.removeItem(pinPrefix + id);
   } catch {
-    return [];
+    // The array stays in place, so the next page load tries again.
   }
 }
 
 function readSavedPins() {
   try {
     const storage = window.localStorage;
-    const legacy = legacyPinIds(storage);
-    const pins = new Map(legacy.map((id, index) => [id, -index - 1]));
+    const pins = new Map();
     for (let index = 0; index < storage.length; index++) {
       const key = storage.key(index);
       if (!key?.startsWith(pinPrefix)) continue;
       const id = key.slice(pinPrefix.length);
       const stored = storage.getItem(key);
-      if (stored === removedPinValue) pins.delete(id);
-      else if (typeof stored === "string" && /^[1-9]\d*$/.test(stored) && Number.isSafeInteger(Number(stored))) {
+      if (typeof stored === "string" && /^[1-9]\d*$/.test(stored) && Number.isSafeInteger(Number(stored))) {
         pins.set(id, Number(stored));
       }
     }
-    return { legacy: new Set(legacy), pins };
+    return pins;
   } catch {
     return null;
   }
@@ -71,7 +78,7 @@ function applyPinChange(pins, id, rank) {
 }
 
 function visiblePins(saved, pending) {
-  const pins = new Map(saved.pins);
+  const pins = new Map(saved);
   for (const [id, rank] of pending) applyPinChange(pins, id, rank);
   return pins;
 }
@@ -91,9 +98,9 @@ function persistPins(unsaved, saved) {
   for (const [id, rank] of unsaved) {
     const key = pinPrefix + id;
     try {
-      if (rank === null && !saved.legacy.has(id)) localStorage.removeItem(key);
-      else localStorage.setItem(key, rank === null ? removedPinValue : String(rank));
-      applyPinChange(saved.pins, id, rank);
+      if (rank === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, String(rank));
+      applyPinChange(saved, id, rank);
       unsaved.delete(id);
     } catch {}
   }
@@ -114,12 +121,15 @@ function persistDeletionFacts(uuid, known) {
 export function useSidebarTaskPins() {
   const unsaved = useRef(new Map());
   const focusPin = useRef(null);
-  const [initialPins] = useState(() => readSavedPins() ?? { legacy: new Set(), pins: new Map() });
+  const [initialPins] = useState(() => {
+    migrateLegacyPins();
+    return readSavedPins() ?? new Map();
+  });
   const [initialDeleted] = useState(() => readDeletedTasks(new Map()));
   const lastSaved = useRef(initialPins);
   const knownDeleted = useRef(initialDeleted);
   const [{ ids, deletedByUuid }, setState] = useState(() => ({
-    ids: orderedPinIds(initialPins.pins), deletedByUuid: initialDeleted,
+    ids: orderedPinIds(initialPins), deletedByUuid: initialDeleted,
   }));
   const byWorkstation = useMemo(() => {
     const grouped = new Map();
@@ -148,8 +158,7 @@ export function useSidebarTaskPins() {
 
   useEffect(() => {
     function onStorage(event) {
-      if (event.key !== null && event.key !== legacyKey &&
-          !event.key.startsWith(pinPrefix) && !event.key.startsWith(deletedPrefix)) return;
+      if (event.key !== null && !event.key.startsWith(pinPrefix) && !event.key.startsWith(deletedPrefix)) return;
       try {
         if (event.storageArea === window.localStorage) sync();
       } catch {}
@@ -163,7 +172,7 @@ export function useSidebarTaskPins() {
   }, [sync]);
 
   const persist = useCallback(saved => {
-    const next = { ...saved, pins: new Map(saved.pins) };
+    const next = new Map(saved);
     persistPins(unsaved.current, next);
     lastSaved.current = next;
     sync();

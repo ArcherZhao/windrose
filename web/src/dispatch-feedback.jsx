@@ -761,21 +761,18 @@ function ParentNotification({ store, taskId, child, running, assignmentId, feedb
     const prior = operation.get();
     if (!canSend || !operation.allowed() || ["sending", "unknown", "injected"].includes(prior.outcome)) return;
     const currentFeedback = () => store.getSnapshot().get(assignmentId);
-    const previousNotification = () => prior.outcome ??
-      currentFeedback()?.subagents?.find(item => item.childKey === child.childKey &&
-        item.generation === child.generation)?.parentNotification ?? null;
     let revision = currentFeedback()?.revision;
     const key = crypto.randomUUID();
-    if (!operation.update({ attempt: key, revision, outcome: "sending", previousNotification: previousNotification(),
+    if (!operation.update({ attempt: key, revision, outcome: "sending",
       notificationFingerprint: undefined, message: undefined })) return;
     let fingerprint;
-    try { fingerprint = await parentNotificationFingerprint(key); } catch { /* Older environments can still use direct replies. */ }
+    try { fingerprint = await parentNotificationFingerprint(key); } catch { /* Web Crypto needs a secure context. The direct reply still settles this attempt. */ }
     if (!operation.allowed()) {
       operation.update({ outcome: undefined, attempt: undefined }, key);
       return;
     }
     revision = currentFeedback()?.revision;
-    if (!operation.update({ notificationFingerprint: fingerprint, revision, previousNotification: previousNotification() }, key)) return;
+    if (!operation.update({ notificationFingerprint: fingerprint, revision }, key)) return;
     await api(`/api/assignments/${encodeURIComponent(assignmentId)}/subagents/${encodeURIComponent(child.childKey)}/notify-parent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "Idempotency-Key": key,

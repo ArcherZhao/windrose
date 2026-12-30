@@ -1,5 +1,7 @@
 # 本机工具认证与账号切换入口方案
 
+状态：首版（工作机本机操作）已实现，远程认证未做。文中「现状」指改造前。
+
 工具因登录失效触发「需要身份认证」或 `auth/status` 返回未登录时，Windrose 目前只展示静态文案和「认证入口数」（[`adapter.ts`](../src/tools/adapter.ts)、[`main.ts`](../src/server/main.ts)），缺少登录、退出登录与切换账号的操作入口。本方案聚焦**工作机本机**的一键认证、退出登录与切换账号能力，补齐 ACP v1/v2 认证协议层、本机门禁与前端联动入口；远程认证留作二期。
 
 ## 1. 范围与取舍
@@ -18,7 +20,7 @@
   - 远程页面仍可通过既有 `GET /api/tools/:id/status` 查看登录状态与只读认证能力，界面明确提示「工具认证仅支持在工作机本机操作」并提供安全的本机终端命令提示。
 - **本机权限门禁与开关解耦**：
   - 复用现有本机确认码解锁门禁（[`local-approval.ts`](../src/server/local-approval.ts) 的 `x-windrose-local-approval` 与 `LocalApprovalUnlock`），防止本机未授权页面或恶意工具进程调用回环接口修改凭据。
-  - 新增可选配置 `localToolAuth?: boolean`（缺省时继承 `localToolApprovals === true`）。本机确认码门禁 `localGate` 在 `localToolApprovals || localToolAuth` 时创建，而**所有本机审批权限判定**（[`main.ts`](../src/server/main.ts#L569) `approvalEnabled()`、[L711](../src/server/main.ts#L711) `isRemoteClosing`、[L821](../src/server/main.ts#L821) `closeRemote` 审批清理、[L1059](../src/server/main.ts#L1059) `canApprove()` 本机分支、[L1282](../src/server/main.ts#L1282) `localApprovalUnlock`）均独立检查 `config.localToolApprovals === true`，同时完整保留远程审批分流（`canApproveRemotely()` 与 `bootstrap.toolApprovals`），确保单开 `localToolAuth: true` 既不隐式开放本机审批，也不影响已开启的远程审批。
+  - 新增可选配置 `localToolAuth?: boolean`（缺省时继承 `localToolApprovals === true`）。本机确认码门禁 `localGate` 在 `localToolApprovals || localToolAuth` 时创建，而**所有本机审批权限判定**（[`main.ts`](../src/server/main.ts) `approvalEnabled()`、[L711](../src/server/main.ts) `isRemoteClosing`、[L821](../src/server/main.ts) `closeRemote` 审批清理、[L1059](../src/server/main.ts) `canApprove()` 本机分支、[L1282](../src/server/main.ts) `localApprovalUnlock`）均独立检查 `config.localToolApprovals === true`，同时完整保留远程审批分流（`canApproveRemotely()` 与 `bootstrap.toolApprovals`），确保单开 `localToolAuth: true` 既不隐式开放本机审批，也不影响已开启的远程审批。
 
 ### 首版不做（留作二期或明确排除）
 
@@ -108,7 +110,7 @@ type ToolAuthOperationView = {
 
 ### 3.2 优雅取消时序
 
-实测 [`codex-acp`](../adapters/codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js#L38059-L38065) 的 `runAccountLogin` 仅在收到 `$/cancel_request` 触发 `signal` 中止且 `codex app-server` 尚未退出时才调用 `accountLoginCancel({ loginId })`。点击「取消」或超时触发时：
+实测 [`codex-acp`](../adapters/codex/node_modules/@agentclientprotocol/codex-acp/dist/index.js) 的 `runAccountLogin` 仅在收到 `$/cancel_request` 触发 `signal` 中止且 `codex app-server` 尚未退出时才调用 `accountLoginCancel({ loginId })`。点击「取消」或超时触发时：
 
 - 对 ACP `agent` 认证：先通过 `agent.request(..., { cancellationSignal })` 发送 `$/cancel_request` 并等待短暂宽限（最多 1000 ms）让适配器清理会话，再走 [`adapter.ts`](../src/tools/adapter.ts) 的托管子进程组清理（`SIGTERM` → `SIGKILL`）。
 - 对 `terminal` 认证：直接向子进程组发送 `SIGTERM` → 200ms → `SIGKILL`。
@@ -126,7 +128,7 @@ type ToolAuthOperationView = {
 - **与派发的双向互斥**：
   1. 发起 `login` / `logout` / `switch` 前，同时检查 `live` 以及 SQLite 中该 `toolId` 是否存在 `queued` / `starting` / `running` / `needs_check` 派发；存在时返回 `409`（`TOOL_AUTH_DISPATCH_ACTIVE`）。
   2. 同一 `toolId` 同时只允许一个活跃认证操作；并发发起返回 `409`（`TOOL_AUTH_BUSY`）。
-  3. 认证操作活跃期间，[`store.ts`](../src/server/store.ts#L2032-L2046) 的 `claim(trackLaunch, blockedToolIds)` 在事务内 `candidate` 查询条件中直接排除正在认证的 `toolId`（[`dispatch-runtime.ts`](../src/server/dispatch-runtime.ts) 的 `drain()` 传入当前认证中的工具集合），使该工具的排队任务保持 `queued` 且**不阻塞其他工具的正常派发**；认证进入终态后立即调用 `schedule()` 恢复调度。
+  3. 认证操作活跃期间，[`store.ts`](../src/server/store.ts) 的 `claim(trackLaunch, blockedToolIds)` 在事务内 `candidate` 查询条件中直接排除正在认证的 `toolId`（[`dispatch-runtime.ts`](../src/server/dispatch-runtime.ts) 的 `drain()` 传入当前认证中的工具集合），使该工具的排队任务保持 `queued` 且**不阻塞其他工具的正常派发**；认证进入终态后立即调用 `schedule()` 恢复调度。
 - **超时与停机清理**：
   - 登录与切换操作默认超时 **5 分钟（300,000 ms）**；退出登录超时 **15 秒**。
   - 服务停机时：`preClose` 中止所有活跃认证操作，`onClose` 中 `await toolAuth.close()` 确保子进程组全部回收后再退出。
@@ -139,10 +141,10 @@ type ToolAuthOperationView = {
   - 认证成功、退出成功（含 `switchAccount` 中途退出成功）或派发因认证失败时，递增该 `toolId` 的 `authEpoch`，仅清理依赖账号/凭据的缓存：
     - `observedAccountCache`（账户与额度观测）
     - `handshakeSnapshots`（该 `toolId` 跨项目的握手与账户快照）
-    - `settingsSnapshots`（[`main.ts`](../src/server/main.ts#L1805-L1827) 的 `/api/tool-options` 模型/选项目录缓存，含 5 分钟 stale 窗口）
+    - `settingsSnapshots`（[`main.ts`](../src/server/main.ts) 的 `/api/tool-options` 模型/选项目录缓存，含 5 分钟 stale 窗口）
   - 不默认清理与账号无关的协议/会话能力缓存（`resumeCapabilities`、`toolCommandsCache`）。
-  - **三类在途探测均按 `authEpoch` 区分复用，并保留旧探测至结束**（[`handshakeProbes`](../src/server/main.ts#L740)、[`statusProbes`](../src/server/main.ts#L1448)、[`settingsProbes`](../src/server/main.ts#L1810)）：
-    - 在途探测 key 直接纳入 `authEpoch`（不提前摘除旧代次条目）：切号后的 `status?refresh=1` 或 `/api/tool-options` 使用新 `authEpoch` 查表，绝不复用切号前未结束的旧探测；同时旧探测保留在 map 中直至自身 `finally` 清理，确保并发上限计数（[`main.ts`](../src/server/main.ts#L1813)）与现有停机等待（[`main.ts`](../src/server/main.ts#L2606) 的 `Promise.allSettled(settingsProbes.values())`，不额外扩展到 `handshakeProbes`/`statusProbes`）均不漏计、不漏等。
+  - **三类在途探测均按 `authEpoch` 区分复用，并保留旧探测至结束**（[`handshakeProbes`](../src/server/main.ts)、[`statusProbes`](../src/server/main.ts)、[`settingsProbes`](../src/server/main.ts)）：
+    - 在途探测 key 直接纳入 `authEpoch`（不提前摘除旧代次条目）：切号后的 `status?refresh=1` 或 `/api/tool-options` 使用新 `authEpoch` 查表，绝不复用切号前未结束的旧探测；同时旧探测保留在 map 中直至自身 `finally` 清理，确保并发上限计数（[`main.ts`](../src/server/main.ts)）与现有停机等待（[`main.ts`](../src/server/main.ts) 的 `Promise.allSettled(settingsProbes.values())`，不额外扩展到 `handshakeProbes`/`statusProbes`）均不漏计、不漏等。
     - 在途探测写回缓存前校验 `startedEpoch === currentEpoch`，延迟返回的旧探测结果直接丢弃，不得反写新账号缓存。
 - **派发认证失败同步更新观测（[`dispatch-runtime.ts`](../src/server/dispatch-runtime.ts)）**：
   - 单轮执行中记录 `observedAuthUnauthenticated` 与 `observedQuotaInRun`。

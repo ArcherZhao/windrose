@@ -8,11 +8,9 @@ export const dispatchPath = command => isContextCommand(command) ? command.path.
 export const contextCapability = bootstrap => bootstrap?.capabilities?.contextCompiler === true;
 
 export function contextReplay(command, bootstrap) {
-  if (!isContextCommand(command)) return "original";
-  if (command.workstationUuid && bootstrap?.workstationUuid &&
-    command.workstationUuid !== bootstrap.workstationUuid) return "identity-changed";
-  return contextCapability(bootstrap) && command.workstationUuid && bootstrap?.workstationUuid
-    ? "original" : "receipt-only";
+  if (command.workstationUuid !== bootstrap.workstationUuid) return "identity-changed";
+  // A workstation can restart with memory disabled. It still answers for receipts it already issued.
+  return isContextCommand(command) && !contextCapability(bootstrap) ? "receipt-only" : "original";
 }
 
 export function readContextReview(key) {

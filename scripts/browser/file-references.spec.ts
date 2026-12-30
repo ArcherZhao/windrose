@@ -310,47 +310,6 @@ test("切换工作机保留文件引用，直到用户显式转换才可发送",
   await page.unrouteAll({ behavior: "wait" });
 });
 
-test("旧工作机拒绝结构化请求后保留文件引用，用户可明确转为路径再发送", async ({ page, workstation }) => {
-  const { origin, databasePath } = workstation;
-  await writeFile(join(dirname(databasePath), path), "浏览器夹具正文");
-  let downgraded = false;
-  const mediaTypes: string[] = [];
-  await page.route("**/api/bootstrap", async route => {
-    const response = await route.fetch();
-    if (!downgraded) return route.fulfill({ response });
-    const json = await response.json();
-    delete json.capabilities.projectFileReferences;
-    delete json.capabilities.composerSettings;
-    return route.fulfill({ response, json });
-  });
-  await page.route("**/api/tasks", async route => {
-    const mediaType = route.request().headers()["content-type"];
-    mediaTypes.push(mediaType);
-    if (mediaType === composerSettingsMediaType) {
-      downgraded = true;
-      return route.fulfill({ status: 415, json: { error: "需要 application/json 请求" } });
-    }
-    expect(route.request().postDataJSON()).not.toHaveProperty("instructionParts");
-    await route.continue();
-  });
-  await page.goto(`${origin}/?new`);
-  await selectProjectFile(page);
-  await send(page).click();
-  const pending = await openPendingNotice(page, "待恢复派发");
-  await pending.getByRole("button", { name: "取回派发草稿" }).click();
-  await expect(fileToken(page)).toHaveText(path);
-  await expect(send(page)).toBeDisabled();
-  expect(mediaTypes).toEqual([composerSettingsMediaType]);
-
-  await page.getByRole("button", { name: "将文件引用转为路径文字" }).click();
-  await expect(fileToken(page)).toHaveCount(0);
-  await expect(input(page)).toHaveText(instruction);
-  await send(page).click();
-  await expect(page).toHaveURL(/\?task=/);
-  expect(mediaTypes).toEqual([composerSettingsMediaType, "application/json"]);
-  await page.unrouteAll({ behavior: "wait" });
-});
-
 test.describe("启用上下文的工作机", () => {
   test.use({ workstationMode: "memory" });
 
@@ -377,16 +336,15 @@ test.describe("启用上下文的工作机", () => {
       context: { previewDigest: data.previewDigest } });
   });
 
-  test("工作机同时降级上下文和文件引用时，转换路径后仍需确认不带上下文", async ({ page, workstation }) => {
+  test("工作机关闭记忆后取回原派发，文件引用随不带上下文的请求发送", async ({ page, workstation }) => {
     const { origin, databasePath } = workstation;
     await writeFile(join(dirname(databasePath), path), "浏览器夹具正文");
-    let downgraded = false;
+    let memoryOff = false;
     let submissions = 0;
     await page.route("**/api/bootstrap", async route => {
       const response = await route.fetch();
-      if (!downgraded) return route.fulfill({ response });
+      if (!memoryOff) return route.fulfill({ response });
       const json = await response.json();
-      delete json.capabilities.projectFileReferences;
       delete json.capabilities.contextCompiler;
       return route.fulfill({ response, json });
     });
@@ -403,7 +361,7 @@ test.describe("启用上下文的工作机", () => {
     await send(page).click();
     const unchecked = await openPendingNotice(page, "待核对提交");
     await expect(unchecked).toContainText("暂未找到回执");
-    downgraded = true;
+    memoryOff = true;
     await unchecked.getByRole("button", { name: "重试原请求" }).click();
     const pending = await openPendingNotice(page, "待恢复派发");
     await expect(pending).toContainText("原上下文请求未入库");
@@ -415,11 +373,13 @@ test.describe("启用上下文的工作机", () => {
     await pending.getByRole("button", { name: "取回派发草稿" }).click();
     await expect(fileToken(page)).toHaveText(path);
     expect(confirmation).toContain("不带上下文");
-    await expect(send(page)).toBeDisabled();
     expect(submissions).toBe(1);
-    await page.getByRole("button", { name: "将文件引用转为路径文字" }).click();
     await expect(page.getByText("已取回原草稿。本次发送不带上下文。", { exact: true })).toBeVisible();
+    const submitted = page.waitForRequest(request => isBoundRequest(request.url(), "/api/tasks") && request.method() === "POST");
     await send(page).click();
+    const body = (await submitted).postDataJSON();
+    expect(body).toMatchObject({ instruction, instructionParts });
+    expect(body).not.toHaveProperty("context");
     await expect(page).toHaveURL(/\?task=/);
     expect(submissions).toBe(2);
     await page.unrouteAll({ behavior: "wait" });

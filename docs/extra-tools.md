@@ -38,5 +38,5 @@ node scripts/smoke-extra-tools.ts antigravity
 
 | 工具 | 实测 | 待验证 |
 |---|---|---|
-| DeepSeek Harness `0.2.2-rc.5` | 账号登录后使用 `deepseek-account` 通道，通过本机 Windrose HTTP 派单，收到真实答复并重新读取已入库结果。 | 本机验收通过。 |
-| Antigravity | 此前用 `1.5.14` 完成 ACP v1 握手，创建会话返回 `-32000 Authentication required`。`1.5.15` 的 macOS arm64 官方构建已下载至工作区并校验 SHA-512。 | 按本轮范围暂缓，后续登录并验证真实派单和结果入库。 |
+| DeepSeek Harness `0.2.2-rc.5` | 账号登录后使用 `deepseek-account` 通道，通过本机 Windrose HTTP 派单，收到真实答复并重新读取已入库结果。 | 无 |
+| Antigravity | `1.6.1` 登录后通过真实派发、入库、重启读取与同一会话续聊，以及结构化问答和一次性权限审批（2026-12-20）。`1.6.4` 自动协商到 ACP v1，真实派发成功（2026-12-28）。 | 整会话分叉。未暴露历史游标，暂不支持定点分叉。 |
