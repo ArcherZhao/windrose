@@ -252,6 +252,17 @@ test("localToolAuth decouples from localToolApprovals without breaking remoteToo
   assert.equal(remoteBootstrap.body.toolApprovals, true);
   assert.deepEqual((remoteBootstrap.body.capabilities as { toolAuth: unknown }).toolAuth, { enabled: false, reason: "local_only" });
 
+  // The local approval gate is enabled here, but its routes must stay unreachable from the remote entry.
+  const challengePath = "/api/local-approval/challenge/" + randomUUID();
+  for (const [path, method, payload] of [
+    ["/api/local-approval/challenge", "POST", {}],
+    [challengePath, "POST", { code: "AAAA-AAAA" }],
+    [challengePath, "DELETE"],
+    ["/api/local-approval", "DELETE"],
+  ] as const) {
+    assert.deepEqual(await remoteCall(path, method, payload), { status: 404, body: { error: "未找到入口" } }, `${method} ${path}`);
+  }
+
   const remoteAuthGet = await remoteCall("/api/tools/codex/auth");
   assert.equal(remoteAuthGet.status, 403);
   assert.equal(remoteAuthGet.body.errorCode, "TOOL_AUTH_LOCAL_ONLY");

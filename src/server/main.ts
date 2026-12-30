@@ -70,7 +70,8 @@ import { createExecutionRecovery } from "./execution-recovery.ts";
 import { sessionDirectory, sessionScopes } from "./dispatch-session.ts";
 import { RequestError } from "./request-error.ts";
 import { body, boundWorkstationPath, boundWorkstationPrefix, commandReceiptPath, expectedWorkstationHeader, imageUploadPath,
-  assignmentLocatePath, sessionMovePath, taskLifecyclePath, taskMergePath, taskTitlePath, text } from "./request-input.ts";
+  assignmentLocatePath, sessionMovePath, taskLifecyclePath, taskMergePath, taskTitlePath, text, uuidPattern } from "./request-input.ts";
+import { registerLocalApprovalRoutes } from "./routes/local-approval.ts";
 import { projectManagementPath, registerProjectManagementRoutes } from "./routes/project-management.ts";
 import { registerPushRoutes } from "./routes/push.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
@@ -90,7 +91,6 @@ export { loadConfig, type ServiceConfig } from "./service-config.ts";
 
 const candidateSweepMs = 60 * 60_000;
 const taskSidebarLimit = 50;
-const uuidPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type ToolStatusSnapshot = {
   checkedAt: string; sections: StatusSection[]; imagePrompt?: boolean; imagePromptExpiresAt?: number;
   accountSummary?: AcpAccountSummary; auth?: ToolAuthCapability;
@@ -2662,50 +2662,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     return reply.code(receipt.status).send(receipt.body);
   });
 
-  function requireLocalApproval(request: FastifyRequest) {
-    if (!localGate || !isLocalRequest(request)) throw new RequestError(404, "未找到入口");
-    requireTrustedRead(request);
-    return localGate;
-  }
-
-  app.post("/api/local-approval/challenge", async (request, reply) => {
-    const gate = requireLocalApproval(request);
-    const started = gate.start(`http://${request.headers.host}`);
-    if (!started.ok) {
-      throw started.reason === "busy"
-        ? new RequestError(409, "已有授权请求等待填写确认码。如果系统确认框不是你发起的，请点「拒绝」后重试。", "LOCAL_APPROVAL_BUSY")
-        : new RequestError(429, "授权请求过于频繁，请稍后再试", "LOCAL_APPROVAL_LIMITED");
-    }
-    const { ok: _ok, ...challenge } = started;
-    return reply.code(201).send(challenge);
-  });
-
-  app.post<{ Params: { id: string } }>("/api/local-approval/challenge/:id", async (request, reply) => {
-    const gate = requireLocalApproval(request);
-    const { id } = request.params;
-    const input = body(request);
-    if (!uuidPattern.test(id) || Object.keys(input).length !== 1 || typeof input.code !== "string" || input.code.length > 32) {
-      throw new RequestError(400, "无效的授权确认");
-    }
-    // The grant lasts until the service restarts; tokens live only in memory.
-    const result = gate.settle(id, input.code);
-    if (result.status === "allowed") return reply.send(result);
-    if (result.status === "denied") throw new RequestError(403, "授权已被拒绝", "LOCAL_APPROVAL_DENIED");
-    if (result.status === "expired") throw new RequestError(409, "授权请求已结束，请重新发起", "LOCAL_APPROVAL_EXPIRED");
-    return reply.send(result);
-  });
-
-  app.delete<{ Params: { id: string } }>("/api/local-approval/challenge/:id", async (request, reply) => {
-    const gate = requireLocalApproval(request);
-    if (!uuidPattern.test(request.params.id)) throw new RequestError(400, "无效的授权请求");
-    return reply.send({ status: gate.cancel(request.params.id) ? "cancelled" : "expired" });
-  });
-
-  app.delete("/api/local-approval", async (request, reply) => {
-    const gate = requireLocalApproval(request);
-    gate.revoke(localApprovalToken(request));
-    return reply.send({ status: "revoked" });
-  });
+  registerLocalApprovalRoutes(app, { gate: localGate, isLocalRequest, requireTrustedRead, localApprovalToken });
 
   for (const path of ["/api/assignments/:id/elicitations/:requestId", boundWorkstationPath("/api/assignments/:id/elicitations/:requestId")]) {
     app.post<{ Params: { id: string; requestId: string } }>(path, async (request, reply) => {
