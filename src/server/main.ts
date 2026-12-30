@@ -1344,7 +1344,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const epoch = toolAuthEpoch(tool.id);
       const ongoing = handshakeProbes.get(`${epoch}:${key}`) ?? handshakeProbes.get(`${epoch}:${key}:account`);
       if (known?.supported !== false || (!ongoing && known.expiresAt > now) ||
-        !available(tool) || !store.hasDeliveredSession(taskId, tool.id)) return [];
+        !available(tool) || !store.hasResumeCandidate(taskId, tool.id)) return [];
       return [{ tool, known, ongoing }];
     });
   }
@@ -2837,27 +2837,27 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
-  for (const path of ["/api/assignments/:id/steer", boundWorkstationPath("/api/assignments/:id/steer")]) {
+  const appendQueuedPath = "/api/assignments/:id/append";
+  for (const path of [appendQueuedPath, boundWorkstationPath(appendQueuedPath)]) {
     app.post<{ Params: { id: string } }>(path, async (request, reply) => {
       requireTrustedRead(request);
       const { id } = request.params;
-      if (!uuidPattern.test(id)) throw new RequestError(400, "无效的派发 ID");
       const input = body(request);
-      if (Object.keys(input).length !== 1) throw new RequestError(400, "中途纠偏仅接受 instruction 字段");
-      const instruction = text(input.instruction, "instruction");
+      const { runningAssignmentId } = input;
+      if (!uuidPattern.test(id) || Object.keys(input).length !== 1 ||
+          typeof runningAssignmentId !== "string" || !uuidPattern.test(runningAssignmentId)) {
+        throw new RequestError(400, "立即追加需要有效的排队和运行派发 ID");
+      }
       const requestId = text(request.headers["idempotency-key"], "Idempotency-Key", 128);
-      const target = `/api/assignments/${id}/steer`;
-      const normalized = { instruction };
-
-      const replayed = store.commandReplay(actor, requestId, target, normalized);
+      const target = `/api/assignments/${id}/append`;
+      const replayed = store.commandReplay(actor, requestId, target, { runningAssignmentId });
       if (replayed) return reply.code(replayed.status).send(replayed.body);
 
-      const current = live.get(id);
-      if (!current) throw new RequestError(409, "当前派发已不在执行中，请直接发起新一轮派发", "ASSIGNMENT_NOT_RUNNING");
-      if (closing || current.stopRequested) throw new RequestError(409, "当前执行已请求停止", "ASSIGNMENT_STOPPING");
-      if (instruction.trimStart().startsWith("/")) throw new RequestError(400, "补充指令不支持斜杠命令");
-      if (!current.submitAppend) throw new RequestError(409, "当前派发不支持补充指令");
-      const receipt = current.submitAppend(actor, requestId, target, instruction);
+      const current = live.get(runningAssignmentId);
+      if (!current) throw new RequestError(409, "目标派发已不在执行中", "ASSIGNMENT_NOT_RUNNING");
+      if (closing || current.stopRequested) throw new RequestError(409, "目标执行已请求停止", "ASSIGNMENT_STOPPING");
+      if (!current.submitAppend) throw new RequestError(409, "目标派发不支持补充指令", "STEERING_UNSUPPORTED");
+      const receipt = current.submitAppend(actor, requestId, target, id);
       return reply.code(receipt.status).send(receipt.body);
     });
   }

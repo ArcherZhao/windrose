@@ -146,28 +146,54 @@ test("已有任务默认续最近的可恢复会话，新任务默认新会话",
   await expect(send(page)).toBeEnabled();
 });
 
-test("不同会话执行中等待目标交付，原会话执行中可继续排队", async ({ page, request, workstation }) => {
+test.extend({ workstationMode: "timeline" })("交接首轮建立会话后，连续发送均排到交接会话", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 old-session");
+  const [first] = await taskAssignments(origin, request, taskId);
+  const response = await request.post(`${origin}/api/tasks/${taskId}/assignments`, {
+    headers: { "Idempotency-Key": randomUUID() },
+    data: { toolId: "alternate", sourceResultId: first.result.resultId, instruction: "另一工具并行输出" },
+  });
+  expect(response.status()).toBe(201);
+  const { assignmentId } = await response.json();
+  await expect.poll(async () => (await taskAssignments(origin, request, taskId))[1]?.canQueueResume).toBe(true);
+  await page.goto(`${origin}/?task=${taskId}#assignment-${assignmentId}`);
+  const queue = page.getByRole("region", { name: "排队消息" });
+  for (const text of ["跟进甲", "跟进乙"]) {
+    await input(page).fill(text);
+    await input(page).press("Enter");
+    await expect(queue).toContainText(text);
+    await expect(page.locator(".conversation-messages")).not.toContainText(text);
+    expect((await taskAssignments(origin, request, taskId)).at(-1)).toMatchObject({
+      state: "queued", targetSessionId: "second-conversation", resumeFromAssignmentId: assignmentId,
+    });
+  }
+  await expect(queue.getByRole("listitem")).toHaveCount(2);
+  workstation.releaseDelivery();
+  await expect(queue).toHaveCount(0);
+  await expect(page.locator(".conversation-messages")).toContainText("跟进乙");
+});
+
+test("运行中的会话可以在首次交付前排队，交付后继续原会话", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "验证默认续聊 session-a");
   const round = await addRound(origin, request, taskId, { instruction: "等待会话交付", sessionId: "session-b" }, "running");
   await page.goto(`${origin}/?task=${taskId}`);
-  await input(page).fill("继续当前会话");
-  await expect(page.locator("#dispatch .send-button")).toBeDisabled();
-  await input(page).press("Enter");
-  await expect(input(page)).toHaveText("继续当前会话");
-  expect(await taskAssignments(origin, request, taskId)).toHaveLength(2);
-
-  workstation.releaseDelivery();
-  await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).sessionId).toBe("session-b");
-  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await expect(input(page)).toHaveText("继续当前会话");
   const resume = page.getByRole("button", { name: "发送消息", exact: true });
+  await input(page).fill("继续当前会话");
   await expect(resume).toBeEnabled();
-  const posted = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
-  await resume.click();
+  const posted = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith(`/api/tasks/${taskId}/assignments/recent`));
+  await input(page).press("Enter");
   expect((await posted).postDataJSON()).toMatchObject({ resumeFromAssignmentId: round });
+  const queue = page.getByRole("region", { name: "排队消息" });
+  await expect(queue).toContainText("继续当前会话");
+  await expect(queue).toContainText("会话 2");
+  await expect(page.locator(".conversation-messages")).not.toContainText("继续当前会话");
   await expect(input(page)).toHaveText("");
+  workstation.releaseDelivery();
   await expect.poll(async () => (await taskAssignments(origin, request, taskId)).at(-1).state).toBe("succeeded");
+  await expect(queue).toHaveCount(0);
+  await expect(page.locator(".conversation-messages")).toContainText("继续当前会话");
 
   workstation.resetDelivery();
   await addRound(origin, request, taskId, { instruction: "等待会话交付", resumeFromAssignmentId: round }, "running");

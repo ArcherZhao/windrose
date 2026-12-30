@@ -82,10 +82,11 @@ export function createFeedbackOperations(getFeedback) {
   let scope = { active: true, approvalAllowed: true };
   let operations = new Map();
   let pendingOperations = new Map();
+  let steers = [];
   const pendingListeners = new Set();
+  const steerListeners = new Set();
   const operationListeners = new Map();
   const scopeListeners = new Set();
-  const steerListeners = new Set();
   const controlListeners = new Set();
   let scopeVersion = 0;
   let expiryTimer;
@@ -121,7 +122,12 @@ export function createFeedbackOperations(getFeedback) {
       if (previous.get(key) !== next.get(key)) for (const listener of callbacks) listener();
     }
     if (pendingChanged) notifyPending();
-    for (const listener of steerListeners) listener();
+    const nextSteers = [...next.values()].filter(entry => entry.kind === "steer" &&
+      (entry.attempt || entry.statusMessage || entry.text));
+    if (nextSteers.length !== steers.length || nextSteers.some((entry, index) => entry !== steers[index])) {
+      steers = nextSteers;
+      for (const listener of steerListeners) listener();
+    }
     if (controlListeners.size && ([...next].some(([key, entry]) => blocksOtherControl(entry) !== blocksOtherControl(previous.get(key))) ||
         [...previous].some(([key, entry]) => !next.has(key) && blocksOtherControl(entry)))) {
       for (const listener of controlListeners) listener();
@@ -187,6 +193,7 @@ export function createFeedbackOperations(getFeedback) {
   return {
     getOperations: () => operations,
     getPendingOperations: () => pendingOperations,
+    getSteers: () => steers,
     operationsActive: () => scope.active,
     controlBusy,
     subscribeControl(listener) {
@@ -212,6 +219,10 @@ export function createFeedbackOperations(getFeedback) {
       pendingListeners.add(listener);
       return () => pendingListeners.delete(listener);
     },
+    subscribeSteers(listener) {
+      steerListeners.add(listener);
+      return () => steerListeners.delete(listener);
+    },
     subscribeOperation(key, listener) {
       const callbacks = operationListeners.get(key) ?? new Set();
       callbacks.add(listener);
@@ -220,16 +231,6 @@ export function createFeedbackOperations(getFeedback) {
         callbacks.delete(listener);
         if (!callbacks.size) operationListeners.delete(key);
       };
-    },
-    subscribeSteers(listener) {
-      steerListeners.add(listener);
-      return () => steerListeners.delete(listener);
-    },
-    // A steer that was never inserted and still holds the text of the draft it came from.
-    rejectedSteer(taskId) {
-      for (const entry of operations.values()) {
-        if (entry.kind === "steer" && entry.taskId === taskId && entry.rejected && entry.text && entry.draftKey) return entry;
-      }
     },
     subscribeOperationScope(listener) {
       scopeListeners.add(listener);

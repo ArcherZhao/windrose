@@ -18,6 +18,7 @@ import { sessionKey } from "./conversation-layout.js";
 import { taskSessions, taskSessionTarget } from "./session-labels.js";
 import { buildCollaboration, groupLatest } from "./collaboration.js";
 import { CollaborationRail, useCollaborationVisible } from "./collaboration.jsx";
+import { TaskQueue } from "./task-queue.jsx";
 import { SessionTabs } from "./session-tabs.jsx";
 import { SessionMoveDialog } from "./session-move-dialog.jsx";
 import { OrganizeBanner, OrganizeDialog, organizeSummary } from "./pa-organize.jsx";
@@ -449,15 +450,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const resumeAvailability = task && bootstrap ? JSON.stringify([Boolean(project), Boolean(project?.archived),
     Boolean(project?.directoryUnavailable), [...new Set(task.assignments.map(item => item.toolId))]
       .filter(id => availableResumeTools.has(id)).sort()]) : null;
+  function resumeId(item) {
+    return item?.canQueueResume ? item.targetSessionId : item?.sessionId;
+  }
   function canResumeAutomatically(item) {
-    return !item.review && item.state === "succeeded" && item.sessionId && item.canResume === true &&
-      availableResumeTools.has(item.toolId);
+    return !item.review && resumeId(item) && availableResumeTools.has(item.toolId) &&
+      (item.canQueueResume || (item.state === "succeeded" && item.canResume === true));
   }
   function hasPendingAfter(sessionIndex, session) {
     return task?.assignments.findLast((item, index) =>
       index > sessionIndex && !item.review && activeStates.has(item.state) &&
       (!session || item.sessionTargetUnconfirmed ||
-        item.toolId !== session.toolId || item.targetSessionId !== session.sessionId));
+        item.toolId !== session.toolId || item.targetSessionId !== resumeId(session)));
   }
   const pinnedSource = automatic && (taskRecovery ? taskRecovery.source : transientSource?.source);
   const resumableSessionIndex = canResumeInProject
@@ -467,7 +471,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const autoSession = latestSession && pinnedSource
     ? task.assignments.find(item => item.assignmentId === pinnedSource.assignmentId && canResumeAutomatically(item)) : latestSession;
   const recentChanged = pinnedSource && latestSession &&
-    (autoSession?.toolId !== latestSession.toolId || autoSession?.sessionId !== latestSession.sessionId);
+    (autoSession?.toolId !== latestSession.toolId || resumeId(autoSession) !== resumeId(latestSession));
   const waitingForRecent = automatic && hasPendingAfter(latestSessionIndex, autoSession);
   const automaticResume = Boolean(autoSession && !recentChanged && !waitingForRecent &&
     typeof task.version === "string" && task.version);
@@ -590,15 +594,13 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const aliases = aliasesFor(scope);
   const sessionsByTask = useMemo(() => taskSessions([...assignmentsById.values()], item =>
     canResumeInProject && !item.review &&
-    item.state === "succeeded" && Boolean(item.sessionId) && item.canResume !== false && availableResumeTools.has(item.toolId), aliases),
+    (item.canQueueResume || (item.state === "succeeded" && item.sessionId && item.canResume !== false)) && availableResumeTools.has(item.toolId), aliases),
   [assignmentsById, canResumeInProject, availableResumeTools, aliases]);
   const projection = useMemo(() => buildCollaboration([...assignmentsById.values()], sessionsByTask, reader, scope, task?.version),
     [assignmentsById, sessionsByTask, reader, scope, task?.version]);
   const graphVisible = useCollaborationVisible(projection, feedbackStore, taskId);
   const { selectedId, main: mainRef, rail: railRef } = reading;
-  const readingEntries = projection.entriesFor(selectedId);
-  // The turn still running in the session being read; the composer can add instructions to it.
-  const runningEntry = readingEntries.findLast(({ item }) => !item.review && !item.result && liveStates.has(item.state));
+  const readingEntries = projection.entriesFor(selectedId).filter(({ item }) => item.state !== "queued");
   const readingGroup = projection.groupFor(selectedId)?.key;
   // Opening the drawer records the reading position, which needs the lazily loaded conversation.
   const panelReady = Boolean(workstationContent && task);
@@ -1517,6 +1519,17 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       setReload, setTask, wakeTaskPoll, reviewReasonDrafts,
       onAccepted(receipt, navigateAccepted) {
         if (!navigateAccepted || !receipt.taskId) return;
+        // A queued follow-up can disappear immediately when appended. Keep the
+        // reader anchored to the live turn, and keep an explicit parallel target.
+        const sourceId = command.input?.resumeFromAssignmentId;
+        const session = sessionsByTask.byAssignment.get(sourceId);
+        const live = session?.entries.findLast(({ item }) => liveStates.has(item.state));
+        if (receipt.taskId === taskId && live) {
+          if (!automaticResume) setTransientSource({ source: { assignmentId: sourceId }, explicit: true });
+          if (sessionsByTask.byAssignment.get(selectedId) !== session || assignmentsById.get(selectedId)?.item.state === "queued") navigateAssignment(live.item.assignmentId);
+          invalidateTaskDetail();
+          return;
+        }
         if (receipt.taskId === taskId && receipt.assignmentId) navigateAssignment(receipt.assignmentId);
         else navigate(receipt.taskId);
       },
@@ -1909,7 +1922,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const externalResult = useBodyResult(index, externalSource?.resultId);
   const selectedResult = typeof chosenResult?.text === "string" ? chosenResult : null;
   const selectedSourceLoading = Boolean(chosenResult && !selectedResult);
-  const resumeFrom = assignmentsById.get(dispatchAssignmentId);
+  const sourceEntry = assignmentsById.get(dispatchAssignmentId);
+  const resumeFrom = sourceEntry?.item.canQueueResume
+    ? { ...sourceEntry, item: { ...sourceEntry.item, sessionId: sourceEntry.item.targetSessionId } } : sourceEntry;
   const forkFrom = assignmentsById.get(dispatchForkId);
   const preferencesFailure = toolsPage && dispatchNotice?.preferences && {
     ...dispatchNotice.preferences, text: dispatchNotice.text,
@@ -2042,7 +2057,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     return () => { active = false; };
   }, [mayRestoreFailedDraft, taskId, taskDraftKey, dispatchDraftJournal, connectionBlocked]);
   const showComposer = Boolean(DispatchForm && visible && !toolsPage && !memoryPage && !personalAgentPage && !taskArchived && bootstrap && (!taskId || task) &&
-    (currentAssignment?.state !== "failed" || taskRecovery || transientSource?.source ||
+    (currentAssignment?.state !== "failed" || task?.assignments.some(item => item.state === "queued") || taskRecovery || transientSource?.source ||
       mayRestoreFailedDraft && savedFailedDraft === taskId));
   // The composer reports a verified existing session only while it is picking one.
   const existingTargetKey = verifiedExistingTarget?.taskId === taskId ? verifiedExistingTarget.key : null;
@@ -2149,6 +2164,10 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     <section className="composer" id="dispatch"
       aria-label={dispatchForkId ? "分叉续聊" : selectedResult ? "交接结果"
         : resumeFrom ? "继续此会话" : task ? "再次派发" : "新任务指令"}>
+      {task && <TaskQueue entries={[...assignmentsById.values()]} taskSessions={sessionsByTask}
+        {...{ index, taskId, feedbackStore, workstation, cancellingPath, api, readingEntries }}
+        loadBody={loadSource} onCancel={cancelAssignment} disabled={cancelDisabled}
+        onUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }} />}
       <DispatchForm key={taskId ?? ""} task={task} projects={projects} tools={tools} assistantConflict={bootstrap?.assistantConflict === true}
         feedbackStore={feedbackStore} canReadSessionTelemetry={bootstrap?.sessionTelemetry === true}
         composerSettings={bootstrap?.capabilities?.composerSettings === true}
@@ -2161,7 +2180,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         resumeAssignment={id => chooseSource({ assignmentId: id })}
         onExistingSessionTarget={updateExistingSessionTarget}
         recentChanged={recentChanged} waitingForRecent={waitingForRecent}
-        runningEntry={runningEntry} onSteerUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
         removeHandoff={removeHandoff} chooseHandoffTool={chooseHandoffTool}
         handoffToolId={taskRecovery ? taskRecovery.handoffToolId : transientSource?.handoffToolId}
         continueRecent={() => {
@@ -2318,7 +2336,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
       ? approvalScope.requestId : null}
     onApprovalReady={(target, requestId) => revealApproval(target, item.assignmentId, requestId)}
     onApprovalUpdate={() => { wakeTaskPoll.current?.(); onWorkstationUpdate(); }}
-    onCancel={cancelAssignment}
     onStop={assignmentStopping && (item.state !== "needs_check" || bootstrap?.capabilities?.assignmentRecovery === true)
       ? stopAssignment : undefined}
     onConfirmStopped={bootstrap?.capabilities?.localExecutionConfirmation === true && !workstation.instanceId

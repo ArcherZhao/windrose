@@ -810,21 +810,9 @@ export function DispatchElicitation({ store, taskId, assignmentId, running, api,
 
 }
 
-// Why a running turn that takes supplements cannot take one right now.
-export function steerPause(feedback, steer) {
-  if (steer.sending) return "正在确认上一条补充";
-  if (steer.operation.value.unknown) return "上一条补充结果未知，请先查看会话";
-  if (!feedback || feedback.stale) return "实时连接已中断，暂不能补充";
-  if (feedback.stopRequested) return "本轮正在停止，不能补充";
-  if (steer.peerBusy) return "正在通知父会话，暂不能补充";
-  if (feedbackRequests(feedback, "approval").length || feedback.approvalPending) return "等待审批，暂不能补充";
-  if (feedbackRequests(feedback, "elicitation").length) return "等待回答提问，暂不能补充";
-  return "当前暂不能补充";
-}
-
 const appendOutcomes = {
   accepted: { tone: "status", message: "已加入会话，可能在下一轮处理。" },
-  rejected: { tone: "alert", message: "补充指令未插入，可以重新提交。" },
+  rejected: { tone: "alert", message: "未能立即追加，消息已恢复排队。" },
   unknown: { tone: "alert", message: "补充结果未知，请先查看会话。" },
 };
 
@@ -834,11 +822,11 @@ function appendReceiptOutcome(result, taskId, assignmentId) {
 }
 
 // Requests stay outside the hooks: the React compiler skips functions with branches inside try/catch.
-async function postSteer(api, headers, taskId, assignmentId, instruction, key) {
+async function postSteer(api, headers, taskId, assignmentId, queuedId, key) {
   try {
-    const receipt = await api(`/api/assignments/${encodeURIComponent(assignmentId)}/steer`, {
+    const receipt = await api(`/api/assignments/${encodeURIComponent(queuedId)}/append`, {
       method: "POST", headers: { ...headers, "Content-Type": "application/json", "Idempotency-Key": key },
-      body: JSON.stringify({ instruction }), signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ runningAssignmentId: assignmentId }), signal: AbortSignal.timeout(20000),
     });
     return { outcome: appendReceiptOutcome(receipt, taskId, assignmentId), message: receipt?.message };
   } catch (error) {
@@ -863,11 +851,10 @@ function subscribeSteerAllowed(store, assignmentId, listener) {
   return () => { for (const stop of unsubscribe) stop(); };
 }
 
-// The composer sends a steer and the turn card follows its receipt; both share this one operation.
+// A queue row sends a steer and the turn card follows its receipt; both share this one operation.
 export function useSteer(store, taskId, assignmentId, api, onUpdate) {
   const info = { taskId, assignmentId, kind: "steer" };
   const operation = useOperation(store, info, { text: "", phase: "ready", statusMessage: "", statusTone: "status" });
-  const peerBusy = useSyncExternalStore(store.subscribeControl, () => store.controlBusy(info));
   // Read through a subscription: a plain call during render would be cached by the compiler.
   const permitted = useSyncExternalStore(listener => subscribeSteerAllowed(store, assignmentId, listener),
     () => Boolean(store.operationAllowed(info)));
@@ -875,8 +862,8 @@ export function useSteer(store, taskId, assignmentId, api, onUpdate) {
 
   function finish(key, outcome, message) {
     const { tone, message: defaultMessage } = appendOutcomes[outcome];
-    if (operation.update({ phase: "ready", attempt: undefined, unknown: outcome === "unknown", rejected: outcome === "rejected",
-      ...(outcome === "accepted" ? { text: "" } : {}), storageUnavailable: false,
+    if (operation.update({ phase: "ready", attempt: undefined, unknown: outcome === "unknown",
+      ...(outcome !== "unknown" ? { text: "" } : {}), storageUnavailable: false,
       statusTone: tone, statusMessage: message || defaultMessage }, key)) {
       store.forgetAppendReceipt(info, key);
       onUpdate?.();
@@ -884,27 +871,27 @@ export function useSteer(store, taskId, assignmentId, api, onUpdate) {
   }
 
   // Returns whether the instruction was taken over; its outcome arrives through the operation.
-  function send(instruction, draftKey) {
+  function send({ queuedId, instruction }) {
     const current = operation.get();
-    if (!instruction || current.attempt || current.unknown || !operation.allowed()) return false;
+    if (!queuedId || current.attempt || current.unknown || !operation.allowed()) return false;
     const key = crypto.randomUUID();
-    if (!operation.update({ text: instruction, draftKey, attempt: key, phase: "sending", rejected: false, statusMessage: "", statusTone: "status" })) return false;
+    if (!operation.update({ text: instruction, attempt: key, phase: "sending", statusMessage: "", statusTone: "status" })) return false;
     if (!store.saveAppendReceipt(info, key)) operation.update({ storageUnavailable: true }, key);
-    void post(instruction, key);
+    void post(queuedId, key);
     return true;
   }
 
-  async function post(instruction, key) {
-    const { outcome, message } = await postSteer(api, store.operationHeaders(), taskId, assignmentId, instruction, key);
+  async function post(queuedId, key) {
+    const { outcome, message } = await postSteer(api, store.operationHeaders(), taskId, assignmentId, queuedId, key);
     if (outcome && outcome !== "pending") finish(key, outcome, message);
     else operation.update({ phase: "checking", unknown: outcome === undefined }, key);
   }
 
   const sending = phase === "sending" || phase === "checking";
-  return { operation, finish, send, sending, peerBusy, allowed: !sending && !unknown && permitted };
+  return { operation, finish, send, sending, allowed: !sending && !unknown && permitted };
 }
 
-export function DispatchSteer({ store, taskId, assignmentId, settled, api, onUpdate }) {
+export function DispatchSteer({ store, taskId, assignmentId, settled, api, onUpdate, unknownAppendText, onCopyText }) {
   const { operation, finish, sending } = useSteer(store, taskId, assignmentId, api, onUpdate);
   const { text, phase, attempt, statusMessage, statusTone = "status", unknown, storageUnavailable } = operation.value;
   const checking = phase === "checking";
@@ -932,14 +919,17 @@ export function DispatchSteer({ store, taskId, assignmentId, settled, api, onUpd
     return () => { controller.abort(); clearTimeout(timer); };
   }, [active, attempt, checking, settled, operation.key]);
 
-  const status = sending ? "正在确认补充结果…" : statusMessage;
-  if (!status && !text) return null;
+  const status = sending ? "正在确认补充结果…" : statusMessage || (unknownAppendText && "这条追加的结果未确认，已保留原文。");
+  const instruction = unknownAppendText || text;
+  if (!status && !instruction) return null;
   return <div className="dispatch-steer" aria-label="补充结果" role="group" id={`feedback-check-${assignmentId}`} tabIndex={-1}>
-    {text && <p className="dispatch-steer-text">{text}</p>}
+    {instruction && <p className="dispatch-steer-text">{instruction}</p>}
+    {unknownAppendText && <button type="button" className="quiet"
+      onClick={() => onCopyText(unknownAppendText)}>复制追加原文</button>}
     {status && <p className="muted" role={sending ? "status" : statusTone}>{status}</p>}
     {storageUnavailable && sending && <p className="muted">刷新后无法继续查询本次回执。</p>}
     {unknown && settled && !sending && <button type="button" className="quiet"
-      onClick={() => operation.update({ unknown: false, text: "", statusMessage: "" })}>结束本次核对</button>}
+      onClick={() => operation.update({ unknown: false, text: "", statusMessage: "", statusTone: "status" })}>结束本次核对</button>}
   </div>;
 }
 

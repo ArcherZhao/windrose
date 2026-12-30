@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { writeFile } from "node:fs/promises";
 import { test } from "node:test";
 import type { ServiceConfig } from "./main.ts";
-import { fixture, gatewayFixture, gatewayJson, launch, readState, readWorkspaceBinding, relayWorkspace, requests } from "./main.test-fixture.ts";
+import { enqueueAppend, fixture, gatewayFixture, gatewayJson, launch, readState, readWorkspaceBinding, relayWorkspace, requests } from "./main.test-fixture.ts";
 
 function startAppendWorkstation(config: ServiceConfig) {
   // Use a separate process to test recovery of a durable pending receipt.
@@ -71,7 +71,7 @@ test("远程补充丢回执后工作机重启，原键只写出一次且回执�
     }
     const upstream = await fetch(target + path, { method: request.method, headers, body });
     const output = Buffer.from(await upstream.arrayBuffer());
-    if (disconnect && request.method === "POST" && path.endsWith("/steer") && upstream.status === 202) {
+    if (disconnect && request.method === "POST" && path.endsWith("/append") && upstream.status === 202) {
       disconnect = false;
       response.destroy();
       return;
@@ -89,10 +89,12 @@ test("远程补充丢回执后工作机重启，原键只写出一次且回执�
   assert.equal(created.status, 201);
   const { taskId, assignmentId } = await created.json();
   assert.deepEqual((await ready)[0], { ready: true });
-  const url = `/w/pc/api/assignments/${assignmentId}/steer`;
+  const instruction = "最多送达一次";
+  const queued = await enqueueAppend(direct, { taskId, assignmentId }, instruction);
+  const url = "/w/pc" + queued.url;
   const key = "append-remote";
   const path = "/w/pc/api/commands/" + key;
-  const input = { instruction: "最多送达一次" };
+  const { input, queuedAssignmentId } = queued;
   const appendMessages: object[] = [];
   const sent = Promise.withResolvers<void>();
   first.child.on("message", message => {
@@ -106,12 +108,12 @@ test("远程补充丢回执后工作机重启，原键只写出一次且回执�
   assert.equal(lost.status, 502);
   assert.equal((await lost.json()).errorCode, "ECS_UNREACHABLE");
   await sent.promise;
-  const pending = { taskId, assignmentId, outcome: "pending" };
+  const pending = { taskId, assignmentId, queuedAssignmentId, outcome: "pending" };
   assert.deepEqual(await (await local.request(path, undefined, undefined, expected)).json(), pending);
   const replayPending = await local.request(url, input, key, expected);
   assert.equal(replayPending.status, 202);
   assert.deepEqual(await replayPending.json(), pending);
-  assert.equal((await local.request(url, { instruction: "异文" }, key, expected)).status, 409);
+  assert.equal((await local.request(url, { runningAssignmentId: queuedAssignmentId }, key, expected)).status, 409);
 
   await first.stop();
   assert.equal(appendMessages.length, 1);
@@ -131,7 +133,12 @@ test("远程补充丢回执后工作机重启，原键只写出一次且回执�
   assert.equal(replayUnknown.status, 200);
   assert.deepEqual(await replayUnknown.json(), unknown);
   assert.equal(restartedExecutes, 0);
-  assert.equal((await (await restarted.request("/api/tasks/" + taskId)).json()).assignments.length, 1);
+  const reopened = await local.request("/w/pc/api/tasks/" + taskId, undefined, undefined, expected);
+  assert.equal(reopened.status, 200);
+  const [running, ...otherAssignments] = (await reopened.json()).assignments;
+  assert.equal(running.assignmentId, assignmentId);
+  assert.equal(running.unknownAppendText, instruction);
+  assert.deepEqual(otherAssignments, []);
 
   // Simulate gateway account replacement at the same relay origin and instance slot.
   switched = true;
@@ -181,7 +188,9 @@ test("审稿派发运行中直调补充被拒绝且不登记回执", async t => 
   assert.equal(response.status, 201);
   const review = await response.json();
   await entered.promise;
-  const refused = await service.request(`/api/assignments/${review.assignmentId}/steer`, { instruction: "补充" }, "review-append");
+  // A review may report a session but never exposes the native append handle.
+  const refused = await service.request(`/api/assignments/${assignmentId}/append`,
+    { runningAssignmentId: review.assignmentId }, "review-append");
   assert.equal(refused.status, 409);
   assert.equal((await refused.json()).errorCode, "STEERING_UNSUPPORTED");
   assert.equal((await service.request("/api/commands/review-append")).status, 404);

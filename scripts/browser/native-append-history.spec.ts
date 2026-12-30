@@ -7,6 +7,7 @@ import { createApp, type ServiceConfig } from "../../src/server/main.ts";
 import { Store } from "../../src/server/store.ts";
 import { test } from "./fixtures.ts";
 import { input, isBoundRequest } from "./helpers.ts";
+import { appendQueuedMessage, queuedMessages } from "./queued-append-helpers.ts";
 
 const mainAnswer = "纯文本主答复";
 const latestAnswer = "追加产生的最新回复";
@@ -18,6 +19,7 @@ const agent = String.raw`
   const [mode, reviewPromptPath] = process.argv.slice(1);
   const sessionId = mode === "review" ? "review" : "source";
   let prompts = 0;
+  let resumed = false;
   const send = message => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
   const update = update => send({ method: "session/update", params: { sessionId, update } });
   const state = (state, stopReason) => update({ sessionUpdate: "state_update", state, stopReason });
@@ -28,8 +30,14 @@ const agent = String.raw`
     const reply = result => send({ id, result });
     if (method === "initialize") {
       reply({ protocolVersion: 2, info: { name: "@agentclientprotocol/claude-agent-acp", version: "0.119.2" },
-        capabilities: { session: {} } });
+        capabilities: { session: { list: {}, resume: {} } } });
     } else if (method === "session/new") {
+      reply({ sessionId });
+    } else if (method === "session/list") {
+      reply({ sessions: [{ sessionId, cwd: process.cwd() }] });
+    } else if (method === "session/resume") {
+      resumed = true;
+      state("idle");
       reply({ sessionId });
     } else if (method === "session/prompt") {
       const messageId = "prompt-" + ++prompts;
@@ -46,7 +54,7 @@ const agent = String.raw`
         reply({ messageId });
         state("running");
         answer("main-answer", "纯文本主答复");
-        if (mode === "plain") state("idle", "end_turn");
+        if (mode === "plain" || resumed) state("idle", "end_turn");
       } else if (mode === "rejected") {
         send({ id, error: { code: -32603, message: "discarded", data: { lifecycle: "discarded" } } });
         state("idle", "end_turn");
@@ -70,7 +78,7 @@ const historyTest = test.extend<{ launchHistory: (mode: string) => Promise<{
   reviewPromptPath: string;
   restart(prepare: () => void): Promise<void>;
 }> }>({
-  launchHistory: async ({ browserBuild }, use) => {
+  launchHistory: async ({ browserBuild, page }, use) => {
     const root = await mkdtemp(join(tmpdir(), "wr-append-history-"));
     const cwd = join(root, "project");
     const databasePath = join(root, "workstation.sqlite");
@@ -109,6 +117,7 @@ const historyTest = test.extend<{ launchHistory: (mode: string) => Promise<{
         } };
       });
     } finally {
+      await page.close();
       await app?.close();
       await rm(root, { recursive: true, force: true });
     }
@@ -126,12 +135,16 @@ historyTest("跨轮追加修改文件与超长回复刷新后可核对和审稿"
   await page.goto(origin + `/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
   await input(page).fill("修改文件并回复处理结果");
-  await page.getByRole("button", { name: "发送补充" }).click();
+  await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
+  await input(page).press("Enter");
+  const queued = queuedMessages(page).getByRole("listitem").filter({ hasText: "修改文件并回复处理结果" });
+  const queuedId = (await queued.getAttribute("id"))!.replace("assignment-", "");
+  await appendQueuedMessage(page, queuedId).click();
   const review = card.getByRole("button", { name: "审稿", exact: true });
   await expect(card.getByText(latestAnswer, { exact: false })).toBeVisible();
-  await expect(page.getByRole("button", { name: "发送补充" })).toHaveCount(0);
-  const duringFollowup = await request.post(origin + "/api/assignments/" + assignmentId + "/steer", {
-    headers: { "Idempotency-Key": "late-append" }, data: { instruction: "不应开启下一轮" },
+  await expect(queuedMessages(page)).toHaveCount(0);
+  const duringFollowup = await request.post(origin + "/api/assignments/" + queuedId + "/append", {
+    headers: { "Idempotency-Key": "late-append" }, data: { runningAssignmentId: assignmentId },
   });
   expect(duringFollowup.status()).toBe(409);
   await expect(review).toBeEnabled({ timeout: 12000 });
@@ -144,8 +157,10 @@ historyTest("跨轮追加修改文件与超长回复刷新后可核对和审稿"
     await expect(card.getByText("旧正文段落 0", { exact: true })).toHaveCount(0);
   };
   await assertCard();
+  const url = page.url();
+  await page.goto("about:blank");
   await restart(() => {});
-  await page.reload();
+  await page.goto(url);
   await assertCard();
   const reviewed = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/${assignmentId}/review`));
@@ -166,8 +181,10 @@ historyTest("明确未插入后刷新，纯文本交付没有残留的过程或�
   await page.goto(origin + `/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
   await input(page).fill("丢弃此补充");
-  await page.getByRole("button", { name: "发送补充" }).click();
-  await expect(page.getByText("补充指令未插入，可以重新提交。", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
+  await input(page).press("Enter");
+  await appendQueuedMessage(page).click();
+  await expect(page.getByText("未能立即追加，消息已恢复排队。", { exact: true })).toBeVisible();
   await expect(card.getByRole("button", { name: "审稿", exact: true })).toBeEnabled({ timeout: 12000 });
   await page.reload();
   await expect(card.getByText(mainAnswer, { exact: true })).toBeVisible();
@@ -190,20 +207,38 @@ historyTest("重启恢复未结算的回执，原任务和审稿提示保留结�
 
   // Seed the exact durable pending record that an interruption before receipt settlement leaves.
   const key = "pending-append-on-restart";
+  const url = page.url();
+  await page.goto("about:blank");
   await restart(() => {
     const store = new Store(databasePath);
     try {
-      store.beginAppend("owner", key, `/api/assignments/${assignmentId}/steer`,
-        { instruction: "待确认的补充正文" }, taskId, assignmentId);
+      const session = store.assignmentSession(assignmentId)!;
+      const queued = store.enqueue(taskId, "source", "待确认的补充正文", null,
+        { scope: session.scope, sessionId: "source", resumeFromAssignmentId: assignmentId });
+      // Stage only the interruption window. The original delivered reply remains available after restart.
+      const db = store.memoryWriteDatabase();
+      const setState = db.prepare("UPDATE assignments SET state = ? WHERE id = ?");
+      setState.run("running", assignmentId);
+      try {
+        store.beginQueuedAppend("owner", key, `/api/assignments/${queued.assignmentId}/append`, queued.assignmentId, taskId, assignmentId);
+      } finally {
+        setState.run("succeeded", assignmentId);
+      }
     } finally { store.close(); }
   });
   await expect.poll(async () => {
     const response = await request.get(origin + "/api/commands/" + key);
     return (await response.json()).outcome;
   }).toBe("unknown");
-  await page.reload();
+  await page.goto(url);
   await expect(card.getByText(mainAnswer, { exact: true })).toBeVisible();
   await expect(card.getByText(reviewWarning, { exact: true })).toBeVisible();
+  await expect(card.getByText("待确认的补充正文", { exact: true })).toBeVisible();
+  await page.evaluate(() => {
+    navigator.clipboard.writeText = async text => sessionStorage.setItem("copiedInstruction", text);
+  });
+  await card.getByRole("button", { name: "复制追加原文" }).click();
+  expect(await page.evaluate(() => sessionStorage.getItem("copiedInstruction"))).toBe("待确认的补充正文");
   await expect(card.getByText("父会话后续工作", { exact: true })).toHaveCount(0);
   const reviewed = page.waitForResponse(response => response.request().method() === "POST" &&
     isBoundRequest(response.url(), `/api/tasks/${taskId}/assignments/${assignmentId}/review`));

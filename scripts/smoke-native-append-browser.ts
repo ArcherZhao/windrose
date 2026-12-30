@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { chromium, expect } from "@playwright/test";
 import { eventSnapshot } from "../src/server/main.test-fixture.ts";
 import { createApp } from "../src/server/main.ts";
+import { appendQueuedMessage, queuedMessages } from "./browser/queued-append-helpers.ts";
 
 const [id, binary] = process.argv.slice(2);
 assert.ok(binary && ["claude", "codex"].includes(id), "Specify claude or codex and its ACP executable");
@@ -47,15 +48,15 @@ try {
   });
   assert.equal(result.status(), 201);
   const { taskId, assignmentId } = await result.json();
-  const path = "/api/assignments/" + assignmentId + "/steer";
+  const isAppend = (url: string) => /\/api\/assignments\/[^/]+\/append$/.test(new URL(url).pathname);
   const posts: string[] = [];
   page.on("request", (req) => {
-    if (req.url() === origin + path && req.method() === "POST") posts.push(req.headers()["idempotency-key"]);
+    if (isAppend(req.url()) && req.method() === "POST") posts.push(req.headers()["idempotency-key"]);
   });
   await page.goto(origin + "/?task=" + taskId);
   const card = page.locator("#assignment-" + assignmentId);
   const input = page.getByRole("textbox", { name: "指令", exact: true });
-  await expect(page.getByRole("button", { name: "发送补充" })).toBeEnabled({ timeout: 60000 });
+  await expect(page.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled({ timeout: 60000 });
   await expect
     .poll(
       async () => {
@@ -70,8 +71,13 @@ try {
   await input.fill(
     "Use shell to run exactly touch " + marker + " in the current directory. Reply only " + marker + ".",
   );
-  const response = page.waitForResponse(origin + path);
-  await page.getByRole("button", { name: "发送补充" }).click();
+  const dispatch = page.waitForResponse(res => res.request().method() === "POST" && res.status() === 201 &&
+    new URL(res.url()).pathname.includes(`/api/tasks/${taskId}/assignments`));
+  await input.press("Enter");
+  const { assignmentId: queuedId } = await (await dispatch).json();
+  await expect(queuedMessages(page).locator(`#assignment-${queuedId}`)).toContainText(marker);
+  const response = page.waitForResponse(res => isAppend(res.url()) && res.request().method() === "POST");
+  await appendQueuedMessage(page, queuedId).click();
   const initial = await response;
   assert.equal(initial.status(), 202);
   assert.equal((await initial.json()).outcome, "pending");

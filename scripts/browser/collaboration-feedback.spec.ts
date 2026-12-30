@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
 import { addRound, createDeliveredTask, input, mockTaskEvents } from "./helpers.ts";
+import { appendQueuedMessage, queuedMessageFor, queuedMessages } from "./queued-append-helpers.ts";
 
 test.use({ workstationMode: "handoff" });
 
@@ -12,6 +13,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   const otherId = await addRound(origin, request, taskId, { toolId: "alternate", instruction: "独立会话" });
   const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
   const assignmentId = detail.assignments[0].assignmentId;
+  const queued = queuedMessageFor({ ...detail.assignments[0], conversationKey: "A" }, "请缩小验证范围", 3);
   const firstApprovalId = randomUUID();
   const approvalId = randomUUID();
   const questionId = randomUUID();
@@ -22,6 +24,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   const steerResponse = Promise.withResolvers<void>();
   const answers: { key: string; body: unknown }[] = [];
   let steers = 0;
+  let consumed = false;
 
   const startedAt = new Date().toISOString();
   let revision = 1;
@@ -47,7 +50,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
     await route.fulfill({ response, json: { ...await response.json(), toolApprovals: true } });
   });
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
-    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }] } }));
+    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }, ...(consumed ? [] : [queued])] } }));
   await page.route(`**/api/assignments/${assignmentId}/approvals/${approvalId}`, async route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
@@ -66,11 +69,13 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
     }
     return route.fulfill({ status: 202, json: { taskId, assignmentId, requestId: questionId } });
   });
-  await page.route(`**/api/assignments/${assignmentId}/steer`, async route => {
+  await page.route(`**/api/assignments/${queued.assignmentId}/append`, async route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
+    expect(route.request().postDataJSON()).toEqual({ runningAssignmentId: assignmentId });
     steers++;
     await steerResponse.promise;
-    return route.fulfill({ json: { outcome: "unknown", taskId, assignmentId } });
+    consumed = true;
+    return route.fulfill({ json: { outcome: "unknown", taskId, assignmentId, queuedAssignmentId: queued.assignmentId } });
   });
   await page.route("**/api/commands/*", route => route.abort());
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -108,8 +113,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   expect(attempts[0].body).toEqual({ decision: "allow" });
   revision++;
   await events.push(liveSnapshot());
-  await input(page).fill("请缩小验证范围");
-  await page.getByRole("button", { name: "发送补充" }).click();
+  await appendQueuedMessage(page, queued.assignmentId).click();
   await card.getByRole("button", { name: "提交回复" }).click();
   try {
     await expect.poll(() => [answers.length, steers]).toEqual([1, 1]);
@@ -125,7 +129,7 @@ test("跨会话保留表单编辑和未知审批决定，仅原请求按原键�
   await expect(reminder).toContainText("1 项待审批");
   await expect(firstApproval.getByRole("button", { name: "仅本次允许" })).toBeEnabled();
   await expect(card.getByLabel("补充结果")).toContainText("请缩小验证范围");
-  await expect(page.getByRole("button", { name: "发送补充" })).toBeDisabled();
+  await expect(appendQueuedMessage(page, queued.assignmentId)).toHaveCount(0);
   await expect(card).toContainText("补充结果未知");
   expect(steers).toBe(1);
   await card.getByRole("button", { name: "重试原回复" }).click();
@@ -142,10 +146,12 @@ test("补充明确拒绝后可以再提交，刷新仅用原键查询回执", as
   const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
   const assignmentId = detail.assignments[0].assignmentId;
   const { workstationUuid } = await (await request.get(`${origin}/api/bootstrap`)).json();
+  const queued = queuedMessageFor({ ...detail.assignments[0], conversationKey: "A" }, "核对原回执", 3);
   const attempts: { key: string; body: unknown }[] = [];
-  const rejected = "补充指令未插入，可以重新提交。";
+  const rejected = "未能立即追加，消息已恢复排队。";
   const receiptKeys: string[] = [];
   let confirmed = false;
+  let consumed = false;
   const startedAt = new Date().toISOString();
   await mockTaskEvents(page, taskId, () => ({
     version: detail.version,
@@ -157,32 +163,31 @@ test("补充明确拒绝后可以再提交，刷新仅用原键查询回执", as
     }],
   }));
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
-    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }] } }));
-  await page.route(`**/api/assignments/${assignmentId}/steer`, route => {
+    route.fulfill({ json: { ...detail, assignments: [{ ...detail.assignments[0], conversationKey: "A", state: "running", result: undefined }, { ...detail.assignments[1], conversationKey: "B" }, ...(consumed ? [] : [queued])] } }));
+  await page.route(`**/api/assignments/${queued.assignmentId}/append`, route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     attempts.push({ key: route.request().headers()["idempotency-key"], body: route.request().postDataJSON() });
-    if (attempts.length === 1) return route.fulfill({ json: { taskId, assignmentId, outcome: "rejected" } });
+    if (attempts.length === 1) return route.fulfill({ json: { taskId, assignmentId, queuedAssignmentId: queued.assignmentId, outcome: "rejected" } });
+    consumed = true;
     return route.fulfill({ status: 202, contentType: "application/json", body: '{"outcome":' });
   });
   await page.route("**/api/commands/*", route => {
     expect(route.request().headers()["x-windrose-expected-workstation"]).toBe(workstationUuid);
     receiptKeys.push(new URL(route.request().url()).pathname.split("/").at(-1)!);
-    return route.fulfill({ json: { taskId, assignmentId, outcome: confirmed ? "accepted" : "pending" } });
+    return route.fulfill({ json: { taskId, assignmentId, queuedAssignmentId: queued.assignmentId, outcome: confirmed ? "accepted" : "pending" } });
   });
   await page.goto(`${origin}/?task=${taskId}#assignment-${assignmentId}`);
   const card = page.locator(`#assignment-${assignmentId}`);
   const reminder = page.getByLabel("待审批提醒");
   const field = input(page);
-  const send = page.getByRole("button", { name: "发送补充" });
-  await field.fill("先明确失败");
+  const send = appendQueuedMessage(page, queued.assignmentId);
   await send.click();
-  await expect(page.locator(".dispatch-form")).toContainText(rejected);
-  await expect(field).toHaveText("先明确失败");
-  await expect(card.getByLabel("补充结果")).toHaveCount(0);
+  await expect(card.getByLabel("补充结果")).toContainText(rejected);
+  await expect(queuedMessages(page)).toContainText(queued.instruction);
+  await expect(field).toHaveText("");
   await expect(send).toBeEnabled();
   await expect(reminder).toHaveCount(0);
 
-  await field.fill("核对原回执");
   await send.click();
   await expect(card).toContainText("正在确认补充结果");
   await expect(card.getByLabel("补充结果")).toContainText("核对原回执");
@@ -203,7 +208,7 @@ test("补充明确拒绝后可以再提交，刷新仅用原键查询回执", as
   await expect.poll(storage).toEqual([]);
   expect(new Set(receiptKeys)).toEqual(new Set([key]));
   expect(attempts).toHaveLength(2);
-  expect(attempts[1].body).toEqual({ instruction: "核对原回执" });
+  expect(attempts[1].body).toEqual({ runningAssignmentId: assignmentId });
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
@@ -468,7 +473,7 @@ for (const { delivered, delayed } of [
   }
 });
 
-test("运行中从底部输入框补充，可改为下一轮派发，确认期间不会误发派发", async ({ page, request, workstation }) => {
+test("只有纯文本排队消息可以立即追加，失败保持队列和输入草稿", async ({ page, request, workstation }) => {
   const { origin } = workstation;
   const taskId = await createDeliveredTask(origin, request, "第一轮");
   const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
@@ -478,6 +483,8 @@ test("运行中从底部输入框补充，可改为下一轮派发，确认期�
   // The running turn continues the delivered session, so a next dispatch could be queued as well.
   const running = { ...first, assignmentId: randomUUID(), turn: 2, instruction: "第二轮", state: "running", canResume: false,
     result: null, finishedAt: null };
+  const command = queuedMessageFor(running, "/compact", 3);
+  const queued = queuedMessageFor(running, "只改接口层", 4);
   const startedAt = new Date().toISOString();
   await mockTaskEvents(page, taskId, () => ({
     version: detail.version, resumeRevision: detail.resumeRevision, active: true,
@@ -485,7 +492,7 @@ test("运行中从底部输入框补充，可改为下一轮派发，确认期�
       revision: 1, truncated: false, canSteer: true, parts: [] }],
   }));
   await page.route(url => url.pathname === `/api/tasks/${taskId}` && url.searchParams.get("view") !== "bodies", route =>
-    route.fulfill({ json: { ...detail, assignments: [first, running] } }));
+    route.fulfill({ json: { ...detail, assignments: [first, running, command, queued] } }));
   const gate = Promise.withResolvers<void>();
   const steers: unknown[] = [];
   let dispatches = 0;
@@ -493,41 +500,29 @@ test("运行中从底部输入框补充，可改为下一轮派发，确认期�
     if (sent.method() === "POST" && new URL(sent.url()).pathname.includes(`/api/tasks/${taskId}/assignments`) &&
       !sent.url().endsWith("/context/preview")) dispatches++;
   });
-  await page.route(`**/api/assignments/${running.assignmentId}/steer`, async route => {
+  await page.route(`**/api/assignments/${queued.assignmentId}/append`, async route => {
     steers.push(route.request().postDataJSON());
     await gate.promise;
-    return route.fulfill({ json: { taskId, assignmentId: running.assignmentId, outcome: "rejected" } });
+    return route.fulfill({ json: { taskId, assignmentId: running.assignmentId, queuedAssignmentId: queued.assignmentId, outcome: "rejected" } });
   });
   await page.goto(`${origin}/?task=${taskId}`);
-  const form = page.locator(".dispatch-form");
-  const steer = page.getByRole("button", { name: "发送补充" });
-  const next = page.getByRole("button", { name: "发送消息", exact: true });
-  await expect(steer).toBeEnabled();
-
-  await form.getByRole("button", { name: "改为下一轮派发" }).click();
-  await expect(next).toBeVisible();
-  await form.getByRole("button", { name: "改为补充当前轮" }).click();
-  await expect(steer).toBeVisible();
-
-  // Slash commands are not supported inside a running turn.
-  await input(page).fill("/compact");
-  await expect(form).toContainText("补充只支持纯文字");
-  await expect(next).toBeVisible();
-
-  await input(page).fill("只改接口层");
-  await input(page).press("Enter");
-  await expect(input(page)).toHaveText("");
-  await expect(page.locator(`#assignment-${running.assignmentId}`).getByLabel("补充结果")).toContainText("只改接口层");
-  await input(page).fill("再补一句");
-  await expect(steer).toBeDisabled();
-  await input(page).press("Enter");
+  const queue = queuedMessages(page);
+  await expect(queue).toContainText("/compact");
+  await expect(queue).toContainText("只改接口层");
+  await expect(appendQueuedMessage(page, command.assignmentId)).toHaveCount(0);
+  const append = appendQueuedMessage(page, queued.assignmentId);
+  await expect(append).toBeEnabled();
+  await input(page).fill("未提交的新草稿");
+  await append.click();
+  const feedback = page.locator(`#assignment-${running.assignmentId}`).getByLabel("补充结果");
+  await expect(feedback).toContainText("正在确认补充结果");
   gate.resolve();
 
-  // The rejected text returns in front of what was typed meanwhile.
-  await expect(form.getByRole("alert")).toContainText("补充指令未插入，可以重新提交。");
-  await expect.poll(() => input(page).innerText()).toMatch(/^只改接口层\s+再补一句$/);
-  await expect(steer).toBeEnabled();
-  expect(steers).toEqual([{ instruction: "只改接口层" }]);
+  await expect(feedback.getByRole("alert")).toContainText("未能立即追加，消息已恢复排队。");
+  await expect(queue).toContainText("只改接口层");
+  await expect(input(page)).toHaveText("未提交的新草稿");
+  await expect(append).toBeEnabled();
+  expect(steers).toEqual([{ runningAssignmentId: running.assignmentId }]);
   expect(dispatches).toBe(0);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });

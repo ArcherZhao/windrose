@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createApp } from "./main.ts";
+import { enqueueAppend } from "./main.test-fixture.ts";
 import type { ActiveTurnHandle, SubagentSnapshot, ToolOptions } from "../tools/adapter.ts";
 import { expectedWorkstationHeader } from "./request-input.ts";
 
@@ -80,13 +81,15 @@ async function fixture(t: TestContext, version: 1 | 2, steer: ActiveTurnHandle["
     done.resolve();
     for (let n = 0; n < 100; n++) {
       const data = await (await fetch(origin + task)).json();
-      assert.equal(data.assignments.length, 1, "must not enqueue a follow-up");
+      assert.equal(data.assignments.filter(item => !item.cancelledAt).length, 1, "must not enqueue a follow-up");
       if (data.assignments[0].state === "succeeded") return data.assignments[0];
       await delay(20);
     }
     assert.fail("parent not delivered");
   };
-  return { post, cancel, notify, base, root, status, processParts, finish, child, confirmed, handle, opts, uuid };
+  const enqueue = (instruction: string) => enqueueAppend(post, { taskId, assignmentId }, instruction, "codex");
+  return { post, cancel, notify, base, root, status, processParts, finish, child, confirmed, handle, opts, uuid, enqueue };
+
 }
 
 for (const version of [1, 2] as const) {
@@ -99,7 +102,9 @@ for (const version of [1, 2] as const) {
       return { outcome: "injected" };
     });
     if (version === 1) {
-      assert.equal((await s.post(s.root + "/steer", { instruction: "v1 手动补充" }, "manual-v1")).status, 409);
+      const queued = await s.enqueue("v1 手动补充");
+      assert.equal((await s.post(queued.url, queued.input, "manual-v1")).status, 409);
+      assert.equal((await s.post(`/api/assignments/${queued.queuedAssignmentId}/cancel`, {}, "cancel-v1")).status, 200);
     }
     assert.equal((await s.notify("early")).status, 409);
     s.opts.onSubagents!([s.confirmed]);
@@ -181,8 +186,10 @@ test("v2 补充与通知双向互斥，拒绝排队到下一轮", async t => {
     s.opts.onAppendResolved?.(key, true);
     return { outcome: "accepted" };
   } });
-  const append = (key: string) => s.post(s.root + "/steer", {instruction:"normal"}, key);
-  assert.equal((await append("normal")).status, 202);
+  const first = await s.enqueue("立即追加");
+  const next = await s.enqueue("仍须排队");
+  const append = (key: string) => s.post(next.url, next.input, key);
+  assert.equal((await s.post(first.url, first.input, "normal")).status, 202);
   assert.equal((await s.notify("busy")).status, 409);
   assert.equal((await s.status()).canNotifyParent, undefined);
   gate.resolve();
@@ -193,6 +200,7 @@ test("v2 补充与通知双向互斥，拒绝排队到下一轮", async t => {
   assert.equal((await notification).status, 200);
   s.opts.onPromptTerminal!("end_turn");
   assert.equal((await append("after-parent")).status, 409);
+  assert.equal((await s.post(`/api/assignments/${next.queuedAssignmentId}/cancel`, {}, "cancel-next")).status, 200);
   await s.finish();
 });
 

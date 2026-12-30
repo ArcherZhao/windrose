@@ -228,3 +228,61 @@ test("只读补查不以缺席撤销，完整回放重建已换锚点的游标�
   store.revokeSessionCursor(t1.taskId, "codex", "parent", { scope }, "later");
   assert.equal(store.taskDetail(t1.taskId, access, access).assignments[0].canCursorFork, undefined);
 });
+
+test("交接首轮运行后才能向实际会话续排，核对工具、范围和默认目标", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const { taskId, assignmentId } = store.createTask("p", "codex", "旧会话");
+  store.claim();
+  store.succeed(assignmentId, "交接内容", parent);
+  const source = store.taskDetail(taskId).assignments[0].result!.resultId;
+  const active = store.enqueue(taskId, "codex", "交接", source).assignmentId;
+  const resume = { scope, sessionId: null, resumeFromAssignmentId: active };
+  const detail = () => store.taskDetail(taskId, undefined, access);
+  assert.equal(store.claim()?.assignmentId, active);
+  store.setExecutionSession(active, "handoff", scope);
+  assert.equal(detail().assignments[1].canQueueResume, undefined);
+  assert.throws(() => store.enqueue(taskId, "codex", "尚未运行", null, resume), { status: 400 });
+  store.setRunning(active);
+  const snapshot = detail();
+  assert.equal(snapshot.assignments[1].canQueueResume, true);
+  assert.equal(snapshot.assignments[1].canResume, false);
+  assert.equal(store.recentResumeMatches(taskId, snapshot.resumeVersion, "codex", active, access), true);
+  assert.equal(store.recentResumeMatches(taskId, snapshot.resumeVersion, "codex", assignmentId, access), false);
+  assert.throws(() => store.enqueue(taskId, "codex", "目录已变", null, { ...resume, scope: "other" }), { status: 400 });
+  assert.throws(() => store.enqueue(taskId, "claude", "工具已变", null, resume), { status: 400 });
+  const queued = store.enqueue(taskId, "codex", "跟进", null, resume);
+  assert.equal(detail().assignments[2].targetSessionId, "handoff");
+  assert.equal(store.claim(), undefined);
+  assert.equal(store.hasDeliveredResumeSession(taskId, "codex", "handoff", { scope }), false);
+  store.succeed(active, "首轮结果", { id: "handoff", scope });
+  assert.equal(store.hasDeliveredResumeSession(taskId, "codex", "handoff", { scope }), true);
+  assert.equal(store.claim()?.assignmentId, queued.assignmentId);
+});
+
+test("续聊排队等待的轮次停止后，仍可使用同一会话的交付历史", t => {
+  const store = new Store(":memory:");
+  t.after(() => store.close());
+  const session = { id: "native", scope: "previous-scope" };
+  const first = store.createTask("p", "codex", "第一轮");
+  store.claim();
+  store.succeed(first.assignmentId, "已交付", session);
+
+  const scopes = { scope, previousScopes: [session.scope] };
+  const active = store.enqueue(first.taskId, "codex", "第二轮", null,
+    { ...scopes, sessionId: null, resumeFromAssignmentId: first.assignmentId });
+  store.claim();
+  store.setExecutionSession(active.assignmentId, session.id, scope);
+  store.setRunning(active.assignmentId);
+  const queued = store.enqueue(first.taskId, "codex", "第三轮", null,
+    { ...scopes, sessionId: null, resumeFromAssignmentId: active.assignmentId });
+  store.fail(active.assignmentId, "手动停止", false, undefined, undefined, "interrupted");
+
+  assert.equal(store.claim()?.assignmentId, queued.assignmentId);
+  assert.equal(store.assignmentSession(queued.assignmentId)?.requestedSessionId, session.id);
+  assert.equal(store.hasDeliveredResumeSession(first.taskId, "codex", session.id, scopes), true);
+  assert.equal(store.hasDeliveredResumeSession(first.taskId, "codex", session.id, { scope }), false);
+  assert.equal(store.hasDeliveredResumeSession(first.taskId, "claude", session.id, scopes), false);
+  assert.equal(store.hasDeliveredResumeSession(first.taskId, "codex", "other", scopes), false);
+  assert.equal(store.hasDeliveredResumeSession("other-task", "codex", session.id, scopes), false);
+});

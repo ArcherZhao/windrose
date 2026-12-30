@@ -9,6 +9,7 @@ import { isPaMemoryTool } from "../pa/tools.ts";
 import { delivery, resultPage } from "./pa-results.ts";
 import { actionDigest, assertActionEvidence, currentAcceptanceAction, readTaskStatusEvidence, readTaskStatusReference, summaryVersion, type PaActionEvidence, type PaEvidenceDependency } from "./pa-evidence.ts";
 import { RequestError } from "./request-error.ts";
+import { dispatchHistoryTurn } from "./task-history.ts";
 
 const CHAT_HISTORY_MESSAGES = 100;
 
@@ -154,7 +155,8 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
     const project = projectAllowed(task.projectId);
     check(project || linked.length > 0, "该任务不在 PA 的可见范围内，也未关联到本委托");
     const visible = project
-      ? pa.all("SELECT id AS assignmentId,state,tool_id AS tool FROM assignments WHERE task_id=? ORDER BY rowid DESC LIMIT 10", taskId)
+      ? pa.all(`SELECT id AS assignmentId,state,tool_id AS tool FROM assignments
+        WHERE task_id=? AND ${dispatchHistoryTurn()} ORDER BY rowid DESC LIMIT 10`, taskId)
       : linked.map(({ assignmentId, state }) => ({ assignmentId, state }));
     return { id: task.id as string, projectId: task.projectId as string,
       title: project ? compact(task.title) : undefined, assignments: visible,

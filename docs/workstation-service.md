@@ -16,12 +16,12 @@
 | POST /api/tools/{id}/preferences | projectId 与可选 modelId、reasoningEffort、timeoutMs。timeoutMs 控制会话准备时限。替换该项目工具的 Windrose 默认配置。与派发一样保存幂等回执。 |
 | POST /api/tasks | projectId、toolId、instruction，可选 sessionId 用于继续所选会话。首条指令保存为原始目标。在同一事务内创建任务、排队派发和回执，提交后返回 201、taskId、assignmentId。 |
 | POST /api/tasks/{id}/lifecycle | action 为 `archive`、`unarchive` 或 `delete`。沿用工作机绑定和幂等回执，成功返回 taskId 和 lifecycle。 |
-| POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
+| POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发或已确认会话 ID 的运行轮，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
 | POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。附 cursorId 时从同一任务、工具与作用域内的已交付来源定点分叉，游标须仍允许使用。不附时沿用恢复失败分支的重试流程。启用上下文时使用 /fork/context。 |
 | POST /api/sessions/read | projectId、toolId、sessionId 打开只读跟看，之后用 readerId 和 revision 续读。返回 replace 或 append 及已过滤的消息。附 taskId 和 assignmentId 时只补查指定轮次的 forkPoints，读完自动关闭。 |
 | POST /api/sessions/read/close | 传 readerId，释放本次跟看的只读连接，返回 204。 |
 | POST /api/assignments/{id}/subagents/{childKey}/cancel | 传 generation、幂等键和工作机绑定。202 表示受理，最终以子工作状态为准。 |
-| POST /api/assignments/{id}/steer | 运行中补充纯文本 instruction，使用独立幂等键。202 表示 pending。按原工作机 GET /api/commands/{requestId} 查询 outcome，终态为 accepted、rejected 或 unknown。仅 rejected 可重新提交。 |
+| POST /api/assignments/{id}/append | 把排队派发的指令原文立即追加到同任务、同工具、同会话的 ACP v2 运行轮。{id} 为排队派发，请求体只传 runningAssignmentId，仅支持普通纯文字指令。202 表示已登记 pending 回执。使用同一工作机上的 GET /api/commands/{requestId} 查询 outcome，终态为 accepted、rejected 或 unknown。明确拒绝后恢复排队。结果未知时不自动重发，原文可从运行轮的正文 `unknownAppendText` 读取。 |
 | POST /api/assignments/{id}/subagents/{childKey}/notify-parent | 只传 generation，使用工作机绑定和独立幂等键。父轮必须仍可接收纠偏。响应 outcome 为 injected、failed、unavailable 或 unknown，不创建下一轮派发。 |
 | GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
 | POST /api/task-history/search | 按工作机检索并分页。默认查询未归档任务。传入 `lifecycle: "archived"` 查询归档任务，可用空关键字浏览。 |

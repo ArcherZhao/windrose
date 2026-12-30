@@ -1,6 +1,6 @@
 import { projectDraftKey, sameTargetKind } from "./dispatch-targets.js";
 import { SessionReader } from "./session-read.jsx";
-import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Select } from "@base-ui/react/select";
 import ArrowUp from "lucide-react/icons/arrow-up";
 import ChevronDown from "lucide-react/icons/chevron-down";
@@ -36,7 +36,6 @@ import { ComposerReviewControl } from "./review-controls.jsx";
 import { SessionMenu, SessionMenuTrigger } from "./session-menu.jsx";
 import { taskSessionTarget } from "./session-labels.js";
 import { ModelPicker } from "./dispatch-model-picker.jsx";
-import { steerPause, useDispatchFeedback, useSteer } from "./dispatch-feedback.jsx";
 
 function useDispatchDigest(source, digest) {
   const [result, setResult] = useState(null);
@@ -318,11 +317,6 @@ function useContextRequest(selectionFields, requestOptions, instruction, instruc
   }, [selectionFields, requestOptions, instruction, instructionParts, fileReferenceBinding, sessionId, model]);
 }
 
-// A steer carries plain text only; anything else goes out as a dispatch.
-function isPlainDraft(draft) {
-  return !draft?.image && !draft?.instructionParts && !draft?.instruction?.trimStart().startsWith("/");
-}
-
 // Where a cursor fork lands. The title of a new task is optional and does not change the draft.
 function ForkTarget({ target, disabled, onChange, onPick }) {
   const label = target?.taskId ? `任务「${target.title || "已选任务"}」` : target?.new ? "新任务" : "当前任务";
@@ -343,13 +337,11 @@ function ForkTarget({ target, disabled, onChange, onPick }) {
   </div>;
 }
 
-const startupStages = new Set(["starting", "creating_session", "resuming_session"]);
-
 export function DispatchForm({
   projects, tools, assistantConflict, onSubmit, busy, task, selectedResult, sourceRange, useWholeResult, resumeFrom, forkFrom, clearSource,
   continueRecent, hasRecentSession, automaticResume, recentChanged, waitingForRecent, removeHandoff, handoffToolId, chooseHandoffTool,
   taskSessions = noTaskSessions, recentSessionKey, assignmentsById, resumeAssignment, onExistingSessionTarget,
-  runningEntry, onSteerUpdate, forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget, movedSessions, onMovedSessionsSeen,
+  forkSourceRefreshing, refreshForkSource, onForkTarget, onPickForkTarget, movedSessions, onMovedSessionsSeen,
   drafts, inputRef, uploadingImage, dispatchRecoveries, updateRecovery, onRestoreStructured,
   recoveryProject, consumeRecoveryProject, dispatchSource, draftRestoreGenerations, importFiles, setImportFiles, targetLabel, onManageProjects,
   newTaskSeed, onConsumeNewTaskSeed, onDraftSourceChange, targetControl, canHandoffMaterials, canPreviewSession, canFollowSession, queueSnapshotAt,
@@ -561,9 +553,12 @@ export function DispatchForm({
   const recoveryNeedsImage = recovered?.requireImage;
   const revisionOfReviewId = dispatchSource?.revisionOfReviewId;
   const revisionBlocked = Boolean(revisionOfReviewId && reviewRevision !== true);
+  const entry = resumeFrom?.item;
+  const resumableSource = entry?.sessionId && ((entry.state === "succeeded" && entry.canResume !== false) ||
+    (entry.state === "running" && entry.canQueueResume === true));
   const missingSource = revisionBlocked || dispatchSource?.unknownRange || (dispatchSource?.resultId && (!selectedResult ||
     (dispatchSource.range && !isValidSourceRange(selectedResult.text, dispatchSource.range)))) ||
-    (dispatchSource?.assignmentId && (!resumeFrom?.item.sessionId || resumeFrom.item.state !== "succeeded" || resumeFrom.item.canResume === false)) ||
+    (dispatchSource?.assignmentId && !resumableSource) ||
     (forkRequested && (forkSourceRefreshing || (dispatchSource.cursorId
       ? !forkFrom?.item.forkPoints?.some(point => point.cursorId === dispatchSource.cursorId && point.canFork)
       : !forkFrom?.item.canFork || forkFrom.item.forkStatus === "unknown")));
@@ -574,7 +569,6 @@ export function DispatchForm({
     {toolAvailable && projectAvailable && <button type="button" className="quiet" disabled={checking || busy}
       onClick={refresh}>检查连接</button>}
   </div>;
-  const entry = resumeFrom?.item;
   const canChooseExisting = !isAssistant && !externalDraft && !entry && !dispatchSource?.resultId && !selectedResult && !forkRequested && !handoffRecovery;
   const pickingSession = canChooseExisting && sessionMode === "existing";
   const unsupportedSession = isAssistant && sessionMode === "existing";
@@ -668,53 +662,7 @@ export function DispatchForm({
   const sessionSelectionBlocked = pickingSession && !verifiedSessionId && projectAvailable && toolAvailable;
   const sessionMenuOpen = showSessionMenu && activeOverlay === "session-menu";
   const sessionTarget = describeSessionTarget();
-  // While the session being read is running and is also the send target, sending adds to that turn.
-  // With another target it dispatches there, unless the user asks to supplement this turn.
-  const runningId = runningEntry?.item.assignmentId;
-  const runningTaskSession = taskSessions.byAssignment.get(runningId);
-  const runningSession = taskSessions.multiple ? runningTaskSession : undefined;
-  const runningName = runningSession ? `${runningSession.name} 的当前轮` : "当前轮";
-  const steer = useSteer(feedbackStore, choiceKey, runningId, api, onSteerUpdate);
-  const runningFeedback = useDispatchFeedback(feedbackStore, choiceKey, runningId);
-  const targetsRunning = sessionTarget.kind === "resume" ? Boolean(runningTaskSession) && targetTaskSession === runningTaskSession
-    : sessionTarget.kind === "waiting" ? waitingForRecent.assignmentId === runningId : sessionTarget.kind === "none";
-  // The user's choice covers one turn and one send target. Changing either returns to the default.
-  const sendScope = JSON.stringify([runningId, sessionTarget.kind, targetTaskSession?.key ?? verifiedExistingKey]);
-  const [sendMode, setSendMode] = useState(null);
-  useLayoutEffect(() => { setSendMode(mode => mode?.steer ? null : mode); }, [sendScope]);
-  const [steerProblem, setSteerProblem] = useState(null);
   const hasInstruction = useDraftValue(drafts, draftKey, draft => Boolean(draft?.instruction));
-  const plainDraft = useDraftValue(drafts, draftKey, isPlainDraft);
-  const steerFits = !externalDraft && !forkRequested && !selectedResult && !dispatchSource?.resultId && !handoffRecovery && !revisionOfReviewId;
-  const canSteer = Boolean(runningId) && steerFits && (steer.allowed || steer.sending || runningFeedback?.canSteer || runningFeedback?.steerSupported);
-  const defaultSteer = canSteer && (sendMode?.scope === sendScope ? sendMode.steer : !recovered && targetsRunning);
-  // Text keeps the way it was going to be sent when typing began, even if the turn starts, pauses or ends
-  // meanwhile. Only the switch, another send target or an empty composer changes it.
-  const targetKey = sessionTarget.kind === "new" ? "new" : targetTaskSession?.key ?? verifiedExistingKey;
-  const [hold, setHold] = useState(null);
-  const held = hold && hasInstruction && steerFits && hold.draftKey === draftKey &&
-    !(hold.targetKey && targetKey && hold.targetKey !== targetKey) ? hold : null;
-  // Before the first live state, and while the tool starts, nothing says whether the turn takes supplements.
-  // Text typed meanwhile is neither held nor sent, unless the user chooses to dispatch it.
-  const steerUnknown = Boolean(runningId) && !canSteer && !held && steerFits && hasInstruction &&
-    (!runningFeedback || (startupStages.has(runningFeedback.stage) && !runningFeedback.stopRequested)) && targetsRunning && !recovered && !missingRecentSession && sendMode?.scope !== sendScope;
-  // Not held as a dispatch while none could be sent.
-  const holdable = hasInstruction && steerFits && (defaultSteer || (!missingRecentSession && !steerUnknown));
-  useLayoutEffect(() => {
-    if (held) return;
-    const next = holdable ? { draftKey, targetKey, runningId, steer: defaultSteer } : null;
-    // Returned text may have set its own hold after this render.
-    setHold(current => current === hold ? next : current);
-  }, [held, hold, holdable, draftKey, targetKey, runningId, defaultSteer]);
-  const steerEnded = Boolean(held?.steer) && (!canSteer || held.runningId !== runningId);
-  const wantsSteer = steerEnded || (held ? held.steer : defaultSteer);
-  const steering = wantsSteer && plainDraft;
-  const pause = steerEnded ? "要补充的一轮已结束，或不在正在查看的会话中"
-    : canSteer && !steer.allowed ? steerPause(runningFeedback, steer) : "";
-  const awaitingSteer = steerUnknown && plainDraft;
-  const awaitingHint = runningFeedback?.stale ? "实时连接已中断，暂不能确认能否补充" : "正在确认当前轮能否补充";
-  const chooseSteer = value => { setSendMode({ scope: sendScope, steer: value }); setHold(null); };
-  const resetSendMode = () => { setSendMode(null); setHold(null); };
 
   function describeSessionTarget() {
     const { multiple } = taskSessions;
@@ -761,7 +709,6 @@ export function DispatchForm({
 
   function pickTaskSession(session) {
     setOverlay(null);
-    resetSendMode();
     if (session.key === recentSessionKey && hasRecentSession) restoreRecentSession();
     else resumeAssignment(session.resumable.item.assignmentId);
   }
@@ -774,7 +721,6 @@ export function DispatchForm({
   function pickExistingSession() {
     // Without a resumed session the list opens in place; the mode only changes once a session is picked.
     if (isAssistant) return;
-    resetSendMode();
     if (pickingSession || !entry) return setOverlay("sessions");
     // Leaving a resumed session changes the session scope (tool and recovery key), so the
     // list opens on the next render instead, keeping the resumed session's tool.
@@ -838,7 +784,6 @@ export function DispatchForm({
   }
 
   function removeSource() {
-    resetSendMode();
     clearSource();
     if (!pointDraft) chooseSession({ sessionMode: "new", sessionId: "" });
   }
@@ -1267,50 +1212,6 @@ export function DispatchForm({
   const needsContextConfirmation = matchingConfirmation ? matchingConfirmation.request !== contextRequest :
     requiresContextReview && !reusableOverrides;
 
-  // A rejected steer was never inserted, so its text returns to the draft it came from. The operation
-  // keeps that draft's key, so this also works after the composer was closed or another turn was steered.
-  const rejected = useSyncExternalStore(feedbackStore.subscribeSteers, () => feedbackStore.rejectedSteer(choiceKey));
-  useEffect(() => {
-    if (!rejected) return;
-    const { text, draftKey: key, statusMessage, assignmentId } = rejected;
-    const content = appendDraftInstruction({ instruction: text }, drafts.current.get(key));
-    // Too long to merge: the text stays on the turn card and returns once the composer is empty.
-    if (content.instruction.length > instructionLimit) return;
-    const info = { taskId: choiceKey, assignmentId, kind: "steer" };
-    if (!feedbackStore.updateOperation(feedbackStore.operationKey(info), info, previous => previous === rejected &&
-      { ...previous, text: "", statusMessage: "", rejected: false })) return;
-    // The text is still a supplement to its own turn. If that turn has ended, sending waits for the user.
-    if (key === draftKey && (!hasInstruction || !canSteer || runningId !== assignmentId)) {
-      setHold({ draftKey, targetKey, runningId: assignmentId, steer: true });
-    }
-    const restored = setDraft(drafts.current, key, content);
-    setSteerProblem({ key, message: statusMessage });
-    if (key !== draftKey) return;
-    inputRef.current?.write(restored);
-    rememberDraftChoice(true);
-    void saveDrafts(restored);
-  }, [rejected, hasInstruction]);
-
-  function sendSteer() {
-    const instruction = inputRef.current?.read().instruction.trim();
-    if (!instruction) {
-      setMissingInstruction(draftKey);
-      inputRef.current?.focus({ preventScroll: true });
-      return;
-    }
-    // Sending would replace the only copy of an earlier text that did not fit back in.
-    if (rejected?.assignmentId === runningId) {
-      setSteerProblem({ key: draftKey, message: "上一条未插入的补充与现有内容合并后过长，还留在该轮末尾。清空输入框即可取回。" });
-      return;
-    }
-    if (!steer.send(instruction, draftKey)) return;
-    setSteerProblem(null);
-    const cleared = setDraft(drafts.current, draftKey, { instruction: "", instructionParts: undefined, fileReferenceBinding: undefined });
-    inputRef.current.write(cleared);
-    rememberDraftChoice(drafts.current.has(draftKey));
-    void saveDrafts(cleared);
-  }
-
   function saveContextReview(marker) {
     rememberContextReview(reviewKey, marker);
     if (!drafts.current.has(draftKey)) return;
@@ -1379,26 +1280,17 @@ export function DispatchForm({
     : sessionCatalog.error ? "已有会话列表读取失败，请重试或改用新会话"
     : sessionId ? "当前列表未显示原会话，请加载更多或重新选择"
     : "请先选择已有会话";
-  const sendHint = awaitingSteer ? awaitingHint : steering ? pause ? pause
-    : `补充到${runningName} · ${shortcutLabel(shortcuts.dispatch)} · ${shortcutLabel(shortcuts.controlNewline)} 换行`
-    : submitting ? "正在提交" : identityPreparing ? "正在核对截图或交接材料"
+  const sendHint = submitting ? "正在提交" : identityPreparing ? "正在核对截图或交接材料"
     : pendingInstruction ? "这条原指令仍待核对，请使用卡片中的重试原请求"
     : sessionBlockedHint ?? [
     occupied && statusNames[occupied], sendLabel, shortcutLabel(shortcuts.dispatch), `${shortcutLabel(shortcuts.controlNewline)} 换行`,
   ].filter(Boolean).join(" · ");
-
-  const ActiveSendIcon = steering ? steer.sending ? LoaderCircle : ArrowUp : SendIcon;
 
   return (
     <TooltipProvider delay={450}><form ref={formRef} className="dispatch-form" onSubmit={async event => {
       event.preventDefault();
       const draft = drafts.current.get(draftKey);
       // Read the draft again: /compact is written right before it is submitted.
-      if (steerUnknown && isPlainDraft(draft)) return;
-      if (wantsSteer && isPlainDraft(draft)) {
-        if (!steerEnded && !preview && !inspectorOpen && !checkingImage && textCheck !== draftKey) sendSteer();
-        return;
-      }
       if (preview || inspectorOpen || busy || identityPreparing || identityError || draft?.image?.file !== imageFile ||
         needsLegacyConsent || checkingImage || textCheck === draftKey || !projectAvailable || !toolAvailable ||
         (recoveryNeedsImage && !draft?.image) || missingSource || missingRecentSession || unsupportedSession || (pickingSession && !verifiedSessionId) || materialBlocked || modelBlocked || referenceBlocked ||
@@ -1430,7 +1322,6 @@ export function DispatchForm({
         : setDraft(drafts.current, draftKey, { instruction: fields.instruction, instructionParts: fields.instructionParts,
           fileReferenceBinding: fields.fileReferenceBinding });
       submittingDraft.current = { key: draftKey, revision: snapshot.revision };
-      setSteerProblem(null);
       setSubmitting(true);
       const submitCurrent = async () => {
         const expectedWorkstationUuid = fields.fileReferenceBinding?.workstationUuid ?? (canCompileContext ? matchingConfirmation?.workstationUuid ?? workstationUuid :
@@ -1486,19 +1377,7 @@ export function DispatchForm({
       {unsupportedSession && <p className="notice" role="status">个人助理只支持从本任务的历史续聊。
         <button type="button" className="quiet" disabled={busy} onClick={removeSource}>切换为新会话</button>
       </p>}
-      {awaitingSteer && <p className="composer-input-note composer-steer-note" role="status">
-        {awaitingHint}。
-        <button type="button" className="quiet" onClick={() => chooseSteer(false)}>改为下一轮派发</button>
-      </p>}
-      {(canSteer || steerEnded) && <p className="composer-input-note composer-steer-note" role="status">
-        {steering ? pause ? `${pause}。` : `发送会补充到${runningName}，可能在下一轮处理。`
-          : wantsSteer ? missingRecentSession ? "补充只支持纯文字，且不能以 / 开头。" : "补充只支持纯文字，且不能以 / 开头。这条会作为下一轮派发。"
-          : `${runningSession?.name ?? "当前轮"}仍在运行，发送会${targetTaskSession && targetTaskSession !== runningTaskSession ? `派发到${targetTaskSession.name}` : "另行派发"}。`}
-        {(!wantsSteer || (steering && (steerEnded || !missingRecentSession))) && <button type="button" className="quiet" onClick={() => chooseSteer(!wantsSteer)}>
-          {wantsSteer ? "改为下一轮派发" : "改为补充当前轮"}</button>}
-      </p>}
-      {steerProblem?.key === draftKey && hasInstruction && <InlineNotice>{steerProblem.message}</InlineNotice>}
-      {missingRecentSession && !steering && <p className="composer-input-note" role="status">{recentChanged ? <>
+      {missingRecentSession && <p className="composer-input-note" role="status">{recentChanged ? <>
         最近会话已变化，草稿已保留。
         <button className="quiet" type="button" onClick={continueRecent} disabled={busy}>继续最新会话</button>
       </> : waitingForRecent ? "等待最近一轮确认会话。也可使用上沿按钮切换。" : isAssistant ? "暂无可续会话。可在上沿改用新会话。" : "暂无可续会话。可在上沿改用新会话或选择已有会话。"}</p>}
@@ -1527,7 +1406,7 @@ export function DispatchForm({
         <button type="button" className="quiet" disabled={busy}
           onClick={() => inputRef.current?.convertReferences()}>将文件引用转为路径文字</button>
       </p>}
-      {missingInstruction === draftKey && <InlineNotice>{steering ? "请输入补充内容。" : "请输入派发指令。"}</InlineNotice>}
+      {missingInstruction === draftKey && <InlineNotice>请输入派发指令。</InlineNotice>}
       {draftError && <InlineNotice>{draftError}</InlineNotice>}
       {identityError && <InlineNotice>无法核对截图或交接材料。请移除后重新添加。</InlineNotice>}
       {verifiedSessionId && <input type="hidden" name="sessionId" value={verifiedSessionId} />}
@@ -1588,7 +1467,7 @@ export function DispatchForm({
         draftRestoreGenerations={draftRestoreGenerations}
         projectId={projectAvailable ? projectId : null} busy={busy} textOnly={Boolean(externalDraft)} imageCapability={externalDraft ? false : imageCapability} uploadingImage={uploadingImage === draftKey}
         checkingImage={checkingImage} setImageCheck={setImageCheck} setTextCheck={setTextCheck}
-        placeholder={steering ? "补充指令" : action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
+        placeholder={action === "续聊" || forkRequested ? "输入续聊指令" : "输入指令"}
         contextControls={sessionControls}
         footer={(imageBlocked, hasImage) => <div className="composer-submit">
           {recoveryNeedsImage && !busy && !imageBlocked && !hasImage &&
@@ -1602,11 +1481,11 @@ export function DispatchForm({
           <span id={sendHintId} hidden>{sendHint}</span>
           <Tooltip>
             <TooltipTrigger data-slot="button" render={<InputGroupButton type="submit" variant="default" size="icon-sm"
-              className="send-button composer-icon-button" aria-label={steering ? "发送补充" : sendLabel} aria-busy={submitting || (steering && steer.sending) || undefined}
-              aria-describedby={sendHintId} aria-keyshortcuts={shortcutAria(shortcuts.dispatch, shortcuts.forceDispatch)} data-state={steering ? steer.sending ? "submitting" : "ready" : sendState}
-              disabled={steering ? Boolean(pause) || imageBlocked : awaitingSteer || submitting || busy || identityPreparing || identityError || pendingInstruction || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
+              className="send-button composer-icon-button" aria-label={sendLabel} aria-busy={submitting || undefined}
+              aria-describedby={sendHintId} aria-keyshortcuts={shortcutAria(shortcuts.dispatch, shortcuts.forceDispatch)} data-state={sendState}
+              disabled={submitting || busy || identityPreparing || identityError || pendingInstruction || !usable || !projectAvailable || !toolAvailable || imageBlocked ||
                 (recoveryNeedsImage && !hasImage) || missingSource || missingRecentSession || unsupportedSession || (pickingSession && !verifiedSessionId) || !!materialBlocked || modelBlocked || referenceBlocked} />}>
-              <ActiveSendIcon size={18} aria-hidden="true" />
+              <SendIcon size={18} aria-hidden="true" />
             </TooltipTrigger>
             <TooltipContent>{sendHint}</TooltipContent>
           </Tooltip>

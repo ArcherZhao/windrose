@@ -138,7 +138,8 @@ function fixture(t: TestContext, scenario = "normal", additional = false) {
       sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: assignmentId, forkCursorId,
       ...sessionScopes(projects.requireActive("one"), tool),
     }, undefined, undefined, undefined, undefined, elsewhere ? { target: { new: { title: "fork" } } } : undefined);
-  return { get store() { return store; }, get pa() { return pa; }, one, two, extra, appendCursorFork,
+  return { get scope() { return sessionScopes(projects.requireActive("one"), tool).scope; },
+    get store() { return store; }, get pa() { return pa; }, one, two, extra, appendCursorFork,
     releaseResume: () => writeFileSync(trace + ".resume", ""),
     createMandate, newDraft, continueDraft, confirm, newRoot, appendManual, run, wire, reopen };
 }
@@ -167,6 +168,26 @@ test("A23 PA 专用会话无外部末端证明，双页确认及重启后只向�
   assert.equal(prompts.length, 2);
   assert.deepEqual(prompts[1].params.prompt, [{ type: "text", text: "check again" }]);
 });
+
+for (const outcome of ["accepted", "unknown"] as const) {
+  test(`A23 PA 运行中立即追加（${outcome}），交付后仍能从原轮续聊`, async t => {
+    const f = fixture(t, "v2-normal");
+    const mandate = f.createMandate();
+    const { taskId, assignmentId } = f.confirm(f.newDraft(mandate)) as { taskId: string; assignmentId: string };
+    assert.equal(f.store.claim(false, (id, action) => f.pa.validateAssignment(id, action))?.assignmentId, assignmentId);
+    const session = { id: "pa-session", scope: f.scope };
+    f.store.setExecutionSession(assignmentId, session.id, session.scope);
+    f.store.setRunning(assignmentId);
+    const queued = f.appendManual(taskId, assignmentId).assignmentId;
+    f.store.beginQueuedAppend("owner", "append", `/api/assignments/${queued}/append`, queued, taskId, assignmentId);
+    f.store.finishAppend("owner", "append", outcome);
+    f.store.succeed(assignmentId, "verified", session);
+    const next = f.confirm(f.continueDraft(mandate, taskId, assignmentId));
+    await f.run();
+    assert.deepEqual(f.store.taskDetail(taskId).assignments.map(a => [a.assignmentId, a.state]),
+      [[assignmentId, "succeeded"], [next.assignmentId, "succeeded"]]);
+  });
+}
 
 test("A23 已有新手动轮次使旧草稿失效，A24 手动纳入最新同会话派发后续聊", async t => {
   const f = fixture(t);
