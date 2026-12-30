@@ -8,33 +8,30 @@ import { createApp } from "../../src/server/main.ts";
 import { test } from "./fixtures.ts";
 import { input, isBoundRequest, pickFork, send, taskAssignments } from "./helpers.ts";
 
-async function startModel(source?: { taskId: string; assignmentId: string }) {
+async function startModel() {
   const requests: string[] = [];
   const model = createServer(async (req, res) => {
     let data = "";
     for await (const chunk of req) data += chunk;
     requests.push(data);
+    const content = JSON.parse(data).messages;
     const args = {
       kind: "assistant",
       projectId: "@windrose-assistant",
       tool: "codex",
-      instruction: source ? "验证重启恢复" : "生成行程表",
-      resultGrant: source ? "full" : "status",
+      instruction: "生成行程表",
     };
-    const summary = source && requests.length === 2;
-    const continuation = source && requests.length === 3;
+    const refined = content.some((message: { role: string }) => message.role === "tool");
     const tool = {
       index: 0,
       id: "draft",
       type: "function",
-      function: continuation
-        ? { name: "proposeContinuation", arguments: JSON.stringify({ ...source, instruction: "补测首次写入" }) }
-        : { name: "proposeDispatch", arguments: JSON.stringify(args) },
+      function: { name: "proposeDispatch", arguments: JSON.stringify(args) },
     };
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const [delta, finish_reason] of [
-      [{ role: "assistant", ...(summary ? { content: "[需核对]\n首次写入失败，需要补测" } : { tool_calls: [tool] }) }, null],
-      [{}, summary ? "stop" : "tool_calls"],
+      [{ role: "assistant", ...(refined ? { content: "已准备草稿" } : { tool_calls: [tool] }) }, null],
+      [{}, refined ? "stop" : "tool_calls"],
     ]) {
       res.write(
         "data: " +
@@ -55,7 +52,7 @@ async function startModel(source?: { taskId: string; assignmentId: string }) {
   return { model, requests, port };
 }
 
-test("PA 按页加载历史后可引用旧消息，撤权移除正文和引用", async ({ page, browserBuild }) => {
+test("PA 按页加载历史后可引用旧消息，清除闲聊移除正文和引用", async ({ page, browserBuild }) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pa-history-")));
   const key = "PA_TEST_HISTORY_KEY";
   const previousKey = process.env[key];
@@ -108,15 +105,16 @@ test("PA 按页加载历史后可引用旧消息，撤权移除正文和引用",
       await older.click();
       await expect(pa.getByText("引用：历史消息0")).toBeVisible();
       await expect(submit).toBeEnabled();
-      db.exec("UPDATE pa_events SET text='',status='revoked' WHERE id='event-0'");
-      await expect(pa.getByText("1 条消息已清除")).toBeVisible({ timeout: 8000 });
+      await pa.getByRole("button", { name: "设置", exact: true }).click();
+      await pa.getByText("清除闲聊记录", { exact: true }).click();
+      await pa.getByRole("button", { name: "确认清除" }).click();
+      await expect(pa.getByText("41 条消息已清除")).toBeVisible({ timeout: 8000 });
       await expect(pa.getByText("历史消息0", { exact: true })).toHaveCount(0);
       await expect(pa.getByText("引用：历史消息0")).toHaveCount(0);
       await expect(submit).toBeDisabled();
       await pa.getByRole("button", { name: "移除引用", exact: true }).click();
       await expect(submit).toBeEnabled();
       await expect(message).toHaveValue("继续前面的要求");
-      await expect(pa.locator(".pa-timeline > li").last()).toContainText("历史消息40");
     } finally {
       db.close();
     }
@@ -128,7 +126,7 @@ test("PA 按页加载历史后可引用旧消息，撤权移除正文和引用",
   }
 });
 
-test("零项目双页确认幂等、状态直达及模型缺失时原助理新建续聊分叉", async ({ page, context, browserBuild, request }) => {
+test("零项目双页确认幂等及模型缺失时原助理新建续聊分叉", async ({ page, context, browserBuild, request }) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pa-zero-projects-")));
   const key = "WINDROSE_PA_BROWSER_TEST_KEY";
   const old = process.env[key];
@@ -177,7 +175,6 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
     await page.goto(url + "/?new");
     await page.getByRole("link", { name: "交给 PA", exact: true }).click();
     const pa = page.getByRole("region", { name: "个人助理对话" });
-    // The assistant project is in the default standing scope; no per-message grant.
     await pa.getByLabel("发给 PA 的消息").fill("整理我的行程");
     await pa.getByLabel("发给 PA 的消息").press("Enter");
     const confirm = pa.getByRole("button", { name: "确认派发", exact: true });
@@ -222,17 +219,12 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
     expect(receipts[0].assignmentId).toBeTruthy();
     expect(receipts.map(receipt => receipt.assignmentId)).toEqual(Array(3).fill(receipts[0].assignmentId));
     await secondPage.close();
-    await expect(pa.getByText(/答复已交付，未授权读取正文/).first()).toBeVisible({ timeout: 12000 });
+    await expect.poll(async () => (await taskAssignments(url, request, receipts[0].taskId))[0]?.state).toBe("succeeded");
     await page.reload();
-    await expect(pa.getByText(/答复已交付，未授权读取正文/).first()).toBeVisible();
-    // Status is a local read from the rail; it never reaches the model.
-    const rail = page.getByRole("complementary", { name: "跟进" });
-    await rail.getByRole("region", { name: "在跟进" }).getByRole("button").first().click();
-    await rail.getByRole("button", { name: "刷新状态" }).click();
-    await expect(rail.getByText("当前 · 已交付")).toBeVisible();
+    await expect(pa.getByRole("link", { name: "打开任务" })).toHaveAttribute("href", new RegExp(receipts[0].assignmentId));
     expect(prompts).toEqual(["生成行程表"]);
-    expect(requests).toHaveLength(1);
-    expect(requests[0]).not.toContain("PRIVATE_ANSWER");
+    const modelRequests = requests.length;
+    expect(requests.join("")).not.toContain("PRIVATE_ANSWER");
 
     // The original assistant is still usable with PA enabled and the model's credential removed.
     delete process.env[key];
@@ -261,132 +253,8 @@ test("零项目双页确认幂等、状态直达及模型缺失时原助理新�
     await expect.poll(async () => (await taskAssignments(url, request, taskId))[2]?.state).toBe("succeeded");
     expect((await taskAssignments(url, request, taskId))[2].sessionId).toBe("manual-branch");
     expect(prompts).toEqual(["生成行程表", "原助理手动工作", "手动继续原助理", "手动分叉助理"]);
-    expect(requests).toHaveLength(1);
+    expect(requests).toHaveLength(modelRequests);
   } finally {
-    await Promise.all(context.pages().map(current => current.close()));
-    app.server.closeIdleConnections();
-    await app.close();
-    model.closeAllConnections();
-    model.close();
-    if (old === undefined) delete process.env[key];
-    else process.env[key] = old;
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("B01 关闭页面后收到后台失败报告，重启工作机后只引用本次总结准备补测", async ({ page, context, browserBuild, request }) => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "pa-followup-")));
-  const key = "WINDROSE_PA_FOLLOWUP_TEST_KEY";
-  const old = process.env[key];
-  process.env[key] = "pa-browser-fixture";
-  const source = { taskId: "", assignmentId: "" };
-  const { model, requests, port } = await startModel(source);
-  const finish = Promise.withResolvers<void>();
-  const prompts: string[] = [];
-  const open = () => createApp(
-    {
-      port: 0,
-      databasePath: join(root, "main.sqlite"),
-      webRoot: browserBuild,
-      timeoutMs: 5000,
-      pushNotifications: false,
-      projects: [],
-      tools: [{ id: "codex", name: "Codex", command: process.execPath, args: [], acpVersion: 1, defaultMode: "workspace-write" }],
-      memory: { enabled: false, root: join(root, "memory") },
-      personalAgent: { followUp: true, enabled: true, apiKeyEnv: key, model: "local", baseUrl: "http://127.0.0.1:" + port + "/v1" },
-    },
-    {
-      assistantCwd: join(root, "assistant"),
-      execute: async (_tool, options) => {
-        const sessionId = "parent";
-        options.onProtocol?.(1);
-        options.workspace.bindSession(options.cwd, []);
-        options.onSession?.(sessionId);
-        options.onReady?.();
-        options.onConfirmedSessionMode?.("workspace-write");
-        options.beforePromptWrite?.();
-        options.onPromptAttempt?.(options.cwd, sessionId);
-        prompts.push(options.prompt);
-        options.onBackgroundWork?.(1);
-        const result = { sessionId, text: "已启动测试" };
-        options.onPromptTerminal?.("end_turn");
-        await options.onParentDelivered!(result);
-        await finish.promise;
-        options.onBackgroundWork?.(0);
-        options.onSubagents?.([{ sessionId, parentId: sessionId, childKey: "report", state: "idle", generation: 1,
-          text: "后台报告：重启后首次写入失败", cancelSupported: false, stopReason: "end_turn" }]);
-        return result;
-      },
-    },
-  );
-  let app = open();
-  try {
-    let url = await app.listen({ host: "127.0.0.1", port: 0 });
-    await page.goto(url + "/?new");
-    await page.getByRole("link", { name: "交给 PA", exact: true }).click();
-    const pa = page.getByRole("region", { name: "个人助理对话" });
-    await pa.getByLabel("发给 PA 的消息").fill("验证重启恢复");
-    await pa.getByLabel("发给 PA 的消息").press("Enter");
-    const confirm = pa.getByRole("button", { name: "确认派发", exact: true });
-    await expect(confirm).toBeVisible({ timeout: 12000 });
-    const history = new DatabaseSync(join(root, "main.sqlite"));
-    try {
-      const add = history.prepare(`INSERT INTO pa_events(id,scope,type,text,data,createdAt,status)
-        VALUES(?, 'history', 'input', '其他历史消息', '{}', '2026-01-01', 'done')`);
-      for (let i = 0; i < 41; i++) add.run("history-" + i);
-    } finally {
-      history.close();
-    }
-    await page.reload();
-    await expect(pa.getByRole("button", { name: "加载更早的消息" })).toBeVisible();
-    await confirm.click({ timeout: 12000 });
-    const receipt = pa.getByRole("status", { name: "已受理派发回执" });
-    await expect(receipt).toContainText("已受理派发");
-    const { taskId, assignmentId } = (await (await request.get(url + "/api/pa/events")).json()).actions[0];
-    await expect(receipt.getByRole("link")).toHaveAttribute("href", new RegExp(taskId + ".*assignment-" + assignmentId));
-    await page.close();
-    const read = async () => (await request.get(url + "/api/pa/events")).json();
-    await expect.poll(async () => (await read()).mandates[0]?.links[0]?.resultId).toBeTruthy();
-    expect(requests).toHaveLength(1);
-    finish.resolve();
-    // Observe background settlement without triggering a PA snapshot refresh.
-    const db = new DatabaseSync(join(root, "main.sqlite"), { readOnly: true });
-    try {
-      await expect.poll(() => db.prepare("SELECT reason FROM pa_attention").get()?.reason).toBe("gap");
-    } finally {
-      db.close();
-    }
-    expect(requests).toHaveLength(2);
-    expect(requests[1]).toContain("重启后首次写入失败");
-    const [item] = (await read()).attention;
-    source.taskId = item.taskId;
-    source.assignmentId = item.assignmentId;
-    app.server.closeIdleConnections();
-    await app.close();
-    app = open();
-    url = await app.listen({ host: "127.0.0.1", port: 0 });
-    const reopened = await context.newPage();
-    await reopened.goto(url + "/?pa");
-    const reopenedPa = reopened.getByRole("region", { name: "个人助理对话" });
-    const attention = reopened.getByRole("complementary", { name: "跟进" }).getByRole("region", { name: "需要你处理" });
-    await expect(attention).toContainText("验收缺项");
-    await expect(reopenedPa.getByText(/首次写入失败，需要补测/).first()).toBeVisible();
-    await expect(attention.getByText(/首次写入失败，需要补测/)).toBeVisible();
-    await expect(attention.getByRole("link", { name: /查看原结果/ })).toHaveAttribute("href", /#result-/);
-    await attention.getByRole("button", { name: "准备补测" }).click();
-    expect(requests).toHaveLength(2);
-    const submit = reopened.waitForRequest(req => req.url().endsWith("/api/pa/inputs"));
-    await reopenedPa.getByRole("button", { name: "发送", exact: true }).click();
-    const body = (await submit).postDataJSON();
-    expect(body).toMatchObject({ mode: "bound", referenceInputId: item.eventId, retestAttentionId: item.id });
-    for (const key of ["projectIds", "allowTasks", "taskId", "assignmentId"]) expect(body).not.toHaveProperty(key);
-    await expect(reopenedPa.getByRole("button", { name: "确认续接", exact: true })).toBeVisible({ timeout: 10000 });
-    await expect(reopenedPa.getByText("委托目标已更新，以下仅对应当时的要求。")).toBeVisible();
-    expect(requests).toHaveLength(3);
-    expect(prompts).toEqual(["验证重启恢复"]);
-    expect(await taskAssignments(url, request, item.taskId)).toHaveLength(1);
-  } finally {
-    finish.resolve();
     await Promise.all(context.pages().map(current => current.close()));
     app.server.closeIdleConnections();
     await app.close();

@@ -146,10 +146,8 @@ test("进行中、个人助理关联、冻结批次、版本变化、跨项目�
     { message: "这是个人助理委托的会话，暂不支持移动" });
   db.prepare("UPDATE assignments SET pa_action_id = NULL WHERE id = ?").run(s.a2);
   initializePa(db);
-  db.prepare(`INSERT INTO pa_mandates (id, title, scope) VALUES ('m', '委托', 'pa-scope')`).run();
-  db.prepare(`INSERT INTO pa_grants (id, scope, recipient, purpose) VALUES ('g', 'pa-scope', 'r', 'p')`).run();
-  db.prepare(`INSERT INTO pa_task_links (mandateId, scope, taskId, assignmentId, grantId, resultGrant)
-    VALUES ('m', 'pa-scope', ?, ?, 'g', 'g')`).run(s.taskId, s.a1);
+  db.prepare("INSERT INTO pa_mandates (id,title,status) VALUES ('m','委托','active')").run();
+  db.prepare("INSERT INTO pa_task_links (mandateId,taskId,assignmentId) VALUES ('m',?,?)").run(s.taskId, s.a1);
   assert.throws(() => store.moveSessions(s.taskId, [s.keyA], toTarget(), version()),
     { message: "这是个人助理委托的会话，暂不支持移动" });
   db.prepare("DELETE FROM pa_task_links").run();
@@ -181,9 +179,6 @@ test("合并任务移走无会话的失败派发，清空并归档来源任务�
   const failed = store.enqueue(s.taskId, "codex", "启动失败", null);
   store.fail(failed.assignmentId, "工具未启动", false, { failureStage: "starting" });
   assert.equal(store.taskDetail(s.taskId).assignments.at(-1)?.conversationKey, null);
-  db.prepare(`INSERT INTO pa_grants (id, scope, recipient, purpose) VALUES ('g', 'pa-scope', 'r', 'p')`).run();
-  db.prepare(`INSERT INTO pa_sources (scope, source, version, taskId, grantId, requestId) VALUES ('pa-scope', 'task', 'v', ?, 'g', 'r')`)
-    .run(s.taskId);
   const target = store.createTask("project", "codex", "目标");
   store.succeed(target.assignmentId, "目标交付", { id: "t", scope });
 
@@ -195,7 +190,6 @@ test("合并任务移走无会话的失败派发，清空并归档来源任务�
   assert.equal(store.taskDetail(s.taskId).assignments.length, 0);
   assert.equal(latestDelivery(store, s.taskId), undefined);
   assert.equal(store.taskDetail(target.taskId).assignments.length, 6);
-  assert.equal(db.prepare("SELECT active FROM pa_grants WHERE id = 'g'").get()?.active, 1);
 });
 
 test("单独移动失败派发时，分叉重试须与其失败根一起移动", t => {

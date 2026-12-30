@@ -7,14 +7,14 @@ import { body, text } from "../request-input.ts";
 export function registerPushRoutes(app: FastifyInstance, { push, store, paConfig, isLocalRequest, canApproveRemotely, requirePaAccess }: {
   push: ReturnType<typeof createPushService>;
   store: PushStore;
-  paConfig: { enabled: boolean; followUp?: boolean };
+  paConfig: { enabled: boolean };
   isLocalRequest: (request: FastifyRequest) => boolean;
   canApproveRemotely: (request: FastifyRequest) => boolean;
   requirePaAccess: (request: FastifyRequest) => boolean;
 }) {
   app.get("/api/push", { exposeHeadRoute: false }, async request => {
     const { approvalNotifications, ...status } = push.status();
-    if (isLocalRequest(request) && status.publicKey && paConfig.enabled && paConfig.followUp) {
+    if (isLocalRequest(request) && status.publicKey && paConfig.enabled) {
       const selected = new Set(store.paSubscriptionIds());
       return { ...status, paNotifications: true, subscriptions: status.subscriptions.map(device =>
         selected.has(String(device.id)) ? { ...device, paNotifications: true } : device) };
@@ -36,7 +36,7 @@ export function registerPushRoutes(app: FastifyInstance, { push, store, paConfig
     const { id, enabled, subscription } = body(request);
     if (typeof enabled !== "boolean" || !subscription || typeof subscription !== "object" || Array.isArray(subscription))
       throw new RequestError(400, "请提供当前浏览器的推送订阅和提醒选择");
-    if (enabled && (!paConfig.enabled || !paConfig.followUp || !push.status().publicKey))
+    if (enabled && (!paConfig.enabled || !push.status().publicKey))
       throw new RequestError(409, "请先启用 PA 主动跟进和工作机推送");
     const proof = readPushSubscription(subscription as Record<string, unknown>);
     if (!store.setPaSubscription(text(id, "设备订阅 ID", 36), proof, enabled))

@@ -81,15 +81,15 @@ async function pumpHistorySearch({ active, desired, dialog, historyQueue, workst
   }
 }
 
-export function TaskHistory({ open, onClose, request, localRelay, title, projects, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid }) {
+export function TaskHistory({ open, onClose, request, localRelay, title, projects, projectNames, toolNames, statusNames, taskHref, onNavigate, historyQueue, workstationKey, workstationUuid, onPickTask, initialQuery = "" }) {
   const dialog = useRef(null);
   const input = useRef(null);
   const list = useRef(null);
   const titleId = useId();
   const active = useRef(null);
   const desired = useRef(null);
-  const [keyword, setKeyword] = useState("");
-  const [criteria, setCriteria] = useState(initialSearch);
+  const [keyword, setKeyword] = useState(initialQuery);
+  const [criteria, setCriteria] = useState(() => ({ ...initialSearch, query: initialQuery }));
   const [days, setDays] = useState("");
   const [cursors, setCursors] = useState([undefined]);
   const [view, setView] = useState({ status: "initial" });
@@ -197,6 +197,10 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
         <button type="submit">搜索</button>
       </div>
       <div className="task-history-filters">
+        {onPickTask && <Filter label="任务范围" value={criteria.lifecycle ?? "active"} onChange={value => changeFilter("lifecycle", value)}>
+          <option value="active">当前任务</option>
+          <option value="archived">已归档任务</option>
+        </Filter>}
         <Filter label="项目" value={criteria.projectId} onChange={value => changeFilter("projectId", value)}>
           <option value="">全部项目</option>
           {projects.filter(project => project.hasHistory !== false || project.id === criteria.projectId).map(({ id, name, deleted }) =>
@@ -229,7 +233,8 @@ export function TaskHistory({ open, onClose, request, localRelay, title, project
       </div>}
       {page && (page.items.length ? <ul aria-label="任务历史结果">
         {page.items.map(item => <HistoryItem key={item.taskId} item={item} projectNames={projectNames}
-          toolNames={toolNames} statusNames={statusNames} taskHref={taskHref} onNavigate={follow} />)}
+          toolNames={toolNames} statusNames={statusNames} taskHref={taskHref} onNavigate={follow}
+          action={onPickTask && <button type="button" onClick={() => { close(); onPickTask(item); }}>选择轮次</button>} />)}
       </ul> : <p role="status">{criteria.query ? "没有符合条件的任务。" : "当前条件下暂无任务。"}</p>)}
     </div>
     <footer className="task-history-pagination">

@@ -26,10 +26,10 @@ function fixture(t: TestContext) {
   return { root, memory, projects, run, read, writeSystem };
 }
 
-test("缺文件和未授权项目返回可恢复结果，长文件按游标完整续读", t => {
+test("缺文件和未登记项目返回可恢复结果，长文件按游标完整续读", t => {
   const f = fixture(t);
   assert.deepEqual(f.run("memoryRead", { path: "gotchas.md", projectId: "p" }), { found: false });
-  assert.match(String(f.run("memoryRead", { path: "gotchas.md", projectId: "q" }).reason), /授权/);
+  assert.match(String(f.run("memoryRead", { path: "gotchas.md", projectId: "q" }).reason), /未登记/);
   assert.match(String(f.run("memoryRead", { path: "../secret.md", projectId: "p" }).reason), /不支持/);
   const text = "甲😀".repeat(50);
   f.writeSystem("USER.md", text);
@@ -44,7 +44,7 @@ test("缺文件和未授权项目返回可恢复结果，长文件按游标完�
   assert.equal(joined, text);
 });
 
-test("记住写入约定位置并可撤销，重放不重复，检索仅限授权项目", t => {
+test("记住写入约定位置并可撤销，重放不重复，检索仅限传入的登记项目", t => {
   const f = fixture(t);
   const note = (args: Record<string, unknown>, allowed = [f.projects[0]]) =>
     f.run("memoryNote", { scope: "project", action: "remember", projectId: "p", ...args }, allowed);

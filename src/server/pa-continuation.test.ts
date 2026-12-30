@@ -9,11 +9,11 @@ import { runTool } from "../tools/adapter.ts";
 import { createDispatchRuntime } from "./dispatch-runtime.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { PaDispatch } from "./pa-dispatch.ts";
-import { actionDigest } from "./pa-evidence.ts";
+
 import { ProjectCatalog } from "./project-management.ts";
 import { createPushService } from "./push-service.ts";
 import type { Tool } from "./service-config.ts";
-import { digest } from "./storage/pa.ts";
+
 import { Store } from "./store.ts";
 
 const agent = `
@@ -93,22 +93,21 @@ function fixture(t: TestContext, scenario = "normal", additional = false) {
   t.after(() => { store.close(); rmSync(root, { recursive: true, force: true }); });
   const reopen = () => { store.close(); open(); };
   const createMandate = () => {
-    const id = randomUUID(), scope = randomUUID();
-    pa.run("INSERT INTO pa_mandates(id,title,scope) VALUES(?,?,?)", id, "mandate", scope);
-    const grant = pa.grant(scope, "input"), input = pa.event(scope, id, "input", "task", {}, grant);
-    pa.source(scope, grant, input, input, digest("task"));
+    const id=randomUUID();
+    pa.run("INSERT INTO pa_mandates(id,title,status) VALUES(?,?,'active')",id,"mandate");
+    const input=pa.event(id,id,"input","task");
     return { id, input };
   };
   const draft = (m: ReturnType<typeof createMandate>, raw: Record<string, any>) =>
-    pa.draft(pa.mandate(m.id), m.input, raw);
+    pa.draft(m.input,raw,m.id);
   const confirm = (action: ReturnType<typeof draft>, requestId = randomUUID()) =>
     store.command("owner", requestId, "confirm", action, () => ({
       status: 200, body: pa.action(action.actionId, { revision: 1, digest: action.digest, decision: "confirm" }, false),
     })).body;
   const newDraft = (m: ReturnType<typeof createMandate>, projectId = "one") =>
-    draft(m, { kind: "project", projectId, tool: "codex", resultGrant: "full", instruction: "first" });
+    draft(m, { kind: "project", projectId, tool: "codex", instruction: "first" });
   const continueDraft = (m: ReturnType<typeof createMandate>, taskId: string, assignmentId: string) =>
-    draft(m, { taskId, assignmentId, instruction: "check again", resultGrant: "full" });
+    draft(m, { projectId:"one",tool:"codex",taskId, assignmentId, instruction: "check again" });
   const run = async () => {
     const errors: unknown[] = [];
     const runtime = createDispatchRuntime({ store, projects, config, execute: runTool,
@@ -198,8 +197,6 @@ test("A23 已有新手动轮次使旧草稿失效，A24 手动纳入最新同会
   await f.run();
   assert.equal(f.store.taskDetail(taskId).assignments[0].state, "succeeded");
   assert.throws(() => f.continueDraft(mandate, taskId, assignmentId), /更新轮次|历史|变化/);
-  assert.throws(() => f.continueDraft(mandate, taskId, manual.assignmentId), /关联/);
-  f.pa.link(f.pa.mandate(mandate.id), taskId, manual.assignmentId, "status");
   const latest = f.continueDraft(mandate, taskId, manual.assignmentId);
   const accepted = f.confirm(latest);
   await f.run();
@@ -218,24 +215,6 @@ test("A23 续聊确认入队后发现新本机会话轮次，重启领取不发�
   assert.equal(claim?.assignmentId, manual.assignmentId);
   assert.equal(f.store.taskDetail(taskId).assignments.find(item => item.assignmentId === accepted.assignmentId)?.state, "failed");
   assert.equal(f.wire().filter(event => event.method === "session/prompt").length, 1);
-});
-
-test("A24 原任务多轮 PA 派发后手动关联复用唯一最新确认条件，保留手动身份", async t => {
-  const f = fixture(t);
-  const { mandate, taskId, assignmentId } = await f.newRoot();
-  const continuation = f.continueDraft(mandate, taskId, assignmentId);
-  const second = f.confirm(continuation);
-  await f.run();
-  const manual = f.appendManual(taskId, String(second.assignmentId));
-  const linked = f.pa.link(f.pa.mandate(mandate.id), taskId, manual.assignmentId, "full");
-  const link = f.pa.get("SELECT actionId,acceptanceActionId,acceptanceRevision FROM pa_task_links WHERE grantId=?", linked.grantId);
-  assert.equal(link?.actionId, null);
-  assert.equal(link?.acceptanceActionId, continuation.actionId);
-  assert.equal(link?.acceptanceRevision, 1);
-  assert.equal(f.store.isPaOriginated(manual.assignmentId), false);
-  f.reopen();
-  assert.equal(f.pa.get("SELECT acceptanceActionId FROM pa_task_links WHERE grantId=?", linked.grantId)?.acceptanceActionId,
-    continuation.actionId);
 });
 
 test("A23 ACP 恢复期间插入同一会话的新轮次，发指令前重新核对历史", async t => {
@@ -328,9 +307,7 @@ for (const stage of ["confirm", "claim"]) for (const directory of ["primary", "a
       assert.equal(f.store.claim(false, (assignment, action) => f.pa.validateAssignment(assignment, action)), undefined);
       assert.equal(f.store.taskDetail(String(queued.taskId)).assignments[0].state, "failed");
     } else {
-      const result = f.confirm(second);
-      assert.match(String(result.error), /目录/);
-      assert.deepEqual(result.conflicts, [{ taskId: first.taskId, assignmentId: first.assignmentId }]);
+      assert.throws(()=>f.confirm(second),/目录/);
     }
   });
 }
@@ -361,25 +338,3 @@ for (const elsewhere of [false, true]) {
     });
   }
 }
-
-test("A23 升级前已确认、仍在排队的旧格式续聊快照领取时不启动，提示重新预览", async t => {
-  const f = fixture(t);
-  const { mandate, taskId, assignmentId } = await f.newRoot();
-  const accepted = f.confirm(f.continueDraft(mandate, taskId, assignmentId));
-  // Snapshots confirmed before this release also froze the task version.
-  const row = f.pa.get("SELECT * FROM pa_actions WHERE assignmentId=?", accepted.assignmentId);
-  const legacy = JSON.parse(row.snapshot);
-  legacy.continuation.expectedTaskVersion = "legacy-version";
-  // Keep the action internally consistent, as it was stored by the previous release.
-  const digest = actionDigest(row.id, row.mandateId, row.revision, row.scope, JSON.parse(row.payload), legacy,
-    f.pa.recipient, JSON.parse(row.evidence));
-  f.pa.run("UPDATE pa_actions SET snapshot=?, digest=? WHERE id=?", JSON.stringify(legacy), digest, row.id);
-  (f.store as any).db.prepare("UPDATE assignments SET pa_execution_snapshot=? WHERE id=?")
-    .run(JSON.stringify(legacy), accepted.assignmentId);
-  f.reopen();
-  await f.run();
-  const item = f.store.taskDetail(taskId).assignments.find(entry => entry.assignmentId === accepted.assignmentId)!;
-  assert.equal(item.state, "failed");
-  assert.match(item.error ?? "", /重新预览/);
-  assert.equal(f.wire().filter(event => event.method === "session/prompt").length, 1, "旧快照不得发出指令");
-});

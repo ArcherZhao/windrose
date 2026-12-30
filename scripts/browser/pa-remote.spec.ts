@@ -4,7 +4,7 @@ import { test } from "./fixtures.ts";
 test.use({ workstationMode: "organize" });
 
 for (const relay of [false, true]) {
-  test(`远程 PA 通过${relay ? "绑定中继" : "登录入口"}打开并在选定工作机保存设置`, async ({ page, workstation, request }) => {
+  test(`远程 PA 通过${relay ? "绑定中继" : "登录入口"}打开并向选定工作机提交清除闲聊`, async ({ page, workstation, request }) => {
     const { origin } = workstation;
     const { workstationUuid } = await (await request.get(origin + "/api/bootstrap")).json();
     const prefix = "/w/alpha";
@@ -31,9 +31,10 @@ for (const relay of [false, true]) {
     await expect(page.getByRole("heading", { name: "个人助理 · PA" })).toBeVisible();
     await page.getByRole("button", { name: "设置", exact: true }).click();
     const settings = page.getByRole("region", { name: "PA 设置" });
-    await settings.getByRole("checkbox", { name: "浏览器测试项目" }).check();
-    const saved = page.waitForResponse(r => r.url().endsWith("/pa/standing"));
-    await settings.getByRole("button", { name: "保存" }).click();
+    await expect(settings.getByText(/PA 可查看本机所有任务/)).toBeVisible();
+    await settings.getByText("清除闲聊记录", { exact: true }).click();
+    const saved = page.waitForResponse(r => r.url().endsWith("/pa/chat/clear"));
+    await settings.getByRole("button", { name: "确认清除" }).click();
     const response = await saved;
     expect(response.ok()).toBeTruthy();
     const headers = response.request().headers();

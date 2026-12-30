@@ -1,9 +1,9 @@
-import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { Tool } from "@earendil-works/pi-ai";
 
 const text = (maxLength = 256) => ({ type: "string", minLength: 1, maxLength });
 const choice = (values: string[]) => ({ type: "string", enum: values });
-const page = { cursor: text(512), limit: { type: "integer", minimum: 1, maximum: 50 } };
-const grant = choice(["status", "first", "full"]);
+const page = { cursor: text(1024), limit: { type: "integer", minimum: 1, maximum: 30 } };
+const filters = { projectId: text(), tool: text(), state: text(), from: text(), to: text() };
 
 export type PaMemoryAccess = "read" | "write";
 type Field = { type: string; minLength?: number; maxLength?: number; minimum?: number; maximum?: number; enum?: string[] };
@@ -12,22 +12,18 @@ const definitions: Record<string, {
   /** Needs memory access of at least this level. */
   memory?: PaMemoryAccess;
 }> = {
-  listTargets: { description: "分页列出获准的目标", properties: page },
-  listTasks: { description: "分页列出获准的任务", properties: page },
-  listPending: { description: "分页列出获准的待办", properties: page },
-  getTask: { description: "读取获准任务状态", properties: { taskId: text() }, required: ["taskId"] },
-  getResult: { description: "读取获准派发的有界结果", properties: { taskId: text(), assignmentId: text() }, required: ["taskId", "assignmentId"] },
-  readResultSection: {
-    description: "用宿主签发的引用回读获准结果选段",
-    properties: { reference: text(1024), section: text(), cursor: text(512) }, required: ["reference"],
-  },
-  getMandate: { description: "读取当前获准委托", properties: { mandateId: text() } },
+  listTargets: { description: "分页列出可派发的目标", properties: page },
+  listTasks: { description: "按最近活动分页列出任务，from 和 to 接受 ISO 时间或工作机本地日期", properties: { ...filters, ...page } },
+  taskStats: { description: "统计任务数与派发数。from 和 to 接受 ISO 时间或工作机本地日期", properties: { ...filters, ...page, groupBy: choice(["project", "tool", "state", "date"]) } },
+  searchTasks: { description: "搜索任务标题、指令与答复，含归档任务", properties: { ...filters, ...page, query: text() }, required: ["query"] },
+  readTask: { description: "分页读取任务及其各轮", properties: { ...page, taskId: text() }, required: ["taskId"] },
+  readTurn: { description: "分页读取一轮的指令、答复、后台补充或错误", properties: { cursor: text(1024), taskId: text(), assignmentId: text(), section: choice(["instruction", "result", "supplement", "error"]) }, required: ["taskId", "assignmentId"] },
   memoryRead: {
     description: "读取一篇长期记忆，可并发读取多篇。path 为 USER.md、observed-preferences.md，或项目的 INDEX.md、active-threads.md、gotchas.md、topics/<slug>.md（须同时提供 projectId）。内容未完时用 nextCursor 续读",
     properties: { projectId: text(), path: text(), cursor: text(32) }, required: ["path"], memory: "read",
   },
   memorySearch: {
-    description: "按关键词检索全局记忆和获准项目的记忆，不填 projectId 时检索全部获准项目",
+    description: "按关键词检索全局记忆和项目记忆，不填 projectId 时检索全部项目",
     properties: { query: text(), projectId: text() }, required: ["query"], memory: "read",
   },
   memoryNote: {
@@ -40,18 +36,11 @@ const definitions: Record<string, {
     description: "拟议新建派发，仅保存待用户确认的草稿",
     properties: {
       kind: choice(["project", "assistant"]), projectId: text(), tool: text(), instruction: text(8192),
-      mode: text(), resultGrant: grant, strictReadOnly: { type: "boolean" },
+      mode: text(), strictReadOnly: { type: "boolean" },
     },
     required: ["kind", "projectId", "tool", "instruction"], proposal: true,
   },
-  proposeContinuation: {
-    description: "拟议在已关联派发的原会话内补充指令，仅保存待确认草稿",
-    properties: {
-      taskId: text(), assignmentId: text(), instruction: text(8192),
-      resultGrant: grant, strictReadOnly: { type: "boolean" },
-    },
-    required: ["taskId", "assignmentId", "instruction"], proposal: true,
-  },
+
 };
 
 export function isPaMemoryTool(name: string): boolean {
@@ -90,14 +79,10 @@ export function validatePaToolArgs(name: string, args: unknown, access?: PaMemor
   return record;
 }
 
-/** The only tool surface exposed to the model. A proposal never dispatches work.
- * Memory tools exist only when the host grants that access. */
-export function makePaTools(execute: (
-  name: string, id: string, args: Record<string, unknown>, signal?: AbortSignal,
-) => Promise<{ content: { type: "text"; text: string }[]; details: undefined; isError?: boolean }>, access?: PaMemoryAccess): AgentTool[] {
+/** The declared tools for one model request. */
+export function makePaTools(access?: PaMemoryAccess): Tool[] {
   return Object.entries(definitions).filter(([name]) => available(name, access)).map(([name, definition]) => ({
     name,
-    label: name,
     description: definition.description,
     parameters: {
       type: "object",
@@ -105,7 +90,5 @@ export function makePaTools(execute: (
       required: definition.required ?? [],
       additionalProperties: false,
     },
-    executionMode: definition.proposal || definition.memory === "write" ? "sequential" : "parallel",
-    execute: (id, args, signal) => execute(name, id, validatePaToolArgs(name, args, access), signal),
   }));
 }

@@ -2454,18 +2454,22 @@ export class Store {
     return Boolean(this.db.prepare(`SELECT 1 FROM assignments a WHERE a.id=? AND (${this.paOriginPredicate("a")})`).get(assignmentId));
   }
 
+  // A pending PA migration must leave its old queue available for manual cancellation.
+  paMigrationBlocked = false;
+
   claim(trackLaunch = false, validatePaAssignment?: (assignmentId: string, actionId: string) => void,
     blockedToolIds: readonly string[] = []) {
     // Pick the oldest eligible row and reserve its session in the same write transaction.
     // Tools under an auth operation are skipped until it settles.
     const blocked = blockedToolIds.length > 0;
+    const skipPa = this.paMigrationBlocked ? ` AND NOT (${this.paOriginPredicate("a")})` : "";
     return writeTransaction(this.db, () => {
       for (;;) {
         const sql = `
         WITH occupant AS MATERIALIZED (${dispatchOccupants}), candidate AS MATERIALIZED (
           SELECT a.rowid AS ordinal, ${dispatchOccupancySessionId} AS session_id
           FROM assignments a ${dispatchSessionJoins}
-          WHERE a.state = 'queued'${blocked ? " AND a.tool_id NOT IN (SELECT value FROM json_each(?))" : ""} AND NOT EXISTS (
+          WHERE a.state = 'queued'${skipPa}${blocked ? " AND a.tool_id NOT IN (SELECT value FROM json_each(?))" : ""} AND NOT EXISTS (
             SELECT 1 FROM occupant WHERE tool_id = a.tool_id AND session_id = ${dispatchOccupancySessionId}
           )
           ORDER BY a.rowid LIMIT 1

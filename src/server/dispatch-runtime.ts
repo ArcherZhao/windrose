@@ -780,7 +780,7 @@ export function createDispatchRuntime({
   blockedToolIds?: () => readonly string[];
 }) {
   const live = new Map<string, LiveDispatch>();
-  const trackProgress = config.personalAgent?.enabled === true && config.personalAgent.followUp === true;
+  const trackProgress = config.personalAgent?.enabled === true;
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;

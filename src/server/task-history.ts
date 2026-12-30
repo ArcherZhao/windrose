@@ -22,7 +22,7 @@ type Cursor = { createdAt: string; taskId: string };
 type Kind = "title" | "objective" | "instruction" | "error" | "result";
 export type HistoryQuery = {
   query: string;
-  lifecycle?: "active" | "archived";
+  lifecycle?: "active" | "archived" | "visible";
   projectId?: string;
   toolId?: string;
   status?: string;
@@ -31,6 +31,7 @@ export type HistoryQuery = {
   cursor?: Cursor;
 };
 type Summary = Cursor & {
+  lifecycle?: "active" | "archived";
   projectId: string;
   objective: string;
   title: string | null;
@@ -97,12 +98,14 @@ function matchAt(column: string) {
 
 const matchingAssignment = `(${matchAt("a.instruction")} > 0 OR ${matchAt("a.error")} > 0 OR ${matchAt("r.text")} > 0)`;
 
-function prepareSnippet(db: DatabaseSync) {
+function prepareSnippet(db: DatabaseSync, includeCancelled: boolean) {
+  const cancelled = includeCancelled ? "" : "AND cancelled_at IS NULL";
+  const cancelledAssignment = includeCancelled ? "" : "AND a.cancelled_at IS NULL";
   const taskPosition = db.prepare(`SELECT ${matchAt("title")} AS titleAt, ${matchAt("objective")} AS objectiveAt
     FROM tasks WHERE id = $taskId`);
   const firstAssignment = db.prepare(`
     SELECT rowid AS ordinal, id AS assignmentId, tool_id AS toolId
-    FROM assignments WHERE task_id = ? AND cancelled_at IS NULL AND ${dispatchHistoryTurn()} ORDER BY rowid LIMIT 1
+    FROM assignments WHERE task_id = ? ${cancelled} AND ${dispatchHistoryTurn()} ORDER BY rowid LIMIT 1
   `);
   // Iterate position metadata in index order so a winning row stops the scan immediately.
   const positions = db.prepare(`
@@ -110,7 +113,7 @@ function prepareSnippet(db: DatabaseSync) {
       ${matchAt("r.text")} AS resultAt, ${matchAt("a.error")} AS errorAt,
       ${matchAt("a.instruction")} AS instructionAt
     FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-    WHERE a.task_id = $taskId AND a.cancelled_at IS NULL AND ${dispatchHistoryTurn("a.")} ORDER BY a.rowid DESC
+    WHERE a.task_id = $taskId ${cancelledAssignment} AND ${dispatchHistoryTurn("a.")} ORDER BY a.rowid DESC
   `);
   function locate(taskId: string, query: string): MatchSource | undefined {
     const positionsInTask = taskPosition.get({ $taskId: taskId, $query: query });
@@ -190,15 +193,17 @@ function fallbackSnippet(text: string, at: number, matchLength: number) {
 
 export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPage {
   const { query, lifecycle = "active", projectId, toolId, status, createdFrom, createdBefore, cursor } = input;
-  const clauses = ["t.lifecycle = $lifecycle"];
-  const params: Record<string, SQLInputValue> = { $lifecycle: lifecycle };
+  const clauses = [lifecycle === "visible" ? "t.lifecycle <> 'deleted'" : "t.lifecycle = $lifecycle"];
+  const params: Record<string, SQLInputValue> = lifecycle === "visible" ? {} : { $lifecycle: lifecycle };
   if (projectId !== undefined) {
     clauses.push("t.project_id = $projectId");
     params.$projectId = projectId;
   }
   if (toolId !== undefined) {
     // Keep the tool filter a per-task probe before evaluating result text in creation order.
-    clauses.push("EXISTS (SELECT 1 FROM assignments INDEXED BY assignments_task WHERE task_id = t.id AND tool_id = $toolId LIMIT 1)");
+    const realTurn = lifecycle === "visible" ? `AND ${dispatchHistoryTurn()}` : "";
+    clauses.push(`EXISTS (SELECT 1 FROM assignments INDEXED BY assignments_task
+      WHERE task_id = t.id AND tool_id = $toolId ${realTurn} LIMIT 1)`);
     params.$toolId = toolId;
   }
   if (status !== undefined) {
@@ -224,14 +229,15 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
   if (query) {
     clauses.push(`(${matchAt("t.title")} > 0 OR ${matchAt("t.objective")} > 0 OR EXISTS (
       SELECT 1 FROM assignments a LEFT JOIN results r ON r.assignment_id = a.id
-      WHERE a.task_id = t.id AND a.cancelled_at IS NULL AND ${dispatchHistoryTurn("a.")} AND ${matchingAssignment}
+      WHERE a.task_id = t.id ${lifecycle === "visible" ? "" : "AND a.cancelled_at IS NULL"}
+        AND ${dispatchHistoryTurn("a.")} AND ${matchingAssignment}
     ))`);
     params.$query = query;
   }
   db.exec("BEGIN");
   try {
     const summaries = db.prepare(`
-      SELECT t.id AS taskId, t.project_id AS projectId, t.title, substr(CAST(t.objective AS BLOB), 1, ${objectiveSize * 4}) AS objective,
+      SELECT t.id AS taskId, t.project_id AS projectId, ${lifecycle === "visible" ? "t.lifecycle," : ""} t.title, substr(CAST(t.objective AS BLOB), 1, ${objectiveSize * 4}) AS objective,
         t.created_at AS createdAt, latest.tool_id AS latestToolId, latest.state AS latestState,
         latest.cancelled_at AS latestCancelledAt
       FROM tasks t
@@ -243,7 +249,7 @@ export function searchHistory(db: DatabaseSync, input: HistoryQuery): HistoryPag
     const nextCursor = summaries.length > pageSize
       ? Buffer.from(JSON.stringify({ createdAt: last.createdAt, taskId: last.taskId })).toString("base64url")
       : null;
-    const snippet = query && summaries.length ? prepareSnippet(db) : null;
+    const snippet = query && summaries.length ? prepareSnippet(db, lifecycle === "visible") : null;
     const matchLength = [...query].length;
     const items = summaries.slice(0, pageSize).map(summary => ({
       ...summary,

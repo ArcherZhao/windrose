@@ -12,7 +12,7 @@ const headings: Record<string, string> = {
   [observedName]: "# 观察到的偏好", [threadsName]: "# 近期主线", [gotchasName]: "# 暗坑与项目约定",
 };
 
-/** `projects` contains only those the current turn may read. */
+/** Resolve memory from the registered project catalog. */
 export function paMemoryContext(memory: MemoryService, projects: MemoryProject[]) {
   const read = (name: string, project?: MemoryProject) => {
     try { return memory.readNamed(name, project)?.content.trim() || undefined; } catch (error) {
@@ -77,7 +77,7 @@ function removeLine(content: string, wanted: string) {
 function note(memory: MemoryService, args: Args, project: MemoryProject | undefined) {
   const preference = args.scope === "preference";
   const name = preference ? observedName : String(args.target ?? gotchasName);
-  if (!preference && !project) return { saved: false, reason: "请提供已授权项目的 projectId" };
+  if (!preference && !project) return { saved: false, reason: "请提供项目的 projectId" };
   if (!preference && name !== threadsName && name !== gotchasName && !isTopicName(name)) {
     return { saved: false, reason: "target 只能是 gotchas.md、active-threads.md 或 topics/<slug>.md。USER.md 只能由用户本人编辑" };
   }
@@ -120,7 +120,7 @@ export function runPaMemoryTool(memory: MemoryService, name: string, args: Args,
 }): Record<string, unknown> {
   const failed = name === "memoryNote" ? { saved: false } : { found: false };
   const project = options.projects.find(item => item.id === args.projectId);
-  if (args.projectId !== undefined && !project) return { ...failed, reason: "该项目不在本次授权的记忆范围内" };
+  if (args.projectId !== undefined && !project) return { ...failed, reason: "该项目不存在或未登记" };
   try {
     if (name === "memoryRead") return readPage(memory, args, project, options.pageChars);
     if (name === "memoryNote") return note(memory, args, project);

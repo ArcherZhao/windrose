@@ -17,37 +17,23 @@ export function recordPaSessionRewind(store: Store, assignmentId: string, action
 /** A locally created PA session can be resumed using its last settled local
  * assignment, even when ACP offers no externally verifiable end position. */
 export function readPaContinuation(records: PaRecords, store: Store,
-  mandate: { id: string; scope: string }, project: RegisteredProject, tool: Tool,
+  project: RegisteredProject, tool: Tool,
   taskId: string, assignmentId: string, self = ""): PaContinuation {
   const scopes = sessionScopes(project, tool);
   const source = records.get(`
     SELECT a.rowid AS ordinal,a.state,s.session_id AS sessionId,s.scope AS sessionScope,r.id AS resultId
-    FROM pa_task_links l JOIN pa_grants g ON g.id=l.grantId AND g.active=1 AND g.recipient=?
-    JOIN tasks t ON t.id=l.taskId AND t.lifecycle='active' AND t.project_id=?
-    JOIN assignments a ON a.id=l.assignmentId AND a.task_id=t.id AND a.tool_id=?
+    FROM tasks t JOIN assignments a ON a.task_id=t.id
     JOIN assignment_sessions s ON s.assignment_id=a.id
     JOIN results r ON r.assignment_id=a.id
-    WHERE l.mandateId=? AND l.scope=? AND l.taskId=? AND l.assignmentId=?
+    WHERE t.lifecycle='active' AND t.project_id=? AND a.tool_id=? AND t.id=? AND a.id=?
       AND a.state='succeeded' AND s.session_id IS NOT NULL AND s.session_id<>''
       AND NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id=a.id)
-  `, records.recipient, project.id, tool.id, mandate.id, mandate.scope, taskId, assignmentId);
+  `, project.id, tool.id, taskId, assignmentId);
   check(source && [scopes.scope, ...scopes.previousScopes].includes(source.sessionScope), paContinuationUnverified);
   const status = assignmentStatus(records, assignmentId);
   check(status?.sessionReleased && status.background !== "unknown" && status.background !== "pending",
     "原派发后台尚未核对，请先确认实际停止后再续聊");
-  // Establish that this is the original PA-created session of this mandate.
-  // A manual A2 can become the next source after explicit association, but
-  // merely attaching a manual session to a task cannot establish ownership.
-  check(store.hasLocallyStartedSession(taskId, tool.id, source.sessionId, assignmentId, scopes) &&
-    records.get(`
-      SELECT 1 FROM pa_actions p JOIN assignments a ON a.id=p.assignmentId AND a.task_id=p.taskId
-      JOIN assignment_sessions s ON s.assignment_id=a.id
-      WHERE p.mandateId=? AND p.taskId=? AND a.pa_action_id=p.id AND a.tool_id=?
-        AND a.state='succeeded' AND a.rowid<=? AND s.session_id=? AND s.requested_session_id IS NULL
-        AND s.scope IN (SELECT value FROM json_each(?))
-    `, mandate.id, taskId, tool.id, source.ordinal, source.sessionId, JSON.stringify([scopes.scope, ...scopes.previousScopes])),
-    "只能续聊本委托创建的 PA 专用会话");
-
+  check(store.hasLocallyStartedSession(taskId, tool.id, source.sessionId, assignmentId, scopes),paContinuationUnverified);
   if (self) {
     const claimed = records.get(`
       SELECT a.state,a.prompt_sent_at,a.prompt_accepted_at,a.execution_session_id,s.requested_session_id,
@@ -101,8 +87,8 @@ export function readPaContinuation(records: PaRecords, store: Store,
 }
 
 export function assertPaContinuation(records: PaRecords, store: Store,
-  mandate: { id: string; scope: string }, project: RegisteredProject, tool: Tool,
+  project: RegisteredProject, tool: Tool,
   frozen: PaContinuation, self?: string) {
-  const current = readPaContinuation(records, store, mandate, project, tool, frozen.taskId, frozen.assignmentId, self);
+  const current = readPaContinuation(records, store, project, tool, frozen.taskId, frozen.assignmentId, self);
   check(JSON.stringify(current) === JSON.stringify(frozen), paContinuationUnverified);
 }

@@ -3,7 +3,7 @@ export type PaReasoningEffort = typeof paReasoningEfforts[number];
 
 export const PA_DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const PA_MAX_REQUEST_TIMEOUT_MS = 1_800_000;
-export const PA_DEFAULT_MAX_STEPS = 4;
+export const PA_DEFAULT_MAX_STEPS = 8;
 export const PA_MAX_STEPS = 16;
 export const PA_DEFAULT_MAX_OUTPUT_TOKENS = 2048;
 export const PA_MAX_OUTPUT_TOKENS = 65_536;
@@ -13,12 +13,11 @@ export const PA_DEFAULT_MAX_CONTEXT_TOKENS = 131_072;
  * Enforced when reading the config file; tests may construct smaller budgets. */
 export const PA_MIN_CONTEXT_TOKENS = 16_384;
 export const PA_MAX_CONTEXT_TOKENS = 1_000_000;
-export const PA_DEFAULT_TURN_BUDGET_MS = 90_000;
+export const PA_DEFAULT_TURN_BUDGET_MS = 240_000;
 export const PA_MAX_TURN_BUDGET_MS = 1_800_000;
 
 export type PaConfig = {
   enabled: boolean;
-  followUp: boolean;
   provider: "openai" | "openai-compatible";
   baseUrl: string;
   model: string;
@@ -48,18 +47,15 @@ type PaLimits = Pick<PaConfig, "requestTimeoutMs" | "maxSteps" | "maxOutputToken
 export function paLimits(config: Partial<PaLimits>): PaLimits {
   return {
     requestTimeoutMs: bound(config.requestTimeoutMs, PA_DEFAULT_REQUEST_TIMEOUT_MS, PA_MAX_REQUEST_TIMEOUT_MS),
-    maxSteps: bound(config.maxSteps, PA_DEFAULT_MAX_STEPS, PA_MAX_STEPS),
+    maxSteps: Math.max(2, bound(config.maxSteps, PA_DEFAULT_MAX_STEPS, PA_MAX_STEPS)),
     maxOutputTokens: bound(config.maxOutputTokens, PA_DEFAULT_MAX_OUTPUT_TOKENS, PA_MAX_OUTPUT_TOKENS),
     maxContextTokens: bound(config.maxContextTokens, PA_DEFAULT_MAX_CONTEXT_TOKENS, PA_MAX_CONTEXT_TOKENS),
   };
 }
 
 export function paTurnBudgetMs(config: Partial<PaLimits>) {
-  const { requestTimeoutMs, maxSteps } = paLimits(config);
-  if (requestTimeoutMs <= PA_DEFAULT_REQUEST_TIMEOUT_MS && maxSteps <= PA_DEFAULT_MAX_STEPS) {
-    return PA_DEFAULT_TURN_BUDGET_MS;
-  }
-  return Math.min(PA_MAX_TURN_BUDGET_MS, Math.max(PA_DEFAULT_TURN_BUDGET_MS, requestTimeoutMs * maxSteps));
+  const { requestTimeoutMs } = paLimits(config);
+  return Math.min(PA_MAX_TURN_BUDGET_MS, Math.max(PA_DEFAULT_TURN_BUDGET_MS, requestTimeoutMs * 4));
 }
 
 function readOrganize(value: unknown): PaConfig["organize"] {
@@ -148,7 +144,6 @@ export function readPaConfig(
   }
   return {
     enabled: input.enabled === true,
-    followUp: input.followUp === true,
     provider,
     baseUrl,
     model,

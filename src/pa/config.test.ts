@@ -57,9 +57,10 @@ test("personalAgent 支持 reasoningEffort 与提高后的超时、输出和步�
   const defaults = readPaConfig({});
   assert.equal(defaults.reasoningEffort, undefined);
   assert.equal(defaults.requestTimeoutMs, 30_000);
-  assert.equal(defaults.maxSteps, 4);
+  assert.equal(defaults.maxSteps, 8);
   assert.equal(defaults.maxOutputTokens, 2048);
-  assert.equal(paTurnBudgetMs(defaults), 90_000);
+  assert.equal(readPaConfig({ maxSteps: 1 }).maxSteps, 2);
+  assert.equal(paTurnBudgetMs(defaults), 240_000);
 
   for (const effort of ["none", "low", "medium", "high", "xhigh"] as const) {
     assert.equal(readPaConfig({ reasoningEffort: effort }).reasoningEffort, effort);
@@ -84,7 +85,7 @@ test("personalAgent 支持 reasoningEffort 与提高后的超时、输出和步�
   const overLimit = readPaConfig({ requestTimeoutMs: 1_800_001, maxOutputTokens: 65_537, maxSteps: 17 });
   assert.equal(overLimit.requestTimeoutMs, 30_000);
   assert.equal(overLimit.maxOutputTokens, 2048);
-  assert.equal(overLimit.maxSteps, 4);
+  assert.equal(overLimit.maxSteps, 8);
 });
 
 test("personalAgent.maxContextTokens 默认 128K，超出范围时报错而不是放大到默认值", () => {

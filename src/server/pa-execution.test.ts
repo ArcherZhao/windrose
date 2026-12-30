@@ -200,18 +200,14 @@ for (const kind of ["project", "assistant"] as const) {
       config: { port: 0, databasePath: ":memory:", timeoutMs: 4_000, projects: [f.configured], tools: [f.tool] },
       requireTool: () => f.tool, approvalEnabled: () => false, schedule: () => {},
     }, "fixture");
-    const mandateId = randomUUID(), scope = randomUUID();
-    pa.run("INSERT INTO pa_mandates(id,title,scope) VALUES(?,?,?)", mandateId, "测试", scope);
-    const grant = pa.grant(scope, "input");
-    const input = pa.event(scope, mandateId, "input", "task", {}, grant);
-    pa.source(scope, grant, input, input, "1");
-    const draft = (revision: number) => pa.draft(pa.mandate(mandateId, revision), input, {
-      kind, projectId, tool: f.tool.id, instruction: "task", resultGrant: "full",
+    const input=pa.event("chat",null,"input","task");
+    const draft=()=>pa.draft(input,{
+      kind, projectId, tool: f.tool.id, instruction: "task",
     });
     const confirm = (action: { actionId: string; digest: string }) => f.store.command("owner", randomUUID(), "confirm", action, () => ({
       status: 200, body: pa.action(action.actionId, { revision: 1, digest: action.digest, decision: "confirm" }, false),
     })).body as { taskId: string; assignmentId: string };
-    const first = draft(1);
+    const first = draft();
     const preview = JSON.parse(pa.get("SELECT snapshot FROM pa_actions WHERE id=?", first.actionId)!.snapshot);
     assert.equal(preview.modelId, "preferred");
     assert.equal(preview.reasoningEffort, "low");
@@ -219,12 +215,12 @@ for (const kind of ["project", "assistant"] as const) {
     f.store.saveToolPreferences(projectId, f.tool.id, { modelId: "new-preferred", reasoningEffort: "low" });
     assert.throws(() => confirm(first), /执行设置变化/);
     assert.equal(pa.all("SELECT id FROM assignments").length, 0);
-    const changedModel = draft(1);
+    const changedModel = draft();
     f.store.saveToolPreferences(projectId, f.tool.id, { modelId: "new-preferred", reasoningEffort: "high" });
     assert.throws(() => confirm(changedModel), /执行设置变化/);
     assert.equal(pa.all("SELECT id FROM assignments").length, 0);
 
-    const next = draft(1);
+    const next = draft();
     const { taskId, assignmentId } = confirm(next);
     assert.equal(f.store.assignmentSettings(assignmentId)?.modelId, "new-preferred");
     assert.equal(f.store.assignmentSettings(assignmentId)?.reasoningEffort, "high");

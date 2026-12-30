@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { runPaTurn, type PaTurnOptions } from "./runtime.ts";
+import { PaToolRejection, runPaTurn, type PaTurnOptions } from "./runtime.ts";
 import { PA_MIN_CONTEXT_TOKENS } from "./config.ts";
 import { boundPaToolResult, paContextBudget } from "./context.ts";
 
@@ -161,13 +161,16 @@ test("OpenAI-compatible 模型按配置透传 reasoning_effort 与提高后的 m
   }
 });
 
-test("直接调用 PA 时超限配置与读取配置采用相同默认值", async () => {
+test("请求上限留出一次无工具收尾", async () => {
   await withEndpoint(async (options, requests) => {
-    options.config = { ...options.config, maxOutputTokens: 65_537, maxSteps: 17 };
-    await assert.rejects(runPaTurn(options), /PA 推理或上下文预算已耗尽/);
-    assert.equal(requests.length, 4);
+    options.config = { ...options.config, maxOutputTokens: 65_537, maxSteps: 1 };
+    const result = await runPaTurn(options);
+    assert.equal(result.requestCount, 2);
+    assert.equal(result.toolCount, 1);
     assert.equal(requests[0].max_completion_tokens ?? requests[0].max_tokens, 2048);
-  }, Array.from({ length: 5 }, (_, index) => () => events([call("id" + index, "getTask", { taskId: "task-" + index })])));
+    assert.equal(requests[1].tools?.length ?? 0, 0);
+    assert.deepEqual(JSON.parse(requests[1].messages.at(-1).content), { ok: true });
+  }, [() => events([call("id1", "readTask", { taskId: "task1" })]), () => events()]);
 });
 
 const openAiOptions = (): PaTurnOptions => ({
@@ -215,7 +218,7 @@ function mockResponses(t: TestContext, rounds: { call_id?: string | null; id: st
     requests.push(JSON.parse(String(init?.body)));
     const calls = rounds[requests.length - 1] ?? [];
     const items = calls.length ? calls.map((ids, index) => ({
-      ...ids, type: "function_call", name: "getTask", arguments: JSON.stringify({ taskId: "task-" + index }),
+      ...ids, type: "function_call", name: "readTask", arguments: JSON.stringify({ taskId: "task-" + index }),
     })) : [{ type: "message", role: "assistant", id: "msg_1", content: [{ type: "output_text", text: "已核对" }] }];
     const output = items.flatMap((item, output_index) => [
       { type: "response.output_item.added", output_index, item },
@@ -302,120 +305,68 @@ test("Responses 预检拒绝空缺、非法或重复的原始调用 ID，跨轮�
   });
 });
 
-test("Responses 部分查询失败时展示安全的原始调用 ID，隐藏内部 ID 和不安全字符", async t => {
-  const requests = mockResponses(t, [[{ call_id: "call_ok", id: "fc_1" }, { call_id: "call_bad", id: "fc_2" },
-    { call_id: "private:raw", id: "fc_3" }]]);
-  const options = openAiOptions();
-  options.query = (_name, args) => {
-    if (args.taskId === "task-1") throw new Error("private");
-    return { ok: true };
-  };
-  await assert.rejects(runPaTurn(options), (error: Error) => {
-    assert.match(error.message, /成功查询 call_ok/);
-    assert.match(error.message, /失败调用 call_bad/);
-    assert.doesNotMatch(error.message, /fc_|private/);
-    return true;
-  });
-  assert.equal(requests.length, 1);
-});
-
-test("整批原始调用预检，非法、未知、参数截断、多提案、重复 ID 全部零执行和零续轮", async t => {
-  const good = call("one", "getTask", { taskId: "task-1" });
-  const draft = (id: string) => call(id, "proposeDispatch", {
-    kind: "assistant", projectId: "@windrose-assistant", tool: "codex", instruction: "整理行程",
-  });
-  const cases = [
-    { name: "后项缺参数", calls: [good, call("two", "getResult", { taskId: "task-1" })] },
-    { name: "后项未知", calls: [good, call("two", "unknown", {})] },
-    { name: "后项 JSON 未闭合", calls: [good, { id: "two", name: "getResult", arguments: '{"taskId":' }] },
-    { name: "全部调用未进入前置钩子", calls: [call("one", "unknown", {}), call("two", "getResult", {})] },
-    { name: "类型错误不做隐式转换", calls: [good, call("two", "listTasks", { limit: "1" })] },
-    { name: "多草稿", calls: [draft("one"), draft("two")] },
-    { name: "重复 ID", calls: [good, call("one", "listTasks", {})] },
-    { name: "生成截断", calls: [good, draft("two")], stop: "length" },
+test("单个工具拒绝保留原因，同批其他查询继续，派发草稿等待新的决定", async () => {
+  const rejected: string[][] = [];
+  const calls = [
+    call("bad", "readTask", { taskId: "unknown" }),
+    call("invalid", "readTask", { extra: true }),
+    call("ok", "listTasks", {}),
+    call("draft", "proposeDispatch", { kind: "project", projectId: "p", tool: "codex", instruction: "派发" }),
   ];
-  for (const item of cases) await t.test(item.name, async () => {
-    let effects = 0;
-    await withEndpoint(async (options, requests) => {
-      options.query = options.propose = () => { effects++; return { ok: true }; };
-      await assert.rejects(runPaTurn(options), /PA/);
-      assert.equal(effects, 0);
-      assert.equal(requests.length, 1);
-    }, [() => events(item.calls, item.stop)]);
-  });
-});
-
-test("整批持久剩余额度与任一项权限预检，均在第一项执行前生效", async t => {
-  for (const kind of ["local-budget", "host-budget", "permission"]) await t.test(kind, async () => {
-    let effects = 0;
-    await withEndpoint(async (options, requests) => {
-      options.query = () => { effects++; return {}; };
-      if (kind === "local-budget") options.toolLimit = 1;
-      if (kind === "host-budget") options.beforeBatch = calls => { assert.equal(calls.length, 2); throw Error("budget"); };
-      if (kind === "permission") options.beforeTool = (name, _args, phase) => {
-        if (name === "getTask" && phase === "preflight") throw Error("denied");
-      };
-      await assert.rejects(runPaTurn(options), /PA/);
-      assert.equal(effects, 0);
-      assert.equal(requests.length, 1);
-    }, [() => events([call("one", "listTasks", {}), call("two", "getTask", { taskId: "x" })])]);
-  });
-});
-
-test("乱序查询结果按原调用 ID 顺序回填，中文结果裁剪且保留引用", async () => {
-  const done: string[] = [];
   await withEndpoint(async (options, requests) => {
-    options.query = async (_name, args) => {
-      const id = String(args.taskId);
-      if (id === "slow") await new Promise(resolve => setTimeout(resolve, 30));
-      done.push(id);
-      return { reference: "ref-" + id, sections: ["report"], version: 1, summary: "大正文\n".repeat(5000) };
+    options.query = name => {
+      if (name === "readTask") throw new PaToolRejection("任务不存在");
+      return { items: [{ id: "p" }] };
     };
+    options.propose = () => assert.fail("前置查询有拒绝时不应创建草稿");
+    options.onToolRejected = (name, reason) => { rejected.push([name, reason]); };
     const result = await runPaTurn(options);
-    assert.deepEqual(done, ["fast", "slow"]);
-    assert.equal(result.requestCount, 2);
-    assert.equal(result.toolCount, 2);
-    assert.deepEqual(result.usage, { inputTokens: 38, outputTokens: 12 });
-    const tools = requests[1].messages.filter((m: any) => m.role === "tool");
-    assert.deepEqual(tools.map((m: any) => m.tool_call_id), ["one", "two"]);
-    for (const [i, item] of tools.entries()) {
-      assert(Buffer.byteLength(item.content) <= 1280);
-      assert(!item.content.includes("\ufffd"));
-      assert.equal(JSON.parse(item.content).reference, "ref-" + (i === 0 ? "slow" : "fast"));
-      assert.equal(JSON.parse(item.content).truncated, true);
-    }
-  }, [() => events([call("one", "getTask", { taskId: "slow" }), call("two", "getTask", { taskId: "fast" })]),
-    () => events()]);
+    assert.equal(result.toolCount, 4);
+    assert.equal(result.text, "已完成查询");
+    const contents = requests[1].messages.filter((message: any) => message.role === "tool")
+      .map((message: any) => [message.tool_call_id, JSON.parse(message.content)]);
+    assert.deepEqual(contents, [
+      ["bad", { error: "任务不存在" }],
+      ["invalid", { error: "PA 工具参数无效" }],
+      ["ok", { items: [{ id: "p" }] }],
+      ["draft", { error: "派发草稿需要前置查询成功，且每批只允许一个末尾草稿" }],
+    ]);
+    assert.deepEqual(rejected.map(([name]) => name), ["readTask", "readTask", "proposeDispatch"]);
+  }, [() => events(calls), () => events()]);
 });
 
-test("查询失败阻止末尾草稿，草稿成功后不追加模型请求", async t => {
-  for (const failed of [true, false]) await t.test(String(failed), async () => {
-    const actions: string[] = [];
-    await withEndpoint(async (options, requests) => {
-      options.query = () => { actions.push("query"); if (failed) throw Error("secret"); return {}; };
-      options.propose = () => { actions.push("proposal"); return { draftId: "d" }; };
-      if (failed) {
-        await assert.rejects(runPaTurn(options), /PA 查询失败/);
-        assert.deepEqual(actions, ["query"]);
-      } else {
-        const result = await runPaTurn(options);
-        assert.equal(result.proposal, true);
-        assert.deepEqual(actions, ["query", "proposal"]);
-      }
-      assert.equal(requests.length, 1);
-    }, [() => events([call("one", "listTasks", {}), call("two", "proposeDispatch", {
-      kind: "assistant", projectId: "@windrose-assistant", tool: "codex", instruction: "整理行程",
-    })])]);
-  });
+test("整批超出工具预算时不执行，模型无工具收尾", async () => {
+  await withEndpoint(async (options, requests) => {
+    options.toolLimit = 1;
+    options.query = () => assert.fail("整批不得执行");
+    const result = await runPaTurn(options);
+    assert.equal(result.toolCount, 0);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].tools?.length ?? 0, 0);
+  }, [() => events([call("one", "listTasks", {}), call("two", "listTasks", {})]), () => events()]);
+});
+
+test("末尾草稿只保存一次且不发续轮", async () => {
+  let saved = 0;
+  await withEndpoint(async (options, requests) => {
+    options.propose = () => { saved++; return { actionId: "draft" }; };
+    const result = await runPaTurn(options);
+    assert.equal(result.proposal, true);
+    assert.equal(saved, 1);
+    assert.equal(requests.length, 1);
+  }, [() => events([
+    call("one", "listTasks", {}),
+    call("two", "proposeDispatch", { kind: "project", projectId: "p", tool: "codex", instruction: "派发" }),
+  ])]);
 });
 
 test("派发执行前再次授权，取消后的模型迟到不执行，端点失败不重试或泄露错误", async t => {
   await t.test("执行前撤权", async () => {
     let effects = 0;
     await withEndpoint(async (options, requests) => {
-      options.beforeTool = (_name, _args, phase) => { if (phase === "execute") throw Error("secret"); };
+      options.beforeTool = () => { throw Error("PA 领取已失效"); };
       options.query = () => { effects++; return {}; };
-      await assert.rejects(runPaTurn(options), /PA 工具执行前领取或授权已失效/);
+      await assert.rejects(runPaTurn(options), /PA 领取已失效/);
       assert.equal(effects, 0);
       assert.equal(requests.length, 1);
     }, [() => events([call("one", "listTasks", {})])]);
@@ -433,7 +384,7 @@ test("派发执行前再次授权，取消后的模型迟到不执行，端点�
     await withEndpoint(async options => {
       options.signal = controller.signal;
       options.query = () => { effects++; return {}; };
-      await assert.rejects(runPaTurn(options), /PA 已取消或超时/);
+      await assert.rejects(runPaTurn(options), /PA 请求已取消/);
       assert.equal(effects, 0);
     }, [async () => { controller.abort(); return events([call("one", "listTasks", {})]); }]);
   });
@@ -479,32 +430,6 @@ test("多字节证据分页按实际送达内容推进，预算不够则明确�
   assert.equal(exhausted.budgetExhausted, true);
 });
 
-test("部分查询失败显示具体调用及已返回引用，末尾提案不保存", async () => {
-  const reference = 'a'.repeat(64);
-  await withEndpoint(async (options, requests) => {
-    options.query = (_name, args) => {
-      if (args.taskId === "failure") throw new Error("PRIVATE_PROVIDER_DETAIL");
-      return { reference, summary: "PRIVATE_RESULT_BODY" };
-    };
-    let proposed = false;
-    options.propose = () => { proposed = true; return {}; };
-    await assert.rejects(runPaTurn(options), (error: unknown) => {
-      assert(error instanceof Error);
-      assert.match(error.message, /成功查询 query_ok/);
-      assert(error.message.includes(reference));
-      assert.match(error.message, /失败调用 query_failure/);
-      assert.doesNotMatch(error.message, /PRIVATE_PROVIDER_DETAIL|PRIVATE_RESULT_BODY/);
-      return true;
-    });
-    assert.equal(proposed, false);
-    assert.equal(requests.length, 1);
-  }, [() => events([
-    call("query_ok", "getTask", { taskId: "ok" }),
-    call("query_failure", "getTask", { taskId: "failure" }),
-    call("proposal", "proposeDispatch", { kind: "project", projectId: "p", tool: "codex", instruction: "检查" }),
-  ])]);
-});
-
 test("Pi 出站选段按裁剪后的游标连续回读 UTF8 与 JSON 转义字符", async () => {
   const body = "\u0000".repeat(150) + "定位😀原文" + "文".repeat(30);
   let delivered = "";
@@ -525,13 +450,13 @@ test("Pi 出站选段按裁剪后的游标连续回读 UTF8 与 JSON 转义字�
     assert.equal(result.requestCount, 3);
     assert.equal(delivered, body);
   }, [
-    () => events([call("first", "readResultSection", { reference: "a".repeat(64), section: "first", cursor: "0" })]),
+    () => events([call("first", "readTurn", { taskId: "task", assignmentId: "turn", section: "result", cursor: "0" })]),
     () => {
       const first = JSON.parse(requestsSeen[1].messages.at(-1).content);
       assert(first.text.length < 160);
       assert.equal(first.nextCursor, String(first.text.length));
       delivered += first.text;
-      return events([call("next", "readResultSection", { reference: "a".repeat(64), section: "first", cursor: first.nextCursor })]);
+      return events([call("next", "readTurn", { taskId: "task", assignmentId: "turn", section: "result", cursor: first.nextCursor })]);
     },
     () => {
       const second = JSON.parse(requestsSeen[2].messages.at(-1).content);
@@ -566,12 +491,14 @@ test("重复相同查询即使调用 ID 不同也在无进展时终止", async (
   let queries = 0;
   await withEndpoint(async (options, requests) => {
     options.query = () => { queries++; return { items: [{ id: "same" }] }; };
-    await assert.rejects(runPaTurn(options), /重复查询没有取得新进展/);
+    assert.equal((await runPaTurn(options)).text, "已完成查询");
     assert.equal(queries, 2);
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].tools?.length ?? 0, 0);
   }, [
     () => events([call("first", "listTasks", {})]),
     () => events([call("second", "listTasks", {})]),
+    () => events(),
   ]);
 });
 
@@ -591,7 +518,7 @@ test("输入和工具结果上限随 maxContextTokens 变化，最小档位仍�
       for (const request of requests) assert.equal(request.max_completion_tokens ?? request.max_tokens, 2048);
       const size = Buffer.byteLength(requests[3].messages.at(-1).content);
       assert(size <= resultBytes && size > resultBytes / 2, String(size));
-    }, [1, 2].flatMap(() => [() => events([call("one", "getTask", { taskId: "t" })]), () => events()]));
+    }, [1, 2].flatMap(() => [() => events([call("one", "readTask", { taskId: "t" })]), () => events()]));
   }
 });
 

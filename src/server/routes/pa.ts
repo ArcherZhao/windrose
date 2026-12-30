@@ -5,9 +5,6 @@ import { body, text } from "../request-input.ts";
 import { RequestError } from "../request-error.ts";
 
 const actionRoutes = [
-  ["grants", "revoke"],
-  ["mandates", "control"],
-  ["mandates", "links"],
   ["actions", "decision"],
   ["actions", "preview"],
 ] as const;
@@ -17,15 +14,13 @@ const paPaths = {
   mandate: "/api/pa/mandates/:id",
   proposals: "/api/pa/organize/proposals",
   inputs: "/api/pa/inputs",
-  standing: "/api/pa/standing",
   clearChat: "/api/pa/chat/clear",
-  dismiss: "/api/pa/attention/dismiss",
   organize: "/api/pa/organize/run",
   decide: "/api/pa/organize/proposals/:id/decide",
 };
 export const paReadPaths = [paPaths.events, paPaths.mandate, paPaths.proposals];
 export const paMutationPaths = [
-  paPaths.inputs, paPaths.standing, paPaths.clearChat, paPaths.dismiss,
+  paPaths.inputs, paPaths.clearChat,
   ...actionRoutes.map(([section, operation]) => `/api/pa/${section}/:id/${operation}`),
   paPaths.organize, paPaths.decide,
 ];
@@ -72,19 +67,9 @@ export function registerPaRoutes(app: FastifyInstance, pa: PersonalAgent, access
     const result = pa.command("inputs", "", body(request));
     return reply.code(result.status).send(result.body);
   });
-  app.post(paPaths.standing, (request, reply) => {
-    access(request);
-    const result = pa.command("standing", "", body(request));
-    return reply.code(result.status).send(result.body);
-  });
   app.post(paPaths.clearChat, (request, reply) => {
     access(request);
     const result = pa.command("clear-chat", "", body(request));
-    return reply.code(result.status).send(result.body);
-  });
-  app.post(paPaths.dismiss, (request, reply) => {
-    access(request);
-    const result = pa.command("dismiss", "", body(request));
     return reply.code(result.status).send(result.body);
   });
   for (const [section, operation] of actionRoutes) {

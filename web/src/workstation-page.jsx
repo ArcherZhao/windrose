@@ -2507,7 +2507,8 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
           <div className={`conversation${toolsPage || memoryPage || personalAgentPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
             {personalAgentPage ? visible && (canOpenPersonalAgent && PersonalAgent ? <PersonalAgent
               key={binding} client={client} api={paApi} workstationUuid={bootstrap.workstationUuid}
-              targetLabel={targetLabel} tools={tools} tasks={bootstrap.tasks ?? []} projectNames={projectNames}
+              targetLabel={targetLabel} tools={tools} tasks={bootstrap.tasks ?? []} projects={projects} projectNames={projectNames} toolNames={toolNames}
+              historyQueue={historyQueue} workstationKey={workstation.storageKey("")} localRelay={Boolean(workstation.targetBinding)}
               onFollowTask={followTaskLink} taskHref={taskLink} onOrganizeMoved={applyOrganizeReceipt}
               organizeRefresh={organizeRefresh} disabled={accessLost || Boolean(connectionError)} />
               : bootstrap && <p className="muted">当前工作机未启用 PA。</p>)

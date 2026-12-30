@@ -66,7 +66,6 @@
 @keyframes pa-pulse { 50% { opacity: .3; } }
 .pa-hint { margin: 0; color: var(--muted); font-size: var(--font-sm); }
 .pa-warn { margin: 0; color: var(--warning); font-size: var(--font-sm); }
-.pa-choices { display: flex; flex-wrap: wrap; gap: 6px; }
 .pa-empty { padding: 48px 0; text-align: center; color: var(--text); }
 .pa-empty p { margin: 4px 0; }
 
@@ -85,11 +84,10 @@
 }
 .pa-instruction.is-clamped { display: -webkit-box; -webkit-line-clamp: 8; -webkit-box-orient: vertical; overflow: hidden; }
 .pa-tags { display: flex; flex-wrap: wrap; gap: 6px; font-size: var(--font-xs); color: var(--muted); }
-.pa-tags > span, .pa-scope {
+.pa-tags > span {
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
   border: 1px solid var(--line); border-radius: var(--radius-full); max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
-.pa-scope select { border: 0; background: transparent; font: inherit; color: var(--text); padding: 0; min-height: 0; }
 .pa-edit { display: grid; gap: 8px; }
 .pa-edit textarea { width: 100%; }
 .pa-edit-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: var(--font-sm); }
@@ -119,7 +117,8 @@
   display: inline-grid; place-items: center; min-width: 20px; min-height: 20px; padding: 0 4px;
   border: 0; border-radius: var(--radius-full); background: transparent; color: inherit; cursor: pointer;
 }
-.pa-chip .pa-chip-action { font-size: var(--font-xs); text-decoration: underline; }
+.pa-turn-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pa-turn-picker label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pa-input { display: flex; align-items: flex-end; gap: 8px; }
 .pa-input textarea {
   flex: 1; min-height: 40px; max-height: 240px; resize: none; padding: 9px 8px;
@@ -147,8 +146,6 @@
 .pa-settings header { display: flex; justify-content: space-between; align-items: center; }
 .pa-settings h3 { margin: 0; font-size: var(--font-base); }
 .pa-settings p { margin: 0; font-size: var(--font-sm); }
-.pa-settings fieldset { display: grid; gap: 6px; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-md); }
-.pa-settings legend { padding: 0 4px; font-size: var(--font-sm); color: var(--muted); }
 .pa-danger p { font-size: var(--font-sm); color: var(--muted); }
 
 .pa-rail {
@@ -190,15 +187,6 @@
 .pa-rail-item[data-status="expired"] .pa-rail-organize-summary { color: var(--muted); }
 .pa-rail-item > .pa-actions, .pa-detail, .pa-deleted-check { padding: 0 8px 0 24px; }
 .pa-rail-item .pa-actions button { font-size: var(--font-sm); }
-.pa-rail-item .pa-attention-items { display: grid; gap: 8px; margin: 0; padding: 0 8px 0 24px; list-style: none; }
-.pa-attention-item { display: grid; gap: 4px; min-width: 0; padding-top: 6px; border-top: 1px solid var(--border); }
-.pa-attention-item:first-child { border-top: 0; padding-top: 0; }
-.pa-attention-item > a { font-size: var(--font-sm); overflow-wrap: anywhere; }
-.pa-attention-item small { color: var(--muted); }
-.pa-attention-detail { margin: 0; font-size: var(--font-sm); overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.pa-rail-item .pa-group-actions { padding: 0 8px 0 24px; }
-.pa-group-actions button { font-size: var(--font-sm); }
 .pa-phase[data-phase="attention"] { color: var(--warning); }
 .pa-phase[data-phase="running"] { color: var(--info); }
 .pa-phase[data-phase="done"] { color: var(--success); }
@@ -207,7 +195,7 @@
 .pa-links li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
 .pa-links small { color: var(--subtle); }
 .pa-links .pa-link { justify-self: end; }
-.pa-add-existing, .pa-deleted-check { display: grid; gap: 6px; font-size: var(--font-sm); }
+.pa-deleted-check { display: grid; gap: 6px; font-size: var(--font-sm); }
 .pa-deleted-check small { color: var(--muted); }
 .pa-deleted-check input {
   min-width: 0; padding: 6px 10px; border: 1px solid var(--border); border-radius: var(--radius-md);
