@@ -112,12 +112,13 @@ function memoryDirectoryEntries(root: string, path: string) {
   return readdirSync(filename, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
 }
 
-function gitInvocation(root: string, args: string[], maxBuffer: number) {
+function gitInvocation(root: string, args: string[], maxBuffer: number, ceiling?: string) {
   const environment = Object.fromEntries(Object.entries(filterPrivateEnvironment()).filter(([key]) => !key.startsWith("GIT_")));
   const command = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
     "-c", "core.untrackedCache=false", "-c", "core.preloadIndex=false", "-C", root, ...args];
   return { command, options: {
-    env: { ...environment, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1" },
+    env: { ...environment, LC_ALL: "C", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_NO_REPLACE_OBJECTS: "1",
+      ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}) },
     timeout: 3_000, maxBuffer, windowsHide: true,
   } };
 }
@@ -125,8 +126,11 @@ function gitInvocation(root: string, args: string[], maxBuffer: number) {
 const outputLimit = 1024 * 1024;
 const memoryGitPaths = ["--", "system/", "projects/"];
 
-export function readGit(root: string, args: string[]) {
-  const { command, options } = gitInvocation(root, args, outputLimit);
+export type GitResult = { status: number | null; stdout: string; stderr: string; error?: Error };
+
+/** `ceiling` stops repository discovery below that directory. */
+export function readGit(root: string, args: string[], ceiling?: string): GitResult {
+  const { command, options } = gitInvocation(root, args, outputLimit, ceiling);
   return spawnSync("git", command, { ...options, encoding: "utf8" });
 }
 

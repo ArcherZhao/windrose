@@ -1,7 +1,7 @@
 import { RequestError } from "../server/request-error.ts";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { contentHash, memoryPath, readGit, readMemoryFile } from "./fs-store.ts";
+import { delimiter, dirname, join } from "node:path";
+import { contentHash, memoryPath, readGit, readMemoryFile, type GitResult } from "./fs-store.ts";
 import type { MemoryProject, ProjectIdentity, ProjectMetadata } from "./types.ts";
 
 const sharedKey = /^[a-z0-9._-]{1,64}$/u;
@@ -78,35 +78,37 @@ export function localProjectIdentity(projectId: string, workstationUuid: string,
     metadata: { kind: "local", workstationUuid: workstationUuid.toLowerCase(), projectId } };
 }
 
-export function getProjectIdentity(project: MemoryProject, workstationUuid: string): ProjectIdentity {
-  if (project.kind === "assistant") return localProjectIdentity(project.id, workstationUuid, true);
+const originQuery = ["remote", "get-url", "--all", "origin"];
+
+/** Everything decided without Git. A `cwd` result still needs the effective origin of that repository root. */
+function resolveWithoutGit(project: MemoryProject, workstationUuid: string): { identity: ProjectIdentity } | { cwd: string } {
+  if (project.kind === "assistant") return { identity: localProjectIdentity(project.id, workstationUuid, true) };
   const memoryKey = validateMemoryKey(project.memoryKey);
-  if (memoryKey) return { key: `shared~${memoryKey}`, metadata: { kind: "shared", memoryKey } };
-  // A subdirectory registered as an independent project must not inherit its parent's origin.
+  if (memoryKey) return { identity: { key: `shared~${memoryKey}`, metadata: { kind: "shared", memoryKey } } };
   const cwd = realpathSync.native(project.cwd);
-  const top = readGit(cwd, ["rev-parse", "--show-toplevel"]);
-  if (top.status !== 0 || top.error) {
-    if (top.error || top.status !== 128 || !top.stderr.startsWith("fatal: not a git repository (")) {
-      throw new Error("无法确认 Git 项目身份，请配置 project.memoryKey");
-    }
-    for (let directory = cwd; ; directory = dirname(directory)) {
-      if (lstatSync(join(directory, ".git"), { throwIfNoEntry: false })) {
-        throw new Error("Git 元数据存在但无法确认项目身份，请配置 project.memoryKey");
-      }
-      if (dirname(directory) === directory) break;
-    }
-  } else if (cwd === realpathSync.native(top.stdout.replace(/\r?\n$/u, ""))) {
-    const expanded = readGit(cwd, ["remote", "get-url", "--all", "origin"]);
-    if (expanded.status === 0 && !expanded.error) {
-      if (!/^[^\r\n]+\r?\n$/u.test(expanded.stdout)) throw new Error("Git origin 不唯一，请配置 project.memoryKey");
-      const canonical = canonicalOrigin(expanded.stdout.replace(/\r?\n$/u, ""));
-      return { key: gitProjectKey(canonical), metadata: { kind: "git", canonicalOriginUrl: canonical } };
-    }
-    if (expanded.error || expanded.status !== 2 || expanded.stderr.trim() !== "error: No such remote 'origin'") {
-      throw new Error("无法确认 Git origin 的有效地址，请配置 project.memoryKey");
-    }
+  // A subdirectory registered as an independent project must not inherit its parent's origin.
+  if (!lstatSync(join(cwd, ".git"), { throwIfNoEntry: false })) return { identity: localProjectIdentity(project.id, workstationUuid) };
+  // Git splits the ceiling list on this character. A split entry would let it reach a parent repository.
+  if (dirname(cwd).includes(delimiter)) throw new Error(`项目路径含“${delimiter}”，无法确认 Git 项目身份，请配置 project.memoryKey`);
+  return { cwd };
+}
+
+function identityFromOrigin(result: GitResult, projectId: string, workstationUuid: string): ProjectIdentity {
+  if (result.status === 0 && !result.error) {
+    if (!/^[^\r\n]+\r?\n$/u.test(result.stdout)) throw new Error("Git origin 不唯一，请配置 project.memoryKey");
+    const canonical = canonicalOrigin(result.stdout.replace(/\r?\n$/u, ""));
+    return { key: gitProjectKey(canonical), metadata: { kind: "git", canonicalOriginUrl: canonical } };
   }
-  return localProjectIdentity(project.id, workstationUuid);
+  if (result.error || result.status !== 2 || result.stderr.trim() !== "error: No such remote 'origin'") {
+    throw new Error("无法确认 Git origin 的有效地址，请配置 project.memoryKey");
+  }
+  return localProjectIdentity(projectId, workstationUuid);
+}
+
+export function getProjectIdentity(project: MemoryProject, workstationUuid: string): ProjectIdentity {
+  const resolved = resolveWithoutGit(project, workstationUuid);
+  if ("identity" in resolved) return resolved.identity;
+  return identityFromOrigin(readGit(resolved.cwd, originQuery, dirname(resolved.cwd)), project.id, workstationUuid);
 }
 
 export function matchingProjectMetadata(content: string, expected: ProjectMetadata) {

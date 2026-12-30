@@ -19,6 +19,7 @@
 ## 未实现或待试用
 
 - [PA 上下文压缩](pa-context-compaction-plan.md)：待评审。
+- [项目身份识别的同步 git 优化](project-identity-git-plan.md)：待评审。
 - [通勤语音](commute-voice-plan.md)：设计 RFC，依据见[语音调研](voice-input-output-research.md)。
 - [PA 真实场景试用](personal-agent-trial-plan.md)：待试用。
 
