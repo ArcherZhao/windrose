@@ -1,4 +1,5 @@
 import { client, methods, type ndJsonStream } from "@agentclientprotocol/sdk";
+import type { Agent } from "./acp-protocol.ts";
 import { normalizeAuthStatus, normalizeQuotaStatus, type AcpAuthStatus, type AcpQuotaStatus } from "./acp-status.ts";
 
 type Handler = (context: { params: unknown; signal: AbortSignal }) => Promise<unknown>;
@@ -33,5 +34,6 @@ export function connectV1(stream: ReturnType<typeof ndJsonStream>, options: {
       }
     });
   }
-  return app.connect(stream);
+  const connection = app.connect(stream);
+  return connection as unknown as Omit<typeof connection, "agent"> & { agent: Agent };
 }

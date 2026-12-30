@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AnyMessage, type ContentBlock,
   type InitializeResponse, type NewSessionRequest, type PromptResponse } from "@agentclientprotocol/sdk";
 import type { AgentCapabilities } from "@agentclientprotocol/sdk/unstable";
-import { guardAgent, handshakeObserver, type Agent as RawAgent, type GuardedAgent as Agent } from "./acp-protocol.ts";
+import { guardAgent, handshakeObserver, type GuardedAgent as Agent } from "./acp-protocol.ts";
 import { connectV2, isSupportedClaude, supportsNativeAppend, type NativeAppendResult } from "./acp-v2.ts";
 import { memoryMcpApproval, memoryMcpServer, type MemoryMcp } from "../memory/mcp-mount.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
@@ -879,7 +879,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       }) : undefined;
     execution.appendNative = v2Connection?.append;
     const rawConnection = v2Connection ?? connectV1(transport, options, permission, form);
-    connection = { agent: guardAgent(rawConnection.agent as RawAgent, workspace), closed: rawConnection.closed,
+    connection = { agent: guardAgent(rawConnection.agent, workspace), closed: rawConnection.closed,
       close: () => rawConnection.close() };
     const { agent } = connection;
     execution.transportClosed = connection.closed;
