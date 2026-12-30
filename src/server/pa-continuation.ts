@@ -5,6 +5,7 @@ import type { RegisteredProject } from "./project-management.ts";
 import type { Tool } from "./service-config.ts";
 import { check, digest, type PaRecords } from "./storage/pa.ts";
 import type { Store } from "./store.ts";
+import { dispatchHistoryTurn } from "./task-history.ts";
 
 export function recordPaSessionRewind(store: Store, assignmentId: string, actionId: string) {
   const result = store.memoryWriteDatabase().prepare(
@@ -76,7 +77,7 @@ export function readPaContinuation(records: PaRecords, store: Store,
     LEFT JOIN session_forks f ON f.source_assignment_id=s.fork_from_assignment_id
     LEFT JOIN results r ON r.assignment_id=a.id LEFT JOIN assignment_metrics m ON m.assignment_id=a.id
     LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id=a.id
-    WHERE a.id<>? AND s.fork_cursor_id IS NULL AND a.tool_id=?
+    WHERE a.id<>? AND s.fork_cursor_id IS NULL AND a.tool_id=? AND ${dispatchHistoryTurn("a.")}
       AND (s.session_id=? OR s.requested_session_id=? OR a.execution_session_id=? OR f.branch_session_id=?)
     ORDER BY a.rowid
   `, self, tool.id, source.sessionId, source.sessionId, source.sessionId, source.sessionId);

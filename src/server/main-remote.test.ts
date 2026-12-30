@@ -709,6 +709,7 @@ test("远端工作台按原字节上传大截图，派单断线后按原目标�
   let runs = 0;
   const target = await launch(await fixture(t), { execute: async (_tool, options) => {
     if (options.prompt === "等待远端停止") {
+      options.onSession?.("remote-background");
       options.onReady?.();
       await delay(30_000, undefined, { signal: options.signal });
     }
@@ -809,12 +810,19 @@ test("远端工作台按原字节上传大截图，派单断线后按原目标�
   const running = await background.json();
   await readState(target, running.taskId, 0, "running");
   const stopPath = `/api/assignments/${running.assignmentId}/stop`;
-  const steerPath = `/api/assignments/${running.assignmentId}/steer`;
+  const queuedResponse = await local.request(`/w/pc/api/tasks/${running.taskId}/assignments`, {
+    toolId: "one", instruction: "远端纠偏", resumeFromAssignmentId: running.assignmentId,
+  }, "remote-queue", headers);
+  assert.equal(queuedResponse.status, 201);
+  const { assignmentId: queuedId } = await queuedResponse.json();
+  const appendPath = `/api/assignments/${queuedId}/append`;
   const elicitPath = `/api/assignments/${running.assignmentId}/elicitations/00000000-0000-4000-8000-000000000001`;
-  // Relay forwards steer & elicitation routes to the target workstation (business 409, NOT relay 404).
-  assert.equal((await local.request("/w/pc" + steerPath, { instruction: "远端纠偏" }, "remote-steer", headers)).status, 409);
+  const append = await local.request("/w/pc" + appendPath, { runningAssignmentId: running.assignmentId }, "remote-append", headers);
+  assert.equal(append.status, 409);
+  assert.equal((await append.json()).errorCode, "STEERING_UNSUPPORTED");
   assert.equal((await local.request("/w/pc" + elicitPath, { action: "cancel" }, "remote-elicit", headers)).status, 409);
-  assert.ok(forwarded.includes(steerPath));
+  assert.ok(forwarded.includes(appendPath));
+  assert.equal((await local.request(`/w/pc/api/assignments/${queuedId}/cancel`, {}, "cancel-queued", headers)).status, 200);
   assert.ok(forwarded.includes(elicitPath));
   const stopped = await local.request("/w/pc" + stopPath, {}, "remote-stop", headers);
   assert.equal(stopped.status, 202);

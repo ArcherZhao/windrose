@@ -23,7 +23,7 @@ import { RequestError } from "./request-error.ts";
 import { dispatchOccupancySessionId, dispatchOccupants, dispatchSessionId, dispatchSessionJoins } from "./storage/dispatch-session-sql.ts";
 import { assistantProjectIdOccupied, initializeSchema, paOriginPredicate, writeTransaction } from "./storage/sqlite.ts";
 import { taskIsBusy, WorkspaceQueries, type OverviewQuery } from "./storage/workspace-queries.ts";
-import { activeAssignmentStates, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
+import { activeAssignmentStates, dispatchHistoryTurn, searchHistory, taskStatusAssignment, type HistoryQuery } from "./task-history.ts";
 
 export { RequestError } from "./request-error.ts";
 export { readOverviewQuery } from "./storage/workspace-queries.ts";
@@ -91,6 +91,7 @@ type BodyRow = {
   assignmentId: string; instruction: string; error: string | null; resultId: string | null;
   resultText: string | null; resultMessageBoundaries: string | null; deliveryEvidence: string | null; fileReferenceInput: string | null;
   processFeedbackJson: string | null;
+  unknownAppendText: string | null;
   externalHandoffJson: string | null;
 };
 function parseFileReferenceInput(value?: string | null): FileReferenceInput | undefined {
@@ -217,11 +218,21 @@ export function sameMemoryProjectIdentity(left: ProjectIdentity, right: ProjectI
 const TASK_FIELDS = "id AS taskId, project_id AS projectId, objective, created_at AS createdAt";
 const ASSIGNMENT_STATE = `a.id AS assignmentId, a.state, a.pid,
   a.started_at AS startedAt, a.cancelled_at AS cancelledAt, a.resolution, r.id AS resultId`;
-const assignmentBodyColumns = `a.instruction, a.file_reference_input AS fileReferenceInput, a.error, a.external_handoff AS externalHandoffJson,
+// The original text stays on the reserved queue row. Only the owning turn's
+// body exposes it, using the same receipt after a restart or on another device.
+const unknownAppendText = `(SELECT q.instruction FROM command_receipts c
+  JOIN assignments q ON q.id = json_extract(c.body, '$.queuedAssignmentId')
+  WHERE json_extract(c.body, '$.outcome') = 'unknown' AND json_extract(c.body, '$.queuedAssignmentId') IS NOT NULL
+    AND CAST(json_extract(c.body, '$.assignmentId') AS TEXT) = a.id AND q.settlement_kind = 'moved_to_append')`;
+const assignmentBodyColumns = `${unknownAppendText} AS unknownAppendText, a.instruction, a.file_reference_input AS fileReferenceInput, a.error, a.external_handoff AS externalHandoffJson,
   r.text AS resultText, b.boundaries AS resultMessageBoundaries, m.process_feedback AS processFeedbackJson`;
 const assignmentBodyJoins = `LEFT JOIN results r ON r.assignment_id = a.id
   LEFT JOIN result_message_boundaries b ON b.result_id = r.id`;
 const ordinaryAssignment = "NOT EXISTS (SELECT 1 FROM assignment_reviews review WHERE review.assignment_id = a.id)";
+// A running turn may seed a queued follow-up before delivery. Never use a requested
+// session or an unconfirmed fork parent as proof that the tool opened it.
+const runningSession = "CASE WHEN a.state = 'running' AND s.fork_from_assignment_id IS NULL THEN a.execution_session_id END";
+const resumeSession = `CASE WHEN a.state = 'succeeded' THEN s.session_id ELSE ${runningSession} END`;
 // The native session a turn belongs to, as shown by its session tab. Requires dispatchSessionJoins.
 const conversationSessionColumn = `CASE WHEN s.fork_from_assignment_id IS NOT NULL THEN coalesce(s.session_id,
     CASE WHEN a.execution_session_id = f.branch_session_id OR a.state IN (${activeAssignmentStates})
@@ -244,7 +255,7 @@ const imageUploadTtlMs = 24 * 60 * 60 * 1000;
 
 function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, "sessionScope">,
   sessionScope: string | null, resumeAccess?: ResumeAccess) {
-  const access = state === "succeeded" && sessionId && sessionScope ? resumeAccess?.(toolId) : undefined;
+  const access = (state === "succeeded" || state === "running") && sessionId && sessionScope ? resumeAccess?.(toolId) : undefined;
   return Boolean(access && (sessionScope === access.scope || access.previousScopes?.includes(sessionScope)));
 }
 
@@ -313,29 +324,64 @@ export class Store {
     return prior;
   }
 
-  beginAppend(actor: string, requestId: string, target: string, input: object, taskId: string, assignmentId: string): Receipt {
-    return this.command(actor, requestId, target, input, () => {
-      this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, process_feedback)
-        VALUES (?, '{"appendUncertain":true}')
-        ON CONFLICT(assignment_id) DO UPDATE SET
-          process_feedback = json_set(coalesce(assignment_metrics.process_feedback, '{}'), '$.appendUncertain', json('true'))`)
-        .run(assignmentId);
-      return { status: 202, body: { outcome: "pending", taskId, assignmentId } };
+  beginQueuedAppend(actor: string, requestId: string, target: string, queuedAssignmentId: string,
+    taskId: string, runningAssignmentId: string) {
+    let instruction: string | undefined;
+    const receipt = this.command(actor, requestId, target, { runningAssignmentId }, () => {
+      const queued = this.db.prepare(`
+        SELECT a.instruction, (
+          a.file_reference_input IS NOT NULL OR a.source_result_id IS NOT NULL OR a.external_handoff IS NOT NULL
+          OR a.material_text IS NOT NULL OR a.material_source_result_id IS NOT NULL OR s.fork_from_assignment_id IS NOT NULL
+          OR a.revision_of_review_id IS NOT NULL OR NOT (${ordinaryAssignment}) OR (${this.paOriginPredicate("a")})
+          OR EXISTS (SELECT 1 FROM input_images WHERE assignment_id = a.id)
+        ) AS hasExtras
+        FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
+        JOIN assignments running ON running.id = ? AND running.task_id = a.task_id AND running.tool_id = a.tool_id
+          AND running.state = 'running' AND running.execution_session_id = s.requested_session_id
+        JOIN tasks t ON t.id = a.task_id AND t.lifecycle = 'active'
+        WHERE a.id = ? AND a.task_id = ? AND a.state = 'queued'
+      `).get(runningAssignmentId, queuedAssignmentId, taskId) as { instruction: string; hasExtras: number } | undefined;
+      if (!queued) throw new RequestError(409, "该消息已离开队列，或与正在运行的会话不同", "QUEUED_APPEND_TARGET_CHANGED");
+      if (queued.hasExtras || queued.instruction.trimStart().startsWith("/")) {
+        throw new RequestError(400, "立即追加仅支持普通纯文字指令", "QUEUED_APPEND_REQUIRES_TEXT");
+      }
+      // Reserve the queue entry before touching the transport. A lost reply must
+      // never make the same instruction eligible for normal dispatch again.
+      this.db.prepare(`UPDATE assignments SET state = 'interrupted', settlement_kind = 'moved_to_append'
+        WHERE id = ?`).run(queuedAssignmentId);
+      instruction = queued.instruction;
+      return this.appendPending(taskId, runningAssignmentId, queuedAssignmentId);
     });
+    return { receipt, instruction };
+  }
+
+  private appendPending(taskId: string, assignmentId: string, queuedAssignmentId: string): Receipt {
+    this.db.prepare(`INSERT INTO assignment_metrics (assignment_id, process_feedback)
+      VALUES (?, '{"appendUncertain":true}')
+      ON CONFLICT(assignment_id) DO UPDATE SET
+        process_feedback = json_set(coalesce(assignment_metrics.process_feedback, '{}'), '$.appendUncertain', json('true'))`)
+      .run(assignmentId);
+    return { status: 202, body: { outcome: "pending", taskId, assignmentId, queuedAssignmentId } };
   }
 
   finishAppend(actor: string, requestId: string, outcome: AppendOutcome): Receipt {
     return writeTransaction(this.db, () => {
       const prior = this.receipt(actor, requestId);
       if (!prior) throw new Error("未登记补充指令回执");
-      const { assignmentId, taskId } = prior.body;
+      const { assignmentId, taskId, queuedAssignmentId } = prior.body;
       if (prior.status !== 202 || prior.body.outcome !== "pending") return prior;
       if (typeof assignmentId !== "string" || typeof taskId !== "string") throw new Error("补充指令回执缺少派发信息");
-      const receipt = { status: 200, body: { outcome, taskId, assignmentId } };
+      const receipt = { status: 200, body: { ...prior.body, outcome } };
       this.db.prepare("UPDATE command_receipts SET status = ?, body = ? WHERE actor = ? AND request_id = ?")
         .run(receipt.status, JSON.stringify(receipt.body), actor, requestId);
+      // Receipt changes alone do not trigger task revision updates.
+      if (outcome === "unknown") this.advanceTaskRevision(taskId);
       // An insertion confirmation may arrive before we can tell which turn handled it.
       if (outcome === "rejected") {
+        if (typeof queuedAssignmentId === "string") {
+          this.db.prepare(`UPDATE assignments SET state = 'queued', settlement_kind = NULL
+            WHERE id = ? AND state = 'interrupted' AND settlement_kind = 'moved_to_append'`).run(queuedAssignmentId);
+        }
         this.db.prepare(`UPDATE assignment_metrics
           SET process_feedback = nullif(json_remove(process_feedback, '$.appendUncertain'), '{}')
           WHERE assignment_id = ?`).run(assignmentId);
@@ -371,7 +417,7 @@ export class Store {
       LEFT JOIN assignment_contexts c ON c.assignment_id = a.id
       LEFT JOIN results r ON r.assignment_id = a.id
       LEFT JOIN result_memory_projects rp ON rp.result_id = r.id
-      WHERE a.task_id = ? ORDER BY a.rowid`).all(taskId) as unknown as
+      WHERE a.task_id = ? AND ${dispatchHistoryTurn("a.")} ORDER BY a.rowid`).all(taskId) as unknown as
         (Omit<MemoryTask["assignments"][number], "deliveryEvidence" | "projectIdentity"> & {
           deliveryEvidence: string | null; projectIdentity: string | null;
         })[];
@@ -731,7 +777,7 @@ export class Store {
         count(*) FILTER (WHERE a.state = 'interrupted' AND a.cancelled_at IS NULL) AS interrupted,
         count(*) FILTER (WHERE a.cancelled_at IS NOT NULL) AS cancelled
       FROM ${activitySource}
-      WHERE a.tool_id = ? ${condition}
+      WHERE a.tool_id = ? AND ${dispatchHistoryTurn("a.")} ${condition}
     `).get(...params);
     const recent = this.db.prepare(`
       SELECT a.id AS assignmentId, a.task_id AS taskId, a.state, a.error, a.started_at AS startedAt,
@@ -742,7 +788,7 @@ export class Store {
       FROM assignments a JOIN tasks t ON t.id = a.task_id
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       LEFT JOIN assignment_options o ON o.assignment_id = a.id
-      WHERE a.tool_id = ? AND t.lifecycle = 'active' ${condition}
+      WHERE a.tool_id = ? AND t.lifecycle = 'active' AND ${dispatchHistoryTurn("a.")} ${condition}
       ORDER BY a.rowid DESC LIMIT 20
     `).all(...params).map(({ telemetry, sessionOptions, ...row }) => ({
       ...row,
@@ -1009,13 +1055,13 @@ export class Store {
 
   private readTaskBodies(taskId: string, ids: string[], explicit: boolean) {
     const bodies = new Map<string, Partial<FileReferenceInput> & { assignmentId: string; instruction: string; error: string | null;
-      result: Result | null; deliveryEvidence: DeliveryEvidence | null; processFeedback?: ProcessFeedback; externalHandoff?: ExternalHandoff }>();
+      result: Result | null; deliveryEvidence: DeliveryEvidence | null; unknownAppendText?: string; processFeedback?: ProcessFeedback; externalHandoff?: ExternalHandoff }>();
     if (!ids.length) return bodies;
     const sizes = this.db.prepare(`SELECT a.id AS id,
         octet_length(a.instruction) + coalesce(octet_length(a.file_reference_input), 0) + coalesce(octet_length(a.error), 0) +
         coalesce(octet_length(r.text), 0) + coalesce(octet_length(b.boundaries), 0) +
         coalesce(octet_length(m.delivery_evidence), 0) + coalesce(octet_length(m.process_feedback), 0) +
-        coalesce(octet_length(a.external_handoff), 0) AS bytes
+        coalesce(octet_length(a.external_handoff), 0) + coalesce(octet_length(${unknownAppendText}), 0) AS bytes
       FROM assignments a ${assignmentBodyJoins}
       LEFT JOIN assignment_metrics m ON m.assignment_id = a.id
       WHERE a.task_id = ? AND a.id IN (${ids.map(() => "?").join(",")})`)
@@ -1036,10 +1082,11 @@ export class Store {
         continue;
       }
       const { assignmentId, instruction, fileReferenceInput, error, resultId, resultText, resultMessageBoundaries, deliveryEvidence,
-        processFeedbackJson, externalHandoffJson } = read.get(taskId, id) as BodyRow;
+        processFeedbackJson, unknownAppendText, externalHandoffJson } = read.get(taskId, id) as BodyRow;
       const body = { assignmentId, instruction, error, result: assignmentResult(resultId, resultText, resultMessageBoundaries),
         ...parseFileReferenceInput(fileReferenceInput),
         deliveryEvidence: deliveryEvidence === null ? null : JSON.parse(deliveryEvidence) as DeliveryEvidence,
+        ...(unknownAppendText ? { unknownAppendText } : {}),
         ...(processFeedbackJson ? { processFeedback: JSON.parse(processFeedbackJson) as ProcessFeedback } : {}),
         ...(externalHandoffJson ? { externalHandoff: JSON.parse(externalHandoffJson) as ExternalHandoff } : {}) };
       const encodedSize = bytes > remaining ? bytes : Buffer.byteLength(JSON.stringify(body)) + 1;
@@ -1092,7 +1139,7 @@ export class Store {
           a.source_result_id AS sourceResultId, a.source_start AS sourceStart, a.source_end AS sourceEnd,
           a.revision_of_review_id AS revisionOfReviewId, a.revision_quote_kind AS revisionQuoteKind,
           a.revision_quote_start AS revisionQuoteStart, a.revision_quote_end AS revisionQuoteEnd,
-          s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
+          ${runningSession} AS runningSessionId, s.session_id AS sessionId, s.scope AS sessionScope, s.resume_from_assignment_id AS resumeFromAssignmentId,
           CASE WHEN a.state IN (${activeAssignmentStates})
             OR (a.cancelled_at IS NOT NULL AND a.started_at IS NULL AND s.fork_from_assignment_id IS NULL)
             THEN ${dispatchSessionId} END AS targetSessionId,
@@ -1144,10 +1191,10 @@ export class Store {
         LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id = a.id AND a.state = 'needs_check'
         LEFT JOIN assignment_reviews ar ON ar.assignment_id = a.id
         LEFT JOIN assignment_verdicts av ON av.assignment_id = a.id
-        WHERE a.task_id = ? ORDER BY a.rowid
+        WHERE a.task_id = ? AND ${dispatchHistoryTurn("a.")} ORDER BY a.rowid
       `).all(taskId) as (Omit<Assignment, "instruction" | "error"> &
         Partial<Omit<BodyRow, "assignmentId" | "resultId">> & {
-        resultId: string | null; sessionId: string | null; sessionScope: string | null; forkSourceTaskJson: string | null; handoffSourceTaskJson: string | null; revisionSourceTaskJson: string | null;
+        resultId: string | null; runningSessionId: string | null; sessionId: string | null; sessionScope: string | null; forkSourceTaskJson: string | null; handoffSourceTaskJson: string | null; revisionSourceTaskJson: string | null;
         revisionOfReviewId: string | null; revisionQuoteKind: "full" | "source" | null;
         revisionQuoteStart: number | null; revisionQuoteEnd: number | null;
         targetSessionId: string | null; conversationSessionId: string | null;
@@ -1187,10 +1234,10 @@ export class Store {
         taskRevision, version: taskVersionToken(taskId, taskRevision),
         resumeVersion: taskVersionToken(taskId, resumeRevision), ...(compact ? { view: "compact" as const } : {}),
         assignments: assignments.map(({ resultId, resultText, resultMessageBoundaries, conversationSessionId, fileReferenceInput,
-          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson,
+          resumed, sessionTargetUnconfirmed, telemetry, sessionOptions, composerSettings, deliveryEvidence, processFeedbackJson, unknownAppendText: storedAppendText,
           imageName, imageMimeType, imageByteLength, sourceStart, sourceEnd, hasMaterial, hasContext, hasExternalHandoff, externalHandoffJson,
           failureStage, resumeConflict, forkFromAssignmentId, forkDeliveredFromAssignmentId, cursorId, forkCursorId, cursorPosition, forkPointsJson,
-          sessionScope, checkpointUpdatedAt, checkpointStage,
+          runningSessionId, sessionScope, checkpointUpdatedAt, checkpointStage,
           checkpointPromptAttempted, checkpointStopReason, reviewJson, verdictJson,
           revisionOfReviewId, revisionQuoteKind, revisionQuoteStart, revisionQuoteEnd,
           acpVersion, promptSessionId, promptMessageId, promptAcceptedAt, promptRejectedCode, promptRejectedReason,
@@ -1209,6 +1256,7 @@ export class Store {
             ? recovery.attempt.branchSessionId ? "created" as const : !recovery.active ? "unknown" as const : undefined
             : undefined;
           const body = bodies?.get(item.assignmentId);
+          const unknownAppendText = body?.unknownAppendText ?? storedAppendText;
           const processFeedback = body?.processFeedback ?? (processFeedbackJson ? JSON.parse(processFeedbackJson) as ProcessFeedback : undefined);
           const sourceTasks = Object.fromEntries(Object.entries({ fork: forkSourceTaskJson, handoff: handoffSourceTaskJson,
             revision: revisionSourceTaskJson }).flatMap(([kind, json]) => json ? [[kind, JSON.parse(json) as SourceTask]] : []));
@@ -1232,10 +1280,13 @@ export class Store {
             ...(canCursorFork ? { canCursorFork: true } : {}),
             ...(compact ? { turn: index + 1, bodiesLoaded: body !== undefined } : {}),
             ...(body ? { instruction: body.instruction, error: body.error } : {}),
+            ...(unknownAppendText ? { unknownAppendText } : {}),
             ...(body?.instructionParts ? { instructionParts: body.instructionParts, fileReferenceBinding: body.fileReferenceBinding }
               : parseFileReferenceInput(fileReferenceInput)),
             conversationKey: conversationSessionId === null ? null : JSON.stringify([item.toolId, conversationSessionId]),
-            canResume: task.lifecycle === "active" && !reviewJson && canResumeSession(item, sessionScope, resumeAccess),
+            canResume: task.lifecycle === "active" && !reviewJson && item.state === "succeeded" && canResumeSession(item, sessionScope, resumeAccess),
+            ...(runningSessionId && task.lifecycle === "active" && !reviewJson &&
+              canResumeSession({ ...item, sessionId: runningSessionId }, sessionScope, resumeAccess) ? { canQueueResume: true } : {}),
             ...(reviewJson ? { review: JSON.parse(reviewJson) } : {}),
             ...(verdictJson ? { verdict: JSON.parse(verdictJson) } : {}),
             ...(sessionTargetUnconfirmed ? { sessionTargetUnconfirmed: true } : {}),
@@ -1308,10 +1359,10 @@ export class Store {
       .map(row => String(row.toolId));
   }
 
-  hasDeliveredSession(taskId: string, toolId: string) {
+  hasResumeCandidate(taskId: string, toolId: string) {
     return Boolean(this.db.prepare(`
       SELECT 1 FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
-      WHERE a.task_id = ? AND a.tool_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL
+      WHERE a.task_id = ? AND a.tool_id = ? AND ${resumeSession} IS NOT NULL
         AND ${ordinaryAssignment} LIMIT 1
     `).get(taskId, toolId));
   }
@@ -1319,7 +1370,7 @@ export class Store {
   recentResumeMatches(taskId: string, expectedVersion: string, toolId: string, assignmentId: string,
     resumeAccess: ResumeAccess) {
     if (this.resumeVersion(taskId) !== expectedVersion) return false;
-    const sessionFields = "a.state, a.tool_id AS toolId, s.session_id AS sessionId, s.scope AS sessionScope";
+    const sessionFields = `a.state, a.tool_id AS toolId, ${resumeSession} AS sessionId, s.scope AS sessionScope`;
     const source = this.db.prepare(`
       SELECT ${sessionFields} FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
       WHERE a.task_id = ? AND a.id = ? AND ${ordinaryAssignment}
@@ -1329,7 +1380,7 @@ export class Store {
     let latestOrdinal = 0;
     for (const row of this.db.prepare(`
       SELECT ${sessionFields}, a.rowid AS ordinal FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
-      WHERE a.task_id = ? AND a.state = 'succeeded' AND s.session_id IS NOT NULL
+      WHERE a.task_id = ? AND ${resumeSession} IS NOT NULL
         AND ${ordinaryAssignment} ORDER BY a.rowid DESC
     `).iterate(taskId)) {
       const item = row as SessionAssignment & { ordinal: number };
@@ -1709,13 +1760,13 @@ export class Store {
     if (resume?.resumeFromAssignmentId) {
       const scopes = JSON.stringify(allSessionScopes(resume));
       const row = this.db.prepare(`
-        SELECT s.session_id AS sessionId FROM assignments a
+        SELECT ${resumeSession} AS sessionId FROM assignments a
         JOIN assignment_sessions s ON s.assignment_id = a.id
         WHERE a.id = ? AND a.task_id = ? AND a.tool_id = ?
-          AND a.state = 'succeeded' AND s.scope IN (SELECT value FROM json_each(?))
-          AND s.session_id IS NOT NULL AND ${ordinaryAssignment}
+          AND s.scope IN (SELECT value FROM json_each(?))
+          AND ${resumeSession} IS NOT NULL AND ${ordinaryAssignment}
       `).get(resume.resumeFromAssignmentId, taskId, toolId, scopes);
-      if (!row) throw new RequestError(400, "续聊来源必须是本任务同一工具已交付的可恢复会话");
+      if (!row) throw new RequestError(400, "续聊来源必须是本任务同一工具已建立的可恢复会话");
       requestedSessionId = String(row.sessionId);
     }
     let revisionQuoteKind: "full" | "source" | undefined;
@@ -2008,6 +2059,13 @@ export class Store {
         steer_workspace AS steerWorkspace
       FROM assignment_sessions WHERE assignment_id = ?
     `).get(id) as AssignmentSession | undefined;
+  }
+
+  hasDeliveredResumeSession(taskId: string, toolId: string, sessionId: string, scopes: SessionScopes) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM assignments a JOIN assignment_sessions s ON s.assignment_id = a.id
+      WHERE a.task_id = ? AND a.tool_id = ? AND s.session_id = ? AND a.state = 'succeeded'
+        AND s.scope IN (SELECT value FROM json_each(?)) AND ${ordinaryAssignment}
+      LIMIT 1`).get(taskId, toolId, sessionId, JSON.stringify(allSessionScopes(scopes))));
   }
 
   verifyForkHistorySource(projectId: string, taskId: string, assignmentId: string, toolId: string,

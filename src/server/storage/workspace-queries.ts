@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { RequestError } from "../request-error.ts";
-import { activeAssignmentStates } from "../task-history.ts";
+import { activeAssignmentStates, dispatchHistoryTurn } from "../task-history.ts";
 import { dispatchOccupancySessionId, dispatchSessionJoins, indexedExecutionOccupants, indexedSessionOccupants,
   legacyOccupantCondition, occupiedAssignmentStates } from "./dispatch-session-sql.ts";
 
@@ -208,7 +208,7 @@ export class WorkspaceQueries {
         WHERE a.state = 'failed'
           AND t.project_id IN (SELECT value FROM json_each($projects))
           AND a.rowid = (SELECT latest.rowid FROM assignments latest
-            WHERE latest.task_id = a.task_id ORDER BY latest.rowid DESC LIMIT 1)
+            WHERE latest.task_id = a.task_id AND ${dispatchHistoryTurn("latest.")} ORDER BY latest.rowid DESC LIMIT 1)
           AND NOT EXISTS (SELECT 1 FROM occupant o WHERE o.state = 'needs_check' AND o.task_id = a.task_id)
       ), queued AS (
         SELECT rowid AS ordinal, task_id, row_number() OVER (ORDER BY rowid) AS queuePosition,
@@ -276,7 +276,9 @@ export class WorkspaceQueries {
         AND NOT EXISTS (SELECT 1 FROM assignments q WHERE q.task_id = d.task_id AND q.state = 'queued')
         AND NOT EXISTS (SELECT 1 FROM assignments failure WHERE failure.state = 'failed'
           AND t.project_id IN (SELECT value FROM json_each($projects)) AND failure.rowid = (
-            SELECT latest.rowid FROM assignments latest WHERE latest.task_id = d.task_id ORDER BY latest.rowid DESC LIMIT 1
+            SELECT latest.rowid FROM assignments latest
+            WHERE latest.task_id = d.task_id AND ${dispatchHistoryTurn("latest.")}
+            ORDER BY latest.rowid DESC LIMIT 1
           ))
         ${cursor ? "AND (d.delivered_at, d.assignment_order) < ($time, $order)" : ""}
       ORDER BY d.delivered_at DESC, d.assignment_order DESC

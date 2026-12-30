@@ -318,7 +318,7 @@ test("本机中继按目标绑定转发总览分组及游标参数", async t => 
   assert.deepEqual(received, paths);
 });
 
-test("本机中继对默认续聊、分叉、材料与会话预览路由校验目标绑定和派发来源", async t => {
+test("本机中继对派发、立即追加与会话预览路由校验目标绑定和派发来源", async t => {
   const received: { path: string; method: string; key?: string; body: string }[] = [];
   const gateway = await gatewayFixture(t, async (request, response) => {
     const chunks: Buffer[] = [];
@@ -353,11 +353,17 @@ test("本机中继对默认续聊、分叉、材料与会话预览路由校验�
   const recent = { toolId: "one", instruction: "默认续聊", resumeFromAssignmentId: "previous", expectedTaskVersion: "a".repeat(64) };
   assert.equal((await local.request(recentPath, recent, "recent-command", { ...headers, origin: local.host, "X-Windrose-Target-Binding": "old" })).status, 409);
   assert.equal((await local.request(recentPath, recent, "recent-command", { ...headers, origin: local.host })).status, 201);
+  const appendPath = "/w/pc/api/assignments/queued/append";
+  const append = { runningAssignmentId: "running" };
+  assert.equal((await local.request(appendPath, append, "append-command", { ...headers, origin: local.host, "X-Windrose-Target-Binding": "old" })).status, 409);
+  assert.equal((await local.request(appendPath, append, "append-command", headers)).status, 403);
+  assert.equal((await local.request(appendPath, append, "append-command", { ...headers, origin: local.host })).status, 201);
   assert.deepEqual(received, [
     ...readPaths.map(path => ({ path, method: "GET", key: undefined, body: "" })),
     { path, method: "POST", key: "material-command", body: JSON.stringify(input) },
     { path: forkPath, method: "POST", key: "fork-command", body: JSON.stringify(fork) },
     { path: recentPath, method: "POST", key: "recent-command", body: JSON.stringify(recent) },
+    { path: appendPath, method: "POST", key: "append-command", body: JSON.stringify(append) },
   ]);
 });
 

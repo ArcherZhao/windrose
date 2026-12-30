@@ -113,6 +113,9 @@ export function initializeSchema(db: DatabaseSync) {
       actor TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
       status INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (actor, request_id)
     );
+    CREATE INDEX IF NOT EXISTS unknown_queued_appends
+      ON command_receipts(CAST(json_extract(body, '$.assignmentId') AS TEXT))
+      WHERE json_extract(body, '$.outcome') = 'unknown' AND json_extract(body, '$.queuedAssignmentId') IS NOT NULL;
     CREATE TABLE IF NOT EXISTS assignment_sessions (
       assignment_id TEXT PRIMARY KEY REFERENCES assignments(id),
       scope TEXT NOT NULL,

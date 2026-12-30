@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/main.ts";
 import { input } from "./helpers.ts";
+import { appendQueuedMessage } from "./queued-append-helpers.ts";
 import type { SubagentSnapshot, ToolOptions } from "../../src/tools/adapter.ts";
 
 // Delay one real HTTP request until the other tab has crossed the turn boundary.
@@ -44,6 +45,7 @@ for (const first of ["append", "notify"]) {
           opts.onProtocol?.(2);
           opts.onSession?.("parent");
           opts.onReady?.();
+          if (opts.resume) return { text: "正常处理下一轮", sessionId: "parent" };
           opts.onSubagents?.([child]);
           opts.onSubagentHandle?.({
             async cancel() {
@@ -91,9 +93,11 @@ for (const first of ["append", "notify"]) {
       const notify = card.getByRole("button", { name: "通知父会话", exact: true });
       await expect(notify).toBeEnabled();
       await input(a).fill("用户补充");
-      const append = a.getByRole("button", { name: "发送补充" });
+      await expect(a.getByRole("button", { name: "发送消息", exact: true })).toBeEnabled();
+      await input(a).press("Enter");
+      const append = appendQueuedMessage(a);
       const late = first === "append" ? b : a;
-      const path = first === "append" ? "**/notify-parent" : "**/steer";
+      const path = first === "append" ? "**/notify-parent" : "**/append";
       await late.route(path, async (route) => {
         routed.resolve();
         await send.promise;
@@ -113,7 +117,7 @@ for (const first of ["append", "notify"]) {
         .poll(async () =>
           (await (await request.get(origin + "/api/tasks/" + taskId)).json()).assignments.map((row) => row.state),
         )
-        .toEqual(["succeeded"]);
+        .toEqual(first === "append" ? ["succeeded"] : ["succeeded", "succeeded"]);
       expect(calls).toEqual([first]);
     } finally {
       send.resolve();

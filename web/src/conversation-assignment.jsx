@@ -1,5 +1,6 @@
 import { formatExternalHandoffPrompt } from "../../src/handoff.ts";
-import React, { useContext, useLayoutEffect, useRef, useState } from "react";
+import React, { useContext, useRef, useState } from "react";
+import { useInstructionFold } from "./use-instruction-fold.js";
 import ArrowRight from "lucide-react/icons/arrow-right";
 import Copy from "lucide-react/icons/copy";
 import Forward from "lucide-react/icons/forward";
@@ -21,9 +22,8 @@ import { AssignmentMoreMenu } from "./handoff-preview.jsx";
 import { ManualReview, ReviewHeader, ReviewVerdictControls } from "./review-controls.jsx";
 import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
-import { CancelQueued, StatusBadge, stopPath } from "./task-controls.jsx";
+import { StatusBadge, stopPath } from "./task-controls.jsx";
 import { canRecoverAssignment, liveStates } from "./task-status.js";
-import { queuedSessionBlocker } from "./workspace-overview.js";
 import { UsageSummary } from "./tool-center.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 import { SessionTag } from "./session-menu.jsx";
@@ -120,22 +120,8 @@ function ForkMenu({ points, busy, unavailable, onForkPoint, onRefresh }) {
 
 // Long instructions start folded; a search match inside opens them so the highlight stays visible.
 function CollapsibleInstruction({ text, query }) {
-  const bubble = useRef(null);
-  const [overflowing, setOverflowing] = useState(false);
-  const [expanded, setExpanded] = useState(false);
   const matched = matchIndex(text, query) >= 0;
-  const open = expanded || matched;
-  useLayoutEffect(() => {
-    const element = bubble.current;
-    if (!element) return;
-    const measure = () => setOverflowing(element.scrollHeight > element.clientHeight + 1);
-    measure();
-    if (open || typeof ResizeObserver !== "function") return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, [text, open]);
-  const foldable = open ? expanded : overflowing;
+  const { bubble, overflowing, expanded, setExpanded, open, foldable } = useInstructionFold(text, matched);
   return <>
     <Bubble ref={bubble} align="end" variant="muted" className="instruction"
       data-folded={open ? undefined : ""} data-overflowing={!open && overflowing ? "" : undefined}>
@@ -147,7 +133,7 @@ function CollapsibleInstruction({ text, query }) {
 }
 
 export function Assignment({ item, label, session, source, resumeSource, forkSource, onForkPoint, onRefreshForkPoints, onExternalHandoff, onOpenExternalSource, onSelect, onResume, selectionFor, busy, onCopyText, onRestoreFailed, bodyRead,
-  feedbackStore, taskId, onCancel, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
+  feedbackStore, taskId, onStop, onConfirmStopped, onReleaseLingering, cancellingPath, cancelDisabled, dispatchUnavailable,
   query, onOpenEvidence, onOpenDocument, evidenceOpen, materialSourceLabel, approvalConnection, approvalsAvailable, localUnlock, requestedApproval, onApprovalUpdate, onApprovalReady,
   reviewEnabled, reviewDefaults, reviewTools, reviewPreference, reviewProjectId, reviewIsAssistant, workstationUuid, reviewSource, reviewSubmit, reviseFromReview, reviewReasonDrafts,
   accountAlert, toolAuthAction, collaboration, onNavigate, onLoadSource, observeSource, expandedBranches, draftReviewId, pendingReviewIds, selectableWorkstations,
@@ -156,7 +142,6 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
   const requestedOptions = Object.entries(item.sessionOptions ?? {}).map(([key, value]) =>
     `${extraOptionLabels[key] ?? key} ${value}`);
   const executionActive = liveStates.has(item.state);
-  const queueBlocker = queuedSessionBlocker(item);
   const showLive = !item.result && executionActive;
   const result = typeof item.result?.text === "string" ? item.result : undefined;
   const statusBadge = <StatusBadge state={item.cancelledAt ? "cancelled" : item.state} />;
@@ -340,6 +325,7 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
           <summary>审稿原文</summary>{messages}
         </details> : messages}
         <DispatchSteer store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
+          unknownAppendText={item.unknownAppendText} onCopyText={onCopyText}
           settled={!executionActive} api={api} onUpdate={onApprovalUpdate} />
         <FollowupWork store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId} running={executionActive}
           history={item.processFeedback?.subagents} background={item.processFeedback?.background} api={api}
@@ -400,13 +386,6 @@ export function Assignment({ item, label, session, source, resumeSource, forkSou
         {["background_retained", "legacy_unverified"].includes(item.settlementKind) &&
           <p className="muted">会话已释放，后台进程是否结束仍未核实。</p>}
         {item.cancelledAt && <p className="muted assignment-options">未执行</p>}
-        {item.state === "queued" && <MessageFooter className="actions px-0">
-          <span className="muted assignment-options">{queueBlocker?.reason ?? "等待调度"}。</span>
-          {queueBlocker && <a href={queueBlocker.taskId === taskId ? `#${queueBlocker.anchor}`
-            : workstation.taskLink(queueBlocker.taskId, queueBlocker.anchor)}>{queueBlocker.action}</a>}
-          <CancelQueued assignmentId={item.assignmentId} taskId={taskId}
-            onCancel={onCancel} cancellingPath={cancellingPath} disabled={cancelDisabled} />
-        </MessageFooter>}
         {executionActive && onStop && <MessageFooter className="actions px-0">
           <StopExecution store={feedbackStore} taskId={taskId} assignmentId={item.assignmentId}
             disabled={cancelDisabled} submitting={cancellingPath === stopPath(item.assignmentId)}

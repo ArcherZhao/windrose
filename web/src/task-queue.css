@@ -1,0 +1,77 @@
+/* Let the queue yield space to the form when the task header wraps. */
+.composer-dock:has(.task-queue),
+.composer:has(> .task-queue) {
+  display: flex;
+  flex-direction: column;
+}
+.composer:has(> .task-queue) > .dispatch-form { flex: none; }
+.task-queue {
+  min-height: 48px;
+  overflow-y: auto;
+  container-type: inline-size;
+  max-height: min(calc(var(--workspace-height, 100dvh) * .32), 212px);
+  margin: 0 8px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--panel);
+  font-size: var(--font-md);
+}
+.task-queue h2 {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: var(--font-sm);
+  font-weight: 600;
+}
+.task-queue h2 span { color: var(--muted); }
+.task-queue ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.task-queue-item, .task-queue-receipt {
+  padding: 6px 10px;
+  min-height: 56px;
+  border-top: 1px solid var(--line);
+}
+.task-queue-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+}
+.task-queue-receipt:first-child { border-top: 0; }
+/* Keep the text width stable when the overflow toggle appears. */
+@container (max-width: 420px) {
+  .task-queue-item:has(.task-queue-append) { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 260px) {
+  .task-queue-item { grid-template-columns: minmax(0, 1fr); }
+}
+.task-queue-meta, .task-queue-actions { display: flex; flex-wrap: wrap; gap: 2px 8px; }
+.task-queue-meta { align-items: center; color: var(--muted); font-size: var(--font-sm); overflow-wrap: anywhere; }
+.task-queue-instruction {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.task-queue-instruction[data-folded] {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.task-queue strong { font-weight: 600; }
+.task-queue-append-reason {
+  flex-basis: 100%;
+  order: 1;
+  color: var(--muted);
+  font-size: var(--font-sm);
+}
+.task-queue-actions .quiet { min-height: 32px; padding: 4px 8px; font-size: var(--font-sm); }
+@media (pointer: coarse), (max-width: 760px) {
+  .task-queue-meta a, .task-queue-actions .quiet {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--touch-target);
+    min-width: var(--touch-target);
+  }
+}

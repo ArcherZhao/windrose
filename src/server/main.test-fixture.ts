@@ -82,6 +82,16 @@ export function requests(host: string) {
     } : { headers });
 }
 
+/** Queue a message against a live turn through the same endpoint used by the workbench. */
+export async function enqueueAppend(request: (path: string, input: object, key: string) => Promise<Response>,
+  { taskId, assignmentId }: { taskId: string; assignmentId: string }, instruction: string, toolId = "one") {
+  const queued = await request(`/api/tasks/${taskId}/assignments`,
+    { toolId, instruction, resumeFromAssignmentId: assignmentId }, randomUUID());
+  assert.equal(queued.status, 201, await queued.clone().text());
+  const queuedAssignmentId = (await queued.json()).assignmentId as string;
+  return { url: `/api/assignments/${queuedAssignmentId}/append`, input: { runningAssignmentId: assignmentId }, queuedAssignmentId };
+}
+
 export function remoteRequests(port: number, cert: Buffer, servername = tlsTestName, timeoutMs = 4000) {
   return (path: string, input?: object, key?: string, headers: Record<string, string> = {}) => {
     const body = input && JSON.stringify(input);

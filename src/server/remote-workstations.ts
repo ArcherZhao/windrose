@@ -57,7 +57,7 @@ const workspaceRoutes = {
     "/api/sessions/read", "/api/sessions/read/close",
     "/api/assignments/:id/subagents/:childKey/cancel", boundWorkstationPath("/api/assignments/:id/subagents/:childKey/cancel"),
     "/api/assignments/:id/subagents/:childKey/notify-parent", boundWorkstationPath("/api/assignments/:id/subagents/:childKey/notify-parent"),
-    "/api/assignments/:id/steer", boundWorkstationPath("/api/assignments/:id/steer"),
+    "/api/assignments/:id/append", boundWorkstationPath("/api/assignments/:id/append"),
     "/api/assignments/:id/elicitations/:requestId", boundWorkstationPath("/api/assignments/:id/elicitations/:requestId"),
     approvalSubscriptionPath, "/api/push/subscriptions/revoke", "/api/project-management/projects",
     "/api/project-management/projects/:id", "/api/project-management/discover", contextPreviewPath, ...memoryMutationPaths, ...paMutationPaths],

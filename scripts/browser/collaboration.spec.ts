@@ -1,3 +1,4 @@
+import { appendQueuedMessage, queuedMessageFor } from "./queued-append-helpers.ts";
 import { randomUUID } from "node:crypto";
 import { expect } from "@playwright/test";
 import { test } from "./fixtures.ts";
@@ -254,6 +255,7 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   }));
   const third = branches[2];
   Object.assign(third,{state:"running",result:null,finishedAt:null});
+  const queued = queuedMessageFor(third, "核对第三分支结果", 5);
   let steerPosts = 0;
   const startedAt = new Date().toISOString();
   await mockTaskEvents(page, taskId, () => ({
@@ -265,10 +267,10 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
       serverTime: new Date().toISOString(), truncated: false, canSteer: true, parts: [],
     }],
   }));
-  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [source, ...branches] } }));
-  await page.route(`**/api/assignments/${third.assignmentId}/steer`,route=>{
+  await page.route(url + "?**", route => route.fulfill({ json: { ...detail, assignments: [source, ...branches, ...(steerPosts ? [] : [queued])] } }));
+  await page.route(`**/api/assignments/${queued.assignmentId}/append`,route=>{
     steerPosts++;
-    return route.fulfill({status:200,json:{outcome:"unknown",taskId,assignmentId:third.assignmentId}});
+    return route.fulfill({status:200,json:{outcome:"unknown",taskId,assignmentId:third.assignmentId,queuedAssignmentId:queued.assignmentId}});
   });
   await page.setViewportSize({width:1440,height:900});
   await page.goto(`${origin}/?task=${taskId}#assignment-${source.assignmentId}`);
@@ -277,8 +279,7 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await expect(cards).toHaveCount(2);
   await node.click();
   const card=page.locator(`#assignment-${third.assignmentId}`);
-  await input(page).fill("核对第三分支结果");
-  await page.getByRole("button",{name:"发送补充"}).click();
+  await appendQueuedMessage(page, queued.assignmentId).click();
   await expect(card).toContainText("补充结果未知");
   expect(steerPosts).toBe(1);
   await page.goBack();
@@ -289,7 +290,7 @@ test("隐藏接手分支的纠偏结果待核对时自动展示，并能从图�
   await expect(node).toContainText("1 项待核对");
   await branch.click();
   await expect(card).toContainText("补充结果未知");
-  await expect(page.getByRole("button",{name:"发送补充"})).toBeDisabled();
+  await expect(appendQueuedMessage(page, queued.assignmentId)).toHaveCount(0);
   expect(steerPosts).toBe(1);
 });
 

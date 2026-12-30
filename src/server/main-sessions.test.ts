@@ -12,7 +12,7 @@ import { createApp, loadConfig } from "./main.ts";
 import { Store } from "./store.ts";
 import { ToolAbortError, UnconfirmedExitError, type ToolOptions } from "../tools/adapter.ts";
 import { ToolFailure } from "../tools/tool-failure.ts";
-import { eventSnapshot, fixture, gatewayFixture, gatewayJson, launch, openTaskEventStream, readState, readWorkspaceBinding, relayWorkspace, remoteEventSnapshot, remoteRequests, reservePort, setRecoveredExecutionFixture, tlsFixture, tools } from "./main.test-fixture.ts";
+import { enqueueAppend, eventSnapshot, fixture, gatewayFixture, gatewayJson, launch, openTaskEventStream, readState, readWorkspaceBinding, relayWorkspace, remoteEventSnapshot, remoteRequests, reservePort, setRecoveredExecutionFixture, tlsFixture, tools } from "./main.test-fixture.ts";
 
 test("手动独立审稿受理，审稿执行时原会话仍可续聊，冻结证据和裁决可回读", async t => {
   const config = await fixture(t);
@@ -824,22 +824,27 @@ for (const outcome of ["accepted", "unknown", "rejected"] as const) {
       projectId: "test", toolId: "one", instruction: "主任务",
     }, "create")).json();
     await ready.promise;
-    const url = `/api/assignments/${assignmentId}/steer`;
-    // As long as a dispatch may be, since both come from the same input.
-    const data = { instruction: "只执行一次".padEnd(64_000, "长") };
-    const post = () => service.request(url, data, "b");
-    assert.equal((await service.request(url, { instruction: "/compact" }, "cmd")).status, 400);
-    assert.equal((await service.request(url, { instruction: "长".repeat(64_001) }, "long")).status, 400);
+    const task = { taskId, assignmentId };
+    const instruction = "只执行一次".padEnd(64_000, "长");
+    const { url, input, queuedAssignmentId } = await enqueueAppend(service.request, task, instruction);
+    const post = () => service.request(url, input, "b");
+    const command = await enqueueAppend(service.request, task, "/compact");
+    assert.equal((await service.request(command.url, command.input, "cmd")).status, 400);
+    assert.equal((await service.request(`/api/assignments/${command.queuedAssignmentId}/cancel`, {}, "cancel-command")).status, 200);
+    assert.equal((await service.request(`/api/tasks/${taskId}/assignments`, {
+      toolId: "one", instruction: "长".repeat(64_001), resumeFromAssignmentId: assignmentId,
+    }, "long")).status, 400);
     const first = await post();
     assert.equal(first.status, 202);
-    assert.deepEqual(await first.json(), { taskId, assignmentId, outcome: "pending" });
+    assert.deepEqual(await first.json(), { taskId, assignmentId, queuedAssignmentId, outcome: "pending" });
     assert.equal((await post()).status, 202);
-    assert.equal((await service.request(url, {instruction: "冲突"}, "b")).status, 409);
-    assert.equal((await service.request(url, data, "c")).status, 409);
+    assert.equal((await service.request(url, { runningAssignmentId: randomUUID() }, "b")).status, 409);
+    assert.equal((await service.request(url, input, "c")).status, 409);
     gate.resolve();
-    const expected = { taskId, assignmentId, outcome };
+    const expected = { taskId, assignmentId, queuedAssignmentId, outcome };
     assert.deepEqual(await (await service.request("/api/commands/b")).json(), expected);
-    if (outcome === "unknown") assert.equal((await service.request(url, data, "d")).status, 409);
+    if (outcome === "unknown") assert.equal((await service.request(url, input, "d")).status, 409);
+    if (outcome === "rejected") assert.equal((await service.request(`/api/assignments/${queuedAssignmentId}/cancel`, {}, "cancel-rejected")).status, 200);
     finish.resolve();
     const final = await readState(service, taskId, 0, "succeeded");
     assert.equal(final.processFeedback?.appendUncertain, outcome === "unknown" ? true : undefined);
@@ -847,11 +852,11 @@ for (const outcome of ["accepted", "unknown", "rejected"] as const) {
     if (outcome === "rejected") assert.ok(!final.processFeedback);
     if (outcome === "accepted") {
       const { parts } = await (await service.request(`/api/tasks/${taskId}/assignments/${assignmentId}/process-parts`)).json();
-      assert.deepEqual(parts.filter(p => p.type === "data-steer").map(p => p.data.text), [data.instruction.slice(0, 2000)]);
+      assert.deepEqual(parts.filter(p => p.type === "data-steer").map(p => p.data.text), [instruction.slice(0, 2000)]);
     }
     assert.deepEqual(await (await post()).json(), expected);
     assert.equal(calls, 1);
-    assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.length, 1);
+    assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.filter(item => !item.cancelledAt).length, 1);
   });
 }
 
@@ -901,6 +906,7 @@ test("停止不提前结算已写出的补充，迟到确认只写入原派发",
   const gate = Promise.withResolvers<void>();
   const service = await launch(config, { execute: async (_, opts) => {
     opts.onProtocol?.(2);
+    opts.onSession?.("native");
     opts.onReady?.();
     opts.onTurnHandle?.({
       sessionId: "native", steeringSupported: false,
@@ -923,15 +929,18 @@ test("停止不提前结算已写出的补充，迟到确认只写入原派发",
   }, "create")).json();
   await ready.promise;
   const url = `/api/assignments/${assignmentId}`;
-  assert.equal((await service.request(url + "/steer", { instruction: "补充" }, "append")).status, 202);
+  const first = await enqueueAppend(service.request, { taskId, assignmentId }, "补充");
+  const next = await enqueueAppend(service.request, { taskId, assignmentId }, "新补充");
+  assert.equal((await service.request(first.url, first.input, "append")).status, 202);
   assert.equal((await service.request(url + "/stop", {}, "stop")).status, 202);
   await stopped.promise;
   assert.equal((await (await service.request("/api/commands/append")).json()).outcome, "pending");
-  assert.equal((await service.request(url + "/steer", { instruction: "新补充" }, "second")).status, 409);
+  assert.equal((await service.request(next.url, next.input, "second")).status, 409);
+  assert.equal((await service.request(`/api/assignments/${next.queuedAssignmentId}/cancel`, {}, "cancel-next")).status, 200);
   gate.resolve();
   await readState(service, taskId, 0, "interrupted");
   assert.equal((await (await service.request("/api/commands/append")).json()).outcome, "accepted");
-  assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.length, 1);
+  assert.equal((await (await service.request("/api/tasks/" + taskId)).json()).assignments.filter(item => !item.cancelledAt).length, 1);
 });
 
 test("Phase 2：审批绑定具体 optionId 拦截越权选项，且表单 elicitation 校验并回传内容", async t => {

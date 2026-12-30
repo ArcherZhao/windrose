@@ -1,7 +1,7 @@
 import { readBodyBatch } from "./task-body-batch.js";
 
 const bodyFields = ["instruction", "instructionParts", "fileReferenceBinding", "error", "result",
-  "deliveryEvidence", "processFeedback", "externalHandoff"];
+  "deliveryEvidence", "processFeedback", "unknownAppendText", "externalHandoff"];
 
 // Compact indexes own routing identities. The reader owns only per-dispatch body snapshots
 // and the requests that supply them. A consumer may leave a batch while other consumers keep it alive.

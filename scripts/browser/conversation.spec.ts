@@ -1,3 +1,4 @@
+import { appendQueuedMessage, queuedMessageFor } from "./queued-append-helpers.ts";
 import { randomUUID } from "node:crypto";
 import { expect, type APIRequestContext, type Locator, type Page } from "@playwright/test";
 import { activityAfterTextPrompt, activityAfterTruncationPrompt, activityOnlyPrompt, betweenRepliesPrompt, failedLongReplyPrompt, interleavedLongReplyPrompt, interleavedMarkdownPrompt, longReplyPrompt, longReplyText, markdownImageUrl, markdownReplyPrompt, markdownResult,
@@ -1219,13 +1220,19 @@ for (const replyAfterEnd of [true, false]) {
     const detail = await (await request.get(`${origin}/api/tasks/${taskId}`)).json();
     const assignmentId = detail.assignments[0].assignmentId;
 
+    const first = detail.assignments[0];
+    const session = { targetSessionId: first.sessionId, conversationKey: JSON.stringify([first.toolId, first.sessionId]) };
+    const queued = queuedMessageFor({ ...first, ...session }, "改成只修改接口层", 2);
+
     let running = true;
+    let unknown = false;
+    const version = () => (running ? "v-running" : "v-done") + (unknown ? "-unknown" : "");
     const startedAt = new Date().toISOString();
     const steerGate = Promise.withResolvers<void>();
     const steerReceived = Promise.withResolvers<void>();
     let steerRequests = 0;
     const liveSnapshot = () => ({
-      version: "v-running",
+      version: version(),
       resumeRevision: detail.resumeRevision,
       active: true,
       liveAssignments: [{
@@ -1241,36 +1248,39 @@ for (const replyAfterEnd of [true, false]) {
       }],
     });
     const doneSnapshot = () => ({
-      version: "v-done",
+      version: version(),
       resumeRevision: detail.resumeRevision,
       active: false,
       liveAssignments: [],
     });
     const events = await mockTaskEvents(page, taskId, () => running ? liveSnapshot() : doneSnapshot());
-    await page.route(url => isBoundRequest(url, `/api/assignments/${assignmentId}/steer`) || url.pathname === `/api/assignments/${assignmentId}/steer`, async route => {
+    await page.route(url => isBoundRequest(url, `/api/assignments/${queued.assignmentId}/append`) || url.pathname === `/api/assignments/${queued.assignmentId}/append`, async route => {
       steerRequests++;
       steerReceived.resolve();
       await steerGate.promise;
+      unknown = true;
       await route.fulfill({
         status: 200,
-        json: { outcome: "unknown", taskId, assignmentId },
+        json: { outcome: "unknown", taskId, assignmentId, queuedAssignmentId: queued.assignmentId },
       });
     });
 
     await page.route(url => isBoundRequest(url, `/api/tasks/${taskId}`) || url.pathname === `/api/tasks/${taskId}`, async route => {
+      const turn = unknown ? { ...first, unknownAppendText: queued.instruction } : first;
       const body = running ? {
         ...detail,
-        version: "v-running",
-        assignments: [{ ...detail.assignments[0], state: "running", result: null }, ...detail.assignments.slice(1)],
-      } : { ...detail, version: "v-done" };
+        version: version(),
+        assignments: [{ ...turn, ...session, state: "running", result: null }, ...detail.assignments.slice(1), ...(steerRequests ? [] : [queued])],
+      } : { ...detail, version: version(), assignments: [
+        turn, ...detail.assignments.slice(1),
+      ] };
       await route.fulfill({ json: body });
     });
 
     await page.goto(`${origin}/?task=${taskId}`);
     const turn = page.locator(`#assignment-${assignmentId}`);
-    const steer = page.getByRole("button", { name: "发送补充" });
+    const steer = appendQueuedMessage(page, queued.assignmentId);
     await expect(steer).toBeVisible();
-    await input(page).fill("改成只修改接口层");
     await steer.click();
     await steerReceived.promise;
     const reminder = page.getByLabel("待审批提醒");
@@ -1294,7 +1304,10 @@ for (const replyAfterEnd of [true, false]) {
     await expect(result).toContainText("改成只修改接口层");
     await expect(reminder).toContainText("1 项待核对");
     await result.getByRole("button", { name: "结束本次核对" }).click();
-    await expect(result).toHaveCount(0);
+    await expect(result.getByRole("status")).toHaveText("这条追加的结果未确认，已保留原文。");
+    await expect(result.getByRole("alert")).toHaveCount(0);
+    await expect(result).toContainText(queued.instruction);
+    await expect(result.getByRole("button", { name: "复制追加原文" })).toBeVisible();
     await expect(reminder).toHaveCount(0);
     expect(steerRequests).toBe(1);
     await page.unrouteAll({ behavior: "ignoreErrors" });

@@ -98,7 +98,8 @@ export type LiveDispatch = {
   appendUncertain?: true;
   // Set once this turn has accepted supplements, so a pause is told apart from a tool that never does.
   appendSupported?: true;
-  submitAppend?: (actor: string, requestId: string, target: string, instruction: string) => ReturnType<Store["beginAppend"]>;
+  submitAppend?: (actor: string, requestId: string, target: string, queuedAssignmentId: string) =>
+    ReturnType<Store["beginQueuedAppend"]>["receipt"];
   approvals?: Map<string, Interaction<ReturnType<typeof createDispatchApproval>>>;
   elicitations?: Map<string, Interaction<ReturnType<typeof createDispatchElicitation>>>;
   subagents?: SubagentSnapshot[];
@@ -903,7 +904,7 @@ export function createDispatchRuntime({
       reportChildren();
       if (current.parentDelivered) void queueFeedbackWrite();
     }
-    current.submitAppend = (actor, requestId, target, instruction) => {
+    current.submitAppend = (actor, requestId, target, queuedAssignmentId) => {
       const handle = current.turnHandle;
       if (!accepting || !canAppend(current) || !handle?.append || !current.workspace) {
         throw new RequestError(409, "当前轮次暂不接受补充指令", "STEERING_UNSUPPORTED");
@@ -911,7 +912,9 @@ export function createDispatchRuntime({
       try { current.workspace.check(); }
       catch { throw new RequestError(409, "项目目录已变更，未发送补充指令", "STEER_FAILED"); }
       const key = createHash("sha256").update(JSON.stringify([actor, assignmentId, requestId])).digest("hex");
-      const receipt = store.beginAppend(actor, requestId, target, { instruction }, current.taskId, assignmentId);
+      const { receipt, instruction } = store.beginQueuedAppend(actor, requestId, target, queuedAssignmentId,
+        current.taskId, assignmentId);
+      if (instruction === undefined) return receipt;
       const entry: NonNullable<typeof append> = { key };
       append = entry;
       current.appendUncertain = true;
@@ -1117,7 +1120,8 @@ export function createDispatchRuntime({
       if (requestedSessionId && !fork) markLiveSession(requestedSessionId);
       const resume = session && requestedSessionId ? {
         sessionId: requestedSessionId,
-        previouslyDelivered: Boolean(forkRoot ? session.forkDeliveredFromAssignmentId : session.resumeFromAssignmentId) &&
+        previouslyDelivered: Boolean(forkRoot ? session.forkDeliveredFromAssignmentId
+          : session.resumeFromAssignmentId && store.hasDeliveredResumeSession(task.taskId, tool.id, requestedSessionId, scopes)) &&
           !attempt?.branchSessionId,
         requireListed: Boolean(forkRoot) || !session.resumeFromAssignmentId ||
           !store.hasLocallyStartedSession(task.taskId, tool.id, requestedSessionId,
