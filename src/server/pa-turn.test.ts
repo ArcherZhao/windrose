@@ -241,8 +241,7 @@ test("B01 后台报告失败后仅总结一次，绑定总结准备补测无需�
   linked = confirmed.linked;
   const scope = sessionScopes(f.pa.host.projects.requireActive("p"), f.pa.host.requireTool("codex")).scope;
   f.pa.run("UPDATE assignments SET state='running' WHERE id=?", linked.assignmentId);
-  f.store.succeed(linked.assignmentId, "已启动测试", { id: "pa-session", scope }, undefined, undefined,
-    undefined, undefined, undefined, true, undefined, undefined, undefined, undefined, undefined, true);
+  f.store.succeed(linked.assignmentId, "已启动测试", { id: "pa-session", scope }, { keepActive: true });
   writeTransaction(f.pa.db, () => scanSettled(f.pa));
   assert.equal(f.claim(), undefined);
   f.store.finishDeliveredExecution(linked.assignmentId, {
@@ -1194,8 +1193,7 @@ test("V2.5 首答后正常结算仍可确认，实质报告及异常变化阻止
       });
       ({ linked } = await confirmedFixture(f));
       f.pa.run("UPDATE assignments SET state='running' WHERE id=?", linked.assignmentId);
-      f.store.succeed(linked.assignmentId, "首次测试通过", { id: "root", scope: "x" }, undefined, undefined,
-        undefined, undefined, undefined, true, undefined, undefined, undefined, undefined, undefined, true);
+      f.store.succeed(linked.assignmentId, "首次测试通过", { id: "root", scope: "x" }, { keepActive: true });
       const m = f.pa.get("SELECT * FROM pa_mandates")!;
       f.submit("bound", { mandateId: m.id, revision: m.revision });
       await f.run();

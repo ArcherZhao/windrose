@@ -271,6 +271,32 @@ function taskVersionToken(taskId: string, revision: number) {
   return createHash("sha256").update(JSON.stringify([taskId, revision])).digest("hex");
 }
 
+type SettlementDetails = {
+  telemetry?: ToolTelemetry;
+  /** Null records that the project could not be verified. */
+  projectIdentity?: ProjectIdentity | null;
+  review?: ReviewCompletion;
+  processFeedback?: ProcessFeedback;
+};
+type DeliveryDetails = SettlementDetails & {
+  deliveryEvidence?: DeliveryEvidence;
+  messageBoundaries?: MessageBoundary[];
+  diffCandidates?: DiffCandidates;
+  recordDeliveryProject?: boolean;
+  lingeringProcesses?: readonly ManagedProcess[];
+  cursor?: SessionCursorUpdate;
+  forkPoints?: readonly SessionForkPoint[];
+  keepActive?: boolean;
+};
+type FailureDetails = SettlementDetails & {
+  failureStage?: ToolFailureStage;
+  completedState?: "failed" | "interrupted";
+  resumeConflict?: boolean;
+  resultUnknown?: boolean;
+  descendantIdentities?: readonly ManagedProcess[];
+  timedOut?: boolean;
+};
+
 export class Store {
   private readonly db: DatabaseSync;
   private readonly insertImageBlob: StatementSync;
@@ -2654,10 +2680,10 @@ export class Store {
         failureStage ?? null, resumeConflict ? 1 : 0, feedbackJson, partsJson);
   }
 
-  succeed(id: string, text: string, session?: { id: string; scope: string }, telemetry?: ToolTelemetry,
-    deliveryEvidence?: DeliveryEvidence, messageBoundaries?: MessageBoundary[], diffCandidates?: DiffCandidates,
-    projectIdentity?: ProjectIdentity | null, recordDeliveryProject = true, review?: ReviewCompletion, processFeedback?: ProcessFeedback,
-    lingeringProcesses?: readonly ManagedProcess[], cursor?: SessionCursorUpdate, forkPoints?: readonly SessionForkPoint[], keepActive = false) {
+  succeed(id: string, text: string, session?: { id: string; scope: string }, {
+    telemetry, deliveryEvidence, messageBoundaries, diffCandidates, projectIdentity, recordDeliveryProject = true,
+    review, processFeedback, lingeringProcesses, cursor, forkPoints, keepActive = false,
+  }: DeliveryDetails = {}) {
     return writeTransaction(this.db, () => {
       // Delivery has its own boundary; duplicate delivery callbacks cannot release the execution.
       if (this.hasDeliveredResult(id)) return;
@@ -2749,10 +2775,10 @@ export class Store {
     this.releaseImage(id);
   }
 
-  fail(id: string, error: string, unconfirmed: boolean, telemetry?: ToolTelemetry, failureStage?: ToolFailureStage,
-    completedState: "failed" | "interrupted" = "failed", resumeConflict = false, projectIdentity?: ProjectIdentity | null,
-    review?: ReviewCompletion, processFeedback?: ProcessFeedback, resultUnknown = false, descendantIdentities?: readonly ManagedProcess[],
-    timedOut = false) {
+  fail(id: string, error: string, unconfirmed: boolean, {
+    telemetry, failureStage, completedState = "failed", resumeConflict = false, projectIdentity,
+    review, processFeedback, resultUnknown = false, descendantIdentities, timedOut = false,
+  }: FailureDetails = {}) {
     writeTransaction(this.db, () => {
       // The adapter's own write may have failed. Recovery only keeps stopping with a saved intent.
       if (unconfirmed && timedOut) this.recordTimeoutStop(id);

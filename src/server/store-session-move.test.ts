@@ -179,7 +179,7 @@ test("合并任务移走无会话的失败派发，清空并归档来源任务�
   initializePa(db);
   const s = twoSessions(store);
   const failed = store.enqueue(s.taskId, "codex", "启动失败", null);
-  store.fail(failed.assignmentId, "工具未启动", false, undefined, "starting");
+  store.fail(failed.assignmentId, "工具未启动", false, { failureStage: "starting" });
   assert.equal(store.taskDetail(s.taskId).assignments.at(-1)?.conversationKey, null);
   db.prepare(`INSERT INTO pa_grants (id, scope, recipient, purpose) VALUES ('g', 'pa-scope', 'r', 'p')`).run();
   db.prepare(`INSERT INTO pa_sources (scope, source, version, taskId, grantId, requestId) VALUES ('pa-scope', 'task', 'v', ?, 'g', 'r')`)
@@ -205,7 +205,7 @@ test("单独移动失败派发时，分叉重试须与其失败根一起移动",
   const first = store.createTask("project", "codex", "第一轮");
   store.succeed(first.assignmentId, "答复", { id: "parent", scope });
   const failedResume = store.enqueue(first.taskId, "codex", "续聊失败", null, resume(first.assignmentId));
-  store.fail(failedResume.assignmentId, "恢复失败", false, undefined, "resuming_session");
+  store.fail(failedResume.assignmentId, "恢复失败", false, { failureStage: "resuming_session" });
   const retry = store.enqueue(first.taskId, "codex", "复制历史并继续", null,
     { sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: failedResume.assignmentId, scope });
   store.claim();
@@ -228,14 +228,14 @@ test("定点分叉可以写入新任务或已有任务，记忆截止与同任�
   const t1 = store.createTask("project", "codex", "第一轮", undefined, undefined, undefined, undefined, undefined, freezeFor("A"));
   store.claim();
   store.recordPromptAttempt(t1.assignmentId);
-  store.succeed(t1.assignmentId, "第一轮答复", { id: "parent", scope }, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("a-end", "after")]);
+  store.succeed(t1.assignmentId, "第一轮答复", { id: "parent", scope }, { forkPoints: [point("a-end", "after")] });
   const t2 = store.enqueue(t1.taskId, "codex", "第二轮", null, { ...resume(t1.assignmentId), sessionId: "parent" },
     undefined, undefined, undefined, undefined, { freezeContext: freezeFor("B") });
   store.claim();
   store.recordPromptAttempt(t2.assignmentId);
-  store.succeed(t2.assignmentId, "第二轮答复", { id: "parent", scope }, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("b-start", "before"), point("b-end", "after")]);
+  store.succeed(t2.assignmentId, "第二轮答复", { id: "parent", scope }, {
+    forkPoints: [point("b-start", "before"), point("b-end", "after")],
+  });
   const existing = store.createTask("project", "codex", "已有任务");
   store.succeed(existing.assignmentId, "已有交付", { id: "other", scope });
 
@@ -283,13 +283,12 @@ test("跨任务定点分叉失败后在目标任务恢复，沿用原分叉位�
   t.after(() => store.close());
   const t1 = store.createTask("project", "codex", "第一轮");
   store.claim();
-  store.succeed(t1.assignmentId, "第一轮答复", { id: "parent", scope }, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("a-end", "after")]);
+  store.succeed(t1.assignmentId, "第一轮答复", { id: "parent", scope }, { forkPoints: [point("a-end", "after")] });
   const forked = store.enqueue(t1.taskId, "codex", "分叉到新任务", null,
     { sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: t1.assignmentId, forkCursorId: "a-end", scope },
     undefined, undefined, undefined, undefined, { target: { new: {} } });
   store.claim();
-  store.fail(forked.assignmentId, "分叉前连接失败", false, undefined, "starting");
+  store.fail(forked.assignmentId, "分叉前连接失败", false, { failureStage: "starting" });
   const failed = store.taskDetail(forked.taskId, access, access).assignments[0];
   assert.equal(failed.canFork, true);
   const retried = store.enqueue(forked.taskId, "codex", "在目标任务重试", null,
@@ -306,15 +305,13 @@ test("分叉父会话移走后，分叉子会话仍可在原任务补查历史�
   t.after(() => store.close());
   const t1 = store.createTask("project", "codex", "第一轮");
   store.claim();
-  store.succeed(t1.assignmentId, "第一轮答复", { id: "parent", scope }, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("a-end", "after")]);
+  store.succeed(t1.assignmentId, "第一轮答复", { id: "parent", scope }, { forkPoints: [point("a-end", "after")] });
   const forked = store.enqueue(t1.taskId, "codex", "同任务分叉", null,
     { sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: t1.assignmentId, forkCursorId: "a-end", scope });
   store.claim();
   store.beginFork(forked.assignmentId, forked.assignmentId);
   store.recordFork(forked.assignmentId, forked.assignmentId, "branch");
-  store.succeed(forked.assignmentId, "分支答复", { id: "branch", scope }, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("f-end", "after")]);
+  store.succeed(forked.assignmentId, "分支答复", { id: "branch", scope }, { forkPoints: [point("f-end", "after")] });
   const moved = store.moveSessions(t1.taskId, [JSON.stringify(["codex", "parent"])], { new: {} }, store.resumeVersion(t1.taskId));
   const child = store.taskDetail(t1.taskId, access, access).assignments[0];
   assert.equal(child.assignmentId, forked.assignmentId);

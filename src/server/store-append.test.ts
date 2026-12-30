@@ -158,7 +158,7 @@ test("追加记录不会让失败的任务同时出现在需处理和已交付",
   store.beginQueuedAppend(actor, "key", `/api/assignments/${queued.assignmentId}/append`,
     queued.assignmentId, first.taskId, active.assignmentId);
   store.finishAppend(actor, "key", "accepted");
-  store.fail(active.assignmentId, "执行失败");
+  store.fail(active.assignmentId, "执行失败", false);
 
   const { sections } = store.overview({}, ["project"]);
   assert.deepEqual(sections.attention?.items.map(item => item.assignmentId), [active.assignmentId]);

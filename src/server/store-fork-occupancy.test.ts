@@ -15,8 +15,7 @@ const cursorFork = (forkFromAssignmentId: string) =>
 function settledParent(store: Store, toolId: string) {
   const first = store.createTask("p", toolId, "第一轮");
   assert.equal(store.claim()?.assignmentId, first.assignmentId);
-  store.succeed(first.assignmentId, "第一轮答复", parent, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [endPoint]);
+  store.succeed(first.assignmentId, "第一轮答复", parent, { forkPoints: [endPoint] });
   return first;
 }
 

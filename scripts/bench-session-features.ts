@@ -98,8 +98,9 @@ function history() {
     for(let i=0;i<351;i++){
       const {assignmentId}=i===0?first:store.enqueue(first.taskId,"codex","continue",null,{sessionId:"parent",scope:"scope"});
       store.claim();
-      store.succeed(assignmentId,"字".repeat(6000),{id:"parent",scope:"scope"},undefined,undefined,
-        [{id:"acp:m"+i,start:0,end:6000}],undefined,undefined,true,undefined,feedback);
+      store.succeed(assignmentId, "字".repeat(6000), {id:"parent",scope:"scope"}, {
+        messageBoundaries: [{id:"acp:m"+i,start:0,end:6000}], processFeedback: feedback,
+      });
     }
     const point={cursorId:"point",position:"after",boundary:"after",canFork:true,anchor:{type:"agent_message",messageId:"m0",position:"after"}};
     const refresh=()=>assert.equal(store.reconcileForkHistory(first.taskId,"codex","parent",{scope:"scope"},[point],false,first.assignmentId).length,1);

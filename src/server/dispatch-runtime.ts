@@ -935,10 +935,18 @@ export function createDispatchRuntime({
       current.deliveredText = delivered.text;
       const session = delivered.sessionId ? { id: delivered.sessionId, scope } : undefined;
       feedbackWrites = feedbackWrites.then(() => verifyMemoryProject(sentMemoryProject)).then(memoryProof => retryBusy(() => {
-        store.succeed(assignmentId, delivered.text, session, parentTelemetry ?? telemetry, delivered.deliveryEvidence, delivered.messageBoundaries,
-          collectDiffs ? delivered.diffCandidates : undefined, memoryProof ?? null,
-          config.memory?.enabled !== false, undefined, completedProcessFeedback(current, delivered.text),
-          undefined, delivered.cursor, delivered.forkPoints, true);
+        store.succeed(assignmentId, delivered.text, session, {
+          telemetry: parentTelemetry ?? telemetry,
+          deliveryEvidence: delivered.deliveryEvidence,
+          messageBoundaries: delivered.messageBoundaries,
+          diffCandidates: collectDiffs ? delivered.diffCandidates : undefined,
+          projectIdentity: memoryProof ?? null,
+          recordDeliveryProject: config.memory?.enabled !== false,
+          processFeedback: completedProcessFeedback(current, delivered.text),
+          cursor: delivered.cursor,
+          forkPoints: delivered.forkPoints,
+          keepActive: true,
+        });
         current.parentDelivered = true;
       }));
       await feedbackWrites;
@@ -1495,10 +1503,18 @@ export function createDispatchRuntime({
         const outcome = await reviewOutcome();
         const memoryProof = await verifyMemoryProject(observedMemoryProject);
         await retryBusy(() => {
-          store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
-            stopped && (!resultUnknown || current.stopRequested) ? "interrupted" : "failed",
-            resumeConflict, memoryProof ?? null, outcome,
-            completedProcessFeedback(current), resultUnknown, error instanceof UnconfirmedExitError ? error.descendantIdentities : undefined, timedOut);
+          store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, {
+            telemetry,
+            failureStage,
+            completedState: stopped && (!resultUnknown || current.stopRequested) ? "interrupted" : "failed",
+            resumeConflict,
+            projectIdentity: memoryProof ?? null,
+            review: outcome,
+            processFeedback: completedProcessFeedback(current),
+            resultUnknown,
+            descendantIdentities: error instanceof UnconfirmedExitError ? error.descendantIdentities : undefined,
+            timedOut,
+          });
           live.delete(assignmentId);
         });
         notifyTaskEvent(assignment.taskId, current);
@@ -1518,9 +1534,19 @@ export function createDispatchRuntime({
     await retryBusy(() => {
       const feedback = completedProcessFeedback(current, result.text);
       if (append && !feedback) store.saveProcessFeedback(assignmentId, undefined);
-      store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
-        collectDiffs ? result.diffCandidates : undefined, memoryProof ?? null,
-        config.memory?.enabled !== false, outcome, feedback, lingering, result.cursor, result.forkPoints);
+      store.succeed(assignmentId, result.text, session, {
+        telemetry,
+        deliveryEvidence: result.deliveryEvidence,
+        messageBoundaries: result.messageBoundaries,
+        diffCandidates: collectDiffs ? result.diffCandidates : undefined,
+        projectIdentity: memoryProof ?? null,
+        recordDeliveryProject: config.memory?.enabled !== false,
+        review: outcome,
+        processFeedback: feedback,
+        lingeringProcesses: lingering,
+        cursor: result.cursor,
+        forkPoints: result.forkPoints,
+      });
       live.delete(assignmentId);
     });
     notifyTaskEvent(assignment.taskId, current);

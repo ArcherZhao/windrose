@@ -60,8 +60,7 @@ function fixture(t: TestContext) {
 }
 
 function delivered(store: Store, assignmentId: string, text = "已启动测试") {
-  store.succeed(assignmentId, text, { id: assignmentId, scope: "x" },
-    undefined, undefined, undefined, undefined, undefined, true, undefined, undefined, []);
+  store.succeed(assignmentId, text, { id: assignmentId, scope: "x" }, { lingeringProcesses: [] });
 }
 
 test("A15/A16/A22/A28 PA 已交付待核对仍占用目录，拒绝保留后台，重启后结算扫描去重", t => {
@@ -322,11 +321,11 @@ test("V2.4.2 服务崩溃恢复后首答仍在，后台中断明确保留至核�
   const first = a.confirm() as { assignmentId: string; grantId: string };
   store.claim(false, (id, action) => pa.validateAssignment(id, action));
   store.setRunning(first.assignmentId);
-  store.succeed(first.assignmentId, "已收到父答复", { id: "root", scope: "x" },
-    undefined, undefined, undefined, undefined, undefined, true, undefined,
-    { parts: [], subagents: [{ childKey: "child", sessionId: "child", parentId: "root", state: "running", generation: 1,
-      cancelSupported: false, text: "" }] },
-    undefined, undefined, undefined, true);
+  store.succeed(first.assignmentId, "已收到父答复", { id: "root", scope: "x" }, {
+    processFeedback: { parts: [], subagents: [{ childKey: "child", sessionId: "child", parentId: "root", state: "running",
+      generation: 1, cancelSupported: false, text: "" }] },
+    keepActive: true,
+  });
   store.recover();
   assert.equal(delivery(pa, first.grantId, a.scope).settlement, "shutdown_interrupted");
   assert.equal(delivery(pa, first.grantId, a.scope).background, "unknown");
@@ -404,8 +403,7 @@ test("V2.4.2 服务崩溃后，已落库的人工停止与超时意图优先", t
     store.recordExecutionCheckpoint(first.assignmentId, { executionToken: "token" + timedOut });
     if (timedOut) store.recordTimeoutStop(first.assignmentId);
     else store.recordLiveStop(first.assignmentId);
-    store.succeed(first.assignmentId, "父答复", undefined, undefined, undefined, undefined,
-      undefined, undefined, true, undefined, undefined, undefined, undefined, undefined, true);
+    store.succeed(first.assignmentId, "父答复", undefined, { keepActive: true });
     store.recover();
     assert.ok(store.finishCheckedExecution(store.checkedExecutions(first.assignmentId)[0]));
     const fact = delivery(pa, first.grantId, a.scope);

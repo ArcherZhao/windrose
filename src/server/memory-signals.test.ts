@@ -17,7 +17,7 @@ function setup(t: TestContext) {
   const db = store.memoryWriteDatabase();
   function complete(assignmentId: string, text: string, identity = project) {
     store.claim();
-    store.succeed(assignmentId, text, undefined, undefined, undefined, undefined, undefined, identity);
+    store.succeed(assignmentId, text, undefined, { projectIdentity: identity });
     return assignmentId;
   }
   function deliver(taskId: string, instruction: string, text: string) {
@@ -36,7 +36,7 @@ function setup(t: TestContext) {
       toolId: "reviewer", instruction: "独立审稿", compiled, evidenceKind: "git", diffTruncated: false, changedFiles: [],
     });
     store.claim();
-    store.succeed(assignmentId, text, undefined, undefined, undefined, undefined, undefined, project, true, { parsedVerdict });
+    store.succeed(assignmentId, text, undefined, { projectIdentity: project, review: { parsedVerdict } });
     return assignmentId;
   }
   const next = (skip: string[] = [], identity = project) => nextMemoryBatch(store, new Set(skip),

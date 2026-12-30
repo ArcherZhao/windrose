@@ -26,8 +26,9 @@ function setup(t: TestContext) {
   for (let i = 0; i < 2; i++) {
     const { assignmentId } = store.createTask("p", "codex", `任务 ${i}`);
     store.claim();
-    store.succeed(assignmentId, "交付", undefined, undefined, undefined, undefined, undefined,
-      { key: known, metadata: { kind: "shared", memoryKey: "known" } });
+    store.succeed(assignmentId, "交付", undefined, {
+      projectIdentity: { key: known, metadata: { kind: "shared", memoryKey: "known" } },
+    });
   }
   const put = (path: string, content: string) => {
     mkdirSync(dirname(join(root, path)), { recursive: true });

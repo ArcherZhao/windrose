@@ -86,8 +86,7 @@ test("父结果冻结后队列仍被占用，后续反馈与异常核验保留�
   store.recordExecutionCheckpoint(assignmentId, { executionToken: "exec" });
   const before = { parts: [], subagents: [{ childKey: "a", state: "idle", text: "已完成 A" }] } as any;
   store.saveProcessFeedback(assignmentId, before);
-  store.succeed(assignmentId, "父答复", parent, undefined, undefined, undefined, undefined,
-    undefined, true, undefined, undefined, undefined, undefined, [], true);
+  store.succeed(assignmentId, "父答复", parent, { forkPoints: [], keepActive: true });
   const delivered = store.taskDetail(taskId).assignments[0];
   assert.equal(delivered.state, "running");
   assert.equal(delivered.result?.text, "父答复");
@@ -103,7 +102,7 @@ test("父结果冻结后队列仍被占用，后续反馈与异常核验保留�
   assert.equal(store.claim(), undefined, "不得在后台子工作仍占有会话时领取同会话任务");
   const after = { parts: [], subagents: [{ childKey: "a", state: "idle", text: "已完成 A" },
     { childKey: "b", state: "disconnected", text: "部分 B" }] } as any;
-  store.fail(assignmentId, "连接中断", true, undefined, undefined, "interrupted", false, undefined, undefined, after);
+  store.fail(assignmentId, "连接中断", true, { completedState: "interrupted", processFeedback: after });
   assert.equal(store.taskDetail(taskId).assignments[0].state, "needs_check");
   assert.equal(store.claim(), undefined);
   assert.ok(store.finishCheckedExecution(store.checkedExecutions(assignmentId)[0]));
@@ -125,15 +124,13 @@ test("同轮多个游标各自计算记忆边界，撤回或完整回放更新�
     undefined, undefined, freezeFor("A"));
   store.claim();
   store.recordPromptAttempt(t1.assignmentId);
-  store.succeed(t1.assignmentId, "第一轮答复", parent, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("a-end", "after")]);
+  store.succeed(t1.assignmentId, "第一轮答复", parent, { forkPoints: [point("a-end", "after")] });
   const t2 = store.enqueue(t1.taskId, "codex", "第二轮", null, { sessionId: "parent", resumeFromAssignmentId: t1.assignmentId, scope },
     undefined, undefined, undefined, undefined, { freezeContext: freezeFor("B") });
   store.claim();
   store.recordPromptAttempt(t2.assignmentId);
   const begin = point("b-start", "before"), middle = point("b-part", "during"), end = point("b-end", "after");
-  store.succeed(t2.assignmentId, "第二轮答复", parent, undefined, undefined, undefined,
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [begin, middle, end]);
+  store.succeed(t2.assignmentId, "第二轮答复", parent, { forkPoints: [begin, middle, end] });
 
   const inherited = (cursorId: string) => {
     let history: ContextHistory[] | undefined;
@@ -173,8 +170,7 @@ test("分支再分叉以旧分支冻结边界为准，旧单值游标可兼容�
   const t1 = store.createTask("p", "codex", "原轮", undefined, undefined, undefined, undefined, undefined, freezeFor("A"));
   store.claim();
   store.recordPromptAttempt(t1.assignmentId);
-  store.succeed(t1.assignmentId, "原轮答复", parent, undefined, undefined, undefined, undefined, undefined,
-    true, undefined, undefined, undefined, { cursorId: "legacy-end", position: "after" });
+  store.succeed(t1.assignmentId, "原轮答复", parent, { cursor: { cursorId: "legacy-end", position: "after" } });
   assert.equal(store.taskDetail(t1.taskId, access, access).assignments[0].canCursorFork, true);
   const t2 = store.enqueue(t1.taskId, "codex", "原会话后续", null,
     { sessionId: "parent", resumeFromAssignmentId: t1.assignmentId, scope }, undefined, undefined, undefined, undefined,
@@ -194,8 +190,7 @@ test("分支再分叉以旧分支冻结边界为准，旧单值游标可兼容�
   store.beginFork(branch.assignmentId, branch.assignmentId);
   store.recordFork(branch.assignmentId, branch.assignmentId, "child");
   store.recordPromptAttempt(branch.assignmentId);
-  store.succeed(branch.assignmentId, "分支答复", { id: "child", scope }, undefined, undefined, undefined, undefined, undefined,
-    true, undefined, undefined, undefined, undefined, [point("child-end", "after")]);
+  store.succeed(branch.assignmentId, "分支答复", { id: "child", scope }, { forkPoints: [point("child-end", "after")] });
   let nestedHistory: ContextHistory[] | undefined;
   store.enqueue(t1.taskId, "codex", "第二次分叉", null,
     { ...resume, forkFromAssignmentId: branch.assignmentId, forkCursorId: "child-end" },
@@ -208,12 +203,12 @@ test("只读补查不以缺席撤销，完整回放重建已换锚点的游标�
   t.after(() => store.close());
   const t1 = store.createTask("p", "codex", "first");
   store.claim();
-  store.succeed(t1.assignmentId, "abc", parent, undefined, undefined, [{id:"acp:m1",start:0,end:3}],
-    undefined, undefined, true, undefined, undefined, undefined, undefined, [point("retained", "after", "m1")]);
+  store.succeed(t1.assignmentId, "abc", parent, {
+    messageBoundaries: [{id:"acp:m1",start:0,end:3}], forkPoints: [point("retained", "after", "m1")],
+  });
   const t2 = store.enqueue(t1.taskId, "codex", "other session", null);
   store.claim();
-  store.succeed(t2.assignmentId, "other", { id:"other",scope }, undefined, undefined, undefined, undefined, undefined,
-    true, undefined, undefined, undefined, undefined, [point("retained", "after", "m1")]);
+  store.succeed(t2.assignmentId, "other", { id:"other",scope }, { forkPoints: [point("retained", "after", "m1")] });
   assert.deepEqual(store.reconcileForkHistory(t1.taskId, "codex", "parent", { scope }, [], false, t1.assignmentId)
     .map(p=>p.cursorId), ["retained"]);
   const backfill = store.reconcileForkHistory(t1.taskId, "codex", "parent", { scope },
@@ -276,7 +271,7 @@ test("续聊排队等待的轮次停止后，仍可使用同一会话的交付�
   store.setRunning(active.assignmentId);
   const queued = store.enqueue(first.taskId, "codex", "第三轮", null,
     { ...scopes, sessionId: null, resumeFromAssignmentId: active.assignmentId });
-  store.fail(active.assignmentId, "手动停止", false, undefined, undefined, "interrupted");
+  store.fail(active.assignmentId, "手动停止", false, { completedState: "interrupted" });
 
   assert.equal(store.claim()?.assignmentId, queued.assignmentId);
   assert.equal(store.assignmentSession(queued.assignmentId)?.requestedSessionId, session.id);

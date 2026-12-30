@@ -13,10 +13,10 @@ test("显式收集的候选随结果保存，过期不影响已冻结材料或�
   t.after(() => store.close());
   const { taskId, assignmentId } = store.createTask("project", "codex", "目标", undefined, undefined, undefined, undefined, true);
   const candidates = { candidates: [{ id: "diff-1", path: "example", text: "固定修改" }], truncated: true };
-  store.succeed(assignmentId, "原答复", undefined, undefined, undefined, undefined, candidates);
+  store.succeed(assignmentId, "原答复", undefined, { diffCandidates: candidates });
   const resultId = store.taskDetail(taskId).assignments[0].result!.resultId;
   const other = store.createTask("project", "codex", "其他任务");
-  store.succeed(other.assignmentId, "其他答复", undefined, undefined, undefined, undefined, candidates);
+  store.succeed(other.assignmentId, "其他答复", undefined, { diffCandidates: candidates });
   const otherResultId = store.taskDetail(other.taskId).assignments[0].result!.resultId;
   store.close();
   store = new Store(path);
@@ -47,9 +47,9 @@ test("材料容量淘汰较早候选组，保留原结果", t => {
   const settled = [];
   for (let index = 0; index <= 128; index++) {
     const { taskId, assignmentId } = store.createTask("project", "codex", "目标", undefined, undefined, undefined, undefined, true);
-    store.succeed(assignmentId, "原答复", undefined, undefined, undefined, undefined, {
+    store.succeed(assignmentId, "原答复", undefined, { diffCandidates: {
       candidates: [{ id: `diff-${index}`, path: "example", text: "修改" }], truncated: false,
-    });
+    } });
     settled.push({ taskId, resultId: store.taskDetail(taskId).assignments[0].result!.resultId });
   }
   const [first, next] = settled;
@@ -210,8 +210,7 @@ test("停止意图与回执同事务落库，进入待核对后保留启动及�
   const laterChild = { ...credentials, pid: 102, group: 102, boot: "boot", started: "12" };
   const finalChild = { ...credentials, pid: 103, group: 103, boot: "boot", started: "13" };
   store.replaceExecutionProcesses(assignmentId, "test-execution-token", "active", [child]);
-  store.fail(assignmentId, "暂无法确认退出", true, undefined, "finishing", "failed", false, undefined,
-    undefined, undefined, false, [child, finalChild]);
+  store.fail(assignmentId, "暂无法确认退出", true, { failureStage: "finishing", descendantIdentities: [child, finalChild] });
   assert.equal(stop().status, 202);
   const checked = store.checkedExecutions(assignmentId)[0];
   assert.equal(checked.stopRequested, 1);
@@ -237,8 +236,7 @@ test("评估完整替换观察记录，旧阶段及旧执行标识不能覆盖",
   const verified = { pid: 101, group: 100, started: "11", boot: "boot", uid: 501, effectiveUid: 501 };
   store.replaceExecutionProcesses(assignmentId, token, "active", [opaque]);
   store.replaceExecutionProcesses(assignmentId, token, "active", [verified]);
-  store.fail(assignmentId, "旧执行待核对", true, undefined, "finishing", "failed", false, undefined,
-    undefined, undefined, false, [verified]);
+  store.fail(assignmentId, "旧执行待核对", true, { failureStage: "finishing", descendantIdentities: [verified] });
   const saved = store.checkedExecutions(assignmentId)[0].observedProcesses;
   assert.deepEqual(saved, [verified]);
   assert.throws(() => store.replaceExecutionProcesses(assignmentId, token, "active", [opaque]), /核对阶段/);
@@ -263,11 +261,11 @@ test("紧凑详情保留完整轮次和结果索引，按需读取深链正文�
   const { taskId, assignmentId } = store.createTask("project", "codex", "旧派发");
   const oldText = "🚢".repeat(150_000);
   const evidence = { files: ["src/old.ts"], tests: [{ label: "pnpm test", status: "completed" as const }], truncated: false };
-  store.succeed(assignmentId, oldText, undefined, undefined, evidence);
+  store.succeed(assignmentId, oldText, undefined, { deliveryEvidence: evidence });
   const resultId = store.taskDetail(taskId).assignments[0].result!.resultId;
   for (let index = 0; index < 30; index++) {
     const { assignmentId } = store.enqueue(taskId, "codex", `派发 ${index}`, null);
-    store.succeed(assignmentId, "答复", undefined, undefined, undefined, [{ id: "first", start: 0, end: 2 }]);
+    store.succeed(assignmentId, "答复", undefined, { messageBoundaries: [{ id: "first", start: 0, end: 2 }] });
   }
   const failed = store.enqueue(taskId, "codex", "稍后失败", null);
   const detail = store.taskDetail(taskId, undefined, undefined, { anchorId: resultId });
@@ -325,8 +323,7 @@ test("超时停止意图写入失败时，转入待核对的结算事务补写�
     store.recordExecutionCheckpoint(assignmentId, { executionToken: assignmentId });
     if (manual) store.recordLiveStop(assignmentId);
     // The adapter's recordTimeoutStop never committed.
-    store.fail(assignmentId, "工具执行超时", true, undefined, undefined, "failed", false, undefined, undefined, undefined,
-      false, undefined, true);
+    store.fail(assignmentId, "工具执行超时", true, { timedOut: true });
     assert.ok(store.checkedExecutions(assignmentId)[0].stopRequested, "恢复器须继续停止旧执行");
     assert.ok(store.finishCheckedExecution({ assignmentId, executionToken: assignmentId }));
     assert.equal(store.taskDetail(taskId).assignments[0].state, manual ? "interrupted" : "failed");
@@ -442,10 +439,9 @@ test("取消排队的普通续聊保留 targetSessionId 供延迟取回，已开
   t.after(() => store.close());
   const { taskId, assignmentId: first } = store.createTask("project", "codex", "首轮");
   assert.equal(store.claim(true)?.assignmentId, first);
-  store.succeed(first, "完成", { id: "session-keep", scope: "scope-a" },
-    undefined, undefined, undefined, undefined, undefined, true, undefined, undefined, undefined,
-    { cursorId: "after-1", position: "after" },
-    [{ cursorId: "after-1", boundary: "after", canFork: true }]);
+  store.succeed(first, "完成", { id: "session-keep", scope: "scope-a" }, {
+    cursor: { cursorId: "after-1", position: "after" }, forkPoints: [{ cursorId: "after-1", boundary: "after", canFork: true }],
+  });
 
   // Active running round blocks session-keep so the plain resume stays queued.
   const { assignmentId: running } = store.enqueue(taskId, "codex", "占用中", null, {
@@ -458,7 +454,7 @@ test("取消排队的普通续聊保留 targetSessionId 供延迟取回，已开
   assert.equal(store.cancelQueued(queued)?.assignmentId, queued);
 
   // Stop the already-started round; started+interrupted must not expose targetSessionId.
-  store.fail(running, "手动停止", false, undefined, undefined, "interrupted");
+  store.fail(running, "手动停止", false, { completedState: "interrupted" });
 
   // A cancelled cursor fork must not expose targetSessionId either.
   const { assignmentId: queuedFork } = store.enqueue(taskId, "codex", "排队分叉", null, {
