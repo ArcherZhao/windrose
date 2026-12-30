@@ -19,6 +19,13 @@ function diagramBlob(markup) {
   return new Blob([new XMLSerializer().serializeToString(svg)], { type: "image/svg+xml" });
 }
 
+// React Compiler can't compile a component containing import() or a module-level counter update.
+async function renderDiagram(code) {
+  const { mermaid } = await import("@streamdown/mermaid");
+  const { svg } = await mermaid.getMermaid().render(`diagram-${++nextDiagramId}`, code);
+  return diagramBlob(svg);
+}
+
 function Diagram({ code }) {
   const [image, setImage] = useState(null);
   const [source, setSource] = useState(false);
@@ -27,16 +34,12 @@ function Diagram({ code }) {
   useEffect(() => {
     let disposed = false;
     let url;
-    async function render() {
-      const { mermaid } = await import("@streamdown/mermaid");
-      if (disposed) return;
-      const { svg } = await mermaid.getMermaid().render(`diagram-${++nextDiagramId}`, code);
+    renderDiagram(code).then(blob => {
       if (disposed) return;
       // Keep diagram styles and links isolated from the surrounding conversation.
-      url = URL.createObjectURL(diagramBlob(svg));
+      url = URL.createObjectURL(blob);
       setImage(url);
-    }
-    render().catch(() => { if (!disposed) setImage(false); });
+    }).catch(() => { if (!disposed) setImage(false); });
     return () => {
       disposed = true;
       if (url) URL.revokeObjectURL(url);
