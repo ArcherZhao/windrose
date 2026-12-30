@@ -1857,7 +1857,9 @@ select:where(:not([multiple], [size])):dir(rtl) {
     padding-block: 4px 10px;
   }
   .task-workspace .workspace-heading { grid-column: 1 / -1; grid-row: 2; }
-  .task-workspace .workspace-meta { grid-column: 2; grid-row: 1; }
+  .task-workspace .workspace-meta { position: relative; grid-column: 2; grid-row: 1; }
+  /* 通知右侧还有侧栏按钮，面板改按整组按钮右对齐，避免窄屏溢出。 */
+  .task-workspace .workspace-meta .pwa-notifications { position: static; }
   .task-workspace .workspace-navigation { display: flex; grid-column: 1; grid-row: 1; }
   .task-workspace .workspace-heading .workspace-title { font-size: var(--font-lg); }
   .task-workspace .workspace-navigation .sidebar-toggle { padding-inline: 4px; }

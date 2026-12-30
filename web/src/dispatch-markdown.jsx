@@ -50,8 +50,8 @@ function DocumentLink({ link, children }) {
 }
 
 function MarkdownLink({ node, href, target, rel, ...props }) {
-  const document = node?.properties.dataDocumentLink;
-  if (document) return <DocumentLink link={JSON.parse(document)}>{props.children}</DocumentLink>;
+  const documentLink = node?.properties.dataDocumentLink;
+  if (documentLink) return <DocumentLink link={JSON.parse(documentLink)}>{props.children}</DocumentLink>;
   if (!node || !isFootnoteLink(node.properties)) {
     return <defaultComponents.a node={node} href={href} target={target} rel={rel} {...props} />;
   }
