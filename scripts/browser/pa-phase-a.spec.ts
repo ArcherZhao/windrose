@@ -2,7 +2,7 @@ import { expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { test, projectId, toolId } from "./fixtures.ts";
-import { createDeliveredTask, input, send, taskAssignments } from "./helpers.ts";
+import { addRound, createDeliveredTask, input, send, taskAssignments } from "./helpers.ts";
 
 const assistant = test.extend({ assistantEnabled: true });
 const assistantId = "@windrose-assistant";
@@ -158,6 +158,7 @@ assistant("@ 搜索归档任务并选择准确轮次，失败后重试同一输�
   const state = fixtureState();
   const taskId = await createDeliveredTask(workstation.origin, request, "归档任务引用");
   const [assignment] = await taskAssignments(workstation.origin, request, taskId);
+  await addRound(workstation.origin, request, taskId, { instruction: "归档任务引用中的另一轮" });
   using db = new DatabaseSync(workstation.databasePath);
   db.prepare("UPDATE tasks SET lifecycle='archived' WHERE id=?").run(taskId);
   const sent: any[] = [];
@@ -237,18 +238,24 @@ assistant("通知直达委托，编辑确认后显示自动派发，暂停恢复
   expect(writes.map(item => item.operation)).toEqual(["confirm", "pause", "resume", "edit"]);
 });
 
-assistant("用户回答委托问题走确认接口，普通回复只发送消息", async ({ page, workstation }) => {
+assistant("普通回复只发送消息，委托回答后验收失败可重试", async ({ page, workstation }) => {
   const state = fixtureState();
   const id = randomUUID();
   const mandate = { id, title: "待选择", status: "needs_user", revision: 4, used: 1,
     card: { goal: "验收结果", criteria: ["提供用例输出"], projectId, tool: toolId, rounds: 2, targets: [] },
-    question: "采用选项一还是选项二？", links: [] as any[], verdicts: [] as any[] };
+    question: "采用选项一还是选项二？", answer: "", reason: "", links: [] as any[], verdicts: [] as any[] };
   state.mandates.push(mandate);
   const writes: any[] = [];
   await interceptPa(page, state, (path, body) => {
     writes.push({ path, body });
     if (body.operation === "answer") {
+      mandate.answer = body.answer;
+      mandate.reason = "验收模型请求失败";
+      mandate.revision++;
+    }
+    if (body.operation === "retry") {
       mandate.question = "";
+      mandate.reason = "";
       mandate.status = "completed";
       mandate.revision++;
       mandate.verdicts = [{ criterion: "提供用例输出", status: "pass", quote: "3 tests passed" }];
@@ -265,7 +272,144 @@ assistant("用户回答委托问题走确认接口，普通回复只发送消息
   expect(writes[0]).toMatchObject({ path: "/api/pa/inputs", body: { mandateId: id, text: "当前结果有哪些？" } });
   await detail.getByLabel("回答委托问题").fill("选项二");
   await detail.getByRole("button", { name: "提交回答" }).click();
+  await expect(detail.getByText("验收模型请求失败", { exact: true })).toBeVisible();
+  await expect(detail.getByLabel("回答委托问题")).toHaveCount(0);
+  await detail.getByRole("button", { name: "重试验收" }).click();
   await expect(detail.getByText("已完成")).toBeVisible();
   await expect(detail.getByText("3 tests passed")).toBeVisible();
   expect(writes[1]).toMatchObject({ path: `/api/pa/mandates/${id}/control`, body: { operation: "answer", answer: "选项二", revision: 4 } });
+  expect(writes[2]).toMatchObject({ path: `/api/pa/mandates/${id}/control`, body: { operation: "retry", revision: 5 } });
+});
+
+assistant("续聊、追加、取消排队和停止草稿都绑定目标轮次，追加留队显示原因", async ({ page, workstation }) => {
+  const state = fixtureState();
+  const taskId = randomUUID();
+  const mandateId = randomUUID();
+  const appendQueueId = randomUUID();
+  state.mandates.push({ id: mandateId, title: "已有委托", status: "active", revision: 1, used: 0, links: [] });
+  const operations = [
+    ["continue", "续聊", "已受理续聊"],
+    ["append", "追加到当前轮", "已受理追加"],
+    ["cancel", "取消排队", "取消排队已提交"],
+    ["stop", "停止执行", "停止请求已提交"],
+  ] as const;
+  const rows = operations.map(([operation, label]) => ({
+    id: operation,
+    inputId: `input-${operation}`,
+    mandateId: null,
+    displayMandateId: operation === "continue" ? mandateId : null,
+    status: "pending",
+    digest: `digest-${operation}`,
+    payload: {
+      operation, taskId, assignmentId: randomUUID(), projectId, tool: toolId, taskTitle: "已有任务",
+      sourceInstruction: `目标轮次的原指令 · ${label}`,
+      ...(["continue", "append"].includes(operation) ? { instruction: `新指令 · ${label}` } : {}),
+    },
+    snapshot: {},
+  }));
+  state.actions.push(...rows);
+  state.events.push(...rows.map(({ inputId, id, displayMandateId }) => ({
+    id: inputId, type: "input", mandateId: displayMandateId, status: "done", text: `起草操作 ${id}`,
+  })));
+  const writes: { path: string; body: Record<string, unknown> }[] = [];
+  await interceptPa(page, state, (path, body) => {
+    writes.push({ path, body });
+    const action = rows.find(item => path.includes(`/${item.id}/`))!;
+    expect(body.digest).toBe(action.digest);
+    if (path.endsWith("/preview")) {
+      expect(body.payload).toEqual({ instruction: "编辑后的追加指令" });
+      action.payload.instruction = body.payload.instruction;
+      action.id = "append-edited";
+      action.digest = "digest-append-edited";
+      return { json: { actionId: action.id } };
+    }
+    expect(body.decision).toBe("confirm");
+    action.status = "accepted";
+    const operation = action.payload.operation;
+    const result = { operation, taskId, ...(operation === "append"
+      ? { outcome: "pending", assignmentId: appendQueueId, runningAssignmentId: action.payload.assignmentId }
+      : { assignmentId: action.payload.assignmentId }) };
+    Object.assign(action, result);
+    return { json: result };
+  });
+  await page.goto(`${workstation.origin}/?pa=&mandate=${mandateId}`);
+  const pa = region(page);
+  await expect(pa.getByRole("article", { name: "续聊草稿" })).toBeVisible();
+  await expect(pa.getByRole("article", { name: "停止执行草稿" })).toHaveCount(0);
+  await pa.getByRole("button", { name: "显示全部" }).click();
+  for (const [operation, label, receipt] of operations) {
+    const draft = pa.getByRole("article", { name: `${label}草稿` });
+    const { assignmentId } = rows.find(item => item.payload.operation === operation)!.payload;
+    await expect(draft.getByRole("link", { name: "查看目标轮次" })).toHaveAttribute("href", new RegExp(`${taskId}.*${assignmentId}`));
+    await expect(draft.getByText(`目标轮次的原指令 · ${label}`)).toBeVisible();
+    if (operation === "append") {
+      await draft.getByRole("button", { name: "修改", exact: true }).click();
+      await expect(draft.getByRole("combobox")).toHaveCount(0);
+      await draft.getByRole("textbox", { name: "编辑指令" }).fill("编辑后的追加指令");
+      await draft.getByRole("button", { name: "保存修改" }).click();
+      await expect(draft.getByText("编辑后的追加指令", { exact: true })).toBeVisible();
+    }
+    if (operation === "cancel" || operation === "stop") {
+      await expect(draft.getByRole("button", { name: "修改", exact: true })).toHaveCount(0);
+    }
+    await draft.getByRole("button", { name: `确认${label}`, exact: true }).click();
+    await expect(pa.getByRole("status", { name: "已受理操作回执" })).toContainText(receipt);
+    if (operation === "append") {
+      const receiptLink = pa.getByRole("status", { name: "已受理操作回执" }).getByRole("link", { name: "查看派发" });
+      await expect(draft.getByText("等待追加结果", { exact: true })).toBeVisible();
+      await expect(receiptLink).toHaveAttribute("href", new RegExp(assignmentId));
+      await expect(draft.locator(`a[href*="${appendQueueId}"]`)).toHaveCount(0);
+      const row = rows.find(item => item.payload.operation === "append");
+      Object.assign(row!, { outcome: "rejected", warning: "当前轮无法追加，指令已保留在队列" });
+      await expect(draft.getByText("追加被拒", { exact: true })).toBeVisible();
+      await expect(draft.getByText("当前轮无法追加，指令已保留在队列", { exact: true })).toBeVisible();
+      await expect(receiptLink).toHaveAttribute("href", new RegExp(appendQueueId));
+      await expect(draft.getByRole("link", { name: "打开任务" })).toHaveAttribute("href", new RegExp(appendQueueId));
+      Object.assign(row!, { outcome: "unknown", warning: "追加结果未知，请核对当前轮次" });
+      await expect(draft.getByText("追加结果待核对", { exact: true })).toBeVisible();
+      await expect(draft.getByText("追加结果未知，请核对当前轮次", { exact: true })).toBeVisible();
+      await expect(receiptLink).toHaveAttribute("href", new RegExp(assignmentId));
+      await expect(draft.locator(`a[href*="${appendQueueId}"]`)).toHaveCount(0);
+      Object.assign(row!, { outcome: "accepted", warning: undefined });
+      await expect(draft.getByText("工具已受理，请在当前轮核对", { exact: true })).toBeVisible();
+      await expect(receiptLink).toHaveAttribute("href", new RegExp(assignmentId));
+      await expect(draft.locator(`a[href*="${appendQueueId}"]`)).toHaveCount(0);
+    }
+  }
+  expect(writes.map(item => item.path)).toEqual([
+    "/api/pa/actions/continue/decision", "/api/pa/actions/append/preview",
+    "/api/pa/actions/append-edited/decision", "/api/pa/actions/cancel/decision", "/api/pa/actions/stop/decision",
+  ]);
+});
+
+assistant("已有任务委托可以确认另一条会话", async ({ page, workstation, request }) => {
+  const state = fixtureState();
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "验证默认续聊 move-a");
+  const second = await addRound(origin, request, taskId, { instruction: "验证默认续聊 move-b" });
+  const assignments = await taskAssignments(origin, request, taskId);
+  const first = assignments[0];
+  const other = assignments.find((item: { assignmentId: string }) => item.assignmentId === second);
+  expect(other.sessionId).not.toBe(first.sessionId);
+  const id = randomUUID();
+  const card = { goal: "已有任务改选会话", criteria: ["验证结果"], projectId, tool: toolId, rounds: 2,
+    targets: [{ taskId, assignmentId: first.assignmentId, sessionId: first.sessionId }] };
+  state.mandates.push({ id, status: "pending", title: card.goal, card, revision: 1, used: 0, links: [] });
+  const writes: any[] = [];
+  await interceptPa(page, state, (path, body) => {
+    expect(path).toBe(`/api/pa/mandates/${id}/control`);
+    writes.push(body);
+    return {};
+  });
+  await page.goto(`${origin}/?pa=&mandate=${id}`);
+  const detail = region(page).getByRole("article", { name: "委托详情" });
+  await detail.getByRole("button", { name: "修改委托" }).click();
+  const session = detail.getByRole("combobox", { name: /续接会话/ });
+  await expect(session).toHaveValue(first.assignmentId);
+  await session.selectOption(second);
+  await detail.getByRole("button", { name: "确认委托" }).click();
+  await expect.poll(() => writes.length).toBe(1);
+  expect(writes[0]).toMatchObject({ operation: "confirm", card: {
+    targets: [{ taskId, assignmentId: second, sessionId: other.sessionId }],
+  } });
 });

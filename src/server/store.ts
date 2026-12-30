@@ -2400,6 +2400,7 @@ export class Store {
 
   hasLocallyStartedSession(taskId: string, toolId: string, sessionId: string, sourceId: string,
     scopeSet: SessionScopes) {
+    // Delivery promotes a confirmed fork to the ordinary scope, keeping its parent ID and fork receipt.
     const scopes = JSON.stringify(allSessionScopes(scopeSet));
     return Boolean(this.db.prepare(`
       WITH RECURSIVE ancestry(id) AS (
@@ -2409,12 +2410,18 @@ export class Store {
         JOIN assignment_sessions s ON s.assignment_id = ancestry.id
         JOIN assignments current ON current.id = s.assignment_id
         JOIN assignments prior ON prior.id = s.resume_from_assignment_id AND prior.rowid < current.rowid
-        WHERE s.session_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND current.state = 'succeeded'
+        WHERE s.session_id = ? AND s.requested_session_id = s.session_id
+          AND s.fork_from_assignment_id IS NULL AND s.scope IN (SELECT value FROM json_each(?)) AND current.state = 'succeeded'
           AND current.task_id = ? AND current.tool_id = ?
       )
       SELECT 1 FROM ancestry JOIN assignment_sessions s ON s.assignment_id = ancestry.id
       JOIN assignments a ON a.id = s.assignment_id
-      WHERE s.session_id = ? AND s.scope IN (SELECT value FROM json_each(?)) AND s.requested_session_id IS NULL
+      WHERE s.session_id = ? AND s.scope IN (SELECT value FROM json_each(?))
+        AND ((s.fork_from_assignment_id IS NULL AND s.requested_session_id IS NULL)
+          OR (s.requested_session_id <> s.session_id AND EXISTS (
+            SELECT 1 FROM session_forks f WHERE f.source_assignment_id = s.fork_from_assignment_id
+              AND f.branch_session_id = s.session_id AND f.cursor_rejected = 0
+          )))
         AND a.task_id = ? AND a.tool_id = ? AND a.state = 'succeeded'
       LIMIT 1
     `).get(sourceId, sessionId, scopes, taskId, toolId,

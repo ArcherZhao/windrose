@@ -42,7 +42,7 @@ for await(const line of createInterface({input:process.stdin})) {
 async function fixture(
   t: TestContext,
   assistant = false,
-  respond?: (index: number) => Promise<{ draft?: string; answer?: string }>,
+  respond?: (index: number) => Promise<{ draft?: string; answer?: string; action?: object }>,
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "windrose-pa-http-")));
   const cwd = join(root, "one");
@@ -59,7 +59,7 @@ async function fixture(
       return;
     }
     const reply = await respond?.(requests.length);
-    const draft = reply ? !!reply.draft : requests.length === 1;
+    const draft = reply ? !!(reply.draft || reply.action) : requests.length === 1;
     res.writeHead(200, { "content-type": "text/event-stream" });
     const parts = [
       {
@@ -76,8 +76,8 @@ async function fixture(
                         id: "proposal",
                         type: "function",
                         function: {
-                          name: "proposeDispatch",
-                          arguments: JSON.stringify({
+                          name: reply?.action ? "proposeTaskAction" : "proposeDispatch",
+                          arguments: JSON.stringify(reply?.action ?? {
                             ...(assistant
                               ? { kind: "assistant", projectId: "@windrose-assistant" }
                               : { kind: "project", projectId: "one" }),
@@ -218,7 +218,8 @@ async function fixture(
 }
 
 test("远程 PA 复用工作机认证、来源与身份校验，派发必须确认当前草稿", async t => {
-  const f = await fixture(t);
+  let action: object | undefined;
+  const f = await fixture(t, false, async index => index === 1 ? { draft: instruction } : { action });
   const { call, headers } = await f.startRemote();
   const events = "/api/pa/events";
   const bootstrap = await (await call("/api/bootstrap", undefined, undefined, headers)).json();
@@ -252,6 +253,24 @@ test("远程 PA 复用工作机认证、来源与身份校验，派发必须确�
   assert.deepEqual(f.counts(), { tasks: 0, assignments: 0 });
   assert.equal((await post(path, { ...decision, requestId: randomUUID() })).status, 200);
   assert.deepEqual(f.counts(), { tasks: 1, assignments: 1 });
+  const db = new DatabaseSync(join(f.root, "main.sqlite"), { readOnly: true });
+  t.after(() => db.close());
+  const source = await f.wait(async () => db.prepare(
+    "SELECT id AS assignmentId, task_id AS taskId FROM assignments WHERE state='succeeded'"
+  ).get(), "首派未完成");
+  action = { ...source, operation: "continue", instruction: "继续检查" };
+  assert.equal((await post("/api/pa/inputs", { ...input, requestId: randomUUID(), text: "继续检查" })).status, 200);
+  const follow = await f.wait(async () => (await read()).actions.find((a: any) => a.status === "pending"), "无续聊卡");
+  const followPath = `/api/pa/actions/${follow.id}/decision`;
+  const confirm = { ...decision, requestId: randomUUID(), digest: follow.digest };
+  assert.equal((await post(followPath, confirm, { "x-windrose-proxy-secret": "wrong" })).status, 401);
+  assert.equal((await post(followPath, confirm, { origin: "https://other.invalid" })).status, 403);
+  assert.equal((await post(followPath, confirm, { "x-windrose-expected-workstation": randomUUID() })).status, 409);
+  assert.deepEqual(f.counts(), { tasks: 1, assignments: 1 });
+  assert.equal((await post(followPath, confirm)).status, 200);
+  assert.equal((await post(followPath, confirm)).status, 200);
+  assert.deepEqual(f.counts(), { tasks: 1, assignments: 2 });
+  await f.wait(async () => f.wire().find(row => row.method === "session/resume" && row.params.sessionId === "fixture-1"), "未续接指定会话");
   assert.equal((await read("/api/pa/organize/proposals?projectId=one")).proposals.length, 0);
   assert.equal((await post("/api/pa/organize/run", { projectId: "one" })).status, 403);
   await f.restart(false);

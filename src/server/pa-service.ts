@@ -1,3 +1,4 @@
+import { taskActionReceipt, type CommittedEffect } from "./pa-task-action.ts";
 import { MandateRunner, manualTurn, mandateView, control, proposeMandate, verifyAutomatic } from "./pa-mandates.ts";
 import { randomUUID } from "node:crypto";
 import { paTurnBudgetMs, type PaConfig } from "../pa/config.ts";
@@ -96,11 +97,15 @@ export class PersonalAgent extends PaDispatch {
       ? this.all("SELECT id FROM pa_mandates ORDER BY rowid").map((m) => this.mandateView(m.id))
       : [];
     const actions = info.enabled
-      ? this.all("SELECT * FROM pa_actions WHERE mandateId IS NULL AND status<>'obsolete' ORDER BY rowid").map((a) => ({
-          ...a,
-          payload: JSON.parse(a.payload),
-          snapshot: JSON.parse(a.snapshot),
-        }))
+      ? this.all(
+          `SELECT a.*, e.mandateId AS displayMandateId FROM pa_actions a JOIN pa_events e ON e.id=a.inputId
+          WHERE a.mandateId IS NULL AND a.status<>'obsolete' ORDER BY a.rowid`,
+        ).map((a) => {
+          const payload = JSON.parse(a.payload);
+          const snapshot = JSON.parse(a.snapshot);
+          const receipt = a.status === "accepted" && payload.operation ? taskActionReceipt(this, a.id, snapshot) : {};
+          return { ...a, ...receipt, payload, snapshot };
+        })
       : [];
     return {
       ...info,
@@ -231,7 +236,7 @@ export class PersonalAgent extends PaDispatch {
     check(ref, "派发引用不可用", 400);
     return ref;
   }
-  mutate(operation: string, id: string, raw: Row): Row {
+  mutate(operation: string, id: string, raw: Row, effects: CommittedEffect[] = []): Row {
     if (operation === "control") return control(this, id, raw);
     if (operation === "clear-chat") {
       const cleared = this.run(`UPDATE pa_events SET text='',data='{}',error=NULL,status='cleared'
@@ -279,18 +284,23 @@ export class PersonalAgent extends PaDispatch {
       return { inputId: this.event(mandateId ?? "chat", mandateId, "input", text(raw.text, "消息"), data, "pending") };
     }
     check(operation === "preview" || operation === "decision", "未知操作", 400);
-    return this.action(id, raw, operation === "preview");
+    return this.action(id, raw, operation === "preview", effects);
   }
   command(operation: string, id: string, raw: Row) {
     check(this.info().enabled, "个人 Agent 未启用", 403);
     check(raw.recipient === this.recipient, "模型接收方或工作机已变化，请刷新");
+    const effects: CommittedEffect[] = [];
     const receipt = this.host.store.command(
       "pa:owner",
       text(raw.requestId, "requestId", 128),
       operation + "/" + id,
       raw,
-      () => ({ status: 200, body: this.mutate(operation, id, raw) }),
+      () => ({ status: 200, body: this.mutate(operation, id, raw, effects) }),
     );
+    for (const effect of effects) effect(receipt.body);
+    if (operation === "decision" && receipt.body.operation === "append")
+      receipt.body = taskActionReceipt(this, id, receipt.body);
+    if (typeof receipt.body.taskId === "string") this.host.notifyTask?.(receipt.body.taskId);
     this.wake();
     if (receipt.body.assignmentId) this.host.schedule();
     return receipt;

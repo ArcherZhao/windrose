@@ -59,6 +59,14 @@ const definitions: Record<string, {
     },
     required: ["kind", "projectId", "tool", "instruction"], proposal: true,
   },
+  proposeTaskAction: {
+    description: "为已有任务保存待确认操作草稿。continue 为续聊，append 为追加到当前轮，cancel 为取消排队，stop 为停止执行。需使用真实任务和轮次 ID。续聊、追加须提供 instruction。",
+    properties: {
+      operation: choice(["continue", "append", "cancel", "stop"]),
+      taskId: text(), assignmentId: text(), instruction: text(8192),
+    },
+    required: ["operation", "taskId", "assignmentId"], proposal: true,
+  },
   proposeMandate: {
     description: "起草长期委托，用户一次确认后才能自动派发或补派。新建任务时 targets 传空数组，已有任务逐个指定要续接的轮次。自动派发默认 3 轮，0 轮只跟进",
     properties: {
@@ -138,7 +146,11 @@ export function validatePaToolArgs(name: string, args: unknown, access?: PaMemor
     }
   }
   if (!validField(args, object(properties, required ?? []))) throw new Error("PA 工具参数无效");
-  return args as Record<string, unknown>;
+  const record = args as Record<string, unknown>;
+  if (name === "proposeTaskAction" && (record.operation === "continue" || record.operation === "append") && !record.instruction) {
+    throw new Error("续聊或追加须提供 instruction");
+  }
+  return record;
 }
 
 /** The declared tools for one model request. */

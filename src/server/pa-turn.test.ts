@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.ts";
+import { sessionScopes } from "./dispatch-session.ts";
 import { ProjectCatalog } from "./project-management.ts";
 import { PersonalAgent } from "./pa-service.ts";
 import type { PaHost } from "./pa-dispatch.ts";
@@ -471,4 +472,89 @@ test("审稿可读，引用审稿时选择被审会话，委托内失败消息�
   pa.mutate("inputs", "", { retryId });
   await f.run();
   assert.equal(pa.get("SELECT status FROM pa_events WHERE id=?", retryId)?.status, "done");
+});
+
+test("PA 按 @ 所指轮次保存取消排队草稿，等待用户确认", async (t) => {
+  const f = await fixture(t, (_pa, request) => {
+    const input = JSON.parse(request.messages.find((message: any) => message.role === "user").content);
+    const { taskId, assignmentId } = input.authorizedContext.reference;
+    assert.equal(assignmentId, "queued-turn");
+    assert(request.tools.some((tool: any) => tool.function.name === "proposeTaskAction"));
+    return [call("cancel", "proposeTaskAction", { operation: "cancel", taskId, assignmentId })];
+  });
+  seedTask(f.pa);
+  f.pa.run("UPDATE tasks SET lifecycle='active' WHERE id='task'");
+  f.pa.run(`INSERT INTO assignments(id,task_id,tool_id,instruction,state)
+    VALUES('queued-turn','task','codex','等待检查','queued')`);
+  const id = f.submit({ reference: { taskId: "task", assignmentId: "queued-turn", projectId: "p" } });
+  await f.run();
+  const draft = f.pa.get("SELECT payload,status FROM pa_actions WHERE inputId=?", id)!;
+  assert.equal(draft.status, "pending");
+  const payload = JSON.parse(draft.payload);
+  assert.equal(payload.operation, "cancel");
+  assert.equal(payload.taskId, "task");
+  assert.equal(payload.assignmentId, "queued-turn");
+  assert.equal(f.pa.get("SELECT state FROM assignments WHERE id='queued-turn'")?.state, "queued");
+  assert.equal(f.pa.get("SELECT text FROM pa_events WHERE type='answer'")?.text, "已保存任务操作草稿，请核对并确认。");
+});
+
+test("续聊和追加缺少指令时不生成草稿，模型仍可回复", async (t) => {
+  const f = await fixture(t, (_pa, request, round) => {
+    if (round === 1) return ["continue", "append"].map(operation =>
+      call(operation, "proposeTaskAction", { operation, taskId: "task", assignmentId: "turn" }));
+    assert.match(toolOutput(request, "continue").error, /须提供 instruction/);
+    assert.match(toolOutput(request, "append").error, /须提供 instruction/);
+    return "请提供需要发送的指令";
+  });
+  seedTask(f.pa);
+  const id = f.submit();
+  await f.run();
+  assert.equal(f.pa.get("SELECT COUNT(*) AS n FROM pa_actions WHERE inputId=?", id)?.n, 0);
+  assert.equal(f.pa.get("SELECT text FROM pa_events WHERE type='answer'")?.text, "请提供需要发送的指令");
+});
+
+test("分叉未交付时确认，验收后只向交付的分支补派", async (t) => {
+  const { pa } = await fixture(t, () => [call("follow", "decide", {
+    next: "dispatch", instruction: "补充检查", verdicts: [{ criterionId: 1, status: "missing" }],
+  })]);
+  const { store, projects, requireTool } = pa.host;
+  const scopes = sessionScopes(projects.requireActive("p"), requireTool("codex"));
+  const root = store.createTask("p", "codex", "父会话");
+  store.succeed(root.assignmentId, "父结果", { id: "parent", scope: scopes.scope });
+  store.recordForkPoints(root.assignmentId, "parent", [{ cursorId: "end", position: "after", boundary: "after",
+    canFork: true, anchor: { type: "agent_message", position: "after", messageId: "end" } }]);
+  const branch = store.enqueue(root.taskId, "codex", "分支", null,
+    { ...scopes, sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: root.assignmentId, forkCursorId: "end" });
+  const input = pa.event("chat", null, "input", "跟进分支");
+  const { mandateId } = pa.proposeMandate(input, { targets: [branch], criteria: ["检查"], rounds: 1 });
+  pa.mutate("control", mandateId, { operation: "confirm", revision: 1 });
+  assert.equal(store.claim()?.assignmentId, branch.assignmentId);
+  const forkRoot = pa.get("SELECT fork_from_assignment_id AS id FROM assignment_sessions WHERE assignment_id=?", branch.assignmentId)!.id;
+  store.beginFork(forkRoot, branch.assignmentId);
+  store.recordFork(forkRoot, branch.assignmentId, "branch");
+  store.succeed(branch.assignmentId, "分支结果", { id: "branch", scope: scopes.scope });
+  pa.wake();
+  await pa.runner.current?.work;
+  const view = pa.mandateView(mandateId);
+  assert.equal(view.used, 1, view.reason);
+  const next = view.links.at(-1).assignmentId;
+  assert.equal(pa.get("SELECT requested_session_id AS id FROM assignment_sessions WHERE assignment_id=?", next)?.id, "branch");
+  assert.equal(store.claim(false, (id, action) => pa.validateAssignment(id, action))?.assignmentId, next);
+});
+
+test("委托回复中的逐次操作卡按原消息展示，保留手动身份", async (t) => {
+  const { pa, run } = await fixture(t, () => [
+    call("cancel", "proposeTaskAction", { operation: "cancel", taskId: "task", assignmentId: "queued-turn" }),
+  ]);
+  seedTask(pa);
+  pa.run("UPDATE tasks SET lifecycle='active'");
+  pa.run("INSERT INTO assignments(id,task_id,tool_id,instruction,state) VALUES('queued-turn','task','codex','检查','queued')");
+  const input = pa.event("chat", null, "input", "跟进");
+  const { mandateId } = pa.proposeMandate(input, { targets: [{ taskId: "task" }] }, true);
+  pa.event(mandateId, mandateId, "input", "取消排队", {}, "pending");
+  await run();
+  const [card] = pa.view().actions;
+  assert.equal(card.displayMandateId, mandateId);
+  assert.equal(card.mandateId, null);
+  assert.equal(card.status, "pending");
 });

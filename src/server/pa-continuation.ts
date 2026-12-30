@@ -49,10 +49,9 @@ export function readPaContinuation(records: PaRecords, store: Store,
   }
   // The scheduler serializes native session IDs per tool, even across projects
   // and scope migrations. Detect all known writers of this session, with the exact source assignment as the
-  // history boundary. Other sessions of the task, including forks of this one, stay meaningful on their own and
-  // don't make this session stale. Cursor forks of every tool are skipped: a cursor fork calls session/fork
-  // directly, without restoring this session, so it never writes here. This differs on purpose from the scheduler,
-  // which lets only some tools' cursor forks run beside the parent (parallelCursorForkToolIds).
+  // history boundary. A confirmed fork belongs to its actual branch. Until the branch is identified, only
+  // a recovery fork counts against its parent. A cursor fork calls session/fork without restoring the parent,
+  // while the scheduler may still serialize it for tools outside parallelCursorForkToolIds.
   const history = records.all(`
     SELECT a.id,a.rowid AS ordinal,a.task_id,a.state,a.started_at,a.cancelled_at,
       a.prompt_sent_at,a.prompt_accepted_at,a.prompt_session_id,a.execution_session_id,
@@ -64,10 +63,15 @@ export function readPaContinuation(records: PaRecords, store: Store,
     LEFT JOIN session_forks f ON f.source_assignment_id=s.fork_from_assignment_id
     LEFT JOIN results r ON r.assignment_id=a.id LEFT JOIN assignment_metrics m ON m.assignment_id=a.id
     LEFT JOIN assignment_execution_checkpoints c ON c.assignment_id=a.id
-    WHERE a.id<>? AND s.fork_cursor_id IS NULL AND a.tool_id=? AND ${dispatchHistoryTurn("a.")}
-      AND (s.session_id=? OR s.requested_session_id=? OR a.execution_session_id=? OR f.branch_session_id=?)
+    WHERE a.id<>? AND a.tool_id=? AND ${dispatchHistoryTurn("a.")}
+      AND (
+        (s.fork_from_assignment_id IS NULL AND ? IN (s.session_id,s.requested_session_id,a.execution_session_id))
+        OR (s.fork_from_assignment_id IS NOT NULL AND
+          (?=f.branch_session_id OR (f.branch_session_id IS NULL AND s.fork_cursor_id IS NULL
+            AND ? IN (s.requested_session_id,a.execution_session_id))))
+      )
     ORDER BY a.rowid
-  `, self, tool.id, source.sessionId, source.sessionId, source.sessionId, source.sessionId);
+  `, self, tool.id, source.sessionId, source.sessionId, source.sessionId);
   for (const row of history) {
     if (row.ordinal >= source.ordinal) check(!row.knownRewind, paContinuationRewound);
     if (row.id === assignmentId) continue;

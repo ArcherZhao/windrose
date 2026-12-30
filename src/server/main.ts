@@ -705,6 +705,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     memory, memoryWritable: Boolean(memory?.writable && memoryConfig.remoteWrites),
     progress: id => dispatchProgress(live.get(id)),
     wakePush: () => push.wake(),
+    stopAssignment, appendAssignment, notifyTask: taskId => { notifyTaskEvent(taskId); push.wake(); },
     queueAttention: (id, resolve) => push.queueAttention(id, resolve),
     schedule: () => schedule()},paConfig);
   const organizer = new PaOrganizer({
@@ -2500,25 +2501,32 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const { id } = request.params;
     const input = body(request);
     if (Object.keys(input).length) throw new RequestError(400, "停止执行请求需要空 JSON 对象");
-    const current = live.get(id);
-    let backgroundStopped = false;
+    let afterCommit: (() => void) | undefined;
     const receipt = write(request, `/api/assignments/${id}/stop`, input, () => {
-      if (!current?.stopController) return store.requestCheckedExecutionStop(id);
-      store.recordLiveStop(id);
-      // A delivered dispatch keeps only its background work running. Record that outcome with the receipt.
-      if (current.parentDelivered && !current.stopRequested) {
-        const feedback = stoppedFeedback(current);
-        if (feedback) store.saveProcessFeedback(id, feedback);
-        backgroundStopped = true;
-      }
-      return { status: 202, body: { taskId: current.taskId, assignmentId: id } };
+      const result = stopAssignment(id);
+      afterCommit = result.afterCommit;
+      return { status: result.status, body: result.body };
     });
-    // Stop only after the receipt commits, and only signal this exact execution.
-    if (backgroundStopped) current!.background = { outcome: "stopped" };
-    dispatch.requestStop(current);
-    executionRecovery.wake(true);
+    afterCommit?.();
     return reply.code(receipt.status).send(receipt.body);
   });
+
+  function stopAssignment(id: string) {
+    const current = live.get(id);
+    if (!current?.stopController) return { ...store.requestCheckedExecutionStop(id), afterCommit: () => executionRecovery.wake(true) };
+    store.recordLiveStop(id);
+    const backgroundStopped = current.parentDelivered && !current.stopRequested;
+    if (backgroundStopped) {
+      const feedback = stoppedFeedback(current);
+      if (feedback) store.saveProcessFeedback(id, feedback);
+    }
+    // Only signal this exact execution after its receipt commits.
+    return { status: 202, body: { taskId: current.taskId, assignmentId: id }, afterCommit: () => {
+      if (backgroundStopped) current.background = { outcome: "stopped" };
+      dispatch.requestStop(current);
+      executionRecovery.wake(true);
+    }};
+  }
 
   const executionConfirmationPath = "/api/assignments/:id/confirm-stopped";
   for (const path of [executionConfirmationPath, boundWorkstationPath(executionConfirmationPath)]) {
@@ -2725,6 +2733,15 @@ export function createApp(inputConfig: ServiceConfig, options: {
     });
   }
 
+  function appendAssignment(id: string, runningAssignmentId: string, requestId: string) {
+    const target = `/api/assignments/${id}/append`;
+    const current = live.get(runningAssignmentId);
+    if (!current) throw new RequestError(409, "目标派发已不在执行中", "ASSIGNMENT_NOT_RUNNING");
+    if (closing || current.stopRequested) throw new RequestError(409, "目标执行已请求停止", "ASSIGNMENT_STOPPING");
+    if (!current.submitAppend) throw new RequestError(409, "目标派发不支持补充指令", "STEERING_UNSUPPORTED");
+    return current.submitAppend(actor, requestId, target, id);
+  }
+
   const appendQueuedPath = "/api/assignments/:id/append";
   for (const path of [appendQueuedPath, boundWorkstationPath(appendQueuedPath)]) {
     app.post<{ Params: { id: string } }>(path, async (request, reply) => {
@@ -2741,11 +2758,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const replayed = store.commandReplay(actor, requestId, target, { runningAssignmentId });
       if (replayed) return reply.code(replayed.status).send(replayed.body);
 
-      const current = live.get(runningAssignmentId);
-      if (!current) throw new RequestError(409, "目标派发已不在执行中", "ASSIGNMENT_NOT_RUNNING");
-      if (closing || current.stopRequested) throw new RequestError(409, "目标执行已请求停止", "ASSIGNMENT_STOPPING");
-      if (!current.submitAppend) throw new RequestError(409, "目标派发不支持补充指令", "STEERING_UNSUPPORTED");
-      const receipt = current.submitAppend(actor, requestId, target, id);
+      const receipt = appendAssignment(id, runningAssignmentId, requestId);
       return reply.code(receipt.status).send(receipt.body);
     });
   }

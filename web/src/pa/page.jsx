@@ -6,6 +6,7 @@ import { InlineNotice } from "../components/ui/inline-notice.jsx";
 import { statusNames } from "../task-status.js";
 import { TaskHistory } from "../task-history.jsx";
 import { Composer } from "./composer.jsx";
+import { taskOperationAssignmentId } from "./dispatch-card.jsx";
 import { mergeEvents } from "./events.js";
 import { MandateCard } from "./mandate-card.jsx";
 import { needsYouCount, Rail } from "./rail.jsx";
@@ -157,7 +158,9 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
         setUncertain(null);
         if (command.path.endsWith("/decision") && command.body.decision === "confirm" &&
             result.data?.taskId && result.data.assignmentId) {
-          setReceipt({ taskId: result.data.taskId, assignmentId: result.data.assignmentId });
+          setReceipt({ taskId: result.data.taskId, assignmentId: result.data.assignmentId,
+            operation: result.data.operation, warning: result.data.warning,
+            outcome: result.data.outcome, runningAssignmentId: result.data.runningAssignmentId });
         }
         onSuccess?.(result.data);
       } else if (result.error.fromApi && result.error.status < 500) {
@@ -192,6 +195,15 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
   const missingQuote = Boolean(quoteId && !quote);
   const items = data ? timelineItems(events, data.actions ?? [], focus?.id, mandates) : [];
   const needsYou = data ? needsYouCount(data) : 0;
+  const receiptAction = receipt?.operation === "append" ? data?.actions?.find(action =>
+    action.payload.operation === "append" && action.assignmentId === receipt?.assignmentId) : null;
+  const receiptAssignmentId = taskOperationAssignmentId({
+    ...receipt, outcome: receiptAction?.outcome ?? receipt?.outcome,
+    runningAssignmentId: receiptAction?.runningAssignmentId ?? receipt?.runningAssignmentId,
+  });
+  const receiptWarning = receipt?.warning && !items.some(item =>
+    item.kind === "action" && item.action.assignmentId === receipt?.assignmentId && item.action.warning)
+    ? receipt.warning : null;
   const lastItem = items.at(-1)?.key;
   const mandateRef = useRef(null);
   useEffect(() => {
@@ -333,10 +345,13 @@ export function PersonalAgent({ client, api, workstationUuid, targetLabel, tools
             <button type="button" className="quiet" disabled={busy} onClick={() => { setUncertain(null); setWriteError(""); }}>结束核对</button>
           </div>}
         </div>}
-        {receipt && <div className="pa-receipt" role="status" aria-label="已受理派发回执">
-          <p>已受理派发</p>
-          <a href={taskHref(receipt.taskId, `assignment-${receipt.assignmentId}`)}
-            onClick={event => onFollowTask(event, receipt.taskId, false, `assignment-${receipt.assignmentId}`)}>查看派发</a>
+        {receipt && <div className="pa-receipt" role="status" aria-label={receipt.operation ? "已受理操作回执" : "已受理派发回执"}>
+          <p>{receipt.operation ? ({
+            continue: "已受理续聊", append: "已受理追加", cancel: "取消排队已提交", stop: "停止请求已提交",
+          })[receipt.operation] : "已受理派发"}</p>
+          {receiptWarning && <p className="pa-warn">{receiptWarning}</p>}
+          <a href={taskHref(receipt.taskId, `assignment-${receiptAssignmentId}`)}
+            onClick={event => onFollowTask(event, receipt.taskId, false, `assignment-${receiptAssignmentId}`)}>查看派发</a>
           <button type="button" className="quiet pa-receipt-close" aria-label="关闭回执" onClick={() => setReceipt(null)}>
             <X size={14} aria-hidden="true" /></button>
         </div>}

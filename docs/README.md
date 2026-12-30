@@ -19,7 +19,7 @@
 ## 未实现或待试用
 
 - [PA 上下文压缩](pa-context-compaction-plan.md)：待评审。
-- [PA 重新设计](pa-task-access-plan.md)：看懂和操作任务，自己派活、盯和验收，待确认。
+- [PA 重新设计](pa-task-access-plan.md)：看懂和操作任务，自己派活、盯和验收，已实现，待双机试用。
 - [通勤语音](commute-voice-plan.md)：设计 RFC，依据见[语音调研](voice-input-output-research.md)。
 - [PA 真实场景试用](personal-agent-trial-plan.md)：待试用。
 

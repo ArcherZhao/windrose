@@ -88,6 +88,8 @@
   display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px;
   border: 1px solid var(--line); border-radius: var(--radius-full); max-width: 100%; overflow: hidden; text-overflow: ellipsis;
 }
+.pa-operation-source { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.pa-operation-source small { color: var(--muted); }
 .pa-edit { display: grid; gap: 8px; }
 .pa-edit textarea { width: 100%; }
 .pa-edit-row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: var(--font-sm); }

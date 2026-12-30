@@ -88,6 +88,24 @@ test("等待目录时暂停再恢复，首派仅入队一次，恢复已入队�
   assert.equal(claim()?.assignmentId, restored.links[0].assignmentId);
   assert.equal(claim(), undefined);
 });
+test("首派在队列中修改委托，重新确认后复用任务并仅发送新目标", (t) => {
+  const { pa, draft, control, claim } = fixture(t);
+  const id = draft();
+  control(id, "confirm");
+  const original = pa.mandateView(id).links[0];
+  control(id, "edit");
+  const card = { ...pa.mandateView(id).card, goal: "只检查部署" };
+  control(id, "confirm", { card });
+  const updated = pa.mandateView(id);
+  assert.equal(updated.used, 1);
+  assert.equal(updated.links.length, 1);
+  assert.equal(updated.links[0].taskId, original.taskId);
+  assert.notEqual(updated.links[0].assignmentId, original.assignmentId);
+  assert.match(updated.links[0].instruction, /^只检查部署/);
+  assert.equal(claim()?.assignmentId, updated.links[0].assignmentId);
+  assert.equal(claim(), undefined);
+});
+
 test("领取后手动新轮撤销旧指令，不能写出，退轮只发生一次", (t) => {
   const { pa, draft, control, store, claim } = fixture(t);
   const id = draft();
@@ -157,4 +175,40 @@ test("引用早期轮次跟进，验收按原指令，工具设置按同会话�
   assert.deepEqual(card.criteria, ["原目标"]);
   assert.equal(card.modelId, "new");
   assert.equal(card.reasoningEffort, "high");
+});
+
+test("未交付的定点分叉不绑定父会话，也不覆盖父会话的执行设置", (t) => {
+  const { pa, store, draft, scope, control } = fixture(t);
+  const root = store.createTask("p", "codex", "父会话", undefined, { modelId: "parent-model" });
+  store.succeed(root.assignmentId, "原结果", { id: "parent", scope });
+  store.recordForkPoints(root.assignmentId, "parent", [
+    {
+      cursorId: "end",
+      position: "after",
+      boundary: "after",
+      canFork: true,
+      anchor: { type: "agent_message", position: "after", messageId: "end" },
+    },
+  ]);
+  const branch = store.enqueue(
+    root.taskId,
+    "codex",
+    "新分叉",
+    null,
+    {
+      scope,
+      previousScopes: [],
+      sessionId: null,
+      resumeFromAssignmentId: null,
+      forkFromAssignmentId: root.assignmentId,
+      forkCursorId: "end",
+    },
+    { modelId: "branch-model" },
+  );
+  const id = draft([branch]);
+  const card = pa.mandateView(id).card;
+  assert.equal(card.targets[0].sessionId, undefined);
+  assert.equal(card.modelId, "branch-model");
+  control(id, "stop");
+  assert.equal(pa.mandateView(draft([root])).card.modelId, "parent-model");
 });

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { decideOrganize, organizeExpiredHint, organizeSummary } from "../pa-organize.jsx";
 import { mandatePhase, mandateStatusLabel } from "./mandate-card.jsx";
+import { dispatchOperationLabel } from "./dispatch-card.jsx";
 
 function focusElement(id) {
   const node = document.getElementById(id);
@@ -85,9 +86,9 @@ function NeedsYou({ data, api, projectNames, onFocus, focusId, disabled, recover
     <ul>
       {mandates.map(mandate => <MandateRow key={mandate.id} {...{ mandate, focusId, onFocus }} />)}
       {drafts.map(action => <li key={action.id} className="pa-rail-item" data-phase="attention">
-        <button type="button" className="pa-rail-row" onClick={() => { onFocus(null); setTimeout(() => focusElement(`pa-action-${action.id}`)); }}>
-          <span>{action.status === "conflict" ? "目录被占用" : "派发待确认"}</span>
-          <small>{data.targets?.find(item => item.projectId === action.payload.projectId)?.name}</small>
+        <button type="button" className="pa-rail-row" onClick={() => { onFocus(action.displayMandateId ?? null); setTimeout(() => focusElement(`pa-action-${action.id}`)); }}>
+          <span>{action.status === "conflict" ? "目录被占用" : `${dispatchOperationLabel(action.payload.operation)}待确认`}</span>
+          <small>{action.payload.taskTitle || data.targets?.find(item => item.projectId === action.payload.projectId)?.name}</small>
         </button>
       </li>)}
       {organize.map(proposal => <OrganizeProposal key={proposal.id} {...{ proposal, data, api, projectNames, taskHref, onFollowTask,

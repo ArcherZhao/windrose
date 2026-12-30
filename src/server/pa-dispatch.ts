@@ -1,3 +1,4 @@
+import { draftTaskAction, confirmTaskAction, type CommittedEffect, type TaskActionHost } from "./pa-task-action.ts";
 import { assertPaContinuation, readPaContinuation } from "./pa-continuation.ts";
 import { sessionScopes } from "./dispatch-session.ts";
 import { randomUUID } from "node:crypto";
@@ -12,7 +13,7 @@ import { check, digest, PaRecords } from "./storage/pa.ts";
 import { text } from "./request-input.ts";
 import { RequestError } from "./request-error.ts";
 
-export type PaHost = {
+export type PaHost = TaskActionHost & {
   store: Store;
   config: ServiceConfig;
   projects: ProjectCatalog;
@@ -201,14 +202,32 @@ export class PaDispatch extends PaRecords {
       "PA 执行范围或目录占用已变化",
     );
   }
-  action(id: string, command: Record<string, any>, preview: boolean): Record<string, any> {
+  draftTaskAction(inputId: string, args: Record<string, any>) {
+    return draftTaskAction(this, inputId, args);
+  }
+  action(
+    id: string,
+    command: Record<string, any>,
+    preview: boolean,
+    effects: CommittedEffect[] = [],
+  ): Record<string, any> {
     const a = this.get("SELECT * FROM pa_actions WHERE id=?", id);
     check(a && a.digest === command.digest, "派发草稿已变化，请刷新");
+    const original = JSON.parse(a.payload);
     if (!preview && a.status === "accepted" && command.decision === "confirm")
-      return { taskId: a.taskId, assignmentId: a.assignmentId };
+      return original.operation ? JSON.parse(a.snapshot) : { taskId: a.taskId, assignmentId: a.assignmentId };
     check(a.status === "pending");
     if (preview) {
       this.run("UPDATE pa_actions SET status='obsolete' WHERE id=?", id);
+      if (original.operation) {
+        check(["continue", "append"].includes(original.operation), "此操作不可修改");
+        return this.draftTaskAction(a.inputId, {
+          operation: original.operation,
+          taskId: original.taskId,
+          assignmentId: original.assignmentId,
+          instruction: command.payload?.instruction,
+        });
+      }
       return this.draft(a.inputId, { ...JSON.parse(a.payload), ...command.payload });
     }
     if (command.decision === "reject") {
@@ -216,7 +235,8 @@ export class PaDispatch extends PaRecords {
       return { actionId: id };
     }
     check(command.decision === "confirm", "请明确确认或拒绝", 400);
-    const { payload, snapshot, settings } = this.prepare(JSON.parse(a.payload), a.mandateId);
+    if (original.operation) return confirmTaskAction(this, a, effects);
+    const { payload, snapshot, settings } = this.prepare(original, a.mandateId);
     check(a.digest === digest([id, payload, snapshot]), "执行设置变化，请重新预览");
     check(!this.conflict(snapshot), "目录正在使用或需要核对，请在空闲后重新确认");
     const { store, config } = this.host;

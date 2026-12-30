@@ -89,6 +89,9 @@ function needs(pa: PersonalAgent, m: State, reason: string) {
   m.waiting = undefined;
   save(pa, m, "needs_user");
 }
+// For a fork the requested ID names the parent, never the selected branch.
+const targetSession =
+  "coalesce(s.session_id, CASE WHEN s.fork_from_assignment_id IS NULL THEN s.requested_session_id END)";
 function normalize(pa: PersonalAgent, raw: Row, watch: boolean, id: string, ref?: Row): Card {
   const rounds = watch ? 0 : (raw.rounds ?? 3);
   check(Number.isInteger(rounds) && rounds >= 0 && rounds <= 10, "自动派发轮数须为 0 至 10");
@@ -104,8 +107,39 @@ function normalize(pa: PersonalAgent, raw: Row, watch: boolean, id: string, ref?
       ? (pa.get("SELECT source_assignment_id AS source FROM assignment_reviews WHERE assignment_id=?", selectedId)
           ?.source ?? selectedId)
       : undefined;
+    check(
+      !pa.get(
+        `SELECT 1 FROM pa_mandates m,json_each(m.data,'$.card.targets') j
+      WHERE m.id<>? AND m.status NOT IN ('completed','stopped') AND json_extract(j.value,'$.taskId')=?`,
+        id,
+        taskId,
+      ),
+      "任务已在其他委托中",
+    );
+    // An edited first dispatch can leave its task with no usable turn.
+    // Reuse only this mandate's own empty task, never the revoked assignment.
+    if (
+      !watch &&
+      rounds > 0 &&
+      selected.length === 1 &&
+      pa.get(
+        `SELECT 1 FROM pa_actions WHERE mandateId=? AND taskId=? AND status='obsolete'
+       AND (? IS NULL OR assignmentId=?)`,
+        id,
+        taskId,
+        assignmentId ?? null,
+        assignmentId ?? null,
+      )
+    ) {
+      const current = get(pa, id);
+      if (current.pendingFirst && current.card.targets[0]?.taskId === taskId && !rows(pa, current).length) {
+        check(pa.host.store.writableTask(taskId).projectId === projectId, "首派任务项目已变化");
+        targets.push({ taskId });
+        continue;
+      }
+    }
     const row = pa.get(
-      `SELECT a.id,a.tool_id,a.instruction,t.project_id,s.session_id,s.requested_session_id FROM tasks t
+      `SELECT a.id,a.tool_id,a.instruction,t.project_id,${targetSession} AS sessionId FROM tasks t
     JOIN assignments a ON a.task_id=t.id LEFT JOIN assignment_sessions s ON s.assignment_id=a.id
     WHERE t.lifecycle='active' AND t.id=? AND (? IS NULL OR a.id=?) AND ${dispatchHistoryTurn("a.")}
     AND NOT EXISTS (SELECT 1 FROM assignment_reviews WHERE assignment_id=a.id) AND a.cancelled_at IS NULL
@@ -117,16 +151,7 @@ function normalize(pa: PersonalAgent, raw: Row, watch: boolean, id: string, ref?
     check(row, "任务或目标轮次不可用");
     projectId ??= row.project_id;
     check(row.project_id === projectId && !targets.some((t) => t.taskId === taskId), "任务须同项目且不能重复");
-    check(
-      !pa.get(
-        `SELECT 1 FROM pa_mandates m,json_each(m.data,'$.card.targets') j
-      WHERE m.id<>? AND m.status NOT IN ('completed','stopped') AND json_extract(j.value,'$.taskId')=?`,
-        id,
-        taskId,
-      ),
-      "任务已在其他委托中",
-    );
-    targets.push({ taskId, assignmentId: row.id, sessionId: row.session_id ?? row.requested_session_id ?? undefined });
+    targets.push({ taskId, assignmentId: row.id, sessionId: row.sessionId ?? undefined });
     base ??= row;
   }
   check(projectId, "缺少项目");
@@ -136,7 +161,7 @@ function normalize(pa: PersonalAgent, raw: Row, watch: boolean, id: string, ref?
   const latest = sessionId
     ? pa.get(
         `SELECT a.id FROM assignments a JOIN assignment_sessions s ON s.assignment_id=a.id
-   WHERE a.task_id=? AND a.tool_id=? AND coalesce(s.session_id,s.requested_session_id)=?
+   WHERE a.task_id=? AND a.tool_id=? AND ${targetSession}=?
    AND a.cancelled_at IS NULL AND ${dispatchHistoryTurn("a.")} ORDER BY a.rowid DESC LIMIT 1`,
         targets[0].taskId,
         tool,
@@ -279,7 +304,7 @@ export function control(pa: PersonalAgent, id: string, raw: Row) {
     m.card = card;
     m.title = card.goal;
     m.snapshot = card.rounds ? scope(pa, m) : undefined;
-    m.pendingFirst = !card.targets.length;
+    m.pendingFirst = !card.targets.length || (card.targets.length === 1 && !card.targets[0].assignmentId);
     m.seen = undefined;
     m.last = undefined;
     m.verdicts = undefined;

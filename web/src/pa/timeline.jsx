@@ -7,11 +7,11 @@ import { timeLabel } from "./labels.js";
 
 export function timelineItems(events, actions, focusId, mandates = []) {
   const visible = events.filter(event => !event.contextOnly && (!focusId || event.mandateId === focusId));
+  const scopedActions = focusId ? actions.filter(action => action.displayMandateId === focusId) : actions;
   const byAnchor = new Map();
   const inputs = new Map(events.map(event => [event.id, event]));
   const placed = new Set();
-  for (const action of actions) {
-    if (focusId && action.mandateId !== focusId) continue;
+  for (const action of scopedActions) {
     const input = inputs.get(action.inputId);
     const anchor = input?.decision && inputs.has(input.decision) ? input.decision : input?.id;
     if (!anchor) continue;
@@ -34,9 +34,8 @@ export function timelineItems(events, actions, focusId, mandates = []) {
       items.push({ kind: "action", key: `action-${action.id}`, action });
     }
   }
-  for (const action of actions) {
-    if (!placed.has(action.id) && (!focusId || action.mandateId === focusId) &&
-        ["pending", "conflict"].includes(action.status))
+  for (const action of scopedActions) {
+    if (!placed.has(action.id) && ["pending", "conflict"].includes(action.status))
       items.push({ kind: "action", key: `action-${action.id}`, action });
   }
   return items;

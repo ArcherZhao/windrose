@@ -185,6 +185,7 @@ export function MandateCard({ mandate, data, tools, tasks, taskHistory, disabled
   const [acting, setActing] = useState(null);
   const [stoppable, setStoppable] = useState([]);
   const ended = status === "stopped" || status === "completed";
+  const unanswered = Boolean(mandate.question && !mandate.answer);
   const edit = () => {
     if (status === "pending") setEditing(true);
     else void control(mandate, "edit", {}, () => setEditing(true));
@@ -238,7 +239,7 @@ export function MandateCard({ mandate, data, tools, tasks, taskHistory, disabled
     {mandate.reason && <p className="pa-hint" role="status">{mandate.reason}</p>}
     {mandate.waitingFor && <p className="pa-hint" role="status">等待目录释放 · <TaskLink item={{ taskId: mandate.waitingFor }}
       {...{ taskHref, onFollowTask }}>{titles.get(mandate.waitingFor) ?? "查看占用任务"}</TaskLink></p>}
-    {status === "needs_user" && mandate.question && <form className="pa-edit" onSubmit={event => {
+    {status === "needs_user" && unanswered && <form className="pa-edit" onSubmit={event => {
       event.preventDefault();
       if (answer.trim() && !disabled) void operation("answer", { answer: answer.trim() }, () => setAnswer(""));
     }}>
@@ -254,7 +255,7 @@ export function MandateCard({ mandate, data, tools, tasks, taskHistory, disabled
         onClick={() => void operation("pause")}>暂停</button>}
       {status === "paused" && <button type="button" className="tool-primary" disabled={disabled}
         onClick={() => void operation("resume")}>恢复</button>}
-      {status === "needs_user" && !mandate.question && <button type="button" className="quiet" disabled={disabled}
+      {status === "needs_user" && !unanswered && <button type="button" className="quiet" disabled={disabled}
         onClick={() => void operation("retry")}>重试验收</button>}
       {status === "needs_user" && <button type="button" className="quiet" disabled={disabled}
         onClick={() => void operation("complete")}>标为完成</button>}

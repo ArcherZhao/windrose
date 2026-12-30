@@ -108,6 +108,11 @@ export async function runClaim(pa: PersonalAgent, event: Row, signal: AbortSigna
           complete("已保存派发草稿，请核对并确认。", null);
           return draft;
         }
+        if (name === "proposeTaskAction") {
+          const draft = pa.draftTaskAction(event.id, args);
+          complete("已保存任务操作草稿，请核对并确认。", null);
+          return draft;
+        }
         const watch = name === "watchTask";
         const draft = pa.proposeMandate(event.id, args, watch);
         complete(watch ? "已开始跟进任务，任务结束后验收。" : "已保存委托草稿，请核对并确认。", null);

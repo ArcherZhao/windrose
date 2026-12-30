@@ -34,13 +34,20 @@ const agent = `
     if (method === "initialize") {
       reply(v2 ? { protocolVersion: 2, info: { name: "codex-acp", version: "1" }, capabilities: { session: {} } } :
         { protocolVersion: 1, agentInfo: { name: "codex-acp" },
-        agentCapabilities: { sessionCapabilities: { resume: {} } } });
+        agentCapabilities: { sessionCapabilities: { resume: {}, ...(scenario.startsWith("fork-") ? { fork: {}, list: {} } : {}) } } });
     } else if (method === "session/new") {
       if (v2) update("pa-session", { sessionUpdate: "state_update", state: "idle" });
       reply({ sessionId: "pa-session", ...settings });
     } else if (method === "session/list") {
-      reply({ sessions: [{ sessionId: "pa-session", cwd: process.cwd() }] });
+      reply({ sessions: (scenario.startsWith("fork-") ? ["pa-session", "pa-branch"] : ["pa-session"])
+        .map(sessionId => ({ sessionId, cwd: process.cwd() })) });
+    } else if (method === "session/fork") {
+      reply({ sessionId: "pa-branch", ...settings });
     } else if (method === "session/resume") {
+      if (scenario === "fork-recovery" && params.sessionId === "pa-session") {
+        send({ id, error: { code: -32600, message: "已有写入方", data: { reason: "thread_active_writer" } } });
+        continue;
+      }
       if (scenario === "pause-resume") {
         while (!existsSync(trace + ".resume")) await delay(20);
       }
@@ -137,8 +144,13 @@ function fixture(t: TestContext, scenario = "normal", additional = false) {
       sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: assignmentId, forkCursorId,
       ...sessionScopes(projects.requireActive("one"), tool),
     }, undefined, undefined, undefined, undefined, elsewhere ? { target: { new: { title: "fork" } } } : undefined);
+  const appendRecoveryFork = (taskId: string, assignmentId: string) =>
+    store.enqueue(taskId, tool.id, "fork", null, {
+      sessionId: null, resumeFromAssignmentId: null, forkFromAssignmentId: assignmentId,
+      ...sessionScopes(projects.requireActive("one"), tool),
+    });
   return { get scope() { return sessionScopes(projects.requireActive("one"), tool).scope; },
-    get store() { return store; }, get pa() { return pa; }, one, two, extra, appendCursorFork,
+    get store() { return store; }, get pa() { return pa; }, one, two, extra, appendCursorFork, appendRecoveryFork,
     releaseResume: () => writeFileSync(trace + ".resume", ""),
     createMandate, newDraft, continueDraft, confirm, newRoot, appendManual, run, wire, reopen };
 }
@@ -356,3 +368,52 @@ test("恢复时已撤销且未写出的补派不阻断同会话后续续接",asy
   await f.run();
   assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?",next.assignmentId)?.state,"succeeded");
 });
+
+
+for (const kind of ["recovery", "cursor", "cursor-cross-task"] as const) {
+  test(`PA 续接已交付的本机分支（${kind}）时只向分支写出`, async t => {
+    const f = fixture(t, kind === "recovery" ? "fork-recovery" : "fork-cursor");
+    const { taskId, assignmentId } = await f.newRoot();
+    let fork: ReturnType<typeof f.appendCursorFork>;
+    if (kind === "recovery") {
+      const failed = f.appendManual(taskId, assignmentId);
+      await f.run();
+      assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?", failed.assignmentId)?.state, "failed");
+      fork = f.appendRecoveryFork(taskId, failed.assignmentId);
+    } else {
+      f.store.recordForkPoints(assignmentId, "pa-session", [{ cursorId: "root-end", position: "after", boundary: "after",
+        canFork: true, anchor: { type: "agent_message", position: "after", messageId: "root-end" } }]);
+      fork = f.appendCursorFork(taskId, assignmentId, "root-end", kind === "cursor-cross-task");
+    }
+    // The queued fork uses its special scope. Delivery promotes only the new branch to the ordinary scope.
+    assert.equal(f.pa.get("SELECT scope FROM assignment_sessions WHERE assignment_id=?", fork.assignmentId)?.scope, "fork:" + f.scope);
+    await f.run();
+    const forkSession = f.store.assignmentSession(fork.assignmentId);
+    assert.equal(forkSession?.scope, f.scope);
+    assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?", fork.assignmentId)?.state, "succeeded");
+    assert.equal(forkSession?.requestedSessionId, "pa-session");
+    const delivered = f.pa.get("SELECT session_id AS id FROM assignment_sessions WHERE assignment_id=?", fork.assignmentId);
+    assert.equal(delivered?.id, "pa-branch");
+    f.reopen();
+    const mandate = f.createMandate();
+    const accepted = f.confirm(f.continueDraft(mandate, fork.taskId, fork.assignmentId));
+    await f.run();
+    assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?", accepted.assignmentId)?.state, "succeeded");
+    const resumes = f.wire().filter(event => event.method === "session/resume");
+    const prompts = f.wire().filter(event => event.method === "session/prompt");
+    assert.equal(resumes.at(-1)?.params.sessionId, "pa-branch");
+    assert.deepEqual(prompts.at(-1)?.params.prompt, [{ type: "text", text: "check again" }]);
+    assert.equal(prompts.at(-1)?.params.sessionId, "pa-branch");
+
+    const descendant = f.confirm(f.continueDraft(mandate, fork.taskId, accepted.assignmentId));
+    await f.run();
+    assert.equal(f.pa.get("SELECT state FROM assignments WHERE id=?", descendant.assignmentId)?.state, "succeeded");
+    assert.equal(f.wire().filter(event => event.method === "session/prompt").at(-1)?.params.sessionId, "pa-branch");
+    if (kind !== "recovery") {
+      const pending = f.appendManual(fork.taskId, descendant.assignmentId);
+      assert.throws(() => f.continueDraft(mandate, fork.taskId, descendant.assignmentId), /未结算/);
+      f.store.cancelQueued(pending.assignmentId);
+      assert.ok(f.continueDraft(mandate, taskId, assignmentId), "分支新轮不使父会话失效");
+    }
+  });
+}
