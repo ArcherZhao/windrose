@@ -29,7 +29,7 @@ export function isProjectKey(value: string) {
   return false;
 }
 
-function originIdentity(origin: string) {
+function canonicalOrigin(origin: string) {
   const invalid = () => new Error("无法规范化 Git origin 的仓库身份，请配置 project.memoryKey");
   if (/[\s\\\u0000-\u001f\u007f]/u.test(origin)) throw invalid();
   const scp = !origin.includes("://") && /^(?:([^@/:]+)@)?(\[[a-f\d:]+\]|[A-Za-z\d][A-Za-z\d.-]*):([^:]+)$/iu.exec(origin);
@@ -52,22 +52,21 @@ function originIdentity(origin: string) {
   if (githubRepo && ((url.protocol === "https:" && !url.port) ||
     (url.protocol === "ssh:" && url.username === "git" && !url.password && (!url.port || url.port === "22") &&
       !url.search && !url.hash))) {
-    return { canonical: `${hostname}/${segments.join("/").replace(/\.git$/u, "")}` };
+    return `${hostname}/${segments.join("/").replace(/\.git$/u, "")}`;
   }
   // Generic SSH users, aliases and relative paths do not identify the same server-side repository.
   // Generic HTTP credentials or query parameters can also select a tenant; require a deliberate key.
   if (url.protocol === "ssh:" || url.username || url.password || url.search) throw invalid();
   const standardPort = url.protocol === "git:" && url.port === "9418";
   const authority = hostname + (url.port && !standardPort ? `:${url.port}` : "");
-  const oldPath = segments.filter(Boolean).map(encodeURIComponent).join("/").replace(/\.git$/u, "");
-  // Use the actual routed HTTP path, retaining distinctions the legacy host/path key dropped.
-  return { canonical: `${url.protocol}//${authority}${rawPath}`, legacy: `${authority}/${oldPath}` };
+  // Keep the actual routed HTTP path: its case, encoding and suffix can select different repositories.
+  return `${url.protocol}//${authority}${rawPath}`;
 }
 
-function gitProjectKey(origin: string, effective = false) {
+function gitProjectKey(origin: string) {
   const safeSlug = origin.toLowerCase().replace(/[^a-z0-9]+/gu, "-")
     .replace(/^-|-$/gu, "").slice(0, 80).replace(/-$/u, "") || "repository";
-  const digest = contentHash(effective ? `git-origin-effective-v2\0${origin}` : origin);
+  const digest = contentHash(`git-origin-effective-v2\0${origin}`);
   return `git~${safeSlug}~${digest.slice(0, 12)}`;
 }
 
@@ -100,19 +99,8 @@ export function getProjectIdentity(project: MemoryProject, workstationUuid: stri
     const expanded = readGit(cwd, ["remote", "get-url", "--all", "origin"]);
     if (expanded.status === 0 && !expanded.error) {
       if (!/^[^\r\n]+\r?\n$/u.test(expanded.stdout)) throw new Error("Git origin 不唯一，请配置 project.memoryKey");
-      const { canonical, legacy } = originIdentity(expanded.stdout.replace(/\r?\n$/u, ""));
-      // The stored URL in older versions did not demonstrate the effective Git destination.
-      const previous = new Set([canonical, ...(legacy ? [legacy] : [])]);
-      const configured = readGit(cwd, ["config", "--null", "--get-all", "remote.origin.url"]);
-      if (configured.status === 0 && !configured.error && /^[^\0\r\n]+\0$/u.test(configured.stdout)) {
-        try {
-          const raw = originIdentity(configured.stdout.slice(0, -1));
-          previous.add(raw.canonical);
-          if (raw.legacy) previous.add(raw.legacy);
-        } catch { /* A persisted older key is never trusted. */ }
-      }
-      return { key: gitProjectKey(canonical, true), metadata: { kind: "git", canonicalOriginUrl: canonical },
-        legacyKeys: [...previous].map(origin => gitProjectKey(origin)) };
+      const canonical = canonicalOrigin(expanded.stdout.replace(/\r?\n$/u, ""));
+      return { key: gitProjectKey(canonical), metadata: { kind: "git", canonicalOriginUrl: canonical } };
     }
     if (expanded.error || expanded.status !== 2 || expanded.stderr.trim() !== "error: No such remote 'origin'") {
       throw new Error("无法确认 Git origin 的有效地址，请配置 project.memoryKey");
@@ -136,13 +124,7 @@ export function checkProjectIdentity(root: string, identity: ProjectIdentity, re
   const path = `projects/${identity.key}`;
   try {
     const directory = lstatSync(memoryPath(root, path), { throwIfNoEntry: false });
-    if (!directory) {
-      const projects = memoryPath(root, "projects");
-      const legacy = identity.legacyKeys?.filter(key => isProjectKey(key) && lstatSync(join(projects, key), { throwIfNoEntry: false }));
-      return { exists: false, valid: true, ...(legacy?.length ? {
-        warning: `已保留归属未确认的旧项目记忆：${legacy.join("、")}。确认归属后再迁移。`,
-      } : {}) };
-    }
+    if (!directory) return { exists: false, valid: true };
     if (directory.isDirectory()) {
       const file = readMemoryFile(root, path + "/project.meta.json", projectMetadataByteLimit);
       if (!file && retryUnavailable) throw new Error("项目元数据暂缺");

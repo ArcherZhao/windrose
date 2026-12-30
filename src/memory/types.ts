@@ -6,7 +6,7 @@ export type ProjectMetadata =
   | { kind: "shared"; memoryKey: string }
   | { kind: "git"; canonicalOriginUrl: string }
   | { kind: "local"; workstationUuid: string; projectId: string };
-export type ProjectIdentity = { key: string; metadata: ProjectMetadata; legacyKeys?: string[] };
+export type ProjectIdentity = { key: string; metadata: ProjectMetadata };
 
 export type MemoryScope = "global" | `project:${string}`;
 
