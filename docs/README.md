@@ -19,7 +19,6 @@
 ## 未实现或待试用
 
 - [PA 上下文压缩](pa-context-compaction-plan.md)：待评审。
-- [项目身份识别的同步 git 优化](project-identity-git-plan.md)：待评审。
 - [通勤语音](commute-voice-plan.md)：设计 RFC，依据见[语音调研](voice-input-output-research.md)。
 - [PA 真实场景试用](personal-agent-trial-plan.md)：待试用。
 
@@ -44,6 +43,7 @@
 - [个人助理](personal-assistant-plan.md)
 - [PA 运行时](personal-agent-runtime-plan.md)、[PA 重设计](pa-redesign-plan.md)、[主动跟进](personal-agent-phase-b-plan.md)、[Phase A 验收](personal-agent-phase-a-acceptance.md)
 - [记忆重设计](memory-redesign-plan.md)（已实现）
+- [项目身份识别的同步 git 优化](project-identity-git-plan.md)
 
 **远程与多机**
 

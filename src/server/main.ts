@@ -18,7 +18,7 @@ import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMateria
   isSourceRange, normalizeExternalHandoff, type ExternalHandoff } from "../handoff.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
-import { checkProjectIdentity, getProjectIdentity, isUuid4 } from "../memory/project-key.ts";
+import { checkProjectIdentity, getProjectIdentity, isUuid4, readProjectIdentity } from "../memory/project-key.ts";
 import { MemoryService } from "../memory/service.ts";
 import type { CompiledContext, ContextOptions, ProjectIdentity } from "../memory/types.ts";
 import { nextMemoryBatch } from "./memory-signals.ts";
@@ -482,7 +482,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   let projects: ProjectCatalog;
   let history: HistoryReader | null;
   let memory: MemoryService | undefined;
-  let memoryProjectIdentity: (project: Project) => ProjectIdentity | undefined;
+  let memoryProjectIdentity: (project: Project) => Promise<ProjectIdentity | undefined>;
   let memoryIdle = () => false;
   const vapidSubject = pushSubject(config, configuredRemote?.origin);
   const fallbackVapidSubject = config.pushVapidSubject === undefined ? undefined : vapidSubject;
@@ -509,11 +509,10 @@ export function createApp(inputConfig: ServiceConfig, options: {
       try { return getProjectIdentity(project, identity.workstationUuid); }
       catch { return undefined; }
     }
-    function verifiedProjectIdentity(project: Project) {
-      const current = projectIdentity(project);
-      return current && checkProjectIdentity(effectiveMemory.root, current).valid ? current : undefined;
-    }
-    memoryProjectIdentity = effectiveMemory.enabled ? verifiedProjectIdentity : projectIdentity;
+    memoryProjectIdentity = async project => {
+      const current = await readProjectIdentity(project, identity.workstationUuid);
+      return !effectiveMemory.enabled || checkProjectIdentity(effectiveMemory.root, current).valid ? current : undefined;
+    };
     if (effectiveMemory.enabled) {
       memory = new MemoryService(effectiveMemory, store, {
         readOnly: databasePath === ":memory:" && memoryConfig.root === readMemoryConfig(undefined, process.cwd()).root,
@@ -2247,15 +2246,29 @@ export function createApp(inputConfig: ServiceConfig, options: {
     } };
   }
 
-  function contextFreezer(project: Project, toolId: string, instruction: string, context: ContextOptions,
-    preview: boolean, fileReferenceInput?: FileReferenceInput, external?: ExternalHandoff,
+  type ResolvedMemoryProject = { cwd: string; memoryKey?: string; identity?: ProjectIdentity };
+
+  /** Runs Git before the write transaction. The transaction reports an unavailable project, after checking for a replay. */
+  async function resolveMemoryProject(find: () => Project, context?: ContextOptions): Promise<ResolvedMemoryProject | undefined> {
+    if (!memory || !context) return;
+    let project: Project;
+    try { project = find(); } catch { return; }
+    const { cwd, memoryKey } = project;
+    return { cwd, memoryKey, identity: await memory.resolveIdentity(project, context) };
+  }
+
+  function contextFreezer(project: Project, resolved: ResolvedMemoryProject | undefined, toolId: string, instruction: string,
+    context: ContextOptions, preview: boolean, fileReferenceInput?: FileReferenceInput, external?: ExternalHandoff,
     revision?: { revisionOfReviewId: string; revisionQuoteRange?: { start: number; end: number } }): FreezeContext {
     return draft => {
       if (!memory) throw new RequestError(404, "工作机未启用上下文编译", "MEMORY_DISABLED");
+      if (resolved?.cwd !== project.cwd || resolved.memoryKey !== project.memoryKey) {
+        throw new RequestError(409, "项目目录已变化，请重新预览后确认", "CONTEXT_PREVIEW_STALE");
+      }
       let compiled;
       try {
         const { previewDigest: _previewDigest, ...options } = context;
-        compiled = memory.compile({ ...draft, project, toolId, context: options });
+        compiled = memory.compile({ ...draft, project, toolId, context: options }, resolved.identity);
         if (external) {
           const previewDigest = createHash("sha256")
             .update(JSON.stringify(["windrose-external-v1", compiled.previewDigest, external])).digest("hex");
@@ -2344,6 +2357,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
     const session = sessionId ? { sessionId } : {};
     const settings = readDispatchSettings(request, value, Boolean(preview), toolId, approvalEnabled());
+    const memoryProject = await resolveMemoryProject(() => projects.requireActive(projectId, true), context);
     const action = () => {
       requireDispatchTargetKind(projectId, kind);
       const project = projectForFileReferences(projectId, fileReferenceInput?.fileReferenceBinding, true);
@@ -2351,7 +2365,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       const tool = requireTool(toolId);
       const fileReferences = fileReferenceInput && admitProjectFileReferences(project, store.memoryIdentity().workstationUuid, fileReferenceInput);
       const resume = sessionId ? { sessionId, resumeFromAssignmentId: null, ...sessionScopes(project, tool) } : undefined;
-      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences, externalHandoff);
+      const freezeContext = context && contextFreezer(project, memoryProject, toolId, instruction, context, Boolean(preview), fileReferences, externalHandoff);
       if (preview) return { status: 200,
         body: publicContextPreview(store.previewDispatch({ projectId: project.id }, toolId, instruction, null, resume, settings,
           undefined, { freezeContext: freezeContext!, externalHandoff }), preview, fileReferences) };
@@ -2482,6 +2496,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         }
       }
     }
+    const memoryProject = await resolveMemoryProject(() => projects.requireActive(store.writableTask(id).projectId), context);
     const action = () => {
       const project = projectForFileReferences(store.writableTask(id).projectId, fileReferenceInput?.fileReferenceBinding);
       if (expectedTaskVersion) {
@@ -2498,7 +2513,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
         ...(forkCursorId ? { forkCursorId } : {}),
         ...(recentScopes ?? sessionScopes(project, tool)),
       } : undefined;
-      const freezeContext = context && contextFreezer(project, toolId, instruction, context, Boolean(preview), fileReferences, undefined, revision);
+      const freezeContext = context && contextFreezer(project, memoryProject, toolId, instruction, context, Boolean(preview), fileReferences, undefined, revision);
       if (preview) return { status: 200, body: publicContextPreview(store.previewDispatch(id, toolId, instruction,
         sourceResultId, resume, settings, sourceRange, { material, freezeContext: freezeContext!, revision }), preview, fileReferences) };
       return {

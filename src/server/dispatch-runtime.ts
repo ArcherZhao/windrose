@@ -796,7 +796,7 @@ export function createDispatchRuntime({
   notifyTaskEvent: (taskId: string, terminal?: LiveDispatch) => void;
   stopAfterStorageFailure: (error: unknown) => void;
   onSettled?: (taskId: string, unconfirmed?: boolean) => void;
-  memoryProjectIdentity?: (project: Project) => ProjectIdentity | undefined;
+  memoryProjectIdentity?: (project: Project) => Promise<ProjectIdentity | undefined>;
   memoryRoot?: string;
   isPrivateReviewPath?: PrivatePathCheck;
   validatePaAssignment?: (assignmentId: string, actionId: string) => void;
@@ -811,18 +811,21 @@ export function createDispatchRuntime({
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;
 
-  function identifyForMemory(project: Project) {
-    try { return memoryProjectIdentity?.(project); }
+  async function identifyForMemory(project: Project) {
+    try { return await memoryProjectIdentity?.(project); }
     catch { return undefined; }
   }
 
-  function verifyMemoryProject(initial: ExecutionMemoryProject | undefined) {
-    if (!initial) return undefined;
+  function currentMemoryProject(initial: ExecutionMemoryProject) {
     try {
       const current = projects.requireActive(initial.projectId);
-      if (realpathSync(current.cwd) !== initial.cwd) return undefined;
-      return sameMemoryProjectIdentity(initial.identity, identifyForMemory(current)) ? initial.identity : undefined;
+      return realpathSync(current.cwd) === initial.cwd ? current : undefined;
     } catch { return undefined; }
+  }
+
+  async function verifyMemoryProject(initial: ExecutionMemoryProject | undefined) {
+    const current = initial && currentMemoryProject(initial);
+    return current && sameMemoryProjectIdentity(initial.identity, await identifyForMemory(current)) ? initial.identity : undefined;
   }
 
   async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
@@ -957,9 +960,9 @@ export function createDispatchRuntime({
       await flushPromptEvidence();
       current.deliveredText = delivered.text;
       const session = delivered.sessionId ? { id: delivered.sessionId, scope } : undefined;
-      feedbackWrites = feedbackWrites.then(() => retryBusy(() => {
+      feedbackWrites = feedbackWrites.then(() => verifyMemoryProject(sentMemoryProject)).then(memoryProof => retryBusy(() => {
         store.succeed(assignmentId, delivered.text, session, parentTelemetry ?? telemetry, delivered.deliveryEvidence, delivered.messageBoundaries,
-          collectDiffs ? delivered.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
+          collectDiffs ? delivered.diffCandidates : undefined, memoryProof ?? null,
           config.memory?.enabled !== false, undefined, completedProcessFeedback(current, delivered.text),
           undefined, delivered.cursor, delivered.forkPoints, true);
         current.parentDelivered = true;
@@ -1135,7 +1138,7 @@ export function createDispatchRuntime({
         throw new ToolFailure(new FileReferenceBindingChanged().message, false, "starting");
       }
       const context = store.frozenContextForExecution(assignmentId);
-      const projectIdentity = identifyForMemory(project);
+      const projectIdentity = await identifyForMemory(project);
       if (context?.unverifiedProjectMemory || (context?.projectProof &&
           !sameMemoryProjectIdentity(context.projectProof, projectIdentity))) {
         throw new ToolFailure(contextIdentityChanged, false, "starting");
@@ -1249,13 +1252,13 @@ export function createDispatchRuntime({
             throw new ToolFailure(paContinuationUnverified);
           }
           const candidate = observedMemoryProject && (!cwd || observedMemoryProject.cwd === cwd) ? observedMemoryProject : undefined;
-          const proof = verifyMemoryProject(candidate);
-          sentMemoryProject = proof ? candidate : undefined;
+          // The origin was checked at startup and is checked again on delivery. Only the directory is rechecked here.
+          sentMemoryProject = candidate && currentMemoryProject(candidate) ? candidate : undefined;
           observedMemoryProject = sentMemoryProject;
           if (context?.projectProof && !sentMemoryProject) {
             throw new ToolFailure(contextIdentityChanged, false, "configuring_session");
           }
-          store.recordPromptAttempt(assignmentId, proof ?? null, sessionId);
+          store.recordPromptAttempt(assignmentId, sentMemoryProject?.identity ?? null, sessionId);
           if (current.acpVersion === 2) {
             current.promptStatus = "pending";
             reportChange();
@@ -1516,10 +1519,11 @@ export function createDispatchRuntime({
           }
         }
         const outcome = await reviewOutcome();
+        const memoryProof = await verifyMemoryProject(observedMemoryProject);
         await retryBusy(() => {
           store.fail(assignmentId, message.slice(0, 4_096), unconfirmed, telemetry, failureStage,
             stopped && (!resultUnknown || current.stopRequested) ? "interrupted" : "failed",
-            resumeConflict, verifyMemoryProject(observedMemoryProject) ?? null, outcome,
+            resumeConflict, memoryProof ?? null, outcome,
             completedProcessFeedback(current), resultUnknown, error instanceof UnconfirmedExitError ? error.descendantIdentities : undefined, timedOut);
           live.delete(assignmentId);
         });
@@ -1536,11 +1540,12 @@ export function createDispatchRuntime({
     await flushPromptEvidence();
     const session = result.sessionId ? { id: result.sessionId, scope } : undefined;
     const outcome = await reviewOutcome(result.text);
+    const memoryProof = await verifyMemoryProject(sentMemoryProject);
     await retryBusy(() => {
       const feedback = completedProcessFeedback(current, result.text);
       if (append && !feedback) store.saveProcessFeedback(assignmentId, undefined);
       store.succeed(assignmentId, result.text, session, telemetry, result.deliveryEvidence, result.messageBoundaries,
-        collectDiffs ? result.diffCandidates : undefined, verifyMemoryProject(sentMemoryProject) ?? null,
+        collectDiffs ? result.diffCandidates : undefined, memoryProof ?? null,
         config.memory?.enabled !== false, outcome, feedback, lingering, result.cursor, result.forkPoints);
       live.delete(assignmentId);
     });

@@ -1,6 +1,6 @@
 import { filterPrivateEnvironment } from "../tools/tool-environment.ts";
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync, realpathSync, statSync,
   type Stats,
@@ -132,6 +132,15 @@ export type GitResult = { status: number | null; stdout: string; stderr: string;
 export function readGit(root: string, args: string[], ceiling?: string): GitResult {
   const { command, options } = gitInvocation(root, args, outputLimit, ceiling);
   return spawnSync("git", command, { ...options, encoding: "utf8" });
+}
+
+export function readGitAsync(root: string, args: string[], ceiling?: string): Promise<GitResult> {
+  const { command, options } = gitInvocation(root, args, outputLimit, ceiling);
+  return new Promise(resolve => execFile("git", command, { ...options, encoding: "utf8" }, (error, stdout, stderr) => {
+    // A numeric code is Git's own exit status. Timeouts, signals and spawn failures stay errors.
+    const exited = typeof error?.code === "number";
+    resolve({ status: error ? exited ? Number(error.code) : null : 0, stdout, stderr, ...(error && !exited ? { error } : {}) });
+  }));
 }
 
 /** Read-only status for a memory root the user keeps in Git. Windrose never commits to it. */

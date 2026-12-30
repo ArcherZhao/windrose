@@ -1,7 +1,7 @@
 import { RequestError } from "../server/request-error.ts";
 import { lstatSync, realpathSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
-import { contentHash, memoryPath, readGit, readMemoryFile, type GitResult } from "./fs-store.ts";
+import { contentHash, memoryPath, readGit, readGitAsync, readMemoryFile, type GitResult } from "./fs-store.ts";
 import type { MemoryProject, ProjectIdentity, ProjectMetadata } from "./types.ts";
 
 const sharedKey = /^[a-z0-9._-]{1,64}$/u;
@@ -109,6 +109,13 @@ export function getProjectIdentity(project: MemoryProject, workstationUuid: stri
   const resolved = resolveWithoutGit(project, workstationUuid);
   if ("identity" in resolved) return resolved.identity;
   return identityFromOrigin(readGit(resolved.cwd, originQuery, dirname(resolved.cwd)), project.id, workstationUuid);
+}
+
+/** The dispatch path uses this so a slow repository cannot stall the service. */
+export async function readProjectIdentity(project: MemoryProject, workstationUuid: string): Promise<ProjectIdentity> {
+  const resolved = resolveWithoutGit(project, workstationUuid);
+  if ("identity" in resolved) return resolved.identity;
+  return identityFromOrigin(await readGitAsync(resolved.cwd, originQuery, dirname(resolved.cwd)), project.id, workstationUuid);
 }
 
 export function matchingProjectMetadata(content: string, expected: ProjectMetadata) {

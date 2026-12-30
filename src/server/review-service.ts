@@ -67,7 +67,7 @@ export function createReviewService({ config, store, projects, memory, requireTo
     const input = { project, toolId: selected.toolId, mode: "review" as const, prompt, taskId: source.taskId, context };
     let compiled: CompiledContext | undefined;
     if (memory) {
-      try { compiled = memory.compile(input); }
+      try { compiled = memory.compile(input, await memory.resolveIdentity(project, context)); }
       catch (error) {
         if (error instanceof RequestError && error.errorCode === "CONTEXT_PREVIEW_STALE") throw error;
         onMemoryError(error);

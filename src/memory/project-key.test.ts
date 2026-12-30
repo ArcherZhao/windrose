@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { getProjectIdentity } from "./project-key.ts";
+import { getProjectIdentity, readProjectIdentity } from "./project-key.ts";
 
 const workstationUuid = "00000000-0000-4000-8000-000000000000";
 const origin = "https://github.com/owner/repository.git";
@@ -70,4 +70,21 @@ test("损坏的仓库、多个 origin 不猜测身份，也不会继承父仓库
   const parent = repository("a:b");
   directory("a:b/broken/.git");
   assert.throws(() => identify(join(parent, "broken")), /project\.memoryKey/);
+});
+
+test("异步识别与同步识别的结果和拒绝条件一致", async t => {
+  const { directory, repository } = fixture(t);
+  const cases = [repository("main"), directory("main/app"), repository("no-origin", ""), repository("local-path", "../elsewhere")];
+  directory("main/broken/.git");
+  cases.push(directory("main/broken"));
+  for (const cwd of cases) {
+    const project = { id: "project", cwd };
+    let expected;
+    try { expected = getProjectIdentity(project, workstationUuid); }
+    catch (error) {
+      await assert.rejects(readProjectIdentity(project, workstationUuid), { message: (error as Error).message });
+      continue;
+    }
+    assert.deepEqual(await readProjectIdentity(project, workstationUuid), expected);
+  }
 });

@@ -8,10 +8,10 @@ import { readMemoryFile, readMemoryGit } from "./fs-store.ts";
 import { listTopics } from "./index-builder.ts";
 import { projectTaskWorkingState, visibleTaskWorkingState } from "./l1-projector.ts";
 import { memoryLocation, memoryPathForName, userRulesPath } from "./markdown-store.ts";
-import { checkProjectIdentity, getProjectIdentity } from "./project-key.ts";
+import { checkProjectIdentity, getProjectIdentity, readProjectIdentity } from "./project-key.ts";
 import { rootOwner } from "./root-owner.ts";
 import { readMemoryDocuments, searchMemory } from "./search.ts";
-import type { CompileContextInput, MemoryProject, MemorySource, ProjectIdentity } from "./types.ts";
+import type { CompileContextInput, ContextOptions, MemoryProject, MemorySource, ProjectIdentity } from "./types.ts";
 
 const unverifiedProject = "无法确认项目记忆身份，请检查 Git origin 或配置 project.memoryKey";
 const fileByteLimit = 64 * 1024;
@@ -60,8 +60,14 @@ export class MemoryService {
     return identity;
   }
 
-  compile(input: CompileContextInput) {
-    const identity = this.identity(input.project);
+  /** Resolve before opening a write transaction, then pass the result to `compile`. */
+  async resolveIdentity(project: MemoryProject, context?: ContextOptions) {
+    // A disabled context never uses project memory.
+    if (context?.enabled === false) return;
+    try { return await readProjectIdentity(project, this.target.identity.workstationUuid); } catch { return; }
+  }
+
+  compile(input: CompileContextInput, identity: ProjectIdentity | undefined) {
     const state = identity && input.context?.enabled !== false && input.taskId ? this.taskState(input.taskId, identity) : null;
     return compileContext(this.config, identity, input, state?.projectId === input.project.id ? state : null,
       identity ? undefined : unverifiedProject);
