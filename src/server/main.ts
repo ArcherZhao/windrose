@@ -77,6 +77,7 @@ import { registerPushRoutes } from "./routes/push.ts";
 import { assignmentModes, assignmentPath, contextPreviewPath, newContextPath, readContextOptions,
   registerMemoryRoutes, type AssignmentRouteMode } from "./routes/memory.ts";
 import { registerReviewRoutes } from "./routes/review.ts";
+import { registerToolAuthRoutes } from "./routes/tool-auth.ts";
 import { createReviewService } from "./review-service.ts";
 import type { ServiceConfig, Tool } from "./service-config.ts";
 import { isBusy, retryBusy } from "./sqlite-retry.ts";
@@ -1609,20 +1610,25 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   });
 
+  // Shared by status reads and auth, so auth runs in the directory the status came from.
+  function toolStatusWorkspace(projectId?: string): ToolWorkspace {
+    const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
+    try {
+      const workspace = project ? projects.toolWorkspace(project.id) : projects.systemToolWorkspace(discoveryCwd);
+      workspace.check();
+      return workspace;
+    } catch (error) {
+      throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用");
+    }
+  }
+
   app.get<{ Params: { id: string }; Querystring: Record<string, unknown> }>(
     "/api/tools/:id/status", async (request, reply) => {
       reply.header("Cache-Control", "no-store");
       requireTrustedRead(request);
       const tool = findTool(text(request.params.id, "toolId", 128));
       const projectId = request.query.projectId == null ? undefined : text(request.query.projectId, "projectId", 128);
-      const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
-      let workspace: ToolWorkspace;
-      try {
-        workspace = project ? projects.toolWorkspace(project.id) : projects.systemToolWorkspace(discoveryCwd);
-        workspace.check();
-      } catch (error) {
-        throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用");
-      }
+      const workspace = toolStatusWorkspace(projectId);
       const toolDescription = { id: tool.id, name: tool.name, available: available(tool) };
       const sections = (): Promise<ToolStatusSnapshot> => {
         const handshake: StatusSection = { title: "工具握手", source: "ACP initialize", state: "unavailable", metrics: [] };
@@ -1671,73 +1677,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
     },
   );
 
-  app.get<{ Params: { id: string } }>("/api/tools/:id/auth", async request => {
-    requireLocalToolAuth(request);
-    const tool = findTool(text(request.params.id, "toolId", 128));
-    const operation = toolAuth.get(tool.id);
-    const { summary } = mergedToolAccount(tool.id);
-    return {
-      ...(operation ? { operation } : {}),
-      ...(summary ? { accountSummary: summary } : {}),
-    };
-  });
-
-  // Auth runs in the same directory the tool status was read from.
-  function authWorkspace(projectId?: string): ToolWorkspace {
-    const project = projectId ? projects.requireActive(projectId) : projects.defaultProject();
-    try {
-      const workspace = project ? projects.toolWorkspace(project.id) : projects.systemToolWorkspace(discoveryCwd);
-      workspace.check();
-      return workspace;
-    } catch (error) {
-      throw new RequestError(422, error instanceof Error ? error.message : "工具目录不可用");
-    }
-  }
-
-  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/login", async (request, reply) => {
-    requireLocalToolAuth(request, true);
-    const tool = findTool(text(request.params.id, "toolId", 128));
-    if (!available(tool)) throw new RequestError(409, "当前工具入口不可用，无法发起认证", "TOOL_UNAVAILABLE");
-    const input = body(request);
-    for (const key of Object.keys(input)) {
-      if (key !== "methodId" && key !== "projectId" && key !== "switchAccount") {
-        throw new RequestError(400, "无效的认证请求参数");
-      }
-    }
-    const methodId = text(input.methodId, "methodId", 128);
-    const projectId = input.projectId === undefined ? undefined : text(input.projectId, "projectId", 128);
-    if (input.switchAccount !== undefined && typeof input.switchAccount !== "boolean") {
-      throw new RequestError(400, "switchAccount 必须是布尔值");
-    }
-    const operation = await toolAuth.startLogin(tool, {
-      workspace: authWorkspace(projectId), methodId, switchAccount: input.switchAccount === true,
-    });
-    return reply.code(202).send({ operation });
-  });
-
-  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/logout", async (request, reply) => {
-    requireLocalToolAuth(request, true);
-    const tool = findTool(text(request.params.id, "toolId", 128));
-    if (!available(tool)) throw new RequestError(409, "当前工具入口不可用，无法退出登录", "TOOL_UNAVAILABLE");
-    const input = body(request);
-    for (const key of Object.keys(input)) {
-      if (key !== "projectId") throw new RequestError(400, "无效的退出登录参数");
-    }
-    const projectId = input.projectId === undefined ? undefined : text(input.projectId, "projectId", 128);
-    const operation = await toolAuth.startLogout(tool, { workspace: authWorkspace(projectId) });
-    return reply.code(202).send({ operation });
-  });
-
-  app.post<{ Params: { id: string } }>("/api/tools/:id/auth/cancel", async (request, reply) => {
-    requireLocalToolAuth(request, true);
-    const tool = findTool(text(request.params.id, "toolId", 128));
-    const input = body(request);
-    if (Object.keys(input).length !== 1 || typeof input.operationId !== "string" || !uuidPattern.test(input.operationId)) {
-      throw new RequestError(400, "无效的认证操作 ID");
-    }
-    const operation = await toolAuth.cancel(tool.id, input.operationId);
-    return reply.send({ operation });
-  });
+  registerToolAuthRoutes(app, { toolAuth, requireLocalToolAuth, findTool, available, toolStatusWorkspace,
+    accountSummary: toolId => mergedToolAccount(toolId).summary });
 
   app.post<{ Params: { id: string } }>("/api/tools/:id/preferences", async (request, reply) => {
     const toolId = text(request.params.id, "toolId", 128);

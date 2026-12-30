@@ -267,9 +267,13 @@ test("localToolAuth decouples from localToolApprovals without breaking remoteToo
   assert.equal(remoteAuthGet.status, 403);
   assert.equal(remoteAuthGet.body.errorCode, "TOOL_AUTH_LOCAL_ONLY");
 
-  const remoteAuthLogin = await remoteCall("/api/tools/codex/auth/login", "POST", { methodId: "chat-gpt" });
-  assert.equal(remoteAuthLogin.status, 403);
-  assert.equal(remoteAuthLogin.body.errorCode, "TOOL_AUTH_LOCAL_ONLY");
+  for (const [action, payload] of [
+    ["login", { methodId: "chat-gpt" }], ["logout", {}], ["cancel", { operationId: randomUUID() }],
+  ] as const) {
+    const denied = await remoteCall(`/api/tools/codex/auth/${action}`, "POST", payload);
+    assert.equal(denied.status, 403, action);
+    assert.equal(denied.body.errorCode, "TOOL_AUTH_LOCAL_ONLY", action);
+  }
 
   // Start a local login so there is an operation in memory, then verify /status NEVER returns operation
   const started = await req("/api/tools/codex/auth/login", {
