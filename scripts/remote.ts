@@ -3,6 +3,10 @@ import { owner, readPaths, requireManagedProfile, run, status, validPort } from 
 import { readPaPrivateEnvironment } from "./standalone-pa-environment.ts";
 
 const setupEntry = new URL("./remote-setup.ts", import.meta.url);
+/** The private setup wizard is absent from the public repository. */
+const loadSetup = (): Promise<{
+  setupUsage: string; configureRemote(paths: ReturnType<typeof readPaths>, args: string[]): Promise<void>;
+}> => import(setupEntry.href);
 const usage = `pnpm run remote status
 pnpm run remote run
 pnpm --silent remote prepare [--remote-port <端口>]
@@ -20,7 +24,7 @@ function enrollmentPort(args: string[]) {
 async function main() {
   const [action, ...args] = process.argv.slice(2);
   if (!action || action === "--help") {
-    const setupUsage = existsSync(setupEntry) ? (await import("./remote-setup.ts")).setupUsage + "\n" : "";
+    const setupUsage = existsSync(setupEntry) ? (await loadSetup()).setupUsage + "\n" : "";
     console.log(setupUsage + usage);
     return;
   }
@@ -32,7 +36,7 @@ async function main() {
   if (action !== "status") requireManagedProfile(paths);
   if (action === "setup") {
     if (!existsSync(setupEntry)) throw new Error("公开版保留隧道运行与诊断。首次登记请使用私有连接向导");
-    await (await import("./remote-setup.ts")).configureRemote(paths, args);
+    await (await loadSetup()).configureRemote(paths, args);
   } else if (action === "prepare") {
     const port = enrollmentPort(args);
     const { prepareEnrollment } = await import("./remote-enrollment.ts");

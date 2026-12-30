@@ -7,9 +7,10 @@ import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AgentCapabilities, type AnyMessage, type ContentBlock,
-  type InitializeResponse, type NewSessionRequest } from "@agentclientprotocol/sdk";
-import { guardAgent, handshakeObserver, type GuardedAgent as Agent } from "./acp-protocol.ts";
+import { methods, ndJsonStream, PROTOCOL_VERSION, RequestError, type AnyMessage, type ContentBlock,
+  type InitializeResponse, type NewSessionRequest, type PromptResponse } from "@agentclientprotocol/sdk";
+import type { AgentCapabilities } from "@agentclientprotocol/sdk/unstable";
+import { guardAgent, handshakeObserver, type Agent as RawAgent, type GuardedAgent as Agent } from "./acp-protocol.ts";
 import { connectV2, isSupportedClaude, supportsNativeAppend, type NativeAppendResult } from "./acp-v2.ts";
 import { memoryMcpApproval, memoryMcpServer, type MemoryMcp } from "../memory/mcp-mount.ts";
 import { createV2Updates } from "./acp-v2-updates.ts";
@@ -469,7 +470,7 @@ type AgentClientCapabilities = Record<string, unknown>;
 type AgentOptions = ProcessOptions & Pick<ToolOptions,
   "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
   "assignmentId" | "onProtocol" | "beforePromptWrite" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
-  "onPromptTerminal" | "onAppendResolved" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation"> & {
+  "onPromptTerminal" | "onAppendResolved" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation" | "memoryMcp"> & {
   clientCapabilities?: AgentClientCapabilities;
   onAuthStatusUpdate?: (status: AcpAuthStatus) => void;
   onQuotaStatusUpdate?: (status: AcpQuotaStatus) => void;
@@ -778,7 +779,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
           });
         },
       }),
-      Readable.toWeb(processHandle.stdout),
+      Readable.toWeb(processHandle.stdout) as unknown as ReadableStream<Uint8Array>,
     );
     const onPromptSent = options.onPromptSent;
     let wroteMainPrompt = false;
@@ -878,7 +879,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       }) : undefined;
     execution.appendNative = v2Connection?.append;
     const rawConnection = v2Connection ?? connectV1(transport, options, permission, form);
-    connection = { agent: guardAgent(rawConnection.agent, workspace), closed: rawConnection.closed,
+    connection = { agent: guardAgent(rawConnection.agent as RawAgent, workspace), closed: rawConnection.closed,
       close: () => rawConnection.close() };
     const { agent } = connection;
     execution.transportClosed = connection.closed;
@@ -998,8 +999,9 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
       );
     }
     if (terminalError && !authentication) {
-      const detail = error.message.slice(0, 1024).toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
-      throw new ToolFailure(`工具执行失败（ACP ${error.code}）${detail ? `：${detail}` : ""}`, false, stage, true);
+      const { code, message } = error as RequestError;
+      const detail = message.slice(0, 1024).toWellFormed().replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").trim();
+      throw new ToolFailure(`工具执行失败（ACP ${code}）${detail ? `：${detail}` : ""}`, false, stage, true);
     }
     if (execution.phase === "初始化" && !authentication && error instanceof RequestError) {
       throw new ToolFailure(`工具初始化失败（ACP ${error.code}）`, false, stage, true);
@@ -1447,7 +1449,7 @@ export type ToolHandshakeResult = {
   accountSummary?: AcpAccountSummary;
 };
 
-export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & { includeAccountStatus?: boolean }): Promise<ToolHandshakeResult> {
+export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & { includeAccountStatus?: boolean; signal?: AbortSignal }): Promise<ToolHandshakeResult> {
   let latestAuthUpdate: AcpAuthStatus | undefined;
   let resolveAuthUpdate: ((status: AcpAuthStatus) => void) | undefined;
   return checkedProbe(tool, {
@@ -1574,7 +1576,7 @@ export function readToolHandshake(tool: ToolCommand, options: ProcessOptions & {
   }, "any");
 }
 
-export type ToolAgentAuthOptions = ProcessOptions & (
+export type ToolAgentAuthOptions = ProcessOptions & { signal?: AbortSignal } & (
   | { action: "logout" }
   | {
     action: "login";
@@ -2034,7 +2036,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         ...sessionOptionLabels,
       };
       for (const entry of initialConfigOptions) {
-        const matched = setup.configOptions?.find(option => option.id === entry.configId && option.type === "select");
+        const matched = setup.configOptions?.find((option): option is Selector => option.id === entry.configId && option.type === "select");
         if (!matched) continue;
         const choices = optionFromSelector(matched).choices;
         const expected = entry.configId === "fast-mode" ? normalizeSpeedOptionValue(entry.value, choices) : entry.value;
@@ -2100,7 +2102,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       if (id === "collaboration_mode" && !isAllowedCollaborationModeValue(rawValue, allowPlanMode)) {
         throw new ToolFailure("所选会话选项在当前工具中不可用");
       }
-      const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
+      const selector = setup.configOptions?.find((option): option is Selector => option.id === id && option.type === "select");
       const choices = selector?.type === "select" ? optionFromSelector(selector).choices : [];
       const value = id === "fast-mode" ? normalizeSpeedOptionValue(rawValue, choices) : rawValue;
       if (id === "fast-mode") expectedFastMode = value;
@@ -2122,7 +2124,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         ["权限模式", expectedMode, actual.mode],
       ];
       for (const [id, expected] of expectedExtraOptions) {
-        const selector = setup.configOptions?.find(option => option.id === id && option.type === "select");
+        const selector = setup.configOptions?.find((option): option is Selector => option.id === id && option.type === "select");
         checks.push([sessionOptionLabels[id as keyof typeof sessionOptionLabels] ?? id, expected, selector?.currentValue]);
       }
       for (const [label, expected, observed] of checks) {
@@ -2238,7 +2240,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
         execution.endPrompt(result.stopReason);
         options.onTurnHandle?.(undefined);
         if (v2) observeV2PromptUsage(telemetry, result.usage);
-        else observePromptUsage(telemetry, result, execution.agentName);
+        else observePromptUsage(telemetry, result as PromptResponse, execution.agentName);
         return result;
       }),
       (async () => {

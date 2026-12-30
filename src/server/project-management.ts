@@ -160,7 +160,11 @@ export function projectDirectoryPresentation(project: RegisteredProject, platfor
   return { cwd: project.cwd, directoryUnavailable: true as const };
 }
 
-export function projectAvailability(project: RegisteredProject, platform = process.platform) {
+export type ProjectAvailability = {
+  directoryUnavailable?: true; directoryUnavailableReason?: string; needsDirectoryConfirmation?: true;
+};
+
+export function projectAvailability(project: RegisteredProject, platform = process.platform): ProjectAvailability {
   if (project.source === "assistant") return project.assistantUnavailableReason ?
     { directoryUnavailable: true, directoryUnavailableReason: project.assistantUnavailableReason,
       ...(project.assistantDirectoryCandidate ? { needsDirectoryConfirmation: true } : {}) } : {};

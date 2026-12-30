@@ -203,7 +203,7 @@ ${notifyParent ? `After launching both children, use your native wait_agent tool
     let final: Assignment | undefined;
     let attemptedGeneration: string | undefined;
     while (Date.now() < deadline) {
-      const status = await snapshot<Status>(receipt.taskId);
+      const status: Status = await snapshot<Status>(receipt.taskId);
       const active = status.liveAssignments?.find(item => item.assignmentId === receipt!.assignmentId);
       const children = (active?.subagents ?? []).filter(child => child.parentId !== child.sessionId);
       if (children.length) observations.sawLive = true;
@@ -221,9 +221,9 @@ ${notifyParent ? `After launching both children, use your native wait_agent tool
           attemptedGeneration = `${chosen.childKey}:${chosen.generation}`;
           try {
             const key = randomUUID();
-            const path = `/api/assignments/${receipt.assignmentId}/subagents/${chosen.childKey}/cancel`;
+            const path: string = `/api/assignments/${receipt.assignmentId}/subagents/${chosen.childKey}/cancel`;
             const request = { generation: chosen.generation };
-            const cancelled = await http<{ childKey: string; assignmentId: string }>(path, request, 202, key);
+            const cancelled: { childKey: string; assignmentId: string } = await http<{ childKey: string; assignmentId: string }>(path, request, 202, key);
             assert.equal(cancelled.childKey, chosen.childKey);
             assert.equal(cancelled.assignmentId, receipt.assignmentId);
             cancelledKey = chosen.childKey;
@@ -236,7 +236,7 @@ ${notifyParent ? `After launching both children, use your native wait_agent tool
           }
         }
       }
-      const task = await http<Task>(`/api/tasks/${receipt.taskId}`);
+      const task: Task = await http<Task>(`/api/tasks/${receipt.taskId}`);
       const assignment = task.assignments.find(item => item.assignmentId === receipt!.assignmentId);
       assert.ok(assignment);
       if (notifyParent && cancelledKey && !notifiedAt && assignment.state === "running") {
@@ -257,11 +257,11 @@ ${notifyParent ? `After launching both children, use your native wait_agent tool
             nativeWaitId = native.id;
             observations.waitBeforeNotify = { ...waiting, elapsedMs: Date.now() - waiting.startedAt };
             observations.nativeWaitTimeoutMs = native.timeoutMs;
-            const path = `/api/assignments/${receipt.assignmentId}/subagents/${cancelledKey}/notify-parent`;
+            const path: string = `/api/assignments/${receipt.assignmentId}/subagents/${cancelledKey}/notify-parent`;
             const generation = { generation: cancelled.generation };
             const key = randomUUID();
             notifiedAt = Date.now();
-            const notification = await http<{ outcome: string }>(path, generation, 200, key);
+            const notification: { outcome: string } = await http<{ outcome: string }>(path, generation, 200, key);
             assert.equal(notification.outcome, "injected", "通知未注入原轮次");
             assert.deepEqual(await http(path, generation, 200, key), notification, "通知重复请求回执变化");
             observations.parentNotification = notification.outcome;

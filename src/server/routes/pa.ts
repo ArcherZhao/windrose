@@ -30,9 +30,9 @@ export const paMutationPaths = [
   paPaths.organize, paPaths.decide,
 ];
 
-function visibleState<T extends { deletedPaChecks: unknown }>(state: T, local: boolean) {
+function visibleState<T extends object>(state: T, local: boolean) {
   if (local) return state;
-  const { deletedPaChecks, ...remoteState } = state;
+  const { deletedPaChecks, ...remoteState } = state as T & { deletedPaChecks?: unknown };
   return remoteState;
 }
 

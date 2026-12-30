@@ -18,7 +18,7 @@ export const tools = ["one", "two"].map(id => ({ id, name: id, command: process.
 
 export const tlsTestName = "windrose-workstation.internal";
 
-const openssl = promisify(execFile).bind(undefined, "openssl");
+const openssl = (args: string[], options?: { cwd: string }) => promisify(execFile)("openssl", args, options);
 
 export async function tlsFixture(directory: string, name = tlsTestName, expired = false, edit?: (template: string) => string) {
   const location = await mkdtemp(join(directory, "tls-"));

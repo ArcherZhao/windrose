@@ -758,7 +758,7 @@ export function createDispatchRuntime({
   isClosing, isRemoteClosing, notifyTaskEvent, stopAfterStorageFailure, onSettled, memoryProjectIdentity, memoryRoot, isPrivateReviewPath,
   onToolCommands, onToolAccountStatus, onToolAuthFailed, blockedToolIds, validatePaAssignment,
 }: {
-  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "allowPersistentToolApprovals" | "memory" | "personalAgent">;
+  config: Pick<ServiceConfig, "tools" | "timeoutMs" | "backgroundWorkTimeoutMs" | "allowPersistentToolApprovals" | "memory" | "personalAgent">;
   store: Store;
   projects: ProjectCatalog;
   push: ReturnType<typeof createPushService>;

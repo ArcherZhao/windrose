@@ -96,11 +96,11 @@ export class PushStore {
   }
 
   subscriptions() {
-    return this.db.prepare(`
+    return (this.db.prepare(`
       SELECT s.id, s.label, s.created_at AS createdAt, a.subscription_id IS NOT NULL AS approval
       FROM push_subscriptions s LEFT JOIN push_approval_subscriptions a ON a.subscription_id = s.id
       ORDER BY s.created_at, s.id
-    `).all().map(({ approval, ...subscription }) => ({ ...subscription, ...(approval ? { approvalNotifications: true } : {}) }));
+    `).all() as { id: string; label: string; createdAt: string; approval: number }[]).map(({ approval, ...subscription }) => ({ ...subscription, ...(approval ? { approvalNotifications: true } : {}) }));
   }
 
   paSubscriptionIds() {

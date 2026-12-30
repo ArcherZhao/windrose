@@ -177,7 +177,7 @@ function readPreviousLaunchPaths(input: unknown, launch: string[]): PreviousLaun
   return readPreviousLaunchPathMap(input, launch);
 }
 
-export function loadConfig(filename: string): ServiceConfig {
+export function loadConfig(filename: string): ServiceConfig & { memory: MemoryConfig } {
   const location = resolve(filename);
   const root = dirname(location);
   const raw = JSON.parse(readFileSync(location, "utf8")) as ServiceConfig;

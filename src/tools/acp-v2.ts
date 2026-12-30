@@ -404,7 +404,7 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
       if (!("sessionId" in fields) || !stringId(fields.sessionId) || ctx.signal.aborted || fields.mode !== "form") return { action: "cancel" };
       const child = hooks.isChildInteraction?.(fields.sessionId);
       if ((!child && (!acceptsInteraction(turn) || fields.sessionId !== turn.id)) ||
-          ("toolCallId" in fields && getSession(fields.sessionId).oldCalls.has(fields.toolCallId ?? ""))) return { action: "cancel" };
+          ("toolCallId" in fields && getSession(fields.sessionId).oldCalls.has((fields.toolCallId as string | null | undefined) ?? ""))) return { action: "cancel" };
       if (turn) turn.pendingInteractions++;
       canSteer();
       try {
@@ -517,10 +517,10 @@ export function connectV2(stream: acp.Stream, hooks: V2Hooks) {
     transform(message, controller) {
       const append = pendingAppend;
       if (append?.requestId !== undefined && append.wireResponse === undefined && record(message) &&
-          message.id === append.requestId && !("method" in message)) {
+          !("method" in message) && message.id === append.requestId) {
         append.wireResponse = validErrorResponse(message) ? "error" : "other";
       }
-      if (promptRequestId !== undefined && record(message) && message.id === promptRequestId && !("method" in message) &&
+      if (promptRequestId !== undefined && record(message) && !("method" in message) && message.id === promptRequestId &&
           promptWireError === undefined) promptWireError = validErrorResponse(message);
       controller.enqueue(message);
     },

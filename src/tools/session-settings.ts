@@ -208,7 +208,7 @@ export function settingsCatalog(setup: SessionSetup, agentName?: string, toolId?
       choices: validChoices(setup.models.availableModels.map(item => ({ value: item.modelId, label: item.name }))),
     } : null,
     reasoning: reasoning ? optionFromSelector(reasoning) : null,
-    extras: (Object.keys(sessionOptionLabels) as SessionOptionId[]).flatMap(id => {
+    extras: (Object.keys(sessionOptionLabels) as SessionOptionId[]).flatMap((id): ToolSettingsCatalog["extras"] => {
       if (id === "mode") {
         const mode = modeOption(setup, agentName, toolId, allowPlanMode);
         return mode ? [{ id, label: sessionOptionLabels[id], ...mode }] : [];

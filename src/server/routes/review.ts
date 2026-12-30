@@ -10,7 +10,7 @@ export const manualReviewPath = "/api/tasks/:id/assignments/:assignmentId/review
 export const assignmentVerdictPath = "/api/tasks/:id/assignments/:assignmentId/verdict";
 
 function requireReviewBinding(request: FastifyRequest) {
-  if (!request.routeOptions.url.startsWith(boundWorkstationPrefix + "/") &&
+  if (!request.routeOptions.url!.startsWith(boundWorkstationPrefix + "/") &&
     request.headers[expectedWorkstationHeader] === undefined) {
     throw new RequestError(400, "独立审稿与裁决需要绑定工作机 UUID");
   }

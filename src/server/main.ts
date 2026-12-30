@@ -5,17 +5,17 @@ import { PaOrganizer, type OrganizeMove } from "./pa-organize.ts";
 import { registerPaOrganizeRoutes, registerPaRoutes } from "./routes/pa.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { readFile, realpath, stat as fileStat } from "node:fs/promises";
 import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
-import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler, type FastifyServerOptions } from "fastify";
+import Fastify, { type FastifyError, type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler, type FastifyServerOptions } from "fastify";
 import { serviceConfigPath } from "../config-path.ts";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
-  isSourceRange, normalizeExternalHandoff, type ExternalHandoff } from "../handoff.ts";
+  isSourceRange, normalizeExternalHandoff, type ExternalHandoff, type SourceRange } from "../handoff.ts";
 import { effectiveMemoryConfig, readMemoryConfig } from "../memory/config.ts";
 import { isMemoryPrivateFile } from "../memory/fs-store.ts";
 import { checkProjectIdentity, getProjectIdentity, isUuid4, readProjectIdentity } from "../memory/project-key.ts";
@@ -411,7 +411,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const remoteStateDirectory = config.remoteStateDirectory ?? options.pairingPaths?.dir;
   const remoteFiles = [...(options.additionalRemoteFiles ?? []),
     ...(options.remoteTls ? [options.remoteTls.certPath, options.remoteTls.keyPath] : [])].map(path => resolve(path));
-  async function isPrivateWorkstationFile(filename: string, metadata?: Awaited<ReturnType<typeof fileStat>>,
+  async function isPrivateWorkstationFile(filename: string, metadata?: Stats,
     memoryHardLinks?: Map<number, Set<number>>) {
     if (databaseFiles.has(resolve(filename)) ||
         await isRemoteWorkstationCredentialFile(config.remoteWorkstations, filename, metadata)) return true;
@@ -1192,7 +1192,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   });
 
-  app.setErrorHandler((error, request, reply) => {
+  app.setErrorHandler<FastifyError>((error, request, reply) => {
     const route = request.routeOptions.url;
     if (isImageUploadRoute(route)) {
       if (error.code === "FST_ERR_HANDLER_TIMEOUT") {
@@ -2430,7 +2430,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
       if (!forkCursorId) throw new RequestError(400, "只有定点分叉可以选择目标任务");
       forkTarget = readTaskTarget(value.target, false);
     }
-    let sourceRange;
+    let sourceRange: SourceRange | undefined;
     if (mode === "excerpt" || (mode === "material" && Object.hasOwn(value, "sourceRange"))) {
       if (!sourceResultId || !isSourceRange(value.sourceRange)) {
         throw new RequestError(400, "选段交接需要来源结果和有效选段范围");
@@ -2960,7 +2960,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
     }
   }
   const pairingPaths = options.pairingPaths;
-  let managedDeviceConnection: ReturnType<typeof registerRemotePairing> | void;
+  let managedDeviceConnection: ReturnType<typeof registerRemotePairing> | void = undefined;
   if (pairingPaths && !dev) {
     managedDeviceConnection = (options.registerPairing ?? registerRemotePairing)(app, {
       paths: pairingPaths,

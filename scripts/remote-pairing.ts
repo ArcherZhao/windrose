@@ -5,7 +5,7 @@ import { lookup } from "node:dns/promises";
 import { addAbortListener } from "node:events";
 import type { LookupAddress } from "node:dns";
 import { open, rename, rm, writeFile } from "node:fs/promises";
-import { request } from "node:https";
+import { request, type RequestOptions } from "node:https";
 import { BlockList, type LookupFunction } from "node:net";
 import { hostname as localHostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -65,13 +65,14 @@ async function requestEcs(origin: string, path: string, credential: string, sign
   if (!targets.length) throw new Error("ECS 绑定域名未解析到公网地址");
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const outgoing = request({
+    const options: RequestOptions & { autoSelectFamily: boolean } = {
       hostname, servername: hostname, agent: false, rejectUnauthorized: true, autoSelectFamily: true,
       lookup: pinnedPairingLookup(targets),
       method: data === undefined ? "GET" : "POST", path, signal,
       headers: { Host: hostname, Authorization: "Bearer " + credential, Accept: "application/json",
         ...(data === undefined ? {} : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) }) },
-    }, response => {
+    };
+    const outgoing = request(options, response => {
       if (![200, 404].includes(response.statusCode ?? 0) ||
           !/^application\/json(?:\s*;|$)/i.test(response.headers["content-type"] ?? "")) {
         response.destroy();

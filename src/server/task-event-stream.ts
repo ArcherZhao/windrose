@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { JsonToSseTransformStream } from "ai";
 import type { FastifyReply } from "fastify";
 
@@ -84,7 +85,7 @@ export function createTaskEventStreams() {
       cancel: stop,
     }, { highWaterMark: 0 });
     stream = Readable.fromWeb(source.pipeThrough(new JsonToSseTransformStream())
-      .pipeThrough(new TextEncoderStream()));
+      .pipeThrough(new TextEncoderStream()) as NodeReadableStream);
     peers.add(subscription);
     subscriberCount += 1;
     stream.once("close", stop);

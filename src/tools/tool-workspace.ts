@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams, type SpawnOptions } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { ToolFailure } from "./tool-failure.ts";
 import { directoryReader, identifyProjectDirectory, registeredDirectoryIdentity, type DirectoryReader } from "./working-directory.ts";
@@ -30,7 +30,7 @@ function createWorkspace(path: string, kind: Scope, id: string, validate: Valida
     const read = directoryReader();
     const matches = (candidate: string) => {
       const current = read(candidate);
-      return current?.cwd === initial.cwd && registeredDirectoryIdentity(current) === identity;
+      return current?.cwd === primary.cwd && registeredDirectoryIdentity(current) === identity;
     };
     if (!matches(path) || (path !== cwd && !matches(cwd))) throw new ToolFailure("项目目录已变更，请重试");
     const verifiedSettings = validate(cwd, session?.directories, read);
@@ -89,7 +89,7 @@ export function requireWorkspace(workspace: ToolWorkspace, scope: "project" | "s
 }
 
 export function spawnTool(workspace: ToolWorkspace, command: string, args: readonly string[],
-  options: Omit<SpawnOptionsWithoutStdio, "cwd">): ChildProcessWithoutNullStreams {
+  options: Omit<SpawnOptions, "cwd">): ChildProcessWithoutNullStreams {
   requireWorkspace(workspace, "any");
-  return spawn(command, args, { ...options, cwd: workspace.cwd });
+  return spawn(command, args, { ...options, cwd: workspace.cwd }) as ChildProcessWithoutNullStreams;
 }

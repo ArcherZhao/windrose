@@ -8,6 +8,10 @@ export type PaEvidenceDependency = {
   scope: string;
 };
 export type PaActionEvidence = PaEvidenceDependency[];
+type TaskStatusFacts = {
+  taskId: string; projectId: string; assignmentId: string; state: string;
+  title?: string; tool?: string; resultGrant?: string;
+};
 
 export function actionDigest(
   id: string, mandateId: string, revision: number, scope: string,
@@ -28,7 +32,7 @@ export function readTaskStatusEvidence(records: PaRecords, assignmentId: string,
     FROM assignments a JOIN tasks t ON t.id=a.task_id
     WHERE a.id=? AND t.lifecycle<>'deleted'`, assignmentId);
   check(row, "PA 任务状态来源已失效");
-  let value: Record<string, any>;
+  let value: TaskStatusFacts;
   if (projection === "project") {
     value = { taskId: row.taskId, projectId: row.projectId, title: row.title, assignmentId, state: row.state, tool: row.tool };
   } else if (projection === "assignment") {

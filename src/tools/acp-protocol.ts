@@ -1,11 +1,20 @@
-import { methods, type AnyMessage, type client } from "@agentclientprotocol/sdk";
+import { methods, type AnyMessage, type ActiveSession, type ClientContext, type NewSessionResponse, type PromptResponse,
+  type SendRequestOptions } from "@agentclientprotocol/sdk";
 import type { ToolWorkspace } from "./tool-workspace.ts";
 
 // Both drivers expose only the operations consumed by the dispatch and discovery paths.
-export type Agent = Pick<ReturnType<ReturnType<typeof client>["connect"]>["agent"], "request" | "notify" | "attachSession">;
+// The SDK marks attachSession private. Recheck it when upgrading the SDK.
+export type Agent = Pick<ClientContext, "request" | "notify"> & {
+  attachSession(response: NewSessionResponse): ActiveSession;
+};
 
-type ActiveSession = ReturnType<Agent["attachSession"]>;
-type GuardedSession = Pick<ActiveSession, "sessionId" | "prompt" | "nextUpdate" | "readText" | typeof Symbol.dispose>;
+/** ACP v2 also reports usage, and an error as a stop reason. */
+type DriverPromptResponse = Omit<PromptResponse, "stopReason"> & {
+  stopReason: PromptResponse["stopReason"] | "error"; usage?: unknown; error?: unknown;
+};
+type GuardedSession = Pick<ActiveSession, "sessionId" | "nextUpdate" | "readText" | typeof Symbol.dispose> & {
+  prompt(...args: Parameters<ActiveSession["prompt"]>): Promise<DriverPromptResponse>;
+};
 export type GuardedAgent = Pick<Agent, "request" | "notify"> & {
   attachSession(response: Parameters<Agent["attachSession"]>[0]): GuardedSession;
 };
@@ -14,14 +23,14 @@ export type GuardedAgent = Pick<Agent, "request" | "notify"> & {
 // Cleanup must remain possible even after a directory replacement.
 export function guardAgent(raw: Agent, workspace: ToolWorkspace): GuardedAgent {
   return {
-    request(method, params, options) {
+    request: ((method: string, params?: unknown, options?: SendRequestOptions) => {
       if (method !== methods.agent.session.close) workspace.check();
       return raw.request(method, params, options);
-    },
-    notify(method, params) {
+    }) as Agent["request"],
+    notify: ((method: string, params?: unknown) => {
       if (method !== methods.agent.session.cancel) workspace.check();
       return raw.notify(method, params);
-    },
+    }) as Agent["notify"],
     attachSession(response) {
       const session = raw.attachSession(response);
       return {

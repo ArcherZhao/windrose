@@ -143,7 +143,11 @@ export class PersonalAgent extends PaDispatch {
   private metadata(windowed = false) {
     const info = this.info();
     const deletedPaChecks = this.host.store.deletedPaChecks();
-    if (!info.enabled) return { enabled: false, ready: false, mandates: [], deletedPaChecks };
+    if (!info.enabled) {
+      const disabled: { enabled: false; ready: false; mandates: Row[]; deletedPaChecks: typeof deletedPaChecks; attention?: undefined } =
+        { enabled: false, ready: false, mandates: [], deletedPaChecks };
+      return disabled;
+    }
     const attention = info.followUp
       ? this.db.isTransaction ? syncAttention(this, info.ready) : writeTransaction(this.db, () => syncAttention(this, info.ready))
       : undefined;
@@ -175,7 +179,7 @@ export class PersonalAgent extends PaDispatch {
       }),
     }));
     const cursor = Number(this.get("SELECT coalesce(max(seq),0) AS cursor FROM pa_events")!.cursor);
-    const actions = this.all("SELECT id,mandateId,revision,inputId,payload,snapshot,digest,status,taskId,assignmentId,evidence FROM pa_actions WHERE status<>'revoked' ORDER BY rowid").map(({ evidence, ...a }) => {
+    const actions = this.all("SELECT id,mandateId,revision,inputId,payload,snapshot,digest,status,taskId,assignmentId,evidence FROM pa_actions WHERE status<>'revoked' ORDER BY rowid").map(({ evidence, ...a }): Row => {
       const snapshot = JSON.parse(a.snapshot);
       const conflicts = a.status === "conflict" ? this.conflicts(snapshot) : undefined;
       return {
@@ -199,7 +203,7 @@ export class PersonalAgent extends PaDispatch {
         busy: busy.has(m.id),
       });
     }
-    return { ...info, ...(attention ? { attention } : {}), deletedPaChecks, cursor, standing: this.standing(),
+    return { ...info, enabled: true as const, ...(attention ? { attention } : {}), deletedPaChecks, cursor, standing: this.standing(),
       targets: this.targets(), tools: this.tools(), mandates, actions };
   }
   private projectEvent(row: Row) {

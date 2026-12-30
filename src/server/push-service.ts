@@ -1,6 +1,6 @@
 import { ECDH, randomBytes } from "node:crypto";
 import { lookup, Resolver } from "node:dns/promises";
-import { request } from "node:https";
+import { request, type RequestOptions } from "node:https";
 import { BlockList } from "node:net";
 import { generateRequestDetails, generateVAPIDKeys } from "web-push";
 import { RequestError } from "./request-error.ts";
@@ -113,7 +113,7 @@ async function sendBrowserPush(delivery: PushDelivery, event: PushEvent, identit
     headers["X-WNS-Type"] = "wns/raw";
   }
   return new Promise<number>((resolve, reject) => {
-    const outgoing = request(endpoint, {
+    const options: RequestOptions & { autoSelectFamily: boolean } = {
       method: "POST", headers, agent: false, rejectUnauthorized: true, autoSelectFamily: false,
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
       lookup(hostname, _options, callback) {
@@ -123,7 +123,8 @@ async function sendBrowserPush(delivery: PushDelivery, event: PushEvent, identit
           callback(null, address.address, address.family);
         }, error => callback(error, "", 0));
       },
-    }, response => {
+    };
+    const outgoing = request(endpoint, options, response => {
       resolve(response.statusCode ?? 502);
       response.destroy();
     });
@@ -252,7 +253,7 @@ export function createPushService(store: PushStore, subject: string | undefined,
       const delivery = !terminal || count % 2 === 0 ? nextAttention(now) ?? terminal : terminal;
       if (!delivery) break;
       const { eventId, type, taskId, assignmentId, subscriptionId } = delivery;
-      const status = await send(delivery, { eventId, type, taskId, assignmentId }, subject, deliverySignal);
+      const status = await send(delivery, { eventId, type, taskId, assignmentId } as PushEvent, subject, deliverySignal);
       if (deliverySignal.aborted) return null;
       const retryAfter = (status === 429 || status >= 500) && retryIntervals[delivery.attempts];
       if (status === 404 || status === 410) revokeDevice(subscriptionId);

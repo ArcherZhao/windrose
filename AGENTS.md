@@ -41,6 +41,7 @@ pnpm run test:browser scripts/browser/dispatch.spec.ts -g '用例名称'
 
 ### 何时跑
 
+- 改动 `src/` 或 `scripts/` 的 TypeScript 后跑 `pnpm typecheck`，只需几秒。它检查 `src/` 和 `scripts/` 顶层的 TypeScript，不含 `*.test.ts` 和 `scripts/browser/`。
 - 开发中跑最小的相关用例，完成后把选定范围跑一遍。之后代码没有变化就不重复跑，提交前和审查时也一样。
 - 失败后先只重跑失败的用例，修好后再跑受修复影响的文件。
 - 审查代码以阅读为主，只为核实具体疑点跑定向测试。派发子代理时写明同样的测试范围。

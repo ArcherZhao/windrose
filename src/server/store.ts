@@ -256,7 +256,7 @@ const imageUploadTtlMs = 24 * 60 * 60 * 1000;
 function canResumeSession({ state, toolId, sessionId }: Omit<SessionAssignment, "sessionScope">,
   sessionScope: string | null, resumeAccess?: ResumeAccess) {
   const access = (state === "succeeded" || state === "running") && sessionId && sessionScope ? resumeAccess?.(toolId) : undefined;
-  return Boolean(access && (sessionScope === access.scope || access.previousScopes?.includes(sessionScope)));
+  return Boolean(access && (sessionScope === access.scope || access.previousScopes?.includes(sessionScope!)));
 }
 
 function splitProcessFeedback(processFeedback?: ProcessFeedback) {
@@ -558,7 +558,7 @@ export class Store {
     return { ...binding, ...(volumeUuid ? { volumeUuid } : {}) };
   }
 
-  initializeAssistantWorkspace(projectId: string) {
+  initializeAssistantWorkspace(projectId: string): boolean {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.initializeAssistantWorkspace(projectId));
     const existing = this.assistantWorkspace();
     if (existing) return existing.projectId === projectId;
@@ -567,7 +567,7 @@ export class Store {
     return true;
   }
 
-  bindAssistantWorkspace(binding: ProjectDirectoryBinding) {
+  bindAssistantWorkspace(binding: ProjectDirectoryBinding): ReturnType<Store["assistantWorkspace"]> {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.bindAssistantWorkspace(binding));
     this.db.prepare(`UPDATE assistant_workspace SET cwd = ?, directory_identity = ?, volume_uuid = ?
       WHERE singleton = 1 AND cwd IS NULL AND directory_identity IS NULL`).run(binding.cwd, binding.identity, binding.volumeUuid ?? null);
@@ -575,7 +575,7 @@ export class Store {
   }
 
   confirmAssistantDirectory(cwd: string, directoryIdentity: string, previousIdentity: string,
-    volume?: { previous?: string; current?: string }) {
+    volume?: { previous?: string; current?: string }): boolean {
     if (!this.db.isTransaction) {
       return writeTransaction(this.db, () => this.confirmAssistantDirectory(cwd, directoryIdentity, previousIdentity, volume));
     }
@@ -1626,7 +1626,7 @@ export class Store {
       ORDER BY finishedAt DESC, e.ordinal DESC
     `).iterate({ $project: projectId, $tool: toolId, $session: sessionId, $scopes: scopes, $allScopes: allScopes });
     let finishedAt: string | null = null;
-    let modelId: string | null = null;
+    let modelId = null as string | null;
     let newest = true;
     function* samples() {
       for (const row of rows) {
@@ -1682,7 +1682,7 @@ export class Store {
 
   createTask(projectId: string, toolId: string, instruction: string, resume?: ResumeTarget,
     settings?: DispatchSettings, defaultTimeoutMs?: number, imageId?: string, collectDiffs?: boolean, freezeContext?: FreezeContext,
-    fileReferenceInput?: FileReferenceInput, clientSubmittedAt?: string, externalHandoff?: ExternalHandoff) {
+    fileReferenceInput?: FileReferenceInput, clientSubmittedAt?: string, externalHandoff?: ExternalHandoff): ReturnType<Store["enqueue"]> {
     if (!this.db.isTransaction) {
       return writeTransaction(this.db, () => this.createTask(projectId, toolId, instruction, resume, settings,
         defaultTimeoutMs, imageId, collectDiffs, freezeContext, fileReferenceInput, clientSubmittedAt, externalHandoff));
@@ -2206,7 +2206,7 @@ export class Store {
     });
   }
 
-  invalidateForkPoint(assignmentId: string, cursorId: string) {
+  invalidateForkPoint(assignmentId: string, cursorId: string): boolean {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.invalidateForkPoint(assignmentId, cursorId));
     const row = this.db.prepare(`SELECT cursor_id AS legacyCursorId, fork_points AS forkPointsJson
       FROM assignment_sessions WHERE assignment_id = ?`).get(assignmentId) as {
@@ -2510,7 +2510,7 @@ export class Store {
     this.db.prepare("UPDATE assignments SET execution_session_id = ? WHERE id = ?").run(sessionId, id);
   }
 
-  setPid(id: string, pid: number, rootIdentity?: ManagedProcess) {
+  setPid(id: string, pid: number, rootIdentity?: ManagedProcess): void {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.setPid(id, pid, rootIdentity));
     this.db.prepare(`UPDATE assignment_execution_checkpoints SET root_identity = NULL, observed_processes = NULL
       WHERE assignment_id = ? AND EXISTS (
@@ -2729,7 +2729,7 @@ export class Store {
   }
 
   finishDeliveredExecution(id: string, processFeedback?: ProcessFeedback, lingeringProcesses?: readonly ManagedProcess[],
-    unconfirmed = false, note?: string) {
+    unconfirmed = false, note?: string): void {
     if (!this.db.isTransaction) {
       return writeTransaction(this.db, () => this.finishDeliveredExecution(id, processFeedback, lingeringProcesses, unconfirmed, note));
     }
@@ -2879,7 +2879,7 @@ export class Store {
     if (!updated.changes) throw new Error("派发的进程核对阶段或执行标识已变化");
   }
 
-  finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string, keepRunning = false) {
+  finishCheckedExecution({ assignmentId, executionToken }: Pick<CheckedExecution, "assignmentId" | "executionToken">, confirmedNote?: string, keepRunning = false): { taskId: string; assignmentId: string } | undefined {
     if (!this.db.isTransaction) return writeTransaction(this.db, () => this.finishCheckedExecution({ assignmentId, executionToken }, confirmedNote, keepRunning));
     if (keepRunning && this.isPaOriginated(assignmentId)) throw new RequestError(409, "PA 派发须确认后台实际停止后才能释放会话");
     if (keepRunning && !this.hasDeliveredResult(assignmentId)) throw new RequestError(409, "只有已交付的派发可以保留后台进程");

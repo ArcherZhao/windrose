@@ -48,7 +48,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
   const supplements = !notice && mode === "bound" ? pa.all(`SELECT id,text,data,grantId FROM pa_events
     WHERE scope=? AND status='superseded' AND decision=? ORDER BY rowid`, e.scope, e.id)
     .map(row => ({ ...row, data: JSON.parse(row.data) })) : [];
-  const inputMaterials = notice ? [] : [...supplements, { id: e.id, grantId, data }];
+  const inputMaterials: Row[] = notice ? [] : [...supplements, { id: e.id, grantId, data }];
   // A pending retest can be carried into a bound supplement before the model runs.
   const retestTarget = inputMaterials.findLast(item => item.data.retestTarget)?.data.retestTarget;
   const allowed = new Set<string>(inputMaterials.flatMap(item => Array.isArray(item.data.projectIds) ? item.data.projectIds : []));
@@ -74,7 +74,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       process.env[config.apiKeyEnv] === apiKey && !!apiKey?.trim(), "PA 请求已取消或模型接收方已变化");
     check(pa.valid(e.scope) && Date.now() < e.deadline, "PA 授权或预算已失效");
     const current = pa.get("SELECT * FROM pa_events WHERE id=?", e.id);
-    check(current?.scope === e.scope && current.status === "running" && current.lease === e.lease &&
+    check(current && current.scope === e.scope && current.status === "running" && current.lease === e.lease &&
       current.expires > Date.now() && !current.decision, "PA 领取已失效");
     if (e.mandateId) {
       const m = pa.mandate(e.mandateId, revision);
@@ -147,7 +147,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
   };
 
   // Material that is gone is explained, not silently missing (plan §5.0).
-  const taskDeleted = (taskId: unknown) => !!pa.get("SELECT 1 FROM tasks WHERE id=? AND lifecycle='deleted'", taskId);
+  const taskDeleted = (taskId: unknown) => !!pa.get("SELECT 1 FROM tasks WHERE id=? AND lifecycle='deleted'", taskId as string);
   const taskMetadata = (taskId: string) => {
     const task = pa.get("SELECT id,project_id AS projectId,title FROM tasks WHERE id=? AND lifecycle<>'deleted'", taskId);
     check(task, taskDeleted(taskId) ? "原任务已删除，无法再读取" : "PA 任务不可用");
@@ -670,7 +670,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
       WHERE t.lifecycle<>'deleted' AND m.status='active' AND t.project_id IN (${ids.map(() => "?").join(",")})
       ${reference ? "AND l.taskId=? AND l.assignmentId=?" : ""}
       ORDER BY m.id,l.assignmentId LIMIT 8`, pa.recipient, ...ids,
-      ...(reference ? [reference.taskId, reference.assignmentId] : [])).filter(item => pa.valid(item.scope)).map(item => {
+      ...(reference ? [reference.taskId, reference.assignmentId] : [])).filter(item => pa.valid(item.scope)).map((item): Row => {
         const { scope: _scope, state, ...rest } = item;
         return { ...rest, state, currentStep: state };
       });
@@ -806,7 +806,7 @@ export async function runClaim(pa: PersonalAgent, e: Row, signal: AbortSignal) {
           JOIN pa_events i ON i.id=a.inputId AND i.scope=a.scope AND i.status='done'
           JOIN pa_grants g ON g.id=i.grantId AND g.active=1 AND g.recipient=?
           WHERE a.scope=? AND a.mandateId=? AND a.status IN ('pending','obsolete','conflict','accepted')
-          ORDER BY a.rowid DESC LIMIT 1`, pa.recipient, e.scope, mandate.id);
+          ORDER BY a.rowid DESC LIMIT 1`, pa.recipient, e.scope, mandate!.id);
         const prior = readDraft();
         if (prior) {
           const payload = JSON.parse(prior.payload);

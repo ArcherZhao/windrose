@@ -9,7 +9,7 @@ function inside(root: string, filename: string) {
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 async function optional<T>(read: Promise<T>) {
-  return read.catch(error => {
+  return read.catch((error): undefined => {
     if (!missing(error)) throw error;
   });
 }

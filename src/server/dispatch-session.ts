@@ -18,7 +18,7 @@ export type SessionScopeSet = {
 
 function previousLaunchMappings(paths: Tool["previousLaunchPaths"]): readonly PreviousLaunchPathMap[] {
   if (!paths) return [];
-  return Array.isArray(paths) ? paths : [paths];
+  return Array.isArray(paths) ? paths : [paths as PreviousLaunchPathMap];
 }
 
 export function sessionScopes(project: Project, tool: Tool, { cwd, previousCwd } = sessionDirectory(project)): SessionScopeSet {

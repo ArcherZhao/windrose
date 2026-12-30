@@ -144,7 +144,7 @@ function buildMigratedPreviousLaunchPaths(
   for (const map of existingMaps) {
     const rewritten: PreviousLaunchPathMap = {};
     let hadCommand = false;
-    for (const [key, value] of Object.entries(map)) {
+    for (const [key, value] of Object.entries(map as PreviousLaunchPathMap)) {
       if (key === oldPath) {
         hadCommand = true;
         if (value !== resolvedNewCommand) rewritten[resolvedNewCommand] = value;

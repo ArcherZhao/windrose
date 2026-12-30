@@ -62,7 +62,7 @@ try {
       async () => {
         const live = (await eventSnapshot(origin, taskId)).liveAssignments[0];
         return Boolean(
-          live?.canSteer && (live.activity || live.parts?.some((part) => part.type === "data-activity")),
+          live?.canSteer && (live.activity || live.parts?.some((part: { type: string }) => part.type === "data-activity")),
         );
       },
       { timeout: 60000, intervals: [200] },
@@ -96,7 +96,7 @@ try {
   await access(join(cwd, marker));
   const rows = (await get("/api/tasks/" + taskId)).assignments;
   assert.equal(rows.length, 1);
-  const answer = [rows[0].result.text, ...(rows[0].processFeedback?.subagents ?? []).map((child) => child.text)];
+  const answer = [rows[0].result.text, ...(rows[0].processFeedback?.subagents ?? []).map((child: { text: string }) => child.text)];
   assert.ok(
     answer.some((text) => text.includes(marker)),
     "missing model response marker",

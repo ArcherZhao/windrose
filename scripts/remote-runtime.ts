@@ -132,7 +132,9 @@ export function validHost(host: string) {
   return !!isIP(host) || dnsName(host);
 }
 
-export async function readBinding(paths: Paths, optional = false, legacyRelay?: Relay) {
+export async function readBinding(paths: Paths, optional?: false, legacyRelay?: Relay): Promise<Binding>;
+export async function readBinding(paths: Paths, optional: boolean, legacyRelay?: Relay): Promise<Binding | undefined>;
+export async function readBinding(paths: Paths, optional = false, legacyRelay?: Relay): Promise<Binding | undefined> {
   const value = await privateFile(paths.binding, optional);
   if (optional && value === undefined) return undefined;
   const error = "远程绑定配置无效";
@@ -320,7 +322,7 @@ export async function run(paths: Paths, pairingId?: string) {
   else if (await readPairingRevocation(paths, pairingFingerprint(profile))) {
     throw new Error("工作机绑定已撤销");
   }
-  process.execve(ssh, [ssh, ...tunnelArgs({ ...binding, remotePort: profile.remotePort })], filterPrivateEnvironment());
+  process.execve!(ssh, [ssh, ...tunnelArgs({ ...binding, remotePort: profile.remotePort })], filterPrivateEnvironment());
 }
 
 async function findSsh() {
@@ -337,7 +339,7 @@ async function findSsh() {
 }
 
 export async function optionalLstat(path: string) {
-  return lstat(path).catch(error => {
+  return lstat(path).catch((error): undefined => {
     if (error.code !== "ENOENT") throw error;
   });
 }
