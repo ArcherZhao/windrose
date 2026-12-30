@@ -82,7 +82,7 @@
 
 > **正式落地方案已独立沉淀为 RFC：[通勤熄屏全双工语音方案（本地算力优先）](commute-voice-plan.md)。** 已收敛的技术路径为：iOS（Swift）与 Android（Kotlin）分别原生实现极简壳并通过 `WKWebView` / `WebView` + `window.WindroseNativeVoice` JS Bridge 复用现有 PWA 工作台；现有 ECS 自托管 LiveKit（单端口 UDP 7882，TURN/TLS 备用端口为模式 A 的 5349 或模式 B 的 443）；Mac 工作机（M4 Max 128 GB）在现有 Node.js/TS 仓库内以独立 Node Worker 模块（`@livekit/agents` + `sherpa-onnx-node` + `onnxruntime-node`）承载全部语音编排、机主声纹门控、语义断句与原文分段可打断朗读，推理层通过可插拔 Provider 对接本机 `mlx-audio`（复用已有 `Qwen3-ASR` / `Qwen3-TTS`）与 LM Studio（亦支持零外部进程的纯 `sherpa-onnx-node` 档）。
 
-**按手机在前台主动开始，熄屏后继续对话设计。** Windrose 建议新增轻量原生语音客户端，用 WebRTC 同时传麦克风和播报音频。用户在播报期间说话时，系统应停掉当前播报并接收这句话。首版在可见页面开始会话。用户挂断后，长任务继续在工作机执行。已启用 Windrose PWA 通知的设备可继续收取交付提醒。 [工作机架构](architecture.md) · [交付通知](pwa-notifications-research.md)
+**按手机在前台主动开始，熄屏后继续对话设计。** Windrose 建议新增轻量原生语音客户端，用 WebRTC 同时传麦克风和播报音频。用户在播报期间说话时，系统应停掉当前播报并接收这句话。首版在可见页面开始会话。用户挂断后，长任务继续在工作机执行。已启用 Windrose PWA 通知的设备可继续收取交付提醒。 [工作机架构](architecture.md) · [交付通知](workstation-follow-up-plan.md#手机通知)
 
 ### 手机端选型
 

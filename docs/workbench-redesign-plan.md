@@ -1,5 +1,7 @@
 # Windrose 工作台改版方案
 
+状态：六步均已完成，之后的界面调整见各专项方案，现行尺度以[设计规范](design-system.md)为准。
+
 工作台的视觉和信息架构分步改版。颜色、字号和圆角遵循 [设计规范](design-system.md)。各页面示意稿见 [Windrose 工作台视觉改版](https://claude.ai/artifact/Qhudw6gNFwWxvtSN4jtPGQ)，包括桌面端的总览、任务页、新任务和手机端的总览、任务页，以及设计规范和品牌色探索两张画板。
 
 ## 改版前的问题

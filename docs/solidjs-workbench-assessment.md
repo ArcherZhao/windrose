@@ -20,11 +20,11 @@
 
 按[审查后的方案](workbench-compiler-plan.md)保留原有接口和持久化格式。
 
-- [草稿存储](../web/src/draft-store.js)按工作机隔离，[订阅](../web/src/use-draft.js)按草稿键选择字段。[输入框](../web/src/composer-input.jsx#L153)只用初始稿挂载编辑器，恢复时显式写回。异步截图读取核对恢复代次，上传错误替换快照并保留原修订号。
-- [派发表单](../web/src/dispatch-form.jsx#L310)将上下文预览和发送所需字段放到同一组请求构造函数中。回归期间发现交接材料对象反复重建，触发摘要计算和渲染循环。[材料 Hook](../web/src/handoff-materials.jsx#L37)现在根据正文、候选 ID 和继承选项稳定复用对象。
-- [工作机页](../web/src/workstation-page.jsx#L213)将[任务流、轮询和正文加载](../web/src/workstation-task-reads.js)与[命令、回执和上传](../web/src/workstation-commands.js)分开。渲染读取已提交的路由和侧栏状态，异步处理仍检查最新访问记录和草稿修订号。
+- [草稿存储](../web/src/draft-store.js)按工作机隔离，[订阅](../web/src/use-draft.js)按草稿键选择字段。[输入框](../web/src/composer-input.jsx)只用初始稿挂载编辑器，恢复时显式写回。异步截图读取核对恢复代次，上传错误替换快照并保留原修订号。
+- [派发表单](../web/src/dispatch-form.jsx)将上下文预览和发送所需字段放到同一组请求构造函数中。回归期间发现交接材料对象反复重建，触发摘要计算和渲染循环。[材料 Hook](../web/src/handoff-materials.jsx)现在根据正文、候选 ID 和继承选项稳定复用对象。
+- [工作机页](../web/src/workstation-page.jsx)将[任务流、轮询和正文加载](../web/src/workstation-task-reads.js)与[命令、回执和上传](../web/src/workstation-commands.js)分开。渲染读取已提交的路由和侧栏状态，异步处理仍检查最新访问记录和草稿修订号。
 
-归档基准对应的版本通过 782 项 Node 测试、271 项默认 Chromium 用例及关闭 Compiler 后的 15 项定向用例。 [新增浏览器回归](../scripts/browser/compiler-drafts.spec.ts)覆盖截图连续失败后重试、连续恢复时拦截迟到图片、离开任务取消实时流及返回后重新订阅。[回执用例](../scripts/browser/pending-receipts.spec.ts#L73)核对返回原 URL 后不再显示旧受理提示。
+归档基准对应的版本通过 782 项 Node 测试、271 项默认 Chromium 用例及关闭 Compiler 后的 15 项定向用例。 [新增浏览器回归](../scripts/browser/compiler-drafts.spec.ts)覆盖截图连续失败后重试、连续恢复时拦截迟到图片、离开任务取消实时流及返回后重新订阅。[回执用例](../scripts/browser/pending-receipts.spec.ts)核对返回原 URL 后不再显示旧受理提示。
 
 ### 本次实测方法
 
@@ -125,7 +125,7 @@
 
 [逐样本记录](../scripts/workbench-bench/complete-latencies.csv.gz)共 1,664 条，含初次复现（`first`）和新页面短追踪（`viz`）。按 `label`、`variant` 和 `id` 前缀分组，总览取 `inputPoll`，任务页取 `input`。`i` 为组内页面加载序号，`ms` 为总延迟，`frame` 和 `tail` 分别从目标帧开始和 `DrawFrame` 计至呈现。[详细合成记录](../scripts/workbench-bench/complete-viz.csv.gz)是其中 `vp` 的 80 条，按 `i`、`id`、`frameId` 对应，按 `displayTicks` 区分是否跨周期。原始主测与补测未保存这些逐帧事件，无法逐条追溯。
 
-同一页面连续采样可能共享调度状态，比较时应同时查看逐轮结果。[脚本耗时](../scripts/solid-bench/trace.mjs#L63)覆盖输入至呈现的整个窗口，包含提交后的工作，不能单独代表 React 计算量。上述结果限于无头 Chromium，未进行手机真机验证。
+同一页面连续采样可能共享调度状态，比较时应同时查看逐轮结果。[脚本耗时](../scripts/solid-bench/trace.mjs)覆盖输入至呈现的整个窗口，包含提交后的工作，不能单独代表 React 计算量。上述结果限于无头 Chromium，未进行手机真机验证。
 
 ### 原始数据与复现
 
@@ -148,7 +148,7 @@ node scripts/workbench-bench/conversation.mjs --report
 
 ## 扩大编译范围前 · 稳定侧栏筛选 Context
 
-在 G 的基础上，[筛选 Provider](../web/src/workspace-navigation.jsx#L23) 仅在筛选值变化时更新传给 Context 的对象。保留全部状态动画，两版 CSS 一致。桌面 100 行单行刷新时，单独插桩测得筛选 Context 传播扫描从 227 次降至 0 次。
+在 G 的基础上，[筛选 Provider](../web/src/workspace-navigation.jsx) 仅在筛选值变化时更新传给 Context 的对象。保留全部状态动画，两版 CSS 一致。桌面 100 行单行刷新时，单独插桩测得筛选 Context 传播扫描从 227 次降至 0 次。
 
 桌面 100 行定向复测保留 120 个状态动画，修复前后交替运行 6 轮，每版每项 96 个样本。单行刷新脚本 P50 从 2.30 降至 1.91 ms，六轮均降低。五帧主线程 P50 从 12.36 降至 11.95 ms，P95 从 17.65 变为 17.89 ms，整页耗时未稳定改善。此次未重跑完整交互和窄屏对照。
 
@@ -164,9 +164,9 @@ F 是上轮采用的版本，G 增加了筛选状态隔离、分页复用和置�
 
 ### 优化实际省掉了什么
 
-[侧栏筛选](../web/src/workspace-navigation.jsx#L23)由独立的 Provider 持有，输入框和任务列表读取同一份值。切换总览与任务页会保留筛选。筛选时，工作台外壳和主卡片不需要随每个按键更新。父组件[稳定快照通知](../web/src/main.jsx#L484)和归档状态查询，渲染时依赖已提交的生命周期记录及删除状态，异步合并仍读取最新记录。[置顶状态与动作](../web/src/sidebar-task-pins.jsx#L203)分开，查询行状态不再为每行创建随后丢弃的回调。
+[侧栏筛选](../web/src/workspace-navigation.jsx)由独立的 Provider 持有，输入框和任务列表读取同一份值。切换总览与任务页会保留筛选。筛选时，工作台外壳和主卡片不需要随每个按键更新。父组件[稳定快照通知](../web/src/main.jsx)和归档状态查询，渲染时依赖已提交的生命周期记录及删除状态，异步合并仍读取最新记录。[置顶状态与动作](../web/src/sidebar-task-pins.jsx)分开，查询行状态不再为每行创建随后丢弃的回调。
 
-[总览分组和排序](../web/src/workspace-overview.jsx#L513)按工作机、状态、选中范围和页面是否激活复用计算结果，审批过期判断保留在缓存外。保留页面级 `useMemo`，因为本次检查编译输出时，直接调用分组函数仍会在组件每次执行时重新计算。
+[总览分组和排序](../web/src/workspace-overview.jsx)按工作机、状态、选中范围和页面是否激活复用计算结果，审批过期判断保留在缓存外。保留页面级 `useMemo`，因为本次检查编译输出时，直接调用分组函数仍会在组件每次执行时重新计算。
 
 [独立计数](../scripts/workbench-bench/optimized-counts.json)在桌面 100 行下启用 V8 精确覆盖率，计时另跑。每格为 **F / G 的组件函数调用次数**，不等同于 DOM 更新次数。
 
@@ -180,7 +180,7 @@ F 是上轮采用的版本，G 增加了筛选状态隔离、分页复用和置�
 
 输入 `t` 后所有标题都匹配，侧栏仍需执行筛选。并发刷新多出的主区调用包含一次轮询和一次快照回传。窄屏键入的是总览搜索框，不经过桌面侧栏筛选状态。
 
-[分页复用](../web/src/workspace-overview.js#L69)先在同一工作机内按原始对象引用查找展示对象，未命中时按任务 ID 比较 JSON。快照版本和首屏游标相同时也会核对工作机 UUID。另用两版真实分页函数加载同一台工作机 10 页共 300 行，保留续页再次刷新时，两版均复用 300 个展示对象，展示快照函数中 `Object.keys` 调用从 600 次降到 0 次。仍需遍历任务、建立当次映射。下面的浏览器基准没有续页，300 行由 6 台工作机各 50 行组成。
+[分页复用](../web/src/workspace-overview.js)先在同一工作机内按原始对象引用查找展示对象，未命中时按任务 ID 比较 JSON。快照版本和首屏游标相同时也会核对工作机 UUID。另用两版真实分页函数加载同一台工作机 10 页共 300 行，保留续页再次刷新时，两版均复用 300 个展示对象，展示快照函数中 `Object.keys` 调用从 600 次降到 0 次。仍需遍历任务、建立当次映射。下面的浏览器基准没有续页，300 行由 6 台工作机各 50 行组成。
 
 ### 完整工作台实测
 
@@ -258,7 +258,7 @@ F 是上轮采用的版本，G 增加了筛选状态隔离、分页复用和置�
 
 - [页面回放](../scripts/workbench-bench/page.mjs)现在还要核对侧栏活动任务状态。即使主卡片及标题正确，侧栏状态过期或缺失也会[触发失败](../scripts/workbench-bench/page.test.mjs)。五组、E/F、F/G 各用独立构建目录，主测和补测分别写入进度与结果。
 - [主测样本](../scripts/workbench-bench/optimized-samples.json.gz)指纹前缀为 `51f52d286cdc65e3`，[补测样本](../scripts/workbench-bench/optimized-input.json.gz)为 `4bc9c08c727f067b`。核对了样本数量、顺序、构建入口、按键延时和呈现帧。未测实体手机、中文输入法、远端网络或线上 INP。
-- Node 26.15.1 下全量测试 779 项通过。Playwright 1.66.1 下工作台、任务生命周期和总览刷新 70 项通过。关闭 Compiler 后[总览回归](../scripts/browser/overview-refresh.spec.ts) 6 项通过，含跨页面筛选与置顶、较新置顶摘要和迟到总览的冲突。另有[分页回归](../web/src/workspace-overview.test.js#L235)检查相同对象不再枚举及 UUID 隔离。
+- Node 26.15.1 下全量测试 779 项通过。Playwright 1.66.1 下工作台、任务生命周期和总览刷新 70 项通过。关闭 Compiler 后[总览回归](../scripts/browser/overview-refresh.spec.ts) 6 项通过，含跨页面筛选与置顶、较新置顶摘要和迟到总览的冲突。另有[分页回归](../web/src/workspace-overview.test.js)检查相同对象不再枚举及 UUID 隔离。
 
 在仓库根目录重算归档数据。
 
@@ -278,7 +278,7 @@ node scripts/workbench-bench/run.mjs --optimized --input
 
 ## 上轮对照 · 主区与侧栏复用同一份展示数据
 
-[从 E 到 F](../scripts/workbench-bench/sidebar.patch)时，侧栏先用原始快照[合并置顶摘要和生命周期记录](../web/src/sidebar-task-order.js#L40)，再按[合并选中的对象](../web/src/overview-sidebar.jsx#L37)查找展示对象。在当时桌面 100 行的[独立计数](../scripts/workbench-bench/sidebar-counts.json)中，无变化刷新时共享行调用从 50 次降至 0 次，单行刷新时从 51 次降至 2 次。桌面并发刷新输入的 P95 在[主测](../scripts/workbench-bench/sidebar-samples.json.gz)增加 8.44 ms，在[补测](../scripts/workbench-bench/sidebar-input.json.gz)增加 0.40 ms。两批桌面输入中位数均有增加，因此本轮进一步隔离筛选状态。
+[从 E 到 F](../scripts/workbench-bench/sidebar.patch)时，侧栏先用原始快照[合并置顶摘要和生命周期记录](../web/src/sidebar-task-order.js)，再按[合并选中的对象](../web/src/overview-sidebar.jsx)查找展示对象。在当时桌面 100 行的[独立计数](../scripts/workbench-bench/sidebar-counts.json)中，无变化刷新时共享行调用从 50 次降至 0 次，单行刷新时从 51 次降至 2 次。桌面并发刷新输入的 P95 在[主测](../scripts/workbench-bench/sidebar-samples.json.gz)增加 8.44 ms，在[补测](../scripts/workbench-bench/sidebar-input.json.gz)增加 0.40 ms。两批桌面输入中位数均有增加，因此本轮进一步隔离筛选状态。
 
 把上方命令中的 `--optimized` 换成 `--sidebar` 可重算或重跑 E/F 主测和六轮补测。历史归档采集时只检查侧栏标题，重新采集时还会检查活动状态。
 
@@ -302,7 +302,7 @@ node scripts/workbench-bench/run.mjs --optimized --input
 
 **这轮比较 D 与 E。** [两版差异](../scripts/workbench-bench/nomemo.patch)包括去掉主卡片和侧栏行的 `React.memo`、删除侧栏自定义 props 比较器、把总览侧栏移入独立的编译文件，并在无需更新过期标记时直接使用合并后的任务对象。E 保留稳定回调，外壳未纳入编译。两版入口 JS gzip 相差 0.46 kB，五组入口 CSS 字节相同。大小取 Vite 构建报告，未测整站冷启动。
 
-A 与 B、C 与 D 各自只切换 Compiler。C、D、E 还包含[展示对象复用](../web/src/workspace-overview.js#L69)、日期和跨标签页已读同步等改动。A 与 C 的差值不能单独归给数据复用。
+A 与 B、C 与 D 各自只切换 Compiler。C、D、E 还包含[展示对象复用](../web/src/workspace-overview.js)、日期和跨标签页已读同步等改动。A 与 C 的差值不能单独归给数据复用。
 
 ### 去掉手写 memo 的取舍
 
@@ -392,7 +392,7 @@ A 与 B、C 与 D 各自只切换 Compiler。C、D、E 还包含[展示对象复
 
 - **Compiler 也能减少函数内部的工作。** A、B 函数调用次数相同，B 能复用部分 JSX 和事件处理函数。D 通过手写 memo 在进入组件前跳过大部分未变行。E 仍会执行卡片函数，但 Compiler 能跳过其中未变的共享行。
 - **侧栏仍需要最新的请求顺序。** 主区按工作机和任务复用相同的 JSON 展示对象。侧栏用带请求序号的最新快照与置顶、生命周期记录合并。E 去掉逐行比较器后，本次刷新工作机的 50 个新对象让侧栏的共享行重新执行。此前[单独撤掉主卡片 memo 的诊断](../scripts/workbench-bench/diagnosis.json.gz)仍保留侧栏比较器，单行变化时只有 2 次共享行调用，两次实验范围不同。
-- **稳定回调有独立收益。** 工作台外壳每次收到快照都会更新。若重新创建导航、归档、菜单和置顶等回调，编译后的子组件也会收到变化的引用。[回调封装](../web/src/main.jsx#L35)让事件处理函数保持稳定，同时读取最近一次提交的权限与任务状态。这里的“无手写 memo”专指去掉两处 `React.memo` 和自定义比较器，保留已有的 `useCallback`、`useCommittedCallback` 和工作机列表的 `useMemo`。
+- **稳定回调有独立收益。** 工作台外壳每次收到快照都会更新。若重新创建导航、归档、菜单和置顶等回调，编译后的子组件也会收到变化的引用。[回调封装](../web/src/main.jsx)让事件处理函数保持稳定，同时读取最近一次提交的权限与任务状态。这里的“无手写 memo”专指去掉两处 `React.memo` 和自定义比较器，保留已有的 `useCallback`、`useCommittedCallback` 和工作机列表的 `useMemo`。
 
 **回调专项补测**单独轮换三种构建，桌面 300 行改 1 行。每组 3 轮，每轮预热 4 次、采样 16 次。[补测原始记录](../scripts/workbench-bench/callbacks.json.gz)与五组主试验分开统计，调用次数另在桌面 100 行采集。
 
@@ -406,7 +406,7 @@ A 与 B、C 与 D 各自只切换 Compiler。C、D、E 还包含[展示对象复
 
 ### 交互呈现延迟
 
-100 行，每格为 **P50 / P95，单位 ms**。先在同一行横向比较。桌面在侧栏「筛选最近任务」输入 `t`，所有标题均匹配，另测首张卡片的任务菜单。窄屏在[总览搜索框](../web/src/workspace-overview.jsx#L697)输入 `t`，不提交搜索，另测轻触「筛选」展开面板。
+100 行，每格为 **P50 / P95，单位 ms**。先在同一行横向比较。桌面在侧栏「筛选最近任务」输入 `t`，所有标题均匹配，另测首张卡片的任务菜单。窄屏在[总览搜索框](../web/src/workspace-overview.jsx)输入 `t`，不提交搜索，另测轻触「筛选」展开面板。
 
 | 场景 | A 原版 | B 原版 + Compiler | C 复用 + memo | D 复用 + memo + Compiler | E 复用 + Compiler |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -483,7 +483,7 @@ A 与 B、C 与 D 各自只切换 Compiler。C、D、E 还包含[展示对象复
 - [页面回放](../scripts/workbench-bench/page.mjs)模拟公网入口，2 或 6 台工作机，每台 30 条执行中、20 条已交付。主区、侧栏各挂载 100 或 300 条任务，不同工作机有重复任务 ID。首次加载后控制第一台工作机的 4.5 秒轮询，推进 `Date.now()`，保留真实 `performance.now()` 和 React 调度。改 1 行切换首条任务的启动和执行状态，改 50 行切换 30 条状态和 20 条交付标题，均保持顺序。每次检查请求次数、两处行数、目标工作机标题和卡片状态。
 - [采样程序](../scripts/workbench-bench/run.mjs)使用 1440 × 900 桌面和 390 × 844、DPR 2 的 Chromium 触控模拟。每个视口及行数组合轮换五组构建顺序，每组在每个位置各运行一次。每项每轮预热 4 次、采样 16 次，共 5 轮。合并 80 次取升序第 40 和第 76 个值。共 75 组页面运行、3,600 次独立刷新计时和 3,200 次交互计时，交互触发的刷新未另计入刷新表。
 - [逐次样本](../scripts/workbench-bench/samples.json.gz)从头采集，未续用旧进度。[运行指纹](../scripts/workbench-bench/run-state.mjs)以 `b8bbca3a170c3cc7` 开头，覆盖五组构建产物、对照补丁、脚本、采样参数及运行环境。接口返回固定 JSON，未连接远端工作机，未修改真实任务。Service Worker 被阻止。未验证实体手机、中文输入法、网络延迟、PWA 升级或线上 INP。下文 Solid 2 为独立原型，不能与整页数据直接比较。
-- [总览刷新回归用例](../scripts/browser/overview-refresh.spec.ts)另行覆盖跨机隔离、焦点保持、权限变更、UUID 更换后归档、字段删除、跨年标签和跨标签页已读同步。工作机变化时丢弃旧展示对象，侧栏保留最新原始快照与请求序号。[日期标签](../web/src/workspace-overview.jsx#L72)在本地午夜、页面恢复可见和窗口重新聚焦时更新。
+- [总览刷新回归用例](../scripts/browser/overview-refresh.spec.ts)另行覆盖跨机隔离、焦点保持、权限变更、UUID 更换后归档、字段删除、跨年标签和跨标签页已读同步。工作机变化时丢弃旧展示对象，侧栏保留最新原始快照与请求序号。[日期标签](../web/src/workspace-overview.jsx)在本地午夜、页面恢复可见和窗口重新聚焦时更新。
 
 当时的编译测试验证了总览、主卡片、共享行以及[总览侧栏](../web/src/overview-sidebar.jsx)的导航和行组件，外壳和任务页当时未启用 Compiler。采用 E 后，默认构建通过工作台、任务生命周期和总览刷新共 68 项浏览器用例。关闭 Compiler 后，总览刷新 4 项用例也通过。
 
@@ -520,9 +520,9 @@ node scripts/workbench-bench/run.mjs --report --latest --details
 | 仅将总览替换为 Solid 2 | **9–16** | 中低 | 保留 React 外壳、侧栏与任务页，交付可独立回退的 Solid 总览。上线后仍需维护两套运行时 |
 | 全工作台迁移 Solid 2 | **52–90** | 低 | 从原版直接迁移，最终移除 React。按每周 5 个工作日约 10–18 周，未计长期双栈过渡 |
 
-当时为 React 总览安排了构建和完整页面基准（0.5–1 人日）、展示复用（1–2）、回调及时间依赖（1–2）、回归与真机和回退验证（1.5–3）。原型直接传入准备好的行，真实总览还会把[新快照回传](../web/src/workspace-overview.jsx#L613)给父组件，触发侧栏与操作状态更新，因此本轮同时处理了两处列表。
+当时为 React 总览安排了构建和完整页面基准（0.5–1 人日）、展示复用（1–2）、回调及时间依赖（1–2）、回归与真机和回退验证（1.5–3）。原型直接传入准备好的行，真实总览还会把[新快照回传](../web/src/workspace-overview.jsx)给父组件，触发侧栏与操作状态更新，因此本轮同时处理了两处列表。
 
-[实施前的全站试编译记录](../scripts/solid-bench/samples.json.gz)有 153 条编译成功事件和 82 条 `CompileError` 诊断。后者按文件和起始行去重为 26 个文件中的 37 处，包括 [Workspace](../web/src/main.jsx#L175)、[useSnapshots](../web/src/workspace-overview.jsx#L195) 和 [WorkstationPage](../web/src/workstation-page.jsx#L213)。当时构建成功，预算未假设消除全部诊断。首轮仅启用总览、总览侧栏和共享任务行三个文件。
+[实施前的全站试编译记录](../scripts/solid-bench/samples.json.gz)有 153 条编译成功事件和 82 条 `CompileError` 诊断。后者按文件和起始行去重为 26 个文件中的 37 处，包括 [Workspace](../web/src/main.jsx)、[useSnapshots](../web/src/workspace-overview.jsx) 和 [WorkstationPage](../web/src/workstation-page.jsx)。当时构建成功，预算未假设消除全部诊断。首轮仅启用总览、总览侧栏和共享任务行三个文件。
 
 ### Solid 2 的成本边界
 
@@ -533,15 +533,15 @@ node scripts/workbench-bench/run.mjs --report --latest --details
 | 构建、应用外壳和路由 | 5–8 | 入口、共享状态、切机订阅清理、懒加载与 PWA 更新 |
 | 基础控件、侧栏、总览与搜索 | 7–12 | 复用卡片原型，替换 React 控件，补齐多机操作、键盘与触控行为 |
 | 任务页、派发与回执 | 8–14 | 任务切换、断线恢复、审批、停止、幂等与并发状态 |
-| 编辑器和派发表单 | 8–14 | 保留 Lexical 核心，替换 [React 插件](../web/src/instruction-editor.jsx#L8)，验证中文输入法、撤销、文件引用、图片与草稿 |
-| 消息、滚动和交接 | 9–16 | 替换 [Streamdown](../web/src/dispatch-markdown.jsx#L2) 和 [MessageScroller](../web/src/workstation-content.jsx#L3)，验证流式转正式交付、内容清洗、脚注、并行列、选区与阅读锚点 |
+| 编辑器和派发表单 | 8–14 | 保留 Lexical 核心，替换 [React 插件](../web/src/instruction-editor.jsx)，验证中文输入法、撤销、文件引用、图片与草稿 |
+| 消息、滚动和交接 | 9–16 | 替换 [Streamdown](../web/src/dispatch-markdown.jsx) 和 [MessageScroller](../web/src/workstation-content.jsx)，验证流式转正式交付、内容清洗、脚注、并行列、选区与阅读锚点 |
 | 记忆、工具、项目与配对 | 6–10 | 迁移其余表单、权限和错误恢复 |
 | 跨页面联调、发布与回退 | 9–16 | 适配浏览器用例、真机和离线升级，核对生产资源已移除 React，演练回退 |
 | **合计** | **52–90** | 各功能项含自身测试，最后一项只计跨页面和发布工作 |
 
 整站估算的不确定性主要集中在编辑器和消息两项，合计 **17–30 人日**。若考虑整站迁移，建议先从这两项中拿出 3–5 人日，打通一条包含中文输入、文件引用、流式回复、上滚阅读和正式交付的派发，再按实际缺口重估。该试验计入整站预算。
 
-当时的范围依据为 `web/src` 下 44 个 JSX 和 8 个 TSX 文件，以及直接引用 React 的 3 个 JS 文件。抽出总览侧栏后，JSX 文件增至 45 个。改造后枚举 Playwright 得到 12 个文件、266 个用例，其中工作台、任务生命周期和总览刷新三份共 68 个。用例数用于界定回归范围，未按行数或用例数换算工时。[默认夹具](../scripts/browser/fixtures.ts#L86)阻止 Service Worker，PWA 更新须另测。
+当时的范围依据为 `web/src` 下 44 个 JSX 和 8 个 TSX 文件，以及直接引用 React 的 3 个 JS 文件。抽出总览侧栏后，JSX 文件增至 45 个。改造后枚举 Playwright 得到 12 个文件、266 个用例，其中工作台、任务生命周期和总览刷新三份共 68 个。用例数用于界定回归范围，未按行数或用例数换算工时。[默认夹具](../scripts/browser/fixtures.ts)阻止 Service Worker，PWA 更新须另测。
 
 ## 独立原型对照 · React 19 与 Solid 2
 

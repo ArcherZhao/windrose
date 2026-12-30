@@ -1,5 +1,7 @@
 # 会话产物查看方案
 
+状态：已合入 `main`。Markdown 阅读后来并入[右侧栏](right-panel-plan.md)。文中「现状」指改造前。
+
 答复里给出的图片、HTML、Markdown 等本地文件，工作台目前只显示一段工作机路径。原因有三：结果只保存文字，ACP 图片块被丢弃（[`adapter.ts`](../src/tools/adapter.ts) 约 1917 行）；正文的 sanitize 只放行 http/https 图片地址，并去掉 `file:` 链接（[`dispatch-markdown.jsx`](../web/src/dispatch-markdown.jsx)）；工作机也没有读取产物的接口。
 
 本方案在结果卡列出本轮产物并提供预览。读取的是工作机上的当前文件，不复制，不做快照。

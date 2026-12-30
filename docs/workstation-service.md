@@ -11,25 +11,27 @@
 | GET /api/queue/session | 按 `toolId`、`sessionId` 查询指定会话的占用状态。 |
 | GET /api/sessions | 需提供 projectId 和 toolId，可附 cursor。返回当前项目目录中该工具列出的会话，含 sessionId、可用的标题和更新时间，以及可选的 nextCursor。 |
 | GET /api/composer-defaults | 需提供 projectId 和 toolId。返回 `settings` 及来源 `recent`、`project` 或 `tool`，读取时不启动工具。 |
-| GET /api/tool-options | 需提供 projectId 和 toolId，可附 modelId。返回 `model`、`reasoning` 和实际探测时间 `catalogCheckedAt`（Unix 毫秒）。模型和推理选项含 `currentValue` 和 `choices`，不可用时为 `null`。已知工作机 UUID 时携带 `X-Windrose-Expected-Workstation`。传 `refresh=1` 时等待实际探测，跳过已有快照。 |
+| GET /api/tool-options | 需提供 projectId 和 toolId，可附 modelId、sessionId。返回 `model`、`reasoning` 和实际探测时间 `catalogCheckedAt`（Unix 毫秒）。模型和推理选项含 `currentValue` 和 `choices`，不可用时为 `null`。已知工作机 UUID 时携带 `X-Windrose-Expected-Workstation`。传 `refresh=1` 时等待实际探测，跳过已有快照。 |
 | GET /api/tools/{id}/status | 提供 projectId 可查看当前项目的派发状态、历史和项目默认配置。工具原生探测结果可复用 60 秒，附带采集时间。手动刷新传 refresh=1。指标附来源，区分读取成功、未提供入口、无数据与失败。 |
 | POST /api/tools/{id}/preferences | projectId 与可选 modelId、reasoningEffort、timeoutMs。timeoutMs 控制会话准备时限。替换该项目工具的 Windrose 默认配置。与派发一样保存幂等回执。 |
 | POST /api/tasks | projectId、toolId、instruction，可选 sessionId 用于继续所选会话。首条指令保存为原始目标。在同一事务内创建任务、排队派发和回执，提交后返回 201、taskId、assignmentId。 |
 | POST /api/tasks/{id}/lifecycle | action 为 `archive`、`unarchive` 或 `delete`。沿用工作机绑定和幂等回执，成功返回 taskId 和 lifecycle。 |
 | POST /api/tasks/{id}/assignments | toolId、instruction，最多附一个来源字段。sessionId 指向所选会话，resumeFromAssignmentId 引用同任务同工具的已交付派发或已确认会话 ID 的运行轮，sourceResultId 引用同任务已发布结果的正文。成功返回 201。 |
-| POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。附 cursorId 时从同一任务、工具与作用域内的已交付来源定点分叉，游标须仍允许使用。不附时沿用恢复失败分支的重试流程。启用上下文时使用 /fork/context。 |
+| POST /api/tasks/{id}/assignments/recent | 默认续聊入口。附 resumeFromAssignmentId 和 expectedTaskVersion（任务详情的 `resumeVersion`，移动和合并会话同用）。任务已更新时返回 409，暂时无法确认会话恢复能力时返回 503。 |
+| POST /api/tasks/{id}/assignments/excerpt、/material | 选段交接附 sourceResultId 和 sourceRange。材料交接附 sourceResultId 和 material，可附 sourceRange。 |
+| POST /api/tasks/{id}/assignments/fork | toolId、instruction、forkFromAssignmentId。附 cursorId 时从同一任务、工具与作用域内的已交付来源定点分叉，游标须仍允许使用，可附 target 把分支放入新任务或已有任务。不附时沿用恢复失败分支的重试流程。启用上下文时，新建任务和以上各派发入口使用加 `/context` 后缀的路径，并附 context。 |
 | POST /api/sessions/read | projectId、toolId、sessionId 打开只读跟看，之后用 readerId 和 revision 续读。返回 replace 或 append 及已过滤的消息。附 taskId 和 assignmentId 时只补查指定轮次的 forkPoints，读完自动关闭。 |
 | POST /api/sessions/read/close | 传 readerId，释放本次跟看的只读连接，返回 204。 |
 | POST /api/assignments/{id}/subagents/{childKey}/cancel | 传 generation、幂等键和工作机绑定。202 表示受理，最终以子工作状态为准。 |
 | POST /api/assignments/{id}/append | 把排队派发的指令原文立即追加到同任务、同工具、同会话的 ACP v2 运行轮。{id} 为排队派发，请求体只传 runningAssignmentId，仅支持普通纯文字指令。202 表示已登记 pending 回执。使用同一工作机上的 GET /api/commands/{requestId} 查询 outcome，终态为 accepted、rejected 或 unknown。明确拒绝后恢复排队。结果未知时不自动重发，原文可从运行轮的正文 `unknownAppendText` 读取。 |
 | POST /api/assignments/{id}/subagents/{childKey}/notify-parent | 只传 generation，使用工作机绑定和独立幂等键。父轮必须仍可接收纠偏。响应 outcome 为 injected、failed、unavailable 或 unknown，不创建下一轮派发。 |
-| GET /api/tasks/{id} | 返回目标、派发和状态版本 version。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
+| GET /api/tasks/{id} | 返回目标、派发、状态版本 version 和校验续聊用的 resumeVersion。`view=compact` 返回精简详情，`view=bodies` 按 ids 读取最多 24 条派发的正文。派发含来源、状态、结果或错误原因。可识别的会话提供 `conversationKey` 供展示归组。成功派发含可用的 sessionId，续聊派发标记 resumed。成功结果含自己的 resultId 与原文，有可靠消息边界时还返回 `messageBoundaries`。 |
 | POST /api/task-history/search | 按工作机检索并分页。默认查询未归档任务。传入 `lifecycle: "archived"` 查询归档任务，可用空关键字浏览。 |
 | GET /api/tasks/{id}/events | 任务级 SSE 订阅，传送同一任务内并行派发的实时快照、增量片段补丁、`accountAlerts` 与有界终态过程。首帧和重连后发送完整 `parts` 和子工作树，之后仅发送变化的片段补丁和子工作树。断开订阅不停止执行。 |
 | GET /api/tasks/{id}/assignments/{assignmentId}/process-parts | 按需读取已完成轮次的过程片段与 `partsVersion`，权限校验与任务正文读取一致。 |
 | GET /api/commands/{requestId} | 以当前登录身份查询已提交回执；查询不到时，客户端可用原请求标识和原内容重新提交。 |
 | POST /api/assignments/{id}/stop | 空 JSON 对象。返回 202 表示已受理停止请求，随后从派发详情查看结果。旧执行已确认停止时可返回 200 并释放会话。工作机无法验证进程归属或状态时可返回 409，保留占用。 |
-| POST /api/assignments/{id}/confirm-stopped | 仅限工作机本机，需绑定工作机 UUID 和 Idempotency-Key。请求体为 `{"confirmedStopped": true, "note": "…"}`，表示操作者已核实旧执行及其写操作停止。工作机先重新扫描，仍有可确认归属的存活进程，或只有 PID 的历史记录其原进程组仍有存活成员时返回 409；否则以待核对派发结算并释放会话，返回 200 及 taskId、assignmentId。请求体也可为 `{"keepRunning": true, "note": "…"}`：仅用于已交付答复的派发，不再核验存活，保留后台进程并释放会话，派发结算为成功；未交付的派发返回 409。派发不在待核对状态时返回 409，非本机请求返回 403。 |
+| POST /api/assignments/{id}/confirm-stopped | 仅限工作机本机，需绑定工作机 UUID 和 Idempotency-Key。请求体为 `{"confirmedStopped": true, "note": "…"}`，表示操作者已核实旧执行及其写操作停止。工作机先重新扫描，仍有可确认归属的存活进程，或只有 PID 的历史记录其原进程组仍有存活成员时返回 409；否则以待核对派发结算并释放会话，返回 200 及 taskId、assignmentId。请求体也可为 `{"keepRunning": true, "note": "…"}`：仅用于已交付答复的派发，不再核验存活，保留后台进程并释放会话，派发结算为成功；未交付的派发和 PA 派发返回 409。派发不在待核对状态时返回 409，非本机请求返回 403。 |
 
 任务页实时更新默认通过任务级 SSE（`GET /api/tasks/{id}/events`）推送，不再提供状态轮询接口。远端入口需要允许该路由并逐帧转发。连接中断时界面标记内容可能滞后并按退避间隔重连，重连成功后通过首帧快照补齐并重读详情。首次连接、重连或子工作内容和操作权限变化时发送完整子树；未变化时省略 `subagents`，客户端复用同一派发、同一修订号的树。审批和提问继续按入口权限独立返回。正式交付与停机状态仍以工作机记录为准。
 
@@ -47,7 +49,7 @@
 
 续聊时，工具从本机记录恢复会话，Windrose 发送本轮指令。指向同一会话的多次派发按队列顺序执行。任务页默认用最近会话续聊，输入框上沿可改用新会话或选择已有会话。可选会话受同一工具、账号配置和项目目录限制。恢复失败时记录原因，可刷新列表重选。
 
-分叉派发由用户确认后进入同一队列。待执行的分叉使用独立的作用域标记，旧版工作机会拒绝执行。开始前核对来源归属及工具的 `session/fork` 能力。工作机记录分叉尝试，取得分支会话 ID 后先保存，再发送指令。同一次分叉重试恢复已保存的分支，交付后可按普通方式续聊该分支。分叉结果不明时提示核对，用户可先通过会话列表确认分支，或用交接材料新开。原会话和分支使用同一项目目录。
+分叉派发由用户确认后进入同一队列。开始前核对来源归属及工具的 `session/fork` 能力。工作机记录分叉尝试，取得分支会话 ID 后先保存，再发送指令。同一次分叉重试恢复已保存的分支，交付后可按普通方式续聊该分支。分叉结果不明时提示核对，用户可先通过会话列表确认分支，或用交接材料新开。原会话和分支使用同一项目目录。
 
 两类派发命令均可附 `modelId` 和 `reasoningEffort`。工作机随派发保存适用的选项，在实际会话中先应用模型，再按该模型可用的选项应用推理强度，然后发送正文。设置失败时保留原因。续聊未指定设定时，沿用原会话配置。任务详情返回派发保存的选项。
 
@@ -57,7 +59,7 @@
 
 派发统计只汇集 Windrose 记录。上下文占用保存最后一个有效快照。轮次用量与 Hermes 会话累计用量保留各自口径，界面可同时展示首段输出时间、工具调用数和适配器报告的会话费用。账单、账号状态、提供商额度和 Hermes 原生历史从对应工具单独读取。账户与原生配置管理的覆盖详情见[工具能力清单](tool-capability-inventory.md)。
 
-每条写命令带 Idempotency-Key。事务内先检查用户、键和内容摘要（含方法、目标和规范化参数），再检查操作前提。同键同内容返回原响应；同键异内容或状态已变化返回 409，无效来源结果拒绝入队。回执与业务变更同时提交，工具启动发生在提交后。
+除只读跟看、本机授权、工具认证和推送订阅等即时操作外，写命令带 Idempotency-Key。事务内先检查用户、键和内容摘要（含方法、目标和规范化参数），再检查操作前提。同键同内容返回原响应；同键异内容或状态已变化返回 409，无效来源结果拒绝入队。回执与业务变更同时提交，工具启动发生在提交后。
 
 ### 会话操作与跨机交接
 
@@ -98,6 +100,46 @@ macOS 上，个人助理、网页登记项目的主目录和每个额外目录�
 
 删除归档的网页登记项目会释放该目录登记，保留旧项目 ID、名称、历史任务和磁盘文件。同一目录重新登记后使用新项目 ID。配置项目由工作机配置管理。
 
+## 其他接口
+
+以下接口与上文共用来源校验。`/api/workstations/{workstationUuid}` 前缀的同名路径要求目标工作机 UUID 一致，供派发、审稿、任务整理、图片上传和运行操作等写接口及回执查询使用，审批、停止和取消排队除外。远端可用范围以 [`remote-workstations.ts`](../src/server/remote-workstations.ts) 的路由清单为准。
+
+| 接口 | 用途 |
+|---|---|
+| GET /api/health | 服务就绪检查。 |
+| GET /api/overview | 总览分区、筛选与分页。首页另含全部未归档任务，有审批权限时含 `pendingApprovals`。 |
+| GET /api/tasks/sidebar | 按 ids 读取最多 50 个侧栏任务。 |
+| POST /api/tasks/{id}/title | 传 title 和 expectedTitle 修改任务标题，需绑定工作机。 |
+| POST /api/tasks/{id}/sessions/move | 传 sessionKeys、target 和 expectedTaskVersion，把会话移到新任务或已有任务。 |
+| POST /api/tasks/{id}/merge | 传 target 和 expectedTaskVersion，把任务的全部会话并入目标任务。 |
+| GET /api/assignments/{id}/locate | 返回派发当前所属的 taskId。 |
+| POST /api/assignments/{id}/cancel | 空 JSON 对象，取消排队派发。 |
+| POST /api/assignments/{id}/approvals/{requestId} | 回复工具审批，见[工具审批](in-session-tool-approval.md)。 |
+| POST /api/assignments/{id}/elicitations/{requestId} | 回复提问表单，action 为 `accept`、`decline` 或 `cancel`，accept 附 content。返回 202。 |
+| POST /api/tasks/{id}/assignments/{assignmentId}/review | 对已交付派发发起独立审稿，需绑定工作机，返回 201。 |
+| POST /api/tasks/{id}/assignments/{assignmentId}/verdict | 保存裁决，verdict 为 `accepted`、`revised`、`rejected` 或 `review_dismissed`，需绑定工作机。 |
+| GET /api/tasks/{id}/assignments/{assignmentId}/material | 读取派发的固定材料。 |
+| GET /api/tasks/{id}/results/{resultId}/material-candidates | 列出可随结果交接的差异材料。 |
+| GET /api/tasks/{id}/results/{resultId}/artifacts、/artifacts/content | 列出结果提到的文件，或按 source 预览内容。 |
+| GET /api/tasks/{id}/assignments/{assignmentId}/context | 读取派发冻结的上下文。 |
+| POST /api/context/preview | 传派发入口 target 和 input，预览将发送的上下文，view 为 `full` 或 `summary`。 |
+| GET /api/sessions/preview、/api/sessions/telemetry | 按 projectId、toolId、sessionId 读取 Windrose 记录的会话预览，或用量与占用状态。 |
+| GET /api/projects/{id}/files | 按 q 补全文件引用。浏览项目外文件需要项目管理权限。 |
+| POST /api/projects/{id}/input-images | 上传 PNG 或 JPEG 截图，附 name，上限 768 KiB。 |
+| GET /api/projects/{id}/directory、/document | 按 path 列出目录，或读取最大 1 MiB 的 UTF-8 Markdown 文件。 |
+| GET /api/projects/{id}/changes、/changes/file | 读取 Git 改动列表，或单个文件的差异。 |
+| GET /api/tools/{id}/auth，POST /api/tools/{id}/auth/login、/logout、/cancel | 查看和操作工具认证，仅限已授权的本机页面。 |
+| POST、DELETE /api/local-approval/challenge/{id}，POST /api/local-approval/challenge，DELETE /api/local-approval | 提交确认码或取消申请，发起授权，撤销授权。仅限本机。 |
+| GET /api/memory/overview、/files、/file、/changelog、/evidence | 读取记忆概况、文件、变更记录和证据。 |
+| POST /api/memory/file、/changelog/{id}/revert、/dream | 保存记忆文件、撤回变更、请求后台整编。远端写入受 `memory.remoteWrites` 控制。 |
+| GET /api/pa/events、/mandates/{id}、/organize/proposals | 读取 PA 对话与状态、委托和整理建议。 |
+| POST /api/pa/inputs、/standing、/chat/clear、/attention/dismiss、/grants/{id}/revoke、/mandates/{id}/control、/mandates/{id}/links、/actions/{id}/preview、/actions/{id}/decision | PA 对话、授权、委托和派发确认。 |
+| POST /api/pa/organize/run、/organize/proposals/{id}/decide | 运行任务整理，确认或拒绝建议。 |
+| POST /api/pa/attention/device | 设置当前设备是否接收 PA 提醒，仅限本机。 |
+| GET /api/push，POST /api/push/subscriptions、/subscriptions/revoke | 查看、登记和撤销推送设备。 |
+| GET /api/remote-workstations | 列出本机可连接的远端工作机，仅限本机。 |
+| GET、POST /api/remote-pairing | 查看和操作本机的远端绑定申请，仅限本机。 |
+
 ## 工作机状态与存储
 
 - **tasks** 保存任务 ID、项目、原始目标和创建时间。工作目录来自目标工作机的项目登记，工具命令来自本机配置。
@@ -126,7 +168,7 @@ macOS 上，个人助理、网页登记项目的主目录和每个额外目录�
 
 ## ACP 执行与结果发布
 
-按本机登记参数启动子进程，协商版本和认证，以项目为 cwd 创建会话，或按工具声明的能力使用 `session/resume`、`session/load` 恢复会话。列表只发现会话，加载历史时只将新 prompt 的输出归入本次结果。权限取自经验证的工具配置。握手或指定 cwd 均无法单独证明强制只读。工具索取 MVP 无法提供的许可或输入时，拒绝或取消本轮并报告“需要人工处理”。从启动到会话设置应用完成使用可配置的有限超时。发送正文后，所有工具在 Windrose 内均不限时。无法确认停止时进入 needs_check。[ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
+按本机登记参数启动子进程，协商版本和认证，以项目为 cwd 创建会话，或按工具声明的能力使用 `session/resume`、`session/load` 恢复会话。列表只发现会话，加载历史时只将新 prompt 的输出归入本次结果。权限取自经验证的工具配置。握手或指定 cwd 均无法单独证明强制只读。支持的[工具审批](in-session-tool-approval.md)和提问表单在任务页处理，独立审稿中不提供。其余许可或输入请求会被拒绝或取消，并可能以“工具需要人工处理”结束本轮。从启动到会话设置应用完成使用可配置的有限超时。发送正文后，所有工具在 Windrose 内均不限时。交付后仍有后台工作时，最多再等待 `backgroundWorkTimeoutMs`，默认 1 小时。无法确认停止时进入 needs_check。[ACP 会话协议](https://agentclientprotocol.com/protocol/v1/session-setup)
 
 选择已有会话时，列表和恢复都按记录中的工作目录核对归属。接受项目的规范路径、确认指向同一目录且路径中没有符号链接的大小写变体，以及配置中明确登记并通过校验的 `previousCwd`。目录发现可以跟随符号链接找到可登记的真实目录。工具无历史目录证据时，符号链接当前指向不能确定旧会话的归属。对 Hermes ACP 漏列的本地 ACP 会话，只读补查同配置目录里的会话元数据并应用相同的归属规则。实际恢复仍由 Hermes ACP 完成。
 
@@ -137,47 +179,6 @@ macOS 上，个人助理、网页登记项目的主目录和每个额外目录�
 按连接、会话和当前轮次归集消息。v1 按 prompt 结果判定，v2 结合插入回执、正文归属和前台状态判定。父级成功答复可先于子工作交付。此时派发仍为 `running`，`liveAssignments` 中保留 `parentDelivered`、`subagents` 及按入口过滤的 `approvals` 和 `elicitations`。请求按各自 requestId 结算。结束后子摘要与可见正文保存在 `processFeedback.subagents`，不恢复历史控制权限。连接丢失时保留已交付结果，未确认的子工作显示已断开。
 
 每次派发沿用自己的工具连接，存在活跃子工作时继续保持该连接。工作机管理本轮进程组及可确认归属的子进程。已经脱离并重挂的进程和工具委托给外部守护进程的活动超出此进程检查的覆盖范围。传输中断且缺少协议终态时，保留原轮结果未知的诊断。工作机按进程清理结果决定是否释放会话。
-
-回退到全工作机只执行一条派发的版本前，先处理所有 `starting`、`running` 和 `needs_check` 派发。旧版启动时会重建全局唯一索引，多条占用记录会导致索引创建失败。
-
-## 固定材料版本回退
-
-回退到不支持固定材料的工作机版本前，先停止接收新派发。在新版完成或取消排队的材料派发，按原流程处理执行中和待核对项，然后停止新版服务。用只读方式在实际任务库核对尚未结束的材料派发。
-
-```sh
-sqlite3 -readonly /path/to/windrose.sqlite "
-SELECT id, state FROM assignments
-WHERE (material_source_result_id IS NOT NULL OR external_handoff IS NOT NULL)
-  AND state IN ('queued', 'starting', 'running', 'needs_check');"
-```
-
-查询应返回零行。仍有记录时，由新版服务继续处理后再查。旧版按队列状态领取派发，无法识别固定材料。切换到旧版后，核对已有结果和回执，再发一条普通派发确认队列可用。
-
-## 结构化文件引用版本回退
-
-停收新派发，用新版完成、取消或核对含结构化文件引用的未结束派发。停止新版后，在实际任务库运行只读查询。
-
-```sh
-sqlite3 -readonly /path/to/windrose.sqlite "
-SELECT id, state FROM assignments
-WHERE file_reference_input IS NOT NULL
-  AND state IN ('queued', 'starting', 'running', 'needs_check');"
-```
-
-查询返回零行后才能启动旧版。旧版会按状态领取已入库派发，并按普通文字执行。结构化请求的媒体类型只能保护新提交，浏览器会保留旧版拒绝的草稿供重新选择或转换。
-
-## 独立审稿版本回退
-
-回退前停止接收新派发。使用当前版本处理排队、执行中及待核对的审稿轮次，再停止服务。在实际主库中以只读方式执行以下查询，查询应返回零行。
-
-```sh
-sqlite3 -readonly /path/to/windrose.sqlite "
-SELECT a.id, a.state FROM assignments a
-JOIN assignment_reviews r ON r.assignment_id = a.id
-WHERE a.state IN ('queued', 'starting', 'running', 'needs_check');"
-```
-
-普通派发完成后，可从结果卡手动发起独立审稿。
 
 ## 最小回归用例
 
