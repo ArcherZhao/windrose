@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { serviceConfigPath } from "../src/config-path.ts";
 import { createApp, loadConfig } from "../src/server/main.ts";
+import { serviceLogger } from "../src/server/service-log.ts";
 import { verifyProcessReader } from "../src/tools/managed-execution.ts";
 
 await verifyProcessReader();
@@ -29,6 +30,7 @@ const app = createApp({
   publicOrigin: undefined,
   remotePort: undefined,
 }, {
+  logger: serviceLogger,
   dev: {
     databasePath: config.databasePath === ":memory:" ? config.databasePath : `${config.databasePath}.dev`,
     indexPath: resolve(root, "index.html"),

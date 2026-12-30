@@ -16,6 +16,10 @@
     <key>PATH</key>
     <string>/absolute/path/to/node-directory:/opt/homebrew/bin:/usr/bin:/bin</string>
   </dict>
+  <key>StandardOutPath</key>
+  <string>/absolute/path/to/windrose/var/workstation.log</string>
+  <key>StandardErrorPath</key>
+  <string>/absolute/path/to/windrose/var/workstation.log</string>
   <key>KeepAlive</key>
   <true/>
 </dict>

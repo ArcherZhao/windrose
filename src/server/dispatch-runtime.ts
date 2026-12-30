@@ -1660,7 +1660,10 @@ export function createDispatchRuntime({
 
   function abort() {
     for (const [assignmentId, current] of live) {
-      if (!current.stopRequested && !current.backgroundTimedOut) store.markShutdownInterrupted(assignmentId);
+      // Storage failure can be the reason for closing. Every tool must still receive its abort signal.
+      try {
+        if (!current.stopRequested && !current.backgroundTimedOut) store.markShutdownInterrupted(assignmentId);
+      } catch (error) { log.warn({ err: error, assignmentId }, "无法记录关闭中断"); }
       current.turnHandle = undefined;
       settleInteractions(current);
       current.stopController?.abort();

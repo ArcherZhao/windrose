@@ -257,7 +257,7 @@ macOS 上，网页登记的主目录和额外目录各自记录卷 UUID。设备
 
 ## 常驻与远程访问
 
-统一部署命令是 `pnpm start`。需要在 macOS 登录后常驻时，可用 [launchd 模板](deploy/com.windrose.workstation.plist)，为服务填入该电脑的 Node.js 和配置绝对路径。
+统一部署命令是 `pnpm start`。需要在 macOS 登录后常驻时，可用 [launchd 模板](deploy/com.windrose.workstation.plist)，为服务填入该电脑的 Node.js、配置和日志绝对路径。服务的警告与错误写入模板中的日志文件，不含请求记录和错误附带的响应正文。文件不会自动轮转。已有 launchd 作业需补上 `StandardOutPath` 和 `StandardErrorPath` 后重新加载。
 
 已有远程入口的工作机可以继续使用该入口。升级时保留主配置和同目录下的 `var/remote`，以及已有 launchd 或 systemd 作业引用的工作机路径。公开版提供工作机侧的 `pnpm run remote status` 和 `pnpm run remote run`。升级已有托管隧道时，由管理员在本机连接绑定 `var/remote/connection.json` 补齐 `relayUser` 和 `relayPort`。前者是中继 SSH 用户，后者是中继侧回环监听端口，工作机的目标端口仍由本机远程配置决定。多台工作机可以共用一个登录域名，各自保留任务数据库、队列和连接配置。
 

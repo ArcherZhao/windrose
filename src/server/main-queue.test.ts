@@ -1026,3 +1026,29 @@ test("交付证据随答复持久化，旧库可升级且状态轮询不带摘�
     await restarted.close();
   }
 });
+
+test("关闭时写库失败，仍中止全部运行中的工具", async t => {
+  const config = await fixture(t);
+  const started: string[] = [];
+  const aborted: string[] = [];
+  const service = await launch(config, { execute: async (_tool, { prompt, signal }) => {
+    started.push(prompt);
+    await new Promise<void>(resolve => signal!.addEventListener("abort", () => resolve(), { once: true }));
+    aborted.push(prompt);
+    throw new Error("已停止");
+  } });
+  let closing: Promise<unknown> | undefined;
+  t.after(() => closing ?? service.close());
+  for (const instruction of ["甲", "乙"]) {
+    await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction }, instruction === "甲" ? "a" : "b");
+  }
+  for (let attempt = 0; attempt < 200 && started.length < 2; attempt++) await delay(10);
+  assert.equal(started.length, 2);
+  using database = new DatabaseSync(config.databasePath);
+  database.exec(`CREATE TRIGGER reject_shutdown_mark BEFORE UPDATE OF settlement_kind ON assignments
+    WHEN NEW.settlement_kind = 'shutdown_interrupted' BEGIN SELECT RAISE(ABORT, 'disk full'); END`);
+  closing = service.close().catch(() => {});
+  for (let attempt = 0; attempt < 200 && aborted.length < 2; attempt++) await delay(10);
+  assert.equal(aborted.length, 2);
+  await closing;
+});

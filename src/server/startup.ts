@@ -8,6 +8,7 @@ import { remoteConfigOverride, serviceConfigPath } from "../config-path.ts";
 import { loadRemoteConfig } from "../remote-config.ts";
 import { verifyProcessReader } from "../tools/managed-execution.ts";
 import { loadConfig } from "./service-config.ts";
+import { serviceLogger } from "./service-log.ts";
 
 export function warnRemoteDisabled(reason: string) {
   console.warn(`远程入口已停用（${reason}），本机入口继续可用`);
@@ -85,6 +86,7 @@ export async function startWorkstation(createApp: typeof import("./main.ts").cre
   const pairingPaths = resumePairing || cancelUnimported || !configuredRemote ? managedPaths : undefined;
   const manageCliTunnel = useManagedProfile && ownership === "cli";
   const app = createApp(config, {
+    logger: serviceLogger,
     proxySecret,
     remoteTls,
     pairingPaths,

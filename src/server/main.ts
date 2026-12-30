@@ -12,7 +12,7 @@ import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, resolve } from "node:path";
-import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler } from "fastify";
+import Fastify, { type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler, type FastifyServerOptions } from "fastify";
 import { serviceConfigPath } from "../config-path.ts";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
   isSourceRange, normalizeExternalHandoff, type ExternalHandoff } from "../handoff.ts";
@@ -364,6 +364,8 @@ export function createApp(inputConfig: ServiceConfig, options: {
       isPrivateFile: (filename: string) => Promise<boolean>,
     ) => Server;
   };
+  /** Disabled by default so tests stay quiet. The service and dev entries pass serviceLogger. */
+  logger?: FastifyServerOptions["logger"];
   proxySecret?: string;
   remoteTls?: { certPath: string; keyPath: string };
   pairingPaths?: Parameters<typeof registerRemotePairing>[1]["paths"];
@@ -456,6 +458,7 @@ export function createApp(inputConfig: ServiceConfig, options: {
   const configuredRemote = remoteEndpoint(config, options.proxySecret);
   const app = Fastify({
     bodyLimit: 512 * 1024,
+    ...(options.logger ? { logger: options.logger } : {}),
     ...(dev ? { serverFactory: (handler: FastifyServerFactoryHandler) => dev.createServer(handler, isPrivateWorkstationFile) } : {}),
   });
   app.addContentTypeParser([instructionPartsMediaType, composerSettingsMediaType],
