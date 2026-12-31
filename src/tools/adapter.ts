@@ -45,6 +45,7 @@ import {
   observePromptUsage, observeV2PromptUsage, observeSessionSettings, observeToolUpdate, type LiveToolTelemetry, type ToolTelemetry,
 } from "./telemetry.ts";
 import { createDeliveryEvidence, type DeliveryEvidence, type DiffCandidates } from "./delivery-evidence.ts";
+import type { DispatchMark } from "./dispatch-timing.ts";
 import { trackToolActivity, type ToolActivity } from "./tool-activity.ts";
 import { withProbeStorage } from "./tool-settings-probe.ts";
 import { discoverSessionDirectories, readSessionListPage, sessionIdIsValid, validateListedSession,
@@ -207,6 +208,7 @@ export interface ToolOptions extends SessionOptions, SessionWorkspaceOptions {
   onSubagentHandle?(handle: SubagentHandle | undefined): void;
   onParentDelivered?(result: ToolResult, telemetry?: ToolTelemetry): void | Promise<void>;
   onStage?(stage: ToolStage): void;
+  onTiming?(mark: DispatchMark): void;
   onVisibleText?(text: string, messageId?: string | null): void;
   onThought?(text: string): void;
   onSessionInfo?(info: { title?: string }): void;
@@ -468,7 +470,7 @@ async function cleanupManagedExecution(token: string | undefined, pid: number, r
 type AgentClientCapabilities = Record<string, unknown>;
 
 type AgentOptions = ProcessOptions & Pick<ToolOptions,
-  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
+  "unlimitedExecution" | "signal" | "gracefulStopSignal" | "onTiming" | "onResumeFailure" | "onPromptAttempt" | "onPromptSent" |
   "assignmentId" | "onProtocol" | "beforePromptWrite" | "onPromptAccepted" | "onPromptRejected" | "onPromptState" |
   "onPromptTerminal" | "onAppendResolved" | "onApproval" | "isApprovalAvailable" | "approvalPolicy" | "onElicitation" | "memoryMcp"> & {
   clientCapabilities?: AgentClientCapabilities;
@@ -536,6 +538,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     stdio: ["pipe", "pipe", "ignore"],
     detached: true,
   });
+  if (processHandle.pid !== undefined) options.onTiming?.("spawned");
 
   const childError = new Promise<never>((_, reject) => {
     processHandle.once("error", (error: NodeJS.ErrnoException) => {
@@ -896,6 +899,7 @@ async function attemptAgent<T>(tool: ToolCommand, options: AgentOptions, operati
     if (initialized.protocolVersion !== protocolVersion) {
       throw new ToolFailure(`不支持工具返回的 ACP 版本 ${initialized.protocolVersion}`);
     }
+    options.onTiming?.("initialized");
     workspace.check();
     options.onProtocol?.(execution.protocolVersion);
     execution.agentName = initialized.agentInfo?.name;
@@ -1197,6 +1201,7 @@ async function resumeToolSession(agent: Agent, capabilities: AgentCapabilities, 
   if (!sessionCapabilities?.resume && !capabilities.loadSession) throw new ToolFailure("工具不支持恢复会话");
   if (sessionCapabilities?.list) {
     await validateListedSession(agent, execution, cwd, previousCwd, resume);
+    options.onTiming?.("discovered");
   } else if (resume.requireListed) {
     throw new ToolFailure("工具不支持验证所选会话");
   }
@@ -1990,6 +1995,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
       setup = await agent.request(methods.agent.session.new, newParams) as ActiveSessionSetup;
       additionalDirectories = workspace.params.additionalDirectories;
     }
+    options.onTiming?.("opened");
     if (execution.finishing) throw new ToolFailure("工具启动已结束");
     if (execution.needsInteraction) throw new ToolFailure("工具需要人工处理");
     execution.workspace.check();
@@ -2154,6 +2160,7 @@ export function runTool(tool: ToolCommand, options: ToolOptions): Promise<ToolRe
     }
     const canAppend = Boolean(execution.nativeAppendSupported && execution.appendNative && subagents && options.onParentDelivered);
     if (canAppend) options.onAppendSupported?.();
+    options.onTiming?.("configured");
     options.onReady?.();
     options.onStage?.("running");
     execution.phase = "执行";

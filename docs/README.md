@@ -18,6 +18,7 @@
 
 ## 未实现或待试用
 
+- [工作机架构与性能优化](architecture-performance-plan.md)：两期已实现，待生产网关、双机和真实派发采样验收。
 - [PA 上下文压缩](pa-context-compaction-plan.md)：待评审。
 - [PA 重新设计](pa-task-access-plan.md)：看懂和操作任务，自己派活、盯和验收，已实现，待双机试用。
 - [通勤语音](commute-voice-plan.md)：设计 RFC，依据见[语音调研](voice-input-output-research.md)。

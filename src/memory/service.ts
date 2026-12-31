@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import { RequestError } from "../server/request-error.ts";
-import { commitMemory, listChanges, revertChange, type ChangeActor, type MemoryTarget } from "./changelog.ts";
+import { commitMemory, listChanges, listedProjectKeys, revertChange, type ChangeActor, type MemoryTarget } from "./changelog.ts";
 import type { EffectiveMemoryConfig } from "./config.ts";
 import { Consolidator, type ConsolidationBatch, type ConsolidationRequest } from "./consolidator.ts";
 import { compileContext } from "./context-compiler.ts";
@@ -15,6 +15,7 @@ import type { CompileContextInput, ContextOptions, MemoryProject, MemorySource, 
 
 const unverifiedProject = "无法确认项目记忆身份，请检查 Git origin 或配置 project.memoryKey";
 const fileByteLimit = 64 * 1024;
+const identityBatch = 2;
 
 export class MemoryService {
   private readonly config: EffectiveMemoryConfig;
@@ -157,16 +158,19 @@ export class MemoryService {
   }
 
   /** Resolves each change to a listed project, so the page can open its files. */
-  changes(projects: MemoryProject[]) {
-    const changes = listChanges(this.target.db);
-    const unresolved = new Set(changes.flatMap(change => change.projectKey ?? []));
+  async changes(projects: MemoryProject[]) {
+    const unresolved = listedProjectKeys(this.target.db);
     const known = new Map<string, MemoryProject>();
-    for (const project of projects) {
-      if (!unresolved.size) break;
-      const key = this.identity(project)?.key;
-      if (key && unresolved.delete(key)) known.set(key, project);
+    for (let start = 0; unresolved.size && start < projects.length; start += identityBatch) {
+      const batch = projects.slice(start, start + identityBatch);
+      const identities = await Promise.all(batch.map(project => this.resolveIdentity(project)));
+      // The first listed project wins, whichever finished first.
+      for (const [index, identity] of identities.entries()) {
+        if (identity && unresolved.delete(identity.key)) known.set(identity.key, batch[index]);
+      }
     }
-    return changes.map(change => {
+    // Read after the last await, so a change saved meanwhile is listed and counted in `laterChanges`.
+    return listChanges(this.target.db).map(change => {
       const project = change.projectKey ? known.get(change.projectKey) : undefined;
       return { ...change, projectId: project?.id ?? null };
     });
@@ -186,7 +190,8 @@ export class MemoryService {
   }
 
   overview() {
-    return { root: this.config.root, consolidator: this.consolidator?.overview() ?? { enabled: false, running: false, lastRunAt: null, stalledProjects: 0 },
-      git: readMemoryGit(this.config.root) };
+    return { root: this.config.root, consolidator: this.consolidator?.overview() ?? { enabled: false, running: false, lastRunAt: null, stalledProjects: 0 } };
   }
+
+  git() { return readMemoryGit(this.config.root); }
 }

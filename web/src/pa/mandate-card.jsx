@@ -71,6 +71,13 @@ function TargetTurns({ target, fallbackTitle, api, onChange, onRemove, disabled 
   </li>;
 }
 
+/** The task with its latest resumable turn, if it has one. */
+async function readTarget(request, taskId, signal) {
+  const detail = await request(`/api/tasks/${encodeURIComponent(taskId)}?view=compact&bodies=none`, { signal });
+  const turn = detail.assignments?.findLast(item => !item.review && item.conversationKey && !item.cancelledAt && item.settlementKind !== "moved_to_append");
+  return { taskId, ...(turn ? { assignmentId: turn.assignmentId, ...(turn.sessionId ? { sessionId: turn.sessionId } : {}) } : {}) };
+}
+
 function MandateEditor({ mandate, data, tools, taskHistory, disabled, onSubmit, onCancel }) {
   const [card, setCard] = useState(() => ({
     ...mandate.card, goal: mandate.card.goal ?? "", criteria: mandate.card.criteria ?? [],
@@ -111,19 +118,16 @@ function MandateEditor({ mandate, data, tools, taskHistory, disabled, onSubmit, 
     setPicking(true);
     setError("");
     try {
-      const detail = await taskHistory.request(`/api/tasks/${encodeURIComponent(task.taskId)}?view=compact&bodies=none`, { signal: abort.signal });
+      const target = await readTarget(taskHistory.request, task.taskId, abort.signal);
       if (abort.signal.aborted) return;
-      const turn = detail.assignments?.findLast(item => !item.review && item.conversationKey && !item.cancelledAt && item.settlementKind !== "moved_to_append");
       setCard(value => {
         if (value.projectId !== task.projectId || value.targets.some(item => item.taskId === task.taskId)) return value;
-        return { ...value, targets: [...value.targets, { taskId: task.taskId,
-          ...(turn ? { assignmentId: turn.assignmentId, ...(turn.sessionId ? { sessionId: turn.sessionId } : {}) } : {}) }] };
+        return { ...value, targets: [...value.targets, target] };
       });
     } catch (failure) {
       if (!abort.signal.aborted) setError(failure.message || "暂时读不到任务");
-    } finally {
-      if (!abort.signal.aborted) setPicking(false);
     }
+    if (!abort.signal.aborted) setPicking(false);
   }
   return <>
     <form className="pa-edit pa-mandate-edit" onSubmit={submit}>

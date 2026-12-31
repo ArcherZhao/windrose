@@ -406,6 +406,13 @@ assistant("已有任务委托可以确认另一条会话", async ({ page, workst
   await detail.getByRole("button", { name: "修改委托" }).click();
   const session = detail.getByRole("combobox", { name: /续接会话/ });
   await expect(session).toHaveValue(first.assignmentId);
+  await detail.getByRole("button", { name: /^移除目标任务/ }).click();
+  await expect(session).toHaveCount(0);
+  await detail.getByRole("button", { name: "添加已有任务" }).click();
+  await page.locator("dialog[open] .task-history-item").getByRole("button", { name: "选择轮次", exact: true }).click();
+  await expect(session).toHaveValue(second);
+  await expect(detail.getByRole("button", { name: "添加已有任务" })).toBeEnabled();
+  await session.selectOption(first.assignmentId);
   await session.selectOption(second);
   await detail.getByRole("button", { name: "确认委托" }).click();
   await expect.poll(() => writes.length).toBe(1);

@@ -229,6 +229,30 @@ test("工作台分包首次加载失败后可重新加载原任务链接", async
   await expect(result).toContainText("测试结果 1");
 });
 
+test("普通任务显示用量但不加载管理页代码，管理页加载失败后可重新加载", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const taskId = await createDeliveredTask(origin, request, "只加载任务内容");
+  const managementPath = /\/assets\/(?:tool-center|memory-center|page)-[^/]+\.(?:js|css)$/;
+  const loaded: string[] = [];
+  page.on("request", sent => { if (managementPath.test(sent.url())) loaded.push(sent.url()); });
+  await page.goto(`${origin}/?task=${taskId}`);
+  await page.getByRole("button", { name: "本轮信息", exact: true }).click();
+  await expect(page.getByRole("dialog", { name: "本轮信息" })).toContainText("暂无运行统计");
+  expect(loaded).toEqual([]);
+
+  await page.route("**/api/tools/*/status?**", route => route.fulfill({ status: 503, json: { error: "本用例不读取工具状态" } }));
+  const toolCenter = /\/assets\/tool-center-[^/]+\.js$/;
+  await page.route(toolCenter, route => route.abort());
+  await page.goto(`${origin}/?tools`);
+  const notices = page.getByRole("region", { name: "操作提示", exact: true });
+  const failure = notices.getByRole("alert").filter({ hasText: "工作台内容加载失败" });
+  await expect(failure).toBeVisible();
+  await page.unroute(toolCenter);
+  await notices.getByRole("button", { name: "重新加载", exact: true }).click();
+  await expect(failure).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "工具中心" })).toBeVisible();
+});
+
 for (const width of [320, 390, 768, 1280]) {
   test(`选机页和派发栏在 ${width}px 保留平铺按钮与草稿`, async ({ page, workstation }) => {
     const { origin } = workstation;

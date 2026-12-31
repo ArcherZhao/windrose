@@ -189,3 +189,45 @@ test("定点分叉接口可以写入其他任务，恢复型分叉和普通派�
   assert.equal((await service.request(`/api/tasks/${created.taskId}/assignments`,
     { toolId: "one", instruction: "普通派发", target: { new: {} } }, "normal-target")).status, 400);
 });
+
+test("移动前一次取得双方任务版本，不返回正文；归档可见，删除和非法 ID 被拒", async t => {
+  const config = await fixture(t);
+  const service = await launch(t, config, { execute: async () => ({ text: "交付正文", sessionId: "s-a" }) });
+  const create = async (instruction: string, key: string) => {
+    const { taskId } = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction }, key)).json();
+    return settled(service, taskId, 1);
+  };
+  const source = await create("来源", "source");
+  const target = await create("目标", "target");
+  const read = (...ids: string[]) => service.request(`/api/tasks/versions?${new URLSearchParams({ ids: ids.join(",") })}`);
+  const version = (task: typeof source, lifecycle = "active") =>
+    ({ taskId: task.taskId, projectId: "test", lifecycle, resumeVersion: task.resumeVersion });
+
+  const both = await read(target.taskId, source.taskId);
+  assert.equal(both.status, 200);
+  assert.equal(both.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await both.json(), { tasks: [version(target), version(source)] });
+  assert.deepEqual(await (await read(source.taskId)).json(), { tasks: [version(source)] });
+
+  // The write checks both versions again, so a change after the read is still caught.
+  const { tasks: [from, to] } = await (await read(source.taskId, target.taskId)).json();
+  assert.equal((await service.request(`/api/tasks/${target.taskId}/assignments`,
+    { toolId: "one", instruction: "读取后新增", sourceResultId: null }, "later")).status, 201);
+  await settled(service, target.taskId, 2);
+  const move = (expectedTaskVersion: string, targetVersion: string, key: string) => service.request(`/api/tasks/${source.taskId}/merge`,
+    { target: { taskId: target.taskId, expectedTaskVersion: targetVersion }, expectedTaskVersion }, key);
+  const stale = await move(from.resumeVersion, to.resumeVersion, "merge-stale");
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).errorCode, "TASK_VERSION_CHANGED");
+  const { tasks: [freshFrom, freshTo] } = await (await read(source.taskId, target.taskId)).json();
+  assert.equal((await move(freshFrom.resumeVersion, freshTo.resumeVersion, "merge-fresh")).status, 200);
+  assert.equal((await (await read(source.taskId)).json()).tasks[0].lifecycle, "archived");
+
+  for (const ids of ["", "bad", `${source.taskId},bad`, [source.taskId, target.taskId, source.taskId].join(",")]) {
+    assert.equal((await read(ids)).status, 400);
+  }
+  assert.equal((await service.request("/api/tasks/versions")).status, 400);
+  const missing = await read(source.taskId, "550e8400-e29b-41d4-a716-446655440000");
+  assert.equal(missing.status, 404);
+  assert.equal((await missing.json()).errorCode, "TASK_NOT_FOUND");
+});

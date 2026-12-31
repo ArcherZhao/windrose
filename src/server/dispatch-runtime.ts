@@ -11,6 +11,7 @@ import {
   type ActiveTurnHandle, type AvailableCommandSummary, type SessionCompactionSummary,
   type SessionNoticeSummary, type SubagentSnapshot, type ToolActivity, type ToolFailureStage, type ToolStage,
 } from "../tools/adapter.ts";
+import { DispatchTiming } from "../tools/dispatch-timing.ts";
 import type { SessionWorkspaceBinding, ToolWorkspace } from "../tools/tool-workspace.ts";
 import type { ManagedProcess } from "../tools/managed-execution.ts";
 import type { LiveToolTelemetry, ToolTelemetry } from "../tools/telemetry.ts";
@@ -781,6 +782,7 @@ export function createDispatchRuntime({
 }) {
   const live = new Map<string, LiveDispatch>();
   const trackProgress = config.personalAgent?.enabled === true;
+  const trackTiming = process.env.WINDROSE_DISPATCH_TIMING === "1";
   const executions = new Set<Promise<void>>();
   let scheduler: Promise<void> | undefined;
   let wakeRequested = false;
@@ -804,6 +806,17 @@ export function createDispatchRuntime({
 
   async function executeAssignment(assignment: NonNullable<ReturnType<Store["claim"]>>) {
     const { assignmentId } = assignment;
+    const timing = trackTiming ? new DispatchTiming() : undefined;
+    let sessionMode: "new" | "resume" | "fork" | undefined;
+    function reportTiming(result: Parameters<DispatchTiming["summary"]>[0]["result"], resultUnknown = false) {
+      if (!timing) return;
+      try {
+        console.error(JSON.stringify(timing.summary({ toolId: assignment.toolId, protocol: current.acpVersion,
+          session: sessionMode, result, resultUnknown })));
+      } catch {
+        // Diagnostics must not change how the dispatch settles.
+      }
+    }
     const stopController = new AbortController();
     const current: LiveDispatch = {
       taskId: assignment.taskId, assignmentId, toolId: assignment.toolId, stage: "starting", startedAt: assignment.startedAt!,
@@ -950,6 +963,7 @@ export function createDispatchRuntime({
         current.parentDelivered = true;
       }));
       await feedbackWrites;
+      timing?.mark("delivered");
       const limitMs = config.backgroundWorkTimeoutMs ?? defaultBackgroundWorkTimeoutMs;
       // Follow-up turns do not restart the limit, so background work cannot extend it in a chain.
       backgroundTimer = setTimeout(() => void stopBackgroundWork(limitMs).catch(stopAfterStorageFailure), limitMs);
@@ -1114,6 +1128,7 @@ export function createDispatchRuntime({
             session.resumeFromAssignmentId, scopes),
         ...(session.forkCursorId && !attempt?.branchSessionId ? { cursorId: session.forkCursorId } : {}),
       } : undefined;
+      sessionMode = fork ? "fork" : resume ? "resume" : "new";
       const image = store.assignmentImage(assignmentId);
       const fileReferences = store.assignmentFileReferences(assignmentId);
       if (fileReferences && (fileReferences.fileReferenceBinding.workstationUuid !== store.memoryIdentity().workstationUuid ||
@@ -1148,9 +1163,11 @@ export function createDispatchRuntime({
       const executionToken = execute === runTool ? randomUUID() : undefined;
       if (executionToken) await retryBusy(() => store.recordExecutionCheckpoint(assignmentId, { executionToken }));
       verifyPa();
+      timing?.mark("prepared");
       result = await execute(tool, {
         toolId: tool.id,
         assignmentId,
+        ...(timing ? { onTiming: mark => timing.mark(mark) } : {}),
         onProtocol: version => {
           if (!accepting) return;
           if (pa && pa.snapshot.protocol !== "auto" && version !== pa.snapshot.protocol) throw new ToolFailure(paExecutionChanged);
@@ -1249,6 +1266,7 @@ export function createDispatchRuntime({
           }
         },
         onPromptSent: observed => {
+          timing?.mark("written");
           // v1 has no foreground state callback. For v2 an insertion receipt
           // alone doesn't establish that the tool has started its turn.
           if (current.acpVersion !== 2) startProgress();
@@ -1261,6 +1279,7 @@ export function createDispatchRuntime({
         },
         onPromptAccepted: messageId => {
           if (!accepting || pendingPromptWrite) return;
+          timing?.mark("inserted");
           const acceptedAt = new Date().toISOString();
           persistPromptResult(() => store.recordPromptAccepted(assignmentId, messageId, acceptedAt));
           current.promptStatus = "inserted";
@@ -1283,6 +1302,7 @@ export function createDispatchRuntime({
         },
         onPromptTerminal: stopReason => {
           if (!accepting) return;
+          timing?.mark("terminal");
           current.turnHandle = undefined;
           current.parentEnded = true;
           if (current.subagents?.length) reportChildren();
@@ -1386,6 +1406,7 @@ export function createDispatchRuntime({
         },
         onMessageEdit: (kind, messageId, text, replace) => {
           if (!accepting) return;
+          if (text) timing?.mark("output");
           const revision = current.revision;
           editLiveMessage(current, kind, messageId, text, replace);
           if (current.revision !== revision) notify();
@@ -1395,11 +1416,15 @@ export function createDispatchRuntime({
           const revision = current.revision;
           appendLiveText(current, chunk, messageId);
           // Chunks keep arriving after the bounded live preview is full.
-          if (chunk) markProgress(current);
+          if (chunk) {
+            timing?.mark("output");
+            markProgress(current);
+          }
           if (current.revision !== revision) notify();
         },
         onThought: chunk => {
           if (!accepting) return;
+          if (chunk) timing?.mark("output");
           const revision = current.revision;
           appendLiveThought(current, chunk);
           if (current.revision !== revision) notify();
@@ -1438,7 +1463,12 @@ export function createDispatchRuntime({
           observedQuotaInRun = true;
           onToolAccountStatus?.(tool.id, { quota: status });
         },
-        onActivity: activity => { if (accepting) { appendLiveActivity(current, activity); notify(); } },
+        onActivity: activity => {
+          if (!accepting) return;
+          timing?.mark("output");
+          appendLiveActivity(current, activity);
+          notify();
+        },
         onActivitiesTruncated: () => {
           if (!accepting || current.activitiesTruncated) return;
           current.activitiesTruncated = true;
@@ -1453,11 +1483,14 @@ export function createDispatchRuntime({
           console.warn(JSON.stringify({ event: "acp_resume_failed", at: new Date().toISOString(), assignmentId, ...diagnostic }));
         },
       });
+      reportTiming("succeeded");
     } catch (error) {
+      timing?.end();
       await appendWrite;
       await parentWrite;
       await feedbackWrites;
       if (current.parentDelivered) {
+        reportTiming("background_interrupted");
         const unconfirmed = error instanceof UnconfirmedExitError || Boolean((error as { mayStillBeRunning?: boolean })?.mayStillBeRunning);
         return finishParent(unconfirmed ? (error instanceof UnconfirmedExitError ? error.descendantIdentities : []) : undefined);
       }
@@ -1466,6 +1499,7 @@ export function createDispatchRuntime({
       if (error instanceof UnconfirmedExitError && error.delivered !== undefined && !current.stopRequested && !unresolvedFork) {
         result = error.delivered as typeof result;
         lingering = error.descendantIdentities;
+        reportTiming("succeeded");
       } else {
         finishInteractions();
         await flushPromptEvidence();
@@ -1478,6 +1512,7 @@ export function createDispatchRuntime({
         // raced it, as in recovery, which settles stop_requested = 1 as interrupted.
         const stopped = current.stopRequested || stopController.signal.aborted &&
           (error instanceof ToolAbortError || (error instanceof Error && error.name === "AbortError"));
+        reportTiming(stopped ? "stopped" : promptRejection ? "rejected" : timedOut ? "timeout" : "failed", resultUnknown);
         let message = error instanceof Error ? error.message : "工具执行失败";
         if (promptRejection && !stopped) {
           message = `工具拒绝指令（${promptRejection.code}）：${promptRejection.reason}`;

@@ -83,8 +83,15 @@ export function commitMemory({ db, root, identity }: MemoryTarget, input: {
 }
 
 const fileKey = "json_extract(f.value, '$.path')";
+const listed = 30;
 
-export function listChanges(db: DatabaseSync, limit = 30) {
+/** The projects behind the rows `listChanges` returns, without loading file contents. */
+export function listedProjectKeys(db: DatabaseSync) {
+  const rows = db.prepare("SELECT project_key FROM memory_changelog ORDER BY rowid DESC LIMIT ?").all(listed) as Pick<ChangeRow, "project_key">[];
+  return new Set(rows.flatMap(row => row.project_key ?? []));
+}
+
+export function listChanges(db: DatabaseSync, limit = listed) {
   const rows = db.prepare("SELECT * FROM memory_changelog ORDER BY rowid DESC LIMIT ?").all(limit) as ChangeRow[];
   const laterCount = db.prepare(`SELECT count(DISTINCT later.rowid) AS count FROM memory_changelog later, json_each(later.files_json) f
     WHERE later.rowid > (SELECT rowid FROM memory_changelog WHERE id = ?1) AND ${fileKey} IN

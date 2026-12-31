@@ -43,7 +43,7 @@ const dispatchRoutes = ["/api/tasks", newContextPath, manualReviewPath, assignme
 const workspaceRoutes = {
   GET: ["/api/bootstrap", "/api/overview", "/api/queue/needs-check", "/api/queue/session",
     "/api/projects/:id/files", projectChangesPath, projectChangedFilePath, projectDirectoryPath, projectDocumentPath, "/api/tools/:id/status",
-    "/api/tasks/:id", "/api/tasks/sidebar", commandReceiptPath, boundWorkstationPath(commandReceiptPath), "/api/sessions",
+    "/api/tasks/:id", "/api/tasks/sidebar", "/api/tasks/versions", commandReceiptPath, boundWorkstationPath(commandReceiptPath), "/api/sessions",
     "/api/composer-defaults", "/api/tool-options", "/api/push",
     "/api/project-management", "/api/sessions/preview", "/api/sessions/telemetry",
     "/api/tasks/:id/assignments/:assignmentId/material",

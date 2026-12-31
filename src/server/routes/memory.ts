@@ -16,7 +16,7 @@ export const assignmentModes = ["normal", "recent", "excerpt", "material", "fork
 export type AssignmentRouteMode = typeof assignmentModes[number];
 export const assignmentPath = (id: string, mode: AssignmentRouteMode) =>
   `/api/tasks/${id}/assignments${mode === "normal" ? "" : `/${mode}`}`;
-export const memoryReadPaths = ["/api/memory/overview", "/api/memory/files", "/api/memory/file", "/api/memory/changelog",
+export const memoryReadPaths = ["/api/memory/overview", "/api/memory/git", "/api/memory/files", "/api/memory/file", "/api/memory/changelog",
   "/api/memory/evidence"] as const;
 export const memoryMutationPaths = ["/api/memory/file", "/api/memory/changelog/:id/revert", "/api/memory/dream"] as const;
 
@@ -92,6 +92,10 @@ export function registerMemoryRoutes(app: FastifyInstance, { store, projects, me
     return { ...activeMemory().overview(), workstationUuid: store.memoryIdentity().workstationUuid,
       writable: activeMemory().writable && canWriteRemotely(request) };
   });
+  app.get("/api/memory/git", request => {
+    requireTrustedRead(request);
+    return activeMemory().git();
+  });
   app.get<{ Querystring: { projectId?: string } }>("/api/memory/files", request => {
     requireTrustedRead(request);
     return activeMemory().files(memoryProject(request.query.projectId));
@@ -100,9 +104,13 @@ export function registerMemoryRoutes(app: FastifyInstance, { store, projects, me
     requireTrustedRead(request);
     return activeMemory().readFile(text(request.query.path, "path", 512), memoryProject(request.query.projectId));
   });
-  app.get("/api/memory/changelog", request => {
+  app.get("/api/memory/changelog", async request => {
     requireTrustedRead(request);
-    return { changes: activeMemory().changes(projects.listDispatchTargets().filter(project => !project.archived)) };
+    const active = () => projects.listDispatchTargets().filter(project => !project.archived);
+    const changes = await activeMemory().changes(active());
+    // A project can be archived or removed while Git runs.
+    const current = new Set(active().map(project => project.id));
+    return { changes: changes.map(change => change.projectId && !current.has(change.projectId) ? { ...change, projectId: null } : change) };
   });
   app.get<{ Querystring: { ref?: string } }>("/api/memory/evidence", request => {
     requireTrustedRead(request);

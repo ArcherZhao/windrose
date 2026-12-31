@@ -17,7 +17,7 @@ flowchart LR
 - [`web/src/entry.jsx`](../web/src/entry.jsx) 挂载 React。[`main.jsx`](../web/src/main.jsx) 管总览、工作机选择、URL 和 PWA 入口。
 - [`workspace-client.js`](../web/src/workspace-client.js) 按工作机和目标绑定管理请求、草稿、待核对提交和任务状态。导航壳按作用域复用客户端，也协调跨工作机的截图草稿额度。
 - [`workstation-page.jsx`](../web/src/workstation-page.jsx) 管当前工作机的任务读取、派发提交和回执恢复。任务实时更新只走 SSE，断开后自动重连并重读详情，列表和队列定时刷新。右侧栏在协作图、diff、目录和文档之间切换。
-- [`workstation-content.jsx`](../web/src/workstation-content.jsx) 是工作机内容的懒加载入口，接入派发表单、会话轮次、记忆中心和 [PA 页面](../web/src/pa/)。[`web/public/pwa/`](../web/public/pwa/) 放 Service Worker 和安装资源。
+- [`workstation-content.jsx`](../web/src/workstation-content.jsx) 是工作机内容的懒加载入口，接入派发表单和会话轮次。工具中心、记忆中心和 [PA 页面](../web/src/pa/) 由 [`workstation-page.jsx`](../web/src/workstation-page.jsx) 在打开对应页面时单独加载。[`web/public/pwa/`](../web/public/pwa/) 放 Service Worker 和安装资源。
 
 ## 工作机
 

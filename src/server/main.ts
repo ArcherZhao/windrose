@@ -11,7 +11,7 @@ import { type IncomingMessage, type Server } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
 import type { Socket } from "node:net";
 import { homedir } from "node:os";
-import { basename, dirname, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import Fastify, { type FastifyError, type FastifyReply, type FastifyRequest, type FastifyServerFactoryHandler, type FastifyServerOptions } from "fastify";
 import { serviceConfigPath } from "../config-path.ts";
 import { externalHandoffDigestInput, formatExternalHandoffPrompt, handoffMaterialByteLimit, handoffPromptByteLimit,
@@ -118,6 +118,8 @@ const toolSettingsTtlMs = 60_000;
 const toolSettingsMaxAgeMs = 5 * 60_000;
 const maxConcurrentSettingsProbes = 4;
 const toolSnapshotCacheLimit = 64;
+// Scripts and styles named by the build, including the copies from the precompress plugin in vite.config.js.
+const hashedAsset = /^assets\/.+-[A-Za-z0-9_-]{8}\.(?:js|css)(?:\.(?:br|gz))?$/;
 
 function cacheToolSnapshot<T>(snapshots: Map<string, T>, key: string, snapshot: T) {
   snapshots.delete(key);
@@ -1488,6 +1490,16 @@ export function createApp(inputConfig: ServiceConfig, options: {
     const taskIds = ids.split(",");
     if (taskIds.some(id => !uuidPattern.test(id))) throw new RequestError(400, "无效的侧栏任务 ID");
     return { workstationUuid: store.memoryIdentity().workstationUuid, ...store.sidebarTasks(taskIds) };
+  });
+
+  app.get<{ Querystring: Record<string, unknown> }>("/api/tasks/versions", { exposeHeadRoute: false }, async (request, reply) => {
+    reply.header("Cache-Control", "no-store");
+    requireTrustedRead(request);
+    const { ids } = request.query;
+    const taskIds = typeof ids === "string" ? ids.split(",") : [];
+    // A move or merge has one source and at most one existing target.
+    if (!taskIds.length || taskIds.length > 2 || taskIds.some(id => !uuidPattern.test(id))) throw new RequestError(400, "无效的任务 ID");
+    return { tasks: store.taskVersions(taskIds) };
   });
 
   app.get<{ Querystring: Record<string, unknown> }>("/api/queue/needs-check", { exposeHeadRoute: false }, async (request, reply) => {
@@ -2870,6 +2882,13 @@ export function createApp(inputConfig: ServiceConfig, options: {
   if (config.webRoot) {
     app.register(import("@fastify/static"), {
       root: config.webRoot,
+      preCompressed: !dev,
+      setHeaders(reply, filename) {
+        // Vite puts a content hash in these names, so a new build never reuses one for other content.
+        if (!dev && hashedAsset.test(relative(config.webRoot!, filename).replaceAll("\\", "/"))) {
+          reply.header("Cache-Control", "private, max-age=31536000, immutable");
+        }
+      },
       allowedPath(pathname, root) {
         const filename = resolve(root ?? config.webRoot!, pathname.replace(/^\/+/, ""));
         return !databaseFiles.has(filename) && !isRemoteWorkstationCredentialPath(config.remoteWorkstations, filename);

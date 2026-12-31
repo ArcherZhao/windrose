@@ -14,7 +14,7 @@ function build(web, name, compiler, cwd) {
     ...(mode === "complete" ? ["--sourcemap", "hidden"] : []),
   ], {
     cwd, stdio: "inherit",
-    env: { ...process.env, WINDROSE_REACT_COMPILER: compiler ? "1" : "0" },
+    env: { ...process.env, WINDROSE_REACT_COMPILER: compiler ? "1" : "0", WINDROSE_PRECOMPRESS: "0" },
   });
 }
 

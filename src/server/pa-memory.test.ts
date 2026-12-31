@@ -44,7 +44,7 @@ test("缺文件和未登记项目返回可恢复结果，长文件按游标完�
   assert.equal(joined, text);
 });
 
-test("记住写入约定位置并可撤销，重放不重复，检索仅限传入的登记项目", t => {
+test("记住写入约定位置并可撤销，重放不重复，检索仅限传入的登记项目", async t => {
   const f = fixture(t);
   const note = (args: Record<string, unknown>, allowed = [f.projects[0]]) =>
     f.run("memoryNote", { scope: "project", action: "remember", projectId: "p", ...args }, allowed);
@@ -63,7 +63,7 @@ test("记住写入约定位置并可撤销，重放不重复，检索仅限传�
 
   const saved = f.run("memoryNote", { scope: "preference", action: "remember", content: "回答要简短" });
   assert.match(f.read("observed-preferences.md")!, /- 回答要简短（用户明确要求，最近 [\d-]+）/u);
-  assert.equal(f.memory.changes([])[0].actor, "pa");
+  assert.equal((await f.memory.changes([]))[0].actor, "pa");
   f.memory.revert(String(saved.changeId));
   assert.equal(f.read("observed-preferences.md"), undefined);
 });

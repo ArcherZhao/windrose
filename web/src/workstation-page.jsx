@@ -34,7 +34,6 @@ import { ProjectManager } from "./project-manager.jsx";
 import { cancelPath, StatusBadge, stopPath } from "./task-controls.jsx";
 import { TaskHistory } from "./task-history.jsx";
 import { canRecoverAssignment, liveStates, statusNames } from "./task-status.js";
-import { ToolCenter } from "./tool-center.jsx";
 import { overviewAccessLost as isWorkstationAccessLost } from "./workspace-overview.js";
 import { contextCapability } from "./memory-client.js";
 import { blocksDispatch, canRestoreCommand } from "./pending-commands.js";
@@ -63,6 +62,25 @@ import {
 const ProjectChanges = lazy(() => import("./project-changes.jsx"));
 const ProjectDirectory = lazy(() => import("./project-directory.jsx"));
 const DocumentReader = lazy(() => import("./document-reader.jsx"));
+const managementPages = {
+  tools: () => import("./tool-center.jsx").then(module => module.ToolCenter),
+  memory: () => import("./memory-center.jsx").then(module => module.MemoryCenter),
+  personalAgent: () => import("./pa/page.jsx").then(module => module.PersonalAgent),
+};
+
+/** Undefined while loading and false after a failure, like the shared workstation content. */
+function useManagementPage(name) {
+  const [pages, setPages] = useState({});
+  const page = pages[name];
+  useEffect(() => {
+    if (!name || page !== undefined) return;
+    let disposed = false;
+    const settle = result => { if (!disposed) setPages(current => ({ ...current, [name]: result })); };
+    managementPages[name]().then(settle, () => settle(false));
+    return () => { disposed = true; };
+  }, [name, page]);
+  return page;
+}
 const emptyAvailableToolIds = new Set();
 const emptyToolNames = new Map();
 const activeStates = new Set(["queued", "starting", "running", "needs_check"]);
@@ -268,7 +286,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   commandMenuTrigger, newTaskLinkRef, historyButtonRef, setBlockedHistoryClient,
   newTaskHref, onNavigateWorkstation, onRouteChange, onWorkstationChange, onWorkstationUpdate, selectableWorkstations, onExternalHandoff, onNavigateExternal,
   newTaskSeed, onConsumeNewTaskSeed, searchMatch, overviewTasks, overviewReachability, overviewSnapshot, taskPins, onOpenOverviewArchive, onTaskLifecycleChange, historyQueue, lifecycleRevisions, taskLifecycleEvents, sidebarLifecycle, getSidebarFacts }) {
-  const { Assignment, ContextHistory, DispatchForm, MemoryCenter, MessageScroller, PersonalAgent } = workstationContent || {};
+  const { Assignment, ContextHistory, DispatchForm, MessageScroller } = workstationContent || {};
   const { workstation, api, pollWhileVisible, getBindingError, subscribeBinding,
     pendingCommands, removePending, affectsStorageEvent, receiptCheckKey,
     drafts, draftJournal, dispatchDraftJournal, draftRestoreGenerations, imageDraftIds,
@@ -290,6 +308,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const [toolsTarget, setToolsTarget] = useState(toolsTargetFromLocation);
   const [memoryPage, setMemoryPage] = useState(memoryFromLocation);
   const [personalAgentPage, setPersonalAgentPage] = useState(personalAgentFromLocation);
+  const ManagementPage = useManagementPage(personalAgentPage ? "personalAgent" : memoryPage ? "memory" : toolsPage && "tools");
   const currentTaskId = useRef(taskId);
   const [bootstrapSnapshot, setBootstrap] = useState(null);
   const [loadedTask, setTask] = useState(null);
@@ -1656,8 +1675,6 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
     throw new Error(result?.message ?? "标题保存未确认，请核对请求后重试。");
   }
 
-  const readTaskVersion = id => api(`/api/tasks/${encodeURIComponent(id)}?view=compact&bodies=none`);
-
   function openMove(assignmentId) {
     if (!task) return;
     const key = taskSegments(visibleAssignments(task)).segmentOf.get(assignmentId);
@@ -1688,17 +1705,18 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
 
   async function submitMove(dialog, { target, sessionKeys }) {
     const merge = dialog.mode === "merge";
+    // Read just before writing: other sessions of the task keep bumping its version while they run.
+    const ids = [dialog.taskId, ...(target.new ? [] : [target.taskId])];
+    const { tasks: [source, existing] } = await api(`/api/tasks/versions?${new URLSearchParams({ ids })}`);
     let apiTarget;
     if (target.new) {
       const title = target.title.trim();
       apiTarget = { new: title ? { title } : {} };
     } else {
-      const detail = await readTaskVersion(target.taskId);
-      if (detail.lifecycle !== "active" || detail.projectId !== dialog.projectId) return { message: "目标任务已归档或不在同一项目，请重新选择。" };
-      apiTarget = { taskId: target.taskId, expectedTaskVersion: detail.resumeVersion };
+      if (existing.lifecycle !== "active" || existing.projectId !== dialog.projectId) return { message: "目标任务已归档或不在同一项目，请重新选择。" };
+      apiTarget = { taskId: target.taskId, expectedTaskVersion: existing.resumeVersion };
     }
-    // Read just before writing: other sessions of the task keep bumping its version while they run.
-    const expectedTaskVersion = (await readTaskVersion(dialog.taskId)).resumeVersion;
+    const expectedTaskVersion = source.resumeVersion;
     const path = `/api/tasks/${encodeURIComponent(dialog.taskId)}/${merge ? "merge" : "sessions/move"}`;
     const receipt = await submit(path, { ...(merge ? {} : { sessionKeys }), target: apiTarget, expectedTaskVersion },
       merge ? "并入任务" : "移动会话");
@@ -2064,8 +2082,9 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
   const dispatchMessage = message && message.replace(requestTransportError,
     message.includes("请求已暂存") ? "未收到派发回执" : "派发请求失败");
   const cancelNotice = cancelMessage.replace(requestTransportError, "操作请求失败");
+  const managementLoading = ManagementPage === undefined && <p className="muted" role="status">正在读取…</p>;
   const showImportNotice = importFiles?.length > 0 && (!bootstrap || toolsPage || memoryPage || personalAgentPage || (taskId && !task));
-  const contentFailed = workstationContent === false;
+  const contentFailed = workstationContent === false || ManagementPage === false;
   const hasWorkspaceNotices = Boolean(contentFailed || updateAction || launchNotice || pwaLaunchFeedback || showImportNotice ||
     bindingError || needsLogin || connectionError || currentTaskError || dispatchMessage ||
     (!sidebarOpen && cancelNotice) || showAcceptance || taskEmpty || workspacePending.length);
@@ -2505,16 +2524,16 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
         <MessageScroller.Root className="workspace-message-root">
         <MessageScroller.Viewport className="workspace-scroll" ref={workspaceScroll} aria-label="任务内容">
           <div className={`conversation${toolsPage || memoryPage || personalAgentPage ? " tools-conversation" : taskId ? "" : " new-conversation"}`}>
-            {personalAgentPage ? visible && (canOpenPersonalAgent && PersonalAgent ? <PersonalAgent
+            {personalAgentPage ? visible && (canOpenPersonalAgent ? ManagementPage ? <ManagementPage
               key={binding} client={client} api={paApi} workstationUuid={bootstrap.workstationUuid}
               targetLabel={targetLabel} tools={tools} tasks={bootstrap.tasks ?? []} projects={projects} projectNames={projectNames} toolNames={toolNames}
               historyQueue={historyQueue} workstationKey={workstation.storageKey("")} localRelay={Boolean(workstation.targetBinding)}
               onFollowTask={followTaskLink} taskHref={taskLink} onOrganizeMoved={applyOrganizeReceipt}
               organizeRefresh={organizeRefresh} disabled={accessLost || Boolean(connectionError)} />
-              : bootstrap && <p className="muted">当前工作机未启用 PA。</p>)
-              : memoryPage ? visible && (canCompileContext && MemoryCenter ? <MemoryCenter key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))} />
-              : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
-              : toolsPage ? bootstrap && <ToolCenter key={bootstrap.workstationUuid} workstation={workstation} workstationUuid={bootstrap.workstationUuid}
+              : managementLoading : bootstrap && <p className="muted">当前工作机未启用 PA。</p>)
+              : memoryPage ? visible && (canCompileContext ? ManagementPage ? <ManagementPage key={memoryAccess.workstationUuid} memoryAccess={memoryAccess} projects={projects.filter(project => !project.archived && (project.kind === "assistant" || !project.directoryUnavailable))} />
+              : managementLoading : bootstrap && <p className="muted">当前工作机未启用记忆。</p>)
+              : toolsPage ? bootstrap && (!ManagementPage ? managementLoading : <ManagementPage key={bootstrap.workstationUuid} workstation={workstation} workstationUuid={bootstrap.workstationUuid}
                 toolAuthCapability={bootstrap.capabilities?.toolAuth}
                 onUnlocked={() => setReload(value => value + 1)}
                 onAuthSettled={() => { client.modelCatalogs.clear(); }}
@@ -2526,7 +2545,7 @@ export function WorkstationPage({ client, name, directory, loadDirectory, onSwit
               onDismissSaveFailure={({ toolId, projectId, kind }) => setDispatchNotice(current =>
                 current?.preferences?.toolId === toolId && current.preferences.projectId === projectId &&
                   sameTargetKind(current.preferences, kind) ? null : current)}
-              reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />
+              reload={reload + queueReload} taskHref={taskLink} followTaskLink={followTaskLink} />)
               : task ? <section className="assignments" aria-label="派发记录">
               <h2 className={showTabs ? "sr-only" : undefined}>派发记录</h2>
               <MessageScroller.Content className="conversation-messages">

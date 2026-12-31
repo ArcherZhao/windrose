@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { link, mkdir, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { link, mkdir, readFile, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { get } from "node:http";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import { createApp, loadConfig } from "./main.ts";
-import { fixture, gatewayFixture, gatewayJson, launch, readState, readWorkspaceBinding, relayWorkspace, remoteRequests, requests, reservePort, screenshot, screenshotPath, tlsFixture, tools } from "./main.test-fixture.ts";
+import { eventSnapshot, fixture, gatewayFixture, gatewayJson, launch, readState, readWorkspaceBinding, relayWorkspace, remoteRequests, requests, reservePort, screenshot, screenshotPath, tlsFixture, tools } from "./main.test-fixture.ts";
 
 test("六个版本化入口冻结预览原文，续聊及分叉只发送变化的记忆", async t => {
   const config = await fixture(t);
@@ -214,6 +215,71 @@ test("静态路由遮蔽记忆和备份的文件别名", async t => {
   } finally { await service.close(); }
 });
 
+test("记忆页的 git 变慢时，其他请求和实时流照常推进，期间归档的项目不再关联", async t => {
+  const config = await fixture(t);
+  const directory = dirname(config.databasePath);
+  const root = join(directory, "memory");
+  config.memory = { root };
+  const repository = join(directory, "repository");
+  await mkdir(repository);
+  await mkdir(join(root, "system"), { recursive: true });
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@example.com", ...args],
+    { encoding: "utf8" }).trim();
+  git(repository, "init", "-q");
+  git(repository, "remote", "add", "origin", "https://github.com/owner/repository.git");
+  await writeFile(join(root, "system", "USER.md"), "规则\n");
+  git(root, "init", "-q");
+  git(root, "add", ".");
+  git(root, "commit", "-q", "-m", "不应返回的提交说明");
+  await writeFile(join(root, "system", "draft.md"), "草稿\n");
+  const service = await launch(config);
+  t.after(() => service.close());
+  const { projectId } = await (await service.request("/api/project-management/projects", { cwd: repository }, "add",
+    { origin: service.host })).json();
+  const { files, projectKey } = await (await service.request(`/api/memory/files?projectId=${projectId}`)).json();
+  assert.match(projectKey, /^git~/);
+  const path = files.find((file: { name: string }) => file.name === "gotchas.md").path;
+  assert.equal((await service.request("/api/memory/file", { path, projectId, content: "- 记录\n", expectedEtag: null }, "save")).status, 200);
+  const changes = async () => (await (await service.request("/api/memory/changelog")).json()).changes;
+  assert.equal((await changes())[0].projectId, projectId);
+  const { status, log, available } = await (await service.request("/api/memory/git")).json();
+  assert.equal(available, true);
+  assert.match(status, /\?\? system\/draft\.md/);
+  assert.match(log, /^[a-f\d]+ \d{4}-\d\d-\d\d$/);
+
+  // Every later git waits for the release file.
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const bin = join(directory, "bin");
+  await mkdir(bin);
+  await writeFile(join(bin, "git"), `#!/bin/sh\necho >> "${directory}/started"\nwhile [ ! -e "${directory}/release" ]; do sleep 0.01; done\nexec "${real}" "$@"\n`,
+    { mode: 0o755 });
+  await writeFile(join(directory, "release"), "");
+  execFileSync(join(bin, "git"), ["--version"]);
+  execFileSync("rm", [join(directory, "release"), join(directory, "started")]);
+  const { PATH } = process.env;
+  process.env.PATH = bin + delimiter + PATH;
+  t.after(() => { process.env.PATH = PATH; });
+  const settled: string[] = [];
+  const slow = [changes().finally(() => settled.push("changes")),
+    service.request("/api/memory/git").then(response => response.json()).finally(() => settled.push("git"))];
+  for (const deadline = Date.now() + 2_500; ((await readFile(join(directory, "started"), "utf8").catch(() => "")).length < 2);) {
+    assert.ok(Date.now() < deadline, "未启动 git");
+    await delay(5);
+  }
+  assert.deepEqual(await (await service.request("/api/health")).json(), { status: "ready" });
+  assert.equal((await service.request("/api/memory/overview")).status, 200);
+  const { taskId } = await (await service.request("/api/tasks", { projectId: "test", toolId: "one", instruction: "实时" }, "task")).json();
+  assert.ok(await eventSnapshot(service, taskId));
+  assert.equal((await service.request(`/api/project-management/projects/${projectId}`, { archived: true }, "archive",
+    { origin: service.host })).status, 200);
+  assert.deepEqual(settled, []);
+  await writeFile(join(directory, "release"), "");
+  const [listed, memoryGit] = await Promise.all(slow);
+  assert.equal(listed[0].projectKey, projectKey);
+  assert.equal(listed[0].projectId, null);
+  assert.equal(memoryGit.status, status);
+});
+
 test("远程禁止记忆变更时仍可读预览、派发及查回执", async t => {
   const config = await fixture(t);
   config.memory = { root: join(dirname(config.databasePath), "memory"), remoteWrites: false };
@@ -232,6 +298,9 @@ test("远程禁止记忆变更时仍可读预览、派发及查回执", async t 
     const remoteOverview = await (await authenticated("/api/memory/overview")).json();
     assert.equal(remoteOverview.writable, false);
     assert.equal((await (await service.request("/api/memory/overview")).json()).writable, true);
+    assert.equal("git" in remoteOverview, false);
+    assert.equal((await connect("/api/memory/git")).status, 401);
+    assert.deepEqual(await (await authenticated("/api/memory/git")).json(), { available: false, status: "", log: "" });
     for (const path of ["file", "changelog/item/revert", "dream"]) {
       const denied = await authenticated(`/api/memory/${path}`, {}, `blocked-${path}`);
       assert.equal(denied.status, 403, path);
@@ -430,16 +499,18 @@ test("本机远端中继向目标转发 UUID 核验头及错误码", async t => 
     const taskIds = [randomUUID(), randomUUID()];
     const sidebarPath = "/w/pc/api/tasks/sidebar?" + new URLSearchParams({ ids: taskIds.join(",") });
     const sidebar = await local.request(sidebarPath, undefined, undefined, targetHeaders);
+    const versionsPath = "/w/pc/api/tasks/versions?" + new URLSearchParams({ ids: taskIds.join(",") });
+    const versions = await local.request(versionsPath, undefined, undefined, targetHeaders);
     const changelogPath = "/w/pc/api/memory/changelog";
     const revertPath = `${changelogPath}/existing/revert`;
     const changelog = await local.request(changelogPath, undefined, undefined, targetHeaders);
     const revert = await local.request(revertPath, {}, "revert", { ...targetHeaders, origin: local.host });
-    for (const response of [get, post, sidebar, changelog, revert]) {
+    for (const response of [get, post, sidebar, versions, changelog, revert]) {
       assert.equal(response.status, 409);
       assert.equal((await response.json()).errorCode, "WORKSTATION_IDENTITY_CHANGED");
     }
     assert.deepEqual(received, [["/w/pc/api/commands/existing", uuid], [path, uuid], [sidebarPath, uuid],
-      [changelogPath, uuid], [revertPath, uuid]]);
+      [versionsPath, uuid], [changelogPath, uuid], [revertPath, uuid]]);
   } finally { await local.close(); }
 });
 

@@ -24,7 +24,7 @@ import { ReplyAction } from "./message-actions.jsx";
 import MessageUsage from "./message-usage.jsx";
 import { StatusBadge, stopPath } from "./task-controls.jsx";
 import { canRecoverAssignment, liveStates } from "./task-status.js";
-import { UsageSummary } from "./tool-center.jsx";
+import { UsageSummary } from "./usage-summary.jsx";
 import { WorkspaceContext } from "./workspace-context.js";
 import { SessionTag } from "./session-menu.jsx";
 import { CollaborationBranches, CollaborationSources } from "./collaboration.jsx";

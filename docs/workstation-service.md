@@ -109,6 +109,7 @@ macOS 上，个人助理、网页登记项目的主目录和每个额外目录�
 | GET /api/health | 服务就绪检查。 |
 | GET /api/overview | 总览分区、筛选与分页。首页另含全部未归档任务，有审批权限时含 `pendingApprovals`。 |
 | GET /api/tasks/sidebar | 按 ids 读取最多 50 个侧栏任务。 |
+| GET /api/tasks/versions | 按 ids 读取 1–2 个任务的项目、生命周期和版本，供移动或合并会话提交前核对。 |
 | POST /api/tasks/{id}/title | 传 title 和 expectedTitle 修改任务标题，需绑定工作机。 |
 | POST /api/tasks/{id}/sessions/move | 传 sessionKeys、target 和 expectedTaskVersion，把会话移到新任务或已有任务。 |
 | POST /api/tasks/{id}/merge | 传 target 和 expectedTaskVersion，把任务的全部会话并入目标任务。 |
@@ -130,7 +131,7 @@ macOS 上，个人助理、网页登记项目的主目录和每个额外目录�
 | GET /api/projects/{id}/changes、/changes/file | 读取 Git 改动列表，或单个文件的差异。 |
 | GET /api/tools/{id}/auth，POST /api/tools/{id}/auth/login、/logout、/cancel | 查看和操作工具认证，仅限已授权的本机页面。 |
 | POST、DELETE /api/local-approval/challenge/{id}，POST /api/local-approval/challenge，DELETE /api/local-approval | 提交确认码或取消申请，发起授权，撤销授权。仅限本机。 |
-| GET /api/memory/overview、/files、/file、/changelog、/evidence | 读取记忆概况、文件、变更记录和证据。 |
+| GET /api/memory/overview、/git、/files、/file、/changelog、/evidence | 读取记忆概况、记忆库 Git 状态、文件、变更记录和证据。 |
 | POST /api/memory/file、/changelog/{id}/revert、/dream | 保存记忆文件、撤回变更、请求后台整编。远端写入受 `memory.remoteWrites` 控制。 |
 | GET /api/pa/events、/mandates/{id}、/organize/proposals | 读取 PA 对话与状态、委托和整理建议。 |
 | POST /api/pa/inputs、/standing、/chat/clear、/attention/dismiss、/grants/{id}/revoke、/mandates/{id}/control、/mandates/{id}/links、/actions/{id}/preview、/actions/{id}/decision | PA 对话、授权、委托和派发确认。 |

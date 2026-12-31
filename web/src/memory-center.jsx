@@ -163,10 +163,22 @@ function MemoryFiles({ access, writable, projects, revision, changed, selection,
   </section>;
 }
 
-function MemoryMaintenance({ result, access, writable, changed }) {
+function MemoryGit({ access, revision, changed }) {
+  const result = useMemoryResource(access.api, "/api/memory/git", revision, { keepPrevious: true });
+  // Most memory roots are not Git repositories, so nothing is shown until that is known.
+  if (!result || result.data?.available === false) return null;
+  return <div role="group" aria-label="Git 状态">
+    <h3>Git 状态</h3>
+    <LoadState result={result} onRetry={changed} />
+    {result.data && Object.entries({ status: "状态", log: "日志" }).map(([key, label]) =>
+      <details key={key}><summary>{label}</summary><TextPages text={result.data[key] || "无输出"} /></details>)}
+  </div>;
+}
+
+function MemoryMaintenance({ result, access, writable, revision, changed }) {
   const { write, pending, notice } = useMemoryWrite(access, changed);
   const data = result?.data;
-  const { consolidator, git } = data ?? {};
+  const { consolidator } = data ?? {};
   return <section aria-label={sections.maintenance}>
     <LoadState result={result} onRetry={changed} />
     {data && <>
@@ -183,13 +195,8 @@ function MemoryMaintenance({ result, access, writable, changed }) {
           onClick={() => void write("/api/memory/dream", {}, "已开始整编，结果会出现在近期动态。")}>立即整编一次</button>}
         <button type="button" className="quiet" disabled={pending} onClick={changed}>刷新状态</button>
       </div>
-      {git?.available && <div>
-        <h3>Git 状态</h3>
-        {git.warnings?.map(warning => <p key={warning} role="status" className="notice">{warning}</p>)}
-        {Object.entries({ status: "状态", log: "日志" }).map(([key, label]) =>
-          <details key={key}><summary>{label}</summary><TextPages text={git[key] || "无输出"} /></details>)}
-      </div>}
     </>}
+    <MemoryGit access={access} revision={revision} changed={changed} />
     <WriteNotice notice={notice} />
   </section>;
 }

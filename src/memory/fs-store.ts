@@ -144,18 +144,18 @@ export function readGitAsync(root: string, args: string[], ceiling?: string): Pr
 }
 
 /** Read-only status for a memory root the user keeps in Git. Windrose never commits to it. */
-export function readMemoryGit(root: string) {
-  const worktree = readGit(root, ["rev-parse", "--show-toplevel"]);
+export async function readMemoryGit(root: string) {
+  const worktree = await readGitAsync(root, ["rev-parse", "--show-toplevel"]);
   if (worktree.status !== 0 || worktree.error || canonicalPath(worktree.stdout.replace(/\r?\n$/u, "")) !== memoryRootPath(root)) {
     return { available: false, status: "", log: "" };
   }
-  const output = (args: string[]) => {
-    const result = readGit(root, [...args, ...memoryGitPaths]);
+  const output = async (args: string[]) => {
+    const result = await readGitAsync(root, [...args, ...memoryGitPaths]);
     return result.status === 0 && !result.error ? result.stdout.trimEnd() : "";
   };
   // Commit subjects are free text and may quote unrelated work.
-  return { available: true, status: output(["status", "--short", "--untracked-files=all"]),
-    log: output(["log", "-n", "20", "--format=%h %as"]) };
+  return { available: true, status: await output(["status", "--short", "--untracked-files=all"]),
+    log: await output(["log", "-n", "20", "--format=%h %as"]) };
 }
 
 function visitInodes(root: string, device: number, visit: (inode: Stats) => boolean): boolean {

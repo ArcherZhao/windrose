@@ -55,8 +55,14 @@ test("从会话标签和回复菜单移到已有任务与新任务，两边更�
   await expect(segments.getByRole("checkbox", { name: /会话 2/ })).toBeChecked();
   await expect(segments.getByRole("checkbox", { name: /会话 1/ })).not.toBeChecked();
   await chooseTarget(page, "目标任务 B");
+  const versionReads: (string | null)[] = [];
+  page.on("request", sent => {
+    const url = new URL(sent.url());
+    if (url.pathname === "/api/tasks/versions") versionReads.push(url.searchParams.get("ids"));
+  });
   await dialog.getByRole("button", { name: "移动", exact: true }).click();
   await expect(dialog).toHaveCount(0);
+  expect(versionReads).toEqual([`${taskId},${targetId}`]);
 
   await expect(notice(page, "已移到任务「目标任务 B」")).toBeVisible();
   await expect(tabs(page)).toHaveCount(0);

@@ -111,7 +111,7 @@ export function getProjectIdentity(project: MemoryProject, workstationUuid: stri
   return identityFromOrigin(readGit(resolved.cwd, originQuery, dirname(resolved.cwd)), project.id, workstationUuid);
 }
 
-/** The dispatch path uses this so a slow repository cannot stall the service. */
+/** Dispatches and the memory change list use this so a slow repository cannot stall the service. */
 export async function readProjectIdentity(project: MemoryProject, workstationUuid: string): Promise<ProjectIdentity> {
   const resolved = resolveWithoutGit(project, workstationUuid);
   if ("identity" in resolved) return resolved.identity;

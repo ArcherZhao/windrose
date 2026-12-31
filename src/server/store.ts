@@ -1381,6 +1381,15 @@ export class Store {
       resumeVersion: taskVersionToken(taskId, Number(row.revision) - Number(row.titleRevision)), active: Boolean(row.active) };
   }
 
+  /** What a move or merge submits. The write transaction checks all of it again. */
+  taskVersions(taskIds: readonly string[]) {
+    return taskIds.map(taskId => {
+      const row = this.db.prepare("SELECT project_id AS projectId, lifecycle FROM tasks WHERE id = ? AND lifecycle <> 'deleted'").get(taskId);
+      if (!row) throw new RequestError(404, "找不到任务", "TASK_NOT_FOUND");
+      return { taskId, projectId: String(row.projectId), lifecycle: String(row.lifecycle), resumeVersion: this.resumeVersion(taskId) };
+    });
+  }
+
   taskToolIds(taskId: string) {
     return this.db.prepare("SELECT DISTINCT tool_id AS toolId FROM assignments WHERE task_id = ?").all(taskId)
       .map(row => String(row.toolId));

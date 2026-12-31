@@ -9,7 +9,7 @@ import { ProjectCatalog } from "./project-management.ts";
 import { createPushService } from "./push-service.ts";
 import { Store } from "./store.ts";
 
-async function running(t: TestContext, version: 1 | 2 = 1, followUp = true) {
+async function running(t: TestContext, version: 1 | 2 = 1, enabled = true) {
   const store = new Store(":memory:", false);
   const project = { id: "test", name: "测试", cwd: process.cwd() };
   const push = createPushService(store.push, undefined, async () => assert.fail("不应发送推送"));
@@ -19,7 +19,7 @@ async function running(t: TestContext, version: 1 | 2 = 1, followUp = true) {
   const runtime = createDispatchRuntime({
     store, projects: new ProjectCatalog([project], store), push,
     config: { tools: [{ id: "fixture", name: "测试工具", command: process.execPath, args: [], acpVersion: version }],
-      timeoutMs: 2000, personalAgent: { enabled: true, followUp } },
+      timeoutMs: 2000, personalAgent: { enabled } },
     log: { warn: () => {} }, approvalEnabled: true,
     isClosing: () => false, isRemoteClosing: () => false, notifyTaskEvent: () => {},
     stopAfterStorageFailure: error => { errors.push(error); started.reject(error); },
@@ -55,7 +55,7 @@ async function running(t: TestContext, version: 1 | 2 = 1, followUp = true) {
   return { options, current, runtime, read, advance, send, finish };
 }
 
-test("B08 关闭跟进时不挂接额外的适配器进展回调", async t => {
+test("B08 关闭 PA 时不挂接额外的适配器进展回调", async t => {
   const { options, read, send } = await running(t, 1, false);
   send();
   assert.equal(options.onExecutionProgress, undefined);

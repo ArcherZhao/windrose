@@ -466,6 +466,93 @@ test("整编模型配置错误时提示暂停，刷新后恢复手动触发", as
   await expect(page.getByText(reason)).toHaveCount(0);
 });
 
+test("切换栏目等待概览时沿用只读权限，不短暂出现写入按钮", async ({ page, request, workstation }) => {
+  const { origin } = workstation;
+  const saved = await request.post(`${origin}/api/memory/file`, { headers: { "Idempotency-Key": randomUUID() },
+    data: { path: "system/observed-preferences.md", content: "- 使用中文\n", expectedEtag: null } });
+  expect(saved.status()).toBe(200);
+  const held = Promise.withResolvers<void>();
+  let overviews = 0;
+  await page.route("**/api/memory/overview", async route => {
+    if (++overviews > 1) await held.promise;
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), writable: false } });
+  });
+  await page.goto(`${origin}/?memory`);
+  await expect(page.getByRole("region", { name: "近期动态" }).getByRole("listitem")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "撤销", exact: true })).toHaveCount(0);
+  const settled = overviews;
+  // Record every write button that is ever attached, however briefly.
+  await page.evaluate(() => {
+    const seen: string[] = (window as any).writeButtons = [];
+    new MutationObserver(() => {
+      for (const button of document.querySelectorAll(".memory-center button")) {
+        if (["撤销", "保存", "立即整编一次"].includes(button.textContent!.trim())) seen.push(button.textContent!);
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  await page.getByRole("button", { name: "记忆文件" }).click();
+  await page.getByRole("button", { name: "USER.md" }).click();
+  await expect(page.getByRole("textbox", { name: "USER.md" })).not.toBeEditable();
+  await page.getByRole("button", { name: "状态与维护" }).click();
+  await expect(page.getByText("· 只读")).toBeVisible();
+  await page.getByRole("button", { name: "近期动态" }).click();
+  await expect(page.getByRole("region", { name: "近期动态" }).getByRole("listitem")).toHaveCount(1);
+  expect(overviews).toBeGreaterThan(settled);
+  held.resolve();
+  await expect(page.getByRole("button", { name: "撤销", exact: true })).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).writeButtons)).toEqual([]);
+  await page.unrouteAll({ behavior: "wait" });
+});
+
+test("仅维护页读取 Git，读取慢或失败不影响概览和整编，离开时取消", async ({ page, workstation }) => {
+  let held = Promise.withResolvers<void>();
+  let reply: { status: number; json: object } = { status: 503, json: { error: "Git 暂时不可用" } };
+  let gitReads = 0;
+  await page.route("**/api/memory/git", async route => {
+    gitReads++;
+    await held.promise;
+    await route.fulfill(reply).catch(() => {});
+  });
+  await page.route("**/api/memory/overview", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(),
+      consolidator: { enabled: true, running: false, lastRunAt: null, stalledProjects: 0 } } });
+  });
+  await page.route("**/api/memory/dream", route => route.fulfill({ status: 202, json: { accepted: true } }));
+  await page.goto(`${workstation.origin}/?memory`);
+  await expect(page.getByText("还没有记忆变更", { exact: false })).toBeVisible();
+  await page.getByRole("button", { name: "记忆文件" }).click();
+  await expect(page.getByRole("button", { name: "USER.md" })).toBeVisible();
+  expect(gitReads).toBe(0);
+
+  const maintenance = page.getByRole("button", { name: "状态与维护" });
+  const git = page.getByRole("group", { name: "Git 状态" });
+  await maintenance.click();
+  await expect(page.getByText("· 可读写")).toBeVisible();
+  await expect.poll(() => gitReads).toBe(1);
+  await expect(git).toHaveCount(0);
+  await page.getByRole("button", { name: "立即整编一次" }).click();
+  await expect(page.getByText("已开始整编", { exact: false })).toBeVisible();
+
+  const cancelled = page.waitForEvent("requestfailed", request => request.url().endsWith("/api/memory/git"));
+  await page.getByRole("button", { name: "近期动态" }).click();
+  await cancelled;
+  held.resolve();
+  await maintenance.click();
+  await expect(git.getByRole("alert")).toHaveText("Git 暂时不可用");
+  await expect(page.getByRole("button", { name: "立即整编一次" })).toBeEnabled();
+  reply = { status: 200, json: { available: true, status: "?? system/draft.md", log: "abc1234 2026-12-31" } };
+  await git.getByRole("button", { name: "重新读取" }).click();
+  await git.getByText("日志").click();
+  await expect(git).toContainText("abc1234 2026-12-31");
+  await expect(git.getByRole("alert")).toHaveCount(0);
+  reply = { status: 200, json: { available: false, status: "", log: "" } };
+  await page.getByRole("button", { name: "刷新状态" }).click();
+  await expect(git).toHaveCount(0);
+  await page.unrouteAll({ behavior: "wait" });
+});
+
 for (const confirmed of [true, false]) {
   test(`${confirmed ? "预览确认" : "未确认的记忆开关"}后首次发送前工作机关闭记忆，保留原草稿并要求明确同意普通派发`, async ({ page, workstation }) => {
     const { origin } = workstation;
