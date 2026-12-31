@@ -2,7 +2,8 @@ import type { Tool } from "@earendil-works/pi-ai";
 
 const text = (maxLength = 256) => ({ type: "string", minLength: 1, maxLength });
 const choice = (values: string[]) => ({ type: "string", enum: values });
-const page = { cursor: text(1024), limit: { type: "integer", minimum: 1, maximum: 30 } };
+const taskCursor = { ...text(1024), description: "首次查询省略 cursor。翻页只原样传入同一工具、同一查询返回的 nextCursor，未返回则已读完。" };
+const page = { cursor: taskCursor, limit: { type: "integer", minimum: 1, maximum: 30 } };
 const filters = { projectId: text(), tool: text(), state: text(), from: text(), to: text() };
 
 export type PaMemoryAccess = "read" | "write";
@@ -31,12 +32,12 @@ const definitions: Record<string, {
   /** Needs memory access of at least this level. */
   memory?: PaMemoryAccess;
 }> = {
-  listTargets: { description: "分页列出可派发的目标。首次不传 cursor，后续仅用返回的 nextCursor", properties: page },
+  listTargets: { description: "分页列出可派发的目标。首次不传 cursor，后续仅用返回的 nextCursor", properties: { ...page, cursor: text(1024) } },
   listTasks: { description: "按最近活动分页列出任务，from 和 to 接受 ISO 时间或工作机本地日期", properties: { ...filters, ...page } },
   taskStats: { description: "统计任务数与派发数。from 和 to 接受 ISO 时间或工作机本地日期", properties: { ...filters, ...page, groupBy: choice(["project", "tool", "state", "date"]) } },
   searchTasks: { description: "搜索任务标题、指令与答复，含归档任务", properties: { ...filters, ...page, query: text() }, required: ["query"] },
   readTask: { description: "分页读取任务及其各轮", properties: { ...page, taskId: text() }, required: ["taskId"] },
-  readTurn: { description: "分页读取一轮的指令、答复、后台补充或错误", properties: { cursor: text(1024), taskId: text(), assignmentId: text(), section: choice(["instruction", "result", "supplement", "error"]) }, required: ["taskId", "assignmentId"] },
+  readTurn: { description: "分页读取一轮的状态、指令、答复、后台补充或错误。已有引用时直接传 taskId 和 assignmentId，默认优先读答复", properties: { cursor: taskCursor, taskId: text(), assignmentId: text(), section: choice(["instruction", "result", "supplement", "error"]) }, required: ["taskId", "assignmentId"] },
   memoryRead: {
     description: "读取一篇长期记忆，可并发读取多篇。path 为 USER.md、observed-preferences.md，或项目的 INDEX.md、active-threads.md、gotchas.md、topics/<slug>.md（须同时提供 projectId）。内容未完时用 nextCursor 续读",
     properties: { projectId: text(), path: text(), cursor: text(32) }, required: ["path"], memory: "read",
@@ -137,6 +138,13 @@ function omitEmptyDecisionFields(value: unknown, fields: string[]): unknown {
 export function validatePaToolArgs(name: string, args: unknown, access?: PaMemoryAccess, evaluation = false): Record<string, unknown> {
   if (!Object.hasOwn(definitions, name) || !available(name, access, evaluation)) throw new Error("PA 工具名不在允许列表");
   const { properties, required } = definitions[name];
+  // Only task queries use opaque encoded cursors. Project IDs and memory offsets have other semantics.
+  if (properties.cursor === taskCursor && args && typeof args === "object" && !Array.isArray(args)) {
+    const { cursor, ...rest } = args as Record<string, unknown>;
+    if (cursor === null || cursor === 0 || (typeof cursor === "string" && ["", "0", "null"].includes(cursor.trim()))) {
+      args = rest;
+    }
+  }
   if (name === "decide") {
     // Providers may encode omitted optional text fields as null or empty strings.
     args = omitEmptyDecisionFields(args, ["instruction", "taskId", "question"]);

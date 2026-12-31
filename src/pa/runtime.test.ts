@@ -437,7 +437,7 @@ test("Pi 出站选段按裁剪后的游标连续回读 UTF8 与 JSON 转义字�
   await withEndpoint(async (options, requests) => {
     requestsSeen = requests;
     options.query = (_name, args) => {
-      const start = Number(args.cursor);
+      const start = Number(args.cursor ?? 0);
       const end = Math.min(start + 160, body.length);
       return {
         reference: "a".repeat(64), section: "first", cursor: String(start), version: "v".repeat(64),

@@ -558,3 +558,27 @@ test("委托回复中的逐次操作卡按原消息展示，保留手动身份",
   assert.equal(card.mandateId, null);
   assert.equal(card.status, "pending");
 });
+
+test("引用轮次首次查询接受空游标，错误游标提示模型省略后重试", async (t) => {
+  const ref = { taskId: "task", assignmentId: "turn" };
+  const f = await fixture(t, (_pa, request, count) => {
+    if (count === 1) return [
+      call("task", "readTask", { taskId: ref.taskId, cursor: "0" }),
+      call("result", "readTurn", { ...ref, cursor: "null" }),
+      call("invalid", "readTurn", { ...ref, cursor: "wrong" }),
+    ];
+    if (count === 2) {
+      assert.equal(toolOutput(request, "task").items[0].state, "succeeded");
+      assert.equal(toolOutput(request, "result").content, "归档项目已通过检查");
+      assert.match(toolOutput(request, "invalid").error, /省略 cursor.*nextCursor/);
+      return [call("retry", "readTurn", ref)];
+    }
+    assert.equal(toolOutput(request, "retry").state, "succeeded");
+    return "正常结束";
+  });
+  seedTask(f.pa);
+  f.submit({ reference: { ...ref, projectId: "p" } });
+  await f.run();
+  assert.equal(f.requests.length, 3);
+  assert.equal(f.warnings.length, 1);
+});

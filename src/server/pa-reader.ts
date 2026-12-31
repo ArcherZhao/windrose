@@ -60,6 +60,7 @@ function encodeCursor(value: string[]) {
   return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
 
+const cursorHint = "首次查询请省略 cursor，翻页只使用同一查询返回的 nextCursor";
 function cursorOf(input: unknown, size: number) {
   const inputText = optionalText(input, "游标", 1024);
   if (inputText === undefined) return;
@@ -72,7 +73,7 @@ function cursorOf(input: unknown, size: number) {
   } catch {
     // The cursor is untrusted tool input.
   }
-  throw new RequestError(400, "游标无效");
+  throw new RequestError(400, `游标无效。${cursorHint}`);
 }
 
 function boundedPage<T extends CursorItem, H extends Args>(
@@ -233,7 +234,7 @@ async function searchTasks(store: Store, db: DatabaseSync, args: Args, maxBytes:
   const limit = limitOf(args.limit);
   const input = readHistoryQuery({ query: keyword, projectId, toolId: tool, status: state,
     createdFrom: from, createdBefore: to, cursor: args.cursor });
-  if (!input) throw new RequestError(400, "历史搜索参数无效");
+  if (!input) throw new RequestError(400, args.cursor === undefined ? "历史搜索参数无效" : `历史搜索参数无效。${cursorHint}`);
   let reader = readers.get(store);
   if (!reader) {
     const main = db.prepare("PRAGMA database_list").all().find(row => row.name === "main")?.file;
@@ -259,7 +260,7 @@ function readTask(db: DatabaseSync, args: Args, maxBytes: number) {
   const limit = limitOf(args.limit);
   const cursor = cursorOf(args.cursor, 2);
   if (cursor && (cursor[0] !== taskId || !/^\d+$/.test(cursor[1]) || !Number.isSafeInteger(Number(cursor[1])))) {
-    throw new RequestError(400, "任务轮次游标无效");
+    throw new RequestError(400, `任务轮次游标无效。${cursorHint}`);
   }
   const task = db.prepare(`SELECT id AS taskId, project_id AS projectId, lifecycle, created_at AS createdAt,
       substr(title,1,160) AS title, substr(objective,1,160) AS objective
@@ -296,7 +297,7 @@ function readTurn(db: DatabaseSync, args: Args, maxBytes: number) {
   const cursor = cursorOf(args.cursor, 3);
   if (cursor && (cursor[0] !== assignmentId || (sectionArg && cursor[1] !== sectionArg) ||
       !sections.includes(cursor[1] as typeof sections[number]) ||
-      !/^\d+$/.test(cursor[2]) || !Number.isSafeInteger(Number(cursor[2])))) throw new RequestError(400, "派发选段游标无效");
+      !/^\d+$/.test(cursor[2]) || !Number.isSafeInteger(Number(cursor[2])))) throw new RequestError(400, `派发选段游标无效。${cursorHint}`);
   const row = db.prepare(`
     SELECT a.id AS assignmentId, r.id AS resultId, a.tool_id AS toolId, ${dispatchState} AS state,
       a.instruction, r.text AS result, a.error,
